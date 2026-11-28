@@ -261,16 +261,47 @@ differ only for bidirectional text whose advances round when added, which the de
 
 ### Settled: the clicked slot's rules from `item_stacked_on_other`
 
-On the **server** the part can read them: `PlayerRef::container_menu` (SDK
+On the **server** the part reads them via `PlayerRef::container_menu` (SDK
 `host/player_menus.rs:18`), `MenuRef::kind` (`host/menus.rs:85`), `slot_backing` (`:104`),
 `slot_holds` (`:112`) and `slot_gives` (`:116`). The bridge answers a click only on a plain
-`Slot` over `Inventory.items` 0..36 in the inventory menu or a vanilla menu type, and only when
-`slot_gives` is true and `slot_holds` equals a plain slot's `min(99, item max)` for the stacks the
-click holds (so a menu part that changed the rules counts instead of being guessed). Anything
-else counts.
+`Slot` over `Inventory.items` 0..36 (`click.container == 0`, `click.container_slot < 36`), and
+when `container_menu` is available and agrees on `MenuSlotBacking::Player`, verifies `menu.kind`
+is `InventoryMenu` or `minecraft:*`, `slot_gives` is `true`, and `slot_holds` equals
+`min(99, item max)` for the stacks the click holds (so a menu part that changed the rules counts
+instead of being guessed). When `container_menu` is `None` (upstream Sunrise #6694 while a crafting
+table or workstation click is lifted) or `slot_backing` disagrees (Sunrise `3d34bbe63d` falling
+back to window 0), player-inventory slots `0..36` resolve from the event guarded by
+`inventory[container_slot] == click.clicked`. Non-inventory slots and armour/offhand (`36..41`)
+decline and count `item_stacked_on_other:clicked slot rules`.
 
-On the **client** (prediction) it can't: those reads are `Side: server`. The prediction counts
-and the client predicts vanilla until the server's answer corrects it. The smallest upstream
-addition is to make `menu_slot_holds` and `menu_slot_gives` (`host/menus.rs:105-116`) `Side: both`,
-answered on the predicting client from the local menu's `Slot` objects, as `menu_slot`
-(`:91`) already is.
+On the **client** (click prediction), upstream Sunrise #6835 (`e23685153a`) made
+`MenuRef::slot_holds` and `slot_gives` `Side: both` (with no signature change; `slot_backing`
+stays `Side: server`), answered from the local player's open menu (`with_client_menu`), including
+crafting tables, workstations, and creative tabs (where `click.slot` is mapped to `InventoryMenu`).
+The client arm (`JavaItemPart::client_click`) runs the jar's `overrideStackedOnOther` /
+`overrideOtherStackedOnMe` on the client resident jar (`LocalPlayer`, `ClientLevel` with
+`isClientSide() == true`, `getServer() == null`) when `click.container == 0`,
+`click.container_slot < 36`, `menu.kind` is `InventoryMenu` or `minecraft:*`, `slot_gives` is
+`Some(true)`, `slot_holds` is `Some(min(99, item max))`, and `inventory[container_slot] ==
+click.clicked`. Whenever the client cannot read the slot's rules (`container_menu`, `menu.kind`,
+`slot_gives`, or `slot_holds` answers `None`, including on pre-#6835 Sunrise such as `3d34bbe63d`
+or an unmodeled menu), the client counts `item_stacked_on_other:client prediction` and returns
+`Flow::Continue` (vanilla prediction until the authoritative server corrects it). Non-inventory
+slots, armour/offhand, non-vanilla menus, and rule-restricted slots decline and count
+`item_stacked_on_other:clicked slot rules`, matching the server; a clicked-stack mismatch refuses
+(`Flow::Cancel`, `handled: true`, `Keep`/`Keep`) and counts
+`item_stacked_on_other:clicked slot mismatch`.
+
+**Client click sounds (round-6 bug E):** Vanilla's `BundleItem` and Bundle API's `CustomBundleItem`
+play insert/remove sounds via `Entity.playSound(sound, 0.8f, 0.8f + level.getRandom().nextFloat() *
+0.4f)`, which on the server excludes the clicking player (`Player.playSound` passes `except = this`)
+and on the client calls `LocalPlayer.playSound` → `ClientLevel.playLocalSound` (drawing
+`ClientLevel.random.nextLong()` for the sound seed). Sunrise exposes neither a client
+`Level.getRandom()` lend (`LevelRef::with_random` is server-only) nor a seeded
+`ClientHost::play_local_sound` (`SoundPlay` carries no seed and draws from Sunrise's audio random
+on the next audio update). Consequently, client overrides that call `ClientLevel.getRandom()` or
+`LocalPlayer.playSound` still count honestly and fall back to `Flow::Continue` (leaving the
+authoritative server to settle the click, without marking a client failure or guessing a sound);
+deterministic client overrides (including left-clicks, non-rune rejections, and empty-pouch clicks)
+predict cleanly with zero counted calls. Fixing bug E requires two upstream Sunrise client APIs:
+lending `ClientLevel.random` on `ClientHost` and accepting an explicit `seed` in `SoundPlay`.

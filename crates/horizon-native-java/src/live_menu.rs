@@ -2391,6 +2391,20 @@ fn is_server_player(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<bool> 
     })
 }
 
+/// The running call's active player (server or client), checked against `player`.
+fn active_player(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<()> {
+    if *player == Value::Ref(None) {
+        return Err(npe());
+    }
+    with_active(rt, |active| {
+        if *player == active.player {
+            Ok(())
+        } else {
+            Err(counted())
+        }
+    })
+}
+
 /// The running call's server player, checked against `player`.
 fn server_player(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<()> {
     if *player == Value::Ref(None) {
@@ -2405,7 +2419,7 @@ fn server_player(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<()> {
 
 /// `player.getInventory()`.
 fn player_inventory(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<Value> {
-    server_player(rt, player)?;
+    active_player(rt, player)?;
     with_active(rt, |active| Ok(active.player_inventory.clone()))
 }
 
@@ -2413,7 +2427,7 @@ fn facts(rt: &mut Runtime<'_, impl Host>) -> R<MenuPlayerFacts> {
     with_active(rt, |active| active.facts.clone().ok_or_else(counted))
 }
 
-/// The classes a jar can name the server player's `tickCount` through: `Entity` declares the
+/// The classes a jar can name the player's `tickCount` through: `Entity` declares the
 /// field (`public int tickCount`, `server-26.3.jar`), and javac names the static type of the
 /// receiver expression, so a Mixin on `Player` reads `getfield Player.tickCount:I`.
 const TICK_COUNT_OWNERS: &[&str] = &[
@@ -2422,10 +2436,12 @@ const TICK_COUNT_OWNERS: &[&str] = &[
     "net/minecraft/world/entity/Avatar",
     "net/minecraft/world/entity/player/Player",
     SERVER_PLAYER,
+    "net/minecraft/client/player/AbstractClientPlayer",
+    "net/minecraft/client/player/LocalPlayer",
 ];
 
-/// A `getfield` on the server player of the running block use or live-menu call that the
-/// embedder's facts answer: `Entity.tickCount` ([`MenuPlayerFacts::tick_count`]). `None`
+/// A `getfield` on the active player of the running block use, item part, or live-menu call that
+/// the embedder's facts answer: `Entity.tickCount` ([`MenuPlayerFacts::tick_count`]). `None`
 /// leaves the read to the host's ordinary (counted) path.
 #[inline(never)]
 pub(crate) fn player_field(host: &StdHost, receiver: &Value, r: &MethodRef) -> Option<Value> {
@@ -2433,7 +2449,7 @@ pub(crate) fn player_field(host: &StdHost, receiver: &Value, r: &MethodRef) -> O
         return None;
     }
     let active = host.block_use.active_use.as_ref()?;
-    if active.side != BlockUseSide::Server || *receiver != active.player {
+    if *receiver != active.player {
         return None;
     }
     active.facts.as_ref()?.tick_count.map(Value::Int)
@@ -2441,7 +2457,7 @@ pub(crate) fn player_field(host: &StdHost, receiver: &Value, r: &MethodRef) -> O
 
 /// `Player.hasInfiniteMaterials()`: `abilities.instabuild`.
 fn has_infinite_materials(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<bool> {
-    server_player(rt, player)?;
+    active_player(rt, player)?;
     facts(rt)?.instabuild.ok_or_else(counted)
 }
 

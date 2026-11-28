@@ -1600,6 +1600,15 @@ fn active_level_call(
             crate::runtime::level_sound::server_facade_sound_call(host, &marker, r, args)
                 .unwrap_or_else(|| host.unknown_host_call(r))
         }
+        // Client-side `ClientLevel.getRandom()` / `playLocalSound()` / `playSound()`
+        // (`level_sound.rs`): answered when `ClientLevel.random` is seeded (or client sound seeds
+        // are deferred), counted otherwise.
+        _ if active.side == BlockUseSide::Client
+            && crate::runtime::level_sound::is_level_sound_method_name(&r.name) =>
+        {
+            crate::runtime::level_sound::standalone_client_sound_call(host, &active.level, r, args)
+                .unwrap_or_else(|| host.unknown_host_call(r))
+        }
         _ => host.unknown_host_call(r),
     }
 }

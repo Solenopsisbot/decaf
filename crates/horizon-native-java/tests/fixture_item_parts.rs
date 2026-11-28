@@ -1082,3 +1082,135 @@ fn a_use_result_survives_a_collection_in_its_own_store() {
         );
     });
 }
+
+/// Client-side item click prediction (`NativeJar::client_item_click_override`): runs on
+/// `ClientLevel` (`isClientSide() == true`, `getServer() == null`) and `LocalPlayer`
+/// (`client/player`), and routes `Player.playSound` through `LocalPlayer.playSound` ->
+/// `ClientLevel.playLocalSound` as a `SoundSide::Client` effect when `ClientLevel.random` is
+/// seeded, or counts honestly when `ClientLevel.random` is unseeded.
+#[test]
+fn client_item_click_override_runs_on_client_level_and_local_player() {
+    on_big_stack(|| {
+        let fixture = fixture();
+        let jar = &fixture.jar;
+        let mut host = StdHost::new()
+            .with_game_version("26.3")
+            .with_environment_type("CLIENT");
+        jar.execute("demo.Probe", None, "main", &mut host)
+            .expect("probe onInitialize");
+        let item = host
+            .registrations()
+            .iter()
+            .find(|entry| entry.registry == "minecraft:item" && entry.id == TALLY_ITEM)
+            .expect("registered")
+            .value
+            .clone();
+
+        // 1. With `ClientLevel.random` seeded, `overrideOtherStackedOnMe` mutates the tally
+        //    component, clears the cursor, and records a `SoundSide::Client` sound at the player's
+        //    position (`LocalPlayer.playSound` -> `ClientLevel.playLocalSound(..., false)`).
+        host.seed_client_level_random(0x5eed_c11e);
+        let tally_stack = jar
+            .build_item_stack(
+                &mut host,
+                ItemStackRequest {
+                    item_override: Some(item.clone()),
+                    item_id: TALLY_ITEM.to_owned(),
+                    count: 1,
+                    ..ItemStackRequest::default()
+                },
+            )
+            .expect("build tally stack");
+        let carried = host.make_item_stack_for_id("minecraft:stone", 4, false);
+        let mut inventory = vec![StdHost::empty_item_stack(); 36];
+        inventory[0] = tally_stack;
+        let outcome = jar
+            .client_item_click_override(
+                &mut host,
+                &player(None),
+                "minecraft:overworld",
+                &facts(&inventory),
+                &item,
+                OWNER,
+                &ItemClick {
+                    direction: ItemClickDirection::OtherStackedOnMe,
+                    inventory_slot: 0,
+                    carried,
+                    primary: false,
+                },
+                &ExecutionBudget::UNBOUNDED,
+            )
+            .expect("client click override");
+        assert!(outcome.report.exact(), "{:?}", outcome.report);
+        assert!(outcome.handled);
+        assert_eq!(
+            stack_line(jar, &mut host, &outcome.slot),
+            "1 demo:tally_item tally={ count=INT:3 last=STRING:\"minecraft:stone\" }"
+        );
+        assert_eq!(
+            stack_line(jar, &mut host, &outcome.carried),
+            "1 minecraft:stone tally=none"
+        );
+        let sounds = host.take_sound_records();
+        assert_eq!(sounds.len(), 1, "{sounds:?}");
+        let SoundRecord::Play(effect) = &sounds[0] else {
+            panic!("expected client play record, got {:?}", sounds[0]);
+        };
+        assert_eq!(
+            effect.side,
+            horizon_native_java::level_sound::SoundSide::Client
+        );
+        assert_eq!(effect.sound_id, "minecraft:item.bundle.insert");
+        assert_eq!(effect.except_player, None);
+
+        // 2. Without `ClientLevel.random` seeded (the Sunrise client bridge's state today, where
+        //    Sunrise does not lend `ClientLevel.random`), `LocalPlayer.playSound` cannot draw a
+        //    sound seed and counts honestly without recording a mis-seeded sound.
+        let mut unseeded = StdHost::new()
+            .with_game_version("26.3")
+            .with_environment_type("CLIENT");
+        jar.execute("demo.Probe", None, "main", &mut unseeded)
+            .expect("probe onInitialize");
+        let item_unseeded = unseeded
+            .registrations()
+            .iter()
+            .find(|entry| entry.registry == "minecraft:item" && entry.id == TALLY_ITEM)
+            .expect("registered")
+            .value
+            .clone();
+        let tally_unseeded = jar
+            .build_item_stack(
+                &mut unseeded,
+                ItemStackRequest {
+                    item_override: Some(item_unseeded.clone()),
+                    item_id: TALLY_ITEM.to_owned(),
+                    count: 1,
+                    ..ItemStackRequest::default()
+                },
+            )
+            .expect("build tally stack");
+        let carried_unseeded = unseeded.make_item_stack_for_id("minecraft:stone", 4, false);
+        let mut inventory_unseeded = vec![StdHost::empty_item_stack(); 36];
+        inventory_unseeded[0] = tally_unseeded;
+        let unseeded_outcome = jar
+            .client_item_click_override(
+                &mut unseeded,
+                &player(None),
+                "minecraft:overworld",
+                &facts(&inventory_unseeded),
+                &item_unseeded,
+                OWNER,
+                &ItemClick {
+                    direction: ItemClickDirection::OtherStackedOnMe,
+                    inventory_slot: 0,
+                    carried: carried_unseeded,
+                    primary: false,
+                },
+                &ExecutionBudget::UNBOUNDED,
+            )
+            .expect("unseeded client click override");
+        assert!(unseeded_outcome.report.failure.is_none());
+        assert!(!unseeded_outcome.report.exact());
+        assert!(unseeded.take_sound_records().is_empty());
+    });
+}

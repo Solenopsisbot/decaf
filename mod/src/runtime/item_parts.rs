@@ -762,51 +762,77 @@ fn encode_component<H: Host>(
 // Running the hooks
 // ---------------------------------------------------------------------------
 
-/// The roots, active server player and inventory one item-part call runs with.
-struct ServerCall {
+/// The roots, active player and inventory one item-part call runs with.
+struct ItemCall {
     level: Value,
     player: Value,
     inventory: Value,
 }
 
 impl NativeJar {
-    /// Install `player`'s server-side context (`block_use.rs`'s `ActiveBlockUse`) with an
+    /// Install `player`'s context (`block_use.rs`'s `ActiveBlockUse`) on `side` with an
     /// `Inventory` filled from `facts`, run `run`, and report its counted calls.
     #[allow(clippy::too_many_arguments)]
-    fn run_server_item_call<T: crate::runtime::client_item_parts::AnswerRoot>(
+    fn run_item_call<T: crate::runtime::client_item_parts::AnswerRoot>(
         &self,
         host: &mut StdHost,
+        side: BlockUseSide,
         player: &BlockUsePlayerData,
         dimension: &str,
         facts: &MenuPlayerFacts,
         extra_roots: &[Value],
         budget: &ExecutionBudget,
-        run: impl FnOnce(&mut Runtime<'_, StdHost>, &ServerCall) -> Result<T, NativeError>,
-    ) -> (Option<T>, ServerCall, Vec<LiveMenuEffect>, ItemCallReport) {
-        let level = game_object::server_value(format!("game/level/{dimension}"));
-        let player_value = block_use::server_player_value(player);
+        run: impl FnOnce(&mut Runtime<'_, StdHost>, &ItemCall) -> Result<T, NativeError>,
+    ) -> (Option<T>, ItemCall, Vec<LiveMenuEffect>, ItemCallReport) {
+        let (level, player_value) = match side {
+            BlockUseSide::Server => (
+                game_object::server_value(format!("game/level/{dimension}")),
+                block_use::server_player_value(player),
+            ),
+            BlockUseSide::Client => (
+                game_object::client_value(crate::runtime::client_surface::LEVEL.into()),
+                game_object::client_value(crate::runtime::client_surface::PLAYER.into()),
+            ),
+        };
         let inventory = menu_models::allocate_inventory(
             &mut host.menu_states,
             &mut host.next_menu_object,
             player_value.clone(),
         );
         crate::runtime::live_menu::fill_inventory(host, &inventory, facts);
-        // `Player.playSound` reads the player's position and level (`level_sound.rs`).
-        if let Some(marker) = game_object::handle_key(&player_value) {
-            host.level_sound.entity_facts.insert(
-                marker.to_owned(),
+        // `Player.playSound` / `LocalPlayer.playSound` read the player's position and level
+        // (`level_sound.rs`).
+        let previous_client_player = match side {
+            BlockUseSide::Server => {
+                if let Some(marker) = game_object::handle_key(&player_value) {
+                    host.level_sound.entity_facts.insert(
+                        marker.to_owned(),
+                        crate::runtime::level_sound::EntitySoundFacts {
+                            level: Some(dimension.to_owned()),
+                            position: facts.position,
+                            silent: None,
+                            sound_source: None,
+                            entity_id: player.entity_id,
+                            player_uuid: Some(player.uuid),
+                            is_player: true,
+                        },
+                    );
+                }
+                None
+            }
+            BlockUseSide::Client => host.level_sound.standalone_client_player.replace(
                 crate::runtime::level_sound::EntitySoundFacts {
                     level: Some(dimension.to_owned()),
                     position: facts.position,
                     silent: None,
-                    sound_source: None,
+                    sound_source: Some(crate::runtime::level_sound::SoundSource::Players),
                     entity_id: player.entity_id,
                     player_uuid: Some(player.uuid),
                     is_player: true,
                 },
-            );
-        }
-        let call = ServerCall {
+            ),
+        };
+        let call = ItemCall {
             level: level.clone(),
             player: player_value.clone(),
             inventory: inventory.clone(),
@@ -815,7 +841,7 @@ impl NativeJar {
             host.unknown_host_calls().into_iter().collect();
         let mark = host.call_log_mark();
         let previous = host.block_use.active_use.replace(ActiveBlockUse {
-            side: BlockUseSide::Server,
+            side,
             dimension: dimension.to_owned(),
             level: level.clone(),
             block: None,
@@ -843,6 +869,9 @@ impl NativeJar {
         });
         let finished = host.block_use.active_use.take();
         host.block_use.active_use = previous;
+        if side == BlockUseSide::Client {
+            host.level_sound.standalone_client_player = previous_client_player;
+        }
         host.rewind_call_log(mark);
         let (unknown_host_calls, unknown_host_call_count) =
             block_use::unknown_calls_since(host, &unknowns_before);
@@ -855,9 +884,9 @@ impl NativeJar {
         (out, call, effects, report)
     }
 
-    /// Run a jar item's own click override (`ItemClickDirection`) for a pickup click on a
-    /// plain player-inventory `Slot`: `item` is the carried stack's item (`CarriedOnOther`) or
-    /// the clicked slot stack's (`OtherStackedOnMe`), and `owner` the class
+    /// Run a jar item's own click override (`ItemClickDirection`) on the server for a pickup click
+    /// on a plain player-inventory `Slot`: `item` is the carried stack's item (`CarriedOnOther`)
+    /// or the clicked slot stack's (`OtherStackedOnMe`), and `owner` the class
     /// [`NativeJar::item_overrides`] found declaring that override.
     ///
     /// The embedder vouches for the slot: a vanilla `Slot` (not a subclass) whose
@@ -867,6 +896,64 @@ impl NativeJar {
     pub fn item_click_override(
         &self,
         host: &mut StdHost,
+        player: &BlockUsePlayerData,
+        dimension: &str,
+        facts: &MenuPlayerFacts,
+        item: &Value,
+        owner: &str,
+        click: &ItemClick,
+        budget: &ExecutionBudget,
+    ) -> Result<ItemClickOutcome, NativeError> {
+        self.item_click_override_on_side(
+            host,
+            BlockUseSide::Server,
+            player,
+            dimension,
+            facts,
+            item,
+            owner,
+            click,
+            budget,
+        )
+    }
+
+    /// Run a jar item's own click override (`ItemClickDirection`) on the client for a predicted
+    /// pickup click (`MultiPlayerGameMode.handleContainerInput` →
+    /// `AbstractContainerMenu.tryItemClickBehaviourOverride`) on a plain player-inventory `Slot`.
+    ///
+    /// Identical to [`Self::item_click_override`], except the player is `LocalPlayer`
+    /// (`client/player`) and `player.level()` is `ClientLevel` (`client/level`,
+    /// `isClientSide() == true`, `getServer() == null`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn client_item_click_override(
+        &self,
+        host: &mut StdHost,
+        player: &BlockUsePlayerData,
+        dimension: &str,
+        facts: &MenuPlayerFacts,
+        item: &Value,
+        owner: &str,
+        click: &ItemClick,
+        budget: &ExecutionBudget,
+    ) -> Result<ItemClickOutcome, NativeError> {
+        self.item_click_override_on_side(
+            host,
+            BlockUseSide::Client,
+            player,
+            dimension,
+            facts,
+            item,
+            owner,
+            click,
+            budget,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn item_click_override_on_side(
+        &self,
+        host: &mut StdHost,
+        side: BlockUseSide,
         player: &BlockUsePlayerData,
         dimension: &str,
         facts: &MenuPlayerFacts,
@@ -906,8 +993,9 @@ impl NativeJar {
             slot_stack.clone(),
             access.clone(),
         ];
-        let (handled, call, effects, report) = self.run_server_item_call(
+        let (handled, call, effects, report) = self.run_item_call(
             host,
+            side,
             player,
             dimension,
             facts,
@@ -1012,8 +1100,9 @@ impl NativeJar {
         let hand_index = usize::from(request.hand == "OFF_HAND");
         let counted_at_start = host.unknown_host_call_count();
         let mut counted_draw_stop = None;
-        let (raw, call, effects, report) = self.run_server_item_call(
+        let (raw, call, effects, report) = self.run_item_call(
             host,
+            BlockUseSide::Server,
             player,
             dimension,
             facts,
@@ -1330,7 +1419,7 @@ pub(crate) fn invoke_helper<H: Host>(
         }
         return Ok(None);
     }
-    if key.starts_with("game/player/") {
+    if key.starts_with("game/player/") || key == crate::runtime::client_surface::PLAYER {
         return active_player_call(rt, r, receiver, args);
     }
     Ok(None)
@@ -1482,8 +1571,9 @@ fn item_entity_call<H: Host>(
     }))
 }
 
-/// The running call's server player: `playSound` (`level_sound.rs`), `drop` and `awardStat`
-/// (recorded as [`LiveMenuEffect`]s). Anything else is left to `block_use.rs`.
+/// The running call's player: on the server `playSound` (`level_sound.rs`), `drop` and `awardStat`
+/// (recorded as [`LiveMenuEffect`]s); on the client `LocalPlayer.playSound` (`level_sound.rs`) and
+/// `Player.awardStat` (26.3 no-op). Anything else is left to `block_use.rs`.
 fn active_player_call<H: Host>(
     rt: &mut Runtime<'_, H>,
     r: &MethodRef,
@@ -1496,8 +1586,23 @@ fn active_player_call<H: Host>(
     let Some(active) = host.block_use.active_use.as_ref() else {
         return Ok(None);
     };
-    if active.player != *receiver || active.side != BlockUseSide::Server {
+    if active.player != *receiver {
         return Ok(None);
+    }
+    if active.side == BlockUseSide::Client {
+        return match (r.name.as_str(), r.descriptor.as_str()) {
+            ("playSound", _) | ("getSoundSource", _) | ("isSilent", _) => {
+                match crate::runtime::level_sound::standalone_client_sound_call(host, receiver, r, args) {
+                    Some(result) => result.map(Some),
+                    None => host.unknown_host_call(r).map(Some),
+                }
+            }
+            // `LocalPlayer` inherits `Player.awardStat(Stat, int)` which is an empty `return` in
+            // MC 26.3 (`javap -c net.minecraft.world.entity.player.Player`).
+            ("awardStat", "(Lnet/minecraft/stats/Stat;)V")
+            | ("awardStat", "(Lnet/minecraft/stats/Stat;I)V") => Ok(Some(Value::Void)),
+            _ => Ok(None),
+        };
     }
     let marker = game_object::handle_key(receiver)
         .unwrap_or_default()
