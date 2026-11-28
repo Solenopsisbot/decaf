@@ -48854,6 +48854,59 @@ modId="minecraft"
         }
     }
 
+    /// The same loop under a deterministic budget stops once it passes its instruction
+    /// limit, whatever the machine's load: the wall cap is only a guard against a broken
+    /// interpreter. (The wall-clock test above may stop before the loop's first instruction
+    /// on a loaded machine, so only this one pins the instruction count, #531.)
+    #[test]
+    fn a_jar_that_never_returns_stops_at_its_instruction_budget() {
+        // `static void spin() { while (true) {} }`
+        let class = ClassFile {
+            name: "demo/Spin".into(),
+            super_name: "java/lang/Object".into(),
+            pool: vec![Cp::Empty],
+            bootstrap_methods: Vec::new(),
+            fields: Vec::new(),
+            methods: vec![Method {
+                name: "spin".into(),
+                descriptor: "()V".into(),
+                access: 9,
+                code: Some(vec![0xa7, 0x00, 0x00]),
+                max_locals: 0,
+                max_stack: 0,
+
+                annotations: Vec::new(),
+            }],
+
+            annotations: Vec::new(),
+            raw: Vec::new(),
+            meta: ClassParsedMeta::default(),
+        };
+        let jar = NativeJar::from_classes([class]);
+        let instruction_budget = 8;
+        let wall_cap = std::time::Duration::from_secs(60);
+        let budget = ExecutionBudget::deterministic(instruction_budget, wall_cap);
+        let error = jar
+            .execute_with_budget("demo.Spin", Some("spin"), "main", &mut NullHost, &budget)
+            .expect_err("a loop past its budget must fail");
+        match error {
+            NativeError::ExecutionBudgetExceeded {
+                class,
+                method,
+                budget,
+                instructions,
+                instruction_limit,
+            } => {
+                assert_eq!(class, "demo/Spin");
+                assert_eq!(method, "spin");
+                assert_eq!(budget, wall_cap);
+                assert!(instructions > instruction_budget);
+                assert_eq!(instruction_limit, Some(instruction_budget));
+            }
+            other => panic!("expected the execution budget, got {other:?}"),
+        }
+    }
+
     #[test]
     fn neoforge_marker_is_discoverable_without_fml() {
         let class = ClassFile {
