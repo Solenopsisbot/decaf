@@ -38,6 +38,31 @@ jobs:
         run: cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Rust tests
         run: cargo +stable test --locked
+      - name: Real-library fixtures
+        # The fixtures that run against a real library jar (#593). Without their jar they are
+        # `#[ignore]`d (and Gson's falls back to signature stubs), so they never pass silently;
+        # this step gives them the exact public releases and runs them. Guava and Gson are
+        # byte-identical to the copies Minecraft 26.3 ships; every jar is checked by SHA-256.
+        env:
+          GUAVA_JAR: ${{ runner.temp }}/jars/guava-33.6.0-jre.jar
+          FABRIC_LOADER_JAR: ${{ runner.temp }}/jars/fabric-loader-0.19.5.jar
+          HORIZON_GSON_JAR: ${{ runner.temp }}/jars/gson-2.14.0.jar
+        run: |
+          mkdir -p "$RUNNER_TEMP/jars"
+          cd "$RUNNER_TEMP/jars"
+          curl -fsSLO https://repo1.maven.org/maven2/com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar
+          curl -fsSLO https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.19.5/fabric-loader-0.19.5.jar
+          curl -fsSLO https://repo1.maven.org/maven2/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar
+          sha256sum -c - <<'SUMS'
+          dc573e1fca4fd5454f4a5fd3d7da2df03002876a4175bafc14a95980dd7713b3  guava-33.6.0-jre.jar
+          93044e4dd46de5d8136701292f05e868da096d2c9fddb4793e4fdbcc63efc695  fabric-loader-0.19.5.jar
+          2cbd119bf1961c28788310963dc80ba65f58cdeec1dd139c8bdb1240faa2c36f  gson-2.14.0.jar
+          SUMS
+          cd "$GITHUB_WORKSPACE"
+          cargo +stable test --locked -p horizon-native-java \
+            --test fixture_jdk_calls --test fixture_guava_multimap \
+            --test fixture_host_fabric_runtime --test fixture_gson_to_json_tree \
+            -- --include-ignored
       - name: Python tests
         # The fixture tests look for the debug binaries the step above built.
         run: python3 -m unittest discover -s tests

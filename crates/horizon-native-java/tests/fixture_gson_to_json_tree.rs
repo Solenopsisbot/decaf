@@ -159,12 +159,7 @@ fn gson_jar() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("HORIZON_GSON_JAR").map(PathBuf::from) {
         return path.is_file().then_some(path);
     }
-    [
-        PathBuf::from("/home/infer/ava/mc-local/minecraft/26.3/libraries/client/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar"),
-        PathBuf::from(".local/minecraft/26.3/libraries/client/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
+    None
 }
 fn files_under(root: &Path) -> Vec<PathBuf> {
     fs::read_dir(root)

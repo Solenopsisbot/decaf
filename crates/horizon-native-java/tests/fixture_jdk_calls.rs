@@ -2,31 +2,19 @@
 mod javac_fixture;
 
 use javac_fixture::Fixture;
-use std::path::PathBuf;
 
 const PROBE: &str = include_str!("fixtures/jdk_calls/demo/Probe.java");
 const LIB: &str = include_str!("fixtures/jdk_calls/lib/Calls.java");
 const ORACLE: &str = include_str!("fixtures/jdk_calls/java25.txt");
 
-fn guava_jar() -> Option<PathBuf> {
-    std::env::var_os("GUAVA_26_JAR")
-        .or_else(|| std::env::var_os("GUAVA_JAR"))
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| {
-            let path = PathBuf::from(
-                "/home/solenopsisbot/coding/hj-scratch/mc263-server/META-INF/libraries/com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar",
-            );
-            path.is_file().then_some(path)
-        })
+fn guava_jar() -> std::path::PathBuf {
+    javac_fixture::required_real_jar(&["GUAVA_26_JAR", "GUAVA_JAR"])
 }
 
 #[test]
+#[ignore = "requires the real Guava jar in GUAVA_26_JAR or GUAVA_JAR"]
 fn jdk_and_guava_calls_match_java25() {
-    let Some(guava) = guava_jar() else {
-        eprintln!("Guava is unavailable; fixture skipped");
-        return;
-    };
+    let guava = guava_jar();
     let fixture = Fixture::build_with_lib_classpath(
         "jdk-calls",
         &[("demo/Probe.java", PROBE), ("lib/Calls.java", LIB)],
@@ -65,11 +53,9 @@ fn jdk_and_guava_calls_match_java25() {
 }
 
 #[test]
+#[ignore = "requires the real Guava jar in GUAVA_26_JAR or GUAVA_JAR"]
 fn unknown_jdk_enum_classes_are_counted() {
-    let Some(guava) = guava_jar() else {
-        eprintln!("Guava is unavailable; fixture skipped");
-        return;
-    };
+    let guava = guava_jar();
     let fixture = Fixture::build_with_lib_classpath(
         "jdk-calls-outside-enum",
         &[("demo/Probe.java", PROBE), ("lib/Calls.java", LIB)],

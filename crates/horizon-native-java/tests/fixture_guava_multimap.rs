@@ -6,29 +6,18 @@
 mod javac_fixture;
 
 use javac_fixture::Fixture;
-use std::path::PathBuf;
 
 const AS_MAP_ORACLE: &str = include_str!("fixtures/guava_multimap/java25.txt");
 const PROBE: &str = include_str!("fixtures/guava_multimap/Probe.java");
 
-fn guava_jar() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(path) = std::env::var("GUAVA_26_JAR").or_else(|_| std::env::var("GUAVA_JAR")) {
-        candidates.push(PathBuf::from(path));
-    }
-    candidates.extend([
-        PathBuf::from("/Users/sparks/ava/scratch/game-pure-values/mc/libraries/server/com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar"),
-        PathBuf::from("/home/solenopsisbot/ava/hj-tools/guava-33.6.0-jre.jar"),
-    ]);
-    candidates.into_iter().find(|path| path.is_file())
+fn guava_jar() -> std::path::PathBuf {
+    javac_fixture::required_real_jar(&["GUAVA_26_JAR", "GUAVA_JAR"])
 }
 
 #[test]
+#[ignore = "requires the real Guava jar in GUAVA_26_JAR or GUAVA_JAR"]
 fn real_guava_multimaps_match_java25() {
-    let Some(guava) = guava_jar() else {
-        eprintln!("GUAVA_JAR is unavailable; real-Guava fixture is arcweld-only");
-        return;
-    };
+    let guava = guava_jar();
     let fixture =
         Fixture::build_with_classpath("guava-multimap", &[("demo/Probe.java", PROBE)], &guava);
     let mut host = fixture.jar.seed_host(horizon_native_java::StdHost::new());
@@ -248,11 +237,9 @@ fn real_guava_multimaps_match_java25() {
 /// second one next. Java 25 + Guava 33.6.0 print `1|true|2|1` for every kind
 /// (`ArrayList$Itr.remove` sets `cursor = lastRet`; hash iterators advance).
 #[test]
+#[ignore = "requires the real Guava jar in GUAVA_26_JAR or GUAVA_JAR"]
 fn wrapped_iterator_remove_keeps_the_next_value() {
-    let Some(guava) = guava_jar() else {
-        eprintln!("GUAVA_JAR is unavailable; real-Guava fixture is arcweld-only");
-        return;
-    };
+    let guava = guava_jar();
     let fixture = Fixture::build_with_classpath(
         "guava-multimap-remove",
         &[("demo/Probe.java", PROBE)],
@@ -269,11 +256,9 @@ fn wrapped_iterator_remove_keeps_the_next_value() {
 /// Java 25 + Guava 33.6.0: remove-all `123|NSEE|0|false`, remove-last
 /// `false|NSEE|1`, for every kind.
 #[test]
+#[ignore = "requires the real Guava jar in GUAVA_26_JAR or GUAVA_JAR"]
 fn wrapped_iterator_remove_walks_to_exhaustion() {
-    let Some(guava) = guava_jar() else {
-        eprintln!("GUAVA_JAR is unavailable; real-Guava fixture is arcweld-only");
-        return;
-    };
+    let guava = guava_jar();
     let fixture = Fixture::build_with_classpath(
         "guava-multimap-exhaust",
         &[("demo/Probe.java", PROBE)],
