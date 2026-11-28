@@ -33,6 +33,27 @@ pub struct Fixture {
     pub lib: Option<NativeJar>,
 }
 
+/// Resolve a corpus jar from the environment and fail loudly when it is not
+/// available. Real-library tests use this instead of machine-specific paths.
+pub fn required_real_jar(variables: &[&str]) -> PathBuf {
+    let (variable, value) = variables
+        .iter()
+        .find_map(|variable| std::env::var_os(variable).map(|value| (*variable, value)))
+        .unwrap_or_else(|| {
+            panic!(
+                "set one of {} to the real library jar",
+                variables.join(", ")
+            )
+        });
+    let path = PathBuf::from(value);
+    assert!(
+        path.is_file(),
+        "{variable} does not point to a readable jar: {}",
+        path.display()
+    );
+    path
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);

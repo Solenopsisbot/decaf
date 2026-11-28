@@ -312,15 +312,9 @@ fn a_jar_origin_paths_are_the_cached_singleton_list() {
 }
 
 #[test]
+#[ignore = "requires the real Fabric Loader jar in FABRIC_LOADER_JAR"]
 fn real_loader_api_fixture_preserves_all_dependency_kinds() {
-    let jar = [
-        "/Users/sparks/ava/scratch/census-dependency-closures/oracle/fabric-loader-0.19.5.jar",
-        "/Users/sparks/ava/scratch/lib-balm-enum/fabric-loader-0.19.5.jar",
-    ]
-    .iter()
-    .map(std::path::Path::new)
-    .find(|p| p.exists());
-    let Some(jar) = jar else { return };
+    let jar = javac_fixture::required_real_jar(&["FABRIC_LOADER_JAR"]);
     let containers = sources()
         .into_iter()
         .find(|(name, _)| name == "demo/Containers.java")
@@ -328,7 +322,7 @@ fn real_loader_api_fixture_preserves_all_dependency_kinds() {
     let fixture = javac_fixture::Fixture::build_with_real_classpath(
         "real-loader-api",
         &[(containers.0.as_str(), containers.1.as_str())],
-        jar,
+        &jar,
         r#"{"id":"probe-fixture","version":"1.0","schemaVersion":1,"depends":{"a":">=1"},"recommends":{"b":">=1"},"suggests":{"c":">=1"},"conflicts":{"d":">=1"},"breaks":{"e":">=1"}}"#,
     );
     let mut host = fixture
@@ -349,15 +343,9 @@ fn real_loader_api_fixture_preserves_all_dependency_kinds() {
 }
 
 #[test]
+#[ignore = "requires the real Fabric Loader jar in FABRIC_LOADER_JAR"]
 fn real_loader_dependency_version_accessors_are_exact_or_counted() {
-    let jar = [
-        "/Users/sparks/ava/scratch/census-dependency-closures/oracle/fabric-loader-0.19.5.jar",
-        "/Users/sparks/ava/scratch/lib-balm-enum/fabric-loader-0.19.5.jar",
-    ]
-    .iter()
-    .map(std::path::Path::new)
-    .find(|p| p.exists());
-    let Some(jar) = jar else { return };
+    let jar = javac_fixture::required_real_jar(&["FABRIC_LOADER_JAR"]);
     let containers = sources()
         .into_iter()
         .find(|(name, _)| name == "demo/Containers.java")
@@ -365,7 +353,7 @@ fn real_loader_dependency_version_accessors_are_exact_or_counted() {
     let fixture = javac_fixture::Fixture::build_with_real_classpath(
         "real-loader-dependency-accessors",
         &[(containers.0.as_str(), containers.1.as_str())],
-        jar,
+        &jar,
         r#"{"id":"probe-fixture","version":"1.0","schemaVersion":1,"depends":{"a":">=1"},"recommends":{"b":">=1"},"suggests":{"c":">=1"},"conflicts":{"d":">=1"},"breaks":{"e":">=1"}}"#,
     );
     let mut host = fixture
@@ -595,11 +583,9 @@ fn a_string_cast_to_a_singleton_type_is_never_the_object() {
 }
 
 #[test]
+#[ignore = "requires the real Fabric Loader jar in FABRIC_LOADER_JAR"]
 fn real_loader_v1_metadata_contract() {
-    let Ok(loader_jar) = std::env::var("FABRIC_LOADER_JAR") else {
-        eprintln!("FABRIC_LOADER_JAR is unavailable; real-loader fixture is arcweld-only");
-        return;
-    };
+    let loader_jar = javac_fixture::required_real_jar(&["FABRIC_LOADER_JAR"]);
     let source = include_str!("fixtures/fabric_runtime/demo/RealMetadata.java");
     let fixture = javac_fixture::Fixture::build_with_real_classpath(
         "real-loader-v1-metadata",
