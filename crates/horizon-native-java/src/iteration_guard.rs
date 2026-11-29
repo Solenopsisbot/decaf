@@ -396,14 +396,36 @@ impl<H: Host> Runtime<'_, H> {
             ("removeIf", "(Ljava/util/function/Predicate;)Z") => {
                 if self.is_copy_on_write_list(receiver) {
                     let callback = args.first().cloned().unwrap_or(Value::Ref(None));
-                    return self.array_list_remove_if(receiver, &callback).map(Some);
+                    return self
+                        .array_list_remove_if(receiver, &callback, true)
+                        .map(Some);
                 }
                 let Some((source, how)) = self.fail_fast_source(receiver) else {
                     return Ok(None);
                 };
                 let callback = args.first().cloned().unwrap_or(Value::Ref(None));
+                // `LinkedList`, `Vector`, and `Stack` sub-lists use
+                // `AbstractList$SubList` / `RandomAccessSubList`, which inherit
+                // `Collection.removeIf` (one-pass iterator removal) rather than
+                // `ArrayList$SubList.removeIf` (two-pass live `elementData`
+                // compaction).
+                let abstract_sub_list = expect_ref(&source).is_some_and(|marker| {
+                    self.host.sub_list_link(marker).is_some()
+                        && matches!(
+                            self.host_collection_class(&crate::jar_object::stored_value(
+                                &self.mod_count_root(marker),
+                            ))
+                            .as_deref(),
+                            Some("java/util/LinkedList" | "java/util/Vector" | "java/util/Stack")
+                        )
+                });
+                if abstract_sub_list {
+                    return self.iterator_remove_if(&source, &callback).map(Some);
+                }
                 match how {
-                    FailFast::ArrayList => self.array_list_remove_if(&source, &callback).map(Some),
+                    FailFast::ArrayList => self
+                        .array_list_remove_if(&source, &callback, false)
+                        .map(Some),
                     FailFast::Cursor
                         if self.host_collection_class(&source).as_deref()
                             == Some("java/util/LinkedList") =>
@@ -487,12 +509,17 @@ impl<H: Host> Runtime<'_, H> {
         self.host.unknown_operand_call(&counted).map(|_| ())
     }
 
-    /// `ArrayList.removeIf` (and `Vector`'s `bulkRemove`), as JDK 25 runs
-    /// them.
+    /// `ArrayList.removeIf` / `ArrayList$SubList.removeIf` / `Vector.bulkRemove`
+    /// (`snapshot = false`: reads and compacts live `elementData`, so a
+    /// non-structural `set` made inside the predicate is seen by later steps
+    /// and survives compaction), and `CopyOnWriteArrayList.bulkRemove` /
+    /// `COWSubList.removeIf` (`snapshot = true`: tests against the initial
+    /// array snapshot and throws CME if `getArray()` moved).
     fn array_list_remove_if(
         &mut self,
         source: &Value,
         predicate: &Value,
+        snapshot: bool,
     ) -> Result<Value, NativeError> {
         if *predicate == Value::Ref(None) {
             return Err(NativeError::UncaughtException {
@@ -505,20 +532,38 @@ impl<H: Host> Runtime<'_, H> {
         let root = self.mod_count_root(&marker);
         let expected = self.mod_stamp(&root);
         let structure = self.structure_of(source, FailFast::ArrayList)?;
-        // `es = elementData` and `end = size` are read once.
-        let es = self.collection_elements(source)?;
-        let end = es.len();
+        // `end = size` is read once; for live array lists, `es[i]` reads the
+        // live backing array so non-structural `set` writes during the
+        // predicate are visible and preserved.
+        let initial = self.collection_elements(source)?;
+        let end = initial.len();
         let mut doomed = vec![false; end];
         let mut first = end;
-        for (index, element) in es.iter().enumerate() {
-            if self.predicate_holds(predicate, element)? {
+        for index in 0..end {
+            let element = if snapshot || self.mod_stamp(&root) != expected {
+                initial[index].clone()
+            } else {
+                self.collection_elements(source)?
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| initial[index].clone())
+            };
+            if self.predicate_holds(predicate, &element)? {
                 doomed[index] = true;
                 first = index;
                 break;
             }
         }
         for index in first.saturating_add(1)..end {
-            if self.predicate_holds(predicate, &es[index])? {
+            let element = if snapshot || self.mod_stamp(&root) != expected {
+                initial[index].clone()
+            } else {
+                self.collection_elements(source)?
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| initial[index].clone())
+            };
+            if self.predicate_holds(predicate, &element)? {
                 doomed[index] = true;
             }
         }
@@ -537,7 +582,14 @@ impl<H: Host> Runtime<'_, H> {
         if first >= end {
             return Ok(Value::Int(0));
         }
-        let kept: Vec<Value> = es
+        // Re-read live elements for non-snapshot lists so any non-structural
+        // `set` made by the predicate survives compaction.
+        let final_elements = if snapshot {
+            initial
+        } else {
+            self.collection_elements(source)?
+        };
+        let kept: Vec<Value> = final_elements
             .into_iter()
             .zip(doomed)
             .filter(|(_, doomed)| !doomed)

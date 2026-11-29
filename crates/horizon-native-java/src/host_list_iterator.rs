@@ -199,16 +199,6 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `checkForComodification()`.
     fn list_iterator_check(&mut self, it: &ListIter, r: &MethodRef) -> Result<(), NativeError> {
-        // A host iterator over a copied sub-list writes the copy back through
-        // its parent before its structural counter is refreshed. Accept that
-        // own write's new root stamp; an unrelated stale view is still caught
-        // by the sub-list's regular checks.
-        if let Some(marker) = crate::expect_ref(&it.source)
-            && self.host.sub_list_link(marker).is_some()
-            && self.host.mod_stamp(marker) != it.expected
-        {
-            return Ok(());
-        }
         self.check_mod_count(r, &it.source, it.expected).map(drop)
     }
 

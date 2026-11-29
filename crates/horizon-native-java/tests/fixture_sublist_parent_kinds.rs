@@ -150,3 +150,146 @@ fn sublist_view_classes_and_cow_edges_match_java25() {
         host.unknown_host_calls()
     );
 }
+
+/// Callback-taking members (`forEach`, `removeIf`, `stream`, `iterator().forEachRemaining`,
+/// `listIterator().forEachRemaining`) on linked sub-lists when the callback mutates the
+/// parent or view, plus explicitly counted callback surfaces (`replaceAll`, `sort`,
+/// `spliterator`, and COW same-value string `set`).
+#[test]
+fn sublist_callbacks_match_java25() {
+    let fixture = javac_fixture::Fixture::build(
+        "sublist-parent-kinds-callbacks",
+        &[(
+            "demo/CallbackProbe.java",
+            include_str!("fixtures/sublist_parent_kinds/demo/CallbackProbe.java"),
+        )],
+    );
+
+    // 1. Direct reproducers from review round 1 (`sol`, `asList`, `arrayListRemoveIf`).
+    for (method, expected) in include_str!("fixtures/sublist_parent_kinds/java25_callbacks_sol.txt")
+        .lines()
+        .filter_map(|line| line.split_once('='))
+    {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let got = fixture.jar.invoke_method_with_args(
+            "demo/CallbackProbe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        let actual = match got {
+            Ok(Value::Ref(Some(text))) => text,
+            other => format!("ERR:{other:?}"),
+        };
+        assert_eq!(actual, expected, "CallbackProbe.{method}");
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "CallbackProbe.{method} counted: {:?}",
+            host.unknown_host_calls()
+        );
+    }
+
+    // 2. 9 parent kinds x 10 callback ops (90 cases): every case must be exact with 0 counted calls.
+    let mut matrix_exact = 0usize;
+    let mut matrix_silent = Vec::new();
+    let mut matrix_counted = Vec::new();
+    for (id, expected) in include_str!("fixtures/sublist_parent_kinds/java25_callbacks_matrix.txt")
+        .lines()
+        .filter_map(|line| {
+            line.split_once('=')
+                .map(|(id, expected)| (id.parse::<i32>().unwrap(), expected))
+        })
+    {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let got = fixture.jar.invoke_method_with_args(
+            "demo/CallbackProbe",
+            "callbackMatrix",
+            "(I)Ljava/lang/String;",
+            None,
+            &[Value::Int(id)],
+            &mut host,
+        );
+        let actual = match got {
+            Ok(Value::Ref(Some(text))) => text,
+            other => format!("ERR:{other:?}"),
+        };
+        let unknowns = host.unknown_host_calls();
+        if !unknowns.is_empty() {
+            matrix_counted.push((id, unknowns));
+        } else if actual != expected {
+            matrix_silent.push((id, expected.to_owned(), actual));
+        } else {
+            matrix_exact += 1;
+        }
+    }
+    assert!(
+        matrix_silent.is_empty(),
+        "callback matrix silent mismatches ({}): {matrix_silent:#?}",
+        matrix_silent.len()
+    );
+    assert!(
+        matrix_counted.is_empty(),
+        "callback matrix unexpected counted cases ({}): {matrix_counted:#?}",
+        matrix_counted.len()
+    );
+    assert_eq!(matrix_exact, 90);
+
+    // 3. Stream, iterator/listIterator forEachRemaining, removeIf view-set / throw, and COW same-value set.
+    let mut extra_exact = 0usize;
+    for (id, expected) in include_str!("fixtures/sublist_parent_kinds/java25_callbacks_extra.txt")
+        .lines()
+        .filter_map(|line| {
+            line.split_once('=')
+                .map(|(id, expected)| (id.parse::<i32>().unwrap(), expected))
+        })
+    {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let got = fixture.jar.invoke_method_with_args(
+            "demo/CallbackProbe",
+            "callbackExtra",
+            "(I)Ljava/lang/String;",
+            None,
+            &[Value::Int(id)],
+            &mut host,
+        );
+        let actual = match got {
+            Ok(Value::Ref(Some(text))) => text,
+            other => format!("ERR:{other:?}"),
+        };
+        assert_eq!(actual, expected, "callbackExtra({id})");
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "callbackExtra({id}) counted: {:?}",
+            host.unknown_host_calls()
+        );
+        extra_exact += 1;
+    }
+    assert_eq!(extra_exact, 18);
+
+    // 4. Explicitly counted callback surfaces on linked sub-lists:
+    //    - 0, 1, 2: `List.replaceAll` on ArrayList/Vector/COW sub-lists (bulk mutation counted,
+    //      marks root contents unknown so subsequent `p.get(0)` and `v.get(0)` also count).
+    //    - 3, 4, 5: `List.sort(Comparator)` on ArrayList/Vector/COW sub-lists (likewise).
+    //    - 6, 7: `List.spliterator()` on ArrayList/COW sub-lists (unmodelled direct spliterator).
+    //    - 8: `COW.set(0, "a")` with same plain string value followed by `v.get(0)` (plain string
+    //      reference identity is not tracked, so whether `set` cloned the backing array is uncertain).
+    for id in 0..=8 {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let _ = fixture.jar.invoke_method_with_args(
+            "demo/CallbackProbe",
+            "callbackCounted",
+            "(I)Ljava/lang/String;",
+            None,
+            &[Value::Int(id)],
+            &mut host,
+        );
+        assert!(
+            host.unknown_host_call_count() > 0,
+            "callbackCounted({id}) must count at least one call"
+        );
+    }
+}

@@ -43,11 +43,13 @@
 
 use super::*;
 
-/// A collection's `modCount`, and how many of its bumps were guesses.
+/// A collection's `modCount`, how many of its bumps were guesses, and whether
+/// an unmodelled bulk mutation through a sub-list left its contents unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModStamp {
     count: u64,
     uncertain: u64,
+    contents_unknown: bool,
 }
 
 /// How a `modCount` check ends.
@@ -68,6 +70,7 @@ impl ModStamp {
     pub(crate) const UNKEPT: ModStamp = ModStamp {
         count: u64::MAX,
         uncertain: u64::MAX,
+        contents_unknown: false,
     };
 
     /// The check of `expected` against this (live) stamp.
@@ -82,7 +85,9 @@ impl ModStamp {
             // At least one definite bump happened since `expected`: even if an
             // uncertain call also ran, the counter/array definitely moved.
             ModVerdict::Changed
-        } else if self.uncertain != expected.uncertain {
+        } else if self.uncertain != expected.uncertain
+            || self.contents_unknown != expected.contents_unknown
+        {
             ModVerdict::Unknown
         } else {
             ModVerdict::Changed
@@ -96,18 +101,46 @@ impl ModStamp {
         ModStamp {
             count: self.count + 1,
             uncertain: self.uncertain + u64::from(uncertain),
+            contents_unknown: self.contents_unknown,
+        }
+    }
+
+    pub(crate) fn bumped_unknown_contents(self) -> Self {
+        if self == Self::UNKEPT {
+            return self;
+        }
+        ModStamp {
+            count: self.count + 1,
+            uncertain: self.uncertain + 1,
+            contents_unknown: true,
         }
     }
 
     pub(crate) fn encode(self) -> String {
-        format!("{},{}", self.count, self.uncertain)
+        if self.contents_unknown {
+            format!("{},{},1", self.count, self.uncertain)
+        } else {
+            format!("{},{}", self.count, self.uncertain)
+        }
     }
 
     pub(crate) fn decode(text: &str) -> Option<Self> {
-        let (count, uncertain) = text.split_once(',')?;
+        let mut parts = text.split(',');
+        let count = parts.next()?.parse().ok()?;
+        let uncertain = parts.next()?.parse().ok()?;
+        let contents_unknown = match parts.next() {
+            None => false,
+            Some("1") => true,
+            Some("0") => false,
+            Some(_) => return None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
         Some(Self {
-            count: count.parse().ok()?,
-            uncertain: uncertain.parse().ok()?,
+            count,
+            uncertain,
+            contents_unknown,
         })
     }
 }
@@ -179,6 +212,30 @@ fn is_collection_read(r: &MethodRef) -> bool {
             | "lastIndexOf"
             | "isEmpty"
             | "toArray"
+    )
+}
+
+/// Sub-list members that mutate the view's own row and therefore need to write
+/// back into the parent in [`Runtime::mod_count_after`]. Non-mutating members
+/// (such as `forEach`, `equals`, `contains`, `iterator`, `stream`, `subList`)
+/// must never write the view's copy back into the parent, or a callback inside
+/// them that mutated the parent would be clobbered and a stale COW view would
+/// be silently resynchronised.
+fn is_sub_list_mutator(name: &str) -> bool {
+    matches!(
+        name,
+        "add"
+            | "addAll"
+            | "addFirst"
+            | "addLast"
+            | "set"
+            | "remove"
+            | "removeAll"
+            | "retainAll"
+            | "removeFirst"
+            | "removeLast"
+            | "removeIf"
+            | "clear"
     )
 }
 
@@ -286,7 +343,9 @@ fn sub_list_rule(root_class: &str, name: &str) -> Option<ModRule> {
         return Some(match name {
             // `COWSubList.clear` calls `CopyOnWriteArrayList.removeRange`,
             // which always allocates a fresh array even when `size == 0`.
-            "clear" | "add" | "addFirst" | "addLast" | "sort" | "replaceAll" => ModRule::Always,
+            // `sort` and `replaceAll` on sub-lists are counted via
+            // `invoke_sub_list_bulk_mutation` (which marks them unknown).
+            "clear" | "add" | "addFirst" | "addLast" => ModRule::Always,
             _ => ModRule::Resized,
         });
     }
@@ -366,10 +425,12 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     pub(crate) fn mark_sub_list_unknown(&mut self, marker: &str) {
-        self.bump_mod_count(marker, true);
+        let stamp = self.host.mod_stamp(marker).bumped_unknown_contents();
+        self.host.store_mod_stamp(marker, stamp);
         let root = self.mod_count_root(marker);
         if root != marker {
-            self.bump_mod_count(&root, true);
+            let root_stamp = self.host.mod_stamp(&root).bumped_unknown_contents();
+            self.host.store_mod_stamp(&root, root_stamp);
         }
     }
 
@@ -533,7 +594,7 @@ impl<H: Host> Runtime<'_, H> {
         }
         let root_is_uncertain = root == *marker
             && !self.host.sub_lists_of(marker).is_empty()
-            && self.host.mod_stamp(&root).uncertain > 0;
+            && self.host.mod_stamp(&root).contents_unknown;
         if !sub_list && root_is_uncertain && is_collection_read(r) {
             let answer = self.host.unknown_operand_call(r)?;
             return Ok(Some(self.counted_read_token(r, marker, answer)));
@@ -646,10 +707,31 @@ impl<H: Host> Runtime<'_, H> {
         self.host.entries_after_call(&token.marker);
         let counted_sub_list_write = self.host.sub_list_link(&token.marker).is_some()
             && matches!(token.name.as_str(), "replaceAll" | "sort");
-        if !counted_sub_list_write && self.host.sub_list_link(&token.marker).is_some() {
+        let sub_list_mutated = !counted_sub_list_write
+            && self.host.sub_list_link(&token.marker).is_some()
+            && (token.name == "set" || (is_sub_list_mutator(&token.name) && after != token.stamp));
+        if sub_list_mutated {
             let structural =
                 (after != token.stamp).then_some(after.uncertain != token.stamp.uncertain);
-            self.write_back_sub_list(&token.marker, structural);
+            // If a callback invoked during this mutator structurally modified
+            // the parent without updating this view's link, refuse to clobber
+            // the parent and resync the link: count instead of guessing.
+            let parent_drifted = token.name != "removeIf"
+                && self
+                    .host
+                    .sub_list_link(&token.marker)
+                    .is_some_and(|link| self.host.mod_stamp(link.parent()) != link.expected);
+            if parent_drifted {
+                self.mark_sub_list_unknown(&token.marker);
+                let counted = MethodRef {
+                    owner: "java/util/List".into(),
+                    name: token.name.clone(),
+                    descriptor: "()V".into(),
+                };
+                self.host.unknown_operand_call(&counted)?;
+            } else {
+                self.write_back_sub_list(&token.marker, structural);
+            }
         }
         if let (Some((from, to)), Some(view)) = (token.creates, expect_ref(value))
             && self.host.holds_collection(value)
@@ -679,7 +761,8 @@ impl<H: Host> Runtime<'_, H> {
             };
             self.host.store_sub_list_link(view, Some(link));
         }
-        if !counted_sub_list_write {
+        if !counted_sub_list_write && (is_sub_list_mutator(&token.name) || may_modify(&token.name))
+        {
             self.refresh_sub_lists_of(&token.marker);
         }
         // `keySet()`/`values()`/`entrySet()` kept from this map follow it
@@ -886,7 +969,7 @@ impl<H: Host> Runtime<'_, H> {
             let root_uncertain = !linked
                 && self.mod_count_root(&marker) == marker
                 && !self.host.sub_lists_of(&marker).is_empty()
-                && self.host.mod_stamp(&marker).uncertain > 0;
+                && self.host.mod_stamp(&marker).contents_unknown;
             if (!linked && !root_uncertain) || receiver == Some(arg) {
                 continue;
             }
