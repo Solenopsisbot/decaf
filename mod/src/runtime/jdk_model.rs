@@ -1164,6 +1164,41 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         let Some(separator) = args.first() else {
             return Ok(None);
         };
+        // Null arguments throw before any element is read (JDK 25 bytecode).
+        // The `Iterable` form starts with `Objects.requireNonNull(delimiter)`
+        // and then `requireNonNull(elements)`: a message-less NPE either way.
+        // The varargs form calls `delimiter.toString()` and then reads
+        // `elements.length`, so it throws the helpful NPE for whichever comes
+        // first. A null separator must never be joined as the text "null".
+        let null_pointer = |message: Option<&str>| NativeError::UncaughtException {
+            class: "java/lang/NullPointerException".into(),
+            message: message.map(str::to_owned),
+            frame: None,
+        };
+        let elements_arg = args.get(1);
+        match r.descriptor.as_str() {
+            "(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;"
+                if matches!(separator, Value::Ref(None))
+                    || matches!(elements_arg, Some(Value::Ref(None))) =>
+            {
+                return Err(null_pointer(None));
+            }
+            "(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;"
+                if matches!(separator, Value::Ref(None)) =>
+            {
+                return Err(null_pointer(Some(
+                    "Cannot invoke \"java.lang.CharSequence.toString()\" because \"delimiter\" is null",
+                )));
+            }
+            "(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;"
+                if matches!(elements_arg, Some(Value::Ref(None))) =>
+            {
+                return Err(null_pointer(Some(
+                    "Cannot read the array length because \"elements\" is null",
+                )));
+            }
+            _ => {}
+        }
         let elements: Vec<Value> = match r.descriptor.as_str() {
             "(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;" => {
                 let Some(values) = args.get(1).and_then(|array| self.owned_array(array)) else {
