@@ -35,17 +35,15 @@ use horizon_native_java::{StdHost, Value};
 ///   `Collections.replaceAll`, `Collections.max`): unmodelled `Collections`
 ///   utility methods across all parent kinds.
 const COUNTED_CASES: &[i32] = &[
-    // kind 0: ArrayList
-    5, 11, 12, 28, 29, // kind 1: LinkedList
-    105, 111, 112, 128, 129, // kind 2: Vector
-    205, 211, 212, 228, 229, // kind 3: CopyOnWriteArrayList (op 5 is exact: UOE)
-    311, 312, 328, 329, // kind 4: Arrays.asList (ops 6, 7: listIterator unmodelled)
-    405, 406, 407, 411, 412, 428, 429, // kind 5: Collections.synchronizedList(ArrayList)
-    505, 511, 512, 528, 529, // kind 6: Stack
-    605, 611, 612, 628, 629, // kind 7: Collections.synchronizedList(LinkedList)
-    705, 711, 712, 728, 729,
-    // kind 8: Collections.synchronizedList(CopyOnWriteArrayList) (op 5 is exact: UOE)
-    811, 812, 828, 829,
+    5, 11, 12, 28, 29, // kind 0: ArrayList
+    105, 111, 112, 128, 129, // kind 1: LinkedList
+    205, 211, 212, 228, 229, // kind 2: Vector
+    311, 312, 328, 329, // kind 3: CopyOnWriteArrayList (op 5 exact: UOE)
+    405, 406, 407, 411, 412, 428, 429, // kind 4: Arrays.asList
+    505, 511, 512, 528, 529, // kind 5: synchronizedList(ArrayList)
+    605, 611, 612, 628, 629, // kind 6: Stack
+    705, 711, 712, 728, 729, // kind 7: synchronizedList(LinkedList)
+    811, 812, 828, 829, // kind 8: synchronizedList(CopyOnWriteArrayList)
 ];
 
 #[test]
