@@ -34,7 +34,8 @@ use mod_count::ModStamp;
 /// Prefix of a host list iterator marker.
 pub(crate) const PREFIX: &str = "list-iterator/";
 
-/// One `ListItr` over a host list.
+/// One `ListItr` over a host list, or a snapshot `COWIterator` /
+/// `COWSubListIterator` over a `CopyOnWriteArrayList` / `COWSubList`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListIter {
     source: Value,
@@ -44,12 +45,25 @@ pub struct ListIter {
     /// The index `next`/`previous` last returned (`lastRet`), if current.
     last: Option<usize>,
     expected: ModStamp,
+    /// Snapshot elements for `CopyOnWriteArrayList$COWIterator` and
+    /// `CopyOnWriteArrayList$COWSubListIterator`: reads walk this snapshot
+    /// without fail-fast checks, and `remove`/`set`/`add` unconditionally
+    /// throw `UnsupportedOperationException`.
+    snapshot: Option<Vec<Value>>,
+    /// `COWSubListIterator` advances `cursor` one step per element in
+    /// `forEachRemaining`; `COWIterator` advances `cursor` to the end first.
+    cow_sub_list: bool,
 }
 
 impl ListIter {
     /// The host list this list iterator reads.
     pub(crate) fn source(&self) -> &Value {
         &self.source
+    }
+
+    /// Snapshot elements held by a copy-on-write iterator (for heap tracing).
+    pub(crate) fn snapshot_values(&self) -> &[Value] {
+        self.snapshot.as_deref().unwrap_or(&[])
     }
 }
 
@@ -107,8 +121,45 @@ impl<H: Host> Runtime<'_, H> {
             self.host.store_list_iterator(&marker, it);
             return result;
         }
-        if r.name != "listIterator" || !r.descriptor.ends_with(")Ljava/util/ListIterator;") {
+        let cow = self.is_copy_on_write_list(receiver);
+        let is_list_iter = r.name == "listIterator"
+            && matches!(
+                r.descriptor.as_str(),
+                "()Ljava/util/ListIterator;" | "(I)Ljava/util/ListIterator;"
+            );
+        let is_cow_iter = cow && r.name == "iterator" && r.descriptor == "()Ljava/util/Iterator;";
+        if !is_list_iter && !is_cow_iter {
             return Ok(None);
+        }
+        if cow {
+            let snapshot = self.collection_elements(receiver)?;
+            let size = snapshot.len();
+            let index = match args.first() {
+                None => 0,
+                Some(Value::Int(index)) => *index,
+                Some(_) => return Ok(None),
+            };
+            if index < 0 || index as usize > size {
+                return Err(throw(
+                    "java/lang/IndexOutOfBoundsException",
+                    Some(format!("Index: {index}, Size: {size}")),
+                ));
+            }
+            let cow_sub_list = crate::expect_ref(receiver)
+                .is_some_and(|marker| self.host.sub_list_link(marker).is_some());
+            let state = ListIter {
+                source: receiver.clone(),
+                linked: false,
+                cursor: index as usize,
+                last: None,
+                expected: ModStamp::default(),
+                snapshot: Some(snapshot),
+                cow_sub_list,
+            };
+            return Ok(self
+                .host
+                .new_list_iterator(state)
+                .map(crate::host_iterator::list_iterator));
         }
         let class = self.host_collection_class(receiver).unwrap_or_default();
         let linked = match class.as_str() {
@@ -137,6 +188,8 @@ impl<H: Host> Runtime<'_, H> {
             cursor: index as usize,
             last: None,
             expected: self.capture_mod_count(receiver),
+            snapshot: None,
+            cow_sub_list: false,
         };
         Ok(self
             .host
@@ -146,16 +199,6 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `checkForComodification()`.
     fn list_iterator_check(&mut self, it: &ListIter, r: &MethodRef) -> Result<(), NativeError> {
-        // A host iterator over a copied sub-list writes the copy back through
-        // its parent before its structural counter is refreshed. Accept that
-        // own write's new root stamp; an unrelated stale view is still caught
-        // by the sub-list's regular checks.
-        if let Some(marker) = crate::expect_ref(&it.source)
-            && self.host.sub_list_link(marker).is_some()
-            && self.host.mod_stamp(marker) != it.expected
-        {
-            return Ok(());
-        }
         self.check_mod_count(r, &it.source, it.expected).map(drop)
     }
 
@@ -166,12 +209,79 @@ impl<H: Host> Runtime<'_, H> {
         it.expected = self.own_structural_change(&it.source);
     }
 
+    fn cow_iterator_member(
+        &mut self,
+        it: &mut ListIter,
+        r: &MethodRef,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let Some(snapshot) = it.snapshot.as_ref() else {
+            return Ok(None);
+        };
+        let len = snapshot.len();
+        Ok(Some(match (r.name.as_str(), r.descriptor.as_str()) {
+            ("hasNext", "()Z") => Value::Int(i32::from(it.cursor < len)),
+            ("hasPrevious", "()Z") => Value::Int(i32::from(it.cursor > 0)),
+            ("nextIndex", "()I") => Value::Int(it.cursor as i32),
+            ("previousIndex", "()I") => Value::Int(it.cursor as i32 - 1),
+            ("next", "()Ljava/lang/Object;") => {
+                let Some(value) = snapshot.get(it.cursor).cloned() else {
+                    return Err(no_such_element());
+                };
+                it.cursor += 1;
+                value
+            }
+            ("previous", "()Ljava/lang/Object;") => {
+                if it.cursor == 0 {
+                    return Err(no_such_element());
+                }
+                it.cursor -= 1;
+                snapshot
+                    .get(it.cursor)
+                    .cloned()
+                    .ok_or_else(no_such_element)?
+            }
+            ("remove", "()V")
+            | ("set", "(Ljava/lang/Object;)V")
+            | ("add", "(Ljava/lang/Object;)V") => {
+                return Err(throw("java/lang/UnsupportedOperationException", None));
+            }
+            ("forEachRemaining", "(Ljava/util/function/Consumer;)V") => {
+                let action = args.first().cloned().unwrap_or(Value::Ref(None));
+                if action == Value::Ref(None) {
+                    return Err(throw("java/lang/NullPointerException", None));
+                }
+                let remaining: Vec<Value> = snapshot[it.cursor.min(len)..].to_vec();
+                if it.cow_sub_list {
+                    for element in remaining {
+                        it.cursor += 1;
+                        if !self.run_functional(ACCEPT, &action, &[element])? {
+                            self.host.unknown_operand_call(r)?;
+                        }
+                    }
+                } else {
+                    it.cursor = len;
+                    for element in remaining {
+                        if !self.run_functional(ACCEPT, &action, &[element])? {
+                            self.host.unknown_operand_call(r)?;
+                        }
+                    }
+                }
+                Value::Void
+            }
+            _ => return Ok(None),
+        }))
+    }
+
     fn list_iterator_member(
         &mut self,
         it: &mut ListIter,
         r: &MethodRef,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
+        if it.snapshot.is_some() {
+            return self.cow_iterator_member(it, r, args);
+        }
         let arg = || args.first().cloned().unwrap_or(Value::Ref(None));
         let mut elements = self.collection_elements(&it.source)?;
         let size = elements.len();

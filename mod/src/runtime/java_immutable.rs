@@ -173,13 +173,16 @@ fn shared_empty(owner: &str, name: &str, kind: &str) -> Option<&'static str> {
 /// `List` view is `UnmodifiableRandomAccessList` over a `RandomAccess`
 /// source and `UnmodifiableList` over any other (a `LinkedList`).
 fn view_class(kind: &str, source_class: Option<&str>) -> &'static str {
+    let is_list = |class: &str| {
+        crate::runtime::jdk_model::class_instance_of(class, "java/util/List")
+            || cast_supertypes(class).contains(&"java/util/List")
+    };
+    let is_random_access = |class: &str| {
+        crate::runtime::jdk_model::class_instance_of(class, "java/util/RandomAccess")
+            || cast_supertypes(class).contains(&"java/util/RandomAccess")
+    };
     match kind {
-        "list"
-            if source_class.is_some_and(|class| {
-                crate::runtime::jdk_model::class_instance_of(class, "java/util/List")
-                    && !crate::runtime::jdk_model::class_instance_of(class, "java/util/RandomAccess")
-            }) =>
-        {
+        "list" if source_class.is_some_and(|class| is_list(class) && !is_random_access(class)) => {
             "java/util/Collections$UnmodifiableList"
         }
         "list" => "java/util/Collections$UnmodifiableRandomAccessList",
@@ -494,16 +497,19 @@ pub(crate) fn supertypes(class: &str) -> &'static [&'static str] {
     }
 }
 
-/// The synchronized list wrappers implement these interfaces for casts and
+/// The synchronized list wrappers and sub-list view classes whose backing
+/// storage class is `ArrayList` implement these interfaces for casts and
 /// `instanceof`. Keep them out of [`supertypes`]: that table also drives host
 /// collection dispatch, and the wrappers' methods must retain their existing
 /// dispatch paths.
 pub(crate) fn cast_supertypes(class: &str) -> &'static [&'static str] {
     match class {
-        "java/util/Collections$SynchronizedRandomAccessList" => {
+        "java/util/Collections$SynchronizedRandomAccessList"
+        | "java/util/ArrayList$SubList"
+        | "java/util/concurrent/CopyOnWriteArrayList$COWSubList" => {
             supertypes("java/util/ImmutableCollections$ListN")
         }
-        "java/util/Collections$SynchronizedList" => {
+        "java/util/Collections$SynchronizedList" | "java/util/AbstractList$SubList" => {
             supertypes("java/util/Collections$UnmodifiableList")
         }
         _ => supertypes(class),
@@ -530,7 +536,10 @@ impl StdHost {
     /// or `map`): a new view reading `source` live. `None` when `source` is no
     /// object.
     pub(crate) fn unmodifiable_view(&mut self, kind: &str, source_value: &Value) -> Option<Value> {
-        let class = view_class(kind, crate::runtime::jar_object::object_class(source_value));
+        let source_class = expect_ref(source_value)
+            .and_then(|key| self.sub_list_class_names.get(key).map(String::as_str))
+            .or_else(|| crate::runtime::jar_object::object_class(source_value));
+        let class = view_class(kind, source_class);
         self.unmodifiable_view_as(class, source_value)
     }
 

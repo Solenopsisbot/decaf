@@ -685,7 +685,11 @@ impl<H: Host> Runtime<'_, H> {
     /// The concrete class of a host collection is intentionally omitted for a
     /// sub-list whose parent class is unknown. Its list interfaces remain
     /// exact, while `RandomAccess` still depends on that omitted class.
-    fn collection_instance_of(&self, value: &Value, target: &str) -> Option<Option<bool>> {
+    pub(super) fn collection_instance_of(
+        &self,
+        value: &Value,
+        target: &str,
+    ) -> Option<Option<bool>> {
         let Value::Host(handle) = value else {
             return None;
         };

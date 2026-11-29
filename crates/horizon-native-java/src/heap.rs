@@ -619,6 +619,9 @@ impl StdHost {
         }
         if let Some(iter) = self.list_iterators.get(marker) {
             push_val(iter.source(), out);
+            for v in iter.snapshot_values() {
+                push_val(v, out);
+            }
         }
         if let Some(guard) = self.iterator_guards.get(marker) {
             guard.root_texts(out);

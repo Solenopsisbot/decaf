@@ -327,6 +327,12 @@ impl<H: Host> Runtime<'_, H> {
             self.host.unknown_operand_call(&object_to_string())?;
             return Ok("null".into());
         }
+        if self
+            .sync_sub_list_read(&object_to_string(), value)?
+            .is_some()
+        {
+            return Ok("null".into());
+        }
         if let Value::Host(handle) = value
             && !crate::jar_object::is_object_handle(handle)
         {

@@ -1,0 +1,8 @@
+iterableNullDelimiter=java.lang.NullPointerException:null
+iterableNullDelimiterArrayList=java.lang.NullPointerException:null
+iterableNullElements=java.lang.NullPointerException:null
+varargsNullDelimiter=java.lang.NullPointerException:Cannot invoke "java.lang.CharSequence.toString()" because "delimiter" is null
+varargsNullArray=java.lang.NullPointerException:Cannot read the array length because "elements" is null
+varargsNullElement=a,null
+iterableNullElement=a,null
+staleViewNullDelimiter=java.lang.NullPointerException:null

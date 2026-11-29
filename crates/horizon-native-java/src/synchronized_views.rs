@@ -20,10 +20,14 @@
 //! Named departures: the view is a different object from the wrapped
 //! collection (`==` is false, as in the JDK), but its class is the wrapped
 //! kind's rather than `Collections$SynchronizedMap`, and `keySet()`,
-//! `values()`, `entrySet()`, `subList` and `iterator()` answer the wrapped
-//! collection's own views rather than synchronized wrappers of them (the same
-//! elements and writes; only their identity and class differ).
-//! `synchronizedCollection` and the sorted/navigable overloads stay counted.
+//! `values()`, `entrySet()` and `iterator()` answer the wrapped collection's
+//! own views rather than synchronized wrappers of them (the same elements and
+//! writes; only their identity and class differ). `subList` delegates to the
+//! wrapped list and records `Collections$SynchronizedRandomAccessList` /
+//! `Collections$SynchronizedList` in `sub_list_class_names` so `getClass()`
+//! and `instanceof` keep the JDK 25 wrapper class while writes and `modCount`
+//! checks reach the wrapped list. `synchronizedCollection` and the
+//! sorted/navigable overloads stay counted.
 
 use super::*;
 
@@ -60,8 +64,13 @@ impl StdHost {
             .synchronized_receiver(wrapped)
             .unwrap_or_else(|| wrapped.clone());
         let view = if kind == "list" {
-            let random_access = crate::jar_object::object_class(&wrapped).is_some_and(|class| {
+            let source_class = expect_ref(&wrapped)
+                .and_then(|key| self.sub_list_class_names.get(key).map(String::as_str))
+                .or_else(|| crate::jar_object::object_class(&wrapped));
+            let random_access = source_class.is_some_and(|class| {
                 crate::jdk_model::class_instance_of(class, "java/util/RandomAccess")
+                    || crate::java_immutable::cast_supertypes(class)
+                        .contains(&"java/util/RandomAccess")
             });
             let values = self.mutable_values(&wrapped).unwrap_or_default();
             self.new_collection(
