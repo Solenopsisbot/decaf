@@ -748,7 +748,113 @@ impl State {
                 .is_some()
         }) {
             loaded.host.note_unknown_game_hook(what);
+            loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
         }
+    }
+
+    /// The resident client jar that registered `item_id`, its `Item` object, and the class
+    /// declaring `hook`'s override (`None` when no resident client jar registered the item or
+    /// its class chain does not override `hook`).
+    pub(crate) fn jar_item_override(
+        &self,
+        item_id: &str,
+        hook: runtime::ItemHook,
+    ) -> Option<(usize, Value, String)> {
+        self.jars.iter().enumerate().find_map(|(index, loaded)| {
+            let item = loaded
+                .host
+                .observed_registry_entry("minecraft:item", item_id)?
+                .value
+                .clone();
+            let owner = loaded
+                .jar
+                .item_overrides(&item, &loaded.host)
+                .owners
+                .get(&hook)?
+                .clone();
+            Some((index, item, owner))
+        })
+    }
+
+    /// Borrow one resident client jar by index for an item-part call (`id`, `jar`, `host`).
+    pub(crate) fn jar_for_item_part_mut(
+        &mut self,
+        index: usize,
+    ) -> Option<(String, Arc<NativeJar>, &mut StdHost)> {
+        let loaded = self.jars.get_mut(index)?;
+        Some((
+            loaded.row.id.clone(),
+            Arc::clone(&loaded.jar),
+            &mut loaded.host,
+        ))
+    }
+
+    /// Sync one resident client jar's cached unknown-host-call count from its `StdHost`.
+    pub(crate) fn sync_jar_counts(&mut self, index: usize) {
+        if let Some(loaded) = self.jars.get_mut(index) {
+            loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
+        }
+    }
+
+    /// Record any sound-bridge refusals and share unknown client sound streams back onto all
+    /// resident client jars after a client item-part call finishes delivering sounds.
+    pub(crate) fn finish_item_part_sounds(
+        &mut self,
+        index: usize,
+        jar_id: &str,
+        sound_counted: &[String],
+        streams: &std::collections::BTreeSet<String>,
+    ) {
+        if let Some(loaded) = self
+            .jars
+            .get_mut(index)
+            .filter(|loaded| loaded.row.id == jar_id)
+        {
+            for reason in sound_counted {
+                loaded.host.note_unknown_game_hook(reason);
+            }
+            loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
+        }
+        crate::sound::share_unknown_sound_streams(
+            self.jars.iter_mut().map(|jar| &mut jar.host),
+            streams,
+        );
+    }
+
+    /// Install a booted jar into the client resident list, for unit tests driving client-side
+    /// `ItemPart` hooks directly without a filesystem `java-mods` directory.
+    #[cfg(test)]
+    pub(crate) fn push_test_jar(
+        &mut self,
+        file: &str,
+        id: &str,
+        jar: Arc<NativeJar>,
+        host: StdHost,
+    ) {
+        let mut row = Row {
+            file: file.to_owned(),
+            id: id.to_owned(),
+            verdict: "ran-clean",
+            ..Row::default()
+        };
+        row.unknown_host_calls = host.unknown_host_call_count();
+        self.loaded = true;
+        self.jars.push(LoadedJar {
+            row,
+            jar,
+            host,
+            listeners: Vec::new(),
+            orderings: Vec::new(),
+        });
+    }
+
+    /// Every counted call on the first resident client jar, sorted, for tests.
+    #[cfg(test)]
+    pub(crate) fn first_jar_counted(&self) -> Vec<(String, usize)> {
+        self.jars
+            .first()
+            .map(|loaded| loaded.host.unknown_host_calls().into_iter().collect())
+            .unwrap_or_default()
     }
 
     /// Drop resident hosts, listeners, and jar heaps at client shutdown. Rows stay available

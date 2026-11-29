@@ -10,11 +10,15 @@
 //! jar data components as the NBT the type's own codec writes.
 //!
 //! Nothing here names a mod. A call that counted (an unmodelled host call, a slot whose rules
-//! this hook can't read, a client prediction) leaves Sunrise's vanilla answer standing and is
+//! this hook can't read) leaves Sunrise's vanilla answer standing and is
 //! counted on the jar, as every bridge here does. A Java call that *failed* (it threw, ran out
 //! of budget, or hit a call the runtime refused) is logged and counted too ([`note_failed`]),
 //! but it has no answer to stand on: a click is refused (nothing moves) and a use answers
 //! `FAIL`, never Sunrise's vanilla answer as if the override had returned `false` or `PASS`.
+//! On the client, a failure that happened only after a counted client host call (such as
+//! `ClientLevel.getRandom()`, which Sunrise does not lend on the client) falls back to vanilla
+//! prediction (`Flow::Continue`) instead of refusing or failing the jar, because the server stays
+//! authoritative.
 
 use std::sync::{Arc, Mutex};
 
@@ -255,6 +259,175 @@ fn plain_inventory_slot(
     Some(index)
 }
 
+/// Outcome of checking the clicked slot's rules on the client during click prediction.
+enum ClientSlotGate {
+    /// Verified plain vanilla `Slot` over `Inventory.items` `0..36`: `menu.kind` is `InventoryMenu`
+    /// or `minecraft:*`, `slot_gives` is `true`, and `slot_holds` equals `min(99, item_max)` for
+    /// every stack in the click.
+    Plain(usize),
+    /// Non-inventory container (`container != 0`), armour/offhand (`36..41`), non-vanilla menu
+    /// type, or a slot whose rules refuse pickup or restrict placement/stack size: decline and
+    /// count `item_stacked_on_other:clicked slot rules` (matching the server).
+    NotPlain,
+    /// The client cannot read the slot's rules (`container_menu`, `menu.kind`, `slot_gives`, or
+    /// `slot_holds` returned `None` — e.g., pre-#6835 Sunrise or a menu client prediction does
+    /// not model): decline and count `item_stacked_on_other:client prediction`.
+    Unavailable,
+}
+
+/// Client-side counterpart to [`plain_inventory_slot`], using the client-side `MenuRef::slot_holds`
+/// and `MenuRef::slot_gives` reads added by upstream Sunrise #6835.
+///
+/// Unlike the server, `MenuRef::slot_backing` is server-only, while `ClientGame` models the open
+/// menu's real slots directly (`with_client_menu`) without the server's window-0 fallback bug. So
+/// the client requires `container_menu`, `menu.kind`, `slot_gives`, and `slot_holds` to answer
+/// affirmatively; whenever any of them answers `None` (such as on pre-#6835 Sunrise or an
+/// unmodeled menu), this returns [`ClientSlotGate::Unavailable`] so the client falls back to
+/// counting and vanilla prediction until the authoritative server answers.
+fn client_plain_inventory_slot(
+    host: &dyn mod_api::ClientHost,
+    player: PlayerRef,
+    click: &StackedOnOther,
+) -> ClientSlotGate {
+    if click.container != PLAYER_CONTAINER || click.container_slot >= PLAIN_INVENTORY_SLOTS {
+        return ClientSlotGate::NotPlain;
+    }
+    let index = click.container_slot;
+    let Some(menu) = player.container_menu(host) else {
+        return ClientSlotGate::Unavailable;
+    };
+    match menu.kind(host) {
+        Some(None) => {}
+        Some(Some(kind)) if kind.starts_with("minecraft:") => {}
+        Some(Some(_)) => return ClientSlotGate::NotPlain,
+        None => return ClientSlotGate::Unavailable,
+    }
+    match menu.slot_gives(host, click.slot) {
+        Some(true) => {}
+        Some(false) => return ClientSlotGate::NotPlain,
+        None => return ClientSlotGate::Unavailable,
+    }
+    for stack in [click.carried.as_ref(), click.clicked.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let Some(item_max) = host.max_stack_size(stack.item()) else {
+            return ClientSlotGate::Unavailable;
+        };
+        match menu.slot_holds(host, click.slot, stack) {
+            Some(holds) if holds == item_max.min(INVENTORY_MAX_STACK_SIZE) => {}
+            Some(_) => return ClientSlotGate::NotPlain,
+            None => return ClientSlotGate::Unavailable,
+        }
+    }
+    ClientSlotGate::Plain(index)
+}
+
+/// Convert the Java click override's final slot and cursor stacks into Sunrise's
+/// [`StackResult`] / [`ClickedStackResult`], sending `Keep` whenever Java left a stack unchanged.
+fn resolve_click_results(
+    host: &dyn mod_api::Host,
+    native: &NativeJar,
+    jar_host: &mut StdHost,
+    click: &StackedOnOther,
+    slot_before: &Option<ItemStack>,
+    outcome: &crate::runtime::ItemClickOutcome,
+) -> Result<(StackResult, ClickedStackResult), &'static str> {
+    if outcome.takes > 1 {
+        return Err("item_stacked_on_other:several takes");
+    }
+    // Never write back a slot or the cursor when Java didn't change it: compare with
+    // what was read from the slot/cursor, and send Keep.
+    let clicked = if outcome.takes == 0 && outcome.slot_unchanged {
+        ClickedStackResult::Keep
+    } else {
+        let Some(slot_after) = game_stack(host, native, jar_host, &outcome.slot) else {
+            return Err("item_stacked_on_other:unconvertible stack");
+        };
+        match (outcome.takes, slot_before) {
+            (0, before) if *before == slot_after => ClickedStackResult::Keep,
+            (0, _) => ClickedStackResult::Set(slot_after),
+            // `Slot.safeTake` on a plain inventory slot splits its stack: what is left
+            // is the same item and components, fewer of them.
+            (_, Some(before))
+                if slot_after.as_ref().is_none_or(|after| {
+                    after.same_item(before)
+                        && after.same_components(before)
+                        && after.count() < before.count()
+                }) =>
+            {
+                let left = slot_after.as_ref().map_or(0, ItemStack::count);
+                ClickedStackResult::Take(before.count() - left)
+            }
+            _ => return Err("item_stacked_on_other:take shape"),
+        }
+    };
+    let carried = if outcome.carried_unchanged {
+        StackResult::Keep
+    } else {
+        let Some(carried_after) = game_stack(host, native, jar_host, &outcome.carried) else {
+            return Err("item_stacked_on_other:unconvertible stack");
+        };
+        if carried_after == click.carried {
+            StackResult::Keep
+        } else {
+            StackResult::Set(carried_after)
+        }
+    };
+    Ok((carried, clicked))
+}
+
+/// Read the local player's state on the client into runtime player data and facts (counterpart to
+/// `live_menu::read_player` using `Side: both` reads on `ClientHost`).
+fn read_client_player(
+    host: &dyn mod_api::ClientHost,
+    player: PlayerRef,
+) -> (
+    crate::runtime::BlockUsePlayerData,
+    crate::runtime::MenuPlayerFacts,
+    Option<String>,
+) {
+    let entity = player.entity();
+    let living = host.living(entity);
+    let selected = player.selected_slot(host);
+    let health = living.and_then(|living| living.health(host));
+    let instabuild = player
+        .abilities(host)
+        .map(|abilities| abilities.instabuild)
+        .or_else(|| player.is_creative(host));
+    let dimension = entity
+        .level(host)
+        .map(|level| level.dimension_id().to_owned());
+    let facts = crate::runtime::MenuPlayerFacts {
+        inventory: None,
+        selected_slot: selected.map_or(0, |slot| slot as i32),
+        instabuild,
+        eye_position: entity.eye_position(host),
+        position: entity.position(host),
+        block_interaction_range: living
+            .and_then(|living| living.attribute_value(host, "minecraft:block_interaction_range")),
+        access_block: None,
+        removed: false,
+        removed_for_dimension_change: false,
+        disconnected: false,
+        dead: health.is_some_and(|health| health <= 0.0),
+        tick_count: entity.tick_count(host),
+        carried: None,
+    };
+    let data = crate::runtime::BlockUsePlayerData {
+        uuid: player.uuid(),
+        name: entity.name(host).unwrap_or_else(|| "Player".to_owned()),
+        entity_id: Some(entity.id() as i32),
+        incarnation: None,
+        container: crate::runtime::PlayerContainer::Unknown,
+        sneaking: entity.is_shift_key_down(host).unwrap_or(false),
+        spectator: player.is_spectator(host).unwrap_or(false),
+        main_hand: None,
+        off_hand: None,
+    };
+    (data, facts, dimension)
+}
+
 /// One Java call of this bridge that failed: an exception Java didn't catch, a budget, a
 /// refused bytecode, a host call the runtime refused to answer (`ItemCallReport::failure`), or
 /// the runtime's own error or panic around the call. Logged with what it said, kept in the
@@ -302,13 +475,7 @@ impl ItemPart for JavaItemPart {
         };
         match host {
             HostSide::Server(host) => self.server_click(host, event.event, event.result, direction),
-            // Client prediction: the clicked slot's rules are server reads
-            // (`MenuRef::slot_holds`, `slot_gives`), so the client predicts vanilla and the
-            // server's answer corrects it.
-            HostSide::Client(_) => {
-                self.count_client("item_stacked_on_other:client prediction");
-                Flow::Continue
-            }
+            HostSide::Client(host) => self.client_click(host, event.event, event.result, direction),
         }
     }
 
@@ -548,59 +715,18 @@ impl JavaItemPart {
                     }
                     return Flow::Continue;
                 }
-                if outcome.takes > 1 {
-                    jar.host
-                        .note_unknown_game_hook("item_stacked_on_other:several takes");
-                    return Flow::Continue;
-                }
-                // Never write back a slot or the cursor when Java didn't change it: compare with
-                // what was read from the slot/cursor, and send Keep.
-                let clicked = if outcome.takes == 0 && outcome.slot_unchanged {
-                    ClickedStackResult::Keep
-                } else {
-                    let Some(slot_after) =
-                        game_stack(&*host, &native, &mut jar.host, &outcome.slot)
-                    else {
-                        jar.host
-                            .note_unknown_game_hook("item_stacked_on_other:unconvertible stack");
+                let (carried, clicked) = match resolve_click_results(
+                    &*host,
+                    &native,
+                    &mut jar.host,
+                    click,
+                    &slot_before,
+                    &outcome,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(tag) => {
+                        jar.host.note_unknown_game_hook(tag);
                         return Flow::Continue;
-                    };
-                    match (outcome.takes, &slot_before) {
-                        (0, before) if *before == slot_after => ClickedStackResult::Keep,
-                        (0, _) => ClickedStackResult::Set(slot_after),
-                        // `Slot.safeTake` on a plain inventory slot splits its stack: what is left
-                        // is the same item and components, fewer of them.
-                        (_, Some(before))
-                            if slot_after.as_ref().is_none_or(|after| {
-                                after.same_item(before)
-                                    && after.same_components(before)
-                                    && after.count() < before.count()
-                            }) =>
-                        {
-                            let left = slot_after.as_ref().map_or(0, ItemStack::count);
-                            ClickedStackResult::Take(before.count() - left)
-                        }
-                        _ => {
-                            jar.host
-                                .note_unknown_game_hook("item_stacked_on_other:take shape");
-                            return Flow::Continue;
-                        }
-                    }
-                };
-                let carried = if outcome.carried_unchanged {
-                    StackResult::Keep
-                } else {
-                    let Some(carried_after) =
-                        game_stack(&*host, &native, &mut jar.host, &outcome.carried)
-                    else {
-                        jar.host
-                            .note_unknown_game_hook("item_stacked_on_other:unconvertible stack");
-                        return Flow::Continue;
-                    };
-                    if carried_after == click.carried {
-                        StackResult::Keep
-                    } else {
-                        StackResult::Set(carried_after)
                     }
                 };
                 if !sounds.is_empty() {
@@ -642,6 +768,234 @@ impl JavaItemPart {
                     }
                     crate::sound::share_unknown_sound_streams([&mut jar.host], &streams);
                 }
+            }
+        }
+        flow
+    }
+
+    /// `item_stacked_on_other` on the client (click prediction): mirrors [`Self::server_click`]
+    /// using the client's `MenuRef::slot_holds` / `slot_gives` reads (upstream Sunrise #6835).
+    ///
+    /// Runs the item's `overrideStackedOnOther` / `overrideOtherStackedOnMe` on the client
+    /// resident jar (`LocalPlayer`, `ClientLevel`) only after the slot-rule gate confirms a plain
+    /// player-inventory slot (`0..36`). Falls back to counting and `Flow::Continue` (vanilla
+    /// prediction, corrected by the authoritative server) whenever the client cannot read the
+    /// slot's rules or when Java leans on a counted client host call (such as
+    /// `ClientLevel.getRandom()`). Refuses (`Flow::Cancel`, `handled: true`, `Keep`/`Keep`) on a
+    /// clicked-stack mismatch or a genuine Java failure with no prior counted host call, matching
+    /// the server.
+    pub(crate) fn client_click(
+        &self,
+        host: &mut dyn mod_api::ClientHost,
+        click: &StackedOnOther,
+        result: &mut StackedOnOtherResult,
+        direction: ItemClickDirection,
+    ) -> Flow {
+        let hook = match direction {
+            ItemClickDirection::CarriedOnOther => ItemHook::StackedOnOther,
+            ItemClickDirection::OtherStackedOnMe => ItemHook::OtherStackedOnMe,
+        };
+        struct PendingClientSounds {
+            jar_index: usize,
+            jar_id: String,
+            sounds: Vec<runtime::SoundRecord>,
+            sound_streams: std::collections::BTreeSet<String>,
+        }
+        let (flow, pending_sounds) = {
+            let mut client = self
+                .client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some((jar_index, item, owner)) = client.jar_item_override(&self.item_id, hook)
+            else {
+                // `Item`'s own `false` (or no resident client jar registered this item): nothing
+                // to run.
+                return Flow::Continue;
+            };
+            let Some((jar_id, native, jar_host)) = client.jar_for_item_part_mut(jar_index) else {
+                return Flow::Continue;
+            };
+            let scope = jar_host.begin_transient_rows();
+            let mut pending_sounds = None;
+            let flow = (|| -> Flow {
+                let label = format!("client {jar_id} item {} {hook:?}", self.item_id);
+                let Some(player) = host
+                    .local_player()
+                    .filter(|player| click.player.is_none_or(|uuid| player.uuid() == uuid))
+                else {
+                    jar_host.note_unknown_game_hook("item_stacked_on_other:no player");
+                    return Flow::Continue;
+                };
+                let inventory_slot = match client_plain_inventory_slot(&*host, player, click) {
+                    ClientSlotGate::Plain(index) => index,
+                    ClientSlotGate::NotPlain => {
+                        jar_host.note_unknown_game_hook("item_stacked_on_other:clicked slot rules");
+                        return Flow::Continue;
+                    }
+                    ClientSlotGate::Unavailable => {
+                        jar_host.note_unknown_game_hook("item_stacked_on_other:client prediction");
+                        return Flow::Continue;
+                    }
+                };
+                let jar_types = persistent_jar_types(jar_host);
+                let (data, mut facts, dimension) = read_client_player(&*host, player);
+                let mut slot_before: Option<Option<ItemStack>> = None;
+                facts.inventory = player
+                    .with_inventory(&*host, |view| {
+                        (0..crate::live_menu::INVENTORY_SLOTS)
+                            .map(|slot| {
+                                let projected = match view.get(slot) {
+                                    None => Some(None),
+                                    Some(stack) => stack.project().map(Some),
+                                }?;
+                                if slot as usize == inventory_slot {
+                                    slot_before = Some(projected.clone());
+                                }
+                                match projected {
+                                    None => Some(StdHost::empty_item_stack()),
+                                    Some(stack) => java_stack(
+                                        &*host, &native, jar_host, None, &stack, &jar_types,
+                                    ),
+                                }
+                            })
+                            .collect::<Option<Vec<Value>>>()
+                    })
+                    .flatten();
+                let Some(slot_before) = slot_before else {
+                    jar_host.note_unknown_game_hook("item_stacked_on_other:stacks unreadable");
+                    return Flow::Continue;
+                };
+                if slot_before != click.clicked {
+                    log::warn!(
+                        "{LOG}: {jar_id}: {label}: inventory slot {inventory_slot} stack disagrees with clicked event stack; refusing click"
+                    );
+                    jar_host.note_unknown_game_hook("item_stacked_on_other:clicked slot mismatch");
+                    return refuse_click(result);
+                }
+                let carried = match &click.carried {
+                    None => Some(StdHost::empty_item_stack()),
+                    Some(stack) => java_stack(&*host, &native, jar_host, None, stack, &jar_types),
+                };
+                let (Some(carried), Some(_), Some(dimension)) =
+                    (carried, facts.inventory.as_ref(), dimension)
+                else {
+                    jar_host.note_unknown_game_hook("item_stacked_on_other:stacks unreadable");
+                    return Flow::Continue;
+                };
+                let item_click = ItemClick {
+                    direction,
+                    inventory_slot: inventory_slot as i32,
+                    carried,
+                    primary: click.primary,
+                };
+                let sound_streams = jar_host.unknown_sound_streams().clone();
+                let budget = ExecutionBudget::within(JAR_BUDGET);
+                let outcome = caught(&label, || {
+                    native.client_item_click_override(
+                        jar_host,
+                        &data,
+                        &dimension,
+                        &facts,
+                        &item,
+                        &owner,
+                        &item_click,
+                        &budget,
+                    )
+                });
+                let sounds = jar_host.take_sound_records();
+                const FAILED: &str = "item_stacked_on_other:failed";
+                let outcome = match outcome {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(error)) => {
+                        log::warn!("{LOG}: {jar_id}: {label} failed: {error}");
+                        jar_host.note_unknown_game_hook(FAILED);
+                        return refuse_click(result);
+                    }
+                    Err(panic) => {
+                        log::warn!("{LOG}: {jar_id}: {label} panicked: {panic}");
+                        jar_host.note_unknown_game_hook(FAILED);
+                        return refuse_click(result);
+                    }
+                };
+                if let Some(failure) = &outcome.report.failure {
+                    if outcome.report.unknown_host_call_count > 0 {
+                        // A counted client host call (for example `ClientLevel.getRandom()`, which
+                        // Sunrise does not lend on the client) returned its neutral placeholder
+                        // and caused a downstream exception (such as `NullPointerException` on
+                        // `nextFloat()`). Keep the counted calls and fall back to vanilla
+                        // prediction so the authoritative server settles the click cleanly.
+                        log::debug!(
+                            "{LOG}: {jar_id}: {label} fell back after {} counted call(s) ({:?}): {failure}",
+                            outcome.report.unknown_host_call_count,
+                            outcome.report.unknown_host_calls,
+                        );
+                        return Flow::Continue;
+                    }
+                    log::warn!("{LOG}: {jar_id}: {label} failed: {failure}");
+                    jar_host.note_unknown_game_hook(FAILED);
+                    return refuse_click(result);
+                }
+                if !outcome.report.exact() || !outcome.effects.is_empty() {
+                    // A counted call's placeholder may have steered it: vanilla prediction stands,
+                    // and any sounds it would have made don't play.
+                    if !outcome.effects.is_empty() {
+                        jar_host.note_unknown_game_hook("item_stacked_on_other:side effects");
+                    }
+                    return Flow::Continue;
+                }
+                let (carried, clicked) = match resolve_click_results(
+                    &*host,
+                    &native,
+                    jar_host,
+                    click,
+                    &slot_before,
+                    &outcome,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(tag) => {
+                        jar_host.note_unknown_game_hook(tag);
+                        return Flow::Continue;
+                    }
+                };
+                if !sounds.is_empty() {
+                    pending_sounds = Some(PendingClientSounds {
+                        jar_index,
+                        jar_id,
+                        sounds,
+                        sound_streams,
+                    });
+                }
+                result.carried = carried;
+                result.clicked = clicked;
+                result.handled = outcome.handled;
+                if outcome.handled {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            })();
+            jar_host.end_transient_rows(scope);
+            client.sync_jar_counts(jar_index);
+            (flow, pending_sounds)
+        };
+        if let Some(pending) = pending_sounds {
+            let mut streams = pending.sound_streams;
+            let streams_before = streams.len();
+            let mut sound_counted = Vec::new();
+            crate::sound::apply_client_sounds(&*host, &pending.sounds, &mut streams, |reason| {
+                sound_counted.push(reason.to_owned());
+            });
+            if !sound_counted.is_empty() || streams.len() != streams_before {
+                let mut client = self
+                    .client
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                client.finish_item_part_sounds(
+                    pending.jar_index,
+                    &pending.jar_id,
+                    &sound_counted,
+                    &streams,
+                );
             }
         }
         flow

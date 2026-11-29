@@ -678,7 +678,7 @@ fn client_delay_ticks(camera: [f64; 3], pos: [f64; 3]) -> u32 {
     }
 }
 
-fn is_level_sound_method_name(name: &str) -> bool {
+pub(crate) fn is_level_sound_method_name(name: &str) -> bool {
     matches!(
         name,
         "playSound" | "playSeededSound" | "playLocalSound" | "playPlayerSound" | "getRandom"

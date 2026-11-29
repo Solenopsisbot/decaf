@@ -122,6 +122,36 @@ enum VanillaMenu {
     /// A station menu whose `slot_backing(slot)` wrongly returns `Player(slot)` (identity: the
     /// menu slot itself), matching the pattern reported in `BUGS-3d34-round6.md` Bug F.
     StationIdentity { window: i32, kind: &'static str },
+    /// A vanilla workstation menu with its real MC 26.3 slot layout (`own_slots` station slots,
+    /// followed by `27` main inventory slots and `9` hotbar slots), as client prediction models it
+    /// in Sunrise #6835.
+    Station {
+        window: i32,
+        kind: &'static str,
+        own_slots: usize,
+    },
+    /// A non-vanilla mod menu (`menu.kind` not starting with `minecraft:`), which must be declined
+    /// on both server and client.
+    CustomMod { window: i32, kind: &'static str },
+}
+
+/// How `MenuTestHost` answers `MenusBackend::menu_slot_backing`, `menu_slot_holds`, and
+/// `menu_slot_gives` when simulating client-side prediction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ClientSlotRulesMode {
+    /// Server test default: `menu_slot_backing`, `menu_slot_holds`, and `menu_slot_gives` all
+    /// answer as on the server.
+    #[default]
+    ServerDefault,
+    /// Upstream Sunrise #6835 client: `menu_slot_backing` is server-only (`None`), while
+    /// `menu_slot_holds` and `menu_slot_gives` answer from the open menu's real slot layout.
+    ClientWithSlotRules,
+    /// Pre-#6835 Sunrise (`3d34bbe63d`) client: `menu_slot_backing`, `menu_slot_holds`, and
+    /// `menu_slot_gives` all return `None`.
+    ClientWithoutSlotRules,
+    /// Upstream Sunrise #6835 client with a `menu_slot_rules` listener restricting the clicked
+    /// slot (`slot_gives` / `slot_holds`).
+    ClientRestricted { gives: bool, holds: u32 },
 }
 
 struct MenuTestHost {
@@ -133,6 +163,8 @@ struct MenuTestHost {
     menu_types: Vec<(String, usize, usize)>,
     /// Optional open vanilla menu (when `world.menu` is `None`).
     vanilla_menu: Option<VanillaMenu>,
+    /// Client slot-rule simulation mode (defaults to `ServerDefault` for server tests).
+    client_slot_rules: ClientSlotRulesMode,
     /// Next entity id assigned to dropped/spawned item entities when firing `entity_join_level`.
     next_entity_id: u32,
     /// Whether the player is on the server's list (`false` once they left).
@@ -157,6 +189,8 @@ struct MenuTestHost {
     sound_seeds: mod_api::LegacyRandomSource,
     /// Every level sound Sunrise queued: (sound, position, volume, pitch, seed).
     sounds: Vec<(String, [f64; 3], f32, f32, i64)>,
+    /// Every client local sound Sunrise queued (`EffectsClientHost::play_local_sound`).
+    local_sounds: RefCell<Vec<(mod_api::SoundPlay, u32)>>,
 }
 
 impl MenuTestHost {
@@ -184,6 +218,7 @@ impl MenuTestHost {
                 .map(|(id, slots, data)| ((*id).to_owned(), *slots, *data))
                 .collect(),
             vanilla_menu: None,
+            client_slot_rules: ClientSlotRulesMode::ServerDefault,
             next_entity_id: 1000,
             present: true,
             health: 20.0,
@@ -196,6 +231,7 @@ impl MenuTestHost {
             level_random: None,
             sound_seeds: mod_api::LegacyRandomSource::new(SOUND_SEED_STREAM),
             sounds: Vec::new(),
+            local_sounds: RefCell::default(),
         }
     }
 
@@ -295,6 +331,24 @@ impl MenuTestHost {
             27..36 => Some(MenuSlotBacking::Player(player - 27)),
             _ => None,
         }
+    }
+
+    /// Resolve `menu`'s slot backing using the test host's open mod or vanilla menu, independent
+    /// of whether `menu_slot_backing` hides the answer in client test modes.
+    fn resolved_slot_backing(&self, menu: MenuRef, slot: usize) -> Option<MenuSlotBacking> {
+        if let Some(open) = self.menu_is(menu) {
+            return self.backing(open, slot);
+        }
+        let fields = menu.fields();
+        if fields.window == 0 {
+            return inventory_menu_backing(slot);
+        }
+        vanilla_menu_backing(
+            self.vanilla_menu?,
+            fields.window,
+            self.fake.level.level(),
+            slot,
+        )
     }
 
     /// `Inventory.placeItemBackInInventory` for the cursor at a close: the first stack of the
@@ -671,6 +725,26 @@ impl mod_api::prelude::ModStateServerHost for MenuTestHost {
 }
 mod_api::impl_server_host_areas!(MenuTestHost, except(mod_state, services));
 
+impl mod_api::ClientHost for MenuTestHost {}
+mod_api::impl_client_host_areas!(MenuTestHost, except(effects, menus));
+impl mod_api::prelude::MenusClientHost for MenuTestHost {
+    fn local_player(&self) -> Option<PlayerRef> {
+        self.present.then(|| self.player_ref())
+    }
+}
+impl mod_api::prelude::EffectsClientHost for MenuTestHost {
+    fn play_local_sound(
+        &self,
+        sound: &mod_api::SoundPlay,
+        after: u32,
+    ) -> Option<mod_api::SoundRef> {
+        self.local_sounds.borrow_mut().push((sound.clone(), after));
+        Some(mod_api::__private::game::sound_ref(
+            self.local_sounds.borrow().len() as u64,
+        ))
+    }
+}
+
 impl mod_api::prelude::KeysBackend for MenuTestHost {
     fn item_key_id(&self, key: ItemKey) -> Option<&str> {
         mod_api::prelude::KeysBackend::item_key_id(&self.fake, key)
@@ -705,6 +779,9 @@ impl mod_api::prelude::EntityLifetimeBackend for MenuTestHost {
     }
 }
 impl mod_api::prelude::EntityIdentityBackend for MenuTestHost {
+    fn entity_name(&self, _entity: EntityRef) -> Option<String> {
+        Some("Alex".to_owned())
+    }
     fn entity_level(&self, _entity: EntityRef) -> Option<LevelRef> {
         Some(self.fake.level.level())
     }
@@ -742,6 +819,23 @@ impl mod_api::prelude::LivingBackendMut for MenuTestHost {
 impl mod_api::prelude::PlayerModesBackend for MenuTestHost {
     fn player_has_infinite_materials(&self, _player: PlayerRef) -> Option<bool> {
         Some(false)
+    }
+    fn player_is_creative(&self, _player: PlayerRef) -> Option<bool> {
+        Some(false)
+    }
+    fn player_abilities(&self, _player: PlayerRef) -> Option<mod_api::PlayerAbilities> {
+        Some(
+            mod_api::__private::built::PlayerAbilities {
+                invulnerable: false,
+                flying: false,
+                may_fly: false,
+                instabuild: false,
+                may_build: true,
+                fly_speed: 0.05,
+                walk_speed: 0.1,
+            }
+            .into(),
+        )
     }
     fn player_is_spectator(&self, _player: PlayerRef) -> Option<bool> {
         Some(false)
@@ -785,7 +879,9 @@ impl mod_api::prelude::PlayerMenusBackend for MenuTestHost {
                 VanillaMenu::Chest3 { window }
                 | VanillaMenu::Furnace { window }
                 | VanillaMenu::Crafting { window }
-                | VanillaMenu::StationIdentity { window, .. },
+                | VanillaMenu::StationIdentity { window, .. }
+                | VanillaMenu::Station { window, .. }
+                | VanillaMenu::CustomMod { window, .. },
             ) => Some(mod_api::__private::game::menu_ref(player, window, 1)),
             Some(VanillaMenu::MenuUnavailable) => None,
             Some(VanillaMenu::LiftedToWindow0) | None => {
@@ -811,7 +907,9 @@ impl mod_api::prelude::MenusBackend for MenuTestHost {
                 VanillaMenu::Chest3 { window }
                 | VanillaMenu::Furnace { window }
                 | VanillaMenu::Crafting { window }
-                | VanillaMenu::StationIdentity { window, .. },
+                | VanillaMenu::StationIdentity { window, .. }
+                | VanillaMenu::Station { window, .. }
+                | VanillaMenu::CustomMod { window, .. },
             ) if fields.window == window => Some(window),
             _ => None,
         }
@@ -834,9 +932,11 @@ impl mod_api::prelude::MenusBackend for MenuTestHost {
             Some(VanillaMenu::Crafting { window }) if fields.window == window => {
                 Some(Some("minecraft:crafting".to_owned()))
             }
-            Some(VanillaMenu::StationIdentity { window, kind }) if fields.window == window => {
-                Some(Some(kind.to_owned()))
-            }
+            Some(
+                VanillaMenu::StationIdentity { window, kind }
+                | VanillaMenu::Station { window, kind, .. }
+                | VanillaMenu::CustomMod { window, kind },
+            ) if fields.window == window => Some(Some(kind.to_owned())),
             _ => None,
         }
     }
@@ -852,6 +952,10 @@ impl mod_api::prelude::MenusBackend for MenuTestHost {
             Some(VanillaMenu::Chest3 { window }) if fields.window == window => Some(63),
             Some(VanillaMenu::Furnace { window }) if fields.window == window => Some(39),
             Some(VanillaMenu::Crafting { window }) if fields.window == window => Some(46),
+            Some(VanillaMenu::Station {
+                window, own_slots, ..
+            }) if fields.window == window => Some(own_slots + 36),
+            Some(VanillaMenu::CustomMod { window, .. }) if fields.window == window => Some(39),
             Some(VanillaMenu::StationIdentity { window, kind }) if fields.window == window => {
                 Some(match kind {
                     "minecraft:stonecutter" | "minecraft:enchantment" => 38,
@@ -877,27 +981,37 @@ impl mod_api::prelude::MenusBackend for MenuTestHost {
         Some(self.menu_is(menu)?.cursor.clone())
     }
     fn menu_slot_backing(&self, menu: MenuRef, slot: usize) -> Option<MenuSlotBacking> {
-        let fields = menu.fields();
-        if fields.window == 0 {
-            return inventory_menu_backing(slot);
+        // Upstream Sunrise keeps `menu_slot_backing` `Side: server` even after #6835, so client
+        // test modes always answer `None` here to prove client prediction never relies on it.
+        if self.client_slot_rules != ClientSlotRulesMode::ServerDefault {
+            return None;
         }
-        if let Some(open) = self.menu_is(menu) {
-            return self.backing(open, slot);
-        }
-        let level = self.fake.level.level();
-        vanilla_menu_backing(self.vanilla_menu?, fields.window, level, slot)
+        self.resolved_slot_backing(menu, slot)
     }
     fn menu_slot_holds(&self, menu: MenuRef, slot: usize, stack: &ItemStack) -> Option<u32> {
-        let backing = self.menu_slot_backing(menu, slot)?;
+        match self.client_slot_rules {
+            ClientSlotRulesMode::ClientWithoutSlotRules => return None,
+            ClientSlotRulesMode::ClientRestricted { holds, .. } => return Some(holds),
+            ClientSlotRulesMode::ServerDefault | ClientSlotRulesMode::ClientWithSlotRules => {}
+        }
+        let backing = self.resolved_slot_backing(menu, slot)?;
         if matches!(backing, MenuSlotBacking::Player(_)) {
             // A plain `Slot` over `Inventory`: `min(99, the item's max)`.
             let max = mod_api::prelude::ItemsHost::max_stack_size(self, stack.item())?;
             return Some(max.min(99));
         }
+        if matches!(backing, MenuSlotBacking::CraftResult) {
+            return Some(0);
+        }
         Some(99)
     }
     fn menu_slot_gives(&self, menu: MenuRef, slot: usize) -> Option<bool> {
-        self.menu_slot_backing(menu, slot).map(|_| true)
+        match self.client_slot_rules {
+            ClientSlotRulesMode::ClientWithoutSlotRules => return None,
+            ClientSlotRulesMode::ClientRestricted { gives, .. } => return Some(gives),
+            ClientSlotRulesMode::ServerDefault | ClientSlotRulesMode::ClientWithSlotRules => {}
+        }
+        self.resolved_slot_backing(menu, slot).map(|_| true)
     }
 }
 impl mod_api::prelude::MenusClientBackend for MenuTestHost {}
@@ -1037,6 +1151,31 @@ fn vanilla_menu_backing(
         VanillaMenu::StationIdentity { window: open, .. } if open == window => {
             Some(MenuSlotBacking::Player(slot))
         }
+        VanillaMenu::Station {
+            window: open,
+            own_slots,
+            ..
+        } if open == window => {
+            if slot < own_slots {
+                Some(MenuSlotBacking::BlockEntity {
+                    level,
+                    pos: POS,
+                    slot,
+                })
+            } else if slot < own_slots + 27 {
+                Some(MenuSlotBacking::Player(slot - own_slots + 9))
+            } else if slot < own_slots + 36 {
+                Some(MenuSlotBacking::Player(slot - own_slots - 27))
+            } else {
+                None
+            }
+        }
+        VanillaMenu::CustomMod { window: open, .. } if open == window => match slot {
+            0..=2 => Some(MenuSlotBacking::Owned(slot)),
+            3..=29 => Some(MenuSlotBacking::Player(slot - 3 + 9)),
+            30..=38 => Some(MenuSlotBacking::Player(slot - 30)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1435,6 +1574,43 @@ fn report_row(java: &HorizonJava) -> serde_json::Value {
 fn counted(java: &HorizonJava) -> Vec<(String, usize)> {
     let state: std::sync::MutexGuard<'_, State> = java.state.lock().unwrap();
     state.jars[0].host.unknown_host_calls()
+}
+
+/// Boot `jar` on `java.client` (with `CLIENT` environment, optional bootstrap static injectors,
+/// and `"main"` entrypoints) so client-side `ItemPart` hooks run against the resident client jar.
+fn attach_client_jar(java: &HorizonJava, jar: Arc<NativeJar>, bootstrap: bool) {
+    let mut host = jar
+        .try_seed_host(
+            StdHost::new()
+                .with_game_version("26.3")
+                .with_environment_type("CLIENT"),
+        )
+        .expect("seed client host");
+    if bootstrap {
+        let mut units = vec![crate::runtime::BootstrapUnit {
+            runner: jar.as_ref(),
+            host: &mut host,
+            sources: vec![jar.as_ref()],
+        }];
+        assert_eq!(
+            crate::runtime::run_bootstrap_injectors(
+                &mut units,
+                &crate::runtime::ExecutionBudget::UNBOUNDED,
+            ),
+            Vec::<String>::new()
+        );
+    }
+    for entry in jar.discover_entrypoints("main") {
+        jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+            .expect("run client main");
+    }
+    java.lock_client()
+        .push_test_jar("fixture.jar", "fixture", jar, host);
+}
+
+/// The client resident jar's counted calls so far, by name.
+fn client_counted(java: &HorizonJava) -> Vec<(String, usize)> {
+    java.lock_client().first_jar_counted()
 }
 
 fn on_a_big_stack(name: &str, run: impl FnOnce() + Send + 'static) {
@@ -3160,9 +3336,35 @@ const ITEM_PART_SOURCES: &[(&str, &str)] = &[
          }",
     ),
     (
+        "net/minecraft/util/RandomSource.java",
+        "package net.minecraft.util;\n\
+         public interface RandomSource { float nextFloat(); }",
+    ),
+    (
+        "net/minecraft/server/MinecraftServer.java",
+        "package net.minecraft.server;\n\
+         public class MinecraftServer {}",
+    ),
+    (
+        "net/minecraft/sounds/SoundEvent.java",
+        "package net.minecraft.sounds;\n\
+         public final class SoundEvent {}",
+    ),
+    (
+        "net/minecraft/sounds/SoundEvents.java",
+        "package net.minecraft.sounds;\n\
+         public final class SoundEvents { public static final SoundEvent BUNDLE_INSERT = null; }",
+    ),
+    (
         "net/minecraft/world/level/Level.java",
         "package net.minecraft.world.level;\n\
-         public abstract class Level { public boolean isClientSide() { return false; } }",
+         import net.minecraft.server.MinecraftServer;\n\
+         import net.minecraft.util.RandomSource;\n\
+         public abstract class Level {\n\
+           public boolean isClientSide() { return false; }\n\
+           public MinecraftServer getServer() { return null; }\n\
+           public RandomSource getRandom() { return null; }\n\
+         }",
     ),
     (
         "net/minecraft/util/Prediction.java",
@@ -3170,7 +3372,12 @@ const ITEM_PART_SOURCES: &[(&str, &str)] = &[
     ),
     (
         "net/minecraft/world/entity/SlotAccess.java",
-        "package net.minecraft.world.entity; public interface SlotAccess {}",
+        "package net.minecraft.world.entity;\n\
+         import net.minecraft.world.item.ItemStack;\n\
+         public interface SlotAccess {\n\
+           ItemStack get();\n\
+           boolean set(ItemStack stack);\n\
+         }",
     ),
     (
         "net/minecraft/world/item/Item.java",
@@ -3208,16 +3415,25 @@ const ITEM_PART_SOURCES: &[(&str, &str)] = &[
         "package net.minecraft.world.item;\n\
          import net.minecraft.world.level.ItemLike;\n\
          public final class ItemStack {\n\
+           public static final ItemStack EMPTY = null;\n\
            public ItemStack(ItemLike item, int count) {}\n\
            public Item getItem() { return null; }\n\
+           public boolean isEmpty() { return false; }\n\
+           public int getCount() { return 0; }\n\
+           public ItemStack copyWithCount(int count) { return null; }\n\
            public void shrink(int amount) {}\n\
          }",
     ),
     (
         "net/minecraft/world/inventory/Slot.java",
         "package net.minecraft.world.inventory;\n\
+         import net.minecraft.world.entity.player.Player;\n\
          import net.minecraft.world.item.ItemStack;\n\
-         public class Slot { public ItemStack getItem() { return null; } }",
+         public class Slot {\n\
+           public ItemStack getItem() { return null; }\n\
+           public boolean allowModification(Player player) { return true; }\n\
+           public ItemStack safeTake(int count, int limit, Player player) { return null; }\n\
+         }",
     ),
     (
         "net/minecraft/world/entity/item/ItemEntity.java",
@@ -3230,11 +3446,15 @@ const ITEM_PART_SOURCES: &[(&str, &str)] = &[
     (
         "net/minecraft/world/entity/player/Player.java",
         "package net.minecraft.world.entity.player;\n\
+         import net.minecraft.sounds.SoundEvent;\n\
          import net.minecraft.util.Prediction;\n\
          import net.minecraft.world.InteractionHand;\n\
          import net.minecraft.world.entity.item.ItemEntity;\n\
          import net.minecraft.world.item.ItemStack;\n\
+         import net.minecraft.world.level.Level;\n\
          public abstract class Player {\n\
+           public Level level() { return null; }\n\
+           public void playSound(SoundEvent sound, float volume, float pitch) {}\n\
            public ItemStack getItemInHand(InteractionHand hand) { return null; }\n\
            public ItemEntity drop(ItemStack stack, boolean retainOwnership, Prediction prediction) { return null; }\n\
          }",
@@ -3266,6 +3486,15 @@ const ITEM_PART_SOURCES: &[(&str, &str)] = &[
              Identifier noop = Identifier.fromNamespaceAndPath(\"demo\", \"noop_clicker\");\n\
              Registry.register(BuiltInRegistries.ITEM, noop,\n\
                  new NoopClicker(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, noop))));\n\
+             Identifier side = Identifier.fromNamespaceAndPath(\"demo\", \"side_probe\");\n\
+             Registry.register(BuiltInRegistries.ITEM, side,\n\
+                 new SideProbe(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, side))));\n\
+             Identifier pouch = Identifier.fromNamespaceAndPath(\"demo\", \"client_pouch\");\n\
+             Registry.register(BuiltInRegistries.ITEM, pouch,\n\
+                 new ClientPouch(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, pouch))));\n\
+             Identifier sound = Identifier.fromNamespaceAndPath(\"demo\", \"sound_clicker\");\n\
+             Registry.register(BuiltInRegistries.ITEM, sound,\n\
+                 new SoundClicker(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, sound))));\n\
            }\n\
          }",
     ),
@@ -3357,6 +3586,75 @@ const ITEM_PART_SOURCES: &[(&str, &str)] = &[
            public Breaker(Properties properties) { super(properties); }\n\
            @Override public void onDestroyed(ItemEntity entity) {\n\
              throw new IllegalStateException(\"onDestroyed threw\");\n\
+           }\n\
+         }",
+    ),
+    (
+        "demo/SideProbe.java",
+        "package demo;\n\
+         import net.minecraft.world.entity.player.Player;\n\
+         import net.minecraft.world.inventory.ClickAction;\n\
+         import net.minecraft.world.inventory.Slot;\n\
+         import net.minecraft.world.item.Item;\n\
+         import net.minecraft.world.item.ItemStack;\n\
+         /** Returns true iff `player.level()` is a client level (`isClientSide() && getServer() == null`). */\n\
+         public class SideProbe extends Item {\n\
+           public SideProbe(Properties properties) { super(properties); }\n\
+           @Override public boolean overrideStackedOnOther(ItemStack me, Slot slot, ClickAction action, Player player) {\n\
+             return player.level().isClientSide() && player.level().getServer() == null;\n\
+           }\n\
+         }",
+    ),
+    (
+        "demo/ClientPouch.java",
+        "package demo;\n\
+         import net.minecraft.world.entity.SlotAccess;\n\
+         import net.minecraft.world.entity.player.Player;\n\
+         import net.minecraft.world.inventory.ClickAction;\n\
+         import net.minecraft.world.inventory.Slot;\n\
+         import net.minecraft.world.item.Item;\n\
+         import net.minecraft.world.item.ItemStack;\n\
+         /** Deterministic pouch-like override exercising `safeTake` (`Take(1)`) and `SlotAccess.set`. */\n\
+         public class ClientPouch extends Item {\n\
+           public ClientPouch(Properties properties) { super(properties); }\n\
+           @Override public boolean overrideStackedOnOther(ItemStack me, Slot slot, ClickAction action, Player player) {\n\
+             if (action != ClickAction.SECONDARY || !slot.allowModification(player)) { return false; }\n\
+             ItemStack target = slot.getItem();\n\
+             if (target.isEmpty() || !target.getItem().canFitInsideContainerItems()) { return false; }\n\
+             slot.safeTake(1, 1, player);\n\
+             return true;\n\
+           }\n\
+           @Override public boolean overrideOtherStackedOnMe(ItemStack me, ItemStack other, Slot slot, ClickAction action, Player player, SlotAccess access) {\n\
+             if (action != ClickAction.SECONDARY || !slot.allowModification(player)) { return false; }\n\
+             if (other.isEmpty() || !other.getItem().canFitInsideContainerItems()) { return false; }\n\
+             if (other.getCount() > 1) {\n\
+               access.set(other.copyWithCount(other.getCount() - 1));\n\
+             } else {\n\
+               access.set(ItemStack.EMPTY);\n\
+             }\n\
+             return true;\n\
+           }\n\
+         }",
+    ),
+    (
+        "demo/SoundClicker.java",
+        "package demo;\n\
+         import net.minecraft.sounds.SoundEvents;\n\
+         import net.minecraft.world.entity.player.Player;\n\
+         import net.minecraft.world.inventory.ClickAction;\n\
+         import net.minecraft.world.inventory.Slot;\n\
+         import net.minecraft.world.item.Item;\n\
+         import net.minecraft.world.item.ItemStack;\n\
+         /** Plays a bundle sound: primary uses a constant pitch, secondary draws `level.getRandom().nextFloat()`. */\n\
+         public class SoundClicker extends Item {\n\
+           public SoundClicker(Properties properties) { super(properties); }\n\
+           @Override public boolean overrideStackedOnOther(ItemStack me, Slot slot, ClickAction action, Player player) {\n\
+             if (action == ClickAction.PRIMARY) {\n\
+               player.playSound(SoundEvents.BUNDLE_INSERT, 0.8f, 1.0f);\n\
+               return true;\n\
+             }\n\
+             player.playSound(SoundEvents.BUNDLE_INSERT, 0.8f, 0.8f + player.level().getRandom().nextFloat() * 0.4f);\n\
+             return true;\n\
            }\n\
          }",
     ),
@@ -4552,6 +4850,1038 @@ fn real_runes_pouch_clicks_across_crafting_table_inventory_chest_and_furnace() {
                         4
                     ),
                 ]
+            );
+        });
+    });
+}
+
+/// Client-side prediction for `ItemPart::item_stacked_on_other` (upstream Sunrise #6835, where
+/// `MenuRef::slot_holds` and `slot_gives` answer on the client while `slot_backing` stays
+/// server-only).
+///
+/// Exercises:
+/// 1. `demo:side_probe`: `player.level().isClientSide() == true` and `getServer() == null` on
+///    `HostSide::Client`, versus `false` on `HostSide::Server`.
+/// 2. `demo:fitter` and `demo:client_pouch` (`CarriedOnOther` with `Take(1)`, `OtherStackedOnMe`
+///    with `Set(Some)` and `Set(None)`) across Inventory, Chest, Furnace, Crafting Table, and all
+///    7 workstations under `ClientWithSlotRules` (`slot_backing == None`), verifying exact parity
+///    with the server and 0 counted calls.
+/// 3. Refusal/decline gates: armour (`36..=39`), offhand (`40`), station/crafting/chest own slots
+///    (`container != 0`), non-vanilla mod menu (`VanillaMenu::CustomMod`), and restricted slot
+///    rules (`gives = false` or `holds = 1`) all decline with `Flow::Continue` and count
+///    `item_stacked_on_other:clicked slot rules`.
+/// 4. Unavailable-rules fallbacks: pre-#6835 Sunrise (`ClientWithoutSlotRules`, `slot_holds`/
+///    `slot_gives == None`) and missing container menu (`VanillaMenu::MenuUnavailable`) decline
+///    with `Flow::Continue` and count `item_stacked_on_other:client prediction`.
+/// 5. Clicked-stack mismatch (`inventory[container_slot] != click.clicked`) refuses
+///    (`Flow::Cancel`, `handled: true`, `Keep`/`Keep`) and counts
+///    `item_stacked_on_other:clicked slot mismatch`, matching the server.
+/// 6. Genuine throwing override (`demo:thrower`) refuses and counts
+///    `item_stacked_on_other:failed`.
+/// 7. Sound-playing overrides (`demo:sound_clicker`, both constant-pitch `playSound` and
+///    `level.getRandom().nextFloat() + playSound`): Sunrise has no client `ClientLevel.random`
+///    lend and no seeded `play_local_sound`, so both count honestly, play no mis-seeded local
+///    sound, and fall back to `Flow::Continue` without recording a failure.
+#[test]
+fn client_click_prediction_covers_all_vanilla_menus_refusals_and_fallbacks() {
+    use mod_api::{
+        ClickedStackResult, Flow, StackResult, StackedOnOther, StackedOnOtherDirection,
+        StackedOnOtherResult,
+    };
+    struct ItemPartBridge {
+        java: Arc<HorizonJava>,
+        items: &'static [&'static str],
+    }
+    #[mod_api::__subscriptions]
+    impl Hooks for ItemPartBridge {
+        fn register(&self, registrar: &mut dyn Registrar, _context: &RegistrationContext) {
+            for item in self.items {
+                let key = registrar.item_key(item);
+                registrar.item_part(
+                    key,
+                    crate::item_parts::JavaItemPart::new(
+                        Arc::clone(&self.java.state),
+                        Arc::clone(&self.java.client),
+                        (*item).to_owned(),
+                    ),
+                );
+            }
+        }
+    }
+    const ITEMS: &[&str] = &[
+        "demo:fitter",
+        "demo:side_probe",
+        "demo:client_pouch",
+        "demo:thrower",
+        "demo:sound_clicker",
+    ];
+    on_a_big_stack("item-part-client-prediction", || {
+        let jar = Arc::new(
+            NativeJar::from_bytes(&javac_jar(&[ITEM_PART_SOURCES], "demo.ItemProbe"))
+                .expect("load the fixture jar"),
+        );
+        let java = java_with(Arc::clone(&jar));
+        attach_client_jar(&java, jar, false);
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "horizon_java",
+            Box::new(ItemPartBridge {
+                java: Arc::clone(&java),
+                items: ITEMS,
+            }),
+        )]
+        .into();
+        mod_api::testing::with_mods(mods.clone(), || {
+            mod_api::__private::part_tests::install_parts_fixture(&mods)
+                .expect("install item parts");
+            let mut host = MenuTestHost::new(
+                &[
+                    "demo:fitter",
+                    "demo:side_probe",
+                    "demo:client_pouch",
+                    "demo:thrower",
+                    "demo:sound_clicker",
+                    "minecraft:cobblestone",
+                    "minecraft:shulker_box",
+                    "minecraft:diamond",
+                ],
+                &[],
+            );
+            let dispatch = |host: &mut MenuTestHost,
+                            client: bool,
+                            part_key: &str,
+                            direction: StackedOnOtherDirection,
+                            mut click: StackedOnOther| {
+                click.direction = direction;
+                let mut result = StackedOnOtherResult::default();
+                let mut canceled = false;
+                let side = if client {
+                    HostSide::Client(host)
+                } else {
+                    HostSide::Server(host)
+                };
+                mod_api::dispatch_item_stacked_on_other_part(
+                    side,
+                    part_key,
+                    &click,
+                    &mut result,
+                    &mut canceled,
+                );
+                let flow = if canceled {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                };
+                (flow, result)
+            };
+
+            // 1. Side check: `demo:side_probe` sees `ClientLevel` on client and `ServerLevel` on server.
+            host.world.inventory[4] = Some(host.stack("minecraft:cobblestone", 1));
+            let probe_click = StackedOnOther::new(
+                Some(UUID),
+                Some(ENTITY_ID as i32),
+                40,
+                0,
+                4,
+                false,
+                Some(host.stack("demo:side_probe", 1)),
+                host.world.inventory[4].clone(),
+            );
+            host.client_slot_rules = ClientSlotRulesMode::ServerDefault;
+            let (server_flow, server_res) = dispatch(
+                &mut host,
+                false,
+                "demo:side_probe",
+                StackedOnOtherDirection::CarriedOnOther,
+                probe_click.clone(),
+            );
+            assert!(matches!(server_flow, Flow::Continue) && !server_res.handled);
+            host.client_slot_rules = ClientSlotRulesMode::ClientWithSlotRules;
+            let (client_flow, client_res) = dispatch(
+                &mut host,
+                true,
+                "demo:side_probe",
+                StackedOnOtherDirection::CarriedOnOther,
+                probe_click,
+            );
+            assert!(matches!(client_flow, Flow::Cancel) && client_res.handled);
+            assert_eq!(counted(&java), []);
+            assert_eq!(client_counted(&java), []);
+
+            // 2. Inventory, Chest, Furnace, Crafting Table, and all 7 workstations under #6835
+            //    client rules (`slot_backing == None`, `slot_gives` / `slot_holds` answering):
+            //    verify both `CarriedOnOther` (`Take(1)`) and `OtherStackedOnMe` (`Set(Some)` and
+            //    `Set(None)`), plus exact parity with server_click and 0 counted calls.
+            let menus = [
+                ("inventory", None, 9usize, 36usize),
+                ("chest_9x3", Some(VanillaMenu::Chest3 { window: 3 }), 27, 54),
+                ("furnace", Some(VanillaMenu::Furnace { window: 4 }), 3, 30),
+                (
+                    "crafting",
+                    Some(VanillaMenu::Crafting { window: 2 }),
+                    10,
+                    37,
+                ),
+                (
+                    "stonecutter",
+                    Some(VanillaMenu::Station {
+                        window: 10,
+                        kind: "minecraft:stonecutter",
+                        own_slots: 2,
+                    }),
+                    2,
+                    29,
+                ),
+                (
+                    "enchantment",
+                    Some(VanillaMenu::Station {
+                        window: 11,
+                        kind: "minecraft:enchantment",
+                        own_slots: 2,
+                    }),
+                    2,
+                    29,
+                ),
+                (
+                    "anvil",
+                    Some(VanillaMenu::Station {
+                        window: 12,
+                        kind: "minecraft:anvil",
+                        own_slots: 3,
+                    }),
+                    3,
+                    30,
+                ),
+                (
+                    "grindstone",
+                    Some(VanillaMenu::Station {
+                        window: 13,
+                        kind: "minecraft:grindstone",
+                        own_slots: 3,
+                    }),
+                    3,
+                    30,
+                ),
+                (
+                    "cartography_table",
+                    Some(VanillaMenu::Station {
+                        window: 14,
+                        kind: "minecraft:cartography_table",
+                        own_slots: 3,
+                    }),
+                    3,
+                    30,
+                ),
+                (
+                    "smithing",
+                    Some(VanillaMenu::Station {
+                        window: 15,
+                        kind: "minecraft:smithing",
+                        own_slots: 4,
+                    }),
+                    4,
+                    31,
+                ),
+                (
+                    "loom",
+                    Some(VanillaMenu::Station {
+                        window: 16,
+                        kind: "minecraft:loom",
+                        own_slots: 4,
+                    }),
+                    4,
+                    31,
+                ),
+            ];
+            for (name, menu, main_start, hotbar_start) in menus {
+                host.vanilla_menu = menu;
+                // Hotbar 4 = cobblestone x5 (`Take(1)`), Hotbar 5 = shulker_box x1 (refused by item),
+                // Main inv 9 = client_pouch x1 (`OtherStackedOnMe` `Set(Some)` and `Set(None)`).
+                host.world.inventory[4] = Some(host.stack("minecraft:cobblestone", 5));
+                host.world.inventory[5] = Some(host.stack("minecraft:shulker_box", 1));
+                host.world.inventory[9] = Some(host.stack("demo:client_pouch", 1));
+
+                let take_click = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    hotbar_start + 4,
+                    0,
+                    4,
+                    false,
+                    Some(host.stack("demo:client_pouch", 1)),
+                    host.world.inventory[4].clone(),
+                );
+                host.client_slot_rules = ClientSlotRulesMode::ServerDefault;
+                let (s_flow, s_res) = dispatch(
+                    &mut host,
+                    false,
+                    "demo:client_pouch",
+                    StackedOnOtherDirection::CarriedOnOther,
+                    take_click.clone(),
+                );
+                host.client_slot_rules = ClientSlotRulesMode::ClientWithSlotRules;
+                let (c_flow, c_res) = dispatch(
+                    &mut host,
+                    true,
+                    "demo:client_pouch",
+                    StackedOnOtherDirection::CarriedOnOther,
+                    take_click,
+                );
+                assert!(matches!(c_flow, Flow::Cancel) && c_res.handled, "{name}");
+                assert_eq!(c_res.clicked, ClickedStackResult::Take(1), "{name}");
+                assert_eq!(c_res.carried, StackResult::Keep, "{name}");
+                assert_eq!(
+                    (matches!(c_flow, Flow::Cancel), c_res),
+                    (matches!(s_flow, Flow::Cancel), s_res),
+                    "{name}: client Take(1) must match server"
+                );
+
+                // Shulker box at hotbar 5: Java returns `false` -> Flow::Continue, Keep/Keep.
+                let shulker_click = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    hotbar_start + 5,
+                    0,
+                    5,
+                    false,
+                    Some(host.stack("demo:client_pouch", 1)),
+                    host.world.inventory[5].clone(),
+                );
+                let (c_flow, c_res) = dispatch(
+                    &mut host,
+                    true,
+                    "demo:client_pouch",
+                    StackedOnOtherDirection::CarriedOnOther,
+                    shulker_click,
+                );
+                assert!(matches!(c_flow, Flow::Continue) && !c_res.handled, "{name}");
+                assert_eq!(c_res.clicked, ClickedStackResult::Keep, "{name}");
+                assert_eq!(c_res.carried, StackResult::Keep, "{name}");
+
+                // `OtherStackedOnMe` on main inv 9 with 3 diamonds -> cursor shrinks to 2 diamonds.
+                let partial_click = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    main_start,
+                    0,
+                    9,
+                    false,
+                    Some(host.stack("minecraft:diamond", 3)),
+                    host.world.inventory[9].clone(),
+                );
+                let (c_flow, c_res) = dispatch(
+                    &mut host,
+                    true,
+                    "demo:client_pouch",
+                    StackedOnOtherDirection::OtherStackedOnMe,
+                    partial_click,
+                );
+                assert!(matches!(c_flow, Flow::Cancel) && c_res.handled, "{name}");
+                assert_eq!(
+                    c_res.carried,
+                    StackResult::Set(Some(host.stack("minecraft:diamond", 2))),
+                    "{name}"
+                );
+                assert_eq!(c_res.clicked, ClickedStackResult::Keep, "{name}");
+
+                // `OtherStackedOnMe` with 1 diamond -> cursor becomes empty (`Set(None)`).
+                let empty_click = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    main_start,
+                    0,
+                    9,
+                    false,
+                    Some(host.stack("minecraft:diamond", 1)),
+                    host.world.inventory[9].clone(),
+                );
+                let (c_flow, c_res) = dispatch(
+                    &mut host,
+                    true,
+                    "demo:client_pouch",
+                    StackedOnOtherDirection::OtherStackedOnMe,
+                    empty_click,
+                );
+                assert!(matches!(c_flow, Flow::Cancel) && c_res.handled, "{name}");
+                assert_eq!(c_res.carried, StackResult::Set(None), "{name}");
+                assert_eq!(c_res.clicked, ClickedStackResult::Keep, "{name}");
+            }
+            assert_eq!(counted(&java), []);
+            assert_eq!(client_counted(&java), []);
+
+            // 3. Refusal/decline gates -> `Flow::Continue`, `!handled`, counted as
+            //    `item_stacked_on_other:clicked slot rules`.
+            host.client_slot_rules = ClientSlotRulesMode::ClientWithSlotRules;
+            host.world.inventory[0] = Some(host.stack("minecraft:cobblestone", 1));
+            host.world.inventory[4] = Some(host.stack("minecraft:cobblestone", 1));
+            let slot_rule_declines = [
+                ("armor helmet (inv 39)", None, 5usize, 0usize, 39usize),
+                ("armor boots (inv 36)", None, 8, 0, 36),
+                ("offhand (inv 40)", None, 45, 0, 40),
+                (
+                    "chest slot 0",
+                    Some(VanillaMenu::Chest3 { window: 3 }),
+                    0,
+                    1,
+                    0,
+                ),
+                (
+                    "crafting result 0",
+                    Some(VanillaMenu::Crafting { window: 2 }),
+                    0,
+                    3,
+                    0,
+                ),
+                (
+                    "stonecutter input 0",
+                    Some(VanillaMenu::Station {
+                        window: 10,
+                        kind: "minecraft:stonecutter",
+                        own_slots: 2,
+                    }),
+                    0,
+                    1,
+                    0,
+                ),
+                (
+                    "non-vanilla mod menu",
+                    Some(VanillaMenu::CustomMod {
+                        window: 20,
+                        kind: "demo:bench",
+                    }),
+                    34,
+                    0,
+                    4,
+                ),
+            ];
+            for (case, menu, slot, container, container_slot) in slot_rule_declines {
+                host.vanilla_menu = menu;
+                let click = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    slot,
+                    container,
+                    container_slot,
+                    false,
+                    Some(host.stack("demo:fitter", 1)),
+                    Some(host.stack("minecraft:cobblestone", 1)),
+                );
+                let (flow, res) = dispatch(
+                    &mut host,
+                    true,
+                    "demo:fitter",
+                    StackedOnOtherDirection::CarriedOnOther,
+                    click,
+                );
+                assert!(
+                    matches!(flow, Flow::Continue) && !res.handled,
+                    "{case}: must be declined"
+                );
+                assert_eq!(res.clicked, ClickedStackResult::Keep, "{case}");
+                assert_eq!(res.carried, StackResult::Keep, "{case}");
+            }
+            // Restricted slot rules (`gives = false`, then `holds = 1` on stackable cobblestone).
+            host.vanilla_menu = None;
+            for (case, mode) in [
+                (
+                    "slot_gives false",
+                    ClientSlotRulesMode::ClientRestricted {
+                        gives: false,
+                        holds: 64,
+                    },
+                ),
+                (
+                    "slot_holds restricted to 1",
+                    ClientSlotRulesMode::ClientRestricted {
+                        gives: true,
+                        holds: 1,
+                    },
+                ),
+            ] {
+                host.client_slot_rules = mode;
+                let click = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    40,
+                    0,
+                    4,
+                    false,
+                    Some(host.stack("demo:fitter", 1)),
+                    host.world.inventory[4].clone(),
+                );
+                let (flow, res) = dispatch(
+                    &mut host,
+                    true,
+                    "demo:fitter",
+                    StackedOnOtherDirection::CarriedOnOther,
+                    click,
+                );
+                assert!(
+                    matches!(flow, Flow::Continue) && !res.handled,
+                    "{case}: must be declined"
+                );
+            }
+
+            // 4. Unavailable-rules fallbacks (pre-#6835 `ClientWithoutSlotRules` and
+            //    `MenuUnavailable`) -> `Flow::Continue`, counted as `client prediction`.
+            for (case, menu, mode) in [
+                (
+                    "pre-#6835 slot rules None",
+                    None,
+                    ClientSlotRulesMode::ClientWithoutSlotRules,
+                ),
+                (
+                    "container_menu None",
+                    Some(VanillaMenu::MenuUnavailable),
+                    ClientSlotRulesMode::ClientWithSlotRules,
+                ),
+            ] {
+                host.vanilla_menu = menu;
+                host.client_slot_rules = mode;
+                let click = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    40,
+                    0,
+                    4,
+                    false,
+                    Some(host.stack("demo:fitter", 1)),
+                    host.world.inventory[4].clone(),
+                );
+                let (flow, res) = dispatch(
+                    &mut host,
+                    true,
+                    "demo:fitter",
+                    StackedOnOtherDirection::CarriedOnOther,
+                    click,
+                );
+                assert!(
+                    matches!(flow, Flow::Continue) && !res.handled,
+                    "{case}: must fall back to vanilla prediction"
+                );
+            }
+
+            // 5. Clicked-stack mismatch -> refused (`Flow::Cancel`, `handled: true`, Keep/Keep),
+            //    counted as `clicked slot mismatch`.
+            host.vanilla_menu = None;
+            host.client_slot_rules = ClientSlotRulesMode::ClientWithSlotRules;
+            let mismatch_click = StackedOnOther::new(
+                Some(UUID),
+                Some(ENTITY_ID as i32),
+                40,
+                0,
+                4,
+                false,
+                Some(host.stack("demo:fitter", 1)),
+                Some(host.stack("minecraft:diamond", 2)),
+            );
+            let (flow, res) = dispatch(
+                &mut host,
+                true,
+                "demo:fitter",
+                StackedOnOtherDirection::CarriedOnOther,
+                mismatch_click,
+            );
+            assert!(matches!(flow, Flow::Cancel) && res.handled);
+            assert_eq!(res.clicked, ClickedStackResult::Keep);
+            assert_eq!(res.carried, StackResult::Keep);
+
+            // 6. Genuine throwing override (`demo:thrower`) -> refused (`Flow::Cancel`, `handled`),
+            //    counted as `item_stacked_on_other:failed`.
+            let throw_click = StackedOnOther::new(
+                Some(UUID),
+                Some(ENTITY_ID as i32),
+                40,
+                0,
+                4,
+                false,
+                Some(host.stack("demo:thrower", 1)),
+                host.world.inventory[4].clone(),
+            );
+            let (flow, res) = dispatch(
+                &mut host,
+                true,
+                "demo:thrower",
+                StackedOnOtherDirection::CarriedOnOther,
+                throw_click,
+            );
+            assert!(matches!(flow, Flow::Cancel) && res.handled);
+            assert_eq!(res.clicked, ClickedStackResult::Keep);
+            assert_eq!(res.carried, StackResult::Keep);
+
+            // 7. Sound-playing override (`demo:sound_clicker`):
+            //    - Primary (constant-pitch `playSound`): `ClientLevel.random` is unseeded on the
+            //      client, so `LocalPlayer.playSound` counts and falls back to `Flow::Continue`
+            //      with no mis-seeded local sound played.
+            //    - Secondary (`level.getRandom().nextFloat() + playSound`, as `BundleItem` and
+            //      Runes `CustomBundleItem` do): `Level#getRandom()` counts and returns null,
+            //      causing an NPE after a counted host call; client prediction falls back cleanly
+            //      to `Flow::Continue` without recording `item_stacked_on_other:failed`.
+            for (label, primary) in [
+                ("constant-pitch sound", true),
+                ("random-pitch sound", false),
+            ] {
+                let sound_click = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    40,
+                    0,
+                    4,
+                    primary,
+                    Some(host.stack("demo:sound_clicker", 1)),
+                    host.world.inventory[4].clone(),
+                );
+                let (flow, res) = dispatch(
+                    &mut host,
+                    true,
+                    "demo:sound_clicker",
+                    StackedOnOtherDirection::CarriedOnOther,
+                    sound_click,
+                );
+                assert!(
+                    matches!(flow, Flow::Continue) && !res.handled,
+                    "{label}: must fall back cleanly to vanilla prediction"
+                );
+                assert_eq!(res.clicked, ClickedStackResult::Keep, "{label}");
+                assert_eq!(res.carried, StackResult::Keep, "{label}");
+            }
+            assert!(
+                host.local_sounds.borrow().is_empty(),
+                "no mis-seeded local sound may be played without ClientLevel.random / seeded play_local_sound"
+            );
+
+            let counts = client_counted(&java);
+            assert!(
+                counts.contains(&(
+                    "bridge: item_stacked_on_other:clicked slot rules".to_owned(),
+                    9
+                )),
+                "{counts:?}"
+            );
+            assert!(
+                counts.contains(&(
+                    "bridge: item_stacked_on_other:client prediction".to_owned(),
+                    2
+                )),
+                "{counts:?}"
+            );
+            assert!(
+                counts.contains(&(
+                    "bridge: item_stacked_on_other:clicked slot mismatch".to_owned(),
+                    1
+                )),
+                "{counts:?}"
+            );
+            assert!(
+                counts.contains(&("bridge: item_stacked_on_other:failed".to_owned(), 1)),
+                "only demo:thrower should record failed, not sound_clicker's counted-call NPE: {counts:?}"
+            );
+            assert!(
+                counts
+                    .iter()
+                    .any(|(name, _)| name.contains("Level#getRandom")),
+                "random-pitch sound click must count Level#getRandom(): {counts:?}"
+            );
+        });
+    });
+}
+
+/// Real Runes 1.3.2 jar client-side click prediction across Inventory, Chest, Furnace, Crafting
+/// Table, and all 7 workstations under upstream Sunrise #6835's client slot-rule model
+/// (`slot_backing == None`, `slot_holds`/`slot_gives` answering):
+/// - Deterministic paths that do not call `level.getRandom()` (left-click on pouch, right-click
+///   non-rune cobblestone onto pouch, right-click carried pouch onto cobblestone or shulker box,
+///   right-click empty cursor onto empty pouch) predict identically to the server with 0 counted
+///   calls, preventing vanilla swap flicker.
+/// - Insert/remove paths (`10 runes:fire_stone` into pouch, empty cursor taking from filled
+///   pouch) call `CustomBundleItem.playInsertSound` / `playRemoveOneSound`, which draw
+///   `entity.level().getRandom().nextFloat()` before mutating the stack; because Sunrise does not
+///   lend `ClientLevel.random` on the client (and `play_local_sound` is unseeded), client
+///   prediction counts `Level#getRandom()`, plays no mis-seeded local sound, and falls back
+///   cleanly to `Flow::Continue` without recording `item_stacked_on_other:failed` (Bug E).
+/// - Armor/offhand, station own slots, clicked-stack mismatch, and pre-#6835 `slot_rules == None`
+///   behave identically to the javac suite.
+#[test]
+fn real_runes_pouch_client_click_prediction_across_all_menus() {
+    use mod_api::{
+        ClickedStackResult, Flow, JavaString, StackResult, StackedOnOther, StackedOnOtherResult,
+        Tag,
+    };
+    let Some(jar_path) = std::env::var_os("RUNES_JAR") else {
+        eprintln!("RUNES_JAR is unset; real Runes pouch client prediction test skipped");
+        return;
+    };
+    const POUCH: &str = "runes:small_rune_pouch";
+    const FIRE: &str = "runes:fire_stone";
+    on_a_big_stack("item-part-runes-client-prediction", move || {
+        let jar = Arc::new(NativeJar::from_path(Path::new(&jar_path)).expect("load RUNES_JAR"));
+        let java = java_booted(Arc::clone(&jar));
+        attach_client_jar(&java, jar, true);
+        with_bridge(&java, &[], || {
+            let mut host = MenuTestHost::new(
+                &[
+                    POUCH,
+                    FIRE,
+                    "minecraft:cobblestone",
+                    "minecraft:shulker_box",
+                ],
+                &[],
+            );
+            host.level_random = Some(mod_api::LegacyRandomSource::new(LEVEL_RANDOM_SEED));
+            let part = crate::item_parts::JavaItemPart::new(
+                Arc::clone(&java.state),
+                Arc::clone(&java.client),
+                POUCH.to_owned(),
+            );
+            let empty_pouch = host.stack(POUCH, 1);
+
+            let menus = [
+                ("inventory", None, 40usize),
+                ("chest_9x3", Some(VanillaMenu::Chest3 { window: 3 }), 58),
+                ("furnace", Some(VanillaMenu::Furnace { window: 4 }), 34),
+                ("crafting", Some(VanillaMenu::Crafting { window: 2 }), 41),
+                (
+                    "stonecutter",
+                    Some(VanillaMenu::Station {
+                        window: 10,
+                        kind: "minecraft:stonecutter",
+                        own_slots: 2,
+                    }),
+                    33,
+                ),
+                (
+                    "enchantment",
+                    Some(VanillaMenu::Station {
+                        window: 11,
+                        kind: "minecraft:enchantment",
+                        own_slots: 2,
+                    }),
+                    33,
+                ),
+                (
+                    "anvil",
+                    Some(VanillaMenu::Station {
+                        window: 12,
+                        kind: "minecraft:anvil",
+                        own_slots: 3,
+                    }),
+                    34,
+                ),
+                (
+                    "grindstone",
+                    Some(VanillaMenu::Station {
+                        window: 13,
+                        kind: "minecraft:grindstone",
+                        own_slots: 3,
+                    }),
+                    34,
+                ),
+                (
+                    "cartography_table",
+                    Some(VanillaMenu::Station {
+                        window: 14,
+                        kind: "minecraft:cartography_table",
+                        own_slots: 3,
+                    }),
+                    34,
+                ),
+                (
+                    "smithing",
+                    Some(VanillaMenu::Station {
+                        window: 15,
+                        kind: "minecraft:smithing",
+                        own_slots: 4,
+                    }),
+                    35,
+                ),
+                (
+                    "loom",
+                    Some(VanillaMenu::Station {
+                        window: 16,
+                        kind: "minecraft:loom",
+                        own_slots: 4,
+                    }),
+                    35,
+                ),
+            ];
+
+            for (name, menu, hb4_slot) in menus {
+                host.vanilla_menu = menu;
+                host.client_slot_rules = ClientSlotRulesMode::ClientWithSlotRules;
+                host.world.inventory[4] = Some(empty_pouch.clone());
+                host.world.inventory[5] = Some(host.stack("minecraft:cobblestone", 1));
+                host.world.inventory[6] = Some(host.stack("minecraft:shulker_box", 1));
+
+                // 1. Left-click empty cursor on pouch -> Flow::Continue, !handled, Keep/Keep.
+                let left_click = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    hb4_slot,
+                    0,
+                    4,
+                    true,
+                    None,
+                    Some(empty_pouch.clone()),
+                );
+                let mut res = StackedOnOtherResult::default();
+                let flow = part.client_click(
+                    &mut host,
+                    &left_click,
+                    &mut res,
+                    crate::runtime::ItemClickDirection::OtherStackedOnMe,
+                );
+                assert!(matches!(flow, Flow::Continue) && !res.handled, "{name}");
+                assert_eq!(res.clicked, ClickedStackResult::Keep, "{name}");
+                assert_eq!(res.carried, StackResult::Keep, "{name}");
+
+                // 2. Right-click non-rune cobblestone onto pouch -> CustomBundleItem returns true
+                //    (rejecting non-rune without swapping), handled, Keep/Keep, 0 counted calls.
+                let non_rune_click = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    hb4_slot,
+                    0,
+                    4,
+                    false,
+                    Some(host.stack("minecraft:cobblestone", 4)),
+                    Some(empty_pouch.clone()),
+                );
+                let mut res = StackedOnOtherResult::default();
+                let flow = part.client_click(
+                    &mut host,
+                    &non_rune_click,
+                    &mut res,
+                    crate::runtime::ItemClickDirection::OtherStackedOnMe,
+                );
+                assert!(matches!(flow, Flow::Cancel) && res.handled, "{name}");
+                assert_eq!(res.clicked, ClickedStackResult::Keep, "{name}");
+                assert_eq!(res.carried, StackResult::Keep, "{name}");
+
+                // 3. Right-click empty cursor onto empty pouch -> CustomBundleItem returns true,
+                //    handled, Keep/Keep, 0 counted calls (no vanilla half-stack pickup flicker).
+                let empty_on_empty = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    hb4_slot,
+                    0,
+                    4,
+                    false,
+                    None,
+                    Some(empty_pouch.clone()),
+                );
+                let mut res = StackedOnOtherResult::default();
+                let flow = part.client_click(
+                    &mut host,
+                    &empty_on_empty,
+                    &mut res,
+                    crate::runtime::ItemClickDirection::OtherStackedOnMe,
+                );
+                assert!(matches!(flow, Flow::Cancel) && res.handled, "{name}");
+                assert_eq!(res.clicked, ClickedStackResult::Keep, "{name}");
+                assert_eq!(res.carried, StackResult::Keep, "{name}");
+
+                // 4. Right-click carried pouch onto cobblestone (hb 5) & shulker_box (hb 6) ->
+                //    CustomBundleItem rejects both with `true` and Keep/Keep, 0 counted calls.
+                for (offset, inv_slot) in [(1usize, 5usize), (2, 6)] {
+                    let carried_click = StackedOnOther::new(
+                        Some(UUID),
+                        Some(ENTITY_ID as i32),
+                        hb4_slot + offset,
+                        0,
+                        inv_slot,
+                        false,
+                        Some(empty_pouch.clone()),
+                        host.world.inventory[inv_slot].clone(),
+                    );
+                    let mut res = StackedOnOtherResult::default();
+                    let flow = part.client_click(
+                        &mut host,
+                        &carried_click,
+                        &mut res,
+                        crate::runtime::ItemClickDirection::CarriedOnOther,
+                    );
+                    assert!(matches!(flow, Flow::Cancel) && res.handled, "{name}");
+                    assert_eq!(res.clicked, ClickedStackResult::Keep, "{name}");
+                    assert_eq!(res.carried, StackResult::Keep, "{name}");
+                }
+            }
+            assert_eq!(client_counted(&java), []);
+
+            // 5. Bug E check: inserting 10 fire stones and removing them from a filled pouch both
+            //    call `playInsertSound` / `playRemoveOneSound` -> `level.getRandom().nextFloat()`.
+            //    Because Sunrise has no client `ClientLevel.random` lend (and no seeded
+            //    `play_local_sound`), both count `Level#getRandom()`, play no mis-seeded local
+            //    sound, and fall back to `Flow::Continue` without recording `failed`.
+            host.vanilla_menu = None;
+            host.client_slot_rules = ClientSlotRulesMode::ClientWithSlotRules;
+            host.world.inventory[4] = Some(empty_pouch.clone());
+            let insert_click = StackedOnOther::new(
+                Some(UUID),
+                Some(ENTITY_ID as i32),
+                40,
+                0,
+                4,
+                false,
+                Some(host.stack(FIRE, 10)),
+                Some(empty_pouch.clone()),
+            );
+            let mut insert_res = StackedOnOtherResult::default();
+            let insert_flow = part.client_click(
+                &mut host,
+                &insert_click,
+                &mut insert_res,
+                crate::runtime::ItemClickDirection::OtherStackedOnMe,
+            );
+            assert!(matches!(insert_flow, Flow::Continue) && !insert_res.handled);
+
+            let rune = Tag::compound([
+                ("id", Tag::String(JavaString::from(FIRE))),
+                ("count", Tag::Int(10)),
+            ]);
+            let contents = Tag::compound([
+                ("content", Tag::List(vec![rune])),
+                ("size_multiplier", Tag::Int(4)),
+            ]);
+            let Tag::Compound(patch) =
+                Tag::compound([("bundleapi:custom_bundle_contents", contents)])
+            else {
+                unreachable!()
+            };
+            let mut filled_pouch = host.stack(POUCH, 1);
+            filled_pouch.set_components(patch).expect("pouch contents");
+            host.world.inventory[4] = Some(filled_pouch.clone());
+            let remove_click = StackedOnOther::new(
+                Some(UUID),
+                Some(ENTITY_ID as i32),
+                40,
+                0,
+                4,
+                false,
+                None,
+                Some(filled_pouch.clone()),
+            );
+            let mut remove_res = StackedOnOtherResult::default();
+            let remove_flow = part.client_click(
+                &mut host,
+                &remove_click,
+                &mut remove_res,
+                crate::runtime::ItemClickDirection::OtherStackedOnMe,
+            );
+            assert!(matches!(remove_flow, Flow::Continue) && !remove_res.handled);
+            assert!(host.local_sounds.borrow().is_empty());
+
+            // 6. Armor/offhand refusal, station-slot refusal, mismatch refusal, and pre-#6835
+            //    fallback on the real Runes pouch.
+            host.world.inventory[0] = Some(empty_pouch.clone());
+            for (case, menu, slot, container, container_slot) in [
+                ("armor helmet", None, 5usize, 0usize, 39usize),
+                ("offhand", None, 45, 0, 40),
+                (
+                    "stonecutter input 0",
+                    Some(VanillaMenu::Station {
+                        window: 10,
+                        kind: "minecraft:stonecutter",
+                        own_slots: 2,
+                    }),
+                    0,
+                    1,
+                    0,
+                ),
+            ] {
+                host.vanilla_menu = menu;
+                let click = StackedOnOther::new(
+                    Some(UUID),
+                    Some(ENTITY_ID as i32),
+                    slot,
+                    container,
+                    container_slot,
+                    false,
+                    Some(host.stack(FIRE, 10)),
+                    Some(empty_pouch.clone()),
+                );
+                let mut res = StackedOnOtherResult::default();
+                let flow = part.client_click(
+                    &mut host,
+                    &click,
+                    &mut res,
+                    crate::runtime::ItemClickDirection::OtherStackedOnMe,
+                );
+                assert!(matches!(flow, Flow::Continue) && !res.handled, "{case}");
+            }
+
+            host.vanilla_menu = None;
+            host.world.inventory[4] = Some(empty_pouch.clone());
+            let mismatch = StackedOnOther::new(
+                Some(UUID),
+                Some(ENTITY_ID as i32),
+                40,
+                0,
+                4,
+                false,
+                None,
+                Some(filled_pouch),
+            );
+            let mut res = StackedOnOtherResult::default();
+            let flow = part.client_click(
+                &mut host,
+                &mismatch,
+                &mut res,
+                crate::runtime::ItemClickDirection::OtherStackedOnMe,
+            );
+            assert!(matches!(flow, Flow::Cancel) && res.handled);
+
+            host.client_slot_rules = ClientSlotRulesMode::ClientWithoutSlotRules;
+            let pre6835 = StackedOnOther::new(
+                Some(UUID),
+                Some(ENTITY_ID as i32),
+                40,
+                0,
+                4,
+                false,
+                Some(host.stack("minecraft:cobblestone", 1)),
+                Some(empty_pouch),
+            );
+            let mut res = StackedOnOtherResult::default();
+            let flow = part.client_click(
+                &mut host,
+                &pre6835,
+                &mut res,
+                crate::runtime::ItemClickDirection::OtherStackedOnMe,
+            );
+            assert!(matches!(flow, Flow::Continue) && !res.handled);
+
+            let counts = client_counted(&java);
+            assert!(
+                !counts
+                    .iter()
+                    .any(|(name, _)| name == "bridge: item_stacked_on_other:failed"),
+                "counted-call fallback must not record failed: {counts:?}"
+            );
+            assert!(
+                counts.contains(&(
+                    "bridge: item_stacked_on_other:clicked slot rules".to_owned(),
+                    3
+                )),
+                "{counts:?}"
+            );
+            assert!(
+                counts.contains(&(
+                    "bridge: item_stacked_on_other:clicked slot mismatch".to_owned(),
+                    1
+                )),
+                "{counts:?}"
+            );
+            assert!(
+                counts.contains(&(
+                    "bridge: item_stacked_on_other:client prediction".to_owned(),
+                    1
+                )),
+                "{counts:?}"
+            );
+            assert!(
+                counts
+                    .iter()
+                    .any(|(name, n)| name.contains("Level#getRandom") && *n == 2),
+                "insert + remove must count Level#getRandom() twice: {counts:?}"
             );
         });
     });
