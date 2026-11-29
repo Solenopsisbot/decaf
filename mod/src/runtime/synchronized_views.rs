@@ -64,8 +64,13 @@ impl StdHost {
             .synchronized_receiver(wrapped)
             .unwrap_or_else(|| wrapped.clone());
         let view = if kind == "list" {
-            let random_access = crate::runtime::jar_object::object_class(&wrapped).is_some_and(|class| {
+            let source_class = expect_ref(&wrapped)
+                .and_then(|key| self.sub_list_class_names.get(key).map(String::as_str))
+                .or_else(|| crate::runtime::jar_object::object_class(&wrapped));
+            let random_access = source_class.is_some_and(|class| {
                 crate::runtime::jdk_model::class_instance_of(class, "java/util/RandomAccess")
+                    || crate::runtime::java_immutable::cast_supertypes(class)
+                        .contains(&"java/util/RandomAccess")
             });
             let values = self.mutable_values(&wrapped).unwrap_or_default();
             self.new_collection(

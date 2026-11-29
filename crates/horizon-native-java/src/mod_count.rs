@@ -391,7 +391,7 @@ enum DequeStep {
 
 /// Where a `SubList` member calls `checkForComodification`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum SubCheck {
+pub(crate) enum SubCheck {
     /// Before its work: a stale view throws.
     Before,
     /// After its work over the root's range (`ArrayList.SubList`'s
@@ -406,7 +406,7 @@ enum SubCheck {
 }
 
 /// How a call on a `subList` copy goes ahead.
-enum SubSync {
+pub(crate) enum SubSync {
     Ready,
     Counted(Value),
     ThrowAfter,
@@ -436,7 +436,7 @@ impl<H: Host> Runtime<'_, H> {
 
     /// The collection whose `modCount` a view's iterator checks: the root
     /// of a chain of sub-lists, the map of a `keySet()`/`values()` copy, the
-    /// list under an unmodifiable view.
+    /// list under an unmodifiable or synchronized view.
     pub(crate) fn mod_count_root(&self, marker: &str) -> String {
         let mut at = marker.to_owned();
         for _ in 0..MAX_SUPERCLASS_WALK {
@@ -445,13 +445,51 @@ impl<H: Host> Runtime<'_, H> {
                 .sub_list_link(&at)
                 .map(|link| link.parent)
                 .or_else(|| self.host.view_copy_source(&at))
-                .or_else(|| self.host.unmodifiable_view_source(&at));
+                .or_else(|| self.host.unmodifiable_view_source(&at))
+                .or_else(|| {
+                    self.host
+                        .synchronized_wrapped(&crate::jar_object::stored_value(&at))
+                        .and_then(|wrapped| expect_ref(&wrapped).cloned())
+                });
             match next {
                 Some(next) if next != at => at = next,
                 _ => break,
             }
         }
         at
+    }
+
+    /// Peel any chain of `Collections.synchronized*` and
+    /// `Collections.unmodifiable*` wrappers to the underlying collection marker.
+    pub(crate) fn unwrap_collection_view_marker(&self, value: &Value) -> Option<String> {
+        let mut current = value.clone();
+        for _ in 0..MAX_SUPERCLASS_WALK {
+            if let Some(wrapped) = self.host.synchronized_wrapped(&current)
+                && wrapped != current
+            {
+                current = wrapped;
+                continue;
+            }
+            if let Some(marker) = expect_ref(&current)
+                && let Some(source) = self.host.unmodifiable_view_source(marker)
+                && source != *marker
+            {
+                current = crate::jar_object::stored_value(&source);
+                continue;
+            }
+            break;
+        }
+        expect_ref(&current).cloned()
+    }
+
+    /// Whether the interpreter will dispatch this call to jar bytecode rather
+    /// than a host/JDK model. Jar bodies run their own host calls, so pre-call
+    /// argument comodification checks must never run for them.
+    fn will_run_jar_body(&self, r: &MethodRef, op: u8, receiver: Option<&Value>) -> bool {
+        matches!(
+            self.jvm_selection(r, op, receiver),
+            Ok(crate::jvm_dispatch::JvmSelection::Body(_))
+        ) || matches!(self.dispatch_owner(r, op, receiver), Some((_, true)))
     }
 
     /// Whether `collection` is a `CopyOnWriteArrayList` or a `COWSubList` view
@@ -508,18 +546,42 @@ impl<H: Host> Runtime<'_, H> {
         if let Some((marker, answer)) = self.sync_sub_list_arguments(r, op, receiver, args)? {
             return Ok(Some(self.counted_read_token(r, &marker, answer)));
         }
-        // An unmodifiable wrapper over a sub-list still delegates that
-        // sub-list's fail-fast check before reading or writing it.
-        if let Some(receiver) = receiver.and_then(expect_ref)
-            && let Some(source) = self.host.unmodifiable_view_source(receiver)
+        // An unmodifiable wrapper over a sub-list delegates reads (but NOT
+        // mutators, `getClass()`, reflexive `equals(this)`, or `subList`,
+        // which delegates through `call_virtual`) to the wrapped sub-list's
+        // own check point.
+        if op != 0xb8
+            && r.name != "<init>"
+            && r.name != "getClass"
+            && r.name != "subList"
+            && !crate::java_immutable::is_mutator(&r.name)
+            && let Some(recv) = receiver
+            && let Some(recv_marker) = expect_ref(recv)
+            && self.host.unmodifiable_view_source(recv_marker).is_some()
+            && !(r.name == "equals" && args.first() == Some(recv))
+            && let Some(source) = self.unwrap_collection_view_marker(recv)
             && self.host.sub_list_link(&source).is_some()
         {
-            match self.sync_sub_list(r, &source, SubCheck::Before)? {
+            let source_value = crate::jar_object::stored_value(&source);
+            let point = self.sub_list_check_point(r, &source, &source_value, args)?;
+            match self.sync_sub_list(r, &source, point)? {
                 SubSync::Ready => {}
                 SubSync::Counted(answer) => {
                     return Ok(Some(self.counted_read_token(r, &source, answer)));
                 }
-                SubSync::ThrowAfter => {}
+                SubSync::ThrowAfter => {
+                    return Ok(Some(ModToken {
+                        marker: source,
+                        name: r.name.clone(),
+                        rule: None,
+                        size: 0,
+                        stamp: self.host.mod_stamp(recv_marker),
+                        creates: None,
+                        deque: DequeStep::None,
+                        answer: None,
+                        throw_after: true,
+                    }));
+                }
             }
         }
         if op == 0xb7
@@ -553,7 +615,14 @@ impl<H: Host> Runtime<'_, H> {
         }
         let (target, name) = match op {
             0xb8 if r.owner == "java/util/Collections" => match (r.name.as_str(), args.first()) {
-                (name @ ("sort" | "addAll"), Some(target)) => (target, name),
+                ("sort", Some(target)) => (target, "sort"),
+                ("addAll", Some(target))
+                    if args.get(1).is_none_or(|elements| {
+                        self.owned_array(elements).is_none_or(|a| !a.is_empty())
+                    }) =>
+                {
+                    (target, "addAll")
+                }
                 _ => return Ok(None),
             },
             0xb6 | 0xb7 | 0xb9 if r.name != "<init>" => match receiver {
@@ -784,7 +853,7 @@ impl<H: Host> Runtime<'_, H> {
     /// `LinkedList`'s or `Vector`'s): the index and argument checks that throw
     /// or return before it, the members that check after their work, and the
     /// ones that never do.
-    fn sub_list_check_point(
+    pub(crate) fn sub_list_check_point(
         &self,
         r: &MethodRef,
         marker: &str,
@@ -802,6 +871,7 @@ impl<H: Host> Runtime<'_, H> {
         let outside = |index: &i32, limit: i64| i64::from(*index) < 0 || i64::from(*index) >= limit;
         if cow {
             // Verified against JDK 25 `CopyOnWriteArrayList$COWSubList` bytecode:
+            // - `getClass` is final on `Object` and never checks comodification;
             // - `equals`: `o == this` and `!(o instanceof List)` return before
             //   `getArrayChecked()`;
             // - `get(int)` / `set(int, E)` / `remove(int)` call `rangeCheck(index)`
@@ -817,6 +887,7 @@ impl<H: Host> Runtime<'_, H> {
             //   `listIterator`, `spliterator`, `size`, `toArray`, `toString`,
             //   and `clear` all check comodification up front.
             return Ok(match (r.name.as_str(), r.descriptor.as_str(), args) {
+                ("getClass", "()Ljava/lang/Class;", []) => SubCheck::Never,
                 ("equals", "(Ljava/lang/Object;)Z", [other])
                     if other == target
                         || *other == Value::Ref(None)
@@ -847,8 +918,15 @@ impl<H: Host> Runtime<'_, H> {
             });
         }
         Ok(match (r.name.as_str(), r.descriptor.as_str(), args) {
+            ("getClass", "()Ljava/lang/Class;", []) => SubCheck::Never,
             ("subList", _, _) => SubCheck::Never,
-            ("equals", "(Ljava/lang/Object;)Z", [other]) if other == target => SubCheck::Never,
+            ("equals", "(Ljava/lang/Object;)Z", [other])
+                if other == target
+                    || *other == Value::Ref(None)
+                    || self.known_instance_of(other, "java/util/List") == Some(false) =>
+            {
+                SubCheck::Never
+            }
             ("get" | "remove", "(I)Ljava/lang/Object;", [Value::Int(index)])
             | ("set", "(ILjava/lang/Object;)Ljava/lang/Object;", [Value::Int(index), _])
                 if outside(index, size) =>
@@ -881,7 +959,7 @@ impl<H: Host> Runtime<'_, H> {
     /// `checkForComodification` for a call on a `subList` copy, up its chain
     /// of parents, where the member checks it; then its range re-read from
     /// the parent.
-    fn sync_sub_list(
+    pub(crate) fn sync_sub_list(
         &mut self,
         r: &MethodRef,
         marker: &str,
@@ -931,10 +1009,309 @@ impl<H: Host> Runtime<'_, H> {
         }
     }
 
-    /// Sub-lists passed where they are read: a `Collection`/`List`/
-    /// `Iterable` parameter (`new ArrayList<>(s)`, `addAll(s)`), a
-    /// collection's `equals(s)`, and the text and hash calls
-    /// (`String.valueOf(s)`, `StringBuilder.append(s)`, `Objects.hash`...).
+    /// Sync a single sub-list (or wrapped view over one, or a root with unknown
+    /// contents) that is about to be read by `r` (`toString`, `Arrays.deepToString`,
+    /// string concatenation). Returns `Ok(Some(answer))` if the call was counted,
+    /// `Err(CME)` if the sub-list is stale, or `Ok(None)` if ready.
+    pub(crate) fn sync_sub_list_read(
+        &mut self,
+        r: &MethodRef,
+        value: &Value,
+    ) -> Result<Option<Value>, NativeError> {
+        if self.host.sub_lists_of_any() == 0 {
+            return Ok(None);
+        }
+        let Some(marker) = self.unwrap_collection_view_marker(value) else {
+            return Ok(None);
+        };
+        if self.host.sub_list_link(&marker).is_some() {
+            if let SubSync::Counted(answer) = self.sync_sub_list(r, &marker, SubCheck::Before)? {
+                return Ok(Some(answer));
+            }
+            return Ok(None);
+        }
+        let root_uncertain = self.mod_count_root(&marker) == marker
+            && !self.host.sub_lists_of(&marker).is_empty()
+            && self.host.mod_stamp(&marker).contents_unknown;
+        if root_uncertain {
+            return Ok(Some(self.host.unknown_operand_call(r)?));
+        }
+        Ok(None)
+    }
+
+    /// Sync a sub-list (or wrapped view over one) before `host_value_hash` reads
+    /// its elements (`Objects.hashCode`, `Objects.hash`, `Arrays.hashCode`,
+    /// `Arrays.deepHashCode`, `List.hashCode`). Returns `Ok(true)` if ready,
+    /// `Err(CME)` if stale, or `Ok(false)` if uncertain (leaving the caller to
+    /// count once).
+    pub(crate) fn sync_sub_list_hash(&mut self, value: &Value) -> Result<bool, NativeError> {
+        if self.host.sub_lists_of_any() == 0 {
+            return Ok(true);
+        }
+        let Some(marker) = self.unwrap_collection_view_marker(value) else {
+            return Ok(true);
+        };
+        if self.host.sub_list_link(&marker).is_some() {
+            let mut chain = Vec::new();
+            let mut at = marker;
+            while let Some(link) = self.host.sub_list_link(&at) {
+                if chain.len() > MAX_SUPERCLASS_WALK {
+                    break;
+                }
+                chain.push((at.clone(), link.clone()));
+                at = link.parent;
+            }
+            let verdict = chain
+                .iter()
+                .map(|(_, link)| self.host.mod_stamp(&link.parent).verdict(link.expected))
+                .find(|verdict| *verdict != ModVerdict::Same)
+                .unwrap_or(ModVerdict::Same);
+            return match verdict {
+                ModVerdict::Same => {
+                    for (view, link) in chain.iter().rev() {
+                        if !self.reslice(view, link) {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                ModVerdict::Changed => Err(NativeError::UncaughtException {
+                    class: "java/util/ConcurrentModificationException".into(),
+                    message: None,
+                    frame: None,
+                }),
+                ModVerdict::Unknown => Ok(false),
+            };
+        }
+        let root_uncertain = self.mod_count_root(&marker) == marker
+            && !self.host.sub_lists_of(&marker).is_empty()
+            && self.host.mod_stamp(&marker).contents_unknown;
+        Ok(!root_uncertain)
+    }
+
+    /// Whether argument `index` of a host/JDK call `r` reads a collection
+    /// argument (verified against JDK 25 `javap -c -p`).
+    ///
+    /// Wrappers and pass-throughs (`Objects.requireNonNull`,
+    /// `Collections.unmodifiableList`, `Collections.synchronizedList`,
+    /// `Optional.of`, `Spliterators.spliterator`, `List.add`, etc.) do NOT
+    /// read their argument and are deliberately excluded. `Objects.equals` /
+    /// `Objects.hash` / `Arrays.hashCode` / `Arrays.deepHashCode` /
+    /// `Arrays.deepToString` check inside `object_methods.rs` / `list_equality.rs`
+    /// / `jar_text.rs` so `Objects.equals(v, v)` keeps its `a == b` shortcut.
+    fn host_call_reads_collection_arg(
+        &self,
+        r: &MethodRef,
+        op: u8,
+        receiver: Option<&Value>,
+        args: &[Value],
+        index: usize,
+    ) -> bool {
+        // 1. JDK collection copy constructors (`<init>(Collection)` / `<init>(SortedSet)`).
+        if op == 0xb7 && r.name == "<init>" {
+            if index == 0
+                && matches!(
+                    r.descriptor.as_str(),
+                    "(Ljava/util/Collection;)V" | "(Ljava/util/SortedSet;)V"
+                )
+                && matches!(
+                    r.owner.as_str(),
+                    "java/util/ArrayList"
+                        | "java/util/LinkedList"
+                        | "java/util/Vector"
+                        | "java/util/concurrent/CopyOnWriteArrayList"
+                        | "java/util/HashSet"
+                        | "java/util/LinkedHashSet"
+                        | "java/util/TreeSet"
+                        | "java/util/ArrayDeque"
+                        | "java/util/PriorityQueue"
+                        | "java/util/concurrent/CopyOnWriteArraySet"
+                        | "java/util/concurrent/ConcurrentSkipListSet"
+                        | "java/util/concurrent/ConcurrentLinkedQueue"
+                        | "java/util/concurrent/ConcurrentLinkedDeque"
+                        | "java/util/concurrent/LinkedBlockingQueue"
+                        | "java/util/concurrent/LinkedBlockingDeque"
+                )
+            {
+                return true;
+            }
+            if index == 2
+                && r.owner == "java/util/concurrent/ArrayBlockingQueue"
+                && r.descriptor == "(IZLjava/util/Collection;)V"
+            {
+                return true;
+            }
+            return false;
+        }
+
+        // 2. Static JDK / Guava / game helpers that read their collection/object argument.
+        if op == 0xb8 {
+            return match (
+                r.owner.as_str(),
+                r.name.as_str(),
+                r.descriptor.as_str(),
+                index,
+            ) {
+                // `List.copyOf` / `Set.copyOf` (`isEmpty()` / `toArray()`).
+                ("java/util/List", "copyOf", "(Ljava/util/Collection;)Ljava/util/List;", 0)
+                | ("java/util/Set", "copyOf", "(Ljava/util/Collection;)Ljava/util/Set;", 0) => true,
+                // Guava copy/builder/conversion factories.
+                (
+                    "com/google/common/collect/ImmutableList"
+                    | "com/google/common/collect/ImmutableSet",
+                    "copyOf",
+                    desc,
+                    0,
+                ) if desc.starts_with("(Ljava/util/Collection;")
+                    || desc.starts_with("(Ljava/lang/Iterable;") =>
+                {
+                    true
+                }
+                ("com/google/common/collect/Lists", "newArrayList" | "newLinkedList", desc, 0)
+                | (
+                    "com/google/common/collect/Sets",
+                    "newHashSet" | "newLinkedHashSet" | "newConcurrentHashSet" | "immutableEnumSet",
+                    desc,
+                    0,
+                ) if desc.starts_with("(Ljava/lang/Iterable;") => true,
+                // `String.valueOf(Object)` calls `toString()`.
+                ("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;", 0) => {
+                    true
+                }
+                // `String.join(CharSequence, Iterable)` calls `requireNonNull(delimiter)` then `iterator()`.
+                (
+                    "java/lang/String",
+                    "join",
+                    "(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;",
+                    1,
+                ) => !matches!(args.first(), Some(Value::Ref(None))),
+                // `Objects.toString(Object[, String])` and `Objects.hashCode(Object)`.
+                (
+                    "java/util/Objects",
+                    "toString",
+                    "(Ljava/lang/Object;)Ljava/lang/String;"
+                    | "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;",
+                    0,
+                )
+                | ("java/util/Objects", "hashCode", "(Ljava/lang/Object;)I", 0) => true,
+                // `Collections` utility algorithms verified with `javap -c -p`.
+                // Wrappers (`unmodifiable*`, `synchronized*`, `checked*`) and element
+                // holders (`singleton*`, `nCopies`) do NOT read their argument.
+                (
+                    "java/util/Collections",
+                    "sort" | "reverse" | "shuffle" | "fill" | "rotate" | "replaceAll" | "swap"
+                    | "binarySearch" | "min" | "max" | "frequency" | "enumeration",
+                    _,
+                    0,
+                ) => true,
+                (
+                    "java/util/Collections",
+                    "copy" | "indexOfSubList" | "lastIndexOfSubList" | "disjoint",
+                    _,
+                    0 | 1,
+                ) => true,
+                ("java/util/Collections", "addAll", _, 0) => args.get(1).is_none_or(|elements| {
+                    self.owned_array(elements).is_none_or(|a| !a.is_empty())
+                }),
+                // Minecraft `Optionull.first*` reads `isEmpty()` / `iterator()`.
+                (
+                    "net/minecraft/Optionull",
+                    "first" | "firstOrDefault" | "firstOrElse",
+                    desc,
+                    0,
+                ) if desc.starts_with("(Ljava/util/Collection;") => true,
+                _ => false,
+            };
+        }
+
+        // 3. Instance JDK / library calls that read an object or collection argument.
+        match (
+            r.owner.as_str(),
+            r.name.as_str(),
+            r.descriptor.as_str(),
+            index,
+        ) {
+            (
+                "java/lang/StringBuilder" | "java/lang/StringBuffer",
+                "append",
+                "(Ljava/lang/Object;)Ljava/lang/StringBuilder;"
+                | "(Ljava/lang/Object;)Ljava/lang/StringBuffer;",
+                0,
+            )
+            | (
+                "java/lang/StringBuilder" | "java/lang/StringBuffer",
+                "insert",
+                "(ILjava/lang/Object;)Ljava/lang/StringBuilder;"
+                | "(ILjava/lang/Object;)Ljava/lang/StringBuffer;",
+                1,
+            )
+            | (
+                "java/io/PrintStream" | "java/io/PrintWriter",
+                "print" | "println",
+                "(Ljava/lang/Object;)V",
+                0,
+            )
+            | (
+                "com/google/common/base/Joiner",
+                "join",
+                "(Ljava/lang/Iterable;)Ljava/lang/String;",
+                0,
+            ) => return true,
+            (
+                "com/google/common/collect/ImmutableList$Builder"
+                | "com/google/common/collect/ImmutableSet$Builder",
+                "addAll",
+                desc,
+                0,
+            ) if desc.starts_with("(Ljava/lang/Iterable;") => return true,
+            _ => {}
+        }
+
+        // 4. Bulk operations and `equals` on a host collection receiver.
+        let Some(recv) = receiver else {
+            return false;
+        };
+        let Some(recv_kind) = self.host_collection_kind(recv) else {
+            return false;
+        };
+        let recv_unmodifiable =
+            expect_ref(recv).is_some_and(|marker| self.host.is_unmodifiable_collection(marker));
+        match (r.name.as_str(), r.descriptor.as_str(), index) {
+            ("addAll", "(Ljava/util/Collection;)Z", 0)
+            | ("addAllAbsent", "(Ljava/util/Collection;)I", 0) => !recv_unmodifiable,
+            ("addAll", "(ILjava/util/Collection;)Z", 1) => {
+                if recv_unmodifiable {
+                    return false;
+                }
+                if self.is_copy_on_write_list(recv) {
+                    return true;
+                }
+                match args.first() {
+                    Some(Value::Int(pos)) => {
+                        *pos >= 0 && (*pos as usize) <= self.element_count(recv)
+                    }
+                    _ => true,
+                }
+            }
+            ("containsAll", "(Ljava/util/Collection;)Z", 0) => true,
+            ("removeAll" | "retainAll", "(Ljava/util/Collection;)Z", 0) => {
+                !recv_unmodifiable && self.element_count(recv) > 0
+            }
+            ("equals", "(Ljava/lang/Object;)Z", 0) => {
+                recv_kind == crate::object_methods::CollectionKind::List
+                    && expect_ref(recv).is_none_or(|marker| {
+                        crate::jar_object::collection_class(marker)
+                            != "java/util/Collections$UnmodifiableCollection"
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Sub-lists passed to a host/JDK call that actually reads them (copy
+    /// constructors, bulk collection operations, `List.equals`, `List.copyOf`,
+    /// `String.valueOf`, `StringBuilder.append`, `Objects.toString`/`hashCode`,
+    /// `Collections` algorithms). Never runs for jar bytecode calls or wrappers.
     fn sync_sub_list_arguments(
         &mut self,
         r: &MethodRef,
@@ -942,29 +1319,16 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<Option<(String, Value)>, NativeError> {
-        if args.is_empty() || self.host.sub_lists_of_any() == 0 {
+        if args.is_empty()
+            || self.host.sub_lists_of_any() == 0
+            || self.will_run_jar_body(r, op, receiver)
+        {
             return Ok(None);
         }
-        let params = descriptor_arguments(&r.descriptor);
-        let text_call = matches!(
-            r.owner.as_str(),
-            "java/lang/String"
-                | "java/lang/StringBuilder"
-                | "java/lang/StringBuffer"
-                | "java/io/PrintStream"
-                | "java/util/Objects"
-        );
-        let collection_receiver = receiver
-            .is_some_and(|receiver| op != 0xb8 && self.host_collection_kind(receiver).is_some());
         for (index, arg) in args.iter().enumerate() {
-            let Some(raw_marker) = expect_ref(arg) else {
+            let Some(marker) = self.unwrap_collection_view_marker(arg) else {
                 continue;
             };
-            let marker = self
-                .host
-                .synchronized_wrapped(arg)
-                .and_then(|wrapped| expect_ref(&wrapped).cloned())
-                .unwrap_or_else(|| raw_marker.clone());
             let linked = self.host.sub_list_link(&marker).is_some();
             let root_uncertain = !linked
                 && self.mod_count_root(&marker) == marker
@@ -973,23 +1337,18 @@ impl<H: Host> Runtime<'_, H> {
             if (!linked && !root_uncertain) || receiver == Some(arg) {
                 continue;
             }
-            let param = params.get(index).map(String::as_str).unwrap_or("");
-            let reads = matches!(
-                param,
-                "Ljava/util/Collection;" | "Ljava/util/List;" | "Ljava/lang/Iterable;"
-            ) || (param == "Ljava/lang/Object;"
-                && (text_call || (collection_receiver && r.name == "equals")));
-            if reads {
-                if linked {
-                    if let SubSync::Counted(answer) =
-                        self.sync_sub_list(r, &marker, SubCheck::Before)?
-                    {
-                        return Ok(Some((marker, answer)));
-                    }
-                } else {
-                    let answer = self.host.unknown_operand_call(r)?;
+            if !self.host_call_reads_collection_arg(r, op, receiver, args, index) {
+                continue;
+            }
+            if linked {
+                if let SubSync::Counted(answer) =
+                    self.sync_sub_list(r, &marker, SubCheck::Before)?
+                {
                     return Ok(Some((marker, answer)));
                 }
+            } else {
+                let answer = self.host.unknown_operand_call(r)?;
+                return Ok(Some((marker, answer)));
             }
         }
         Ok(None)
@@ -1009,16 +1368,7 @@ impl<H: Host> Runtime<'_, H> {
             descriptor: "()Ljava/lang/String;".into(),
         };
         for value in values {
-            let marker = self
-                .host
-                .synchronized_wrapped(value)
-                .and_then(|wrapped| expect_ref(&wrapped).cloned())
-                .or_else(|| expect_ref(value).cloned());
-            if let Some(marker) = marker
-                && self.host.sub_list_link(&marker).is_some()
-                && let SubSync::Counted(answer) =
-                    self.sync_sub_list(&to_string, &marker, SubCheck::Before)?
-            {
+            if let Some(answer) = self.sync_sub_list_read(&to_string, value)? {
                 return Ok(Some(answer));
             }
         }

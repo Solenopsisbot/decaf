@@ -268,22 +268,80 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `this.equals(other)` for two host lists.
     pub(crate) fn list_equals(&mut self, this: &Value, other: &Value) -> Result<bool, NativeError> {
+        if this == other {
+            return Ok(true);
+        }
+        if let Some(wrapped) = self.host.synchronized_wrapped(this) {
+            return self.list_equals(&wrapped, other);
+        }
+        if let Some(wrapped) = self.host.synchronized_wrapped(other) {
+            return self.list_equals(this, &wrapped);
+        }
         let Some(list) = self.host_list(this) else {
             return Ok(this == other);
         };
         if list.view {
             // `UnmodifiableList.equals`: `o == this || list.equals(o)`.
-            if this == other {
-                return Ok(true);
-            }
             let Some(source) = self.view_source(this) else {
                 return Ok(false);
             };
             return self.list_equals(&source, other);
         }
-        if this == other {
-            return Ok(true);
+        if let Some(source) = self.view_source(other) {
+            return self.list_equals(this, &source);
         }
+        let equals_ref = MethodRef {
+            owner: "java/util/List".into(),
+            name: "equals".into(),
+            descriptor: "(Ljava/lang/Object;)Z".into(),
+        };
+        let mut throw_after_this = false;
+        if let Some(this_marker) = expect_ref(this).cloned()
+            && self.host.sub_list_link(&this_marker).is_some()
+        {
+            let point = self.sub_list_check_point(
+                &equals_ref,
+                &this_marker,
+                this,
+                std::slice::from_ref(other),
+            )?;
+            match self.sync_sub_list(&equals_ref, &this_marker, point)? {
+                crate::runtime::mod_count::SubSync::Ready => {}
+                crate::runtime::mod_count::SubSync::Counted(_) => return Ok(false),
+                crate::runtime::mod_count::SubSync::ThrowAfter => throw_after_this = true,
+            }
+        }
+        if let Some(other_marker) = expect_ref(other).cloned()
+            && self.host.sub_list_link(&other_marker).is_some()
+            && self.known_instance_of(other, "java/util/List") != Some(false)
+        {
+            match self.sync_sub_list(
+                &equals_ref,
+                &other_marker,
+                crate::runtime::mod_count::SubCheck::Before,
+            )? {
+                crate::runtime::mod_count::SubSync::Ready => {}
+                crate::runtime::mod_count::SubSync::Counted(_) => return Ok(false),
+                crate::runtime::mod_count::SubSync::ThrowAfter => {}
+            }
+        }
+        let result = self.list_equals_inner(list, this, other)?;
+        if throw_after_this {
+            return Err(NativeError::UncaughtException {
+                class: "java/util/ConcurrentModificationException".into(),
+                message: None,
+                frame: None,
+            });
+        }
+        Ok(result)
+    }
+
+    fn list_equals_inner(
+        &mut self,
+        list: HostList,
+        this: &Value,
+        other: &Value,
+    ) -> Result<bool, NativeError> {
         let mine = self.collection_elements(this)?;
         let rules = list.rules;
         let other_is_host_list = self.host_collection_kind(other) == Some(CollectionKind::List);

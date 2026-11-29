@@ -12655,6 +12655,12 @@ impl Host for StdHost {
         // list (live elements and backing semantics) and preserve the wrapper's
         // `Collections$Synchronized*List` class on the returned view.
         if let Some(wrapped) = self.synchronized_receiver(receiver) {
+            if r.name == "equals"
+                && r.descriptor == "(Ljava/lang/Object;)Z"
+                && args.first() == Some(receiver)
+            {
+                return Ok(Value::Int(1));
+            }
             if r.name == "subList"
                 && r.descriptor == "(II)Ljava/util/List;"
                 && let Some(marker) = expect_ref(receiver)
@@ -12666,7 +12672,9 @@ impl Host for StdHost {
                 }
                 return Ok(made);
             }
-            return self.invoke_instance(r, &wrapped, args);
+            if !(r.name == "getClass" && r.descriptor == "()Ljava/lang/Class;") {
+                return self.invoke_instance(r, &wrapped, args);
+            }
         }
         // `MixinEnvironment#getSide` and its side constants (`mixin_plugins.rs`).
         if let Some(value) = self.mixin_platform_instance(r, receiver) {
@@ -30468,8 +30476,16 @@ impl<H: Host> Runtime<'_, H> {
                 if builder.is_none()
                     && string_constructors::count(self, &callback.target)?.is_none()
                 {
+                    let token =
+                        self.mod_count_before(&callback.target, 0xb7, Some(&object), &values)?;
+                    if let Some(answer) = token.as_ref().and_then(|token| token.answer.clone()) {
+                        return Ok(Some(answer));
+                    }
                     self.host
                         .invoke_instance(&callback.target, &object, &values)?;
+                    if let Some(token) = token {
+                        self.mod_count_after(token, &Value::Void)?;
+                    }
                 } else if builder.is_none()
                     && callback.target.owner == "java/lang/String"
                     && let Some(key) = jar_object::object_key(&object)
@@ -39007,11 +39023,17 @@ impl<H: Host> Runtime<'_, H> {
         r: &MethodRef,
         op: u8,
         receiver: Option<Value>,
+        args: &[Value],
     ) -> (Option<Value>, u8) {
         let Some(view) = receiver else {
             return (None, 0);
         };
-        if op == 0xb7 {
+        if op == 0xb7
+            || (r.name == "getClass" && r.descriptor == "()Ljava/lang/Class;")
+            || (r.name == "equals"
+                && r.descriptor == "(Ljava/lang/Object;)Z"
+                && args.first() == Some(&view))
+        {
             return (Some(view), 0);
         }
         let Some(wrapped) = self.host.synchronized_wrapped(&view) else {
@@ -41069,7 +41091,7 @@ impl<H: Host> Runtime<'_, H> {
                     // returned view keeps `Collections$Synchronized*List` while
                     // linking directly to the wrapped list.
                     let (receiver, sync_sub_list_tag) =
-                        self.unwrap_synchronized_receiver(&r, op, receiver);
+                        self.unwrap_synchronized_receiver(&r, op, receiver, &args);
                     // Compute argument identity provenance after `@ModifyArg`
                     // (and synchronized-view unwrapping) only for identity
                     // collections and their views. A modified argument or a

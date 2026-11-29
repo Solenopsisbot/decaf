@@ -293,3 +293,104 @@ fn sublist_callbacks_match_java25() {
         );
     }
 }
+
+/// Stale sub-lists passed to jar helpers, non-reading JDK wrappers, reading
+/// JDK helpers/constructors, and wrapped in `Collections.unmodifiableList` /
+/// `Collections.synchronizedList`.
+#[test]
+fn sublist_arguments_match_java25() {
+    let fixture = javac_fixture::Fixture::build(
+        "sublist-parent-kinds-arguments",
+        &[(
+            "demo/ArgumentProbe.java",
+            include_str!("fixtures/sublist_parent_kinds/demo/ArgumentProbe.java"),
+        )],
+    );
+
+    let run_table = |method: &str, oracle: &str, expected_len: usize| {
+        let mut exact = 0usize;
+        let mut silent = Vec::new();
+        let mut counted = Vec::new();
+        for (id, expected) in oracle.lines().filter_map(|line| {
+            line.split_once('=')
+                .map(|(id, expected)| (id.parse::<i32>().unwrap(), expected))
+        }) {
+            let mut host = fixture.jar.seed_host(StdHost::new());
+            let got = fixture.jar.invoke_method_with_args(
+                "demo/ArgumentProbe",
+                method,
+                "(I)Ljava/lang/String;",
+                None,
+                &[Value::Int(id)],
+                &mut host,
+            );
+            let actual = match got {
+                Ok(Value::Ref(Some(text))) => text,
+                other => format!("ERR:{other:?}"),
+            };
+            let unknowns = host.unknown_host_calls();
+            if !unknowns.is_empty() {
+                counted.push((id, unknowns));
+            } else if actual != expected {
+                silent.push((id, expected.to_owned(), actual));
+            } else {
+                exact += 1;
+            }
+        }
+        assert!(
+            silent.is_empty(),
+            "{method} silent mismatches ({}): {silent:#?}",
+            silent.len()
+        );
+        assert!(
+            counted.is_empty(),
+            "{method} unexpected counted cases ({}): {counted:#?}",
+            counted.len()
+        );
+        assert_eq!(exact, expected_len, "{method} case count");
+    };
+
+    run_table(
+        "directExact",
+        include_str!("fixtures/sublist_parent_kinds/java25_arguments_direct.txt"),
+        18,
+    );
+    run_table(
+        "helperAndDiscriminate",
+        include_str!("fixtures/sublist_parent_kinds/java25_arguments_helpers.txt"),
+        10,
+    );
+    run_table(
+        "argumentExtra",
+        include_str!("fixtures/sublist_parent_kinds/java25_arguments_extra.txt"),
+        65,
+    );
+
+    // Explicitly counted argument cases:
+    // - 0, 1: `System.identityHashCode(v)` on stale ArrayList / COW views
+    //   (identity hash is deliberately unmodelled).
+    // - 2: `Collections.addAll(staleView(false))` with 0 varargs (unmodelled
+    //   `Collections.addAll`, must count rather than throw CME).
+    for id in 0..=2 {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let got = fixture.jar.invoke_method_with_args(
+            "demo/ArgumentProbe",
+            "argumentCounted",
+            "(I)Ljava/lang/String;",
+            None,
+            &[Value::Int(id)],
+            &mut host,
+        );
+        assert!(
+            host.unknown_host_call_count() > 0,
+            "argumentCounted({id}) must count at least one call"
+        );
+        if id == 2 {
+            assert_ne!(
+                got.ok(),
+                Some(Value::Ref(Some("ConcurrentModificationException".into()))),
+                "Collections.addAll(stale) with 0 varargs must not throw CME"
+            );
+        }
+    }
+}

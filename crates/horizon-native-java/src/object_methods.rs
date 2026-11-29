@@ -402,6 +402,9 @@ impl<H: Host> Runtime<'_, H> {
         let Some(kind) = self.host_collection_kind(value) else {
             return Ok(None);
         };
+        if !self.sync_sub_list_hash(value)? {
+            return Ok(None);
+        }
         let elements = self.collection_elements(value)?;
         match kind {
             CollectionKind::List => {
@@ -703,10 +706,15 @@ impl<H: Host> Runtime<'_, H> {
                 )? {
                     return Ok(equal);
                 }
-                if self.host_collection_kind(a) == Some(CollectionKind::List)
-                    && self.host_collection_kind(b) == Some(CollectionKind::List)
-                {
-                    return self.list_equals(a, b);
+                if self.host_collection_kind(a) == Some(CollectionKind::List) {
+                    if self.host_collection_kind(b) == Some(CollectionKind::List) {
+                        return self.list_equals(a, b);
+                    }
+                    if *b == Value::Ref(None)
+                        || self.known_instance_of(b, "java/util/List") == Some(false)
+                    {
+                        return Ok(false);
+                    }
                 }
                 if self.host_collection_kind(a) == Some(CollectionKind::Set)
                     && self.host_collection_kind(b) == Some(CollectionKind::Set)
