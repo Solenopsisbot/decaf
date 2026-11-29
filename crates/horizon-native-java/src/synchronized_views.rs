@@ -20,10 +20,14 @@
 //! Named departures: the view is a different object from the wrapped
 //! collection (`==` is false, as in the JDK), but its class is the wrapped
 //! kind's rather than `Collections$SynchronizedMap`, and `keySet()`,
-//! `values()`, `entrySet()`, `subList` and `iterator()` answer the wrapped
-//! collection's own views rather than synchronized wrappers of them (the same
-//! elements and writes; only their identity and class differ).
-//! `synchronizedCollection` and the sorted/navigable overloads stay counted.
+//! `values()`, `entrySet()` and `iterator()` answer the wrapped collection's
+//! own views rather than synchronized wrappers of them (the same elements and
+//! writes; only their identity and class differ). `subList` delegates to the
+//! wrapped list and records `Collections$SynchronizedRandomAccessList` /
+//! `Collections$SynchronizedList` in `sub_list_class_names` so `getClass()`
+//! and `instanceof` keep the JDK 25 wrapper class while writes and `modCount`
+//! checks reach the wrapped list. `synchronizedCollection` and the
+//! sorted/navigable overloads stay counted.
 
 use super::*;
 

@@ -1477,6 +1477,14 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.store_mod_stamp(marker, stamp)
     }
 
+    fn sub_list_class(&self, value: &Value) -> Option<Option<String>> {
+        self.inner.sub_list_class(value)
+    }
+
+    fn store_sub_list_class(&mut self, marker: &str, class: String) {
+        self.inner.store_sub_list_class(marker, class);
+    }
+
     fn sub_list_link(&self, marker: &str) -> Option<mod_count::SubListLink> {
         self.inner.sub_list_link(marker)
     }

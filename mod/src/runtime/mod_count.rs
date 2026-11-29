@@ -76,6 +76,12 @@ impl ModStamp {
             ModVerdict::Unknown
         } else if self == expected {
             ModVerdict::Same
+        } else if self.count.saturating_sub(self.uncertain)
+            != expected.count.saturating_sub(expected.uncertain)
+        {
+            // At least one definite bump happened since `expected`: even if an
+            // uncertain call also ran, the counter/array definitely moved.
+            ModVerdict::Changed
         } else if self.uncertain != expected.uncertain {
             ModVerdict::Unknown
         } else {
@@ -126,9 +132,14 @@ enum ModRule {
     Uncertain,
 }
 
-/// The collections whose `modCount` is kept. `ArrayDeque` has none, but its
-/// iterator reads the live array, so a change under it is noted the same
-/// way (and counted there).
+/// The collections whose `modCount` (or copy-on-write array generation, for
+/// `CopyOnWriteArrayList`) is kept. `ArrayDeque` has none, but its iterator
+/// reads the live array, so a change under it is noted the same way (and
+/// counted there). `CopyOnWriteArrayList` tracks its backing array generation
+/// here so `COWSubList` views detect every array replacement (including `set`
+/// and writes through sibling/nested views), while [`Runtime::has_mod_count`]
+/// still returns `false` because COW iterators and spliterators are snapshot
+/// based rather than fail-fast.
 fn tracked(class: &str) -> bool {
     matches!(
         class,
@@ -136,6 +147,7 @@ fn tracked(class: &str) -> bool {
             | "java/util/Vector"
             | "java/util/Stack"
             | "java/util/LinkedList"
+            | "java/util/concurrent/CopyOnWriteArrayList"
             | "java/util/ArrayDeque"
             | "java/util/PriorityQueue"
             | "java/util/HashMap"
@@ -175,6 +187,8 @@ fn may_modify(name: &str) -> bool {
         name,
         "add"
             | "addAll"
+            | "addIfAbsent"
+            | "addAllAbsent"
             | "addElement"
             | "insertElementAt"
             | "addFirst"
@@ -219,10 +233,25 @@ fn may_modify(name: &str) -> bool {
     )
 }
 
-/// JDK 25's `modCount` rule for `name` on a collection of `class`.
+/// JDK 25's `modCount` (or `CopyOnWriteArrayList` array-replacement) rule for
+/// `name` on a collection of `class`.
 fn mod_rule(class: &str, name: &str) -> Option<ModRule> {
     if !may_modify(name) {
         return None;
+    }
+    if class == "java/util/concurrent/CopyOnWriteArrayList" {
+        return Some(match name {
+            // `CopyOnWriteArrayList.add`/`sort`/`replaceAll` always allocate
+            // and install a new backing array. `clear` installs
+            // `EMPTY_ELEMENTDATA` (overridden to `Uncertain` in
+            // `mod_count_before` when already empty). `addIfAbsent`/
+            // `addAllAbsent` are unmodelled (counted). `addAll`/`remove`/
+            // `removeAll`/`retainAll`/`removeIf` install a new array iff the
+            // size changed.
+            "add" | "addFirst" | "addLast" | "sort" | "replaceAll" | "clear" => ModRule::Always,
+            "addIfAbsent" | "addAllAbsent" => ModRule::Uncertain,
+            _ => ModRule::Resized,
+        });
     }
     let array_list = matches!(
         class,
@@ -244,12 +273,22 @@ fn mod_rule(class: &str, name: &str) -> Option<ModRule> {
 }
 
 /// The rule for a call on a `subList` view: the root's `removeRange`
-/// (`clear`) always bumps an `ArrayList`/`Vector`; everything else reaches
-/// the root as an insert or a remove, or not at all (`set`, and `sort`/
-/// `replaceAll`, which a sub-list runs through `set`).
+/// (`clear`) always bumps an `ArrayList`/`Vector`/`CopyOnWriteArrayList`;
+/// everything else reaches the root as an insert or a remove, or not at all
+/// (`set`, and `sort`/`replaceAll`, which a sub-list runs through `set` — for
+/// `CopyOnWriteArrayList`, `set` is handled separately via `cow_set_rule`
+/// because replacing an element clones the array).
 fn sub_list_rule(root_class: &str, name: &str) -> Option<ModRule> {
     if !may_modify(name) {
         return None;
+    }
+    if root_class == "java/util/concurrent/CopyOnWriteArrayList" {
+        return Some(match name {
+            // `COWSubList.clear` calls `CopyOnWriteArrayList.removeRange`,
+            // which always allocates a fresh array even when `size == 0`.
+            "clear" | "add" | "addFirst" | "addLast" | "sort" | "replaceAll" => ModRule::Always,
+            _ => ModRule::Resized,
+        });
     }
     let array_list = matches!(
         root_class,
@@ -354,6 +393,41 @@ impl<H: Host> Runtime<'_, H> {
         at
     }
 
+    /// Whether `collection` is a `CopyOnWriteArrayList` or a `COWSubList` view
+    /// over one (including through `Collections.synchronizedList`).
+    pub(crate) fn is_copy_on_write_list(&self, collection: &Value) -> bool {
+        let Some(marker) = expect_ref(collection) else {
+            return false;
+        };
+        let root = self.mod_count_root(marker);
+        let root_value = crate::runtime::jar_object::stored_value(&root);
+        self.host_collection_class(&root_value).as_deref()
+            == Some("java/util/concurrent/CopyOnWriteArrayList")
+    }
+
+    /// Whether `CopyOnWriteArrayList.set(index, element)` clones its backing
+    /// array: JDK 25 clones iff `oldValue != element` (reference identity).
+    fn cow_set_rule(&self, target: &Value, args: &[Value]) -> Option<ModRule> {
+        let [Value::Int(index), new_val] = args else {
+            return Some(ModRule::Uncertain);
+        };
+        let Ok(index) = usize::try_from(*index) else {
+            return None;
+        };
+        let elements = self.collection_elements(target).ok()?;
+        let old_val = elements.get(index)?;
+        if old_val != new_val {
+            Some(ModRule::Always)
+        } else if matches!(old_val, Value::Ref(None)) || crate::runtime::jar_object::is_object(old_val) {
+            None
+        } else {
+            // Plain strings and boxed primitives do not preserve Java
+            // reference identity here, so a same-value `set` may or may not
+            // clone the backing array.
+            Some(ModRule::Uncertain)
+        }
+    }
+
     fn element_count(&self, value: &Value) -> usize {
         self.host.collection_len(value).unwrap_or(0)
     }
@@ -432,10 +506,12 @@ impl<H: Host> Runtime<'_, H> {
         };
         let creates = name == "subList" && r.descriptor == "(II)Ljava/util/List;";
         let sub_list = self.host.sub_list_link(marker).is_some();
-        // A list with views: even a `set` must reach them.
+        // A list with views: even a `set` must reach them; a
+        // `CopyOnWriteArrayList` also tracks `set` so `removeIf` predicates
+        // that call `set` on the list throw `ConcurrentModificationException`.
         let has_views = !self.host.sub_lists_of(marker).is_empty()
             || !self.host.view_copies_of(marker).is_empty();
-        if !sub_list && !creates && !has_views && !may_modify(name) {
+        if !sub_list && !creates && !has_views && !may_modify(name) && name != "set" {
             return Ok(None);
         }
         let Some(class) = self
@@ -445,6 +521,16 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(None);
         };
         let root = self.mod_count_root(marker);
+        let root_class = if root == *marker {
+            class.clone()
+        } else {
+            self.host_collection_class(&crate::runtime::jar_object::stored_value(&root))
+                .unwrap_or_default()
+        };
+        let is_cow = root_class == "java/util/concurrent/CopyOnWriteArrayList";
+        if !sub_list && !creates && !has_views && !may_modify(name) && !is_cow {
+            return Ok(None);
+        }
         let root_is_uncertain = root == *marker
             && !self.host.sub_lists_of(marker).is_empty()
             && self.host.mod_stamp(&root).uncertain > 0;
@@ -463,12 +549,16 @@ impl<H: Host> Runtime<'_, H> {
                 SubSync::ThrowAfter => throw_after = true,
             }
         }
-        let rule = if sub_list {
-            let root = self.mod_count_root(marker);
-            let root_class = self
-                .host_collection_class(&crate::runtime::jar_object::stored_value(&root))
-                .unwrap_or_default();
+        let size_before = self.element_count(target);
+        let rule = if is_cow && name == "set" {
+            self.cow_set_rule(target, args)
+        } else if sub_list {
             sub_list_rule(&root_class, name)
+        } else if is_cow && name == "clear" && size_before == 0 {
+            // `CopyOnWriteArrayList.clear()` installs `EMPTY_ELEMENTDATA`; when
+            // already empty the old array may or may not have been that exact
+            // singleton (`new CopyOnWriteArrayList()` vs `removeRange(0, 0)`).
+            Some(ModRule::Uncertain)
         } else if op == 0xb8 && name == "addAll" {
             // `Collections.addAll`: one `c.add` per element.
             Some(ModRule::Resized)
@@ -564,15 +654,30 @@ impl<H: Host> Runtime<'_, H> {
         if let (Some((from, to)), Some(view)) = (token.creates, expect_ref(value))
             && self.host.holds_collection(value)
         {
-            self.host.store_sub_list_link(
-                view,
-                Some(SubListLink {
+            // A nested `COWSubList` points directly at the root
+            // `CopyOnWriteArrayList` with cumulative offset `parent.offset + from`
+            // and the root's `expectedArray` stamp, NOT at its immediate outer
+            // view. That way a write through the nested view replaces the root's
+            // array and updates only the nested view's stamp, leaving the outer
+            // view stale so its next access throws `ConcurrentModificationException`.
+            let link = if self.is_copy_on_write_list(&target)
+                && let Some(parent_link) = self.host.sub_list_link(&token.marker)
+            {
+                SubListLink {
+                    parent: parent_link.parent.clone(),
+                    offset: parent_link.offset + from,
+                    size: to - from,
+                    expected: self.host.mod_stamp(&parent_link.parent),
+                }
+            } else {
+                SubListLink {
                     parent: token.marker.clone(),
                     offset: from,
                     size: to - from,
                     expected: after,
-                }),
-            );
+                }
+            };
+            self.host.store_sub_list_link(view, Some(link));
         }
         if !counted_sub_list_write {
             self.refresh_sub_lists_of(&token.marker);
@@ -591,10 +696,11 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// Where a `SubList` member checks `modCount`, by JDK 25's
-    /// `ArrayList.SubList` (an `ArrayList` root) or `AbstractList.SubList`
-    /// (a `LinkedList`'s or `Vector`'s): the index and argument checks that
-    /// throw or return before it, the members that check after their work,
-    /// and the ones that never do.
+    /// `ArrayList.SubList` (an `ArrayList` root), `CopyOnWriteArrayList.COWSubList`
+    /// (a `CopyOnWriteArrayList` root), or `AbstractList.SubList` (a
+    /// `LinkedList`'s or `Vector`'s): the index and argument checks that throw
+    /// or return before it, the members that check after their work, and the
+    /// ones that never do.
     fn sub_list_check_point(
         &self,
         r: &MethodRef,
@@ -603,15 +709,60 @@ impl<H: Host> Runtime<'_, H> {
         args: &[Value],
     ) -> Result<SubCheck, NativeError> {
         let root = self.mod_count_root(marker);
-        let array_list = self
-            .host_collection_class(&crate::runtime::jar_object::stored_value(&root))
-            .as_deref()
-            == Some("java/util/ArrayList");
+        let root_class = self.host_collection_class(&crate::runtime::jar_object::stored_value(&root));
+        let array_list = root_class.as_deref() == Some("java/util/ArrayList");
+        let cow = root_class.as_deref() == Some("java/util/concurrent/CopyOnWriteArrayList");
         let size = self.element_count(target) as i64;
         let empty = |value: &Value| {
             self.host_collection_kind(value).is_some() && self.element_count(value) == 0
         };
         let outside = |index: &i32, limit: i64| i64::from(*index) < 0 || i64::from(*index) >= limit;
+        if cow {
+            // Verified against JDK 25 `CopyOnWriteArrayList$COWSubList` bytecode:
+            // - `equals`: `o == this` and `!(o instanceof List)` return before
+            //   `getArrayChecked()`;
+            // - `get(int)` / `set(int, E)` / `remove(int)` call `rangeCheck(index)`
+            //   before `checkForComodification()`;
+            // - `addAll(int, Collection)` calls `rangeCheckForAdd(index)` before
+            //   `getArrayChecked()` (even for an empty collection);
+            // - `getFirst`/`getLast`/`removeFirst`/`removeLast` throw
+            //   `NoSuchElementException` when `size == 0` before calling `get`/`remove`;
+            // - `forEach`/`removeIf`/`removeAll`/`retainAll` check `requireNonNull`
+            //   first;
+            // - `subList`, `add(int, E)`, `addAll(Collection)`, `containsAll`,
+            //   `indexOf`, `lastIndexOf`, `contains`, `hashCode`, `iterator`,
+            //   `listIterator`, `spliterator`, `size`, `toArray`, `toString`,
+            //   and `clear` all check comodification up front.
+            return Ok(match (r.name.as_str(), r.descriptor.as_str(), args) {
+                ("equals", "(Ljava/lang/Object;)Z", [other])
+                    if other == target
+                        || *other == Value::Ref(None)
+                        || self.known_instance_of(other, "java/util/List") == Some(false) =>
+                {
+                    SubCheck::Never
+                }
+                ("get" | "remove", "(I)Ljava/lang/Object;", [Value::Int(index)])
+                | ("set", "(ILjava/lang/Object;)Ljava/lang/Object;", [Value::Int(index), _])
+                    if outside(index, size) =>
+                {
+                    SubCheck::Never
+                }
+                ("addAll", "(ILjava/util/Collection;)Z", [Value::Int(index), _])
+                    if outside(index, size + 1) =>
+                {
+                    SubCheck::Never
+                }
+                (
+                    "getFirst" | "getLast" | "removeFirst" | "removeLast",
+                    "()Ljava/lang/Object;",
+                    [],
+                ) if size == 0 => SubCheck::Never,
+                ("forEach" | "removeIf" | "removeAll" | "retainAll", _, [Value::Ref(None)]) => {
+                    SubCheck::Never
+                }
+                _ => SubCheck::Before,
+            });
+        }
         Ok(match (r.name.as_str(), r.descriptor.as_str(), args) {
             ("subList", _, _) => SubCheck::Never,
             ("equals", "(Ljava/lang/Object;)Z", [other]) if other == target => SubCheck::Never,
@@ -723,9 +874,14 @@ impl<H: Host> Runtime<'_, H> {
         let collection_receiver = receiver
             .is_some_and(|receiver| op != 0xb8 && self.host_collection_kind(receiver).is_some());
         for (index, arg) in args.iter().enumerate() {
-            let Some(marker) = expect_ref(arg).cloned() else {
+            let Some(raw_marker) = expect_ref(arg) else {
                 continue;
             };
+            let marker = self
+                .host
+                .synchronized_wrapped(arg)
+                .and_then(|wrapped| expect_ref(&wrapped).cloned())
+                .unwrap_or_else(|| raw_marker.clone());
             let linked = self.host.sub_list_link(&marker).is_some();
             let root_uncertain = !linked
                 && self.mod_count_root(&marker) == marker
@@ -770,10 +926,15 @@ impl<H: Host> Runtime<'_, H> {
             descriptor: "()Ljava/lang/String;".into(),
         };
         for value in values {
-            if let Some(marker) = expect_ref(value)
-                && self.host.sub_list_link(marker).is_some()
+            let marker = self
+                .host
+                .synchronized_wrapped(value)
+                .and_then(|wrapped| expect_ref(&wrapped).cloned())
+                .or_else(|| expect_ref(value).cloned());
+            if let Some(marker) = marker
+                && self.host.sub_list_link(&marker).is_some()
                 && let SubSync::Counted(answer) =
-                    self.sync_sub_list(&to_string, &marker.clone(), SubCheck::Before)?
+                    self.sync_sub_list(&to_string, &marker, SubCheck::Before)?
             {
                 return Ok(Some(answer));
             }
@@ -890,9 +1051,12 @@ impl SubListLink {
 /// is only for a change the caller makes to the host's row itself.
 impl<H: Host> Runtime<'_, H> {
     /// Whether `collection` is a host collection with a `modCount` (its
-    /// iterators fail fast). `ArrayDeque` and the immutable collections
-    /// have none.
+    /// iterators fail fast). `ArrayDeque`, `CopyOnWriteArrayList` (and its
+    /// `COWSubList` views), and the immutable collections have none.
     pub(crate) fn has_mod_count(&self, collection: &Value) -> bool {
+        if self.is_copy_on_write_list(collection) {
+            return false;
+        }
         self.host_collection_class(collection)
             .is_some_and(|class| tracked(&class) && class != "java/util/ArrayDeque")
     }

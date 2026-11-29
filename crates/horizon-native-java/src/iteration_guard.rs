@@ -144,6 +144,13 @@ impl<H: Host> Runtime<'_, H> {
                     .map(|source| crate::jar_object::stored_value(&source))
             })
             .unwrap_or_else(|| value.clone());
+        // `CopyOnWriteArrayList` and `COWSubList` iterate snapshots rather than
+        // failing fast during iteration (`host_list_iterator.rs` handles their
+        // `iterator()`/`listIterator()`, and `removeIf` is handled explicitly
+        // below so its post-predicate `es != getArray()` check still throws CME).
+        if self.is_copy_on_write_list(&source) {
+            return None;
+        }
         let class = self.host_collection_class(&source)?;
         Some((source, fail_fast(&class)?))
     }
@@ -362,6 +369,18 @@ impl<H: Host> Runtime<'_, H> {
                 self.deque_for_each(r, receiver, &action)
             }
             ("forEach", "(Ljava/util/function/Consumer;)V") => {
+                if self.is_copy_on_write_list(receiver) {
+                    let callback = args.first().cloned().unwrap_or(Value::Ref(None));
+                    if callback == Value::Ref(None) {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/lang/NullPointerException".into(),
+                            message: None,
+                            frame: None,
+                        });
+                    }
+                    // Snapshot traversal is handled by `collection_callback.rs`.
+                    return Ok(None);
+                }
                 let Some((source, how)) = self.fail_fast_source(receiver) else {
                     return Ok(None);
                 };
@@ -375,6 +394,10 @@ impl<H: Host> Runtime<'_, H> {
                 self.list_for_each(&source, how, &callback).map(Some)
             }
             ("removeIf", "(Ljava/util/function/Predicate;)Z") => {
+                if self.is_copy_on_write_list(receiver) {
+                    let callback = args.first().cloned().unwrap_or(Value::Ref(None));
+                    return self.array_list_remove_if(receiver, &callback).map(Some);
+                }
                 let Some((source, how)) = self.fail_fast_source(receiver) else {
                     return Ok(None);
                 };

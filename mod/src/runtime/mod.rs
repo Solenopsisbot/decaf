@@ -3080,6 +3080,12 @@ pub trait Host {
         None
     }
 
+    /// Override the concrete class recorded for a sub-list (used when a
+    /// `Collections.synchronizedList` wrapper unwraps to its backing list for
+    /// `subList` while keeping `Collections$Synchronized*List` as the view's
+    /// runtime class).
+    fn store_sub_list_class(&mut self, _marker: &str, _class: String) {}
+
     fn guava_table_store(&mut self) -> Option<&mut guava_table::Store> {
         None
     }
@@ -9428,6 +9434,10 @@ impl Host for StdHost {
             .map(|class| (!class.is_empty()).then(|| class.clone()))
     }
 
+    fn store_sub_list_class(&mut self, marker: &str, class: String) {
+        self.sub_list_class_names.insert(marker.to_owned(), class);
+    }
+
     fn repeated_collection(&self, value: &Value) -> Option<(usize, Value)> {
         let marker = self.synchronized_target(expect_ref(value)?);
         self.repeated_collections.get(marker).cloned()
@@ -12644,13 +12654,20 @@ impl Host for StdHost {
             return value;
         }
         // A synchronized view runs every call on what it wraps
-        // (`synchronized_views.rs`).
+        // (`synchronized_views.rs`). For `subList`, delegate to the wrapped
+        // list (live elements and backing semantics) and preserve the wrapper's
+        // `Collections$Synchronized*List` class on the returned view.
         if let Some(wrapped) = self.synchronized_receiver(receiver) {
             if r.name == "subList"
                 && r.descriptor == "(II)Ljava/util/List;"
                 && let Some(marker) = expect_ref(receiver)
             {
-                return self.sub_list(r, marker, args);
+                let sync_class = crate::runtime::jar_object::collection_class(marker).to_owned();
+                let made = self.invoke_instance(r, &wrapped, args)?;
+                if let Some(key) = crate::runtime::jar_object::object_key(&made) {
+                    self.sub_list_class_names.insert(key.to_owned(), sync_class);
+                }
+                return Ok(made);
             }
             return self.invoke_instance(r, &wrapped, args);
         }
@@ -13850,20 +13867,30 @@ impl Host for StdHost {
                 {
                     let at = expect_int(r, Self::argument(r, args, 0)?)?;
                     let value = Self::argument(r, args, 1)?.clone();
+                    let cow_sub = self.is_cow_sub_list_marker(marker);
                     let values = self
                         .mutable_collections
                         .entry(marker.to_owned())
                         .or_default();
-                    let index = checked_list_index(at, values.len())?;
+                    let index = if cow_sub {
+                        checked_cow_sub_list_index(at, values.len())?
+                    } else {
+                        checked_list_index(at, values.len())?
+                    };
                     return Ok(std::mem::replace(&mut values[index], value));
                 }
                 (owner, "remove", "(I)Ljava/lang/Object;") if is_list_like_owner(owner) => {
                     let at = expect_int(r, Self::argument(r, args, 0)?)?;
+                    let cow_sub = self.is_cow_sub_list_marker(marker);
                     let values = self
                         .mutable_collections
                         .entry(marker.to_owned())
                         .or_default();
-                    let index = checked_list_index(at, values.len())?;
+                    let index = if cow_sub {
+                        checked_cow_sub_list_index(at, values.len())?
+                    } else {
+                        checked_list_index(at, values.len())?
+                    };
                     return Ok(values.remove(index));
                 }
                 (owner, "remove", "(Ljava/lang/Object;)Z") if is_list_like_owner(owner) => {
@@ -15016,7 +15043,13 @@ impl Host for StdHost {
                 {
                     return self.unknown_host_call(r);
                 }
-                let index = checked_list_index(at, values.len())?;
+                let cow_sub =
+                    expect_ref(receiver).is_some_and(|marker| self.is_cow_sub_list_marker(marker));
+                let index = if cow_sub {
+                    checked_cow_sub_list_index(at, values.len())?
+                } else {
+                    checked_list_index(at, values.len())?
+                };
                 Ok(values[index].clone())
             }
             (owner, "get", "(Ljava/lang/Object;)Ljava/lang/Object;") if is_map_owner(owner) => {
@@ -19956,6 +19989,20 @@ fn checked_list_index(index: i32, length: usize) -> Result<usize, NativeError> {
         .ok_or_else(|| NativeError::UncaughtException {
             class: "java/lang/IndexOutOfBoundsException".into(),
             message: Some(format!("Index {index} out of bounds for length {length}")),
+            frame: None,
+        })
+}
+
+/// `CopyOnWriteArrayList$COWSubList.rangeCheck(int)` throws
+/// `IndexOutOfBoundsException("Index: <i>, Size: <n>")` via
+/// `CopyOnWriteArrayList.outOfBounds`.
+fn checked_cow_sub_list_index(index: i32, length: usize) -> Result<usize, NativeError> {
+    usize::try_from(index)
+        .ok()
+        .filter(|index| *index < length)
+        .ok_or_else(|| NativeError::UncaughtException {
+            class: "java/lang/IndexOutOfBoundsException".into(),
+            message: Some(format!("Index: {index}, Size: {length}")),
             frame: None,
         })
 }
@@ -38958,6 +39005,46 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     #[inline(never)]
+    fn unwrap_synchronized_receiver(
+        &self,
+        r: &MethodRef,
+        op: u8,
+        receiver: Option<Value>,
+    ) -> (Option<Value>, u8) {
+        let Some(view) = receiver else {
+            return (None, 0);
+        };
+        if op == 0xb7 {
+            return (Some(view), 0);
+        }
+        let Some(wrapped) = self.host.synchronized_wrapped(&view) else {
+            return (Some(view), 0);
+        };
+        let tag = if r.name == "subList" && r.descriptor == "(II)Ljava/util/List;" {
+            match self.host_collection_class(&view).as_deref() {
+                Some("java/util/Collections$SynchronizedRandomAccessList") => 2,
+                Some("java/util/Collections$SynchronizedList") => 1,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        (Some(wrapped), tag)
+    }
+
+    #[inline(never)]
+    fn tag_synchronized_sub_list(&mut self, value: &Value, tag: u8) {
+        let class = match tag {
+            1 => "java/util/Collections$SynchronizedList",
+            2 => "java/util/Collections$SynchronizedRandomAccessList",
+            _ => return,
+        };
+        if let Some(key) = crate::runtime::jar_object::object_key(value) {
+            self.host.store_sub_list_class(key, class.to_owned());
+        }
+    }
+
+    #[inline(never)]
     fn invoke_sub_list_bulk_mutation(
         &mut self,
         r: &MethodRef,
@@ -40686,6 +40773,14 @@ impl<H: Host> Runtime<'_, H> {
                         stack.push(Value::Int(i32::from(answer)));
                         continue;
                     }
+                    // A sub-list backed by `ArrayList` storage (such as
+                    // `AbstractList$SubList` or `Collections$SynchronizedList`)
+                    // answers `instanceof` for its recorded view class rather
+                    // than its `ArrayList` storage class (`checkcast.rs`).
+                    if let Some(Some(answer)) = self.collection_instance_of(&value, &wanted) {
+                        stack.push(Value::Int(i32::from(answer)));
+                        continue;
+                    }
                     // The `java.lang.reflect.Type` nodes the generic
                     // reflection surface builds answer their own runtime type,
                     // and a class marker answers `Class`. Every other marker
@@ -40972,17 +41067,12 @@ impl<H: Host> Runtime<'_, H> {
                     }
                     // A synchronized view runs every call on the collection it
                     // wraps (`synchronized_views.rs`): the collection models
-                    // below answer for that collection, in its own order.
-                    let receiver = match receiver {
-                        Some(view)
-                            if op != 0xb7
-                                && !(r.name == "subList"
-                                    && r.descriptor == "(II)Ljava/util/List;") =>
-                        {
-                            Some(self.host.synchronized_wrapped(&view).unwrap_or(view))
-                        }
-                        receiver => receiver,
-                    };
+                    // below answer for that collection, in its own order. For
+                    // `subList`, remember the wrapper's concrete class so the
+                    // returned view keeps `Collections$Synchronized*List` while
+                    // linking directly to the wrapped list.
+                    let (receiver, sync_sub_list_tag) =
+                        self.unwrap_synchronized_receiver(&r, op, receiver);
                     // Compute argument identity provenance after `@ModifyArg`
                     // (and synchronized-view unwrapping) only for identity
                     // collections and their views. A modified argument or a
@@ -42272,6 +42362,9 @@ impl<H: Host> Runtime<'_, H> {
                         mod_token.filter(|token| token.answer.is_none() && !jar_body)
                     {
                         invoke_or_catch!(at, self.mod_count_after(token, &value));
+                    }
+                    if sync_sub_list_tag != 0 && !jar_body {
+                        self.tag_synchronized_sub_list(&value, sync_sub_list_tag);
                     }
                     if value != Value::Void {
                         stack.push(value);

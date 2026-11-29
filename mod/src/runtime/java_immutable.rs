@@ -494,16 +494,19 @@ pub(crate) fn supertypes(class: &str) -> &'static [&'static str] {
     }
 }
 
-/// The synchronized list wrappers implement these interfaces for casts and
+/// The synchronized list wrappers and sub-list view classes whose backing
+/// storage class is `ArrayList` implement these interfaces for casts and
 /// `instanceof`. Keep them out of [`supertypes`]: that table also drives host
 /// collection dispatch, and the wrappers' methods must retain their existing
 /// dispatch paths.
 pub(crate) fn cast_supertypes(class: &str) -> &'static [&'static str] {
     match class {
-        "java/util/Collections$SynchronizedRandomAccessList" => {
+        "java/util/Collections$SynchronizedRandomAccessList"
+        | "java/util/ArrayList$SubList"
+        | "java/util/concurrent/CopyOnWriteArrayList$COWSubList" => {
             supertypes("java/util/ImmutableCollections$ListN")
         }
-        "java/util/Collections$SynchronizedList" => {
+        "java/util/Collections$SynchronizedList" | "java/util/AbstractList$SubList" => {
             supertypes("java/util/Collections$UnmodifiableList")
         }
         _ => supertypes(class),

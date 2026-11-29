@@ -108,7 +108,27 @@ impl<H: Host> Runtime<'_, H> {
         let marker = expect_ref(value)?;
         let class = self.host_collection_class(value)?;
         let rules = match class.as_str() {
-            "java/util/ArrayList" => ARRAY_LIST,
+            "java/util/ArrayList" => {
+                // Linked sub-lists store as `ArrayList` while inheriting their
+                // root's equality rules (`CopyOnWriteArrayList$COWSubList` uses
+                // `Objects.equals` without `ArrayList`'s size shortcut; `Vector`,
+                // `Stack`, and `LinkedList` sub-lists use `AbstractList.equals`).
+                let root = self.mod_count_root(marker);
+                if root != *marker {
+                    match self
+                        .host_collection_class(&crate::jar_object::stored_value(&root))
+                        .as_deref()
+                    {
+                        Some("java/util/concurrent/CopyOnWriteArrayList") => COPY_ON_WRITE,
+                        Some("java/util/Vector" | "java/util/Stack" | "java/util/LinkedList") => {
+                            ABSTRACT_LIST
+                        }
+                        _ => ARRAY_LIST,
+                    }
+                } else {
+                    ARRAY_LIST
+                }
+            }
             // `Arrays.asList`'s fixed-size view (`array_views.rs`).
             "java/util/LinkedList"
             | "java/util/Vector"
