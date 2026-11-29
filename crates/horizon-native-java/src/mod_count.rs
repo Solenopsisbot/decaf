@@ -412,6 +412,56 @@ pub(crate) enum SubSync {
     ThrowAfter,
 }
 
+/// Three-way classification of how a host/JDK call uses a linked sub-list
+/// (or wrapped view / unknown-contents root) passed at a given argument index.
+///
+/// The default for any unlisted collection-interface parameter is [`Count`],
+/// never [`Skip`], so omitting a JDK/library member from the reader list can
+/// never silently read a stale sub-list copy:
+///
+/// 1. [`Read`]: verified against JDK 25 bytecode to read the argument (iterate,
+///    copy, size, compare, stringify, hash). Sync/check the view before the
+///    call (throwing `ConcurrentModificationException` if stale, re-slicing if
+///    current, or counting if uncertain).
+/// 2. [`Skip`]: verified against JDK 25 bytecode NOT to read the argument
+///    (`Objects.requireNonNull*`, `Collections.unmodifiable*`/`synchronized*`/
+///    `checked*`, `Optional.of*`, `Spliterators.spliterator`, empty/unmodifiable
+///    bulk ops that throw or return before touching the argument, `Set`/`Map`
+///    `equals` of a list), or checked with exact short-circuiting inside
+///    `object_methods.rs`/`list_equality.rs` (`Objects.equals`, `Objects.hash`).
+/// 3. [`Count`]: default for any other host call whose declared parameter type
+///    is a collection interface (`Collection`, `List`, `Iterable`,
+///    `SequencedCollection`, `Set`, `Queue`, `Deque`, etc.). Count the call
+///    with `unknown_operand_call` rather than guessing either way. Unlisted
+///    `Object`-typed parameters still [`Skip`], as they are overwhelmingly
+///    element stores (`add`/`put`/`set`/`offer`) and known `Object` readers
+///    are listed under [`Read`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArgCollectionUse {
+    Read,
+    Skip,
+    Count,
+}
+
+fn is_collection_param_descriptor(param: &str) -> bool {
+    matches!(
+        param,
+        "Ljava/lang/Iterable;"
+            | "Ljava/util/Collection;"
+            | "Ljava/util/SequencedCollection;"
+            | "Ljava/util/List;"
+            | "Ljava/util/Set;"
+            | "Ljava/util/SequencedSet;"
+            | "Ljava/util/SortedSet;"
+            | "Ljava/util/NavigableSet;"
+            | "Ljava/util/Queue;"
+            | "Ljava/util/Deque;"
+            | "Ljava/util/concurrent/BlockingQueue;"
+            | "Ljava/util/concurrent/BlockingDeque;"
+            | "Ljava/util/concurrent/TransferQueue;"
+    )
+}
+
 impl<H: Host> Runtime<'_, H> {
     /// The live `modCount` of a collection.
     pub(crate) fn mod_stamp(&self, marker: &str) -> ModStamp {
@@ -1089,24 +1139,21 @@ impl<H: Host> Runtime<'_, H> {
         Ok(!root_uncertain)
     }
 
-    /// Whether argument `index` of a host/JDK call `r` reads a collection
-    /// argument (verified against JDK 25 `javap -c -p`).
-    ///
-    /// Wrappers and pass-throughs (`Objects.requireNonNull`,
-    /// `Collections.unmodifiableList`, `Collections.synchronizedList`,
-    /// `Optional.of`, `Spliterators.spliterator`, `List.add`, etc.) do NOT
-    /// read their argument and are deliberately excluded. `Objects.equals` /
-    /// `Objects.hash` / `Arrays.hashCode` / `Arrays.deepHashCode` /
-    /// `Arrays.deepToString` check inside `object_methods.rs` / `list_equality.rs`
-    /// / `jar_text.rs` so `Objects.equals(v, v)` keeps its `a == b` shortcut.
-    fn host_call_reads_collection_arg(
+    /// Classify how argument `index` (with declared descriptor `param`) of a
+    /// host/JDK call `r` uses a collection argument. See [`ArgCollectionUse`]
+    /// for the three-way Read / Skip / Count rule and why the default for
+    /// unlisted collection-interface parameters is [`ArgCollectionUse::Count`].
+    fn classify_host_collection_arg(
         &self,
         r: &MethodRef,
         op: u8,
         receiver: Option<&Value>,
         args: &[Value],
         index: usize,
-    ) -> bool {
+        param: &str,
+    ) -> ArgCollectionUse {
+        use ArgCollectionUse::{Count, Read, Skip};
+
         // 1. JDK collection copy constructors (`<init>(Collection)` / `<init>(SortedSet)`).
         if op == 0xb7 && r.name == "<init>" {
             if index == 0
@@ -1125,6 +1172,8 @@ impl<H: Host> Runtime<'_, H> {
                         | "java/util/TreeSet"
                         | "java/util/ArrayDeque"
                         | "java/util/PriorityQueue"
+                        | "java/util/concurrent/PriorityBlockingQueue"
+                        | "java/util/concurrent/DelayQueue"
                         | "java/util/concurrent/CopyOnWriteArraySet"
                         | "java/util/concurrent/ConcurrentSkipListSet"
                         | "java/util/concurrent/ConcurrentLinkedQueue"
@@ -1133,18 +1182,22 @@ impl<H: Host> Runtime<'_, H> {
                         | "java/util/concurrent/LinkedBlockingDeque"
                 )
             {
-                return true;
+                return Read;
             }
             if index == 2
                 && r.owner == "java/util/concurrent/ArrayBlockingQueue"
                 && r.descriptor == "(IZLjava/util/Collection;)V"
             {
-                return true;
+                return Read;
             }
-            return false;
+            return if is_collection_param_descriptor(param) {
+                Count
+            } else {
+                Skip
+            };
         }
 
-        // 2. Static JDK / Guava / game helpers that read their collection/object argument.
+        // 2. Static JDK / Guava / game helpers.
         if op == 0xb8 {
             return match (
                 r.owner.as_str(),
@@ -1152,10 +1205,10 @@ impl<H: Host> Runtime<'_, H> {
                 r.descriptor.as_str(),
                 index,
             ) {
-                // `List.copyOf` / `Set.copyOf` (`isEmpty()` / `toArray()`).
+                // Known readers: `List.copyOf` / `Set.copyOf` (`isEmpty()` / `toArray()`).
                 ("java/util/List", "copyOf", "(Ljava/util/Collection;)Ljava/util/List;", 0)
-                | ("java/util/Set", "copyOf", "(Ljava/util/Collection;)Ljava/util/Set;", 0) => true,
-                // Guava copy/builder/conversion factories.
+                | ("java/util/Set", "copyOf", "(Ljava/util/Collection;)Ljava/util/Set;", 0) => Read,
+                // Known readers: Guava copy/builder/conversion factories.
                 (
                     "com/google/common/collect/ImmutableList"
                     | "com/google/common/collect/ImmutableSet",
@@ -1165,7 +1218,7 @@ impl<H: Host> Runtime<'_, H> {
                 ) if desc.starts_with("(Ljava/util/Collection;")
                     || desc.starts_with("(Ljava/lang/Iterable;") =>
                 {
-                    true
+                    Read
                 }
                 ("com/google/common/collect/Lists", "newArrayList" | "newLinkedList", desc, 0)
                 | (
@@ -1173,19 +1226,28 @@ impl<H: Host> Runtime<'_, H> {
                     "newHashSet" | "newLinkedHashSet" | "newConcurrentHashSet" | "immutableEnumSet",
                     desc,
                     0,
-                ) if desc.starts_with("(Ljava/lang/Iterable;") => true,
-                // `String.valueOf(Object)` calls `toString()`.
+                ) if desc.starts_with("(Ljava/lang/Iterable;") => Read,
+                // Known reader: `String.valueOf(Object)` calls `toString()`.
                 ("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;", 0) => {
-                    true
+                    Read
                 }
-                // `String.join(CharSequence, Iterable)` calls `requireNonNull(delimiter)` then `iterator()`.
+                // `String.join(CharSequence, Iterable)`: `requireNonNull(delimiter)` throws NPE
+                // before `iterator()` when the delimiter is null; otherwise reads `elements`.
                 (
                     "java/lang/String",
                     "join",
                     "(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;",
                     1,
-                ) => !matches!(args.first(), Some(Value::Ref(None))),
-                // `Objects.toString(Object[, String])` and `Objects.hashCode(Object)`.
+                ) => {
+                    if matches!(args.first(), Some(Value::Ref(None))) {
+                        Skip
+                    } else {
+                        Read
+                    }
+                }
+                // `Objects`: `toString`/`hashCode` read; `requireNonNull*`/`isNull`/`nonNull`/
+                // `toIdentityString`/`compare` never read; `equals`/`deepEquals`/`hash` check
+                // inside `object_methods.rs`/`list_equality.rs` to preserve `a == b` short-circuit.
                 (
                     "java/util/Objects",
                     "toString",
@@ -1193,34 +1255,91 @@ impl<H: Host> Runtime<'_, H> {
                     | "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;",
                     0,
                 )
-                | ("java/util/Objects", "hashCode", "(Ljava/lang/Object;)I", 0) => true,
-                // `Collections` utility algorithms verified with `javap -c -p`.
-                // Wrappers (`unmodifiable*`, `synchronized*`, `checked*`) and element
-                // holders (`singleton*`, `nCopies`) do NOT read their argument.
+                | ("java/util/Objects", "hashCode", "(Ljava/lang/Object;)I", 0) => Read,
+                (
+                    "java/util/Objects",
+                    "requireNonNull"
+                    | "requireNonNullElse"
+                    | "requireNonNullElseGet"
+                    | "isNull"
+                    | "nonNull"
+                    | "toIdentityString"
+                    | "equals"
+                    | "deepEquals"
+                    | "compare"
+                    | "hash",
+                    _,
+                    _,
+                ) => Skip,
+                // Known non-readers: `Optional.of` / `ofNullable` only store the reference.
+                ("java/util/Optional", "of" | "ofNullable", _, 0) => Skip,
+                // Known non-reader: `Spliterators.spliterator(Collection, int)` only stores `c`.
+                (
+                    "java/util/Spliterators",
+                    "spliterator",
+                    "(Ljava/util/Collection;I)Ljava/util/Spliterator;",
+                    0,
+                ) => Skip,
+                // `Collections`: wrappers (`unmodifiable*`, `synchronized*`, `checked*`) and
+                // element holders (`singleton*`, `nCopies`) do NOT read their argument.
+                (
+                    "java/util/Collections",
+                    "unmodifiableCollection"
+                    | "unmodifiableSequencedCollection"
+                    | "unmodifiableSet"
+                    | "unmodifiableSequencedSet"
+                    | "unmodifiableSortedSet"
+                    | "unmodifiableNavigableSet"
+                    | "unmodifiableList"
+                    | "synchronizedCollection"
+                    | "synchronizedSet"
+                    | "synchronizedSortedSet"
+                    | "synchronizedNavigableSet"
+                    | "synchronizedList"
+                    | "checkedCollection"
+                    | "checkedSet"
+                    | "checkedSortedSet"
+                    | "checkedNavigableSet"
+                    | "checkedList"
+                    | "checkedQueue"
+                    | "singleton"
+                    | "singletonList"
+                    | "nCopies",
+                    _,
+                    _,
+                ) => Skip,
+                // `Collections` utility algorithms verified with `javap -c -p` to read.
                 (
                     "java/util/Collections",
                     "sort" | "reverse" | "shuffle" | "fill" | "rotate" | "replaceAll" | "swap"
                     | "binarySearch" | "min" | "max" | "frequency" | "enumeration",
                     _,
                     0,
-                ) => true,
+                ) => Read,
                 (
                     "java/util/Collections",
                     "copy" | "indexOfSubList" | "lastIndexOfSubList" | "disjoint",
                     _,
                     0 | 1,
-                ) => true,
-                ("java/util/Collections", "addAll", _, 0) => args.get(1).is_none_or(|elements| {
-                    self.owned_array(elements).is_none_or(|a| !a.is_empty())
-                }),
-                // Minecraft `Optionull.first*` reads `isEmpty()` / `iterator()`.
+                ) => Read,
+                ("java/util/Collections", "addAll", _, 0) => {
+                    if args.get(1).is_none_or(|elements| {
+                        self.owned_array(elements).is_none_or(|a| !a.is_empty())
+                    }) {
+                        Read
+                    } else {
+                        Skip
+                    }
+                }
+                // Known readers: Minecraft `Optionull.first*` reads `isEmpty()` / `iterator()`.
                 (
                     "net/minecraft/Optionull",
                     "first" | "firstOrDefault" | "firstOrElse",
                     desc,
                     0,
-                ) if desc.starts_with("(Ljava/util/Collection;") => true,
-                _ => false,
+                ) if desc.starts_with("(Ljava/util/Collection;") => Read,
+                _ if is_collection_param_descriptor(param) => Count,
+                _ => Skip,
             };
         }
 
@@ -1256,62 +1375,75 @@ impl<H: Host> Runtime<'_, H> {
                 "join",
                 "(Ljava/lang/Iterable;)Ljava/lang/String;",
                 0,
-            ) => return true,
+            ) => return Read,
             (
                 "com/google/common/collect/ImmutableList$Builder"
                 | "com/google/common/collect/ImmutableSet$Builder",
                 "addAll",
                 desc,
                 0,
-            ) if desc.starts_with("(Ljava/lang/Iterable;") => return true,
+            ) if desc.starts_with("(Ljava/lang/Iterable;") => return Read,
             _ => {}
         }
 
         // 4. Bulk operations and `equals` on a host collection receiver.
-        let Some(recv) = receiver else {
-            return false;
-        };
-        let Some(recv_kind) = self.host_collection_kind(recv) else {
-            return false;
-        };
-        let recv_unmodifiable =
-            expect_ref(recv).is_some_and(|marker| self.host.is_unmodifiable_collection(marker));
-        match (r.name.as_str(), r.descriptor.as_str(), index) {
-            ("addAll", "(Ljava/util/Collection;)Z", 0)
-            | ("addAllAbsent", "(Ljava/util/Collection;)I", 0) => !recv_unmodifiable,
-            ("addAll", "(ILjava/util/Collection;)Z", 1) => {
-                if recv_unmodifiable {
-                    return false;
+        if let Some(recv) = receiver
+            && let Some(recv_kind) = self.host_collection_kind(recv)
+        {
+            let recv_unmodifiable =
+                expect_ref(recv).is_some_and(|marker| self.host.is_unmodifiable_collection(marker));
+            match (r.name.as_str(), r.descriptor.as_str(), index) {
+                ("addAll", "(Ljava/util/Collection;)Z", 0)
+                | ("addAllAbsent", "(Ljava/util/Collection;)I", 0) => {
+                    return if recv_unmodifiable { Skip } else { Read };
                 }
-                if self.is_copy_on_write_list(recv) {
-                    return true;
-                }
-                match args.first() {
-                    Some(Value::Int(pos)) => {
-                        *pos >= 0 && (*pos as usize) <= self.element_count(recv)
+                ("addAll", "(ILjava/util/Collection;)Z", 1) => {
+                    if recv_unmodifiable {
+                        return Skip;
                     }
-                    _ => true,
+                    if self.is_copy_on_write_list(recv) {
+                        return Read;
+                    }
+                    return match args.first() {
+                        Some(Value::Int(pos))
+                            if *pos < 0 || (*pos as usize) > self.element_count(recv) =>
+                        {
+                            Skip
+                        }
+                        _ => Read,
+                    };
                 }
+                ("containsAll", "(Ljava/util/Collection;)Z", 0) => return Read,
+                ("removeAll" | "retainAll", "(Ljava/util/Collection;)Z", 0) => {
+                    return if recv_unmodifiable || self.element_count(recv) == 0 {
+                        Skip
+                    } else {
+                        Read
+                    };
+                }
+                ("equals", "(Ljava/lang/Object;)Z", 0) => {
+                    let list_equals = recv_kind == crate::object_methods::CollectionKind::List
+                        && expect_ref(recv).is_none_or(|marker| {
+                            crate::jar_object::collection_class(marker)
+                                != "java/util/Collections$UnmodifiableCollection"
+                        });
+                    return if list_equals { Read } else { Skip };
+                }
+                _ => {}
             }
-            ("containsAll", "(Ljava/util/Collection;)Z", 0) => true,
-            ("removeAll" | "retainAll", "(Ljava/util/Collection;)Z", 0) => {
-                !recv_unmodifiable && self.element_count(recv) > 0
-            }
-            ("equals", "(Ljava/lang/Object;)Z", 0) => {
-                recv_kind == crate::object_methods::CollectionKind::List
-                    && expect_ref(recv).is_none_or(|marker| {
-                        crate::jar_object::collection_class(marker)
-                            != "java/util/Collections$UnmodifiableCollection"
-                    })
-            }
-            _ => false,
+        }
+
+        if is_collection_param_descriptor(param) {
+            Count
+        } else {
+            Skip
         }
     }
 
-    /// Sub-lists passed to a host/JDK call that actually reads them (copy
-    /// constructors, bulk collection operations, `List.equals`, `List.copyOf`,
-    /// `String.valueOf`, `StringBuilder.append`, `Objects.toString`/`hashCode`,
-    /// `Collections` algorithms). Never runs for jar bytecode calls or wrappers.
+    /// Sub-lists passed to a host/JDK call: read-verified members sync/check,
+    /// non-reading wrappers skip, and any unlisted collection-interface
+    /// parameter counts instead of risking a silent stale read. Never runs for
+    /// jar bytecode calls.
     fn sync_sub_list_arguments(
         &mut self,
         r: &MethodRef,
@@ -1325,6 +1457,7 @@ impl<H: Host> Runtime<'_, H> {
         {
             return Ok(None);
         }
+        let params = descriptor_arguments(&r.descriptor);
         for (index, arg) in args.iter().enumerate() {
             let Some(marker) = self.unwrap_collection_view_marker(arg) else {
                 continue;
@@ -1337,18 +1470,25 @@ impl<H: Host> Runtime<'_, H> {
             if (!linked && !root_uncertain) || receiver == Some(arg) {
                 continue;
             }
-            if !self.host_call_reads_collection_arg(r, op, receiver, args, index) {
-                continue;
-            }
-            if linked {
-                if let SubSync::Counted(answer) =
-                    self.sync_sub_list(r, &marker, SubCheck::Before)?
-                {
+            let param = params.get(index).map(String::as_str).unwrap_or("");
+            match self.classify_host_collection_arg(r, op, receiver, args, index, param) {
+                ArgCollectionUse::Skip => continue,
+                ArgCollectionUse::Count => {
+                    let answer = self.host.unknown_operand_call(r)?;
                     return Ok(Some((marker, answer)));
                 }
-            } else {
-                let answer = self.host.unknown_operand_call(r)?;
-                return Ok(Some((marker, answer)));
+                ArgCollectionUse::Read => {
+                    if linked {
+                        if let SubSync::Counted(answer) =
+                            self.sync_sub_list(r, &marker, SubCheck::Before)?
+                        {
+                            return Ok(Some((marker, answer)));
+                        }
+                    } else {
+                        let answer = self.host.unknown_operand_call(r)?;
+                        return Ok(Some((marker, answer)));
+                    }
+                }
             }
         }
         Ok(None)

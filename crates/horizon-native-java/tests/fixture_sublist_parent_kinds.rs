@@ -363,7 +363,7 @@ fn sublist_arguments_match_java25() {
     run_table(
         "argumentExtra",
         include_str!("fixtures/sublist_parent_kinds/java25_arguments_extra.txt"),
-        65,
+        82,
     );
 
     // Explicitly counted argument cases:
@@ -371,7 +371,14 @@ fn sublist_arguments_match_java25() {
     //   (identity hash is deliberately unmodelled).
     // - 2: `Collections.addAll(staleView(false))` with 0 varargs (unmodelled
     //   `Collections.addAll`, must count rather than throw CME).
-    for id in 0..=2 {
+    // - 3: `new LinkedTransferQueue<>(staleView(false))` (deliberately unlisted
+    //   `Collection`-param constructor: pins the three-way `ArgCollectionUse::Count`
+    //   default against silent stale reads).
+    // - 4: `EnumSet.copyOf(staleEnumView)` (deliberately unlisted `Collection`-param
+    //   static factory: pins `ArgCollectionUse::Count`).
+    // - 5: `Collections.nCopies(2, "a").equals(staleView(false))` (unmodelled
+    //   `CopiesList.equals`).
+    for id in 0..=5 {
         let mut host = fixture.jar.seed_host(StdHost::new());
         let got = fixture.jar.invoke_method_with_args(
             "demo/ArgumentProbe",
@@ -390,6 +397,14 @@ fn sublist_arguments_match_java25() {
                 got.ok(),
                 Some(Value::Ref(Some("ConcurrentModificationException".into()))),
                 "Collections.addAll(stale) with 0 varargs must not throw CME"
+            );
+        }
+        if id == 3 {
+            let calls = host.unknown_host_calls();
+            assert!(
+                calls.iter().any(|(sig, _)| sig
+                    == "java/util/concurrent/LinkedTransferQueue#<init>(Ljava/util/Collection;)V"),
+                "expected LinkedTransferQueue.<init>(Collection) to be counted by default, got {calls:?}"
             );
         }
     }

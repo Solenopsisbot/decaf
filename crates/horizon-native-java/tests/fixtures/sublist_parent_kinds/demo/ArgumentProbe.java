@@ -1,7 +1,7 @@
 package demo;
 
 import java.util.*;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.*;
 
 /**
  * Differential oracle for stale sub-lists passed as arguments to jar helpers,
@@ -12,6 +12,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * counting cannot mask silent mismatches.
  */
 public final class ArgumentProbe {
+    enum E { A, B, C }
     static String untouched(List<String> l) { return "untouched"; }
     static String untouchedObject(Object o) { return "untouched"; }
     static String show(List<String> l) {
@@ -181,6 +182,44 @@ public final class ArgumentProbe {
                 case 62 -> String.valueOf(Collections.synchronizedList(Collections.unmodifiableList(staleView(true))).size());
                 case 63 -> String.valueOf(Objects.equals(Collections.synchronizedList(staleView(true)), List.of("a", "b")));
                 case 64 -> String.valueOf(Collections.addAll(staleView(true), "x"));
+                // Round 4 regression cases (`PriorityBlockingQueue`, `DelayQueue`), plus
+                // `unlisted` exact rows (`LinkedBlockingQueue`, `ArrayBlockingQueue`,
+                // `ConcurrentSkipListSet`, `String.join`, `Set.of.containsAll`,
+                // `HashSet.equals`, `Arrays.asList.equals`, `Stream.of`, `Optional.ofNullable`,
+                // `Collections.copy`, `TreeSet.addAll`, `ArrayDeque.addAll`, `Vector.addAll`).
+                case 65 -> new PriorityBlockingQueue<>(staleView(false)).toString();
+                case 66 -> delayQueueRaw(staleView(false));
+                case 67 -> new PriorityBlockingQueue<>(staleView(true)).toString();
+                case 68 -> delayQueueRaw(staleView(true));
+                case 69 -> String.valueOf(new LinkedBlockingQueue<>(staleView(false)).size());
+                case 70 -> String.valueOf(new ArrayBlockingQueue<>(10, false, staleView(false)).size());
+                case 71 -> String.valueOf(new ConcurrentSkipListSet<>(staleView(false)).size());
+                case 72 -> String.join(",", staleView(false));
+                case 73 -> String.valueOf(Set.of("a", "b").containsAll(staleView(false)));
+                case 74 -> String.valueOf(new HashSet<>(List.of("a")).equals(staleView(false)));
+                case 75 -> String.valueOf(Arrays.asList("a", "b").equals(staleView(false)));
+                case 76 -> {
+                    List<String> dst = new ArrayList<>(List.of("x", "y", "z"));
+                    Collections.copy(dst, staleView(false));
+                    yield dst.toString();
+                }
+                case 77 -> String.valueOf(java.util.stream.Stream.of(staleView(false)).count());
+                case 78 -> String.valueOf(Optional.ofNullable(staleView(false)).isPresent());
+                case 79 -> {
+                    Set<String> s = new TreeSet<>();
+                    s.addAll(staleView(false));
+                    yield s.toString();
+                }
+                case 80 -> {
+                    Deque<String> d = new ArrayDeque<>();
+                    d.addAll(staleView(false));
+                    yield d.toString();
+                }
+                case 81 -> {
+                    Vector<String> o = new Vector<>();
+                    o.addAll(staleView(false));
+                    yield o.toString();
+                }
                 default -> "bad:" + id;
             };
         } catch (Exception e) {
@@ -188,11 +227,24 @@ public final class ArgumentProbe {
         }
     }
 
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static String delayQueueRaw(List<String> v) {
+        return new DelayQueue((Collection) v).toString();
+    }
+
     // -------------------------------------------------------------------------
     // 4. Explicitly counted cases:
     //    - 0, 1: `System.identityHashCode(v)` on stale ArrayList / COW views
     //    - 2: `Collections.addAll(staleView(false))` (0 varargs: unmodelled
     //      `Collections.addAll`, must NOT throw CME before counting)
+    //    - 3: `new LinkedTransferQueue<>(staleView(false))` (deliberately
+    //      unlisted `Collection`-param constructor: pins the three-way default
+    //      `ArgCollectionUse::Count` so an omitted reader can never silently
+    //      copy stale data even though `StdHost` handles generic queue ctors)
+    //    - 4: `EnumSet.copyOf(staleEnumView)` (deliberately unlisted
+    //      `Collection`-param static factory: pins `ArgCollectionUse::Count`)
+    //    - 5: `Collections.nCopies(2, "a").equals(staleView(false))` (unmodelled
+    //      `CopiesList.equals` counted)
     // -------------------------------------------------------------------------
     public static String argumentCounted(int id) {
         try {
@@ -206,6 +258,14 @@ public final class ArgumentProbe {
                     yield String.valueOf(System.identityHashCode(v) == System.identityHashCode(v));
                 }
                 case 2 -> String.valueOf(Collections.addAll(staleView(false)));
+                case 3 -> new LinkedTransferQueue<>(staleView(false)).toString();
+                case 4 -> {
+                    List<E> ep = new ArrayList<>(List.of(E.A, E.B, E.C));
+                    List<E> ev = ep.subList(0, 2);
+                    ep.add(E.A);
+                    yield String.valueOf(EnumSet.copyOf(ev).size());
+                }
+                case 5 -> String.valueOf(Collections.nCopies(2, "a").equals(staleView(false)));
                 default -> "bad:" + id;
             };
         } catch (Exception e) {
@@ -227,7 +287,7 @@ public final class ArgumentProbe {
                 }
             }
             case "extra" -> {
-                for (int i = 0; i < 65; i++) {
+                for (int i = 0; i < 82; i++) {
                     System.out.println(i + "=" + argumentExtra(i));
                 }
             }
