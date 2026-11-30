@@ -19,6 +19,10 @@ use std::collections::BTreeMap;
 
 const PROBE: &str = include_str!("fixtures/map_compute_functions/Probe.java");
 const JAVA25: &str = include_str!("fixtures/map_compute_functions/java25.txt");
+const NULL_ARG_PROBE: &str = include_str!("fixtures/map_compute_functions/NullArgProbe.java");
+const NULL_ARGS_JAVA25: &str = include_str!("fixtures/map_compute_functions/null_args_java25.txt");
+const REVIEW_PROBE: &str = include_str!("fixtures/map_compute_functions/review/Probe.java");
+const REVIEW_JAVA25: &str = include_str!("fixtures/map_compute_functions/review/java25.txt");
 const GUAVA_PROBE: &str = include_str!("fixtures/map_compute_functions/GuavaProbe.java");
 const GUAVA_JAVA25: &str = include_str!("fixtures/map_compute_functions/guava_java25.txt");
 
@@ -162,6 +166,23 @@ const COUNTED_GUAVA: &[(&str, &str)] = &[
     ),
 ];
 
+/// Coordinator's 22-case independent review probe: access-order `LinkedHashMap`
+/// iteration order is unmodelled (`toString` counts).
+const COUNTED_REVIEW: &[(&str, &str)] = &[
+    (
+        "lhmAccessOrderCompute",
+        "access-order LinkedHashMap iteration order is unmodelled",
+    ),
+    (
+        "lhmAccessOrderComputeIfAbsentPresent",
+        "access-order LinkedHashMap iteration order is unmodelled",
+    ),
+    (
+        "lhmAccessOrderMerge",
+        "access-order LinkedHashMap iteration order is unmodelled",
+    ),
+];
+
 fn parse_oracle(text: &str) -> Vec<(&str, &str)> {
     text.lines()
         .filter(|line| !line.is_empty())
@@ -269,6 +290,26 @@ fn jdk_map_compute_merge_replace_all_and_view_remove_if_match_java25() {
     let fixture = Fixture::build("map-compute-functions-jdk", &[("demo/Probe.java", PROBE)]);
     let oracle = parse_oracle(JAVA25);
     run_suite(&fixture, "demo/Probe", &oracle, COUNTED_JDK);
+}
+
+#[test]
+fn jdk_map_null_arguments_and_messages_match_java25() {
+    let fixture = Fixture::build(
+        "map-compute-functions-null-args",
+        &[("demo/NullArgProbe.java", NULL_ARG_PROBE)],
+    );
+    let oracle = parse_oracle(NULL_ARGS_JAVA25);
+    run_suite(&fixture, "demo/NullArgProbe", &oracle, &[]);
+}
+
+#[test]
+fn review_probe_22_cases_match_java25_or_count() {
+    let fixture = Fixture::build(
+        "map-compute-functions-review",
+        &[("demo/Probe.java", REVIEW_PROBE)],
+    );
+    let oracle = parse_oracle(REVIEW_JAVA25);
+    run_suite(&fixture, "demo/Probe", &oracle, COUNTED_REVIEW);
 }
 
 #[test]

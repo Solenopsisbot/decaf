@@ -47,6 +47,23 @@ fn npe() -> NativeError {
     thrown("java/lang/NullPointerException", None)
 }
 
+/// JDK 25 `EnumMap.typeCheck(K key)` dereferences `key.getClass()`.
+fn enum_map_null_key_npe() -> NativeError {
+    thrown(
+        "java/lang/NullPointerException",
+        Some("Cannot invoke \"Object.getClass()\" because \"key\" is null".into()),
+    )
+}
+
+/// JDK 25 `Hashtable.{compute,computeIfAbsent,computeIfPresent,merge}`
+/// dereference `key.hashCode()` right after `Objects.requireNonNull(fn)`.
+fn hashtable_null_key_npe() -> NativeError {
+    thrown(
+        "java/lang/NullPointerException",
+        Some("Cannot invoke \"Object.hashCode()\" because \"key\" is null".into()),
+    )
+}
+
 fn cme() -> NativeError {
     thrown("java/util/ConcurrentModificationException", None)
 }
@@ -237,6 +254,9 @@ impl<H: Host> Runtime<'_, H> {
             let [entry] = args else {
                 return Ok(None);
             };
+            if *entry == Value::Ref(None) {
+                return Err(npe());
+            }
             if crate::runtime::host_map_entry::is_key_value_holder(entry) {
                 return Ok(Some(entry.clone()));
             }
@@ -277,7 +297,7 @@ impl<H: Host> Runtime<'_, H> {
             && let [key, value] = args
         {
             if *key == Value::Ref(None) {
-                return Err(npe());
+                return Err(enum_map_null_key_npe());
             }
             let mut entries = self.collection_elements(map)?;
             let old = if let Some(idx) = entries.chunks(2).position(|pair| pair[0] == *key) {
@@ -340,11 +360,16 @@ impl<H: Host> Runtime<'_, H> {
                 }
             }
             OtherMapKind::Hashtable => {
-                // `Hashtable`: `Objects.requireNonNull(fn)` then `key.hashCode()`.
+                // `Hashtable`: `Objects.requireNonNull(fn)` (no message), then
+                // `key.hashCode()` (helpful NPE naming `"key"`).
                 // Note: JDK 25 `Hashtable.merge` does NOT check `value == null`
-                // upfront (it returns `null` without inserting when absent).
-                if *function == Value::Ref(None) || *key == Value::Ref(None) {
+                // upfront (absent returns `null` without inserting; present
+                // passes `null` to `remappingFunction`).
+                if *function == Value::Ref(None) {
                     return Err(npe());
+                }
+                if *key == Value::Ref(None) {
+                    return Err(hashtable_null_key_npe());
                 }
             }
             OtherMapKind::WeakHashMap | OtherMapKind::EnumMap => {
@@ -371,7 +396,7 @@ impl<H: Host> Runtime<'_, H> {
                     return Ok(Some(null));
                 }
                 if kind == OtherMapKind::EnumMap && *key == null {
-                    return Err(npe());
+                    return Err(enum_map_null_key_npe());
                 }
                 let mut live = self.collection_elements(map)?;
                 if let Some(idx) = found_idx {
@@ -463,7 +488,7 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(Some(null));
         }
         if kind == OtherMapKind::EnumMap && *key == null {
-            return Err(npe());
+            return Err(enum_map_null_key_npe());
         }
         if let Some(idx) = live_idx {
             live[idx * 2 + 1] = new_val.clone();
@@ -667,11 +692,33 @@ impl<H: Host> Runtime<'_, H> {
         view_kind: &str,
         predicate: &Value,
     ) -> Result<Value, NativeError> {
+        let map = crate::runtime::jar_object::stored_value(source_marker);
+        let class = self.host_collection_class(&map).unwrap_or_default();
+        // Immutable/unmodifiable map views that refuse `removeIf` upfront
+        // (even for a `null` predicate) in JDK 25 / Guava 33.x:
+        // - Guava `ImmutableMap` / `ImmutableBiMap` views (`ImmutableCollection.removeIf`)
+        // - `Collections.singletonMap` views (`SingletonSet` / `AbstractImmutableSet`)
+        // - `Collections.unmodifiableMap` views (`UnmodifiableCollection.removeIf`)
+        // - `Map.of` (`Map1`/`MapN`) `entrySet()` (`Set12` / `AbstractImmutableSet`)
+        if matches!(
+            class.as_str(),
+            "com/google/common/collect/RegularImmutableMap"
+                | "com/google/common/collect/SingletonImmutableMap"
+                | "com/google/common/collect/RegularImmutableBiMap"
+                | "com/google/common/collect/SingletonImmutableBiMap"
+                | "java/util/Collections$SingletonMap"
+                | "java/util/Collections$UnmodifiableMap"
+        ) || (view_kind == "entrySet"
+            && matches!(
+                class.as_str(),
+                "java/util/ImmutableCollections$Map1" | "java/util/ImmutableCollections$MapN"
+            ))
+        {
+            return Err(thrown("java/lang/UnsupportedOperationException", None));
+        }
         if *predicate == Value::Ref(None) {
             return Err(npe());
         }
-        let map = crate::runtime::jar_object::stored_value(source_marker);
-        let class = self.host_collection_class(&map).unwrap_or_default();
 
         // Check whether iteration order is known and bring entries into order.
         let (fail_fast, is_hash, is_tree) = match class.as_str() {
@@ -734,6 +781,40 @@ impl<H: Host> Runtime<'_, H> {
                     return self.count_and_taint_collection(r, &map);
                 }
                 (false, false, false)
+            }
+            "java/util/ImmutableCollections$Map1" | "java/util/ImmutableCollections$MapN" => {
+                // `Map.of().keySet()`/`values()` inherit `AbstractMap`'s views
+                // and `Collection.removeIf`: `Objects.requireNonNull(filter)`
+                // already ran above; empty returns `false`; 1-entry `Map1` tests
+                // its single element and throws `UnsupportedOperationException("remove")`
+                // from `Iterator.remove()` only if the predicate holds; multi-entry
+                // `MapN` has salted random order and is counted.
+                let entries = self.collection_elements(&map)?;
+                if entries.is_empty() {
+                    return Ok(Value::Int(0));
+                }
+                if entries.len() > 2 {
+                    return self.host.unknown_operand_call(r);
+                }
+                let element = if view_kind == "values" {
+                    entries[1].clone()
+                } else {
+                    entries[0].clone()
+                };
+                return match self.run_checked_callback(
+                    PREDICATE_IFACE,
+                    "test",
+                    PREDICATE_DESC,
+                    predicate,
+                    &[element],
+                )? {
+                    CallbackOutcome::Exact(Value::Int(flag)) if flag != 0 => Err(thrown(
+                        "java/lang/UnsupportedOperationException",
+                        Some("remove".into()),
+                    )),
+                    CallbackOutcome::Exact(_) => Ok(Value::Int(0)),
+                    CallbackOutcome::Counted => self.host.unknown_operand_call(r),
+                };
             }
             _ => {
                 return self.count_and_taint_collection(r, &map);

@@ -694,6 +694,13 @@ impl<H: Host> Runtime<'_, H> {
         match (r.name.as_str(), r.descriptor.as_str(), &*args) {
             ("removeIf", "(Ljava/util/function/Predicate;)Z", [predicate]) if !kind.map => {
                 let predicate = predicate.clone();
+                if predicate == Value::Ref(None) {
+                    return Err(NativeError::UncaughtException {
+                        class: "java/lang/NullPointerException".into(),
+                        message: None,
+                        frame: None,
+                    });
+                }
                 if !self
                     .host
                     .take_hash_table(&marker)
@@ -713,6 +720,13 @@ impl<H: Host> Runtime<'_, H> {
             }
             ("replaceAll", "(Ljava/util/function/BiFunction;)V", [function]) if kind.map => {
                 let function = function.clone();
+                if function == Value::Ref(None) {
+                    return Err(NativeError::UncaughtException {
+                        class: "java/lang/NullPointerException".into(),
+                        message: None,
+                        frame: None,
+                    });
+                }
                 let unknown = self.host.take_hash_table(&marker).map(|table| {
                     let unknown = table.order_unknown();
                     if unknown {

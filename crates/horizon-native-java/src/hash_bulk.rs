@@ -256,7 +256,7 @@ impl<H: Host> Runtime<'_, H> {
         };
         if found == Lookup::Unknown {
             self.host.store_hash_table(marker, table);
-            return self.count_and_continue(r);
+            return self.count_and_taint_collection(r, receiver).map(Some);
         }
         let stored = match &found {
             Lookup::Found(stored) => Some(stored.clone()),

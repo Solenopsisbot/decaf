@@ -15051,12 +15051,16 @@ impl Host for StdHost {
             ) if is_map_owner(owner)
                 && is_collections_empty(receiver, &["java/util/Collections$EmptyMap"]) =>
             {
-                Ok(self.factory_unmodifiable(
+                let empty_set = self.factory_unmodifiable(
                     "java/util/Collections",
                     "emptySet",
                     "set",
                     Vec::new(),
-                ))
+                );
+                if let Some(marker) = expect_ref(&empty_set) {
+                    self.empty_collections.insert(marker.clone());
+                }
+                Ok(empty_set)
             }
             (owner, "entrySet", "()Ljava/util/Set;") if is_map_owner(owner) => {
                 let values = host_collection_values(self, receiver)?;

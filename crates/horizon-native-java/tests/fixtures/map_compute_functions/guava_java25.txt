@@ -5,3 +5,4 @@ hashBiMapViewRemoveIfCounted=true|1|null|null
 immutableMapRefuses=UOE,UOE,UOE,UOE,UOE,UOE|1|1|{a=1}|[a=1]
 mapsNewConcurrentMapCompute=11,null,5,7,10|1|10|{a=10}|[a=10]
 mapsNewConcurrentMapInnerCounted=99|1|99|{a=99}|[a=99]
+hashBiMapNullArgsAndDuplicateValue=NullPointerException:null|NullPointerException:null|NullPointerException:null|NullPointerException:null|NullPointerException:null|NullPointerException:null|NullPointerException:null|NullPointerException:null|IllegalArgumentException:value already present: 1|UnsupportedOperationException:null|2|2

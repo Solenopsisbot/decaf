@@ -1097,6 +1097,22 @@ impl StdHost {
         }
         if MUTATORS.contains(&r.name.as_str()) && self.unmodifiable_collections.contains_key(marker)
         {
+            // `Map.of` (`Map1`/`MapN`) `keySet()`/`values()` inherit `AbstractMap`'s
+            // views and `Collection.removeIf` (`requireNonNull`, then `Iterator.remove()`
+            // throws `UOE("remove")` only when the predicate matches); leave `removeIf`
+            // to `map_compute.rs::remove_if_on_map_source`.
+            if r.name == "removeIf"
+                && crate::Host::view_copy_kind(self, marker).as_deref() != Some("entrySet")
+                && crate::Host::view_copy_source(self, marker).is_some_and(|source| {
+                    matches!(
+                        crate::jar_object::collection_class(&source),
+                        "java/util/ImmutableCollections$Map1"
+                            | "java/util/ImmutableCollections$MapN"
+                    )
+                })
+            {
+                return None;
+            }
             if class.contains("SubList")
                 && repeated_size.or_else(|| self.mutable_collections.get(marker).map(Vec::len))
                     == Some(0)

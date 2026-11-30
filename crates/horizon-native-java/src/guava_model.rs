@@ -1404,6 +1404,12 @@ impl<H: Host> Runtime<'_, H> {
             }
             _ => {}
         }
+        if r.name == "removeIf"
+            && r.descriptor == "(Ljava/util/function/Predicate;)Z"
+            && args.first() == Some(&Value::Ref(None))
+        {
+            return Err(thrown("java/lang/NullPointerException", None));
+        }
         if matches!(
             r.name.as_str(),
             "add" | "addAll" | "removeAll" | "retainAll" | "removeIf"

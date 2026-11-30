@@ -101,6 +101,25 @@ public final class GuavaProbe {
         return r + "|" + m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
     }
 
+    public static String hashBiMapNullArgsAndDuplicateValue() {
+        HashBiMap<String, Integer> m = HashBiMap.create();
+        m.put("a", 1);
+        m.put("b", 2);
+        String c1 = "ok", c2 = "ok", c3 = "ok", c4 = "ok", c5 = "ok", c6 = "ok", c7 = "ok", c8 = "ok", c9 = "ok", c10 = "ok";
+        try { m.compute("a", null); } catch (Exception e) { c1 = e.getClass().getSimpleName() + ":" + e.getMessage(); }
+        try { m.computeIfAbsent("c", null); } catch (Exception e) { c2 = e.getClass().getSimpleName() + ":" + e.getMessage(); }
+        try { m.computeIfPresent("a", null); } catch (Exception e) { c3 = e.getClass().getSimpleName() + ":" + e.getMessage(); }
+        try { m.merge("a", null, new MergeAddBiFn()); } catch (Exception e) { c4 = e.getClass().getSimpleName() + ":" + e.getMessage(); }
+        try { m.merge("a", 1, null); } catch (Exception e) { c5 = e.getClass().getSimpleName() + ":" + e.getMessage(); }
+        try { m.replaceAll(null); } catch (Exception e) { c6 = e.getClass().getSimpleName() + ":" + e.getMessage(); }
+        try { m.inverse().replaceAll(null); } catch (Exception e) { c7 = e.getClass().getSimpleName() + ":" + e.getMessage(); }
+        try { m.keySet().removeIf(null); } catch (Exception e) { c8 = e.getClass().getSimpleName() + ":" + e.getMessage(); }
+        try { m.compute("b", (k, v) -> 1); } catch (Exception e) { c9 = e.getClass().getSimpleName() + ":" + e.getMessage(); }
+        try { ImmutableMap.of("a", 1).keySet().removeIf(null); } catch (Exception e) { c10 = e.getClass().getSimpleName() + ":" + e.getMessage(); }
+        return c1 + "|" + c2 + "|" + c3 + "|" + c4 + "|" + c5 + "|" + c6 + "|" + c7 + "|" + c8 + "|" + c9 + "|" + c10
+            + "|" + m.size() + "|" + m.get("b");
+    }
+
     public static void main(String[] args) throws Exception {
         String[] methods = {
             "hashBiMapComputeAndMerge",
@@ -110,6 +129,7 @@ public final class GuavaProbe {
             "immutableMapRefuses",
             "mapsNewConcurrentMapCompute",
             "mapsNewConcurrentMapInnerCounted",
+            "hashBiMapNullArgsAndDuplicateValue",
         };
         for (String name : methods) {
             String out = (String) GuavaProbe.class.getMethod(name).invoke(null);
