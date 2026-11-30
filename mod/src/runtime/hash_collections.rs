@@ -694,54 +694,14 @@ impl<H: Host> Runtime<'_, H> {
         match (r.name.as_str(), r.descriptor.as_str(), &*args) {
             ("removeIf", "(Ljava/util/function/Predicate;)Z", [predicate]) if !kind.map => {
                 let predicate = predicate.clone();
-                if predicate == Value::Ref(None) {
-                    return Err(NativeError::UncaughtException {
-                        class: "java/lang/NullPointerException".into(),
-                        message: None,
-                        frame: None,
-                    });
-                }
-                if !self
-                    .host
-                    .take_hash_table(&marker)
-                    .map(|table| {
-                        let known = table.len() <= 1
-                            || (!table.order_unknown() && !table.lookups_unknown());
-                        self.host.store_hash_table(&marker, table);
-                        known
-                    })
-                    .unwrap_or(false)
-                {
-                    return self.count_and_taint_collection(r, receiver).map(Some);
-                }
                 return self
-                    .hash_remove_if(receiver, &marker, kind, &predicate)
+                    .dispatch_hash_remove_if(r, receiver, &marker, kind, &predicate)
                     .map(Some);
             }
             ("replaceAll", "(Ljava/util/function/BiFunction;)V", [function]) if kind.map => {
                 let function = function.clone();
-                if function == Value::Ref(None) {
-                    return Err(NativeError::UncaughtException {
-                        class: "java/lang/NullPointerException".into(),
-                        message: None,
-                        frame: None,
-                    });
-                }
-                let unknown = self.host.take_hash_table(&marker).map(|table| {
-                    let unknown = table.order_unknown();
-                    if unknown {
-                        self.host
-                            .mark_nondeterministic("java-random-hash-collection-order");
-                    }
-                    self.host.store_hash_table(&marker, table);
-                    unknown
-                });
-                if unknown == Some(true) {
-                    return self.count_and_taint_collection(r, receiver).map(Some);
-                }
-                // `hash_bulk.rs`.
                 return self
-                    .hash_replace_all(r, receiver, &marker, &function)
+                    .dispatch_hash_replace_all(r, receiver, &marker, &function)
                     .map(Some);
             }
             ("forEach", "(Ljava/util/function/Consumer;)V", [callback])
@@ -1660,6 +1620,69 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(ModVerdict::Changed);
         }
         Ok(verdict)
+    }
+
+    #[inline(never)]
+    fn dispatch_hash_remove_if(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        marker: &str,
+        kind: TableKind,
+        predicate: &Value,
+    ) -> Result<Value, NativeError> {
+        if *predicate == Value::Ref(None) {
+            return Err(NativeError::UncaughtException {
+                class: "java/lang/NullPointerException".into(),
+                message: None,
+                frame: None,
+            });
+        }
+        if !self
+            .host
+            .take_hash_table(marker)
+            .map(|table| {
+                let known =
+                    table.len() <= 1 || (!table.order_unknown() && !table.lookups_unknown());
+                self.host.store_hash_table(marker, table);
+                known
+            })
+            .unwrap_or(false)
+        {
+            return self.count_and_taint_collection(r, receiver);
+        }
+        self.hash_remove_if(receiver, marker, kind, predicate)
+    }
+
+    #[inline(never)]
+    fn dispatch_hash_replace_all(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        marker: &str,
+        function: &Value,
+    ) -> Result<Value, NativeError> {
+        if *function == Value::Ref(None) {
+            return Err(NativeError::UncaughtException {
+                class: "java/lang/NullPointerException".into(),
+                message: None,
+                frame: None,
+            });
+        }
+        let unknown = self.host.take_hash_table(marker).map(|table| {
+            let unknown = table.order_unknown();
+            if unknown {
+                self.host
+                    .mark_nondeterministic("java-random-hash-collection-order");
+            }
+            self.host.store_hash_table(marker, table);
+            unknown
+        });
+        if unknown == Some(true) {
+            return self.count_and_taint_collection(r, receiver);
+        }
+        // `hash_bulk.rs`.
+        self.hash_replace_all(r, receiver, marker, function)
     }
 
     /// `Collection.removeIf` on a `HashSet`/`LinkedHashSet` (neither

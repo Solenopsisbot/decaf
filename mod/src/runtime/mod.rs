@@ -30440,12 +30440,11 @@ impl<H: Host> Runtime<'_, H> {
             };
             let (receiver, mut rest) = (receiver.clone(), rest.to_vec());
             method_ref_null_check(&callback.target.descriptor, Some(&receiver), &rest)?;
-            if let Some(value) = self.count_if_uncertain_identity_operand(
-                &callback.target,
-                0xb9,
-                Some(&receiver),
-                &rest,
-            )? {
+            if (self.heap_flags & crate::runtime::heap::HEAP_FLAG_UNCERTAIN_COLLECTION != 0
+                || self.identity_collections.epoch != 0)
+                && let Some(value) =
+                    self.count_uncertain_bound_callback(&callback.target, &receiver, &rest)?
+            {
                 return Ok(Some(value));
             }
             // A bound reference to a functional interface's method on a

@@ -106,10 +106,12 @@ fn other_map_kind(class: &str) -> Option<OtherMapKind> {
 }
 
 impl<H: Host> Runtime<'_, H> {
-    /// Invoke `iface.name desc` on `callback` through the full virtual/interface
-    /// dispatch chain (jar classes, lambdas, method references, combinators,
-    /// host-modelled functional constants) and report whether any unknown host
+    /// Invoke `iface.name desc` on `callback` (lambdas, capturing lambdas,
+    /// method references, composed callbacks, jar classes, `Pattern.asPredicate`,
+    /// or host-modelled functional constants) without pushing a synthetic
+    /// `jdk_call::run_site` `invoke_frame`, and report whether any unknown host
     /// call occurred during the invocation.
+    #[inline(never)]
     pub(crate) fn run_checked_callback(
         &mut self,
         iface: &str,
@@ -119,14 +121,11 @@ impl<H: Host> Runtime<'_, H> {
         args: &[Value],
     ) -> Result<CallbackOutcome, NativeError> {
         let before = self.host.counted_unknown_calls();
-        let result = self.call_virtual(
-            crate::runtime::jdk_call::Site::Interface,
-            iface,
-            name,
-            desc,
-            callback,
-            args,
-        );
+        let result = match self.invoke_callback(callback, args) {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => self.run_checked_callback_fallback(iface, name, desc, callback, args),
+            Err(error) => Err(error),
+        };
         if let Err(NativeError::Metadata(ref message)) = result
             && message.contains(crate::runtime::jdk_call::ABANDONED)
         {
@@ -142,6 +141,51 @@ impl<H: Host> Runtime<'_, H> {
             Ok(value) => Ok(CallbackOutcome::Exact(value)),
             Err(error) => Err(error),
         }
+    }
+
+    /// Non-lambda path for [`Self::run_checked_callback`]: `Pattern.asPredicate`,
+    /// jar classes implementing `Function`/`BiFunction`/`Predicate`, JDK skeleton
+    /// defaults, or host-modelled functional constants / unrunnable callbacks.
+    #[inline(never)]
+    #[cold]
+    fn run_checked_callback_fallback(
+        &mut self,
+        iface: &str,
+        name: &str,
+        desc: &str,
+        callback: &Value,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let r = MethodRef {
+            owner: iface.to_owned(),
+            name: name.to_owned(),
+            descriptor: desc.to_owned(),
+        };
+        if *callback == Value::Ref(None) {
+            return Err(crate::runtime::null_checks::invoke_on_null(&r));
+        }
+        if crate::runtime::host_jdk_constant::predicate_text(callback).is_some() {
+            return match self.invoke_regex(&r, Some(callback), args)? {
+                Some(answer) => Ok(answer),
+                None => self.host.invoke_instance(&r, callback, args),
+            };
+        }
+        match self.jvm_dispatch_or_count(&r, 0xb9, Some(callback))? {
+            Some(crate::runtime::jvm_dispatch::Dispatched::Body(body)) => {
+                return self.invoke(&body, name, desc, Some(callback.clone()), args);
+            }
+            Some(crate::runtime::jvm_dispatch::Dispatched::Counted(value)) => return Ok(value),
+            None => {}
+        }
+        if let Some(value) =
+            self.count_if_uncertain_identity_operand(&r, 0xb9, Some(callback), args)?
+        {
+            return Ok(value);
+        }
+        if let Some(value) = self.invoke_jdk_skeleton(&r, 0xb9, Some(callback), args)? {
+            return Ok(value);
+        }
+        self.host.invoke_instance(&r, callback, args)
     }
 
     /// Resolve a known enum constant's ordinal (either host-modelled or

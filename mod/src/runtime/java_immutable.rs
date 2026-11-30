@@ -1097,20 +1097,7 @@ impl StdHost {
         }
         if MUTATORS.contains(&r.name.as_str()) && self.unmodifiable_collections.contains_key(marker)
         {
-            // `Map.of` (`Map1`/`MapN`) `keySet()`/`values()` inherit `AbstractMap`'s
-            // views and `Collection.removeIf` (`requireNonNull`, then `Iterator.remove()`
-            // throws `UOE("remove")` only when the predicate matches); leave `removeIf`
-            // to `map_compute.rs::remove_if_on_map_source`.
-            if r.name == "removeIf"
-                && crate::runtime::Host::view_copy_kind(self, marker).as_deref() != Some("entrySet")
-                && crate::runtime::Host::view_copy_source(self, marker).is_some_and(|source| {
-                    matches!(
-                        crate::runtime::jar_object::collection_class(&source),
-                        "java/util/ImmutableCollections$Map1"
-                            | "java/util/ImmutableCollections$MapN"
-                    )
-                })
-            {
+            if self.is_map_of_abstract_remove_if(r, marker) {
                 return None;
             }
             if class.contains("SubList")
@@ -1157,6 +1144,22 @@ impl StdHost {
             )))));
         }
         None
+    }
+
+    /// `Map.of` (`Map1`/`MapN`) `keySet()`/`values()` inherit `AbstractMap`'s
+    /// views and `Collection.removeIf` (`requireNonNull`, then `Iterator.remove()`
+    /// throws `UOE("remove")` only when the predicate matches); leave `removeIf`
+    /// to `map_compute.rs::remove_if_on_map_source`.
+    #[inline(never)]
+    fn is_map_of_abstract_remove_if(&self, r: &MethodRef, marker: &str) -> bool {
+        r.name == "removeIf"
+            && crate::runtime::Host::view_copy_kind(self, marker).as_deref() != Some("entrySet")
+            && crate::runtime::Host::view_copy_source(self, marker).is_some_and(|source| {
+                matches!(
+                    crate::runtime::jar_object::collection_class(&source),
+                    "java/util/ImmutableCollections$Map1" | "java/util/ImmutableCollections$MapN"
+                )
+            })
     }
 }
 

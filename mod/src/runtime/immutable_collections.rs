@@ -121,7 +121,7 @@ enum IdentityCollectionKind {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IdentityCollections {
     run_id: u64,
-    epoch: u64,
+    pub(crate) epoch: u64,
     tokens: std::collections::BTreeMap<String, IdentityCollectionTokens>,
 }
 
@@ -506,6 +506,17 @@ impl<H: Host> Runtime<'_, H> {
     /// (`Map.ofEntries`, varargs `List.of`/`Set.of`, `Arrays.asList`,
     /// `Arrays.copyOf`, `Collections.addAll`, `Arrays.stream`, `Stream.of`,
     /// etc.), before any model can answer from stale contents.
+    #[inline(never)]
+    #[cold]
+    pub(crate) fn count_uncertain_bound_callback(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        self.count_if_uncertain_identity_operand(r, 0xb9, Some(receiver), args)
+    }
+
     #[inline(never)]
     pub(crate) fn count_if_uncertain_identity_operand(
         &mut self,
@@ -1130,6 +1141,8 @@ impl<H: Host> Runtime<'_, H> {
     /// `HashBiMap`), returning the neutral result without mutating the
     /// collection. Every later read of the collection or any view/entry/
     /// iterator derived from it will then be counted too (#598).
+    #[inline(never)]
+    #[cold]
     pub(crate) fn count_and_taint_collection(
         &mut self,
         r: &MethodRef,
@@ -2588,63 +2601,79 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(None);
         }
         if r.name == "replaceAll" {
-            let function = args.first().cloned().unwrap_or(Value::Ref(None));
-            if function == Value::Ref(None) {
-                return Err(thrown("java/lang/NullPointerException", None));
-            }
-            if entries.is_empty() {
-                return Ok(Some(Value::Void));
-            }
-            if entries.len() == 2
-                && let Some(ref map_marker) = marker
-            {
-                let key = entries[0].clone();
-                let val = entries[1].clone();
-                let mc = self.mod_stamp(map_marker);
-                let replaced = match self.run_checked_callback(
-                    "java/util/function/BiFunction",
-                    "apply",
-                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-                    &function,
-                    &[key.clone(), val],
-                )? {
-                    crate::runtime::map_compute::CallbackOutcome::Exact(v) => v,
-                    crate::runtime::map_compute::CallbackOutcome::Counted => {
-                        return self.count_and_taint_collection(r, receiver).map(Some);
-                    }
-                };
-                if self.collection_uncertain(receiver) {
-                    return self.count_and_taint_collection(r, receiver).map(Some);
-                }
-                let mut live = match self.host.mutable_collection_entries(receiver) {
-                    Some(entries) => entries,
-                    None => self.collection_elements(receiver)?,
-                };
-                let (tokens, mut value_tokens) =
-                    self.load_identity_tokens(Some(map_marker.as_str()), live.len() / 2);
-                if let Some(pos) = live.chunks(2).position(|pair| pair[0] == key) {
-                    live[pos * 2 + 1] = replaced;
-                    if let Some(slot) = value_tokens.get_mut(pos) {
-                        *slot = None;
-                    }
-                    self.host.replace_mutable_collection(receiver, live);
-                    self.store_identity_tokens(marker.clone(), tokens, value_tokens);
-                }
-                return match self.mod_stamp(map_marker).verdict(mc) {
-                    mod_count::ModVerdict::Same => Ok(Some(Value::Void)),
-                    mod_count::ModVerdict::Changed => {
-                        Err(thrown("java/util/ConcurrentModificationException", None))
-                    }
-                    mod_count::ModVerdict::Unknown => {
-                        self.count_and_taint_collection(r, receiver).map(Some)
-                    }
-                };
-            }
-            return self.count_and_taint_collection(r, receiver).map(Some);
+            return self
+                .identity_replace_all(r, receiver, marker.as_deref(), &entries, args)
+                .map(Some);
         }
         if matches!(r.name.as_str(), "size" | "isEmpty" | "clear" | "<init>") || entries.len() < 4 {
             return Ok(None);
         }
         self.host.unknown_operand_call(r).map(|_| None)
+    }
+
+    /// `IdentityHashMap.replaceAll`: exact for 0 or 1 entries (writing the new
+    /// value before the `modCount` CME check as JDK 25 does), counted+tainted
+    /// for 2+ entries (unmodelled identity-hash iteration order) or any inner
+    /// counted callback.
+    #[inline(never)]
+    fn identity_replace_all(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        marker: Option<&str>,
+        entries: &[Value],
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let function = args.first().cloned().unwrap_or(Value::Ref(None));
+        if function == Value::Ref(None) {
+            return Err(thrown("java/lang/NullPointerException", None));
+        }
+        if entries.is_empty() {
+            return Ok(Value::Void);
+        }
+        if entries.len() == 2
+            && let Some(map_marker) = marker
+        {
+            let key = entries[0].clone();
+            let val = entries[1].clone();
+            let mc = self.mod_stamp(map_marker);
+            let replaced = match self.run_checked_callback(
+                "java/util/function/BiFunction",
+                "apply",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                &function,
+                &[key.clone(), val],
+            )? {
+                crate::runtime::map_compute::CallbackOutcome::Exact(v) => v,
+                crate::runtime::map_compute::CallbackOutcome::Counted => {
+                    return self.count_and_taint_collection(r, receiver);
+                }
+            };
+            if self.collection_uncertain(receiver) {
+                return self.count_and_taint_collection(r, receiver);
+            }
+            let mut live = match self.host.mutable_collection_entries(receiver) {
+                Some(entries) => entries,
+                None => self.collection_elements(receiver)?,
+            };
+            let (tokens, mut value_tokens) =
+                self.load_identity_tokens(Some(map_marker), live.len() / 2);
+            if let Some(pos) = live.chunks(2).position(|pair| pair[0] == key) {
+                live[pos * 2 + 1] = replaced;
+                if let Some(slot) = value_tokens.get_mut(pos) {
+                    *slot = None;
+                }
+                self.host.replace_mutable_collection(receiver, live);
+                self.store_identity_tokens(Some(map_marker.to_owned()), tokens, value_tokens);
+            }
+            return match self.mod_stamp(map_marker).verdict(mc) {
+                mod_count::ModVerdict::Same => Ok(Value::Void),
+                mod_count::ModVerdict::Changed => {
+                    Err(thrown("java/util/ConcurrentModificationException", None))
+                }
+                mod_count::ModVerdict::Unknown => self.count_and_taint_collection(r, receiver),
+            };
+        }
+        self.count_and_taint_collection(r, receiver)
     }
 }

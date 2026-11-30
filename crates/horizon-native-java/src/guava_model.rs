@@ -1827,22 +1827,34 @@ impl<H: Host> Runtime<'_, H> {
                 "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
             ) => self.bimap_compute(r, receiver, &root, &partner, inverse, args),
             ("replaceAll", "(Ljava/util/function/BiFunction;)V") => {
-                let function = args.first().cloned().unwrap_or(Value::Ref(None));
-                if function == Value::Ref(None) {
-                    return Err(thrown("java/lang/NullPointerException", None));
-                }
-                if self.bimap_pairs(&root)?.is_empty() {
-                    return Ok(Some(Value::Void));
-                }
-                self.count_and_taint_collection(r, receiver).map(Some)
+                self.bimap_replace_all(r, receiver, &root, args)
             }
             _ => Ok(None),
         }
     }
 
+    #[inline(never)]
+    fn bimap_replace_all(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        root: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let function = args.first().cloned().unwrap_or(Value::Ref(None));
+        if function == Value::Ref(None) {
+            return Err(thrown("java/lang/NullPointerException", None));
+        }
+        if self.bimap_pairs(root)?.is_empty() {
+            return Ok(Some(Value::Void));
+        }
+        self.count_and_taint_collection(r, receiver).map(Some)
+    }
+
     /// `Map` default `compute`, `computeIfAbsent`, `computeIfPresent`, and
     /// `merge` on a Guava `HashBiMap` / `HashBiMap$Inverse`, keeping both
     /// forward and inverse tables in sync.
+    #[inline(never)]
     fn bimap_compute(
         &mut self,
         r: &MethodRef,
