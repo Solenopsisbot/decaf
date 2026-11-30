@@ -38970,8 +38970,8 @@ impl<H: Host> Runtime<'_, H> {
         }
         let receiver = receiver.expect("checked above");
         let other = args.first().unwrap_or(&Value::Ref(None));
-        if self.uncertain_identity_root(receiver, r).is_some()
-            || self.uncertain_identity_root(other, r).is_some()
+        if self.uncertain_reachable(receiver, r).is_some()
+            || self.uncertain_reachable(other, r).is_some()
         {
             return None;
         }

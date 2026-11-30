@@ -1174,13 +1174,24 @@ impl<H: Host> Runtime<'_, H> {
         };
         match (name, captured.len()) {
             ("toString", 1) => {
+                let to_string = crate::runtime::jar_text::object_to_string();
+                if self.has_any_uncertain_collection()
+                    && self.uncertain_reachable(receiver, &to_string).is_some()
+                {
+                    return self.counted_unknown(&to_string).map(Some);
+                }
                 let text = self.record_text(file, class, receiver, &components)?;
                 Ok(Some(Value::Ref(Some(text))))
             }
-            ("hashCode", 1) => match self.record_hash(receiver, &components)? {
-                Some(hash) => Ok(Some(Value::Int(hash))),
-                None => self.count_identity_hash().map(Some),
-            },
+            ("hashCode", 1) => {
+                if self.has_any_uncertain_collection() && self.count_uncertain_hash(receiver)? {
+                    return Ok(Some(Value::Int(0)));
+                }
+                match self.record_hash(receiver, &components)? {
+                    Some(hash) => Ok(Some(Value::Int(hash))),
+                    None => self.count_identity_hash().map(Some),
+                }
+            }
             ("equals", 2) => {
                 let other = captured.get(1).cloned().unwrap_or(Value::Ref(None));
                 let equal = self.record_equals(class, receiver, &other, &components)?;
@@ -2016,7 +2027,7 @@ impl<H: Host> host_ref::Nested for RuntimeNested<'_, '_, '_, H> {
     fn map_entry_parts(&mut self, value: &Value) -> Option<(Value, Value)> {
         if self
             .runtime
-            .uncertain_identity_root(value, &crate::runtime::jar_text::object_to_string())
+            .uncertain_reachable(value, &crate::runtime::jar_text::object_to_string())
             .is_some()
         {
             return None;

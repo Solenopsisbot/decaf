@@ -25,8 +25,20 @@ const REVIEW_PROBE: &str = include_str!("fixtures/map_compute_functions/review/P
 const REVIEW_JAVA25: &str = include_str!("fixtures/map_compute_functions/review/java25.txt");
 const ROUND4_PROBE: &str = include_str!("fixtures/map_compute_functions/Round4Probe.java");
 const ROUND4_JAVA25: &str = include_str!("fixtures/map_compute_functions/round4_java25.txt");
+const ROUND5_PROBE: &str = include_str!("fixtures/map_compute_functions/Round5Probe.java");
+const ROUND5_JAVA25: &str = include_str!("fixtures/map_compute_functions/round5_java25.txt");
 const GUAVA_PROBE: &str = include_str!("fixtures/map_compute_functions/GuavaProbe.java");
 const GUAVA_JAVA25: &str = include_str!("fixtures/map_compute_functions/guava_java25.txt");
+
+const GSON_STUB: &str = r#"package com.google.gson;
+public final class Gson {
+    public Gson() {}
+    public String toJson(Object src) { return null; }
+    public JsonElement toJsonTree(Object src) { return null; }
+}"#;
+
+const JSON_ELEMENT_STUB: &str = r#"package com.google.gson;
+public abstract class JsonElement {}"#;
 
 const GUAVA_BIMAP: &str = r#"package com.google.common.collect;
 import java.util.*;
@@ -265,6 +277,85 @@ const COUNTED_ROUND4: &[(&str, &str)] = &[
     ),
 ];
 
+const COUNTED_ROUND5: &[(&str, &str)] = &[
+    (
+        "recordTaintedToString",
+        "record ObjectMethods toString() reading tainted map component",
+    ),
+    (
+        "recordTaintedMutatedAfterInit",
+        "record ObjectMethods toString() reading map tainted after record construction",
+    ),
+    (
+        "recordTaintedHashCode",
+        "record ObjectMethods hashCode() reading tainted map component",
+    ),
+    (
+        "recordTaintedEquals",
+        "record ObjectMethods equals() reading tainted map component",
+    ),
+    (
+        "recordTaintedEqualsReverse",
+        "record ObjectMethods equals() comparing untainted record against tainted record",
+    ),
+    (
+        "recordNestedListRecordToString",
+        "nested record-in-list-in-record toString() reaching tainted map",
+    ),
+    (
+        "recordNestedListRecordHashCode",
+        "nested record-in-list-in-record hashCode() reaching tainted map",
+    ),
+    (
+        "recordNestedListRecordEquals",
+        "nested record-in-list-in-record equals() reaching tainted map",
+    ),
+    (
+        "recordInArrayListToString",
+        "ArrayList holding record holding tainted map read via toString()",
+    ),
+    (
+        "plainToStringTainted",
+        "plain jar class overridden toString() doing \"\" + this.map counts through map read",
+    ),
+    (
+        "plainConcatToStringTainted",
+        "plain jar class overridden toString() doing \"m=\" + this.map counts through map read",
+    ),
+    (
+        "objectsHashRecordTainted",
+        "Objects.hash() over record holding tainted map",
+    ),
+    (
+        "arraysHashCodeRecordTainted",
+        "Arrays.hashCode() over array containing record holding tainted map",
+    ),
+    (
+        "arraysDeepToStringRecordTainted",
+        "Arrays.deepToString() over array containing record holding tainted map",
+    ),
+    (
+        "stringValueOfRecordTainted",
+        "String.valueOf() on record holding tainted map",
+    ),
+    (
+        "concatRecordTainted",
+        "string concatenation with record holding tainted map",
+    ),
+    (
+        "formatRecordTainted",
+        "String.format(\"%s\", ...) with record holding tainted map",
+    ),
+    (
+        "optionalRecordToStringTainted",
+        "Optional.of(record).toString() reaching tainted map",
+    ),
+    (
+        "hashSetAddRecordTainted",
+        "HashSet.add(record) hashing record holding tainted map",
+    ),
+];
+
 fn parse_oracle(text: &str) -> Vec<(&str, &str)> {
     text.lines()
         .filter(|line| !line.is_empty())
@@ -280,11 +371,18 @@ fn has_tainted_read(unknown_calls: &[(String, usize)]) -> bool {
         sig.contains("#size()I")
             || sig.contains("#get(Ljava/lang/Object;)Ljava/lang/Object;")
             || sig.contains("#toString()Ljava/lang/String;")
+            || sig.contains("#deepToString([Ljava/lang/Object;)Ljava/lang/String;")
             || sig.contains("#valueOf(Ljava/lang/Object;)Ljava/lang/String;")
+            || sig.contains("#format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;")
             || sig.contains("#entrySet()Ljava/util/Set;")
             || sig.contains("#hashCode()I")
+            || sig.contains("#hashCode([Ljava/lang/Object;)I")
+            || sig.contains("#hash([Ljava/lang/Object;)I")
             || sig.contains("#equals(Ljava/lang/Object;)Z")
+            || sig.contains("#add(Ljava/lang/Object;)Z")
             || sig.contains("#copyOf(Ljava/util/Collection;)Ljava/util/List;")
+            || sig.contains("#toJson(")
+            || sig.contains("#toJsonTree(")
     })
 }
 
@@ -406,6 +504,151 @@ fn round4_enclosing_taint_subclasses_and_cme_match_java25_or_count() {
     );
     let oracle = parse_oracle(ROUND4_JAVA25);
     run_suite(&fixture, "demo/Round4Probe", &oracle, COUNTED_ROUND4);
+}
+
+#[test]
+fn round5_record_plain_and_host_field_reads_match_java25_or_count() {
+    let fixture = Fixture::build(
+        "map-compute-functions-round5",
+        &[("demo/Round5Probe.java", ROUND5_PROBE)],
+    );
+    let oracle = parse_oracle(ROUND5_JAVA25);
+    run_suite(&fixture, "demo/Round5Probe", &oracle, COUNTED_ROUND5);
+
+    // Ensure jar constructors (`Holder#<init>`, `Outer#<init>`, `Plain#<init>`)
+    // are never swallowed as unknown calls when passed a tainted map.
+    for &(method, _) in COUNTED_ROUND5 {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let _ = fixture.jar.invoke_method_with_args(
+            "demo/Round5Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        let unknown = host.unknown_host_calls();
+        assert!(
+            !unknown
+                .iter()
+                .any(|(sig, _)| sig.starts_with("demo/Round5Probe$")),
+            "{method}: jar constructor or method was wrongly counted as unknown: {unknown:?}"
+        );
+    }
+}
+
+#[test]
+fn round5_gson_tainted_jar_objects_count_and_untainted_match() {
+    const GSON_TAINT_PROBE: &str = r#"package demo;
+import com.google.gson.Gson;
+import java.util.*;
+public final class GsonTaintProbe {
+    record Holder(Object x) {}
+    static final class PlainBox {
+        final Object x;
+        PlainBox(Object x) { this.x = x; }
+    }
+    static int counted() { return Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0; }
+    static Map<String, Integer> tainted() {
+        Map<String, Integer> m = new HashMap<>();
+        m.put("a", 1);
+        m.compute("a", (k, v) -> counted());
+        return m;
+    }
+    static Map<String, Integer> untainted() {
+        Map<String, Integer> m = new HashMap<>();
+        m.put("a", 1);
+        return m;
+    }
+    public static String plainUntaintedToJson() {
+        return new Gson().toJson(new PlainBox(untainted()));
+    }
+    public static String plainUntaintedToJsonTree() {
+        return String.valueOf(new Gson().toJsonTree(new PlainBox(untainted())));
+    }
+    public static String recordTaintedToJson() {
+        return String.valueOf(new Gson().toJson(new Holder(tainted())));
+    }
+    public static String plainTaintedToJson() {
+        return String.valueOf(new Gson().toJson(new PlainBox(tainted())));
+    }
+    public static String plainTaintedToJsonTree() {
+        return String.valueOf(new Gson().toJsonTree(new PlainBox(tainted())));
+    }
+}
+"#;
+    let fixture = Fixture::build(
+        "map-compute-functions-round5-gson",
+        &[
+            ("com/google/gson/JsonElement.java", JSON_ELEMENT_STUB),
+            ("com/google/gson/Gson.java", GSON_STUB),
+            ("demo/GsonTaintProbe.java", GSON_TAINT_PROBE),
+        ],
+    );
+
+    for (method, expected) in [
+        ("plainUntaintedToJson", r#"{"x":{"a":1}}"#),
+        ("plainUntaintedToJsonTree", r#"{"x":{"a":1}}"#),
+    ] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let value = fixture
+            .jar
+            .invoke_method_with_args(
+                "demo/GsonTaintProbe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &[],
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "{method}: {:?}",
+            host.unknown_host_calls()
+        );
+        assert_eq!(value, Value::Ref(Some(expected.into())), "{method}");
+    }
+
+    for (method, expected_sig) in [
+        (
+            "recordTaintedToJson",
+            "com/google/gson/Gson#toJson(Ljava/lang/Object;)Ljava/lang/String;",
+        ),
+        (
+            "plainTaintedToJson",
+            "com/google/gson/Gson#toJson(Ljava/lang/Object;)Ljava/lang/String;",
+        ),
+        (
+            "plainTaintedToJsonTree",
+            "com/google/gson/Gson#toJsonTree(Ljava/lang/Object;)Lcom/google/gson/JsonElement;",
+        ),
+    ] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let _ = fixture
+            .jar
+            .invoke_method_with_args(
+                "demo/GsonTaintProbe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &[],
+                &mut host,
+            )
+            .unwrap();
+        let unknown = host.unknown_host_calls();
+        assert!(
+            unknown.iter().any(|(sig, _)| sig == expected_sig),
+            "{method}: expected {expected_sig} to be counted, got {unknown:?}"
+        );
+        assert!(
+            !unknown
+                .iter()
+                .any(|(sig, _)| sig.starts_with("demo/GsonTaintProbe$")),
+            "{method}: jar constructor was wrongly counted: {unknown:?}"
+        );
+    }
 }
 
 #[test]

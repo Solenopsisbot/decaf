@@ -489,9 +489,10 @@ impl<H: Host> Runtime<'_, H> {
         self.collection_uncertain(&root_value).then_some(root_value)
     }
 
-    /// Resolve `value` or any nested collection, `Map.Entry`, `Optional`, or
-    /// object array reachable from it to a tainted root collection. Bounded by
-    /// depth and a `visited` list so self-containing collections never loop.
+    /// Resolve `value` or any nested collection, `Map.Entry`, `Optional`,
+    /// `Pair`, object array, or jar object instance field reachable from it to
+    /// a tainted root collection. Bounded by depth and a `visited` list so
+    /// self-containing objects or collections never loop.
     #[inline(never)]
     pub(crate) fn uncertain_reachable(&self, value: &Value, r: &MethodRef) -> Option<Value> {
         if !self.has_any_uncertain_collection() || r.name == "getClass" {
@@ -549,26 +550,137 @@ impl<H: Host> Runtime<'_, H> {
         if let Some(payload) = optional_payload(value) {
             return self.uncertain_reachable_depth(&payload, r, depth + 1, visited);
         }
+        if let Some((first, second)) =
+            crate::runtime::host_codec::pair_parts(value).or_else(|| self.dfu_pair_subclass_state(value))
+        {
+            return self
+                .uncertain_reachable_depth(&first, r, depth + 1, visited)
+                .or_else(|| self.uncertain_reachable_depth(&second, r, depth + 1, visited));
+        }
         let marker = expect_ref(value)?;
         if visited.iter().any(|seen| seen == marker) {
             return None;
         }
-        if self.host_collection_kind(value).is_some()
+        let is_collection = self.host_collection_kind(value).is_some()
             || self.host.has_mutable_collection(marker)
-            || self.host.is_view_copy(marker)
-        {
+            || self.host.is_view_copy(marker);
+        let jar_class = crate::runtime::jar_object::object_class(value)
+            .or_else(|| {
+                self.enum_constants
+                    .get(marker)
+                    .map(|(class, _)| class.as_str())
+            })
+            .filter(|class| self.class(class).is_some())
+            .map(str::to_owned);
+        let commons_pair_left = self
+            .fields
+            .get(&format!(
+                "{marker}|org/apache/commons/lang3/tuple/ImmutablePair#leftLjava/lang/Object;"
+            ))
+            .cloned();
+        if is_collection || jar_class.is_some() || commons_pair_left.is_some() {
             visited.push(marker.to_owned());
-            if let Ok(elements) = crate::runtime::runtime_collection_values(self.host, value) {
-                for element in &elements {
-                    if let Some(root) =
-                        self.uncertain_reachable_depth(element, r, depth + 1, visited)
-                    {
-                        return Some(root);
-                    }
+        }
+        if is_collection && let Ok(elements) = crate::runtime::runtime_collection_values(self.host, value) {
+            for element in &elements {
+                if let Some(root) = self.uncertain_reachable_depth(element, r, depth + 1, visited) {
+                    return Some(root);
                 }
             }
         }
+        if let Some(left) = commons_pair_left {
+            if let Some(root) = self.uncertain_reachable_depth(&left, r, depth + 1, visited) {
+                return Some(root);
+            }
+            if let Some(right) = self.fields.get(&format!(
+                "{marker}|org/apache/commons/lang3/tuple/ImmutablePair#rightLjava/lang/Object;"
+            )) && let Some(root) = self.uncertain_reachable_depth(right, r, depth + 1, visited)
+            {
+                return Some(root);
+            }
+        }
+        if let Some(class) = jar_class
+            && let Some(instance_key) = crate::runtime::jar_object::instance_key(value)
+        {
+            return self.uncertain_reachable_jar_fields(instance_key, &class, r, depth, visited);
+        }
         None
+    }
+
+    /// Walk instance reference/array fields of a jar object (and its jar
+    /// superclasses) looking for a tainted collection.
+    #[inline(never)]
+    fn uncertain_reachable_jar_fields(
+        &self,
+        instance_key: &str,
+        class: &str,
+        r: &MethodRef,
+        depth: usize,
+        visited: &mut Vec<String>,
+    ) -> Option<Value> {
+        let mut current = class.to_owned();
+        for _ in 0..MAX_SUPERCLASS_WALK {
+            let Some(file) = self.class(&current) else {
+                break;
+            };
+            for field in &file.fields {
+                if field.access & 0x0008 != 0 || !field.descriptor.starts_with(['L', '[']) {
+                    continue;
+                }
+                let mut key = String::with_capacity(
+                    instance_key.len()
+                        + current.len()
+                        + field.name.len()
+                        + field.descriptor.len()
+                        + 2,
+                );
+                key.push_str(instance_key);
+                key.push('|');
+                key.push_str(&current);
+                key.push('#');
+                key.push_str(&field.name);
+                key.push_str(&field.descriptor);
+                if let Some(val) = self.fields.get(&key)
+                    && let Some(root) = self.uncertain_reachable_depth(val, r, depth + 1, visited)
+                {
+                    return Some(root);
+                }
+            }
+            if file.super_name.is_empty() || file.super_name == current {
+                break;
+            }
+            current = file.super_name.clone();
+        }
+        None
+    }
+
+    /// Check whether an `Object[]` array directly holds a tainted collection or
+    /// derived view/entry handle (for array unpackers such as `List.of(Object[])`,
+    /// `Arrays.asList`, `Arrays.copyOf`, `Arrays.stream`, `Collections.addAll`).
+    #[inline(never)]
+    fn uncertain_direct_array_element(&self, value: &Value, r: &MethodRef) -> Option<Value> {
+        let key = crate::runtime::host_array::array_key(value)?;
+        let data = self.arrays.get(key)?;
+        data.references()
+            .iter()
+            .find_map(|element| self.uncertain_identity_root(element, r))
+    }
+
+    /// Whether `op` calling `r` on `receiver` resolves to a jar bytecode body
+    /// (constructor, static method, or virtual/interface override). Those must
+    /// execute their bytecode rather than be swallowed as host collection reads.
+    #[inline(never)]
+    fn resolves_to_jar_body(&self, r: &MethodRef, op: u8, receiver: Option<&Value>) -> bool {
+        match op {
+            0xb7 | 0xb8 => self
+                .member_owner(&r.owner, &r.name, &r.descriptor)
+                .is_some_and(|(_, jar)| jar),
+            0xb6 | 0xb9 => matches!(
+                self.jvm_selection(r, op, receiver),
+                Ok(crate::runtime::jvm_dispatch::JvmSelection::Body(_))
+            ),
+            _ => false,
+        }
     }
 
     /// Count a call dispatched against an uncertain identity collection or any
@@ -605,6 +717,14 @@ impl<H: Host> Runtime<'_, H> {
         {
             return self.count_identity_call(r, &root).map(Some);
         }
+        // Let jar constructors, static methods, and virtual overrides execute
+        // their own bytecode (for example `new Holder(tainted)` storing a field,
+        // `Plain.toString()` reading `this.map`, or a record's generated
+        // `ObjectMethods` methods). Any read of a tainted value inside those
+        // bodies still counts at the host or collection boundary.
+        if self.resolves_to_jar_body(r, op, receiver) {
+            return Ok(None);
+        }
         // An enclosing collection / Map.Entry / Optional holding a tainted
         // collection whose operation reads element contents (`toString`,
         // `hashCode`, `equals`, searches, copies, sorting).
@@ -628,7 +748,6 @@ impl<H: Host> Runtime<'_, H> {
                     | "sort"
                     | "compareTo"
                     | "clone"
-                    | "toArray"
                     | "removeFirstOccurrence"
                     | "removeLastOccurrence"
             ) || (r.name == "remove"
@@ -681,7 +800,18 @@ impl<H: Host> Runtime<'_, H> {
                 return self.count_identity_call(r, &root).map(Some);
             }
         }
-        let reads_collection_arg = matches!(
+        let is_hashed_or_sorted_owner =
+            r.owner.ends_with("Set") || r.owner.ends_with("Map") || is_map_owner(&r.owner);
+        let receiver_is_set_or_map = receiver.is_some_and(|rec| {
+            matches!(
+                self.host_collection_kind(rec),
+                Some(
+                    crate::runtime::object_methods::CollectionKind::Set
+                        | crate::runtime::object_methods::CollectionKind::Map
+                )
+            )
+        });
+        let reads_deep_arg = matches!(
             r.name.as_str(),
             "equals"
                 | "deepEquals"
@@ -689,17 +819,39 @@ impl<H: Host> Runtime<'_, H> {
                 | "deepHashCode"
                 | "hash"
                 | "putAll"
-                | "addAll"
                 | "containsAll"
                 | "removeAll"
                 | "retainAll"
-                | "copyOf"
-                | "copyOfRange"
-                | "asList"
                 | "ofEntries"
-                | "newArrayList"
                 | "newHashSet"
                 | "newLinkedHashSet"
+                | "elementsEqual"
+                | "deepToString"
+                | "toString"
+                | "valueOf"
+                | "append"
+                | "format"
+                | "join"
+                | "toJson"
+                | "toJsonTree"
+                | "min"
+                | "max"
+                | "sort"
+                | "binarySearch"
+                | "frequency"
+                | "disjoint"
+                | "compare"
+                | "compareTo"
+        ) || (matches!(r.name.as_str(), "of" | "copyOf" | "<init>")
+            && is_hashed_or_sorted_owner)
+            || (r.name == "addAll" && (is_hashed_or_sorted_owner || receiver_is_set_or_map));
+        let reads_direct_collection_arg = matches!(
+            r.name.as_str(),
+            "putAll"
+                | "addAll"
+                | "copyOf"
+                | "copyOfRange"
+                | "newArrayList"
                 | "<init>"
                 | "stream"
                 | "concat"
@@ -710,25 +862,10 @@ impl<H: Host> Runtime<'_, H> {
                 | "size"
                 | "isEmpty"
                 | "toArray"
-                | "elementsEqual"
                 | "getOnlyElement"
                 | "getFirst"
                 | "getLast"
-                | "deepToString"
-                | "toString"
-                | "valueOf"
-                | "append"
-                | "format"
-                | "join"
-                | "min"
-                | "max"
-                | "sort"
-                | "binarySearch"
-                | "frequency"
-                | "disjoint"
-                | "compare"
-                | "compareTo"
-        ) || (r.name == "of" && r.owner != "java/util/Optional");
+        );
         let stores_without_reading = matches!(
             r.name.as_str(),
             "add" | "set" | "put" | "offer" | "push" | "addFirst" | "addLast"
@@ -736,8 +873,12 @@ impl<H: Host> Runtime<'_, H> {
         if r.name != "getClass"
             && !stores_without_reading
             && let Some(root) = args.iter().find_map(|arg| {
-                if crate::runtime::host_array::array_key(arg).is_some() || reads_collection_arg {
+                if reads_deep_arg {
                     self.uncertain_reachable(arg, r)
+                } else if crate::runtime::host_array::array_key(arg).is_some() {
+                    self.uncertain_direct_array_element(arg, r)
+                } else if reads_direct_collection_arg {
+                    self.uncertain_identity_root(arg, r)
                 } else {
                     None
                 }
