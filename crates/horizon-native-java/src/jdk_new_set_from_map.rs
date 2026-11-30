@@ -64,7 +64,7 @@ impl StdHost {
     pub(crate) fn set_from_map_remove_if(
         &mut self,
         r: &MethodRef,
-        _receiver: &Value,
+        receiver: &Value,
         _args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
         if r.name != "removeIf" || r.descriptor != "(Ljava/util/function/Predicate;)Z" {
@@ -72,7 +72,13 @@ impl StdHost {
         }
         // `Runtime::set_from_map_remove_if_runtime` runs jar/lambda predicates.
         // Reaching the host directly means the predicate cannot be run: count
-        // without mutating the backing map (#598).
+        // and taint the set and backing map without mutating from a placeholder (#598).
+        if let Some(marker) = crate::jar_object::object_key(receiver).map(str::to_owned) {
+            self.mark_host_collection_uncertain(&marker);
+            if let Some(map) = self.set_from_map_views.get(&marker).cloned() {
+                self.mark_host_collection_uncertain(&map);
+            }
+        }
         Some(self.unknown_host_call(r))
     }
 

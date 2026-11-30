@@ -3311,6 +3311,16 @@ pub trait Host {
 
     fn store_mod_stamp(&mut self, _marker: &str, _stamp: mod_count::ModStamp) {}
 
+    /// Whether the host has marked any collection uncertain via a counted fallback.
+    fn has_uncertain_collections(&self) -> bool {
+        false
+    }
+
+    /// Whether `marker` was marked uncertain by a host fallback.
+    fn is_host_collection_uncertain(&self, _marker: &str) -> bool {
+        false
+    }
+
     /// Where a `subList` copy sits in its parent (`mod_count.rs`).
     fn sub_list_link(&self, _marker: &str) -> Option<mod_count::SubListLink> {
         None
@@ -4420,6 +4430,9 @@ pub struct StdHost {
     iterator_guards: BTreeMap<String, iteration_guard::IteratorGuard>,
     /// Each tracked collection's `modCount` (`mod_count.rs`).
     mod_stamps: BTreeMap<String, mod_count::ModStamp>,
+    /// Collections tainted by a counted host fallback (`#598`), checked on
+    /// every subsequent host or runtime read.
+    uncertain_collections: BTreeSet<String>,
     /// `subList` copies and where they sit in their parents.
     sub_lists: BTreeMap<String, mod_count::SubListLink>,
     /// `listIterator()`s over host lists (`host_list_iterator.rs`).
@@ -4814,6 +4827,7 @@ impl StdHost {
             enumerations: BTreeMap::new(),
             iterator_guards: BTreeMap::new(),
             mod_stamps: BTreeMap::new(),
+            uncertain_collections: BTreeSet::new(),
             sub_lists: BTreeMap::new(),
             list_iterators: BTreeMap::new(),
             deque_layouts: BTreeMap::new(),
@@ -5188,6 +5202,32 @@ impl StdHost {
     /// game's mod) takes it here instead of losing it.
     pub fn take_stdout(&mut self) -> String {
         std::mem::take(&mut self.console_out)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub(crate) fn mark_host_collection_uncertain(&mut self, marker: &str) {
+        let target = self.synchronized_target(marker).to_owned();
+        self.uncertain_collections.insert(target.clone());
+        let stamp = Host::mod_stamp(self, &target).bumped_unknown_contents();
+        Host::store_mod_stamp(self, &target, stamp);
+        if let Some(src) = Host::view_copy_source(self, &target) {
+            let src_target = self.synchronized_target(&src).to_owned();
+            self.uncertain_collections.insert(src_target.clone());
+            let src_stamp = Host::mod_stamp(self, &src_target).bumped_unknown_contents();
+            Host::store_mod_stamp(self, &src_target, src_stamp);
+        }
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn count_and_taint_host_collection(
+        &mut self,
+        r: &MethodRef,
+        marker: &str,
+    ) -> Result<Value, NativeError> {
+        self.mark_host_collection_uncertain(marker);
+        self.unknown_host_call(r)
     }
 
     pub(crate) fn unknown_host_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
@@ -9703,6 +9743,22 @@ impl Host for StdHost {
         self.mod_stamps.insert(marker, stamp);
     }
 
+    fn has_uncertain_collections(&self) -> bool {
+        !self.uncertain_collections.is_empty()
+    }
+
+    fn is_host_collection_uncertain(&self, marker: &str) -> bool {
+        if self.uncertain_collections.is_empty() {
+            return false;
+        }
+        let target = self.synchronized_target(marker);
+        self.uncertain_collections.contains(target)
+            || self.view_copy_source(target).is_some_and(|src| {
+                self.uncertain_collections
+                    .contains(self.synchronized_target(&src))
+            })
+    }
+
     fn sub_list_link(&self, marker: &str) -> Option<mod_count::SubListLink> {
         if self.sub_lists.is_empty() {
             return None;
@@ -13511,6 +13567,12 @@ impl Host for StdHost {
             if let Some(answer) = self.unmodifiable_member(r, marker, args) {
                 return answer;
             }
+            if !self.uncertain_collections.is_empty()
+                && r.name != "getClass"
+                && self.is_host_collection_uncertain(marker)
+            {
+                let _ = self.unknown_host_call(r)?;
+            }
             if self.is_set_from_map(receiver) {
                 if let Some(answer) = self.set_from_map_remove_if(r, receiver, args) {
                     return answer;
@@ -13529,8 +13591,8 @@ impl Host for StdHost {
                 // The runtime runs jar/lambda predicates (`collection_callback.rs`,
                 // `hash_collections.rs`, `tree_map.rs`, `iteration_guard.rs`).
                 // Reaching the host directly means the predicate cannot be run:
-                // count without mutating from a placeholder (#598).
-                return self.unknown_host_call(r);
+                // count and taint without mutating from a placeholder (#598).
+                return self.count_and_taint_host_collection(r, marker);
             }
             if r.name == "forEach"
                 && r.descriptor == "(Ljava/util/function/Consumer;)V"
@@ -13992,9 +14054,16 @@ impl Host for StdHost {
                     }
                     // The runtime runs jar/lambda functions (`hash_bulk.rs`,
                     // `tree_map.rs`, `immutable_collections.rs`, `map_compute.rs`).
-                    // The host cannot run an arbitrary `Function`, so count
-                    // without inventing or storing a placeholder (#598).
-                    return self.unknown_host_call(r);
+                    // The host cannot run an arbitrary `Function`, so count and
+                    // taint without inventing or storing a placeholder (#598).
+                    return self.count_and_taint_host_collection(r, marker);
+                }
+                (
+                    owner,
+                    "compute",
+                    "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
+                ) if is_map_owner(owner) => {
+                    return self.count_and_taint_host_collection(r, marker);
                 }
                 (
                     owner,
@@ -14022,7 +14091,7 @@ impl Host for StdHost {
                         return Ok(Value::Ref(None));
                     }
                     // Never act on a counted `BiFunction#apply` null placeholder (#598).
-                    return self.unknown_host_call(r);
+                    return self.count_and_taint_host_collection(r, marker);
                 }
                 (owner, "forEach", "(Ljava/util/function/BiConsumer;)V") if is_map_owner(owner) => {
                     let callback = Self::argument(r, args, 0)?.clone();
@@ -14078,7 +14147,7 @@ impl Host for StdHost {
                             return Ok(incoming);
                         }
                         // Never act on a counted `BiFunction#apply` null placeholder (#598).
-                        return self.unknown_host_call(r);
+                        return self.count_and_taint_host_collection(r, marker);
                     }
                     values.extend([key, incoming.clone()]);
                     return Ok(incoming);
@@ -14164,7 +14233,7 @@ impl Host for StdHost {
                         return Ok(Value::Void);
                     }
                     // Never overwrite map values with a counted `BiFunction#apply` placeholder (#598).
-                    return self.unknown_host_call(r);
+                    return self.count_and_taint_host_collection(r, marker);
                 }
                 // `EnumMap.put` is declared `(Enum, Object)`; it is the same put.
                 (owner, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
@@ -30440,8 +30509,7 @@ impl<H: Host> Runtime<'_, H> {
             };
             let (receiver, mut rest) = (receiver.clone(), rest.to_vec());
             method_ref_null_check(&callback.target.descriptor, Some(&receiver), &rest)?;
-            if (self.heap_flags & crate::runtime::heap::HEAP_FLAG_UNCERTAIN_COLLECTION != 0
-                || self.identity_collections.epoch != 0)
+            if self.has_any_uncertain_collection()
                 && let Some(value) =
                     self.count_uncertain_bound_callback(&callback.target, &receiver, &rest)?
             {
@@ -37324,11 +37392,19 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<Option<String>, NativeError> {
-        if self.host_collection_kind(receiver).is_none() {
+        let Some(kind) = self.host_collection_kind(receiver) else {
             return Ok(None);
-        }
+        };
+        let is_map = owner_is_map || kind == object_methods::CollectionKind::Map;
         // Scan in place first: a collection of values the host prints itself (strings, boxes,
-        // its own models) goes to the host's printer without a copy of its elements made here.
+        // its own models) goes to the host's printer without a copy of its elements made here,
+        // unless any collection in this runtime/host is tainted (in which case elements must be
+        // walked through `value_of_text` so nested tainted maps/collections are counted).
+        let to_string_ref = self.has_any_uncertain_collection().then(|| MethodRef {
+            owner: "java/lang/Object".into(),
+            name: "toString".into(),
+            descriptor: "()Ljava/lang/String;".into(),
+        });
         let mut runtime_prints = |element: &Value| {
             self.jar_object_class(element).is_some()
                 || matches!(
@@ -37336,11 +37412,14 @@ impl<H: Host> Runtime<'_, H> {
                     Value::Host(handle)
                         if matches!(handle.kind(), HostKind::Collection | HostKind::MapEntry)
                 )
+                || to_string_ref
+                    .as_ref()
+                    .is_some_and(|r| self.uncertain_reachable(element, r).is_some())
         };
         if self.host.collection_any(receiver, &mut runtime_prints) != Some(true) {
             return Ok(None);
         }
-        let Ok(shape) = CollectionShape::of(&*self.host, receiver, owner_is_map) else {
+        let Ok(shape) = CollectionShape::of(&*self.host, receiver, is_map) else {
             return Ok(None);
         };
         // One level of nested printing: a cycle ends in a `StackOverflowError` (#250).

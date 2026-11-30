@@ -318,7 +318,10 @@ impl<H: Host> Runtime<'_, H> {
             );
             return Ok(Some(copy));
         }
-        if !is_map_owner(&r.owner) {
+        if !matches!(
+            r.name.as_str(),
+            "put" | "compute" | "computeIfAbsent" | "computeIfPresent" | "merge" | "replaceAll"
+        ) {
             return Ok(None);
         }
         let Some(map) = receiver else {
@@ -330,6 +333,9 @@ impl<H: Host> Runtime<'_, H> {
         let Some(class) = self.host_collection_class(map) else {
             return Ok(None);
         };
+        if !is_map_owner(&class) {
+            return Ok(None);
+        }
         // Keep `EnumMap` entries in enum ordinal order on `put`.
         if class == "java/util/EnumMap"
             && r.name == "put"
@@ -765,7 +771,7 @@ impl<H: Host> Runtime<'_, H> {
         }
 
         // Check whether iteration order is known and bring entries into order.
-        let (fail_fast, is_hash, is_tree) = match class.as_str() {
+        let (fail_fast, is_hash, is_tree, lazy_bucket_scan) = match class.as_str() {
             "java/util/HashMap" | "java/util/LinkedHashMap" => {
                 self.resync_hash_table(&map)?;
                 let known = self
@@ -781,7 +787,7 @@ impl<H: Host> Runtime<'_, H> {
                 if !known {
                     return self.count_and_taint_collection(r, &map);
                 }
-                (true, true, false)
+                (true, true, false, false)
             }
             "java/util/TreeMap" => {
                 let comparator = self.host.collection_comparator(source_marker);
@@ -796,7 +802,7 @@ impl<H: Host> Runtime<'_, H> {
                 if tainted {
                     return self.count_and_taint_collection(r, &map);
                 }
-                (true, false, true)
+                (true, false, true, false)
             }
             "java/util/EnumMap" => {
                 let mut entries = self.collection_elements(&map)?;
@@ -804,7 +810,7 @@ impl<H: Host> Runtime<'_, H> {
                     return self.count_and_taint_collection(r, &map);
                 }
                 self.host.replace_mutable_collection(&map, entries);
-                (false, false, false)
+                (false, false, false, false)
             }
             "java/util/Hashtable" | "java/util/WeakHashMap" | "java/util/IdentityHashMap" => {
                 let entries = self.collection_elements(&map)?;
@@ -814,7 +820,11 @@ impl<H: Host> Runtime<'_, H> {
                 if entries.len() > 2 {
                     return self.count_and_taint_collection(r, &map);
                 }
-                (true, false, false)
+                // JDK 25's `Hashtable`, `WeakHashMap`, and `IdentityHashMap`
+                // iterators scan remaining buckets lazily in `hasNext()`, so a
+                // structural modification inside the predicate can trigger a
+                // CME (and for `IdentityHashMap` depends on identity hashes).
+                (true, false, false, true)
             }
             "java/util/concurrent/ConcurrentHashMap" | "java/util/Properties" => {
                 let entries = self.collection_elements(&map)?;
@@ -824,7 +834,7 @@ impl<H: Host> Runtime<'_, H> {
                 if entries.len() > 2 {
                     return self.count_and_taint_collection(r, &map);
                 }
-                (false, false, false)
+                (false, false, false, false)
             }
             "java/util/ImmutableCollections$Map1" | "java/util/ImmutableCollections$MapN" => {
                 // `Map.of().keySet()`/`values()` inherit `AbstractMap`'s views
@@ -925,6 +935,11 @@ impl<H: Host> Runtime<'_, H> {
                 }
             };
             if !holds {
+                if lazy_bucket_scan
+                    && self.mod_stamp(source_marker).verdict(expected) != ModVerdict::Same
+                {
+                    return self.count_and_taint_collection(r, &map);
+                }
                 continue;
             }
             if fail_fast {

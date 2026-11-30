@@ -1477,6 +1477,14 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.store_mod_stamp(marker, stamp)
     }
 
+    fn has_uncertain_collections(&self) -> bool {
+        self.inner.has_uncertain_collections()
+    }
+
+    fn is_host_collection_uncertain(&self, marker: &str) -> bool {
+        self.inner.is_host_collection_uncertain(marker)
+    }
+
     fn sub_list_class(&self, value: &Value) -> Option<Option<String>> {
         self.inner.sub_list_class(value)
     }

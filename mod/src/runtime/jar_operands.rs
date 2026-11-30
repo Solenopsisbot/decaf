@@ -519,6 +519,14 @@ impl<H: Host> Runtime<'_, H> {
             && let Some(receiver) = receiver
             && let Some(counted) = self.concrete_subclass_callback(r, receiver)
         {
+            if matches!(
+                r.name.as_str(),
+                "compute" | "computeIfAbsent" | "computeIfPresent" | "merge" | "replaceAll"
+            ) {
+                return self
+                    .count_and_taint_collection(&counted, receiver)
+                    .map(Some);
+            }
             self.host.unknown_operand_call(&counted)?;
         }
         if matches!(opcode, 0xb6 | 0xb9)
@@ -696,9 +704,31 @@ impl<H: Host> Runtime<'_, H> {
         // `TreeMap.putAll` is `AbstractMap.putAll`, a loop of `put` calls
         // (`HashMap.putAll` stores directly and does not call `put`).
         let tree_put_all = r.name == "putAll" && base.starts_with("java/util/TreeMap");
+        // `WeakHashMap`, `IdentityHashMap`, and `EnumMap` do not override
+        // `Map.compute*`/`merge` (`EnumMap` also inherits `Map.replaceAll`), so
+        // JDK 25 executes `Map`'s default methods which dispatch `get`/`put`/
+        // `remove`/`containsKey`/`entrySet` virtually into subclass overrides.
+        let map_default_calls: &[&str] = if matches!(
+            base.as_str(),
+            "java/util/WeakHashMap" | "java/util/IdentityHashMap" | "java/util/EnumMap"
+        ) {
+            match r.name.as_str() {
+                "compute" => &["get", "containsKey", "put", "remove"],
+                "computeIfAbsent" => &["get", "put"],
+                "computeIfPresent" | "merge" => &["get", "put", "remove"],
+                "replaceAll" if base == "java/util/EnumMap" => &["entrySet"],
+                _ => &[],
+            }
+        } else {
+            &[]
+        };
         hooks
             .iter()
-            .any(|hook| calls.contains(&hook.as_str()) || (tree_put_all && hook == "put"))
+            .any(|hook| {
+                calls.contains(&hook.as_str())
+                    || map_default_calls.contains(&hook.as_str())
+                    || (tree_put_all && hook == "put")
+            })
             .then(|| MethodRef {
                 owner: base,
                 ..r.clone()

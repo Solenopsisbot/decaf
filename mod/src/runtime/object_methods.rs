@@ -309,7 +309,45 @@ impl<H: Host> Runtime<'_, H> {
         })
     }
 
+    #[inline(never)]
+    #[cold]
+    fn count_uncertain_hash(&mut self, value: &Value) -> Result<bool, NativeError> {
+        let hash_ref = MethodRef {
+            owner: "java/lang/Object".into(),
+            name: "hashCode".into(),
+            descriptor: HASH_CODE.into(),
+        };
+        if self.uncertain_reachable(value, &hash_ref).is_some() {
+            self.host.unknown_operand_call(&hash_ref)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn count_uncertain_equals(&mut self, a: &Value, b: &Value) -> Result<bool, NativeError> {
+        if identical(a, b) {
+            return Ok(false);
+        }
+        let eq_ref = MethodRef {
+            owner: "java/lang/Object".into(),
+            name: "equals".into(),
+            descriptor: EQUALS.into(),
+        };
+        if self.uncertain_reachable(a, &eq_ref).is_some()
+            || self.uncertain_reachable(b, &eq_ref).is_some()
+        {
+            self.host.unknown_operand_call(&eq_ref)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(crate) fn java_hash(&mut self, value: &Value) -> Result<Option<i32>, NativeError> {
+        if self.has_any_uncertain_collection() && self.count_uncertain_hash(value)? {
+            return Ok(None);
+        }
         // A stream's marker is an internal capability, not a Java String. Its
         // Object.hashCode is an identity hash no run can reproduce, so any
         // collection/table path must stay unknown and be counted by its caller.
@@ -530,6 +568,9 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `a.equals(b)` for a non-null `a`, as the JVM runs it.
     pub(crate) fn java_equals(&mut self, a: &Value, b: &Value) -> Result<bool, NativeError> {
+        if self.has_any_uncertain_collection() && self.count_uncertain_equals(a, b)? {
+            return Ok(false);
+        }
         if matches!(a, Value::Host(h) if h.kind() == crate::runtime::host_ref::HostKind::ShapeProbe)
             || matches!(b, Value::Host(h) if h.kind() == crate::runtime::host_ref::HostKind::ShapeProbe)
         {

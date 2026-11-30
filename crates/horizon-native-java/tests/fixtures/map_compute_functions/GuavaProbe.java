@@ -120,6 +120,41 @@ public final class GuavaProbe {
             + "|" + m.size() + "|" + m.get("b");
     }
 
+    public static String hashBiMapInverseOrderAndDuplicateKey() {
+        HashBiMap<String, Integer> m1 = HashBiMap.create();
+        m1.put("a", 1); m1.put("b", 2);
+        m1.inverse().put(1, "ax");
+        String sPut = m1.toString() + "|" + m1.inverse().toString() + "|" + m1.keySet().iterator().next();
+
+        HashBiMap<String, Integer> m2 = HashBiMap.create();
+        m2.put("a", 1); m2.put("b", 2);
+        m2.inverse().compute(1, (k, v) -> v + "x");
+        String sCompute = m2.toString() + "|" + m2.keySet().iterator().next();
+
+        HashBiMap<String, Integer> m3 = HashBiMap.create();
+        m3.put("a", 1); m3.put("b", 2);
+        m3.inverse().merge(1, "q", (o, n) -> o + n);
+        String sMerge = m3.toString();
+
+        HashBiMap<String, Integer> m4 = HashBiMap.create();
+        m4.put("a", 1); m4.put("b", 2);
+        m4.inverse().computeIfPresent(1, (k, v) -> v + "x");
+        String sCip = m4.toString();
+
+        HashBiMap<String, Integer> m5 = HashBiMap.create();
+        m5.put("a", 1); m5.put("b", 2);
+        String dupMsg = "ok";
+        try {
+            m5.inverse().put(1, "b");
+        } catch (IllegalArgumentException e) {
+            dupMsg = e.getClass().getSimpleName() + ":" + e.getMessage();
+        }
+        m5.inverse().forcePut(1, "b");
+        String sForce = m5.toString() + "|" + m5.inverse().toString();
+
+        return sPut + "||" + sCompute + "||" + sMerge + "||" + sCip + "||" + dupMsg + "||" + sForce;
+    }
+
     public static void main(String[] args) throws Exception {
         String[] methods = {
             "hashBiMapComputeAndMerge",
@@ -130,6 +165,7 @@ public final class GuavaProbe {
             "mapsNewConcurrentMapCompute",
             "mapsNewConcurrentMapInnerCounted",
             "hashBiMapNullArgsAndDuplicateValue",
+            "hashBiMapInverseOrderAndDuplicateKey",
         };
         for (String name : methods) {
             String out = (String) GuavaProbe.class.getMethod(name).invoke(null);

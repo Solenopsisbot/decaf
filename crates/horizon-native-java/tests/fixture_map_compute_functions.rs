@@ -23,6 +23,8 @@ const NULL_ARG_PROBE: &str = include_str!("fixtures/map_compute_functions/NullAr
 const NULL_ARGS_JAVA25: &str = include_str!("fixtures/map_compute_functions/null_args_java25.txt");
 const REVIEW_PROBE: &str = include_str!("fixtures/map_compute_functions/review/Probe.java");
 const REVIEW_JAVA25: &str = include_str!("fixtures/map_compute_functions/review/java25.txt");
+const ROUND4_PROBE: &str = include_str!("fixtures/map_compute_functions/Round4Probe.java");
+const ROUND4_JAVA25: &str = include_str!("fixtures/map_compute_functions/round4_java25.txt");
 const GUAVA_PROBE: &str = include_str!("fixtures/map_compute_functions/GuavaProbe.java");
 const GUAVA_JAVA25: &str = include_str!("fixtures/map_compute_functions/guava_java25.txt");
 
@@ -183,6 +185,86 @@ const COUNTED_REVIEW: &[(&str, &str)] = &[
     ),
 ];
 
+/// Round 4 review cases that must be COUNTED (and must taint so the later read counts).
+const COUNTED_ROUND4: &[(&str, &str)] = &[
+    (
+        "enclosingListToString",
+        "tainted map read via enclosing ArrayList.toString()",
+    ),
+    (
+        "enclosingListConcat",
+        "tainted map read via StringConcatFactory on enclosing ArrayList",
+    ),
+    (
+        "enclosingTreeMapValueToString",
+        "tainted map read via enclosing TreeMap.toString()",
+    ),
+    (
+        "enclosingListHashCode",
+        "tainted map read via enclosing ArrayList.hashCode()",
+    ),
+    (
+        "enclosingHashSetAddTainted",
+        "tainted map inserted into HashSet holding an equal map",
+    ),
+    (
+        "enclosingHashMapValueBeforeTaint",
+        "map placed into outer HashMap before being tainted",
+    ),
+    (
+        "enclosingNestedListToString",
+        "tainted map nested two lists deep read via toString()",
+    ),
+    (
+        "enclosingListCopyOf",
+        "tainted map inside ArrayList copied via List.copyOf()",
+    ),
+    (
+        "enclosingListEquals",
+        "tainted map inside ArrayList compared via equals()",
+    ),
+    (
+        "singleEntryHashtableRemoveIfMutateFalse",
+        "single-entry Hashtable view removeIf with structural modification depends on bucket scan",
+    ),
+    (
+        "singleEntryWeakHashMapRemoveIfMutateFalse",
+        "single-entry WeakHashMap view removeIf with structural modification depends on bucket scan",
+    ),
+    (
+        "singleEntryIdentityHashMapRemoveIfMutateFalse",
+        "single-entry IdentityHashMap view removeIf with structural modification depends on identity hashes",
+    ),
+    (
+        "weakPutOverrideMergeAbsent",
+        "WeakHashMap subclass overriding put() is called virtually by Map.merge",
+    ),
+    (
+        "weakPutOverrideMergePresentNullOld",
+        "WeakHashMap subclass overriding put() is called virtually by Map.merge",
+    ),
+    (
+        "weakGetOverrideCompute",
+        "WeakHashMap subclass overriding get() is called virtually by Map.compute",
+    ),
+    (
+        "weakRemoveOverrideCompute",
+        "WeakHashMap subclass overriding remove() is called virtually by Map.compute",
+    ),
+    (
+        "enumPutOverrideMergeAbsent",
+        "EnumMap subclass overriding put() is called virtually by Map.merge",
+    ),
+    (
+        "identityPutOverrideComputeAndMerge",
+        "IdentityHashMap subclass overriding put() is called virtually by Map.merge/compute*",
+    ),
+    (
+        "lruRemoveEldestCompute",
+        "LinkedHashMap subclass overriding removeEldestEntry() is called by compute",
+    ),
+];
+
 fn parse_oracle(text: &str) -> Vec<(&str, &str)> {
     text.lines()
         .filter(|line| !line.is_empty())
@@ -198,7 +280,11 @@ fn has_tainted_read(unknown_calls: &[(String, usize)]) -> bool {
         sig.contains("#size()I")
             || sig.contains("#get(Ljava/lang/Object;)Ljava/lang/Object;")
             || sig.contains("#toString()Ljava/lang/String;")
+            || sig.contains("#valueOf(Ljava/lang/Object;)Ljava/lang/String;")
             || sig.contains("#entrySet()Ljava/util/Set;")
+            || sig.contains("#hashCode()I")
+            || sig.contains("#equals(Ljava/lang/Object;)Z")
+            || sig.contains("#copyOf(Ljava/util/Collection;)Ljava/util/List;")
     })
 }
 
@@ -313,6 +399,16 @@ fn review_probe_22_cases_match_java25_or_count() {
 }
 
 #[test]
+fn round4_enclosing_taint_subclasses_and_cme_match_java25_or_count() {
+    let fixture = Fixture::build(
+        "map-compute-functions-round4",
+        &[("demo/Round4Probe.java", ROUND4_PROBE)],
+    );
+    let oracle = parse_oracle(ROUND4_JAVA25);
+    run_suite(&fixture, "demo/Round4Probe", &oracle, COUNTED_ROUND4);
+}
+
+#[test]
 fn guava_map_compute_merge_replace_all_and_view_remove_if_match_java25() {
     let fixture = Fixture::build(
         "map-compute-functions-guava",
@@ -329,4 +425,193 @@ fn guava_map_compute_merge_replace_all_and_view_remove_if_match_java25() {
     );
     let oracle = parse_oracle(GUAVA_JAVA25);
     run_suite(&fixture, "demo/GuavaProbe", &oracle, COUNTED_GUAVA);
+}
+
+#[test]
+fn std_host_callback_fallbacks_count_and_taint_subsequent_reads() {
+    use horizon_native_java::{Host, MethodRef};
+
+    let make_ref = |owner: &str, name: &str, desc: &str| MethodRef {
+        owner: owner.into(),
+        name: name.into(),
+        descriptor: desc.into(),
+    };
+    let put_ref = make_ref(
+        "java/util/WeakHashMap",
+        "put",
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+    );
+    let get_ref = make_ref(
+        "java/util/WeakHashMap",
+        "get",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+    );
+    let callback = Value::Ref(Some("demo/Fn#0".into()));
+
+    let map_cases: &[(&str, MethodRef, Vec<Value>)] = &[
+        (
+            "compute",
+            make_ref(
+                "java/util/WeakHashMap",
+                "compute",
+                "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
+            ),
+            vec![Value::Ref(Some("a".into())), callback.clone()],
+        ),
+        (
+            "computeIfAbsent",
+            make_ref(
+                "java/util/WeakHashMap",
+                "computeIfAbsent",
+                "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;",
+            ),
+            vec![Value::Ref(Some("b".into())), callback.clone()],
+        ),
+        (
+            "computeIfPresent",
+            make_ref(
+                "java/util/WeakHashMap",
+                "computeIfPresent",
+                "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
+            ),
+            vec![Value::Ref(Some("a".into())), callback.clone()],
+        ),
+        (
+            "merge",
+            make_ref(
+                "java/util/WeakHashMap",
+                "merge",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
+            ),
+            vec![
+                Value::Ref(Some("a".into())),
+                Value::Int(5),
+                callback.clone(),
+            ],
+        ),
+        (
+            "replaceAll",
+            make_ref(
+                "java/util/WeakHashMap",
+                "replaceAll",
+                "(Ljava/util/function/BiFunction;)V",
+            ),
+            vec![callback.clone()],
+        ),
+    ];
+
+    for (label, op_ref, op_args) in map_cases {
+        let mut host = StdHost::new();
+        let map = Value::Ref(Some("java/util/WeakHashMap".into()));
+        host.invoke_instance(
+            &make_ref("java/util/WeakHashMap", "<init>", "()V"),
+            &map,
+            &[],
+        )
+        .unwrap();
+        host.invoke_instance(
+            &put_ref,
+            &map,
+            &[Value::Ref(Some("a".into())), Value::Int(1)],
+        )
+        .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 0);
+        host.invoke_instance(op_ref, &map, op_args).unwrap();
+        assert_eq!(
+            host.unknown_host_call_count(),
+            1,
+            "StdHost fallback for {label} should count"
+        );
+        let read = host
+            .invoke_instance(&get_ref, &map, &[Value::Ref(Some("a".into()))])
+            .unwrap();
+        assert_eq!(
+            host.unknown_host_call_count(),
+            2,
+            "StdHost fallback for {label} must taint subsequent get() (got {read:?})"
+        );
+    }
+
+    // Collection.removeIf fallback
+    let mut host = StdHost::new();
+    let list = Value::Ref(Some("java/util/ArrayList".into()));
+    host.invoke_instance(
+        &make_ref("java/util/ArrayList", "<init>", "()V"),
+        &list,
+        &[],
+    )
+    .unwrap();
+    host.invoke_instance(
+        &make_ref("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z"),
+        &list,
+        &[Value::Ref(Some("a".into()))],
+    )
+    .unwrap();
+    host.invoke_instance(
+        &make_ref(
+            "java/util/ArrayList",
+            "removeIf",
+            "(Ljava/util/function/Predicate;)Z",
+        ),
+        &list,
+        std::slice::from_ref(&callback),
+    )
+    .unwrap();
+    assert_eq!(host.unknown_host_call_count(), 1);
+    host.invoke_instance(&make_ref("java/util/ArrayList", "size", "()I"), &list, &[])
+        .unwrap();
+    assert_eq!(
+        host.unknown_host_call_count(),
+        2,
+        "StdHost removeIf fallback must taint subsequent size()"
+    );
+
+    // Collections.newSetFromMap(...).removeIf fallback taints both set and backing map
+    let mut host = StdHost::new();
+    let map = Value::Ref(Some("java/util/HashMap".into()));
+    host.invoke_instance(&make_ref("java/util/HashMap", "<init>", "()V"), &map, &[])
+        .unwrap();
+    let set = host
+        .invoke(
+            &make_ref(
+                "java/util/Collections",
+                "newSetFromMap",
+                "(Ljava/util/Map;)Ljava/util/Set;",
+            ),
+            std::slice::from_ref(&map),
+        )
+        .unwrap();
+    host.invoke_instance(
+        &make_ref("java/util/Set", "add", "(Ljava/lang/Object;)Z"),
+        &set,
+        &[Value::Ref(Some("a".into()))],
+    )
+    .unwrap();
+    assert_eq!(host.unknown_host_call_count(), 0);
+    host.invoke_instance(
+        &make_ref(
+            "java/util/Set",
+            "removeIf",
+            "(Ljava/util/function/Predicate;)Z",
+        ),
+        &set,
+        std::slice::from_ref(&callback),
+    )
+    .unwrap();
+    assert_eq!(host.unknown_host_call_count(), 1);
+    host.invoke_instance(
+        &make_ref(
+            "java/util/HashMap",
+            "get",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+        ),
+        &map,
+        &[Value::Ref(Some("a".into()))],
+    )
+    .unwrap();
+    assert_eq!(
+        host.unknown_host_call_count(),
+        2,
+        "StdHost SetFromMap.removeIf fallback must taint backing map"
+    );
 }

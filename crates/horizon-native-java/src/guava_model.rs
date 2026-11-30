@@ -1714,17 +1714,24 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let key_index = self.bimap_find(&pairs, usize::from(inverse), &key)?;
                 let value_index = self.bimap_find(&pairs, usize::from(!inverse), &value)?;
+                // Guava `put`/`putInverse` short-circuit when the exact pair
+                // is already present, preserving insertion order.
+                if key_index.is_some() && key_index == value_index {
+                    return Ok(Some(value));
+                }
                 let (root_key, root_value) = reverse(&key, &value);
                 if let Some(value_index) = value_index
                     && Some(value_index) != key_index
                     && r.name == "put"
                 {
+                    let label = if inverse {
+                        "key already present"
+                    } else {
+                        "value already present"
+                    };
                     return Err(thrown(
                         "java/lang/IllegalArgumentException",
-                        Some(format!(
-                            "value already present: {}",
-                            crate::value_text(&value)
-                        )),
+                        Some(format!("{label}: {}", crate::value_text(&value))),
                     ));
                 }
                 let old = key_index.map(|index| {
@@ -1734,26 +1741,42 @@ impl<H: Host> Runtime<'_, H> {
                         pairs[index * 2 + 1].clone()
                     }
                 });
-                if inverse && let Some(index) = key_index {
-                    let existing_key = pairs[index * 2].clone();
-                    self.bimap_host_replace_key(&root, &existing_key, root_key.clone())?;
-                } else if let Some(index) = key_index {
-                    let existing_value = pairs[index * 2 + 1].clone();
-                    self.bimap_host_replace_key(&partner, &existing_value, value.clone())?;
+                if inverse {
+                    // Guava `HashBiMap.putInverse(v, k, force)` deletes the old
+                    // entry for `v` (if any) and inserts `(k, v)` at the end of
+                    // key insertion order (or at `oldEntryForKey`'s slot on
+                    // `forcePut` when `k` was already present).
+                    if let Some(index) = key_index {
+                        let old_key = pairs[index * 2].clone();
+                        let old_value = pairs[index * 2 + 1].clone();
+                        self.bimap_host_remove(&root, &old_key)?;
+                        self.bimap_host_remove(&partner, &old_value)?;
+                    }
+                    if r.name == "forcePut"
+                        && let Some(index) = value_index
+                    {
+                        let existing_val = pairs[index * 2 + 1].clone();
+                        self.bimap_host_replace_key(&partner, &existing_val, key.clone())?;
+                    }
+                    self.bimap_host_put(&root, root_key, root_value)?;
+                    self.bimap_host_put(&partner, key, value)?;
+                } else {
+                    if let Some(index) = key_index {
+                        let existing_value = pairs[index * 2 + 1].clone();
+                        self.bimap_host_replace_key(&partner, &existing_value, value.clone())?;
+                    }
+                    if r.name == "forcePut"
+                        && let Some(index) = value_index
+                        && Some(index) != key_index
+                    {
+                        let old_key = pairs[index * 2].clone();
+                        let old_value = pairs[index * 2 + 1].clone();
+                        self.bimap_host_remove(&root, &old_key)?;
+                        self.bimap_host_remove(&partner, &old_value)?;
+                    }
+                    self.bimap_host_put(&root, root_key, root_value)?;
+                    self.bimap_host_put(&partner, value, key)?;
                 }
-                if r.name == "forcePut"
-                    && let Some(index) = value_index
-                    && Some(index) != key_index
-                {
-                    let old_key = pairs[index * 2].clone();
-                    let old_value = pairs[index * 2 + 1].clone();
-                    self.bimap_host_remove(&root, &old_key)?;
-                    self.bimap_host_remove(&partner, &old_value)?;
-                }
-                self.bimap_host_put(&root, root_key, root_value)?;
-                let (partner_key, partner_value) =
-                    if inverse { (key, value) } else { (value, key) };
-                self.bimap_host_put(&partner, partner_key, partner_value)?;
                 Ok(Some(old.unwrap_or(Value::Ref(None))))
             }
             ("get", "(Ljava/lang/Object;)Ljava/lang/Object;")

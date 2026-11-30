@@ -322,16 +322,32 @@ impl<H: Host> Runtime<'_, H> {
         )
     }
 
+    /// Fast O(1) gate for whether any collection in this runtime or host has
+    /// been tainted (or the identity epoch has advanced).
+    pub(crate) fn has_any_uncertain_collection(&self) -> bool {
+        self.heap_flags & crate::heap::HEAP_FLAG_UNCERTAIN_COLLECTION != 0
+            || self.identity_collections.epoch != 0
+            || self.host.has_uncertain_collections()
+    }
+
     /// Whether a counted call may have changed `collection` (#464), either
-    /// directly or via a runtime-wide identity epoch bump.
+    /// directly, via a host fallback taint, or via a runtime-wide identity
+    /// epoch bump.
     pub(crate) fn collection_uncertain(&self, collection: &Value) -> bool {
         let has_marked = self.heap_flags & crate::heap::HEAP_FLAG_UNCERTAIN_COLLECTION != 0;
+        let has_host_marked = self.host.has_uncertain_collections();
         let current_epoch = self.identity_collections.epoch;
-        if !has_marked && current_epoch == 0 {
+        if !has_marked && !has_host_marked && current_epoch == 0 {
             return false;
         }
         if has_marked
             && Self::uncertain_key(collection).is_some_and(|key| self.fields.contains_key(&key))
+        {
+            return true;
+        }
+        if has_host_marked
+            && expect_ref(collection)
+                .is_some_and(|marker| self.host.is_host_collection_uncertain(marker))
         {
             return true;
         }
@@ -454,9 +470,7 @@ impl<H: Host> Runtime<'_, H> {
     /// Resolve `value` (an identity collection or ANY handle derived from one)
     /// to its root identity collection whenever that root is uncertain.
     pub(crate) fn uncertain_identity_root(&self, value: &Value, r: &MethodRef) -> Option<Value> {
-        if self.heap_flags & crate::heap::HEAP_FLAG_UNCERTAIN_COLLECTION == 0
-            && self.identity_collections.epoch == 0
-        {
+        if !self.has_any_uncertain_collection() {
             return None;
         }
         if r.name == "getClass" {
@@ -475,26 +489,83 @@ impl<H: Host> Runtime<'_, H> {
         self.collection_uncertain(&root_value).then_some(root_value)
     }
 
-    /// Resolve an owned object array argument (recursively for nested arrays)
-    /// to the root identity collection of any uncertain identity handle inside
-    /// it. Primitive arrays carry no object references and return `None` in O(1).
-    fn uncertain_identity_in_array(
+    /// Resolve `value` or any nested collection, `Map.Entry`, `Optional`, or
+    /// object array reachable from it to a tainted root collection. Bounded by
+    /// depth and a `visited` list so self-containing collections never loop.
+    #[inline(never)]
+    pub(crate) fn uncertain_reachable(&self, value: &Value, r: &MethodRef) -> Option<Value> {
+        if !self.has_any_uncertain_collection() || r.name == "getClass" {
+            return None;
+        }
+        let mut visited = Vec::new();
+        self.uncertain_reachable_depth(value, r, 0, &mut visited)
+    }
+
+    fn uncertain_reachable_depth(
         &self,
         value: &Value,
         r: &MethodRef,
         depth: usize,
+        visited: &mut Vec<String>,
     ) -> Option<Value> {
         if depth >= 16 {
             return None;
         }
-        let key = crate::host_array::array_key(value)?;
-        let data = self.arrays.get(key)?;
-        for element in data.references() {
-            if let Some(root) = self.uncertain_identity_root(element, r) {
-                return Some(root);
+        match value {
+            Value::Void
+            | Value::Int(_)
+            | Value::Long(_)
+            | Value::Float(_)
+            | Value::Boxed(_)
+            | Value::Ref(None) => return None,
+            Value::Ref(Some(text)) if value_class::is_plain_string(text) => return None,
+            _ => {}
+        }
+        if let Some(root) = self.uncertain_identity_root(value, r) {
+            return Some(root);
+        }
+        if let Some(key) = crate::host_array::array_key(value)
+            && let Some(data) = self.arrays.get(key)
+        {
+            if visited.iter().any(|seen| seen == key) {
+                return None;
             }
-            if let Some(root) = self.uncertain_identity_in_array(element, r, depth + 1) {
-                return Some(root);
+            visited.push(key.to_owned());
+            for element in data.references() {
+                if let Some(root) = self.uncertain_reachable_depth(element, r, depth + 1, visited) {
+                    return Some(root);
+                }
+            }
+            return None;
+        }
+        if let Some((entry_key, entry_val)) = self.host.map_entry_parts(value) {
+            return self
+                .uncertain_reachable_depth(&entry_key, r, depth + 1, visited)
+                .or_else(|| self.uncertain_reachable_depth(&entry_val, r, depth + 1, visited));
+        }
+        if let Some(inner) = self.host.unwrapped_view_entry(value) {
+            return self.uncertain_reachable_depth(&inner, r, depth + 1, visited);
+        }
+        if let Some(payload) = optional_payload(value) {
+            return self.uncertain_reachable_depth(&payload, r, depth + 1, visited);
+        }
+        let marker = expect_ref(value)?;
+        if visited.iter().any(|seen| seen == marker) {
+            return None;
+        }
+        if self.host_collection_kind(value).is_some()
+            || self.host.has_mutable_collection(marker)
+            || self.host.is_view_copy(marker)
+        {
+            visited.push(marker.to_owned());
+            if let Ok(elements) = crate::runtime_collection_values(self.host, value) {
+                for element in &elements {
+                    if let Some(root) =
+                        self.uncertain_reachable_depth(element, r, depth + 1, visited)
+                    {
+                        return Some(root);
+                    }
+                }
             }
         }
         None
@@ -502,10 +573,10 @@ impl<H: Host> Runtime<'_, H> {
 
     /// Count a call dispatched against an uncertain identity collection or any
     /// handle derived from one (views, entries, iterators, spliterators,
-    /// streams, wrappers), including when passed inside an array argument
-    /// (`Map.ofEntries`, varargs `List.of`/`Set.of`, `Arrays.asList`,
-    /// `Arrays.copyOf`, `Collections.addAll`, `Arrays.stream`, `Stream.of`,
-    /// etc.), before any model can answer from stale contents.
+    /// streams, wrappers), including when nested inside an enclosing
+    /// collection/entry/`Optional`/array whose contents are read (`toString`,
+    /// `hashCode`, `equals`, lookups, comparisons, copies), before any model
+    /// can answer from stale contents.
     #[inline(never)]
     #[cold]
     pub(crate) fn count_uncertain_bound_callback(
@@ -525,9 +596,7 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
-        if self.heap_flags & crate::heap::HEAP_FLAG_UNCERTAIN_COLLECTION == 0
-            && self.identity_collections.epoch == 0
-        {
+        if !self.has_any_uncertain_collection() {
             return Ok(None);
         }
         if matches!(op, 0xb6 | 0xb9)
@@ -536,24 +605,81 @@ impl<H: Host> Runtime<'_, H> {
         {
             return self.count_identity_call(r, &root).map(Some);
         }
-        if r.name != "getClass"
-            && let Some(root) = args
-                .iter()
-                .find_map(|arg| self.uncertain_identity_in_array(arg, r, 0))
+        // An enclosing collection / Map.Entry / Optional holding a tainted
+        // collection whose operation reads element contents (`toString`,
+        // `hashCode`, `equals`, searches, copies, sorting).
+        if matches!(op, 0xb6 | 0xb9)
+            && let Some(receiver) = receiver
+            && r.name != "getClass"
         {
-            if matches!(
+            let reads_receiver_elements = matches!(
                 r.name.as_str(),
-                "putAll" | "addAll" | "removeAll" | "retainAll" | "<init>"
-            ) {
-                if let Some(receiver) = receiver {
+                "toString"
+                    | "hashCode"
+                    | "equals"
+                    | "contains"
+                    | "containsKey"
+                    | "containsValue"
+                    | "indexOf"
+                    | "lastIndexOf"
+                    | "removeAll"
+                    | "retainAll"
+                    | "containsAll"
+                    | "sort"
+                    | "compareTo"
+                    | "clone"
+                    | "toArray"
+                    | "removeFirstOccurrence"
+                    | "removeLastOccurrence"
+            ) || (r.name == "remove"
+                && matches!(
+                    r.descriptor.as_str(),
+                    "(Ljava/lang/Object;)Z"
+                        | "(Ljava/lang/Object;)Ljava/lang/Object;"
+                        | "(Ljava/lang/Object;Ljava/lang/Object;)Z"
+                ));
+            let self_equals = r.name == "equals"
+                && args
+                    .first()
+                    .is_some_and(|other| crate::object_methods::identical(receiver, other));
+            if reads_receiver_elements
+                && !self_equals
+                && let Some(root) = self.uncertain_reachable(receiver, r)
+            {
+                if matches!(
+                    r.name.as_str(),
+                    "remove"
+                        | "removeAll"
+                        | "retainAll"
+                        | "sort"
+                        | "removeFirstOccurrence"
+                        | "removeLastOccurrence"
+                ) {
                     self.mark_collection_uncertain(receiver);
-                } else if r.name == "addAll"
-                    && let Some(target) = args.first()
-                {
-                    self.mark_collection_uncertain(target);
                 }
+                return self.count_identity_call(r, &root).map(Some);
             }
-            return self.count_identity_call(r, &root).map(Some);
+            // Lookup or insertion of a tainted element (or collection holding
+            // one) into a collection/map that hashes or compares the element.
+            if let Some(root) = self.uncertain_collection_arg_lookup(r, receiver, args) {
+                if matches!(
+                    r.name.as_str(),
+                    "add"
+                        | "offer"
+                        | "push"
+                        | "put"
+                        | "putIfAbsent"
+                        | "remove"
+                        | "replace"
+                        | "compute"
+                        | "computeIfAbsent"
+                        | "computeIfPresent"
+                        | "merge"
+                ) {
+                    self.mark_collection_uncertain(receiver);
+                }
+                return self.count_identity_call(r, &root).map(Some);
+            }
         }
         let reads_collection_arg = matches!(
             r.name.as_str(),
@@ -589,23 +715,151 @@ impl<H: Host> Runtime<'_, H> {
                 | "getFirst"
                 | "getLast"
                 | "deepToString"
-        ) || (r.name == "of" && r.owner != "java/util/Optional")
-            || (receiver.is_none() && matches!(r.name.as_str(), "toString" | "valueOf"));
-        if reads_collection_arg
-            && let Some(root) = args
-                .iter()
-                .find_map(|arg| self.uncertain_identity_root(arg, r))
+                | "toString"
+                | "valueOf"
+                | "append"
+                | "format"
+                | "join"
+                | "min"
+                | "max"
+                | "sort"
+                | "binarySearch"
+                | "frequency"
+                | "disjoint"
+                | "compare"
+                | "compareTo"
+        ) || (r.name == "of" && r.owner != "java/util/Optional");
+        let stores_without_reading = matches!(
+            r.name.as_str(),
+            "add" | "set" | "put" | "offer" | "push" | "addFirst" | "addLast"
+        );
+        if r.name != "getClass"
+            && !stores_without_reading
+            && let Some(root) = args.iter().find_map(|arg| {
+                if crate::host_array::array_key(arg).is_some() || reads_collection_arg {
+                    self.uncertain_reachable(arg, r)
+                } else {
+                    None
+                }
+            })
         {
             if matches!(
                 r.name.as_str(),
                 "putAll" | "addAll" | "removeAll" | "retainAll" | "<init>"
-            ) && let Some(receiver) = receiver
-            {
-                self.mark_collection_uncertain(receiver);
+            ) {
+                if let Some(receiver) = receiver {
+                    self.mark_collection_uncertain(receiver);
+                } else if r.name == "addAll"
+                    && let Some(target) = args.first()
+                {
+                    self.mark_collection_uncertain(target);
+                }
             }
             return self.count_identity_call(r, &root).map(Some);
         }
         Ok(None)
+    }
+
+    /// Check whether a collection/map method call hashes or compares an
+    /// argument that reaches a tainted collection (e.g. `HashSet.add(tainted)`,
+    /// `HashMap.put(tainted, v)`, `List.contains(tainted)`).
+    #[inline(never)]
+    fn uncertain_collection_arg_lookup(
+        &self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Value> {
+        let class = self.host_collection_class(receiver);
+        let is_map = self.host_collection_kind(receiver)
+            == Some(crate::object_methods::CollectionKind::Map)
+            || is_map_owner(&r.owner)
+            || class.as_deref().is_some_and(is_map_owner);
+        if is_map {
+            let check_first = matches!(
+                r.name.as_str(),
+                "put"
+                    | "putIfAbsent"
+                    | "get"
+                    | "getOrDefault"
+                    | "containsKey"
+                    | "containsValue"
+                    | "remove"
+                    | "replace"
+                    | "compute"
+                    | "computeIfAbsent"
+                    | "computeIfPresent"
+                    | "merge"
+                    | "floorKey"
+                    | "ceilingKey"
+                    | "higherKey"
+                    | "lowerKey"
+                    | "floorEntry"
+                    | "ceilingEntry"
+                    | "higherEntry"
+                    | "lowerEntry"
+                    | "headMap"
+                    | "tailMap"
+                    | "subMap"
+            );
+            if check_first
+                && let Some(first) = args.first()
+                && let Some(root) = self.uncertain_reachable(first, r)
+            {
+                return Some(root);
+            }
+            if matches!(r.name.as_str(), "remove" | "replace")
+                && args.len() >= 2
+                && let Some(second) = args.get(1)
+                && let Some(root) = self.uncertain_reachable(second, r)
+            {
+                return Some(root);
+            }
+            return None;
+        }
+        let is_hashed_or_ordered_set = matches!(
+            class.as_deref(),
+            Some(
+                "java/util/HashSet"
+                    | "java/util/LinkedHashSet"
+                    | "java/util/TreeSet"
+                    | "java/util/PriorityQueue"
+                    | "java/util/Collections$SetFromMap"
+            )
+        ) || is_set_owner(&r.owner);
+        if is_hashed_or_ordered_set
+            && matches!(
+                r.name.as_str(),
+                "add"
+                    | "offer"
+                    | "push"
+                    | "contains"
+                    | "remove"
+                    | "floor"
+                    | "ceiling"
+                    | "higher"
+                    | "lower"
+                    | "headSet"
+                    | "tailSet"
+                    | "subSet"
+            )
+            && let Some(first) = args.first()
+        {
+            return self.uncertain_reachable(first, r);
+        }
+        if (matches!(
+            r.name.as_str(),
+            "contains"
+                | "indexOf"
+                | "lastIndexOf"
+                | "removeFirstOccurrence"
+                | "removeLastOccurrence"
+        ) || (r.name == "remove" && r.descriptor == "(Ljava/lang/Object;)Z"))
+            && let Some(first) = args.first()
+        {
+            return self.uncertain_reachable(first, r);
+        }
+        None
     }
 
     fn identity_collection_kind(&self, value: &Value) -> Option<IdentityCollectionKind> {
