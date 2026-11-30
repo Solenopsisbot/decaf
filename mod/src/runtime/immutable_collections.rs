@@ -666,6 +666,76 @@ impl<H: Host> Runtime<'_, H> {
             .find_map(|element| self.uncertain_identity_root(element, r))
     }
 
+    /// Whether this call runs a `java/lang/Object` or `java/lang/Enum` member
+    /// that reads only identity, name or ordinal, never instance fields. If
+    /// so, a tainted collection reachable through the receiver's fields can't
+    /// change its answer, and walking them would only over-count (#687 review
+    /// 3).
+    ///
+    /// The method resolves from the named owner for `invokespecial`
+    /// (`super.equals(this)`), and from the receiver's jar class for
+    /// `invokevirtual`/`invokeinterface`. Callers only ask after
+    /// `resolves_to_jar_body` said no, so no jar class in the chain overrides
+    /// the member. The chain must reach `Object` or `Enum` with no other JDK
+    /// class in between: a jar class extending `HashMap` inherits a
+    /// `toString`/`equals` that DOES read contents, so it gets `false`.
+    ///
+    /// The members (JDK 25 bytecode):
+    /// - `Object.equals`: `this == obj`.
+    /// - `Object.hashCode`: the identity hash.
+    /// - `Enum.equals`/`hashCode` (final): identity.
+    /// - `Enum.toString`/`name`: the `name` field.
+    /// - `Enum.ordinal`/`compareTo` (final): `ordinal`.
+    ///
+    /// `Object.toString` is left out on purpose: it calls `this.hashCode()`
+    /// virtually, and a jar override of `hashCode` may read the tainted field.
+    #[inline(never)]
+    fn identity_only_member(&self, r: &MethodRef, op: u8, receiver: Option<&Value>) -> bool {
+        let start = match op {
+            0xb7 => r.owner.clone(),
+            0xb6 | 0xb9 => match receiver.and_then(|value| self.jar_object_class(value)) {
+                Some(class) => class,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let mut current = start;
+        let mut root = None;
+        for _ in 0..MAX_SUPERCLASS_WALK {
+            if matches!(current.as_str(), "java/lang/Object" | "java/lang/Enum") {
+                root = Some(current);
+                break;
+            }
+            // Any other JDK or platform class may read its contents.
+            if ["java/", "javax/", "jdk/", "sun/"]
+                .iter()
+                .any(|prefix| current.starts_with(prefix))
+            {
+                return false;
+            }
+            let Some(file) = self.class(&current) else {
+                return false;
+            };
+            if file.super_name.is_empty() || file.super_name == current {
+                return false;
+            }
+            current = file.super_name.clone();
+        }
+        let Some(root) = root else {
+            return false;
+        };
+        match (r.name.as_str(), r.descriptor.as_str()) {
+            ("equals", "(Ljava/lang/Object;)Z") | ("hashCode", "()I") => true,
+            ("toString" | "name", "()Ljava/lang/String;") | ("ordinal", "()I") => {
+                root == "java/lang/Enum"
+            }
+            ("compareTo", "(Ljava/lang/Enum;)I" | "(Ljava/lang/Object;)I") => {
+                root == "java/lang/Enum"
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `op` calling `r` on `receiver` resolves to a jar bytecode body
     /// (constructor, static method, or virtual/interface override). Those must
     /// execute their bytecode rather than be swallowed as host collection reads.
@@ -763,6 +833,7 @@ impl<H: Host> Runtime<'_, H> {
                     .is_some_and(|other| crate::runtime::object_methods::identical(receiver, other));
             if reads_receiver_elements
                 && !self_equals
+                && !self.identity_only_member(r, op, Some(receiver))
                 && let Some(root) = self.uncertain_reachable(receiver, r)
             {
                 if matches!(
@@ -872,6 +943,7 @@ impl<H: Host> Runtime<'_, H> {
         );
         if r.name != "getClass"
             && !stores_without_reading
+            && !self.identity_only_member(r, op, receiver)
             && let Some(root) = args.iter().find_map(|arg| {
                 if reads_deep_arg {
                     self.uncertain_reachable(arg, r)

@@ -27,6 +27,8 @@ const ROUND4_PROBE: &str = include_str!("fixtures/map_compute_functions/Round4Pr
 const ROUND4_JAVA25: &str = include_str!("fixtures/map_compute_functions/round4_java25.txt");
 const ROUND5_PROBE: &str = include_str!("fixtures/map_compute_functions/Round5Probe.java");
 const ROUND5_JAVA25: &str = include_str!("fixtures/map_compute_functions/round5_java25.txt");
+const ROUND6_PROBE: &str = include_str!("fixtures/map_compute_functions/Round6Probe.java");
+const ROUND6_JAVA25: &str = include_str!("fixtures/map_compute_functions/round6_java25.txt");
 const GUAVA_PROBE: &str = include_str!("fixtures/map_compute_functions/GuavaProbe.java");
 const GUAVA_JAVA25: &str = include_str!("fixtures/map_compute_functions/guava_java25.txt");
 
@@ -857,4 +859,56 @@ fn std_host_callback_fallbacks_count_and_taint_subsequent_reads() {
         2,
         "StdHost SetFromMap.removeIf fallback must taint backing map"
     );
+}
+
+/// #687 review 3: a jar object or enum whose field holds a tainted map, used
+/// through an inherited `java.lang.Object`/`java.lang.Enum` member that reads
+/// only identity, name or ordinal (`immutable_collections.rs::identity_only_member`).
+/// These answer exactly: the only counted calls are the taint setup itself
+/// (`Runtime#freeMemory` inside the remapping function, and `Map#compute`).
+/// The guard rows override a member to read the map, so a read must count.
+#[test]
+fn round6_identity_only_members_stay_exact_and_overrides_still_count() {
+    const GUARDS: &[&str] = &[
+        "overriddenHashCodeReadsMap",
+        "enumOverriddenToStringReadsMap",
+    ];
+    fn setup_only(sig: &str) -> bool {
+        sig.starts_with("java/lang/Runtime#freeMemory")
+            || sig.starts_with("java/util/Map#compute(")
+            || sig.starts_with("java/util/HashMap#compute(")
+    }
+    let fixture = Fixture::build(
+        "map-compute-functions-round6",
+        &[("demo/Round6Probe.java", ROUND6_PROBE)],
+    );
+    let mut failures = Vec::new();
+    for (method, expected) in parse_oracle(ROUND6_JAVA25) {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let outcome = fixture.jar.invoke_method_with_args(
+            "demo/Round6Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        let unknown = host.unknown_host_calls();
+        let beyond_setup: Vec<_> = unknown.iter().filter(|(sig, _)| !setup_only(sig)).collect();
+        if GUARDS.contains(&method) {
+            if beyond_setup.is_empty() {
+                failures.push(format!(
+                    "{method}: GUARD NOT COUNTED (the override reads the tainted map): {outcome:?}, unknown={unknown:?}"
+                ));
+            }
+        } else {
+            match (&outcome, beyond_setup.is_empty()) {
+                (Ok(Value::Ref(Some(text))), true) if text == expected => {}
+                _ => failures.push(format!(
+                    "{method}: expected exact {expected:?} with only setup counted; got {outcome:?}, beyond setup={beyond_setup:?}"
+                )),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
