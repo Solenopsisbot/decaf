@@ -647,10 +647,6 @@ impl<H: Host> Runtime<'_, H> {
             }
         }
         let Some(kind) = receiver_kind else {
-            if self.other_map_replace_all(r, opcode, receiver) {
-                // `hash_bulk.rs`: no other map's `replaceAll` is modelled.
-                return self.count_and_continue(r);
-            }
             if tainted_argument && self.shows_argument_order(r) {
                 return self.count_and_continue(r);
             }
@@ -659,10 +655,9 @@ impl<H: Host> Runtime<'_, H> {
         let Some(receiver) = receiver else {
             return Ok(None);
         };
-        if self.host_collection_class(receiver).as_deref()
-            == Some("java/util/concurrent/ConcurrentHashMap")
-            && concurrent_map_rejects_null(r, args)
-        {
+        let is_concurrent_hash_map = self.host_collection_class(receiver).as_deref()
+            == Some("java/util/concurrent/ConcurrentHashMap");
+        if is_concurrent_hash_map && concurrent_map_rejects_null(r, args) {
             return Err(NativeError::UncaughtException {
                 class: "java/lang/NullPointerException".into(),
                 message: None,
@@ -677,6 +672,14 @@ impl<H: Host> Runtime<'_, H> {
                 return Ok(None);
             }
             return self.construct_hash_collection(r, receiver, &marker, kind, args);
+        }
+        if is_concurrent_hash_map
+            && matches!(
+                r.name.as_str(),
+                "computeIfAbsent" | "computeIfPresent" | "compute" | "merge" | "replaceAll"
+            )
+        {
+            return self.invoke_concurrent_hash_map_callback(r, receiver, &marker, args);
         }
         self.resync_hash_table(receiver)?;
         if kind.map
@@ -695,13 +698,14 @@ impl<H: Host> Runtime<'_, H> {
                     .host
                     .take_hash_table(&marker)
                     .map(|table| {
-                        let known = !table.order_unknown() && !table.lookups_unknown();
+                        let known = table.len() <= 1
+                            || (!table.order_unknown() && !table.lookups_unknown());
                         self.host.store_hash_table(&marker, table);
                         known
                     })
                     .unwrap_or(false)
                 {
-                    return self.count_and_continue(r);
+                    return self.count_and_taint_collection(r, receiver).map(Some);
                 }
                 return self
                     .hash_remove_if(receiver, &marker, kind, &predicate)
@@ -719,7 +723,7 @@ impl<H: Host> Runtime<'_, H> {
                     unknown
                 });
                 if unknown == Some(true) {
-                    return self.count_and_continue(r);
+                    return self.count_and_taint_collection(r, receiver).map(Some);
                 }
                 // `hash_bulk.rs`.
                 return self
@@ -789,6 +793,14 @@ impl<H: Host> Runtime<'_, H> {
                 Some(answer) => Ok(Some(Some(answer))),
                 None => Ok(None),
             };
+        }
+        if self.host.is_view_copy(&marker)
+            && r.name == "removeIf"
+            && r.descriptor == "(Ljava/util/function/Predicate;)Z"
+        {
+            return self
+                .map_view_remove_if(r, receiver, &marker, args)
+                .map(Some);
         }
         if self.host.is_view_copy(&marker) && java_immutable::is_mutator(&r.name) {
             return self.count_and_continue(r).map(Some);
@@ -1672,12 +1684,25 @@ impl<H: Host> Runtime<'_, H> {
                     ModVerdict::Same => {}
                     ModVerdict::Changed => return Err(concurrent_modification()),
                     ModVerdict::Unknown => {
-                        self.host.unknown_operand_call(&counted)?;
-                        return Ok(Value::Int(i32::from(removed)));
+                        return self.count_and_taint_collection(&counted, receiver);
                     }
                 }
             }
-            if !self.predicate_holds(predicate, element)? {
+            let holds = match self.run_checked_callback(
+                "java/util/function/Predicate",
+                "test",
+                "(Ljava/lang/Object;)Z",
+                predicate,
+                std::slice::from_ref(element),
+            )? {
+                crate::runtime::map_compute::CallbackOutcome::Exact(answer) => {
+                    matches!(answer, Value::Int(flag) if flag != 0)
+                }
+                crate::runtime::map_compute::CallbackOutcome::Counted => {
+                    return self.count_and_taint_collection(&counted, receiver);
+                }
+            };
+            if !holds {
                 continue;
             }
             // `each.remove()`: the check, then the re-walk.
@@ -1686,8 +1711,7 @@ impl<H: Host> Runtime<'_, H> {
                 ModVerdict::Same => {}
                 ModVerdict::Changed => return Err(concurrent_modification()),
                 ModVerdict::Unknown => {
-                    self.host.unknown_operand_call(&counted)?;
-                    return Ok(Value::Int(i32::from(removed)));
+                    return self.count_and_taint_collection(&counted, receiver);
                 }
             }
             let mut table = self.take_table(marker, kind);

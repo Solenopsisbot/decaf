@@ -1,21 +1,208 @@
-//! `Map.computeIfAbsent` with a jar callback, and `Map.ofEntries`.
+//! Host-map callback operations (`compute`, `computeIfAbsent`,
+//! `computeIfPresent`, `merge`, `replaceAll`, map-view `removeIf`, and
+//! `SetFromMap.removeIf`) plus `Map.entry` / `Map.Entry.copyOf`.
 //!
-//! `Map.ofEntries(Map.entry(k, v), ...)` takes a varargs array the interpreter
-//! owns, so the runtime unpacks it into the same immutable map marker
-//! `Map.of(k1, v1, ...)` builds (Carpet's rule converter table).
-//!
-//! The host keeps map contents but cannot run jar code, so on its own it
-//! answers an absent key with a placeholder marker. Libraries cache per-mod
-//! helpers with `map.computeIfAbsent(modid, Handler::new)` and then read the
-//! helper's fields, so the interpreter runs the mapping function itself:
-//! exactly the JVM's contract of `get`, then (when absent or null) apply the
-//! function to the key and `put` a non-null result.
+//! Every remapping function / predicate is executed through
+//! [`Runtime::run_checked_callback`], which dispatches jar classes, lambdas,
+//! capturing lambdas, method references, and composed callbacks via the normal
+//! virtual/interface dispatch chain and compares `counted_unknown_calls()`
+//! before and after. Whenever a callback cannot be run or executes an inner
+//! counted host call, the enclosing map operation is counted, does **not**
+//! mutate the map from any placeholder, and taints the map via
+//! [`Runtime::count_and_taint_collection`] so every later read counts too
+//! (#598).
 
 use super::*;
+use crate::runtime::mod_count::ModVerdict;
+use crate::runtime::object_methods::Equality;
+
+const FUNCTION_IFACE: &str = "java/util/function/Function";
+const FUNCTION_DESC: &str = "(Ljava/lang/Object;)Ljava/lang/Object;";
+const BIFUNCTION_IFACE: &str = "java/util/function/BiFunction";
+const BIFUNCTION_DESC: &str = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+const PREDICATE_IFACE: &str = "java/util/function/Predicate";
+const PREDICATE_DESC: &str = "(Ljava/lang/Object;)Z";
+
+/// Outcome of invoking a functional-interface callback inside a collection/map
+/// model.
+pub(crate) enum CallbackOutcome {
+    /// Completed with zero new unknown host calls.
+    Exact(Value),
+    /// The callback could not be run, or an unknown host call occurred inside
+    /// it (`counted_unknown_calls()` grew). The caller must not act on any
+    /// placeholder result, must count the enclosing operation, and must taint
+    /// the collection.
+    Counted,
+}
+
+fn thrown(class: &str, message: Option<String>) -> NativeError {
+    NativeError::UncaughtException {
+        class: class.into(),
+        message,
+        frame: None,
+    }
+}
+
+fn npe() -> NativeError {
+    thrown("java/lang/NullPointerException", None)
+}
+
+fn cme() -> NativeError {
+    thrown("java/util/ConcurrentModificationException", None)
+}
+
+/// Which map-compute semantics a host map follows (for maps not handled by
+/// `hash_bulk.rs`, `tree_map.rs`, `immutable_collections.rs`, or
+/// `guava_model.rs`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OtherMapKind {
+    /// `java.util.Hashtable`: forbids null keys and null values (except
+    /// `merge` allows null value when key is absent in JDK 25), checks
+    /// `modCount` -> CME after every remapping callback and after each
+    /// `replaceAll` entry; bucket order unmodelled for `size >= 2`.
+    Hashtable,
+    /// `java.util.WeakHashMap`: inherits `Map` defaults for `compute*`/`merge`
+    /// (allows nulls, no CME); overrides `replaceAll` (allows null values,
+    /// checks `modCount` -> CME after each entry; bucket order unmodelled for
+    /// `size >= 2`).
+    WeakHashMap,
+    /// `java.util.concurrent.ConcurrentHashMap` / `java.util.Properties`:
+    /// forbids null keys and null values everywhere; recursive mutation inside
+    /// `compute*`/`merge` or `replaceAll` is counted+tainted (depends on bin
+    /// lock / `ReservationNode`); bucket order unmodelled for `size >= 2`.
+    ConcurrentHashMap,
+    /// `java.util.EnumMap`: inherits all five from `java.util.Map`; allows
+    /// null values, forbids null keys on `put`, iterates in enum ordinal order.
+    EnumMap,
+}
+
+fn other_map_kind(class: &str) -> Option<OtherMapKind> {
+    match class {
+        "java/util/Hashtable" => Some(OtherMapKind::Hashtable),
+        "java/util/WeakHashMap" => Some(OtherMapKind::WeakHashMap),
+        "java/util/concurrent/ConcurrentHashMap" | "java/util/Properties" => {
+            Some(OtherMapKind::ConcurrentHashMap)
+        }
+        "java/util/EnumMap" => Some(OtherMapKind::EnumMap),
+        _ => None,
+    }
+}
 
 impl<H: Host> Runtime<'_, H> {
-    /// Answer `computeIfAbsent` on a host map when its function is a callback
-    /// this runtime can run; `None` leaves every other call to the host.
+    /// Invoke `iface.name desc` on `callback` through the full virtual/interface
+    /// dispatch chain (jar classes, lambdas, method references, combinators,
+    /// host-modelled functional constants) and report whether any unknown host
+    /// call occurred during the invocation.
+    pub(crate) fn run_checked_callback(
+        &mut self,
+        iface: &str,
+        name: &str,
+        desc: &str,
+        callback: &Value,
+        args: &[Value],
+    ) -> Result<CallbackOutcome, NativeError> {
+        let before = self.host.counted_unknown_calls();
+        let result = self.call_virtual(
+            crate::runtime::jdk_call::Site::Interface,
+            iface,
+            name,
+            desc,
+            callback,
+            args,
+        );
+        if let Err(NativeError::Metadata(ref message)) = result
+            && message.contains(crate::runtime::jdk_call::ABANDONED)
+        {
+            return Err(result.unwrap_err());
+        }
+        if self.host.counted_unknown_calls() > before {
+            if crate::runtime::host_jdk_constant::predicate_text(callback).is_some() {
+                return Err(NativeError::Metadata(crate::runtime::jdk_call::ABANDONED.into()));
+            }
+            return Ok(CallbackOutcome::Counted);
+        }
+        match result {
+            Ok(value) => Ok(CallbackOutcome::Exact(value)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Resolve a known enum constant's ordinal (either host-modelled or
+    /// declared in a jar enum class).
+    pub(crate) fn known_enum_ordinal(&mut self, value: &Value) -> Option<i32> {
+        self.enum_ordinal_of(value).or_else(|| {
+            expect_ref(value)
+                .cloned()
+                .and_then(|marker| self.declared_enum_ordinal(&marker).ok().flatten())
+                .and_then(|v| match v {
+                    Value::Int(ord) => Some(ord),
+                    _ => None,
+                })
+        })
+    }
+
+    /// Sort a flat `[k, v, ...]` `EnumMap` entry list into enum ordinal order.
+    /// Returns `true` when every key had a known ordinal (or `entries.len() < 4`).
+    fn sort_enum_map_entries(&mut self, entries: &mut Vec<Value>) -> bool {
+        if entries.len() < 4 {
+            return true;
+        }
+        let mut keyed = Vec::with_capacity(entries.len() / 2);
+        for pair in entries.chunks(2) {
+            if let [k, v] = pair {
+                let Some(ord) = self.known_enum_ordinal(k) else {
+                    return false;
+                };
+                keyed.push((ord, k.clone(), v.clone()));
+            }
+        }
+        keyed.sort_by_key(|(ord, _, _)| *ord);
+        entries.clear();
+        for (_, k, v) in keyed {
+            entries.push(k);
+            entries.push(v);
+        }
+        true
+    }
+
+    /// Look up `key` in `entries` (`[k0, v0, ...]`). Returns `Ok(None)` when
+    /// lookup cannot be decided without the map's unmodelled bucket table
+    /// (jar-equality key with multiple stored entries).
+    fn find_entry_index(
+        &mut self,
+        entries: &[Value],
+        key: &Value,
+        map_kind: OtherMapKind,
+    ) -> Result<Option<Option<usize>>, NativeError> {
+        if map_kind == OtherMapKind::EnumMap {
+            if *key == Value::Ref(None) {
+                return Ok(Some(None));
+            }
+            return Ok(Some(entries.chunks(2).position(|pair| pair[0] == *key)));
+        }
+        let jar_key = matches!(self.equality_of(key), Equality::Jar { .. })
+            || entries
+                .iter()
+                .step_by(2)
+                .any(|k| matches!(self.equality_of(k), Equality::Jar { .. }));
+        if jar_key && entries.len() > 2 {
+            // Multiple keys with jar equals/hashCode: bucket order decides
+            // which `equals` runs first.
+            return Ok(None);
+        }
+        for (idx, pair) in entries.chunks(2).enumerate() {
+            if self.objects_equals(key, &pair[0])? {
+                return Ok(Some(Some(idx)));
+            }
+        }
+        Ok(Some(None))
+    }
+
+    /// Answer `Map.entry`, `Map.Entry.copyOf`, `EnumMap.put` (keeping ordinal
+    /// order), and `compute`/`computeIfAbsent`/`computeIfPresent`/`merge`/
+    /// `replaceAll` on host maps not handled by `hash_bulk.rs`, `tree_map.rs`,
+    /// `immutable_collections.rs`, or `guava_model.rs`.
+    #[inline(never)]
     pub(super) fn invoke_map_compute(
         &mut self,
         r: &MethodRef,
@@ -31,11 +218,7 @@ impl<H: Host> Runtime<'_, H> {
             };
             // `new KeyValueHolder(k, v)`: `Objects.requireNonNull` of both.
             if *key == Value::Ref(None) || *value == Value::Ref(None) {
-                return Err(NativeError::UncaughtException {
-                    class: "java/lang/NullPointerException".into(),
-                    message: None,
-                    frame: None,
-                });
+                return Err(npe());
             }
             let entry = self.host.mint_map_entry(
                 None,
@@ -61,11 +244,7 @@ impl<H: Host> Runtime<'_, H> {
                 return Ok(None);
             };
             if key == Value::Ref(None) || value == Value::Ref(None) {
-                return Err(NativeError::UncaughtException {
-                    class: "java/lang/NullPointerException".into(),
-                    message: None,
-                    frame: None,
-                });
+                return Err(npe());
             }
             let copy = self.host.mint_map_entry(
                 None,
@@ -75,45 +254,596 @@ impl<H: Host> Runtime<'_, H> {
             );
             return Ok(Some(copy));
         }
-        // `Map.ofEntries` is `immutable_collections.rs`'s (Java's `MapN` with
-        // its probe table, as `Map.of`).
-        if r.name != "computeIfAbsent"
-            || r.descriptor != "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;"
-            || !is_map_owner(&r.owner)
+        if !is_map_owner(&r.owner) {
+            return Ok(None);
+        }
+        let Some(map) = receiver else {
+            return Ok(None);
+        };
+        let Some(marker) = expect_ref(map).cloned() else {
+            return Ok(None);
+        };
+        let Some(class) = self.host_collection_class(map) else {
+            return Ok(None);
+        };
+        // Keep `EnumMap` entries in enum ordinal order on `put`.
+        if class == "java/util/EnumMap"
+            && r.name == "put"
+            && matches!(
+                r.descriptor.as_str(),
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+                    | "(Ljava/lang/Enum;Ljava/lang/Object;)Ljava/lang/Object;"
+            )
+            && let [key, value] = args
         {
-            return Ok(None);
-        }
-        let (Some(map), [key, function]) = (receiver, args) else {
-            return Ok(None);
-        };
-        // Only a callback marker is the interpreter's to run; the host keeps
-        // its own answer for anything else.
-        if crate::runtime::callback_marker::callback_text(function).is_none() {
-            return Ok(None);
-        }
-        let get = MethodRef {
-            owner: r.owner.clone(),
-            name: "get".into(),
-            descriptor: "(Ljava/lang/Object;)Ljava/lang/Object;".into(),
-        };
-        let current = self
-            .host
-            .invoke_instance(&get, map, std::slice::from_ref(key))?;
-        if current != Value::Ref(None) {
-            return Ok(Some(current));
-        }
-        let Some(computed) = self.invoke_callback(function, std::slice::from_ref(key))? else {
-            return Ok(None);
-        };
-        if computed != Value::Ref(None) {
-            let put = MethodRef {
-                owner: r.owner.clone(),
-                name: "put".into(),
-                descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;".into(),
+            if *key == Value::Ref(None) {
+                return Err(npe());
+            }
+            let mut entries = self.collection_elements(map)?;
+            let old = if let Some(idx) = entries.chunks(2).position(|pair| pair[0] == *key) {
+                std::mem::replace(&mut entries[idx * 2 + 1], value.clone())
+            } else {
+                entries.extend([key.clone(), value.clone()]);
+                self.sort_enum_map_entries(&mut entries);
+                Value::Ref(None)
             };
-            self.host
-                .invoke_instance(&put, map, &[key.clone(), computed.clone()])?;
+            self.host.replace_mutable_collection(map, entries);
+            return Ok(Some(old));
         }
-        Ok(Some(computed))
+        if !matches!(
+            r.name.as_str(),
+            "compute" | "computeIfAbsent" | "computeIfPresent" | "merge" | "replaceAll"
+        ) {
+            return Ok(None);
+        }
+        if !self.host.has_mutable_collection(&marker) {
+            return Ok(None);
+        }
+        let Some(kind) = other_map_kind(&class) else {
+            // Unmodelled host map class: count and taint rather than letting
+            // `StdHost` invent or mutate from a placeholder.
+            return self.count_and_taint_collection(r, map).map(Some);
+        };
+        if r.name == "replaceAll" {
+            return self.other_map_replace_all_run(r, map, &marker, kind, args);
+        }
+        self.other_map_compute(r, map, &marker, kind, args)
+    }
+
+    /// `compute`/`computeIfAbsent`/`computeIfPresent`/`merge` for `Hashtable`,
+    /// `WeakHashMap`, `ConcurrentHashMap`/`Properties`, and `EnumMap`.
+    #[inline(never)]
+    fn other_map_compute(
+        &mut self,
+        r: &MethodRef,
+        map: &Value,
+        marker: &str,
+        kind: OtherMapKind,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let name = r.name.as_str();
+        let (key, function, incoming) = match (name, args) {
+            ("merge", [key, value, function]) => (key, function, Some(value)),
+            ("compute" | "computeIfAbsent" | "computeIfPresent", [key, function]) => {
+                (key, function, None)
+            }
+            _ => return Ok(None),
+        };
+        // Upfront null checks matching JDK 25 bytecode for each map class.
+        match kind {
+            OtherMapKind::ConcurrentHashMap => {
+                if *key == Value::Ref(None)
+                    || *function == Value::Ref(None)
+                    || incoming == Some(&Value::Ref(None))
+                {
+                    return Err(npe());
+                }
+            }
+            OtherMapKind::Hashtable => {
+                // `Hashtable`: `Objects.requireNonNull(fn)` then `key.hashCode()`.
+                // Note: JDK 25 `Hashtable.merge` does NOT check `value == null`
+                // upfront (it returns `null` without inserting when absent).
+                if *function == Value::Ref(None) || *key == Value::Ref(None) {
+                    return Err(npe());
+                }
+            }
+            OtherMapKind::WeakHashMap | OtherMapKind::EnumMap => {
+                if *function == Value::Ref(None) || incoming == Some(&Value::Ref(None)) {
+                    return Err(npe());
+                }
+            }
+        }
+        let entries = self.collection_elements(map)?;
+        let Some(found_idx) = self.find_entry_index(&entries, key, kind)? else {
+            return self.count_and_taint_collection(r, map).map(Some);
+        };
+        let old = found_idx.map_or(Value::Ref(None), |idx| entries[idx * 2 + 1].clone());
+        let null = Value::Ref(None);
+
+        // Short-circuit cases where JDK 25 never invokes the function.
+        match name {
+            "computeIfAbsent" if old != null => return Ok(Some(old)),
+            "computeIfPresent" if old == null => return Ok(Some(null)),
+            "merge" if old == null => {
+                let val = incoming.cloned().unwrap_or(null.clone());
+                if val == null {
+                    // `Hashtable.merge(k, null, fn)` on absent key returns null without inserting.
+                    return Ok(Some(null));
+                }
+                if kind == OtherMapKind::EnumMap && *key == null {
+                    return Err(npe());
+                }
+                let mut live = self.collection_elements(map)?;
+                if let Some(idx) = found_idx {
+                    live[idx * 2 + 1] = val.clone();
+                } else {
+                    live.extend([key.clone(), val.clone()]);
+                    if kind == OtherMapKind::EnumMap {
+                        self.sort_enum_map_entries(&mut live);
+                    }
+                }
+                self.host.replace_mutable_collection(map, live);
+                return Ok(Some(val));
+            }
+            _ => {}
+        }
+
+        let (iface, desc, call_args) = match name {
+            "computeIfAbsent" => (FUNCTION_IFACE, FUNCTION_DESC, vec![key.clone()]),
+            "computeIfPresent" | "compute" => (
+                BIFUNCTION_IFACE,
+                BIFUNCTION_DESC,
+                vec![key.clone(), old.clone()],
+            ),
+            _ => (
+                BIFUNCTION_IFACE,
+                BIFUNCTION_DESC,
+                vec![old.clone(), incoming.cloned().unwrap_or(null.clone())],
+            ),
+        };
+
+        let mc = self.mod_stamp(marker);
+        let gen_before = self.host.collection_generation(marker);
+        let new_val = match self.run_checked_callback(iface, "apply", desc, function, &call_args)? {
+            CallbackOutcome::Exact(v) => v,
+            CallbackOutcome::Counted => {
+                return self.count_and_taint_collection(r, map).map(Some);
+            }
+        };
+
+        // Post-callback structural-modification checks per JDK 25 map class.
+        match kind {
+            OtherMapKind::Hashtable => match self.mod_stamp(marker).verdict(mc) {
+                ModVerdict::Same => {}
+                ModVerdict::Changed => return Err(cme()),
+                ModVerdict::Unknown => {
+                    return self.count_and_taint_collection(r, map).map(Some);
+                }
+            },
+            OtherMapKind::ConcurrentHashMap => {
+                if self.host.collection_generation(marker) != gen_before {
+                    // Recursive mutation inside `ConcurrentHashMap.compute*`/`merge`:
+                    // JDK 25 throws `IllegalStateException("Recursive update")` on
+                    // `ReservationNode` or same-bin lock conflicts, which depends on
+                    // bin layout. Count and taint rather than guessing.
+                    return self.count_and_taint_collection(r, map).map(Some);
+                }
+            }
+            OtherMapKind::WeakHashMap | OtherMapKind::EnumMap => {
+                // `Map` defaults: reload map and call `put`/`remove` on live state.
+            }
+        }
+
+        let mut live = self.collection_elements(map)?;
+        let Some(live_idx) = self.find_entry_index(&live, key, kind)? else {
+            return self.count_and_taint_collection(r, map).map(Some);
+        };
+        if new_val == null {
+            match name {
+                "computeIfAbsent" => {
+                    // `Map.computeIfAbsent` / `Hashtable.computeIfAbsent` / `CHM`:
+                    // null result never removes an existing `key -> null` entry.
+                }
+                "compute" => {
+                    if let Some(idx) = live_idx
+                        && (old != null || kind != OtherMapKind::Hashtable)
+                    {
+                        live.drain(idx * 2..idx * 2 + 2);
+                        self.host.replace_mutable_collection(map, live);
+                    }
+                }
+                _ => {
+                    // `computeIfPresent` / `merge`: remove key if present.
+                    if let Some(idx) = live_idx {
+                        live.drain(idx * 2..idx * 2 + 2);
+                        self.host.replace_mutable_collection(map, live);
+                    }
+                }
+            }
+            return Ok(Some(null));
+        }
+        if kind == OtherMapKind::EnumMap && *key == null {
+            return Err(npe());
+        }
+        if let Some(idx) = live_idx {
+            live[idx * 2 + 1] = new_val.clone();
+        } else {
+            live.extend([key.clone(), new_val.clone()]);
+            if kind == OtherMapKind::EnumMap {
+                self.sort_enum_map_entries(&mut live);
+            }
+        }
+        self.host.replace_mutable_collection(map, live);
+        Ok(Some(new_val))
+    }
+
+    /// `replaceAll` for `Hashtable`, `WeakHashMap`, `ConcurrentHashMap`,
+    /// `Properties`, and `EnumMap`.
+    #[inline(never)]
+    fn other_map_replace_all_run(
+        &mut self,
+        r: &MethodRef,
+        map: &Value,
+        marker: &str,
+        kind: OtherMapKind,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let [function] = args else {
+            return Ok(None);
+        };
+        if *function == Value::Ref(None) {
+            return Err(npe());
+        }
+        let mut entries = self.collection_elements(map)?;
+        if entries.is_empty() {
+            return Ok(Some(Value::Void));
+        }
+        if kind == OtherMapKind::EnumMap {
+            if !self.sort_enum_map_entries(&mut entries) {
+                return self.count_and_taint_collection(r, map).map(Some);
+            }
+            self.host.replace_mutable_collection(map, entries.clone());
+            let keys: Vec<Value> = entries.iter().step_by(2).cloned().collect();
+            let mut generation = self.host.collection_generation(marker);
+            for key in keys {
+                let live = self.collection_elements(map)?;
+                let Some(idx) = live.chunks(2).position(|pair| pair[0] == key) else {
+                    return self.count_and_taint_collection(r, map).map(Some);
+                };
+                let val = live[idx * 2 + 1].clone();
+                let replaced = match self.run_checked_callback(
+                    BIFUNCTION_IFACE,
+                    "apply",
+                    BIFUNCTION_DESC,
+                    function,
+                    &[key.clone(), val],
+                )? {
+                    CallbackOutcome::Exact(v) => v,
+                    CallbackOutcome::Counted => {
+                        return self.count_and_taint_collection(r, map).map(Some);
+                    }
+                };
+                if self.host.collection_generation(marker) != generation {
+                    return self.count_and_taint_collection(r, map).map(Some);
+                }
+                let mut live = self.collection_elements(map)?;
+                if let Some(idx) = live.chunks(2).position(|pair| pair[0] == key) {
+                    live[idx * 2 + 1] = replaced;
+                    self.host.replace_mutable_collection(map, live);
+                    generation = self.host.collection_generation(marker);
+                }
+            }
+            return Ok(Some(Value::Void));
+        }
+        // `Hashtable`, `WeakHashMap`, `ConcurrentHashMap`: bucket iteration
+        // order is only deterministic for 1 entry.
+        if entries.len() > 2 {
+            return self.count_and_taint_collection(r, map).map(Some);
+        }
+        let key = entries[0].clone();
+        let val = entries[1].clone();
+        let mc = self.mod_stamp(marker);
+        let gen_before = self.host.collection_generation(marker);
+        let replaced = match self.run_checked_callback(
+            BIFUNCTION_IFACE,
+            "apply",
+            BIFUNCTION_DESC,
+            function,
+            &[key.clone(), val],
+        )? {
+            CallbackOutcome::Exact(v) => v,
+            CallbackOutcome::Counted => {
+                return self.count_and_taint_collection(r, map).map(Some);
+            }
+        };
+        if matches!(
+            kind,
+            OtherMapKind::Hashtable | OtherMapKind::ConcurrentHashMap
+        ) && replaced == Value::Ref(None)
+        {
+            return Err(npe());
+        }
+        if kind == OtherMapKind::ConcurrentHashMap
+            && self.host.collection_generation(marker) != gen_before
+        {
+            return self.count_and_taint_collection(r, map).map(Some);
+        }
+        // JDK 25 `Hashtable.replaceAll` and `WeakHashMap.replaceAll` store
+        // `e.value = newVal` BEFORE checking `modCount != expectedModCount`.
+        let mut live = self.collection_elements(map)?;
+        if let Some(idx) = live.chunks(2).position(|pair| pair[0] == key) {
+            live[idx * 2 + 1] = replaced;
+            self.host.replace_mutable_collection(map, live);
+        }
+        if matches!(kind, OtherMapKind::Hashtable | OtherMapKind::WeakHashMap) {
+            match self.mod_stamp(marker).verdict(mc) {
+                ModVerdict::Same => {}
+                ModVerdict::Changed => return Err(cme()),
+                ModVerdict::Unknown => {
+                    return self.count_and_taint_collection(r, map).map(Some);
+                }
+            }
+        }
+        Ok(Some(Value::Void))
+    }
+
+    /// `ConcurrentHashMap` (`Maps.newConcurrentMap()`) entry point from
+    /// `hash_collections.rs` so both `new ConcurrentHashMap<>()` and
+    /// `Maps.newConcurrentMap()` follow identical CHM semantics.
+    #[inline(never)]
+    pub(crate) fn invoke_concurrent_hash_map_callback(
+        &mut self,
+        r: &MethodRef,
+        map: &Value,
+        marker: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let answer = if r.name == "replaceAll" {
+            self.other_map_replace_all_run(r, map, marker, OtherMapKind::ConcurrentHashMap, args)
+        } else {
+            self.other_map_compute(r, map, marker, OtherMapKind::ConcurrentHashMap, args)
+        };
+        // Drop any cached hash table mirror so the next `resync_hash_table`
+        // rebuilds cleanly from the updated entries.
+        let _ = self.host.take_hash_table(marker);
+        answer
+    }
+
+    /// `keySet().removeIf(Predicate)`, `values().removeIf(Predicate)`, and
+    /// `entrySet().removeIf(Predicate)` on a map view copy. Runs the predicate
+    /// in the backing map's exact iteration order, removes matching entries
+    /// from the backing map (updating `HashTable` / `RedBlackTree` / `modCount`
+    /// / live entries / views), and counts+taints the backing map whenever the
+    /// iteration order is unknown or a callback is unrunnable / inner-counted.
+    #[inline(never)]
+    pub(crate) fn map_view_remove_if(
+        &mut self,
+        r: &MethodRef,
+        _view: &Value,
+        view_marker: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let Some(predicate) = args.first().cloned() else {
+            return Ok(None);
+        };
+        let (Some(source_marker), Some(view_kind)) = (
+            self.host.view_copy_source(view_marker),
+            self.host.view_copy_kind(view_marker),
+        ) else {
+            return Ok(None);
+        };
+        self.remove_if_on_map_source(r, &source_marker, &view_kind, &predicate)
+            .map(Some)
+    }
+
+    /// `Collections$SetFromMap.removeIf(Predicate)` run through the interpreter
+    /// (replacing `StdHost::set_from_map_remove_if`'s broken host callback).
+    #[inline(never)]
+    pub(crate) fn set_from_map_remove_if_runtime(
+        &mut self,
+        r: &MethodRef,
+        set: &Value,
+        predicate: &Value,
+    ) -> Result<Value, NativeError> {
+        if *predicate == Value::Ref(None) {
+            return Err(npe());
+        }
+        let Some(map) = self.host.set_from_map_source(set) else {
+            return self.count_and_taint_collection(r, set);
+        };
+        let Some(map_marker) = expect_ref(&map).cloned() else {
+            return self.count_and_taint_collection(r, set);
+        };
+        if self.host.is_chm_set(set) {
+            return self.count_and_taint_collection(r, &map);
+        }
+        self.remove_if_on_map_source(r, &map_marker, "keySet", predicate)
+    }
+
+    fn remove_if_on_map_source(
+        &mut self,
+        r: &MethodRef,
+        source_marker: &str,
+        view_kind: &str,
+        predicate: &Value,
+    ) -> Result<Value, NativeError> {
+        if *predicate == Value::Ref(None) {
+            return Err(npe());
+        }
+        let map = crate::runtime::jar_object::stored_value(source_marker);
+        let class = self.host_collection_class(&map).unwrap_or_default();
+
+        // Check whether iteration order is known and bring entries into order.
+        let (fail_fast, is_hash, is_tree) = match class.as_str() {
+            "java/util/HashMap" | "java/util/LinkedHashMap" => {
+                self.resync_hash_table(&map)?;
+                let known = self
+                    .host
+                    .take_hash_table(source_marker)
+                    .map(|table| {
+                        let ok = table.len() <= 1
+                            || (!table.order_unknown() && !table.lookups_unknown());
+                        self.host.store_hash_table(source_marker, table);
+                        ok
+                    })
+                    .unwrap_or(false);
+                if !known {
+                    return self.count_and_taint_collection(r, &map);
+                }
+                (true, true, false)
+            }
+            "java/util/TreeMap" => {
+                let comparator = self.host.collection_comparator(source_marker);
+                let entries = self.collection_elements(&map)?;
+                let mut tree = self.take_tree(source_marker, &entries, true);
+                if let Err(err) = self.resync_tree(&mut tree, &comparator, &entries, true) {
+                    self.host.store_red_black_tree(source_marker, tree);
+                    return Err(err);
+                }
+                let tainted = tree.tainted;
+                self.host.store_red_black_tree(source_marker, tree);
+                if tainted {
+                    return self.count_and_taint_collection(r, &map);
+                }
+                (true, false, true)
+            }
+            "java/util/EnumMap" => {
+                let mut entries = self.collection_elements(&map)?;
+                if !self.sort_enum_map_entries(&mut entries) {
+                    return self.count_and_taint_collection(r, &map);
+                }
+                self.host.replace_mutable_collection(&map, entries);
+                (false, false, false)
+            }
+            "java/util/Hashtable" | "java/util/WeakHashMap" | "java/util/IdentityHashMap" => {
+                let entries = self.collection_elements(&map)?;
+                if entries.is_empty() {
+                    return Ok(Value::Int(0));
+                }
+                if entries.len() > 2 {
+                    return self.count_and_taint_collection(r, &map);
+                }
+                (true, false, false)
+            }
+            "java/util/concurrent/ConcurrentHashMap" | "java/util/Properties" => {
+                let entries = self.collection_elements(&map)?;
+                if entries.is_empty() {
+                    return Ok(Value::Int(0));
+                }
+                if entries.len() > 2 {
+                    return self.count_and_taint_collection(r, &map);
+                }
+                (false, false, false)
+            }
+            _ => {
+                return self.count_and_taint_collection(r, &map);
+            }
+        };
+
+        let snapshot: Vec<(Value, Value)> = self
+            .collection_elements(&map)?
+            .chunks(2)
+            .filter_map(|pair| Some((pair.first()?.clone(), pair.get(1)?.clone())))
+            .collect();
+        if snapshot.is_empty() {
+            return Ok(Value::Int(0));
+        }
+
+        let mut expected = self.mod_stamp(source_marker);
+        let mut generation = self.host.collection_generation(source_marker);
+        let mut removed = false;
+
+        for (index, (key, _)) in snapshot.iter().enumerate() {
+            if index > 0 {
+                if fail_fast {
+                    match self.mod_stamp(source_marker).verdict(expected) {
+                        ModVerdict::Same => {}
+                        ModVerdict::Changed => {
+                            self.refresh_map_views(source_marker);
+                            return Err(cme());
+                        }
+                        ModVerdict::Unknown => {
+                            return self.count_and_taint_collection(r, &map);
+                        }
+                    }
+                } else if self.host.collection_generation(source_marker) != generation {
+                    return self.count_and_taint_collection(r, &map);
+                }
+            }
+            let live_entries = self.collection_elements(&map)?;
+            let item_marker = collection_item_marker(key);
+            let live_val = live_entries
+                .chunks(2)
+                .find(|pair| collection_item_marker(&pair[0]) == item_marker)
+                .and_then(|pair| pair.get(1).cloned())
+                .unwrap_or(Value::Ref(None));
+            let element = match view_kind {
+                "keySet" => key.clone(),
+                "values" => live_val,
+                _ => self.host.mint_map_entry(
+                    Some(&map),
+                    key,
+                    &live_val,
+                    crate::runtime::host_map_entry::EntryMade::Node,
+                ),
+            };
+            let holds = match self.run_checked_callback(
+                PREDICATE_IFACE,
+                "test",
+                PREDICATE_DESC,
+                predicate,
+                &[element],
+            )? {
+                CallbackOutcome::Exact(answer) => matches!(answer, Value::Int(flag) if flag != 0),
+                CallbackOutcome::Counted => {
+                    return self.count_and_taint_collection(r, &map);
+                }
+            };
+            if !holds {
+                continue;
+            }
+            if fail_fast {
+                match self.mod_stamp(source_marker).verdict(expected) {
+                    ModVerdict::Same => {}
+                    ModVerdict::Changed => {
+                        self.refresh_map_views(source_marker);
+                        return Err(cme());
+                    }
+                    ModVerdict::Unknown => {
+                        return self.count_and_taint_collection(r, &map);
+                    }
+                }
+            } else if self.host.collection_generation(source_marker) != generation {
+                return self.count_and_taint_collection(r, &map);
+            }
+            // Remove `key` from backing map and keep secondary structures in sync.
+            let mut live = self.collection_elements(&map)?;
+            if let Some(pos) = live
+                .chunks(2)
+                .position(|pair| collection_item_marker(&pair[0]) == item_marker)
+            {
+                self.host
+                    .entries_before_call(source_marker, "removeIf", &[]);
+                live.drain(pos * 2..pos * 2 + 2);
+                self.host.replace_mutable_collection(&map, live);
+                if is_hash && let Some(mut table) = self.host.take_hash_table(source_marker) {
+                    table.remove(&item_marker);
+                    table.synced = None;
+                    table.positions = None;
+                    self.host.store_hash_table(source_marker, table);
+                }
+                if is_tree {
+                    let _ = self.host.take_red_black_tree(source_marker);
+                }
+                self.bump_mod_count(source_marker, false);
+                self.host.entries_after_call(source_marker);
+                expected = self.mod_stamp(source_marker);
+                generation = self.host.collection_generation(source_marker);
+                self.refresh_map_views(source_marker);
+                removed = true;
+            }
+        }
+        self.refresh_map_views(source_marker);
+        Ok(Value::Int(i32::from(removed)))
     }
 }

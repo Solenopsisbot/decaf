@@ -120,12 +120,37 @@ impl<H: Host> Runtime<'_, H> {
             }
             ("removeIf", "(Ljava/util/function/Predicate;)Z") if !map => {
                 let callback = args.first().cloned().unwrap_or(Value::Ref(None));
+                if self.host.is_set_from_map(receiver) {
+                    return self
+                        .set_from_map_remove_if_runtime(r, receiver, &callback)
+                        .map(Some);
+                }
+                if callback == Value::Ref(None) {
+                    return Err(NativeError::UncaughtException {
+                        class: "java/lang/NullPointerException".into(),
+                        message: None,
+                        frame: None,
+                    });
+                }
                 let mut kept = Vec::new();
                 let mut removed = false;
                 for value in owned_values(&values)? {
-                    let keep = !self.predicate_holds(&callback, &value)?;
-                    removed |= !keep;
-                    if keep {
+                    let holds = match self.run_checked_callback(
+                        TEST.0,
+                        TEST.1,
+                        TEST.2,
+                        &callback,
+                        std::slice::from_ref(&value),
+                    )? {
+                        crate::map_compute::CallbackOutcome::Exact(answer) => {
+                            matches!(answer, Value::Int(flag) if flag != 0)
+                        }
+                        crate::map_compute::CallbackOutcome::Counted => {
+                            return self.count_and_taint_collection(r, receiver).map(Some);
+                        }
+                    };
+                    removed |= holds;
+                    if !holds {
                         kept.push(value);
                     }
                 }

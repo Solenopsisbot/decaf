@@ -5382,8 +5382,11 @@ impl StdHost {
         // table of its own (`hash_collections.rs`).
         if let Some(marker) = expect_ref(&made) {
             let marker = marker.clone();
-            if self.is_unmodifiable_collection(&source) {
+            if self.unmodifiable_collections.contains_key(&source) {
                 self.mark_unmodifiable_collection(&marker);
+                if self.empty_collections.contains(&source) {
+                    self.empty_collections.insert(marker.clone());
+                }
             }
             self.note_view_copy(&marker, &source);
             self.note_view_kind(&marker, view);
@@ -13523,28 +13526,11 @@ impl Host for StdHost {
                 && r.descriptor == "(Ljava/util/function/Predicate;)Z"
                 && !is_map_owner(&r.owner)
             {
-                let predicate = Self::argument(r, args, 0)?.clone();
-                let values = host_collection_values(self, receiver)?;
-                let mut kept = Vec::with_capacity(values.len());
-                let mut removed = false;
-                for value in values {
-                    let result = self.invoke_instance(
-                        &MethodRef {
-                            owner: "java/util/function/Predicate".into(),
-                            name: "test".into(),
-                            descriptor: "(Ljava/lang/Object;)Z".into(),
-                        },
-                        &predicate,
-                        std::slice::from_ref(&value),
-                    )?;
-                    if matches!(result, Value::Int(flag) if flag != 0) {
-                        removed = true;
-                    } else {
-                        kept.push(value);
-                    }
-                }
-                self.mutable_collections.insert(marker.to_owned(), kept);
-                return Ok(Value::Int(removed as i32));
+                // The runtime runs jar/lambda predicates (`collection_callback.rs`,
+                // `hash_collections.rs`, `tree_map.rs`, `iteration_guard.rs`).
+                // Reaching the host directly means the predicate cannot be run:
+                // count without mutating from a placeholder (#598).
+                return self.unknown_host_call(r);
             }
             if r.name == "forEach"
                 && r.descriptor == "(Ljava/util/function/Consumer;)V"
@@ -13984,6 +13970,13 @@ impl Host for StdHost {
                 ) if is_map_owner(owner) => {
                     let key = Self::argument(r, args, 0)?.clone();
                     let function = Self::argument(r, args, 1)?;
+                    if *function == Value::Ref(None) {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/lang/NullPointerException".into(),
+                            message: None,
+                            frame: None,
+                        });
+                    }
                     let values = self
                         .mutable_collections
                         .entry(marker.to_owned())
@@ -13993,30 +13986,15 @@ impl Host for StdHost {
                         .0
                         .iter()
                         .position(|pair| pair[0] == key)
+                        && values[index * 2 + 1] != Value::Ref(None)
                     {
                         return Ok(values[index * 2 + 1].clone());
                     }
-                    // A callback the host cannot run: counted, never a value
-                    // made up for it (the runtime runs it first, `map_compute.rs`).
-                    if crate::runtime::callback_marker::callback_text(function).is_some() {
-                        return self.unknown_host_call(r);
-                    }
-                    let values = self
-                        .mutable_collections
-                        .entry(marker.to_owned())
-                        .or_default();
-                    let computed = match function {
-                        Value::Ref(None) => Value::Ref(None),
-                        other => Value::Ref(Some(format!(
-                            "computed/{}/{}",
-                            value_marker(&key),
-                            value_marker(other)
-                        ))),
-                    };
-                    if !matches!(computed, Value::Ref(None)) {
-                        values.extend([key, computed.clone()]);
-                    }
-                    return Ok(computed);
+                    // The runtime runs jar/lambda functions (`hash_bulk.rs`,
+                    // `tree_map.rs`, `immutable_collections.rs`, `map_compute.rs`).
+                    // The host cannot run an arbitrary `Function`, so count
+                    // without inventing or storing a placeholder (#598).
+                    return self.unknown_host_call(r);
                 }
                 (
                     owner,
@@ -14024,7 +14002,14 @@ impl Host for StdHost {
                     "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
                 ) if is_map_owner(owner) => {
                     let key = Self::argument(r, args, 0)?.clone();
-                    let function = Self::argument(r, args, 1)?.clone();
+                    let function = Self::argument(r, args, 1)?;
+                    if *function == Value::Ref(None) {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/lang/NullPointerException".into(),
+                            message: None,
+                            frame: None,
+                        });
+                    }
                     let current = self.mutable_collections.get(marker).and_then(|values| {
                         values
                             .as_chunks::<2>()
@@ -14033,36 +14018,11 @@ impl Host for StdHost {
                             .find(|pair| pair[0] == key)
                             .map(|pair| pair[1].clone())
                     });
-                    let Some(current) = current else {
+                    if current.is_none() || current == Some(Value::Ref(None)) {
                         return Ok(Value::Ref(None));
-                    };
-                    let computed = self.invoke_instance(
-                        &MethodRef {
-                            owner: "java/util/function/BiFunction".into(),
-                            name: "apply".into(),
-                            descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
-                                .into(),
-                        },
-                        &function,
-                        &[key.clone(), current],
-                    )?;
-                    let values = self
-                        .mutable_collections
-                        .entry(marker.to_owned())
-                        .or_default();
-                    if let Some(index) = values
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .position(|pair| pair[0] == key)
-                    {
-                        if matches!(computed, Value::Ref(None)) {
-                            values.drain(index * 2..index * 2 + 2);
-                            return Ok(Value::Ref(None));
-                        }
-                        values[index * 2 + 1] = computed.clone();
                     }
-                    return Ok(computed);
+                    // Never act on a counted `BiFunction#apply` null placeholder (#598).
+                    return self.unknown_host_call(r);
                 }
                 (owner, "forEach", "(Ljava/util/function/BiConsumer;)V") if is_map_owner(owner) => {
                     let callback = Self::argument(r, args, 0)?.clone();
@@ -14095,7 +14055,14 @@ impl Host for StdHost {
                 ) if is_map_owner(owner) => {
                     let key = Self::argument(r, args, 0)?.clone();
                     let incoming = Self::argument(r, args, 1)?.clone();
-                    let function = Self::argument(r, args, 2)?.clone();
+                    let function = Self::argument(r, args, 2)?;
+                    if *function == Value::Ref(None) || incoming == Value::Ref(None) {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/lang/NullPointerException".into(),
+                            message: None,
+                            frame: None,
+                        });
+                    }
                     let values = self
                         .mutable_collections
                         .entry(marker.to_owned())
@@ -14106,28 +14073,12 @@ impl Host for StdHost {
                         .iter()
                         .position(|pair| pair[0] == key)
                     {
-                        let current = values[index * 2 + 1].clone();
-                        let merged = self.invoke_instance(
-                            &MethodRef {
-                                owner: "java/util/function/BiFunction".into(),
-                                name: "apply".into(),
-                                descriptor:
-                                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
-                                        .into(),
-                            },
-                            &function,
-                            &[current, incoming],
-                        )?;
-                        let values = self
-                            .mutable_collections
-                            .entry(marker.to_owned())
-                            .or_default();
-                        if matches!(merged, Value::Ref(None)) {
-                            values.drain(index * 2..index * 2 + 2);
-                            return Ok(Value::Ref(None));
+                        if values[index * 2 + 1] == Value::Ref(None) {
+                            values[index * 2 + 1] = incoming.clone();
+                            return Ok(incoming);
                         }
-                        values[index * 2 + 1] = merged.clone();
-                        return Ok(merged);
+                        // Never act on a counted `BiFunction#apply` null placeholder (#598).
+                        return self.unknown_host_call(r);
                     }
                     values.extend([key, incoming.clone()]);
                     return Ok(incoming);
@@ -14197,40 +14148,23 @@ impl Host for StdHost {
                 (owner, "replaceAll", "(Ljava/util/function/BiFunction;)V")
                     if is_map_owner(owner) =>
                 {
-                    let callback = Self::argument(r, args, 0)?.clone();
-                    let entries = self
-                        .mutable_collections
-                        .entry(marker.to_owned())
-                        .or_default()
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|pair| [pair[0].clone(), pair[1].clone()])
-                        .collect::<Vec<_>>();
-                    let mut replacements = Vec::with_capacity(entries.len());
-                    for [key, value] in entries {
-                        replacements.push(
-                            self.invoke_instance(
-                                &MethodRef {
-                                    owner: "java/util/function/BiFunction".into(),
-                                    name: "apply".into(),
-                                    descriptor:
-                                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
-                                            .into(),
-                                },
-                                &callback,
-                                &[key, value],
-                            )?,
-                        );
+                    let callback = Self::argument(r, args, 0)?;
+                    if *callback == Value::Ref(None) {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/lang/NullPointerException".into(),
+                            message: None,
+                            frame: None,
+                        });
                     }
-                    let values = self
+                    if self
                         .mutable_collections
-                        .entry(marker.to_owned())
-                        .or_default();
-                    for (index, value) in replacements.into_iter().enumerate() {
-                        values[index * 2 + 1] = value;
+                        .get(marker)
+                        .is_none_or(Vec::is_empty)
+                    {
+                        return Ok(Value::Void);
                     }
-                    return Ok(Value::Void);
+                    // Never overwrite map values with a counted `BiFunction#apply` placeholder (#598).
+                    return self.unknown_host_call(r);
                 }
                 // `EnumMap.put` is declared `(Enum, Object)`; it is the same put.
                 (owner, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
@@ -30502,6 +30436,14 @@ impl<H: Host> Runtime<'_, H> {
             };
             let (receiver, mut rest) = (receiver.clone(), rest.to_vec());
             method_ref_null_check(&callback.target.descriptor, Some(&receiver), &rest)?;
+            if let Some(value) = self.count_if_uncertain_identity_operand(
+                &callback.target,
+                0xb9,
+                Some(&receiver),
+                &rest,
+            )? {
+                return Ok(Some(value));
+            }
             // A bound reference to a functional interface's method on a
             // callback (`Supplier n = it::next; n::get`, any depth): the
             // receiver's own body, exactly what the direct call `n.get()`
@@ -36155,6 +36097,7 @@ impl<H: Host> Runtime<'_, H> {
                 r.descriptor.as_str(),
                 "(Ljava/io/Reader;)V" | "(Ljava/io/InputStream;)V"
             )
+            || receiver.is_some_and(|v| self.uncertain_identity_root(v, r).is_some())
         {
             return Ok(None);
         }
@@ -37385,7 +37328,11 @@ impl<H: Host> Runtime<'_, H> {
         // its own models) goes to the host's printer without a copy of its elements made here.
         let mut runtime_prints = |element: &Value| {
             self.jar_object_class(element).is_some()
-                || matches!(element, Value::Host(handle) if handle.kind() == HostKind::Collection)
+                || matches!(
+                    element,
+                    Value::Host(handle)
+                        if matches!(handle.kind(), HostKind::Collection | HostKind::MapEntry)
+                )
         };
         if self.host.collection_any(receiver, &mut runtime_prints) != Some(true) {
             return Ok(None);
@@ -52408,6 +52355,7 @@ mandatory = true
                 .unwrap(),
             Value::Ref(Some("merged-value".into()))
         );
+        let unknown_before_merge = host.unknown_host_call_count();
         assert_eq!(
             host.invoke_instance(
                 &merge,
@@ -52419,14 +52367,15 @@ mandatory = true
                 ],
             )
             .unwrap(),
-            // The remapping function the host cannot run is counted (#156
-            // P15a); its neutral `null` removes the entry, as Java's would.
+            // The remapping function the host cannot run is counted (#598);
+            // it must NOT remove the entry from its neutral `null` placeholder.
             Value::Ref(None)
         );
+        assert!(host.unknown_host_call_count() > unknown_before_merge);
         assert_eq!(
             host.invoke_instance(&map_get, &map, &[Value::Ref(Some("merged-key".into()))],)
                 .unwrap(),
-            Value::Ref(None)
+            Value::Ref(Some("merged-value".into()))
         );
         let put_if_absent = MethodRef {
             owner: "java/util/Map".into(),
@@ -52479,6 +52428,7 @@ mandatory = true
             name: "replaceAll".into(),
             descriptor: "(Ljava/util/function/BiFunction;)V".into(),
         };
+        let unknown_before_replace = host.unknown_host_call_count();
         assert_eq!(
             host.invoke_instance(
                 &replace_all,
@@ -52488,17 +52438,13 @@ mandatory = true
             .unwrap(),
             Value::Void
         );
-        // Each value is the function's, which the host cannot run: `apply` is
-        // counted and its neutral `null` stored (#156 P15a).
+        // The host cannot run the function: `replaceAll` is counted and does
+        // NOT overwrite entries with a neutral `null` placeholder (#598).
+        assert!(host.unknown_host_call_count() > unknown_before_replace);
         assert_eq!(
             host.invoke_instance(&map_get, &map, &[Value::Ref(Some("key".into()))])
                 .unwrap(),
-            Value::Ref(None)
-        );
-        assert!(
-            host.calls().iter().any(|call| {
-                call.owner == "java/util/function/BiFunction" && call.name == "apply"
-            })
+            Value::Ref(Some("updated".into()))
         );
         let remove_if = MethodRef {
             owner: "java/util/Map".into(),
@@ -52515,8 +52461,7 @@ mandatory = true
                 ],
             )
             .unwrap(),
-            // `replaceAll`'s counted function left `null` there.
-            Value::Int(0)
+            Value::Int(1)
         );
     }
 
