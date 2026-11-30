@@ -246,10 +246,15 @@ fn adversarial_identity_review() {
             }
             if method == "replaceAllValueOut" {
                 let calls = host.unknown_host_calls();
+                // Single-entry `IdentityHashMap.replaceAll` now runs the lambda
+                // and drops the replaced value's identity token (#598), so the
+                // subsequent `remove(k, old)` must count rather than match by
+                // string equality (matching `computeValueOverwriteOut` and
+                // `entrySetValueOpaqueOut`).
                 assert!(
                     calls.iter().any(|(call, _)| call
-                        == "java/util/IdentityHashMap#replaceAll(Ljava/util/function/BiFunction;)V"),
-                    "replaceAllValueOut must count IdentityHashMap#replaceAll: {calls:?}"
+                        == "java/util/IdentityHashMap#remove(Ljava/lang/Object;Ljava/lang/Object;)Z"),
+                    "replaceAllValueOut must count IdentityHashMap#remove(k, v): {calls:?}"
                 );
             }
             if matches!(

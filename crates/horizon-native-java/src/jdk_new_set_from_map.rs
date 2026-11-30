@@ -65,56 +65,21 @@ impl StdHost {
         &mut self,
         r: &MethodRef,
         receiver: &Value,
-        args: &[Value],
+        _args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
         if r.name != "removeIf" || r.descriptor != "(Ljava/util/function/Predicate;)Z" {
             return None;
         }
-        let marker = crate::jar_object::object_key(receiver)?.to_owned();
-        let map = self.set_from_map_views.get(&marker)?.clone();
-        let predicate = args.first()?.clone();
-        let keys: Vec<Value> = self
-            .mutable_collections
-            .get(&map)?
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| pair[0].clone())
-            .collect();
-        let mut removed = Vec::new();
-        for key in keys {
-            let result = match self.invoke_instance(
-                &MethodRef {
-                    owner: "java/util/function/Predicate".into(),
-                    name: "test".into(),
-                    descriptor: "(Ljava/lang/Object;)Z".into(),
-                },
-                &predicate,
-                std::slice::from_ref(&key),
-            ) {
-                Ok(value) => value,
-                Err(error) => return Some(Err(error)),
-            };
-            if matches!(
-                result,
-                Value::Int(flag) if flag != 0
-            ) || matches!(result, Value::Boxed(Boxed::Boolean(true)))
-            {
-                removed.push(key);
+        // `Runtime::set_from_map_remove_if_runtime` runs jar/lambda predicates.
+        // Reaching the host directly means the predicate cannot be run: count
+        // and taint the set and backing map without mutating from a placeholder (#598).
+        if let Some(marker) = crate::jar_object::object_key(receiver).map(str::to_owned) {
+            self.mark_host_collection_uncertain(&marker);
+            if let Some(map) = self.set_from_map_views.get(&marker).cloned() {
+                self.mark_host_collection_uncertain(&map);
             }
         }
-        let values = self.mutable_collections.get_mut(&map)?;
-        let mut changed = false;
-        let mut kept = Vec::with_capacity(values.len());
-        for pair in values.as_chunks::<2>().0 {
-            let keep = !removed.iter().any(|key| pair[0] == *key);
-            changed |= !keep;
-            if keep {
-                kept.extend(pair.iter().cloned());
-            }
-        }
-        *values = kept;
-        Some(Ok(Value::Int(changed as i32)))
+        Some(self.unknown_host_call(r))
     }
 
     pub(crate) fn set_from_map_retain_all(

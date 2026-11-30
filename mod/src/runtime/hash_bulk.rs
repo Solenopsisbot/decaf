@@ -256,7 +256,7 @@ impl<H: Host> Runtime<'_, H> {
         };
         if found == Lookup::Unknown {
             self.host.store_hash_table(marker, table);
-            return self.count_and_continue(r);
+            return self.count_and_taint_collection(r, receiver).map(Some);
         }
         let stored = match &found {
             Lookup::Found(stored) => Some(stored.clone()),
@@ -292,12 +292,30 @@ impl<H: Host> Runtime<'_, H> {
                 // `int mc = modCount;`, then `if (mc != modCount) throw`.
                 let mc = self.mod_stamp(marker);
                 self.host.store_hash_table(marker, table);
-                let value = self.apply_callback(function, &call)?;
+                let (iface, desc) = if name == "computeIfAbsent" {
+                    (
+                        "java/util/function/Function",
+                        "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    )
+                } else {
+                    (
+                        "java/util/function/BiFunction",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    )
+                };
+                let value =
+                    match self.run_checked_callback(iface, "apply", desc, function, &call)? {
+                        crate::runtime::map_compute::CallbackOutcome::Exact(value) => value,
+                        crate::runtime::map_compute::CallbackOutcome::Counted => {
+                            return self.count_and_taint_collection(r, receiver).map(Some);
+                        }
+                    };
                 self.resync_hash_table(receiver)?;
                 table = self.take_table(marker, kind);
                 let verdict = self.mod_stamp(marker).verdict(mc);
                 if verdict == mod_count::ModVerdict::Unknown {
-                    self.host.unknown_operand_call(r)?;
+                    self.host.store_hash_table(marker, table);
+                    return self.count_and_taint_collection(r, receiver).map(Some);
                 }
                 if verdict == mod_count::ModVerdict::Changed || table.version != version {
                     self.host.store_hash_table(marker, table);
@@ -358,7 +376,18 @@ impl<H: Host> Runtime<'_, H> {
                 continue;
             }
             let value = Self::stored_value(&entries, &key);
-            let replaced = self.apply_callback(function, &[key.clone(), value])?;
+            let replaced = match self.run_checked_callback(
+                "java/util/function/BiFunction",
+                "apply",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                function,
+                &[key.clone(), value],
+            )? {
+                crate::runtime::map_compute::CallbackOutcome::Exact(v) => v,
+                crate::runtime::map_compute::CallbackOutcome::Counted => {
+                    return self.count_and_taint_collection(r, receiver);
+                }
+            };
             self.set_stored_value(receiver, &key, replaced)?;
         }
         match self.mod_stamp(marker).verdict(mc) {
@@ -375,37 +404,6 @@ impl<H: Host> Runtime<'_, H> {
                 Ok(Value::Void)
             }
         }
-    }
-
-    /// `replaceAll` with a function on a host map this runtime does not
-    /// model (the host's answer skips a jar function): counted.
-    pub(crate) fn other_map_replace_all(
-        &self,
-        r: &MethodRef,
-        opcode: u8,
-        receiver: Option<&Value>,
-    ) -> bool {
-        r.name == "replaceAll"
-            && r.descriptor == "(Ljava/util/function/BiFunction;)V"
-            && matches!(opcode, 0xb6 | 0xb9)
-            && receiver.is_some_and(|receiver| {
-                self.host_collection_kind(receiver) == Some(object_methods::CollectionKind::Map)
-                    && self
-                        .host_collection_class(receiver)
-                        // `tree_map.rs` runs `TreeMap.replaceAll`;
-                        // `java_immutable.rs` the unmodifiable maps that own
-                        // their entries (`Map.of`'s, `Collections.emptyMap()`,
-                        // `singletonMap`).
-                        .is_some_and(|class| {
-                            !class.starts_with("java/util/ImmutableCollections")
-                                && !matches!(
-                                    class.as_str(),
-                                    "java/util/TreeMap"
-                                        | "java/util/Collections$EmptyMap"
-                                        | "java/util/Collections$SingletonMap"
-                                )
-                        })
-            })
     }
 
     /// The end of a compute: store `value` under the found key, remove it
@@ -443,6 +441,7 @@ impl<H: Host> Runtime<'_, H> {
                     }
                     return Ok(());
                 }
+                Some(_) if name == "computeIfAbsent" => return Ok(()),
                 Some(_) => {
                     let hash = if name == "computeIfPresent" {
                         self.java_hash(key)?
@@ -496,6 +495,7 @@ impl<H: Host> Runtime<'_, H> {
             Some(stored) if *value != Value::Ref(None) => {
                 self.set_stored_value(receiver, &stored, value.clone())?;
             }
+            Some(_) if name == "computeIfAbsent" => {}
             Some(_) => {
                 // `removeNode(hash, key, ...)` searches the bin again;
                 // `computeIfPresent` first computes `hash(key)` once more.

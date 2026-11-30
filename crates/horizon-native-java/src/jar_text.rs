@@ -83,7 +83,7 @@ impl<H: Host> Runtime<'_, H> {
     ) -> Result<Option<String>, NativeError> {
         if self.is_counted_string(value)
             || self
-                .uncertain_identity_root(value, &object_to_string())
+                .uncertain_reachable(value, &object_to_string())
                 .is_some()
         {
             return Ok(None);
@@ -225,7 +225,7 @@ impl<H: Host> Runtime<'_, H> {
         method: &str,
     ) -> Result<Option<Value>, NativeError> {
         if self
-            .uncertain_identity_root(value, &object_to_string())
+            .uncertain_reachable(value, &object_to_string())
             .is_some()
         {
             return self
@@ -321,7 +321,7 @@ impl<H: Host> Runtime<'_, H> {
         method: &str,
     ) -> Result<String, NativeError> {
         if self
-            .uncertain_identity_root(value, &object_to_string())
+            .uncertain_reachable(value, &object_to_string())
             .is_some()
         {
             self.host.unknown_operand_call(&object_to_string())?;
@@ -472,7 +472,7 @@ impl<H: Host> Runtime<'_, H> {
         }
         if self.is_counted_string(value)
             || self
-                .uncertain_identity_root(value, &object_to_string())
+                .uncertain_reachable(value, &object_to_string())
                 .is_some()
         {
             return self.counted_unknown(r).map(Some);

@@ -1,0 +1,9 @@
+hashBiMapComputeAndMerge=11,null,5,7,10|1|10|b|{b=10}
+hashBiMapComputeInnerCounted=99|1|99|null|{a=99}
+hashBiMapReplaceAllCounted=2|11|a
+hashBiMapViewRemoveIfCounted=true|1|null|null
+immutableMapRefuses=UOE,UOE,UOE,UOE,UOE,UOE|1|1|{a=1}|[a=1]
+mapsNewConcurrentMapCompute=11,null,5,7,10|1|10|{a=10}|[a=10]
+mapsNewConcurrentMapInnerCounted=99|1|99|{a=99}|[a=99]
+hashBiMapNullArgsAndDuplicateValue=NullPointerException:null|NullPointerException:null|NullPointerException:null|NullPointerException:null|NullPointerException:null|NullPointerException:null|NullPointerException:null|NullPointerException:null|IllegalArgumentException:value already present: 1|UnsupportedOperationException:null|2|2
+hashBiMapInverseOrderAndDuplicateKey={b=2, ax=1}|{2=b, 1=ax}|b||{b=2, ax=1}|b||{b=2, aq=1}||{b=2, ax=1}||IllegalArgumentException:key already present: b||{b=1}|{1=b}
