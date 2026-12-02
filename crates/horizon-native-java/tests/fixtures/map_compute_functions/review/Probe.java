@@ -80,7 +80,8 @@ public class Probe {
         Integer r = m.computeIfAbsent("b", k -> null); return r + " " + m + " " + m.containsKey("b");
     }
     public static String enumMapComputeNullKey() {
-        Map<Thread.State, Integer> m = new EnumMap<>(Thread.State.class);
+        // A captured universe lets this row reach the null-key operation.
+        Map<java.util.concurrent.TimeUnit, Integer> m = new EnumMap<>(java.util.concurrent.TimeUnit.class);
         try { m.compute(null, (k, v) -> 1); return "no throw"; } catch (Exception e) { return ex(e); }
     }
     public static String hashtableComputeIfAbsentNullKey() {

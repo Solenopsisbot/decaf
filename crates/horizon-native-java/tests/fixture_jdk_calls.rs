@@ -66,12 +66,28 @@ fn unknown_jdk_enum_classes_are_counted() {
         .unwrap();
     let guava_link = horizon_native_java::NativeJar::from_path(&guava).unwrap();
     host.link_jar("guava", &guava_link).unwrap();
-    assert_eq!(fixture.text_on(&mut host, "enumOutsideClasses"), "[]|[]");
-    assert_eq!(
-        host.unknown_host_calls(),
-        vec![(
-            "java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;".into(),
-            2,
-        )]
-    );
+    // Neither a counted factory's placeholder nor its text is an exact Java answer.
+    fixture
+        .jar
+        .invoke_method_with_args(
+            "demo/Probe",
+            "enumOutsideClasses",
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        )
+        .unwrap();
+    let calls = host.unknown_host_calls();
+    for expected in [
+        "java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+        "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
+    ] {
+        assert!(
+            calls
+                .iter()
+                .any(|(call, count)| call == expected && *count >= 2),
+            "{expected}: {calls:?}"
+        );
+    }
 }

@@ -86,6 +86,23 @@ const STACK_WALKER_OPTIONS: [&str; 4] = [
     "SHOW_HIDDEN_FRAMES",
 ];
 
+/// Complete captured JDK enum universes, in declaration order. Other constant
+/// families in this module are not necessarily enums or complete ordered lists.
+pub(crate) fn enum_values(class: &str) -> Option<Vec<Value>> {
+    match class {
+        "java/util/concurrent/TimeUnit" => {
+            Some(TIME_UNITS.iter().map(|name| time_unit(name)).collect())
+        }
+        "java/lang/StackWalker$Option" => Some(
+            STACK_WALKER_OPTIONS
+                .iter()
+                .map(|name| stack_walker_option(name))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 /// The `StackWalker.Option` enum constant `name`.
 pub(crate) fn stack_walker_option(name: &str) -> Value {
     Value::Host(HostRef::new(HostKind::StackWalkerOption, name))

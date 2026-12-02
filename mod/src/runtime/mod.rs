@@ -77,6 +77,7 @@ mod dfu_pair;
 mod dfu_pair_ops;
 mod entity_registration;
 mod entrypoint_role;
+mod enum_collections;
 mod enum_value_of;
 pub mod events;
 mod executors;

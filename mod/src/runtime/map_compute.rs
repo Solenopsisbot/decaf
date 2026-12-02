@@ -191,6 +191,16 @@ impl<H: Host> Runtime<'_, H> {
     /// Resolve a known enum constant's ordinal (either host-modelled or
     /// declared in a jar enum class).
     pub(crate) fn known_enum_ordinal(&mut self, value: &Value) -> Option<i32> {
+        if let Value::Host(handle) = value
+            && let Some(values) = handle
+                .class()
+                .and_then(crate::runtime::host_jdk_constant::enum_values)
+        {
+            return values
+                .iter()
+                .position(|constant| constant == value)
+                .map(|index| index as i32);
+        }
         self.enum_ordinal_of(value).or_else(|| {
             expect_ref(value)
                 .cloned()
