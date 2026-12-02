@@ -2012,6 +2012,21 @@ enum AnchorOutcome {
     Replace(Value),
 }
 
+struct PendingJarInvoke {
+    method: MethodRef,
+    receiver: Option<Value>,
+    args: Vec<Value>,
+    taint_receiver: Option<Value>,
+    unknown_before: usize,
+}
+
+/// The result of an outlined bytecode operation.
+enum InvokeFrameStep {
+    Continue,
+    Next,
+    InvokeJar(PendingJarInvoke),
+}
+
 /// Bounded anchor table for one woven method.
 ///
 /// The interpreter consults it before a field access, a `new`, a bounded jump
@@ -39559,6 +39574,1399 @@ impl<H: Host> Runtime<'_, H> {
         Some(Value::Void)
     }
 
+    /// Run a jar body after the large dispatch helper has returned. Keeping
+    /// the recursive call in this small helper prevents that dispatcher's
+    /// temporary slots from being retained by every nested jar frame.
+    #[inline(never)]
+    fn invoke_pending_jar(&mut self, pending: PendingJarInvoke) -> Result<Value, NativeError> {
+        let PendingJarInvoke {
+            method,
+            receiver,
+            args,
+            taint_receiver,
+            unknown_before,
+        } = pending;
+        let value = self.invoke(
+            &method.owner,
+            &method.name,
+            &method.descriptor,
+            receiver,
+            &args,
+        )?;
+        if self.host.counted_unknown_calls() > unknown_before {
+            self.post_dispatch_counted_taint(&method, true, taint_receiver.as_ref(), &args);
+        }
+        Ok(self.materialize_host_value(value))
+    }
+
+    /// Execute an `invoke*` bytecode instruction out of line. The call dispatch
+    /// contains many independent value temporaries, and keeping them in the
+    /// instruction loop makes every recursive jar frame reserve their slots.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_method_instruction(
+        &mut self,
+        op: u8,
+        file: &ClassFile,
+        class: &str,
+        method: &str,
+        desc: &str,
+        target: &Method,
+        code: &[u8],
+        frame_id: u64,
+        at: usize,
+        stack: &mut Vec<Value>,
+        locals: &mut [Value],
+        pc: usize,
+        frame_modified_identity: bool,
+    ) -> Result<(InvokeFrameStep, usize, bool), NativeError> {
+        let mut pc = pc;
+        let mut frame_modified_identity = frame_modified_identity;
+        macro_rules! invoke_or_catch {
+            ($at:expr, $call:expr) => {
+                match $call {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let (handler, value) =
+                            self.deliver_throw(error, file, class, method, desc, $at)?;
+                        stack.clear();
+                        stack.push(value);
+                        pc = handler;
+                        return Ok((InvokeFrameStep::Continue, pc, frame_modified_identity));
+                    }
+                }
+            };
+        }
+        // A call may read an array an `Arrays.asList` view was
+        // written through (`array_views.rs`).
+        self.pull_array_views();
+        let i = read_u16(code, &mut pc)?;
+        if op == 0xb9 {
+            // `invokeinterface` carries an argument-count byte and
+            // a required zero byte after its constant-pool index.
+            let _count = *code.get(pc).ok_or(NativeError::Truncated)?;
+            pc += 1;
+            let zero = *code.get(pc).ok_or(NativeError::Truncated)?;
+            pc += 1;
+            if zero != 0 {
+                return Err(NativeError::InvalidClass(
+                    "invokeinterface trailing byte is not zero",
+                ));
+            }
+        }
+        let raw_r = file.method_ref_cached(i)?;
+        // Mixin's rewrite of a merged method's static `@Shadow` call.
+        let r: std::borrow::Cow<'_, MethodRef> = if op == 0xb8
+            && let Some(rewritten) = self.rewritten_static_shadow_call(class, raw_r)
+        {
+            std::borrow::Cow::Owned(rewritten)
+        } else {
+            std::borrow::Cow::Borrowed(raw_r)
+        };
+        let n = arg_count(&r.descriptor);
+        let mut args = if n == 0 {
+            Vec::new()
+        } else if stack.len() >= n {
+            stack.split_off(stack.len() - n)
+        } else {
+            let mut a = (0..n)
+                .map(|_| pop(stack, class, method, at))
+                .collect::<Result<Vec<_>, _>>()?;
+            a.reverse();
+            a
+        };
+        let receiver = if op == 0xb8 {
+            None
+        } else {
+            Some(pop(stack, class, method, at)?)
+        };
+        // `@ModifyArg` replaces one argument before the call runs;
+        // a redirect that replaces the whole call sees (and then
+        // discards) the modified value, deterministically.
+        let modified_args = if self.modify_hooks.is_some() {
+            self.dispatch_modify_arg(&r, &mut args, class, method, desc, at)?
+        } else {
+            Vec::new()
+        };
+        if !modified_args.is_empty()
+            && r.owner == "java/lang/String"
+            && r.name == "valueOf"
+            && r.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;"
+        {
+            frame_modified_identity = true;
+        }
+        if self.check_shape_probes
+            && (receiver.as_ref().is_some_and(is_shape_probe) || args.iter().any(is_shape_probe))
+            && !self.is_allowed_shape_probe_invoke(op, &r, receiver.as_ref(), &args)
+        {
+            self.host.note_retained_shape_probe();
+            let value = invoke_or_catch!(at, self.host.unknown_operand_call(&r));
+            if value != Value::Void {
+                stack.push(value);
+            }
+            return Ok((InvokeFrameStep::Continue, pc, frame_modified_identity));
+        }
+        // A cancelled `new` left a null reference behind; its
+        // matching `<init>` is skipped so the construction has no
+        // side effect.  The LIFO check keeps a constructor
+        // argument's own `new`/`<init>` untouched.
+        if op == 0xb7
+            && r.name == "<init>"
+            && self
+                .pending_skipped_new
+                .last()
+                .is_some_and(|pending| pending == &r.owner)
+            && matches!(receiver, Some(Value::Ref(None)))
+        {
+            self.pending_skipped_new.pop();
+            return Ok((InvokeFrameStep::Continue, pc, frame_modified_identity));
+        }
+        if op == 0xb7
+            && r.name == "<init>"
+            && is_vanilla_block_class(&r.owner)
+            && self.class(&r.owner).is_none()
+            && let Some(receiver) = receiver.as_ref()
+        {
+            invoke_or_catch!(at, self.run_vanilla_block_constructor_hooks(receiver));
+        }
+        // A jar override's `super.createBlockStateDefinition(builder)` into vanilla:
+        // counted when that vanilla chain adds properties the runtime does not run;
+        // otherwise it reaches `Block`'s empty body and adds nothing, exactly.
+        if op == 0xb7
+            && r.name == "createBlockStateDefinition"
+            && is_vanilla_block_class(&r.owner)
+            && self.class(&r.owner).is_none()
+            && vanilla_block_state_definers::adds_properties(&r.owner)
+            && let Some(receiver) = receiver.as_ref()
+        {
+            self.host.block_state_definition_unknown(receiver, &r);
+        }
+        self.calls += 1;
+        // An anchor `@Redirect` replaces the call; otherwise an
+        // `@At("INVOKE")` callback runs just before it and a
+        // cancelled one replaces it with the invoked descriptor's
+        // default value.
+        let anchor_replacement = if self.anchor_hooks.is_some() {
+            match self.dispatch_invoke_anchor(&r, class, method, desc, at)? {
+                AnchorOutcome::Replace(value) => Some(value),
+                AnchorOutcome::Suppress => Some(Value::default_for(&r.descriptor)),
+                AnchorOutcome::Normal => None,
+            }
+        } else {
+            None
+        };
+        if anchor_replacement.is_some() && return_desc(&r.descriptor).starts_with(['L', '[']) {
+            frame_modified_identity = true;
+        }
+        // A synchronized view runs every call on the collection it
+        // wraps (`synchronized_views.rs`): the collection models
+        // below answer for that collection, in its own order. For
+        // `subList`, remember the wrapper's concrete class so the
+        // returned view keeps `Collections$Synchronized*List` while
+        // linking directly to the wrapped list.
+        let (receiver, sync_sub_list_tag) =
+            self.unwrap_synchronized_receiver(&r, op, receiver, &args);
+        // Compute argument identity provenance after `@ModifyArg`
+        // (and synchronized-view unwrapping) only for identity
+        // collections and their views. A modified argument or a
+        // frame whose reference locals were altered drops its
+        // static token so equal-content identity operations count.
+        let identity_args = self.collect_identity_args(
+            frame_modified_identity,
+            receiver.as_ref(),
+            &args,
+            &modified_args,
+            file,
+            class,
+            method,
+            desc,
+            target.is_static(),
+            code,
+            frame_id,
+            at,
+        );
+        // A call that may move a host collection's `modCount`
+        // (`mod_count.rs`), checked and noted around the dispatch.
+        let mod_token = if anchor_replacement.is_none() {
+            invoke_or_catch!(at, self.mod_count_before(&r, op, receiver.as_ref(), &args))
+        } else {
+            None
+        };
+        let mod_answer = mod_token.as_ref().and_then(|token| token.answer.clone());
+        // Whether the answer is a jar method body's own `areturn`
+        // (which may legitimately be `null`) rather than a host or
+        // model answer.
+        let mut jar_body = false;
+        // The call's answer: the first arm that matches, in order. Written as flat statements over
+        // `dispatched` rather than one `if … else if …` expression of ~90 arms, so Sunrise's
+        // mod-source scan (`sunrise-mod-surface`, 256 nesting levels) can read the native mod that
+        // vendors this file. `&&` short-circuits, so a later arm's condition runs only when no
+        // earlier arm matched, as in the chain.
+        // All counted calls, including library/JDK calls that do not
+        // pass through the jar-operand helper, converge below. Keep
+        // the operands until the result is known so structural
+        // multimap taint is applied exactly when the host counts.
+        let taint_receiver = receiver.clone();
+        let unknown_before = self.host.counted_unknown_calls();
+        let mut dispatched: Option<Value> = None;
+        // SetFromMap inherits AbstractSet.equals. Handle it at
+        // the runtime boundary so an argument whose class is a
+        // jar implementation of Set is checked through its own
+        // size/iterator methods before the host view shortcut.
+        if dispatched.is_none()
+            && r.name == "equals"
+            && let Some(value) = self.invoke_set_from_map_equals(&r, receiver.as_ref(), &args)
+        {
+            dispatched = Some(invoke_or_catch!(at, value));
+        }
+        if dispatched.is_none()
+            && let Some(value) = mod_answer
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = anchor_replacement
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.dispatch_counted_string_call(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        // `java.util.Base64` and the encoders and decoders it makes (`jdk_base64.rs`).
+        if dispatched.is_none()
+            && r.owner.starts_with("java/util/Base64")
+            && let Some(value) =
+                invoke_or_catch!(at, jdk_base64::invoke(self, &r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        // `StateDefinition.Builder.add(Property...)` inside a jar block's
+        // `createBlockStateDefinition`: each property is recorded for the block's
+        // declaration (or the duplicate counted), and `add` returns the builder.
+        if dispatched.is_none()
+            && r.owner == STATE_BUILDER_CLASS
+            && r.name == "add"
+            && let Some(builder) = receiver.as_ref()
+            && let Some(values) = args
+                .first()
+                .and_then(|value| self.owned_array(value).map(|v| v.into_owned()))
+        {
+            for property in values.iter() {
+                invoke_or_catch!(
+                    at,
+                    self.host.block_state_builder_add_checked(builder, property)
+                );
+            }
+            dispatched = Some(builder.clone());
+        }
+        if dispatched.is_none()
+            && self.invoke_hooks.is_some()
+            && let Some(value) = self.dispatch_invoke_hooks(&r, class, method, at)?
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && receiver == Some(Value::Ref(None))
+            && r.owner.starts_with("com/mojang/datafixers/Products$P")
+            && r.name == "apply"
+            && let Some(value) = dfu_codec::counted_app(self.host, &r)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none() && (receiver == Some(Value::Ref(None))) {
+            dispatched = Some({
+                // JVMS §6.5: an instance call on `null` throws before
+                // anything is dispatched. An `@Redirect` or a cancelling
+                // hook above replaced the call, so it never ran.
+                invoke_or_catch!(at, Err(null_checks::invoke_on_null(&r)))
+            });
+        }
+        if dispatched.is_none() {
+            self.note_string_intern(&r, receiver.as_ref());
+        }
+        if dispatched.is_none()
+            && let Some(value) = r
+                .owner
+                .starts_with("com/mojang/datafixers/Products$P")
+                .then(|| dfu_codec::invoke(self.host, &r, receiver.as_ref(), &args))
+                .flatten()
+        {
+            dispatched = Some({
+                // DFU's own product classes (`Products.P1.and`): never a jar's class, so
+                // they are answered before any jar body would be looked up.
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.name == "commonFields"
+            && args.first() == Some(&Value::Ref(None))
+            && (r.owner
+                == "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction"
+                || (self.jar_extends(
+                    &r.owner,
+                    "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction",
+                ) && self
+                    .jar_method_owner(&r.owner, &r.name, &r.descriptor)
+                    .is_none()))
+        {
+            dispatched = Some({
+                // The exception class is known, but invoke_on_null cannot recover
+                // vanilla's `because "i" is null` suffix. Count this call rather
+                // than presenting its shortened message as Java's answer.
+                invoke_or_catch!(at, self.host.unknown_operand_call(&r));
+                invoke_or_catch!(
+                    at,
+                    Err(null_checks::invoke_on_null(&MethodRef {
+                        owner: "com/mojang/serialization/codecs/RecordCodecBuilder$Instance".into(),
+                        name: "group".into(),
+                        descriptor:
+                            "(Lcom/mojang/datafixers/kinds/App;)Lcom/mojang/datafixers/Products$P1;"
+                                .into(),
+                    }))
+                )
+            });
+        }
+        if dispatched.is_none()
+            && r.name == "commonFields"
+            && r.owner.starts_with("net/minecraft/")
+            && r.owner
+                != "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction"
+            && let Some(value) = dfu_codec::counted_product(self.host, &r)
+        {
+            dispatched = Some({
+                // Other vanilla loot bases also return non-null Products.Pn. If their
+                // graph is outside the bounded model, count the call while preserving
+                // that Java invariant for the following `and`/`apply` chain.
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.name == "commonFields"
+            && let Some(value) = self.vanilla_loot_common_fields(&r, &args)
+        {
+            dispatched = Some({
+                // `LootItemConditionalFunction.commonFields`, which a subclass calls
+                // unqualified, so the call names the jar's own class: answered only
+                // when that class inherits it from the vanilla one (#410 review).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner.starts_with("com/mojang/datafixers/Products$P")
+            && let Some(value) = invoke_or_catch!(
+                at,
+                dfu_codec::runtime_instance_call(self, &r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && (r.owner == "java/lang/String"
+                && r.name == "format"
+                && (r.descriptor == "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"
+                    || r.descriptor
+                        == "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"))
+        {
+            dispatched = Some(invoke_or_catch!(
+                at,
+                format_java_string_call(self, &r, &args)
+            ));
+        }
+        if dispatched.is_none()
+            && let Some(set) = receiver.as_ref()
+            && self.host.is_chm_set(set)
+            && jdk_new_set_from_map::chm_set_ordered_read(&r.name, &r.descriptor)
+        {
+            dispatched = Some({
+                // A `ConcurrentHashMap`-backed set's iteration order is
+                // the JVM's hash table layout: every read exposing it,
+                // the default methods `forEach`/`toArray(IntFunction)`
+                // too, is counted before any collection model could
+                // answer it in some other order (#548 review).
+                invoke_or_catch!(at, self.host.unknown_operand_call(&r))
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/util/Properties"
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_properties_reader(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_unmodifiable_sublist(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.name == "sort"
+            && let Some(value) = self.invoke_singleton_sort(&r, receiver.as_ref(), &args)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_array_view(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // `Arrays.asList`'s view and its windows, before any
+                // model (`array_views.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/Class"
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_owned_class(&r, receiver.as_ref()))
+        {
+            dispatched = Some({
+                // A `Class` call on a name a family kind owns (`owned_class.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = self.invoke_sub_list_bulk_mutation(&r, receiver.as_ref())
+        {
+            dispatched = Some(invoke_or_catch!(at, value));
+        }
+        if dispatched.is_none()
+            && let Some(selected) =
+                invoke_or_catch!(at, self.jvm_dispatch_or_count(&r, op, receiver.as_ref()))
+        {
+            dispatched = Some(match selected {
+                // A selection an unreadable interface decides
+                // (`jvm_dispatch.rs`, #627): counted.
+                jvm_dispatch::Dispatched::Counted(value) => value,
+                // The receiver's own body, before any host model
+                // (`jvm_dispatch.rs`).
+                jvm_dispatch::Dispatched::Body(owner) => {
+                    return Ok((
+                        InvokeFrameStep::InvokeJar(PendingJarInvoke {
+                            method: MethodRef {
+                                owner,
+                                name: r.name.clone(),
+                                descriptor: r.descriptor.clone(),
+                            },
+                            receiver,
+                            args,
+                            taint_receiver,
+                            unknown_before,
+                        }),
+                        pc,
+                        frame_modified_identity,
+                    ));
+                }
+            });
+        }
+        if dispatched.is_none()
+            && let Some(receiver) = receiver.as_ref()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_screen_or_menu_method(&r, op, receiver, &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_jar_server_value(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // A jar's own `BlockPos`/`LevelResource`: the game's
+                // members on its fields (`jar_server_values.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_throwable_suppressed(&r, receiver.as_ref()))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_jar_throwable(&r, op, receiver.as_ref()))
+        {
+            dispatched = Some({
+                // A jar exception's inherited `Throwable` text members
+                // (`jar_throwables.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_throwable_metadata(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_jar_loader_copy(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // A jar's copy of a loader class its run's loader
+                // lacks (`class_precedence.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                client_surface::text::runtime_call(self, receiver.as_ref(), &r, &args).transpose()
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                dfu_pair_ops::runtime_call(self, &r, receiver.as_ref(), &args, stack, locals,)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = recipe_serializer::runtime_call(
+                self,
+                &r,
+                op,
+                receiver.as_ref(),
+                &args,
+                stack,
+                locals,
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                fabric_api_slice2::invoke_recipe_sync(self, &r, op, receiver.as_ref(), &args,)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                dfu_either::runtime_call(self, &r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_bigdecimal_instance(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner == "java/math/BigDecimal"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_bigdecimal_static(&r, &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && (r.name == "compareTo"
+                && object_methods::is_compare_to(&r.descriptor)
+                && !matches!(
+                    receiver.as_ref(),
+                    Some(Value::Host(handle))
+                        if jar_object::is_object_handle(handle)
+                            && !self.is_enum_object(receiver.as_ref().unwrap_or(&Value::Ref(None)))
+                ))
+        {
+            dispatched = Some({
+                let other = args.first().unwrap_or(&Value::Ref(None));
+                Value::Int(invoke_or_catch!(
+                    at,
+                    self.natural_order(receiver.as_ref().unwrap_or(&Value::Ref(None)), other)
+                ))
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                thread_local::call(self, &r, receiver.as_ref(), &args)
+                    .map_or(Ok(None), |value| value.map(Some))
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = self.invoke_empty_sub_list_mutation(&r, receiver.as_ref(), &args)
+        {
+            dispatched = Some(invoke_or_catch!(at, value));
+        }
+        // `SingletonList`/`CopiesList` inherit (or override with
+        // the same iterator semantics as) the collection bulk
+        // mutators.  Their iterator's `remove` throws UOE only
+        // after a matching element is found; an absent match
+        // returns false without touching the immutable list.
+        // Keep this decision ahead of both the immutable model's
+        // intentional fallthrough and the mutable collection arm.
+        if dispatched.is_none()
+            && let Some(receiver) = receiver.as_ref()
+            && let Some(value) = self.invoke_immutable_bulk_mutator(&r, receiver, &args)
+        {
+            dispatched = Some(invoke_or_catch!(at, value));
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_uncertain_identity_or_unmodifiable(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_jdk_and_runtime_models(&r, op, receiver.as_ref(), &args, class, method)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/String"
+            && r.name == "<init>"
+            && let Some(text) = invoke_or_catch!(at, string_constructors::build(self, &r, &args))
+        {
+            dispatched = Some({
+                // `new String(char[]|int[], ..)` (`string_constructors.rs`):
+                // the allocation marker becomes the text it built.
+                if let Some(marker) = receiver
+                    .as_ref()
+                    .filter(|value| jar_object::is_object(value))
+                {
+                    let built = Value::Ref(Some(text));
+                    for slot in stack.iter_mut().chain(locals.iter_mut()) {
+                        if slot == marker {
+                            *slot = built.clone();
+                        }
+                    }
+                }
+                Value::Void
+            });
+        }
+        if dispatched.is_none()
+            && r.name == "<init>"
+            && let Some(value) =
+                self.invoke_sound_event_init(&r, receiver.as_ref(), &args, stack, locals)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_codec_and_recipe_models(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_collection_dispatch(
+                    &r,
+                    op,
+                    receiver.as_ref(),
+                    &mut args,
+                    &identity_args,
+                    class,
+                    method
+                )
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_priority_queue(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `PriorityQueue`'s heap (`priority_queue.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_tree_collection(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `TreeMap`/`TreeSet`'s red-black tree (`tree_map.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_object_methods(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `equals`/`hashCode` as the JVM runs them
+                // (`object_methods.rs`, `list_equality.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_iteration_guard(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // Fail-fast iteration (`iteration_guard.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_list_iterator(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `listIterator` on a host list (`host_list_iterator.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_enumeration(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `Collections.enumeration`, `Vector.elements()`, the empty
+                // iterator and enumeration (`host_iterator.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_jar_text(&r, op, receiver.as_ref(), &args, class, method)
+            )
+        {
+            dispatched = Some({
+                // A jar object's `toString` (`jar_text.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_compound_tag(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = dfu_codec::invoke(self.host, &r, receiver.as_ref(), &args)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_neoforge_attachment(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_neoforge_bus(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // NeoForge's `IEventBus#addListener` (`neoforge_bus.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/String"
+            && r.name == "formatted"
+            && r.descriptor == "([Ljava/lang/Object;)Ljava/lang/String;"
+            && let Some(format) = receiver.clone()
+            && let [values] = args.as_slice()
+        {
+            dispatched = Some({
+                // `text.formatted(args)` is `String.format(text, args)`.
+                // A call the formatter refuses goes to the host as
+                // the `formatted` call it is, so the count names it.
+                // A jar `toString()` that throws makes `formatted` throw it.
+                match invoke_or_catch!(at, self.java_format(None, &format, values)) {
+                    Some(text) => Value::Ref(Some(text)),
+                    None => {
+                        if self.contains_counted_string_deep(&format)
+                            || args
+                                .iter()
+                                .any(|value| self.contains_counted_string_deep(value))
+                        {
+                            invoke_or_catch!(at, self.counted_unknown(&r))
+                        } else {
+                            invoke_or_catch!(at, self.host.invoke_instance(&r, &format, &args))
+                        }
+                    }
+                }
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/String"
+            && r.name == "join"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_string_join(&r, &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_regex(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // `String`'s regex methods (`regex_calls.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/reflect/Array"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_reflect_array(&r, &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/System"
+            && r.name == "arraycopy"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_array_copy(&r, &args))
+        {
+            dispatched = Some({
+                // `System.arraycopy` (`array_copy.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/util/Arrays"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_arrays(&r, &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_code_points(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // `String.codePoints().forEach` (`string_code_points.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/nio/file/Files"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_files_move(&r, &args))
+        {
+            dispatched = Some({
+                // `Files.move`/`copy` between paths (`files_move.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/nio/file/Files"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_files_copy(&r, &args))
+        {
+            dispatched = Some({
+                // `Files.copy(InputStream, ..)` (`files_copy.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && matches!(
+                r.owner.as_str(),
+                "java/nio/file/Files" | "java/io/OutputStream" | "java/io/FileOutputStream"
+            )
+            && let Some(value) = invoke_or_catch!(
+                at,
+                open_options::invoke(self, &r, receiver.as_ref(), &args, class, method)
+            )
+        {
+            dispatched = Some({
+                // `Files` writers' `StandardOpenOption`s (`open_options.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_io(&r, receiver.as_ref(), &args, class, method)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                mod_origin::invoke(&r, receiver.as_ref(), &args, &mut *self.host)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                concurrent_sync::invoke(self, &r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `CountDownLatch`, `new ThreadPoolExecutor` (`concurrent_sync.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                executors::invoke_thread(self, &r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // A constructed thread's target (`executors.rs`, #194).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                executors::invoke_thread_factory(self, &r, receiver.as_ref(), &args)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, executors::invoke(self, &r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_gson_fromjson(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // Gson's bounded reflective fromJson adapter (`gson_fromjson.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "com/google/gson/Gson"
+            && r.name == "toJsonTree"
+            && let Some(value) = invoke_or_catch!(
+                at,
+                gson_to_json_tree::instance_call(
+                    self,
+                    &r,
+                    receiver.as_ref().unwrap_or(&Value::Ref(None)),
+                    &args,
+                )
+            )
+        {
+            dispatched = Some({
+                // Gson's `toJsonTree` instance surface (`gson_to_json_tree.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_gson(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_mod_config_spec(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_commons_pair(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // commons-lang3 `Pair` (`commons_pair.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_field_access(&r, receiver.as_ref(), &args, class)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_reflect_method(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner.starts_with("java/lang/StackWalker")
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_stack_walker(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_map_compute(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_collection_default(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_collection_callback(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner == "net/minecraft/Optionull"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_optionull(&r, &args))
+        {
+            dispatched = Some({
+                // The game's pure `Optionull` helper (`optionull.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_server_facade(&r, receiver.as_ref(), &args, class, method)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_color_collection(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner
+                .starts_with("org/spongepowered/asm/mixin/injection/callback/")
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_callback_info(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && (r.owner == "java/lang/Class"
+                && r.name == "forName"
+                && r.descriptor.ends_with(")Ljava/lang/Class;"))
+        {
+            dispatched = Some(invoke_or_catch!(at, self.class_for_name(&r, &args)));
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/Class"
+            && let Some(value) = self.invoke_class_interfaces(&r, receiver.as_ref())
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.name == "clone"
+            && let Some(value) = self.invoke_array_clone(&r, receiver.as_ref())
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_string_or_builder(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_jdk_runtime(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // A sort's comparator may throw for the jar to catch.
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_modelled_comparator(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && op == 0xb8
+            && r.name == "values"
+            && let Some(value) = self.invoke_game_enum_values(&r)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && op == 0xb8
+            && r.name == "valueOf"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_game_enum_value_of(&r, &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some((value, is_jar_body)) = invoke_or_catch!(
+                at,
+                self.invoke_game_helpers_or_interface_mixin(
+                    &r,
+                    op,
+                    receiver.as_ref(),
+                    &args,
+                    class,
+                    method
+                )
+            )
+        {
+            if is_jar_body {
+                jar_body = true;
+            }
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some((owner, jar_owned)) = self.dispatch_owner(&r, op, receiver.as_ref())
+        {
+            dispatched = Some({
+                let resolved: std::borrow::Cow<'_, MethodRef> = if owner == r.owner {
+                    std::borrow::Cow::Borrowed(&r)
+                } else {
+                    std::borrow::Cow::Owned(MethodRef {
+                        owner,
+                        name: r.name.clone(),
+                        descriptor: r.descriptor.clone(),
+                    })
+                };
+                if let Some(value) = invoke_or_catch!(
+                    at,
+                    self.invoke_enum_member(&resolved, receiver.as_ref(), &args)
+                ) {
+                    value
+                } else if jar_owned {
+                    return Ok((
+                        InvokeFrameStep::InvokeJar(PendingJarInvoke {
+                            method: resolved.into_owned(),
+                            receiver,
+                            args,
+                            taint_receiver,
+                            unknown_before,
+                        }),
+                        pc,
+                        frame_modified_identity,
+                    ));
+                } else {
+                    // A superclass outside the jar answers an inherited
+                    // member, so the host keeps the contract it always
+                    // had for the original owner.
+                    let optional = invoke_or_catch!(
+                        at,
+                        receiver
+                            .as_ref()
+                            .map(|receiver| self.invoke_optional(&resolved, receiver, &args))
+                            .transpose()
+                    )
+                    .flatten();
+                    if let Some(value) = optional {
+                        value
+                    } else if let Some(value) = invoke_or_catch!(
+                        at,
+                        self.invoke_fabric_entrypoints(&resolved, receiver.as_ref(), &args,)
+                    ) {
+                        value
+                    } else if matches!(
+                        resolved.owner.as_str(),
+                        "java/util/function/Function"
+                            | "java/util/function/UnaryOperator"
+                            | "java/util/function/Consumer"
+                            | "java/util/function/Predicate"
+                            | "java/util/function/BiPredicate"
+                            | "java/util/function/BiConsumer"
+                            | "java/util/function/BiFunction"
+                            | "java/util/function/Supplier"
+                    ) || is_jdk_functional_method(&resolved)
+                    {
+                        if let Some(receiver) = receiver.as_ref() {
+                            // A default combinator (`Consumer.andThen`,
+                            // `Function.compose`, `Predicate.and`) closes
+                            // over both callbacks. Running the receiver
+                            // as a callback would pass the second
+                            // callback as its argument and answer the
+                            // callback's void, which loses the value the
+                            // combinator returns.
+                            if let Some(value) =
+                                functional_composition_marker(&resolved, receiver, &args)
+                            {
+                                invoke_or_catch!(at, value)
+                            } else if let Some(value) =
+                                invoke_or_catch!(at, self.invoke_callback(receiver, &args))
+                            {
+                                // A method reference whose target returns a
+                                // primitive (`list::add` as a `Function`) is
+                                // boxed by the lambda's own synthetic method in
+                                // Java, which the callback path bypasses.
+                                invoke_or_catch!(
+                                    at,
+                                    box_callback_result(
+                                        self,
+                                        receiver,
+                                        value,
+                                        &resolved.descriptor
+                                    )
+                                )
+                            } else {
+                                invoke_or_catch!(
+                                    at,
+                                    self.invoke_host_or_client_reload_instance(
+                                        &resolved, receiver, &args
+                                    )
+                                )
+                            }
+                        } else {
+                            invoke_or_catch!(at, {
+                                if resolved.owner
+                                    == "net/minecraft/network/syncher/SynchedEntityData"
+                                    && resolved.name == "defineId"
+                                {
+                                    self.prepare_entity_data_hierarchy(&args);
+                                }
+                                self.invoke_host_static(&resolved, &args)
+                            })
+                        }
+                    } else if let Some(receiver) = receiver.as_ref() {
+                        // A library's own functional interface (log4j's
+                        // `TriConsumer`, a mod API's callback type)
+                        // called on a lambda of this jar: its one
+                        // abstract method is the lambda's body.
+                        if self.foreign_functional_call(&resolved, receiver, &args) {
+                            // A lambda the runtime cannot run is the
+                            // host's call to answer (and count), not a
+                            // silent default.
+                            match invoke_or_catch!(at, self.invoke_callback(receiver, &args)) {
+                                // Boxed or unboxed to the interface
+                                // method's return (`lambda_boxing.rs`).
+                                Some(value) => invoke_or_catch!(
+                                    at,
+                                    box_callback_result(
+                                        self,
+                                        receiver,
+                                        value,
+                                        &resolved.descriptor
+                                    )
+                                ),
+                                None => invoke_or_catch!(
+                                    at,
+                                    self.invoke_host_or_client_reload_instance(
+                                        &resolved, receiver, &args
+                                    )
+                                ),
+                            }
+                        } else {
+                            invoke_or_catch!(
+                                at,
+                                self.invoke_host_or_client_reload_instance(
+                                    &resolved, receiver, &args
+                                )
+                            )
+                        }
+                    } else {
+                        invoke_or_catch!(at, {
+                            if resolved.owner == "net/minecraft/network/syncher/SynchedEntityData"
+                                && resolved.name == "defineId"
+                            {
+                                self.prepare_entity_data_hierarchy(&args);
+                            }
+                            self.invoke_host_static(&resolved, &args)
+                        })
+                    }
+                }
+            });
+        }
+        let value = match dispatched {
+            Some(value) => value,
+            None => {
+                return Err(NativeError::Metadata(format!(
+                    "native dispatch for {}#{}{} exceeded {MAX_SUPERCLASS_WALK} superclasses",
+                    r.owner, r.name, r.descriptor
+                )));
+            }
+        };
+        // A counted call taints only when its known callee may mutate a multimap
+        // operand.  Read-only JDK operations retain exact later multimap reads.
+        // Nested reach through arrays, collections, fields, or lambda captures is a
+        // known gap tracked separately for every host collection.
+        if self.host.counted_unknown_calls() > unknown_before {
+            self.post_dispatch_counted_taint(&r, jar_body, taint_receiver.as_ref(), &args);
+        }
+        let value = self.materialize_host_value(value);
+        // No JDK or library API answers a `null` Optional: a host
+        // answer of null for one is its empty value.
+        let value = match empty_optional_for(&r.descriptor) {
+            Some(empty) if !jar_body && value == Value::Ref(None) => empty,
+            // A model that answers an `Optional` with what it
+            // holds (a mod container, a holder) answers
+            // `Optional.of` of it.
+            Some(_)
+                if !jar_body
+                    && return_desc(&r.descriptor) == "Ljava/util/Optional;"
+                    && !is_optional(&value) =>
+            {
+                optional_wrap(value)
+            }
+            _ => value,
+        };
+        if let Some(token) = mod_token.filter(|token| token.answer.is_none() && !jar_body) {
+            invoke_or_catch!(at, self.mod_count_after(token, &value));
+        }
+        if sync_sub_list_tag != 0 && !jar_body {
+            self.tag_synchronized_sub_list(&value, sync_sub_list_tag);
+        }
+        if value != Value::Void {
+            stack.push(value);
+        }
+        Ok((InvokeFrameStep::Next, pc, frame_modified_identity))
+    }
+
     fn invoke_frame(
         &mut self,
         class: &str,
@@ -40992,1433 +42400,34 @@ impl<H: Host> Runtime<'_, H> {
                     }
                 }
                 0xb6..=0xb9 => {
-                    // A call may read an array an `Arrays.asList` view was
-                    // written through (`array_views.rs`).
-                    self.pull_array_views();
-                    let i = read_u16(code, &mut pc)?;
-                    if op == 0xb9 {
-                        // `invokeinterface` carries an argument-count byte and
-                        // a required zero byte after its constant-pool index.
-                        let _count = *code.get(pc).ok_or(NativeError::Truncated)?;
-                        pc += 1;
-                        let zero = *code.get(pc).ok_or(NativeError::Truncated)?;
-                        pc += 1;
-                        if zero != 0 {
-                            return Err(NativeError::InvalidClass(
-                                "invokeinterface trailing byte is not zero",
-                            ));
-                        }
-                    }
-                    let raw_r = file.method_ref_cached(i)?;
-                    // Mixin's rewrite of a merged method's static `@Shadow` call.
-                    let r: std::borrow::Cow<'_, MethodRef> = if op == 0xb8
-                        && let Some(rewritten) = self.rewritten_static_shadow_call(class, raw_r)
-                    {
-                        std::borrow::Cow::Owned(rewritten)
-                    } else {
-                        std::borrow::Cow::Borrowed(raw_r)
-                    };
-                    let n = arg_count(&r.descriptor);
-                    let mut args = if n == 0 {
-                        Vec::new()
-                    } else if stack.len() >= n {
-                        stack.split_off(stack.len() - n)
-                    } else {
-                        let mut a = (0..n)
-                            .map(|_| pop(&mut stack, class, method, at))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        a.reverse();
-                        a
-                    };
-                    let receiver = if op == 0xb8 {
-                        None
-                    } else {
-                        Some(pop(&mut stack, class, method, at)?)
-                    };
-                    // `@ModifyArg` replaces one argument before the call runs;
-                    // a redirect that replaces the whole call sees (and then
-                    // discards) the modified value, deterministically.
-                    let modified_args = if self.modify_hooks.is_some() {
-                        self.dispatch_modify_arg(&r, &mut args, class, method, desc, at)?
-                    } else {
-                        Vec::new()
-                    };
-                    if !modified_args.is_empty()
-                        && r.owner == "java/lang/String"
-                        && r.name == "valueOf"
-                        && r.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;"
-                    {
-                        frame_modified_identity = true;
-                    }
-                    if self.check_shape_probes
-                        && (receiver.as_ref().is_some_and(is_shape_probe)
-                            || args.iter().any(is_shape_probe))
-                        && !self.is_allowed_shape_probe_invoke(op, &r, receiver.as_ref(), &args)
-                    {
-                        self.host.note_retained_shape_probe();
-                        let value = invoke_or_catch!(at, self.host.unknown_operand_call(&r));
-                        if value != Value::Void {
-                            stack.push(value);
-                        }
-                        continue;
-                    }
-                    // A cancelled `new` left a null reference behind; its
-                    // matching `<init>` is skipped so the construction has no
-                    // side effect.  The LIFO check keeps a constructor
-                    // argument's own `new`/`<init>` untouched.
-                    if op == 0xb7
-                        && r.name == "<init>"
-                        && self
-                            .pending_skipped_new
-                            .last()
-                            .is_some_and(|pending| pending == &r.owner)
-                        && matches!(receiver, Some(Value::Ref(None)))
-                    {
-                        self.pending_skipped_new.pop();
-                        continue;
-                    }
-                    if op == 0xb7
-                        && r.name == "<init>"
-                        && is_vanilla_block_class(&r.owner)
-                        && self.class(&r.owner).is_none()
-                        && let Some(receiver) = receiver.as_ref()
-                    {
-                        invoke_or_catch!(at, self.run_vanilla_block_constructor_hooks(receiver));
-                    }
-                    // A jar override's `super.createBlockStateDefinition(builder)` into vanilla:
-                    // counted when that vanilla chain adds properties the runtime does not run;
-                    // otherwise it reaches `Block`'s empty body and adds nothing, exactly.
-                    if op == 0xb7
-                        && r.name == "createBlockStateDefinition"
-                        && is_vanilla_block_class(&r.owner)
-                        && self.class(&r.owner).is_none()
-                        && vanilla_block_state_definers::adds_properties(&r.owner)
-                        && let Some(receiver) = receiver.as_ref()
-                    {
-                        self.host.block_state_definition_unknown(receiver, &r);
-                    }
-                    self.calls += 1;
-                    // An anchor `@Redirect` replaces the call; otherwise an
-                    // `@At("INVOKE")` callback runs just before it and a
-                    // cancelled one replaces it with the invoked descriptor's
-                    // default value.
-                    let anchor_replacement = if self.anchor_hooks.is_some() {
-                        match self.dispatch_invoke_anchor(&r, class, method, desc, at)? {
-                            AnchorOutcome::Replace(value) => Some(value),
-                            AnchorOutcome::Suppress => Some(Value::default_for(&r.descriptor)),
-                            AnchorOutcome::Normal => None,
-                        }
-                    } else {
-                        None
-                    };
-                    if anchor_replacement.is_some()
-                        && return_desc(&r.descriptor).starts_with(['L', '['])
-                    {
-                        frame_modified_identity = true;
-                    }
-                    // A synchronized view runs every call on the collection it
-                    // wraps (`synchronized_views.rs`): the collection models
-                    // below answer for that collection, in its own order. For
-                    // `subList`, remember the wrapper's concrete class so the
-                    // returned view keeps `Collections$Synchronized*List` while
-                    // linking directly to the wrapped list.
-                    let (receiver, sync_sub_list_tag) =
-                        self.unwrap_synchronized_receiver(&r, op, receiver, &args);
-                    // Compute argument identity provenance after `@ModifyArg`
-                    // (and synchronized-view unwrapping) only for identity
-                    // collections and their views. A modified argument or a
-                    // frame whose reference locals were altered drops its
-                    // static token so equal-content identity operations count.
-                    let identity_args = self.collect_identity_args(
-                        frame_modified_identity,
-                        receiver.as_ref(),
-                        &args,
-                        &modified_args,
-                        file,
-                        class,
-                        method,
-                        desc,
-                        target.is_static(),
-                        code,
-                        frame_id,
-                        at,
-                    );
-                    // A call that may move a host collection's `modCount`
-                    // (`mod_count.rs`), checked and noted around the dispatch.
-                    let mod_token = if anchor_replacement.is_none() {
-                        invoke_or_catch!(
-                            at,
-                            self.mod_count_before(&r, op, receiver.as_ref(), &args)
-                        )
-                    } else {
-                        None
-                    };
-                    let mod_answer = mod_token.as_ref().and_then(|token| token.answer.clone());
-                    // Whether the answer is a jar method body's own `areturn`
-                    // (which may legitimately be `null`) rather than a host or
-                    // model answer.
-                    let mut jar_body = false;
-                    // The call's answer: the first arm that matches, in order. Written as flat statements over
-                    // `dispatched` rather than one `if … else if …` expression of ~90 arms, so Sunrise's
-                    // mod-source scan (`sunrise-mod-surface`, 256 nesting levels) can read the native mod that
-                    // vendors this file. `&&` short-circuits, so a later arm's condition runs only when no
-                    // earlier arm matched, as in the chain.
-                    // All counted calls, including library/JDK calls that do not
-                    // pass through the jar-operand helper, converge below. Keep
-                    // the operands until the result is known so structural
-                    // multimap taint is applied exactly when the host counts.
-                    let taint_receiver = receiver.clone();
-                    let unknown_before = self.host.counted_unknown_calls();
-                    let mut dispatched: Option<Value> = None;
-                    // SetFromMap inherits AbstractSet.equals. Handle it at
-                    // the runtime boundary so an argument whose class is a
-                    // jar implementation of Set is checked through its own
-                    // size/iterator methods before the host view shortcut.
-                    if dispatched.is_none()
-                        && r.name == "equals"
-                        && let Some(value) =
-                            self.invoke_set_from_map_equals(&r, receiver.as_ref(), &args)
-                    {
-                        dispatched = Some(invoke_or_catch!(at, value));
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = mod_answer
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = anchor_replacement
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.dispatch_counted_string_call(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    // `java.util.Base64` and the encoders and decoders it makes (`jdk_base64.rs`).
-                    if dispatched.is_none()
-                        && r.owner.starts_with("java/util/Base64")
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            jdk_base64::invoke(self, &r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    // `StateDefinition.Builder.add(Property...)` inside a jar block's
-                    // `createBlockStateDefinition`: each property is recorded for the block's
-                    // declaration (or the duplicate counted), and `add` returns the builder.
-                    if dispatched.is_none()
-                        && r.owner == STATE_BUILDER_CLASS
-                        && r.name == "add"
-                        && let Some(builder) = receiver.as_ref()
-                        && let Some(values) = args
-                            .first()
-                            .and_then(|value| self.owned_array(value).map(|v| v.into_owned()))
-                    {
-                        for property in values.iter() {
-                            invoke_or_catch!(
-                                at,
-                                self.host.block_state_builder_add_checked(builder, property)
-                            );
-                        }
-                        dispatched = Some(builder.clone());
-                    }
-                    if dispatched.is_none()
-                        && self.invoke_hooks.is_some()
-                        && let Some(value) = self.dispatch_invoke_hooks(&r, class, method, at)?
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && receiver == Some(Value::Ref(None))
-                        && r.owner.starts_with("com/mojang/datafixers/Products$P")
-                        && r.name == "apply"
-                        && let Some(value) = dfu_codec::counted_app(self.host, &r)
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none() && (receiver == Some(Value::Ref(None))) {
-                        dispatched = Some({
-                            // JVMS §6.5: an instance call on `null` throws before
-                            // anything is dispatched. An `@Redirect` or a cancelling
-                            // hook above replaced the call, so it never ran.
-                            invoke_or_catch!(at, Err(null_checks::invoke_on_null(&r)))
-                        });
-                    }
-                    if dispatched.is_none() {
-                        self.note_string_intern(&r, receiver.as_ref());
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = r
-                            .owner
-                            .starts_with("com/mojang/datafixers/Products$P")
-                            .then(|| dfu_codec::invoke(self.host, &r, receiver.as_ref(), &args))
-                            .flatten()
-                    {
-                        dispatched = Some({
-                            // DFU's own product classes (`Products.P1.and`): never a jar's class, so
-                            // they are answered before any jar body would be looked up.
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.name == "commonFields"
-                        && args.first() == Some(&Value::Ref(None))
-                        && (r.owner
-                            == "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction"
-                            || (self.jar_extends(
-                                &r.owner,
-                                "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction",
-                            ) && self
-                                .jar_method_owner(&r.owner, &r.name, &r.descriptor)
-                                .is_none()))
-                    {
-                        dispatched = Some({
-                        // The exception class is known, but invoke_on_null cannot recover
-                        // vanilla's `because "i" is null` suffix. Count this call rather
-                        // than presenting its shortened message as Java's answer.
-                        invoke_or_catch!(at, self.host.unknown_operand_call(&r));
-                        invoke_or_catch!(
-                            at,
-                            Err(null_checks::invoke_on_null(&MethodRef {
-                                owner: "com/mojang/serialization/codecs/RecordCodecBuilder$Instance".into(),
-                                name: "group".into(),
-                                descriptor: "(Lcom/mojang/datafixers/kinds/App;)Lcom/mojang/datafixers/Products$P1;".into(),
-                            }))
-                        )
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.name == "commonFields"
-                        && r.owner.starts_with("net/minecraft/")
-                        && r.owner
-                            != "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction"
-                        && let Some(value) = dfu_codec::counted_product(self.host, &r)
-                    {
-                        dispatched = Some({
-                            // Other vanilla loot bases also return non-null Products.Pn. If their
-                            // graph is outside the bounded model, count the call while preserving
-                            // that Java invariant for the following `and`/`apply` chain.
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.name == "commonFields"
-                        && let Some(value) = self.vanilla_loot_common_fields(&r, &args)
-                    {
-                        dispatched = Some({
-                            // `LootItemConditionalFunction.commonFields`, which a subclass calls
-                            // unqualified, so the call names the jar's own class: answered only
-                            // when that class inherits it from the vanilla one (#410 review).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner.starts_with("com/mojang/datafixers/Products$P")
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            dfu_codec::runtime_instance_call(self, &r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && (r.owner == "java/lang/String"
-                            && r.name == "format"
-                            && (r.descriptor
-                                == "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"
-                                || r.descriptor
-                                    == "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"))
-                    {
-                        dispatched = Some({
-                            invoke_or_catch!(at, format_java_string_call(self, &r, &args))
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(set) = receiver.as_ref()
-                        && self.host.is_chm_set(set)
-                        && jdk_new_set_from_map::chm_set_ordered_read(&r.name, &r.descriptor)
-                    {
-                        dispatched = Some({
-                            // A `ConcurrentHashMap`-backed set's iteration order is
-                            // the JVM's hash table layout: every read exposing it,
-                            // the default methods `forEach`/`toArray(IntFunction)`
-                            // too, is counted before any collection model could
-                            // answer it in some other order (#548 review).
-                            invoke_or_catch!(at, self.host.unknown_operand_call(&r))
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/util/Properties"
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_properties_reader(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_unmodifiable_sublist(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && r.name == "sort"
-                        && let Some(value) =
-                            self.invoke_singleton_sort(&r, receiver.as_ref(), &args)
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_array_view(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `Arrays.asList`'s view and its windows, before any
-                            // model (`array_views.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/lang/Class"
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_owned_class(&r, receiver.as_ref()))
-                    {
-                        dispatched = Some({
-                            // A `Class` call on a name a family kind owns (`owned_class.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            self.invoke_sub_list_bulk_mutation(&r, receiver.as_ref())
-                    {
-                        dispatched = Some(invoke_or_catch!(at, value));
-                    }
-                    if dispatched.is_none()
-                        && let Some(selected) = invoke_or_catch!(
-                            at,
-                            self.jvm_dispatch_or_count(&r, op, receiver.as_ref())
-                        )
-                    {
-                        dispatched = Some(match selected {
-                            // A selection an unreadable interface decides
-                            // (`jvm_dispatch.rs`, #627): counted.
-                            jvm_dispatch::Dispatched::Counted(value) => value,
-                            // The receiver's own body, before any host model
-                            // (`jvm_dispatch.rs`).
-                            jvm_dispatch::Dispatched::Body(owner) => {
-                                jar_body = true;
-                                // A clone: later arms are statements the borrow checker sees
-                                // reaching `receiver`, though `dispatched` keeps them from running.
-                                invoke_or_catch!(
-                                    at,
-                                    self.invoke(
-                                        &owner,
-                                        &r.name,
-                                        &r.descriptor,
-                                        receiver.clone(),
-                                        &args
-                                    )
-                                )
-                            }
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(receiver) = receiver.as_ref()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_screen_or_menu_method(&r, op, receiver, &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jar_server_value(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // A jar's own `BlockPos`/`LevelResource`: the game's
-                            // members on its fields (`jar_server_values.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_throwable_suppressed(&r, receiver.as_ref())
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jar_throwable(&r, op, receiver.as_ref())
-                        )
-                    {
-                        dispatched = Some({
-                            // A jar exception's inherited `Throwable` text members
-                            // (`jar_throwables.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_throwable_metadata(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jar_loader_copy(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // A jar's copy of a loader class its run's loader
-                            // lacks (`class_precedence.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            client_surface::text::runtime_call(self, receiver.as_ref(), &r, &args)
-                                .transpose()
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            dfu_pair_ops::runtime_call(
-                                self,
-                                &r,
-                                receiver.as_ref(),
-                                &args,
-                                &mut stack,
-                                &mut locals,
-                            )
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = recipe_serializer::runtime_call(
-                            self,
-                            &r,
+                    let (step, next_pc, next_frame_modified_identity) = self
+                        .invoke_method_instruction(
                             op,
-                            receiver.as_ref(),
-                            &args,
+                            file,
+                            class,
+                            method,
+                            desc,
+                            target,
+                            code,
+                            frame_id,
+                            at,
                             &mut stack,
                             &mut locals,
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            fabric_api_slice2::invoke_recipe_sync(
-                                self,
-                                &r,
-                                op,
-                                receiver.as_ref(),
-                                &args,
-                            )
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            dfu_either::runtime_call(self, &r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_bigdecimal_instance(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/math/BigDecimal"
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_bigdecimal_static(&r, &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && (r.name == "compareTo"
-                            && object_methods::is_compare_to(&r.descriptor)
-                            && !matches!(
-                                receiver.as_ref(),
-                                Some(Value::Host(handle))
-                                    if jar_object::is_object_handle(handle)
-                                        && !self.is_enum_object(receiver.as_ref().unwrap_or(&Value::Ref(None)))
-                            ))
-                    {
-                        dispatched = Some({
-                            let other = args.first().unwrap_or(&Value::Ref(None));
-                            Value::Int(invoke_or_catch!(
-                                at,
-                                self.natural_order(
-                                    receiver.as_ref().unwrap_or(&Value::Ref(None)),
-                                    other
-                                )
-                            ))
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            thread_local::call(self, &r, receiver.as_ref(), &args)
-                                .map_or(Ok(None), |value| value.map(Some))
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            self.invoke_empty_sub_list_mutation(&r, receiver.as_ref(), &args)
-                    {
-                        dispatched = Some(invoke_or_catch!(at, value));
-                    }
-                    // `SingletonList`/`CopiesList` inherit (or override with
-                    // the same iterator semantics as) the collection bulk
-                    // mutators.  Their iterator's `remove` throws UOE only
-                    // after a matching element is found; an absent match
-                    // returns false without touching the immutable list.
-                    // Keep this decision ahead of both the immutable model's
-                    // intentional fallthrough and the mutable collection arm.
-                    if dispatched.is_none()
-                        && let Some(receiver) = receiver.as_ref()
-                        && let Some(value) = self.invoke_immutable_bulk_mutator(&r, receiver, &args)
-                    {
-                        dispatched = Some(invoke_or_catch!(at, value));
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_uncertain_identity_or_unmodifiable(
-                                &r,
-                                op,
-                                receiver.as_ref(),
-                                &args
-                            )
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jdk_and_runtime_models(
-                                &r,
-                                op,
-                                receiver.as_ref(),
-                                &args,
-                                class,
-                                method
-                            )
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/lang/String"
-                        && r.name == "<init>"
-                        && let Some(text) =
-                            invoke_or_catch!(at, string_constructors::build(self, &r, &args))
-                    {
-                        dispatched = Some({
-                            // `new String(char[]|int[], ..)` (`string_constructors.rs`):
-                            // the allocation marker becomes the text it built.
-                            if let Some(marker) = receiver
-                                .as_ref()
-                                .filter(|value| jar_object::is_object(value))
-                            {
-                                let built = Value::Ref(Some(text));
-                                for slot in stack.iter_mut().chain(locals.iter_mut()) {
-                                    if slot == marker {
-                                        *slot = built.clone();
-                                    }
-                                }
+                            pc,
+                            frame_modified_identity,
+                        )?;
+                    pc = next_pc;
+                    frame_modified_identity = next_frame_modified_identity;
+                    match step {
+                        InvokeFrameStep::Continue => continue,
+                        InvokeFrameStep::Next => {}
+                        InvokeFrameStep::InvokeJar(pending) => {
+                            let value = invoke_or_catch!(at, self.invoke_pending_jar(pending));
+                            if value != Value::Void {
+                                stack.push(value);
                             }
-                            Value::Void
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.name == "<init>"
-                        && let Some(value) = self.invoke_sound_event_init(
-                            &r,
-                            receiver.as_ref(),
-                            &args,
-                            &mut stack,
-                            &mut locals,
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_codec_and_recipe_models(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_collection_dispatch(
-                                &r,
-                                op,
-                                receiver.as_ref(),
-                                &mut args,
-                                &identity_args,
-                                class,
-                                method
-                            )
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_priority_queue(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `PriorityQueue`'s heap (`priority_queue.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_tree_collection(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `TreeMap`/`TreeSet`'s red-black tree (`tree_map.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_object_methods(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `equals`/`hashCode` as the JVM runs them
-                            // (`object_methods.rs`, `list_equality.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_iteration_guard(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // Fail-fast iteration (`iteration_guard.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_list_iterator(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `listIterator` on a host list (`host_list_iterator.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_enumeration(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `Collections.enumeration`, `Vector.elements()`, the empty
-                            // iterator and enumeration (`host_iterator.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jar_text(&r, op, receiver.as_ref(), &args, class, method)
-                        )
-                    {
-                        dispatched = Some({
-                            // A jar object's `toString` (`jar_text.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_compound_tag(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            dfu_codec::invoke(self.host, &r, receiver.as_ref(), &args)
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_neoforge_attachment(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_neoforge_bus(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // NeoForge's `IEventBus#addListener` (`neoforge_bus.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/lang/String"
-                        && r.name == "formatted"
-                        && r.descriptor == "([Ljava/lang/Object;)Ljava/lang/String;"
-                        && let Some(format) = receiver.clone()
-                        && let [values] = args.as_slice()
-                    {
-                        dispatched = Some({
-                            // `text.formatted(args)` is `String.format(text, args)`.
-                            // A call the formatter refuses goes to the host as
-                            // the `formatted` call it is, so the count names it.
-                            // A jar `toString()` that throws makes `formatted` throw it.
-                            match invoke_or_catch!(at, self.java_format(None, &format, values)) {
-                                Some(text) => Value::Ref(Some(text)),
-                                None => {
-                                    if self.contains_counted_string_deep(&format)
-                                        || args
-                                            .iter()
-                                            .any(|value| self.contains_counted_string_deep(value))
-                                    {
-                                        invoke_or_catch!(at, self.counted_unknown(&r))
-                                    } else {
-                                        invoke_or_catch!(
-                                            at,
-                                            self.host.invoke_instance(&r, &format, &args)
-                                        )
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/lang/String"
-                        && r.name == "join"
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_string_join(&r, &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_regex(&r, receiver.as_ref(), &args))
-                    {
-                        dispatched = Some({
-                            // `String`'s regex methods (`regex_calls.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/lang/reflect/Array"
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_reflect_array(&r, &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/lang/System"
-                        && r.name == "arraycopy"
-                        && let Some(value) = invoke_or_catch!(at, self.invoke_array_copy(&r, &args))
-                    {
-                        dispatched = Some({
-                            // `System.arraycopy` (`array_copy.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/util/Arrays"
-                        && let Some(value) = invoke_or_catch!(at, self.invoke_arrays(&r, &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_code_points(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `String.codePoints().forEach` (`string_code_points.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/nio/file/Files"
-                        && let Some(value) = invoke_or_catch!(at, self.invoke_files_move(&r, &args))
-                    {
-                        dispatched = Some({
-                            // `Files.move`/`copy` between paths (`files_move.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/nio/file/Files"
-                        && let Some(value) = invoke_or_catch!(at, self.invoke_files_copy(&r, &args))
-                    {
-                        dispatched = Some({
-                            // `Files.copy(InputStream, ..)` (`files_copy.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && matches!(
-                            r.owner.as_str(),
-                            "java/nio/file/Files"
-                                | "java/io/OutputStream"
-                                | "java/io/FileOutputStream"
-                        )
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            open_options::invoke(self, &r, receiver.as_ref(), &args, class, method)
-                        )
-                    {
-                        dispatched = Some({
-                            // `Files` writers' `StandardOpenOption`s (`open_options.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_io(&r, receiver.as_ref(), &args, class, method)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            mod_origin::invoke(&r, receiver.as_ref(), &args, &mut *self.host)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            concurrent_sync::invoke(self, &r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `CountDownLatch`, `new ThreadPoolExecutor` (`concurrent_sync.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            executors::invoke_thread(self, &r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // A constructed thread's target (`executors.rs`, #194).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            executors::invoke_thread_factory(self, &r, receiver.as_ref(), &args)
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            executors::invoke(self, &r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_gson_fromjson(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // Gson's bounded reflective fromJson adapter (`gson_fromjson.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "com/google/gson/Gson"
-                        && r.name == "toJsonTree"
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            gson_to_json_tree::instance_call(
-                                self,
-                                &r,
-                                receiver.as_ref().unwrap_or(&Value::Ref(None)),
-                                &args,
-                            )
-                        )
-                    {
-                        dispatched = Some({
-                            // Gson's `toJsonTree` instance surface (`gson_to_json_tree.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_gson(&r, receiver.as_ref(), &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_mod_config_spec(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_commons_pair(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // commons-lang3 `Pair` (`commons_pair.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_field_access(&r, receiver.as_ref(), &args, class)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_reflect_method(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && r.owner.starts_with("java/lang/StackWalker")
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_stack_walker(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_map_compute(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_collection_default(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_collection_callback(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "net/minecraft/Optionull"
-                        && let Some(value) = invoke_or_catch!(at, self.invoke_optionull(&r, &args))
-                    {
-                        dispatched = Some({
-                            // The game's pure `Optionull` helper (`optionull.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_server_facade(&r, receiver.as_ref(), &args, class, method)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_color_collection(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && r.owner
-                            .starts_with("org/spongepowered/asm/mixin/injection/callback/")
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_callback_info(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && (r.owner == "java/lang/Class"
-                            && r.name == "forName"
-                            && r.descriptor.ends_with(")Ljava/lang/Class;"))
-                    {
-                        dispatched = Some(invoke_or_catch!(at, self.class_for_name(&r, &args)));
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/lang/Class"
-                        && let Some(value) = self.invoke_class_interfaces(&r, receiver.as_ref())
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && r.name == "clone"
-                        && let Some(value) = self.invoke_array_clone(&r, receiver.as_ref())
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_string_or_builder(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jdk_runtime(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // A sort's comparator may throw for the jar to catch.
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_modelled_comparator(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && op == 0xb8
-                        && r.name == "values"
-                        && let Some(value) = self.invoke_game_enum_values(&r)
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && op == 0xb8
-                        && r.name == "valueOf"
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_game_enum_value_of(&r, &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some((value, is_jar_body)) = invoke_or_catch!(
-                            at,
-                            self.invoke_game_helpers_or_interface_mixin(
-                                &r,
-                                op,
-                                receiver.as_ref(),
-                                &args,
-                                class,
-                                method
-                            )
-                        )
-                    {
-                        if is_jar_body {
-                            jar_body = true;
+                            continue;
                         }
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some((owner, jar_owned)) =
-                            self.dispatch_owner(&r, op, receiver.as_ref())
-                    {
-                        dispatched = Some({
-                            let resolved: std::borrow::Cow<'_, MethodRef> = if owner == r.owner {
-                                std::borrow::Cow::Borrowed(&r)
-                            } else {
-                                std::borrow::Cow::Owned(MethodRef {
-                                    owner,
-                                    name: r.name.clone(),
-                                    descriptor: r.descriptor.clone(),
-                                })
-                            };
-                            if let Some(value) = invoke_or_catch!(
-                                at,
-                                self.invoke_enum_member(&resolved, receiver.as_ref(), &args)
-                            ) {
-                                value
-                            } else if jar_owned {
-                                jar_body = true;
-                                invoke_or_catch!(
-                                    at,
-                                    self.invoke(
-                                        &resolved.owner,
-                                        &resolved.name,
-                                        &resolved.descriptor,
-                                        receiver,
-                                        &args,
-                                    )
-                                )
-                            } else {
-                                // A superclass outside the jar answers an inherited
-                                // member, so the host keeps the contract it always
-                                // had for the original owner.
-                                let optional = invoke_or_catch!(
-                                    at,
-                                    receiver
-                                        .as_ref()
-                                        .map(|receiver| self
-                                            .invoke_optional(&resolved, receiver, &args))
-                                        .transpose()
-                                )
-                                .flatten();
-                                if let Some(value) = optional {
-                                    value
-                                } else if let Some(value) = invoke_or_catch!(
-                                    at,
-                                    self.invoke_fabric_entrypoints(
-                                        &resolved,
-                                        receiver.as_ref(),
-                                        &args,
-                                    )
-                                ) {
-                                    value
-                                } else if matches!(
-                                    resolved.owner.as_str(),
-                                    "java/util/function/Function"
-                                        | "java/util/function/UnaryOperator"
-                                        | "java/util/function/Consumer"
-                                        | "java/util/function/Predicate"
-                                        | "java/util/function/BiPredicate"
-                                        | "java/util/function/BiConsumer"
-                                        | "java/util/function/BiFunction"
-                                        | "java/util/function/Supplier"
-                                ) || is_jdk_functional_method(&resolved)
-                                {
-                                    if let Some(receiver) = receiver.as_ref() {
-                                        // A default combinator (`Consumer.andThen`,
-                                        // `Function.compose`, `Predicate.and`) closes
-                                        // over both callbacks. Running the receiver
-                                        // as a callback would pass the second
-                                        // callback as its argument and answer the
-                                        // callback's void, which loses the value the
-                                        // combinator returns.
-                                        if let Some(value) = functional_composition_marker(
-                                            &resolved, receiver, &args,
-                                        ) {
-                                            invoke_or_catch!(at, value)
-                                        } else if let Some(value) = invoke_or_catch!(
-                                            at,
-                                            self.invoke_callback(receiver, &args)
-                                        ) {
-                                            // A method reference whose target returns a
-                                            // primitive (`list::add` as a `Function`) is
-                                            // boxed by the lambda's own synthetic method in
-                                            // Java, which the callback path bypasses.
-                                            invoke_or_catch!(
-                                                at,
-                                                box_callback_result(
-                                                    self,
-                                                    receiver,
-                                                    value,
-                                                    &resolved.descriptor
-                                                )
-                                            )
-                                        } else {
-                                            invoke_or_catch!(
-                                                at,
-                                                self.invoke_host_or_client_reload_instance(
-                                                    &resolved, receiver, &args
-                                                )
-                                            )
-                                        }
-                                    } else {
-                                        invoke_or_catch!(at, {
-                                            if resolved.owner
-                                                == "net/minecraft/network/syncher/SynchedEntityData"
-                                                && resolved.name == "defineId"
-                                            {
-                                                self.prepare_entity_data_hierarchy(&args);
-                                            }
-                                            self.invoke_host_static(&resolved, &args)
-                                        })
-                                    }
-                                } else if let Some(receiver) = receiver.as_ref() {
-                                    // A library's own functional interface (log4j's
-                                    // `TriConsumer`, a mod API's callback type)
-                                    // called on a lambda of this jar: its one
-                                    // abstract method is the lambda's body.
-                                    if self.foreign_functional_call(&resolved, receiver, &args) {
-                                        // A lambda the runtime cannot run is the
-                                        // host's call to answer (and count), not a
-                                        // silent default.
-                                        match invoke_or_catch!(
-                                            at,
-                                            self.invoke_callback(receiver, &args)
-                                        ) {
-                                            // Boxed or unboxed to the interface
-                                            // method's return (`lambda_boxing.rs`).
-                                            Some(value) => invoke_or_catch!(
-                                                at,
-                                                box_callback_result(
-                                                    self,
-                                                    receiver,
-                                                    value,
-                                                    &resolved.descriptor
-                                                )
-                                            ),
-                                            None => invoke_or_catch!(
-                                                at,
-                                                self.invoke_host_or_client_reload_instance(
-                                                    &resolved, receiver, &args
-                                                )
-                                            ),
-                                        }
-                                    } else {
-                                        invoke_or_catch!(
-                                            at,
-                                            self.invoke_host_or_client_reload_instance(
-                                                &resolved, receiver, &args
-                                            )
-                                        )
-                                    }
-                                } else {
-                                    invoke_or_catch!(at, {
-                                        if resolved.owner
-                                            == "net/minecraft/network/syncher/SynchedEntityData"
-                                            && resolved.name == "defineId"
-                                        {
-                                            self.prepare_entity_data_hierarchy(&args);
-                                        }
-                                        self.invoke_host_static(&resolved, &args)
-                                    })
-                                }
-                            }
-                        });
-                    }
-                    let value = match dispatched {
-                        Some(value) => value,
-                        None => {
-                            return Err(NativeError::Metadata(format!(
-                                "native dispatch for {}#{}{} exceeded {MAX_SUPERCLASS_WALK} superclasses",
-                                r.owner, r.name, r.descriptor
-                            )));
-                        }
-                    };
-                    // A counted call taints only when its known callee may mutate a multimap
-                    // operand.  Read-only JDK operations retain exact later multimap reads.
-                    // Nested reach through arrays, collections, fields, or lambda captures is a
-                    // known gap tracked separately for every host collection.
-                    if self.host.counted_unknown_calls() > unknown_before {
-                        self.post_dispatch_counted_taint(
-                            &r,
-                            jar_body,
-                            taint_receiver.as_ref(),
-                            &args,
-                        );
-                    }
-                    let value = self.materialize_host_value(value);
-                    // No JDK or library API answers a `null` Optional: a host
-                    // answer of null for one is its empty value.
-                    let value = match empty_optional_for(&r.descriptor) {
-                        Some(empty) if !jar_body && value == Value::Ref(None) => empty,
-                        // A model that answers an `Optional` with what it
-                        // holds (a mod container, a holder) answers
-                        // `Optional.of` of it.
-                        Some(_)
-                            if !jar_body
-                                && return_desc(&r.descriptor) == "Ljava/util/Optional;"
-                                && !is_optional(&value) =>
-                        {
-                            optional_wrap(value)
-                        }
-                        _ => value,
-                    };
-                    if let Some(token) =
-                        mod_token.filter(|token| token.answer.is_none() && !jar_body)
-                    {
-                        invoke_or_catch!(at, self.mod_count_after(token, &value));
-                    }
-                    if sync_sub_list_tag != 0 && !jar_body {
-                        self.tag_synchronized_sub_list(&value, sync_sub_list_tag);
-                    }
-                    if value != Value::Void {
-                        stack.push(value);
                     }
                 }
                 0xba => {

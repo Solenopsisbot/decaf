@@ -134,3 +134,26 @@ fn a_million_frame_recursion_is_a_caught_stack_overflow() {
     assert_eq!(unknown.len(), 1, "{unknown:?}");
     assert!(unknown[0].starts_with(FRAME_BOUND), "{unknown:?}");
 }
+
+/// Keep the recursive call path below the budget of the 2 MiB worker threads
+/// used by fixture tests. Before the dispatch arm was outlined, six frames
+/// exhausted this stack. The current budget admits at least ten.
+#[test]
+fn recursive_frames_fit_the_two_mib_worker_stack() {
+    let fixture = fixture();
+    let (text, unknown) = std::thread::Builder::new()
+        .name("deep-recursion-stack-budget".into())
+        .stack_size(2 << 20)
+        .spawn(move || run(&fixture, "deepRecursion"))
+        .expect("spawn stack-budget probe")
+        .join()
+        .expect("stack-budget probe thread");
+    assert_eq!(text, expected("deepRecursion"), "{unknown:?}");
+    assert_eq!(unknown.len(), 1, "{unknown:?}");
+    let depth = unknown[0]
+        .strip_prefix(FRAME_BOUND)
+        .and_then(|rest| rest.split_once('>'))
+        .and_then(|(depth, _)| depth.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("missing frame-bound depth in {unknown:?}"));
+    assert!(depth >= 10, "recursive frame depth {depth} is below budget");
+}
