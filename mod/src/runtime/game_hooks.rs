@@ -2889,6 +2889,8 @@ mod tests {
             max_stack: 0,
             max_locals: 0,
             annotations: Vec::new(),
+
+            exceptions: Vec::new(),
         };
 
         assert_eq!(

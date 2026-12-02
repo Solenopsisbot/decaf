@@ -24,6 +24,9 @@ impl<H: Host> Runtime<'_, H> {
         if let Some(counted) = self.count_refused_reflective_load(r, receiver, args)? {
             return Ok(Some(counted));
         }
+        if let Some(counted) = self.count_refused_reflective_member_load(r, receiver, args)? {
+            return Ok(Some(counted));
+        }
         if let Some(receiver) = receiver
             && let Some(result) = crate::commons_fraction::instance_call(r, receiver, args)
         {

@@ -1,0 +1,12 @@
+REFLECT getDeclaredFields java.lang.RuntimeException Mixin transformation of probe.mixin.MemberType failed
+REFLECT getFields java.lang.RuntimeException Mixin transformation of probe.mixin.MemberType failed
+REFLECT getDeclaredField java.lang.RuntimeException Mixin transformation of probe.mixin.MemberType failed
+REFLECT getField java.lang.RuntimeException Mixin transformation of probe.mixin.MemberType failed
+REFLECT getDeclaredMethods java.lang.RuntimeException Mixin transformation of probe.mixin.MemberException failed
+REFLECT getMethods java.lang.RuntimeException Mixin transformation of probe.mixin.MemberException failed
+REFLECT getDeclaredMethod java.lang.RuntimeException Mixin transformation of probe.mixin.MemberException failed
+REFLECT getMethod java.lang.RuntimeException Mixin transformation of probe.mixin.MemberException failed
+REFLECT getDeclaredConstructors java.lang.RuntimeException Mixin transformation of probe.mixin.MemberException failed
+REFLECT getConstructors java.lang.RuntimeException Mixin transformation of probe.mixin.MemberException failed
+REFLECT getDeclaredConstructor java.lang.RuntimeException Mixin transformation of probe.mixin.MemberException failed
+REFLECT getConstructor java.lang.RuntimeException Mixin transformation of probe.mixin.MemberException failed

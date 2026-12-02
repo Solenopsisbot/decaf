@@ -135,7 +135,7 @@ impl PublicMethod {
 
 /// Whether a class file method is one reflection lists (no `<init>` or
 /// `<clinit>`: the JDK's declared-method list has neither).
-fn is_member_method(method: &crate::Method) -> bool {
+pub(crate) fn is_member_method(method: &crate::Method) -> bool {
     method.name != "<init>" && method.name != "<clinit>"
 }
 
@@ -199,8 +199,7 @@ impl Declared {
             access: method.access,
             interface: crate::jdk_model::class_access_flags(file)
                 .is_some_and(|access| access & ACC_INTERFACE != 0),
-            throws: crate::neoforge_subscribe::method_exceptions(file, name, descriptor)
-                .unwrap_or_default(),
+            throws: method.exceptions.clone(),
         })
     }
 }
