@@ -3414,6 +3414,12 @@ pub trait Host {
         )))
     }
 
+    /// Whether a host iterator has a current element that its `remove()` may
+    /// remove. `None` leaves the iterator on the ordinary host path.
+    fn host_iterator_can_remove(&self, _marker: &str) -> Option<bool> {
+        None
+    }
+
     /// Move a host iterator's cursor (where a JDK iterator's
     /// `forEachRemaining` leaves it after its action threw).
     fn set_host_iterator_cursor(&mut self, _marker: &str, _cursor: usize) {}
@@ -9888,6 +9894,10 @@ impl Host for StdHost {
         })?;
         entry.index += 1;
         Ok(value)
+    }
+
+    fn host_iterator_can_remove(&self, marker: &str) -> Option<bool> {
+        Some(self.iterator_last.contains_key(marker))
     }
 
     fn set_host_iterator_cursor(&mut self, marker: &str, cursor: usize) {
