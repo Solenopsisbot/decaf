@@ -12,3 +12,5 @@ __pycache__/
 /mod-horizon/src/runtime/
 # The official Horizon mod SDK fetched for mod-horizon/ (its CI job, or `cargo horizon-mod`).
 /mod-horizon/.horizon/
+
+/scratch/oracle-mods/
