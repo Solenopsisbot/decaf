@@ -30468,6 +30468,12 @@ impl<H: Host> Runtime<'_, H> {
             // so this comes before the receiver split below.
             if callback.target.name == "<init>" {
                 method_ref_null_check(&callback.target.descriptor, None, &values)?;
+                // `REF_newInvokeSpecial` has the same linkage-time argument
+                // adaptation as every other LambdaMetafactory target.  A
+                // `Function<Integer, List<?>>` constructor reference reaches
+                // this host path with an erased boxed argument, while the
+                // constructor itself declares `(I)V`.
+                jdk_model::unbox_for_descriptor(&callback.target.descriptor, &mut values);
                 // `String::new` over a `char[]`/`int[]` builds its text; any
                 // other `String::new` is counted (`string_constructors.rs`).
                 if let Some(text) = string_constructors::build(self, &callback.target, &values)? {
