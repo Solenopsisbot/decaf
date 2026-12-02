@@ -38,7 +38,7 @@
 //!   `Object.hashCode` is counted (whether `equals` runs depends on the
 //!   identity hashes);
 //! - a bin that would become a red-black tree, and a `LinkedHashMap` in
-//!   access order, make the order unknown too.
+//!   access order is tracked through the linked list and its access touches.
 
 use super::*;
 use hash_table::HashTable;

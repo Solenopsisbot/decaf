@@ -18,6 +18,13 @@ public final class Probe {
         LinkedHashMap<String,Integer> m = new LinkedHashMap<>(16, .75f, true);
         m.put("a", 1); m.put("b", 2); m.put("c", 3); return m;
     }
+    static String removeIf(boolean linked) {
+        Map<String,Boolean> m = linked ? new LinkedHashMap<>() : new HashMap<>();
+        Set<String> s = Collections.newSetFromMap(m); s.add("b"); s.add("a");
+        StringBuilder log = new StringBuilder();
+        boolean changed = s.removeIf(x -> { log.append(x); return false; });
+        return log + "|" + changed + "|" + s;
+    }
     public static String getOrder() { var m=map(); m.get("a"); return m.toString(); }
     public static String getOrDefaultOrder() { var m=map(); m.getOrDefault("a", 9); return m.toString(); }
     public static String putIfAbsentOrder() { var m=map(); m.putIfAbsent("a", 9); return m.toString(); }
@@ -70,6 +77,8 @@ public final class Probe {
         try { m.forEach((k,v)->{ b.append(k); if(k.equals("a")) m.get("b"); }); return b+"|ok|"+m; }
         catch(ConcurrentModificationException e) { return b+"|CME|"+m; }
     }
+    public static String setHashRemoveIf() { return removeIf(false); }
+    public static String setLinkedRemoveIf() { return removeIf(true); }
 }
 "##;
 
@@ -105,6 +114,25 @@ fn access_order_moves_and_fail_fast_checks_match_jdk_25() {
         "computeIfPresentTail",
         "forEachNestedGet",
     ] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        assert_eq!(
+            fixture.text_on(&mut host, method),
+            expected(method),
+            "{method}"
+        );
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "{method}: {:?}",
+            host.unknown_host_calls()
+        );
+    }
+}
+
+#[test]
+fn set_from_map_remove_if_uses_backing_map_order() {
+    let fixture = fixture();
+    for method in ["setHashRemoveIf", "setLinkedRemoveIf"] {
         let mut host = fixture.jar.seed_host(StdHost::new());
         assert_eq!(
             fixture.text_on(&mut host, method),

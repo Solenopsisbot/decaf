@@ -102,8 +102,8 @@ pub struct HashTable {
     /// Iterates in insertion order (`LinkedHashMap`/`LinkedHashSet`), which
     /// the host's list already is.
     pub(crate) linked: bool,
-    /// A `LinkedHashMap` in access order, whose reordering the host does not
-    /// move through `linked_order` when a node is accessed.
+    /// A `LinkedHashMap` in access order, whose reordering moves through
+    /// `linked_order` when a node is accessed.
     pub(crate) access_order: bool,
     /// The linked-list order of a `LinkedHashMap`/`LinkedHashSet`. For an
     /// access-order map this changes when an existing node is touched. The
