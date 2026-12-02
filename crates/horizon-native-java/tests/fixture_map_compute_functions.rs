@@ -182,22 +182,9 @@ const COUNTED_GUAVA: &[(&str, &str)] = &[
     ),
 ];
 
-/// Coordinator's 22-case independent review probe: access-order `LinkedHashMap`
-/// iteration order is unmodelled (`toString` counts).
-const COUNTED_REVIEW: &[(&str, &str)] = &[
-    (
-        "lhmAccessOrderCompute",
-        "access-order LinkedHashMap iteration order is unmodelled",
-    ),
-    (
-        "lhmAccessOrderComputeIfAbsentPresent",
-        "access-order LinkedHashMap iteration order is unmodelled",
-    ),
-    (
-        "lhmAccessOrderMerge",
-        "access-order LinkedHashMap iteration order is unmodelled",
-    ),
-];
+/// Coordinator's independent review probe, including access-order
+/// `LinkedHashMap` calls, now matches Java 25 exactly.
+const COUNTED_REVIEW: &[(&str, &str)] = &[];
 
 /// Round 4 review cases that must be COUNTED (and must taint so the later read counts).
 const COUNTED_ROUND4: &[(&str, &str)] = &[

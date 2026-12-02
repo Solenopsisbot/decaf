@@ -772,8 +772,8 @@ fn random_hash_programs_match_jdk_25() {
 
 /// What no run can reproduce is counted, under the call that shows it: a
 /// lookup by a key whose class keeps `Object.hashCode` but has its own
-/// `equals`, the order of enum (identity-hashed) keys, of a tree bin and of
-/// an access-order `LinkedHashMap`, and a removal through `keySet()`, which
+/// `equals`, the order of enum (identity-hashed) keys, of a tree bin, and a
+/// removal through `keySet()`, which
 /// the host answers with a copy. (OpenJDK 25.0.5 printed `[A, B]` and
 /// `[B, A]` for the enum keys, `201345678` and `012345678` for the tree bin,
 /// on two runs.)
@@ -798,10 +798,6 @@ fn identity_hashes_tree_bins_and_view_copies_are_counted() {
             &[("java/util/Map#keySet()Ljava/util/Set;", 1)],
         ),
         ("treeBin", &[("java/util/Map#keySet()Ljava/util/Set;", 1)]),
-        (
-            "accessOrder",
-            &[("java/util/Map#keySet()Ljava/util/Set;", 1)],
-        ),
     ];
     for (method, expected) in cases {
         let mut host = fixture.jar.seed_host(StdHost::new());
