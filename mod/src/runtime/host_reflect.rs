@@ -252,8 +252,8 @@ impl<H: Host> Runtime<'_, H> {
             })
             .map(|method| PublicMethod {
                 class: class.into(),
-                name: method.name.clone(),
-                descriptor: method.descriptor.clone(),
+                name: method.name.to_string(),
+                descriptor: method.descriptor.to_string(),
                 is_static: method.is_static(),
             })
             .collect();
@@ -362,8 +362,8 @@ impl<H: Host> Runtime<'_, H> {
             })
             .map(|method| PublicMethod {
                 class: class.into(),
-                name: method.name.clone(),
-                descriptor: method.descriptor.clone(),
+                name: method.name.to_string(),
+                descriptor: method.descriptor.to_string(),
                 is_static: method.is_static(),
             })
             .collect();
@@ -418,8 +418,8 @@ impl<H: Host> Runtime<'_, H> {
                 &mut list,
                 PublicMethod {
                     class: class.into(),
-                    name: method.name.clone(),
-                    descriptor: method.descriptor.clone(),
+                    name: method.name.to_string(),
+                    descriptor: method.descriptor.to_string(),
                     is_static: method.is_static(),
                 },
             )?;
@@ -497,8 +497,8 @@ impl<H: Host> Runtime<'_, H> {
         for field in file.fields.iter().filter(|field| field.access & 1 != 0) {
             let entry = (
                 class.to_owned(),
-                field.name.clone(),
-                field.descriptor.clone(),
+                field.name.to_string(),
+                field.descriptor.to_string(),
                 field.access,
             );
             if !out.contains(&entry) {
@@ -531,7 +531,7 @@ impl<H: Host> Runtime<'_, H> {
             .iter()
             .find(|field| field.name == name && (declared || field.access & 1 != 0))
         {
-            return FieldLookup::Found(class.into(), field.descriptor.clone(), field.access);
+            return FieldLookup::Found(class.into(), field.descriptor.to_string(), field.access);
         }
         if declared {
             return FieldLookup::Absent;

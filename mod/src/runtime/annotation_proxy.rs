@@ -77,9 +77,13 @@ impl<H: Host> Runtime<'_, H> {
             .map(|method| {
                 let default = file.annotation_default(&method.name);
                 let has_default = default.is_some();
-                let value = annotation.values.get(&method.name).cloned().or(default)?;
+                let value = annotation
+                    .values
+                    .get(method.name.as_str())
+                    .cloned()
+                    .or(default)?;
                 Some(Member {
-                    name: method.name.clone(),
+                    name: method.name.to_string(),
                     descriptor: method.descriptor[2..].to_owned(),
                     value,
                     has_default,

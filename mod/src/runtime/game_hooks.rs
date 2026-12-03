@@ -2290,13 +2290,13 @@ impl<H: Host> Host for GameHookHost<'_, H> {
                             .shadow_renames
                             .get(&shadow_key)
                             .cloned()
-                            .unwrap_or_else(|| method.name.clone()),
-                        descriptor: method.descriptor.clone(),
+                            .unwrap_or_else(|| method.name.to_string()),
+                        descriptor: method.descriptor.to_string(),
                     })),
                     None => Some(JarCallRedirect::Ambiguous(MethodRef {
                         owner: class.to_owned(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     })),
                 };
             }
@@ -2325,15 +2325,15 @@ impl<H: Host> Host for GameHookHost<'_, H> {
             {
                 return Some(JarCallRedirect::Jar(MethodRef {
                     owner: mixin.clone(),
-                    name: method.name.clone(),
-                    descriptor: method.descriptor.clone(),
+                    name: method.name.to_string(),
+                    descriptor: method.descriptor.to_string(),
                 }));
             }
         }
         Some(JarCallRedirect::Host(MethodRef {
             owner: class.to_owned(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         }))
     }
 

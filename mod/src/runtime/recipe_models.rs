@@ -3243,7 +3243,7 @@ pub(crate) fn ensure_recipes_loaded<H: Host>(
         for (pack_id, layer) in ordered.layers {
             for (path, bytes) in layer {
                 if let Some(id) = parse_recipe_resource_id(path) {
-                    by_id.insert(id, (pack_id.to_owned(), bytes.clone()));
+                    by_id.insert(id, (pack_id.to_owned(), bytes.to_vec()));
                 }
             }
         }

@@ -161,7 +161,7 @@ pub(crate) struct InterfaceWeaveSummary {
     pub(crate) accounted_mixins: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct StaticShadowField {
     /// `@Mutable`: Mixin strips `ACC_FINAL` from the target field when it merges this shadow.
     is_mutable: bool,
@@ -285,7 +285,13 @@ struct ActiveInterfaceMixin {
 }
 
 /// Runtime metadata for any `@Mixin` class (active or inactive, interface-injecting or not).
-#[derive(Debug, Clone)]
+///
+/// Every root's runtime index holds one per Mixin class across the primary jar
+/// and all linked jars, so a pack of N roots would hold N copies of each
+/// linked class's metadata. The index stores it interned ([`MIXIN_META`]):
+/// equal metadata is one shared allocation. Each root still computes its own
+/// value exactly as before; only equal results are shared.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MixinClassMeta {
     targets: Vec<String>,
     active_interface_targets: BTreeSet<String>,
@@ -309,9 +315,12 @@ pub(crate) struct RuntimeMixinIndex {
     by_target: BTreeMap<String, Vec<String>>,
     /// Host-modelled target internal name → active interface-injection mixins targeting it.
     interface_by_target: BTreeMap<String, Vec<ActiveInterfaceMixin>>,
-    /// Mixin internal name → member classification metadata.
-    meta: BTreeMap<String, MixinClassMeta>,
+    /// Mixin internal name → member classification metadata (interned).
+    meta: BTreeMap<String, std::sync::Arc<MixinClassMeta>>,
 }
+
+/// The table [`RuntimeMixinIndex::meta`] values are interned through.
+static MIXIN_META: crate::runtime::interner::Interner<MixinClassMeta> = crate::runtime::interner::Interner::new();
 
 /// Non-private, non-static methods declared by `java/lang/Object`.
 const JAVA_OBJECT_METHODS: &[(&str, &str)] = &[
@@ -1231,7 +1240,7 @@ fn inspect_mixin_class<'a>(
         let anns = field_anns.get(&key);
         let is_shadow = has_annotation_value(anns, MIXIN_SHADOW_DESCRIPTOR);
         if is_shadow {
-            let member = (field.name.clone(), field.descriptor.clone());
+            let member = (field.name.to_string(), field.descriptor.to_string());
             shadow_fields.insert(member.clone());
             if field.is_static() {
                 // `ClassInfo.Field` records `@Mutable` (and `@Final`) only for a `@Shadow`
@@ -1246,11 +1255,11 @@ fn inspect_mixin_class<'a>(
         }
         added_fields.push(MethodRef {
             owner: class.name.clone(),
-            name: field.name.clone(),
-            descriptor: field.descriptor.clone(),
+            name: field.name.to_string(),
+            descriptor: field.descriptor.to_string(),
         });
         if !field.is_static() {
-            added_instance_fields.insert((field.name.clone(), field.descriptor.clone()));
+            added_instance_fields.insert((field.name.to_string(), field.descriptor.to_string()));
         }
     }
     added_fields.sort_by(|a, b| (&a.name, &a.descriptor).cmp(&(&b.name, &b.descriptor)));
@@ -1281,7 +1290,7 @@ fn inspect_mixin_class<'a>(
             });
         if is_shadow || (!is_accessor && method.access & ACC_ABSTRACT != 0) {
             shadow_methods.insert(
-                (method.name.clone(), method.descriptor.clone()),
+                (method.name.to_string(), method.descriptor.to_string()),
                 shadow_method_target_name(&method.name, annotated),
             );
             continue;
@@ -1300,11 +1309,12 @@ fn inspect_mixin_class<'a>(
         if method.code.is_some() {
             added_methods.push(MethodRef {
                 owner: class.name.clone(),
-                name: method.name.clone(),
-                descriptor: method.descriptor.clone(),
+                name: method.name.to_string(),
+                descriptor: method.descriptor.to_string(),
             });
             if method.access & ACC_PRIVATE == 0 {
-                added_public_methods.insert((method.name.clone(), method.descriptor.clone()));
+                added_public_methods
+                    .insert((method.name.to_string(), method.descriptor.to_string()));
             }
         }
     }
@@ -1321,14 +1331,14 @@ fn inspect_mixin_class<'a>(
     let mut declared_chain_fields = BTreeSet::new();
     let mut exit = class.super_name.clone();
     for field in &class.fields {
-        declared_chain_fields.insert((field.name.clone(), field.descriptor.clone()));
+        declared_chain_fields.insert((field.name.to_string(), field.descriptor.to_string()));
     }
     for _ in 0..crate::runtime::MAX_SUPERCLASS_WALK {
         let Some(super_file) = lookup(&exit) else {
             break;
         };
         for field in &super_file.fields {
-            declared_chain_fields.insert((field.name.clone(), field.descriptor.clone()));
+            declared_chain_fields.insert((field.name.to_string(), field.descriptor.to_string()));
         }
         if super_file.super_name.is_empty() || super_file.super_name == exit {
             exit.clear();
@@ -1867,7 +1877,7 @@ impl NativeJar {
                 let key = format!("{}|{}", field.name, field.descriptor);
                 has_annotation(field_anns.get(&key), MIXIN_SHADOW_DESCRIPTOR)
             })
-            .map(|field| (field.name.clone(), field.descriptor.clone()));
+            .map(|field| (field.name.to_string(), field.descriptor.to_string()));
 
         let method = class
             .methods
@@ -1904,7 +1914,7 @@ impl NativeJar {
                         .any(|a| a.descriptor == MIXIN_SHADOW_DESCRIPTOR);
                 is_shadow || method.code.is_none() || method.access & ACC_ABSTRACT != 0
             })
-            .map(|method| (method.name.clone(), method.descriptor.clone()));
+            .map(|method| (method.name.to_string(), method.descriptor.to_string()));
 
         field.or(method)
     }
@@ -2380,7 +2390,7 @@ impl<H: Host> Runtime<'_, H> {
             let Some(meta) = index.meta.get(&field.owner) else {
                 return StaticShadowResolution::NotShadow;
             };
-            let member = (field.name.clone(), field.descriptor.clone());
+            let member = (field.name.to_string(), field.descriptor.to_string());
             let single_target = || resolve_shadow_target(&meta.targets, &[]).map(str::to_owned);
             if meta.static_shadow_fields.contains_key(&member) {
                 match single_target() {
@@ -2599,7 +2609,7 @@ impl<H: Host> Runtime<'_, H> {
         field: &MethodRef,
         with: &str,
     ) -> (Vec<(String, Option<u16>)>, bool) {
-        let member = (field.name.clone(), field.descriptor.clone());
+        let member = (field.name.to_string(), field.descriptor.to_string());
         let mut order: Vec<(String, Option<u16>)> = self
             .mixins_applied_to_target(target)
             .into_iter()
@@ -2793,8 +2803,8 @@ impl<H: Host> Runtime<'_, H> {
             StaticShadowCall::Unresolved => {
                 self.host.unknown_operand_call(&MethodRef {
                     owner: class.to_owned(),
-                    name: method.name.clone(),
-                    descriptor: method.descriptor.clone(),
+                    name: method.name.to_string(),
+                    descriptor: method.descriptor.to_string(),
                 })?;
                 Ok(Some(Value::default_for(return_desc(&method.descriptor))))
             }
@@ -2827,7 +2837,7 @@ impl<H: Host> Runtime<'_, H> {
     /// descriptor) as a static `@Shadow @Mutable`, so `mergeShadowFields` cleared the
     /// target field's `ACC_FINAL` for every writer, not only that mixin.
     fn mutable_shadow_applied(&self, target: &str, field: &MethodRef) -> bool {
-        let member = (field.name.clone(), field.descriptor.clone());
+        let member = (field.name.to_string(), field.descriptor.to_string());
         self.mixins_applied_to_jar_target(target)
             .into_iter()
             .any(|mixin| {
@@ -3271,7 +3281,7 @@ impl RuntimeMixinIndex {
         }
         self.meta.insert(
             details.mixin,
-            MixinClassMeta {
+            MIXIN_META.intern(MixinClassMeta {
                 targets: details.targets,
                 active_interface_targets,
                 added_instance_fields: details.added_instance_fields,
@@ -3282,7 +3292,7 @@ impl RuntimeMixinIndex {
                 extends_game_class: details.extends_game_class,
                 declared_chain_fields: details.declared_chain_fields,
                 invalid: details.invalid,
-            },
+            }),
         );
     }
 }
