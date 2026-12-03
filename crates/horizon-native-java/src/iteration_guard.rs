@@ -46,7 +46,7 @@
 
 use super::*;
 use mod_count::{ModStamp, ModVerdict};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A guarded iterator: what it walks, whose `modCount` it checks, and that
 /// count when the iterator was made.
@@ -64,7 +64,10 @@ pub struct IteratorGuard {
     /// every `next()`. The backstop still runs after a generation change so
     /// non-structural writes (`Map.Entry.setValue`) keep their JDK semantics.
     collection_generation: Option<u64>,
-    structure: Rc<[String]>,
+    /// The key snapshot, shared by every step of the iterator (and traced by
+    /// the collector through `root_texts`). `Arc`, not `Rc`: the guard lives
+    /// in `StdHost`, which the mod crate needs to be `Send`.
+    structure: Arc<[String]>,
     /// `ArrayDeque`: no `modCount`.
     deque: bool,
     /// An `ArrayDeque` iterator whose layout is known: its `cursor` slot,
@@ -179,6 +182,18 @@ impl<H: Host> Runtime<'_, H> {
         })
     }
 
+    /// Read a cursor's live list in place when it has a direct row. Host-made
+    /// views and compressed lists keep their ordinary materialisation rules.
+    fn cursor_elements(&self, source: &Value) -> Result<Cow<'_, [Value]>, NativeError> {
+        if let Value::Host(handle) = source
+            && handle.kind() == HostKind::JarObject
+            && let Some(values) = self.host.collection_slice(handle.key())
+        {
+            return Ok(Cow::Borrowed(values));
+        }
+        runtime_collection_values(self.host, source).map(Cow::Owned)
+    }
+
     /// Whether the size or the key set moved since `before`: a change
     /// only a structural modification makes.
     fn resized(
@@ -187,17 +202,16 @@ impl<H: Host> Runtime<'_, H> {
         how: FailFast,
         before: &[String],
     ) -> Result<bool, NativeError> {
-        let now = self.structure_of(source, how)?;
         Ok(match how {
             FailFast::MapKeys => {
-                let mut now = now;
+                let mut now = self.structure_of(source, how)?;
                 let mut before = before.to_vec();
                 now.sort();
                 before.sort();
                 now != before
             }
-            FailFast::SetElements => now != before,
-            _ => now.len() != before.len(),
+            FailFast::SetElements => self.structure_of(source, how)? != before,
+            _ => self.cursor_elements(source)?.len() != before.len(),
         })
     }
 
@@ -294,7 +308,7 @@ impl<H: Host> Runtime<'_, H> {
                     return Ok(None);
                 };
                 let source = crate::jar_object::stored_value(&guard.source);
-                let size = runtime_collection_values(self.host, &source)?.len();
+                let size = self.cursor_elements(&source)?.len();
                 let more = if not_equal {
                     cursor != size
                 } else {
@@ -370,7 +384,7 @@ impl<H: Host> Runtime<'_, H> {
                     // cursor]`): a `set` since the snapshot shows.
                     ModVerdict::Same if guard.cursor.is_some() => {
                         let cursor = self.host.iterator_cursor(&marker);
-                        let live = self.collection_elements(&source)?;
+                        let live = self.cursor_elements(&source)?;
                         // `Collections.CopiesList` inherits `AbstractList.Itr.next`.
                         // Its `get` uses `Objects.checkIndex`, so an empty list's
                         // exhausted iterator wraps that IOOBE as the cause of its
@@ -390,12 +404,9 @@ impl<H: Host> Runtime<'_, H> {
                                 frame: None,
                             });
                         }
+                        let element = cursor.and_then(|cursor| live.get(cursor).cloned());
                         let stepped = self.host.invoke_instance(r, receiver, args)?;
-                        Ok(Some(
-                            cursor
-                                .and_then(|cursor| live.get(cursor).cloned())
-                                .unwrap_or(stepped),
-                        ))
+                        Ok(Some(element.unwrap_or(stepped)))
                     }
                     ModVerdict::Same => Ok(None),
                     ModVerdict::Changed if !guard.deque => Err(concurrent_modification()),
