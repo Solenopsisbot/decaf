@@ -308,8 +308,28 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         }
     }
 
+    /// A counted write through an array view also invalidates raw aaloads.
+    /// Keep real bounds failures, since such a write cannot resize the array.
+    #[inline(never)]
+    pub(crate) fn uncertain_array_load(
+        &mut self,
+        array: &Value,
+        loaded: Result<Value, NativeError>,
+    ) -> Result<Value, NativeError> {
+        if loaded.is_ok() && self.collection_uncertain(array) {
+            self.host.unknown_operand_call(&MethodRef {
+                owner: "java/lang/reflect/Array".into(),
+                name: "get".into(),
+                descriptor: "(Ljava/lang/Object;I)Ljava/lang/Object;".into(),
+            })
+        } else {
+            loaded
+        }
+    }
+
     /// A view's or window's own members, answered on its array (see the
     /// module doc); `None` for any other receiver or member.
+    #[inline(never)]
     pub(crate) fn invoke_array_view(
         &mut self,
         r: &MethodRef,
@@ -322,6 +342,9 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         else {
             return Ok(None);
         };
+        if let Some(answer) = self.count_if_uncertain_identity_operand(r, 0xb9, receiver, args)? {
+            return Ok(Some(answer));
+        }
         self.pull_array_views();
         let elements = |this: &Self| -> Vec<Value> {
             this.arrays

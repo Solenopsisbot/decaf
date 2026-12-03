@@ -45,6 +45,58 @@ impl Walk {
 }
 
 impl<H: Host> Runtime<'_, H> {
+    /// Mutable entries have state of their own even without a backing map.
+    /// Immutable entries still expose their children to the reachability walk.
+    #[inline(never)]
+    pub(crate) fn mutable_entry_reachable(&self, value: &Value) -> bool {
+        if let Value::Host(handle) = value
+            && host_map_entry::is_entry(value)
+        {
+            return !matches!(
+                host_map_entry::entry_class(handle.key()),
+                host_map_entry::KEY_VALUE_HOLDER | host_map_entry::SIMPLE_IMMUTABLE_ENTRY
+            );
+        }
+        jar_object::object_class(value)
+            .is_some_and(|class| self.jar_extends(class, host_map_entry::SIMPLE_ENTRY))
+    }
+
+    /// Neutral collection results are marked at creation by the host. Keep
+    /// their possible backing provenance at the boundary. A modeled call may
+    /// count while returning known rows (e.g. the loader's known mod list),
+    /// so a method counter alone does not identify an unknown result.
+    #[inline(never)]
+    pub(crate) fn taint_counted_collection_result(
+        &mut self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+        result: &Value,
+    ) {
+        if (self.host_collection_kind(result).is_none() && !self.host.holds_collection(result))
+            || !self.collection_uncertain(result)
+        {
+            return;
+        }
+        self.mark_collection_uncertain(result);
+        if let Some(marker) = expect_ref(result) {
+            let source = receiver.into_iter().chain(args).find_map(|value| {
+                if self.host_collection_kind(value).is_some() || self.host.holds_collection(value) {
+                    expect_ref(value).filter(|key| *key != marker).cloned()
+                } else {
+                    None
+                }
+            });
+            if let Some(source) = source
+                && self.host.view_copy_source(marker).is_none()
+            {
+                self.host.note_view_copy(marker, &source);
+                self.host.note_view_kind(marker, &r.name);
+            }
+            self.host.mark_host_collection_uncertain(marker);
+        }
+    }
+
     /// An inherited host member is counted under its resolved superclass,
     /// while earlier model stages use the symbolic owner at the call site.
     /// Track both without mistaking a different, nested callee for this one.
@@ -221,7 +273,9 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 continue;
             }
-            if (self.host_collection_kind(&value).is_some() || self.host.holds_collection(&value))
+            if (self.host_collection_kind(&value).is_some()
+                || self.host.holds_collection(&value)
+                || self.mutable_entry_reachable(&value))
                 && !self.host.collection_contents_fixed(marker)
             {
                 self.mark_collection_uncertain(&value);
@@ -233,6 +287,10 @@ impl<H: Host> Runtime<'_, H> {
             // Follow backing handles instead of materializing a view. In
             // particular, a view over nCopies(Integer.MAX_VALUE, child) must
             // visit the one stored child, never allocate that many values.
+            let array = self
+                .host
+                .array_view_of(marker)
+                .map(|(array, _, _, _)| host_array::handle(array));
             let synchronized = self.host.synchronized_wrapped(&value);
             let set_from_map = self.host.set_from_map_source(&value);
             let sources = [
@@ -244,9 +302,11 @@ impl<H: Host> Runtime<'_, H> {
                     .map(|link| link.parent().to_owned()),
                 self.host.map_entry_source(&value),
             ];
-            let has_backing = synchronized.is_some()
+            let has_backing = array.is_some()
+                || synchronized.is_some()
                 || set_from_map.is_some()
                 || sources.iter().any(Option::is_some);
+            walk.extend(array.as_ref());
             walk.extend(synchronized.as_ref());
             walk.extend(set_from_map.as_ref());
             for source in sources.into_iter().flatten() {

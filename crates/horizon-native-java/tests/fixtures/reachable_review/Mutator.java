@@ -3,6 +3,8 @@ import java.util.*;
 import java.util.concurrent.atomic.*;
 import java.lang.ref.*;
 public class Mutator implements net.fabricmc.loader.api.metadata.ModMetadata {
+ public static java.util.List<String> collection() { return java.util.List.of("x"); }
+ public static void addSet(Object x) { ((java.util.Set<String>)x).add("added"); }
  public Collection<String> getLicense() { demo.Probe.global.clear(); return List.of(); }
  public Object getHand() { demo.Probe.global.clear(); return null; }
  public static void nothing() {}

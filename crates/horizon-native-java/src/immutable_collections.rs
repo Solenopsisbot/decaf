@@ -178,8 +178,15 @@ fn mutates(name: &str) -> bool {
 }
 
 impl<H: Host> Runtime<'_, H> {
+    fn uncertain_marker(value: &Value) -> Option<&str> {
+        match value {
+            Value::Host(handle) => Some(handle.key()),
+            _ => expect_ref(value).map(String::as_str),
+        }
+    }
+
     fn uncertain_key(collection: &Value) -> Option<String> {
-        expect_ref(collection).map(|marker| format!("{marker}|{UNCERTAIN_FIELD}"))
+        Self::uncertain_marker(collection).map(|marker| format!("{marker}|{UNCERTAIN_FIELD}"))
     }
 
     fn is_identity_collection(&self, collection: &Value) -> bool {
@@ -346,6 +353,8 @@ impl<H: Host> Runtime<'_, H> {
                 .contains_key(crate::reachable_taint::ALL_UNCERTAIN)
             && (self.host_collection_kind(collection).is_some()
                 || self.host.holds_collection(collection)
+                || self.mutable_entry_reachable(collection)
+                || crate::host_array::array_key(collection).is_some()
                 || matches!(collection, Value::Host(handle) if handle.kind() == HostKind::GuavaMultimap))
             && !expect_ref(collection)
                 .is_some_and(|marker| self.host.collection_contents_fixed(marker))
@@ -358,7 +367,7 @@ impl<H: Host> Runtime<'_, H> {
             return true;
         }
         if has_host_marked
-            && expect_ref(collection)
+            && Self::uncertain_marker(collection)
                 .is_some_and(|marker| self.host.is_host_collection_uncertain(marker))
         {
             return true;
@@ -396,9 +405,7 @@ impl<H: Host> Runtime<'_, H> {
             _ => {}
         }
         if self.collection_uncertain(value) || self.is_identity_collection(value) {
-            return crate::jar_object::object_key(value)
-                .or_else(|| expect_ref(value).map(String::as_str))
-                .map(str::to_owned);
+            return Self::uncertain_marker(value).map(str::to_owned);
         }
         // Live or wrapped `Map.Entry` handles (from `forEach`, `iterator().next()`,
         // `toArray(T[])`, `compute`/`merge`, etc.). Detached copies (`SimpleEntry`,
@@ -440,6 +447,9 @@ impl<H: Host> Runtime<'_, H> {
             return self.identity_root_marker_depth(&source_map, depth + 1);
         }
         let marker = expect_ref(value)?;
+        if let Some((array, _, _, _)) = self.host.array_view_of(marker) {
+            return self.identity_root_marker_depth(&crate::host_array::handle(array), depth + 1);
+        }
         if let Some(inner) = self.host.unmodifiable_view_source(marker) {
             return self
                 .identity_root_marker_depth(&crate::jar_object::stored_value(&inner), depth + 1);
@@ -672,6 +682,9 @@ impl<H: Host> Runtime<'_, H> {
     #[inline(never)]
     fn uncertain_direct_array_element(&self, value: &Value, r: &MethodRef) -> Option<Value> {
         let key = crate::host_array::array_key(value)?;
+        if self.collection_uncertain(value) {
+            return Some(value.clone());
+        }
         let data = self.arrays.get(key)?;
         data.references()
             .iter()
@@ -1514,7 +1527,16 @@ impl<H: Host> Runtime<'_, H> {
 
     /// Mark `collection` uncertain and drop any tracked identity provenance
     /// tokens so every later read or write on it is counted.
+    #[inline(never)]
     pub(crate) fn mark_collection_uncertain(&mut self, collection: &Value) {
+        // All Arrays.asList siblings and future views observe this same array.
+        if let Some((array, _, _, _)) =
+            expect_ref(collection).and_then(|marker| self.host.array_view_of(marker))
+            && let Some(key) = Self::uncertain_key(&crate::host_array::handle(array))
+        {
+            self.heap_flags |= crate::heap::HEAP_FLAG_UNCERTAIN_COLLECTION;
+            self.fields.insert(key, Value::Int(1));
+        }
         if let Some(key) = Self::uncertain_key(collection) {
             self.heap_flags |= crate::heap::HEAP_FLAG_UNCERTAIN_COLLECTION;
             self.fields.insert(key, Value::Int(1));
@@ -1627,6 +1649,24 @@ impl<H: Host> Runtime<'_, H> {
         changed: &Value,
     ) -> Result<Value, NativeError> {
         let neutral = self.host.unknown_operand_call(r)?;
+        // Preserve the printable empty shape of a neutral collection, while
+        // counting this rendering too. Never render its stale snapshot.
+        if (r.name == "toString" && r.descriptor == "()Ljava/lang/String;")
+            || (r.owner == "java/lang/String"
+                && r.name == "valueOf"
+                && r.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;")
+        {
+            let text = match self.host_collection_kind(changed) {
+                Some(object_methods::CollectionKind::Map) => Some("{}"),
+                Some(
+                    object_methods::CollectionKind::List | object_methods::CollectionKind::Set,
+                ) => Some("[]"),
+                None => None,
+            };
+            if let Some(text) = text {
+                return Ok(Value::Ref(Some(text.into())));
+            }
+        }
         if mutates(&r.name) {
             self.mark_collection_uncertain(changed);
         }

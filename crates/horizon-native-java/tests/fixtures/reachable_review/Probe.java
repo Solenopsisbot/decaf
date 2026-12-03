@@ -39,5 +39,17 @@ public class Probe {
  public static String descendingKeys() { return ""+map().descendingKeySet().size(); }
  public static String unmodifiableView() { return ""+Collections.unmodifiableMap(map()).size(); }
  public static String synchronizedView() { return ""+Collections.synchronizedMap(map()).size(); }
+ public static String sequencedListView() { var x=one(); Mutator.clearAndSet(x); return ""+((SequencedCollection<String>)x).reversed().size(); }
+ public static String sequencedSetView() { var x=new TreeSet<String>(List.of("x")); Mutator.addSet(x); return ""+((SequencedSet<String>)x).reversed().size(); }
+ public static String sequencedMapView() { return ""+((SequencedMap<String,String>)map()).reversed().size(); }
+ public static String sequencedKeyView() { return ""+((SequencedMap<String,String>)map()).sequencedKeySet().size(); }
+ public static String sequencedValuesView() { return ""+((SequencedMap<String,String>)map()).sequencedValues().size(); }
+ public static String sequencedEntryView() { return ""+((SequencedMap<String,String>)map()).sequencedEntrySet().size(); }
+ public static String unmodifiableSequencedList() { var x=one(); Mutator.clearAndSet(x); return ""+Collections.unmodifiableSequencedCollection(x).size(); }
+ public static String unmodifiableSequencedSet() { var x=new TreeSet<String>(List.of("x")); Mutator.addSet(x); return ""+Collections.unmodifiableSequencedSet(x).size(); }
+ public static String unmodifiableSequencedMap() { return ""+Collections.unmodifiableSequencedMap(map()).size(); }
+ public static String opaqueResultView() { return ""+Mutator.collection().size(); }
+ public static String opaqueResultText() { return Mutator.collection().toString(); }
+ public static String opaqueResultString() { return String.valueOf(Mutator.collection()); }
  public static void main(String[] names) throws Exception {for(String n:names) System.out.println(n+"="+Probe.class.getMethod(n).invoke(null));}
 }

@@ -1,3 +1,4 @@
+//! Reachability and late-view observations, including Java 25 sequenced interfaces.
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 use horizon_native_java::{Host, StdHost};
@@ -31,7 +32,11 @@ fn escaped_and_derived_collections_count_every_later_read() {
             &mut host,
         );
         let calls = host.unknown_host_calls();
-        let read = if name == "streamView" {
+        let read = if name == "opaqueResultText" {
+            "#toString("
+        } else if name == "opaqueResultString" {
+            "#valueOf("
+        } else if name == "streamView" {
             "#count("
         } else if name == "entryValue" {
             "#getValue("

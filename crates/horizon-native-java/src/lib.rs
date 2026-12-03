@@ -5243,6 +5243,9 @@ impl StdHost {
     pub(crate) fn mark_host_collection_uncertain(&mut self, marker: &str) {
         let target = self.synchronized_target(marker).to_owned();
         self.uncertain_collections.insert(target.clone());
+        if let Some(array) = self.array_view_array(&target).cloned() {
+            self.uncertain_collections.insert(array);
+        }
         let stamp = Host::mod_stamp(self, &target).bumped_unknown_contents();
         Host::store_mod_stamp(self, &target, stamp);
         if let Some(src) = Host::view_copy_source(self, &target) {
@@ -5289,7 +5292,11 @@ impl StdHost {
     /// (null, 0, false) a handler can observe.
     fn neutral_unmodelled_result(&mut self, descriptor: &str) -> Value {
         if let Some(kind) = empty_collection_kind(result_descriptor(descriptor)) {
-            return self.empty_collection(kind);
+            let value = self.empty_collection(kind);
+            if let Some(marker) = expect_ref(&value) {
+                self.mark_host_collection_uncertain(marker);
+            }
+            return value;
         }
         if result_descriptor(descriptor).starts_with('[') {
             return host_array::shared_empty(result_descriptor(descriptor));
@@ -19586,14 +19593,15 @@ fn is_codec_type(name: &str) -> bool {
 
 fn empty_collection_kind(descriptor: &str) -> Option<&'static str> {
     let name = descriptor.strip_prefix('L')?.strip_suffix(';')?;
-    if is_map_owner(name) {
+    if is_map_owner(name) || name == "java/util/SequencedMap" {
         Some("map")
-    } else if is_set_owner(name) {
+    } else if is_set_owner(name) || name == "java/util/SequencedSet" {
         Some("set")
     } else if is_list_owner(name)
         || matches!(
             name,
             "java/util/Collection"
+                | "java/util/SequencedCollection"
                 | "java/util/Queue"
                 | "java/util/Deque"
                 | "java/util/BlockingQueue"
@@ -39544,9 +39552,11 @@ impl<H: Host> Runtime<'_, H> {
         method_counted: bool,
         taint_receiver: Option<&Value>,
         args: &[Value],
+        result: &Value,
     ) {
         if !jar_body && method_counted {
             self.taint_counted_reachable(r, taint_receiver, args);
+            self.taint_counted_collection_result(r, taint_receiver, args, result);
         }
         if crate::guava_multimap::counted_call_may_mutate(r) {
             crate::guava_multimap::taint_operands(self, taint_receiver, args);
@@ -40864,6 +40874,11 @@ impl<H: Host> Runtime<'_, H> {
                     }) {
                         Some(value) => Ok(value),
                         None => Err(array_index_out_of_bounds(index, length)),
+                    };
+                    let loaded = if op == 0x32 {
+                        self.uncertain_array_load(&array, loaded)
+                    } else {
+                        loaded
                     };
                     // A Java bounds error is a catchable exception, so the
                     // frame's own table decides where it lands.
@@ -42563,6 +42578,7 @@ impl<H: Host> Runtime<'_, H> {
                                 > method_unknown_before,
                             taint_receiver.as_ref(),
                             &args,
+                            &value,
                         );
                     }
                     if self.host.counted_unknown_calls() == unknown_before
