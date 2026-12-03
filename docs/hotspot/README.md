@@ -48,5 +48,19 @@ in your report.
 Later waves: H7 Mixin on HotSpot (mod and shim targets, plus vanilla targets through Decaf's mixin→hook routing), H9
 memory and startup at 200 mods, H10 wiring into `mod/` behind a `hotspot` feature.
 
+## Design notes from the java-mods author (Sunrise team, 2026-12-03)
+
+- **Component swap for vanilla mixins (H7).** When a mod changes a piece of the game with a mixin into vanilla code that
+  Rust runs, replace just that component with the real Java version: load that class from the player's own game jar at
+  runtime, apply the mod's mixins to it, and route Sunrise's calls for that component to it. That's how `fork/java-mods`
+  handled it, and in practice mostly menus need it. It scales badly if many components are swapped, because game logic is
+  duplicated. So swap per component, only where a mod's mixin actually targets it, and keep everything else on shims and
+  Sunrise hooks. Mojang classes are never shipped; they're always read from the player's install.
+- **Runtime provisioning (H1).** Temurin can be redistributed. If no runtime is present, fetch a pinned and verified
+  Temurin and jlink it. With no runtime at all, fall back to Decaf's interpreter.
+- **The Sunrise mod API is expected to change drastically soon.** Keep everything that touches Sunrise (H10) behind a thin
+  layer in `mod/`. HotSpot, shims and the host stay independent of Sunrise's API.
+- Reading the JVM's memory directly from Rust was tried in java-mods and judged not worth it. Don't.
+
 `src/main.rs` and `java/decaf/rt/Driver.java` (the spike driver) are shared. H5a and H5b may split them into
 `src/loader/`; everyone else adds modules and the smallest call sites.
