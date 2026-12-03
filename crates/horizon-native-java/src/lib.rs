@@ -30,6 +30,7 @@ mod array_copy;
 mod array_data;
 mod array_deque;
 mod class_bytes;
+mod interner;
 mod pool_text;
 mod resource_bytes;
 pub use class_bytes::Bytecode;
