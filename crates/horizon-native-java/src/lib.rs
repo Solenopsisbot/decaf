@@ -31,6 +31,8 @@ mod array_data;
 mod array_deque;
 mod class_bytes;
 mod interner;
+mod jar_bytes;
+use jar_bytes::JarBytes;
 mod pool_text;
 mod resource_bytes;
 pub use class_bytes::Bytecode;
@@ -21761,7 +21763,9 @@ pub struct ClassBody {
     /// [`ClassFile::write`], [`weaver::weave_head`] and [`weaver::weave_return`]
     /// can reproduce and rewrite the byte ranges the parser does not model.
     /// Each parsed method's [`Method::code`] is a range of these same bytes.
-    raw: Arc<[u8]>,
+    /// A class read from a jar keeps them as the jar stored them (usually
+    /// deflated) until something reads them ([`JarBytes`]).
+    raw: Arc<JarBytes>,
     meta: ClassParsedMeta,
 }
 
@@ -21829,10 +21833,29 @@ impl ClassFile {
     /// Each row is already one bounded line, prefixed with the class's internal
     /// name.
     pub fn parse_with_warnings(bytes: &[u8]) -> Result<(Self, Vec<String>), NativeError> {
-        // The class keeps its bytes (see `ClassBody::raw`); copy them once into
-        // the shared backing up front so method bytecode can be ranges of it.
-        let raw: Arc<[u8]> = Arc::from(bytes);
-        let mut r = Reader::new(&raw);
+        Self::parse_backed(bytes, Arc::new(JarBytes::plain(bytes)))
+    }
+
+    /// [`Self::parse_with_warnings`] for a class a jar entry held: `bytes` is
+    /// what the jar read inflated (and CRC-checked), `deflated` the entry's
+    /// raw stored data when it was deflated. The class keeps `deflated` and
+    /// re-inflates on first use ([`JarBytes::from_entry`]); the parse itself is
+    /// over `bytes`, exactly as before.
+    pub(crate) fn parse_jar_entry(
+        bytes: &[u8],
+        deflated: Option<Vec<u8>>,
+        crc32: u32,
+    ) -> Result<(Self, Vec<String>), NativeError> {
+        Self::parse_backed(
+            bytes,
+            Arc::new(JarBytes::from_entry(bytes, deflated, crc32)),
+        )
+    }
+
+    /// Parse `bytes`, keeping `raw` (which holds the same bytes) as the class
+    /// file's backing.
+    fn parse_backed(bytes: &[u8], raw: Arc<JarBytes>) -> Result<(Self, Vec<String>), NativeError> {
+        let mut r = Reader::new(bytes);
         if r.u4()? != 0xCAFE_BABE {
             return Err(NativeError::InvalidClass("bad magic"));
         }
@@ -21872,7 +21895,7 @@ impl ClassFile {
             }
         }
         let fields = read_fields(&mut r, &pool)?;
-        let (methods, method_warnings) = read_methods(&mut r, &pool, &raw)?;
+        let (methods, method_warnings) = read_methods(&mut r, &pool, &raw, bytes)?;
         let (annotations, bootstrap_methods, warnings) = read_class_attributes(&mut r, &pool)?;
         let warnings = method_warnings
             .into_iter()
@@ -22844,7 +22867,14 @@ impl LinkedClassTable {
     /// failing the link: a service list is metadata, and one oversized file
     /// must not cost the whole jar its classes.
     fn link_services(&mut self, jar: &NativeJar) {
-        for name in jar.resources.keys() {
+        // Only service files are read: a jar keeps most payloads deflated
+        // until first read (`jar_bytes`), and `link_service_file` ignores
+        // every other name, so touching them would only inflate them.
+        for name in jar
+            .resources
+            .keys()
+            .filter(|name| name.starts_with("META-INF/services/"))
+        {
             if let Some(bytes) = jar.resource_bytes.get(name) {
                 self.link_service_file(name, bytes);
             }
@@ -23065,6 +23095,29 @@ pub struct NativeJar {
     /// Cached immutable jar metadata and per-`(side, linked, precedence)` runtime
     /// lookup tables (mixin configs, mixin index, unloadable pools, supertype queries).
     meta_cache: Arc<interface_mixins::JarMetaCache>,
+}
+
+/// Entry `index`'s stored data when the jar deflated it, for [`JarBytes`] to
+/// keep instead of the `len` inflated bytes the read already produced.
+///
+/// `None` for an entry too small to be worth it, a stored (uncompressed)
+/// entry, or any read error: the caller then keeps the inflated bytes, so this
+/// never changes what a jar read answers or refuses.
+fn deflated_entry<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    index: usize,
+    len: usize,
+) -> Option<Vec<u8>> {
+    if !jar_bytes::worth_deflating(len) {
+        return None;
+    }
+    let mut raw = zip.by_index_raw(index).ok()?;
+    if raw.compression() != zip::CompressionMethod::Deflated {
+        return None;
+    }
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut raw, &mut out).ok()?;
+    Some(out)
 }
 
 /// Zero-length array backing a host answer such as `Thread.getStackTrace`
@@ -24800,16 +24853,22 @@ impl NativeJar {
                 if !parse_classes && !metadata_entry {
                     continue;
                 }
+                let crc32 = e.crc32();
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut e, &mut bytes)
                     .map_err(|e| NativeError::Zip(e.to_string()))?;
+                drop(e);
                 if bytes.len() <= MAX_RESOURCE_BYTES
                     && resource_total.saturating_add(bytes.len()) <= MAX_RESOURCE_TOTAL
                 {
                     if !metadata_entry {
                         resource_total = resource_total.saturating_add(bytes.len());
                     }
-                    resource_bytes.insert(name.clone(), ResourceBytes::from(bytes.as_slice()));
+                    let deflated = deflated_entry(&mut zip, i, bytes.len());
+                    resource_bytes.insert(
+                        name.clone(),
+                        ResourceBytes::from_jar(JarBytes::from_entry(&bytes, deflated, crc32)),
+                    );
                 }
                 let text = || {
                     String::from_utf8(bytes.clone())
@@ -24833,10 +24892,13 @@ impl NativeJar {
                 if !parse_classes {
                     continue;
                 }
+                let crc32 = e.crc32();
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut e, &mut bytes)
                     .map_err(|e| NativeError::Zip(e.to_string()))?;
-                let (class, warnings) = ClassFile::parse_with_warnings(&bytes)?;
+                drop(e);
+                let deflated = deflated_entry(&mut zip, i, bytes.len());
+                let (class, warnings) = ClassFile::parse_jar_entry(&bytes, deflated, crc32)?;
                 for warning in warnings {
                     if class_annotation_warnings.len() >= MAX_CLASS_ANNOTATION_WARNINGS {
                         break;
@@ -24957,7 +25019,7 @@ impl NativeJar {
             let existing = self.classes.get(name).ok_or_else(|| {
                 NativeError::Metadata(format!("woven class {name} is not in this jar"))
             })?;
-            if *existing.raw != **bytes {
+            if existing.raw.bytes() != bytes.as_slice() {
                 self.classes.insert(name.clone(), parse_named(name, bytes)?);
             }
         }
@@ -45080,12 +45142,13 @@ fn read_visible_annotations(
     }
 }
 
-/// The methods table. `raw` is the class file `r` reads, so each method's
-/// bytecode becomes a shared range of it ([`Bytecode::range_of`]).
+/// The methods table. `raw` holds `base`, the class file `r` reads, so each
+/// method's bytecode becomes a shared range of it ([`Bytecode::range_of`]).
 fn read_methods(
     r: &mut Reader<'_>,
     pool: &[Cp],
-    raw: &Arc<[u8]>,
+    raw: &Arc<JarBytes>,
+    base: &[u8],
 ) -> Result<(Vec<Method>, Vec<String>), NativeError> {
     let mut warnings = Vec::new();
     let n = r.u2()? as usize;
@@ -45109,7 +45172,7 @@ fn read_methods(
                 max_stack = c.u2()?;
                 max_locals = c.u2()?;
                 let len = c.u4()? as usize;
-                code = Some(Bytecode::range_of(raw, c.bytes(len)?));
+                code = Some(Bytecode::range_of(raw, base, c.bytes(len)?));
             } else if attr == "RuntimeVisibleAnnotations" {
                 annotations.extend(read_visible_annotations(
                     bytes,
@@ -47810,7 +47873,7 @@ mod tests {
                 exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let callback = |owner: &str, access: u16| {
@@ -47831,7 +47894,7 @@ mod tests {
                     exceptions: Vec::new(),
                 }],
                 annotations: Vec::new(),
-                raw: Vec::new().into(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
                 meta: ClassParsedMeta::default(),
             })
         };
@@ -49007,7 +49070,7 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49076,7 +49139,7 @@ modId="minecraft"
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49191,7 +49254,7 @@ modId="minecraft"
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49244,7 +49307,7 @@ modId="minecraft"
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49288,7 +49351,7 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49389,7 +49452,7 @@ modId="minecraft"
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49496,7 +49559,7 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49528,7 +49591,7 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49586,7 +49649,7 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         })
     }
@@ -49625,7 +49688,7 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         })
     }
@@ -49737,7 +49800,7 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49800,7 +49863,7 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49839,7 +49902,7 @@ modId="minecraft"
             methods: vec![],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49865,7 +49928,7 @@ modId="minecraft"
             methods: vec![],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -49968,7 +50031,7 @@ mandatory = true
                 },
             ],
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         })
     }
@@ -50139,7 +50202,7 @@ mandatory = true
                         fields: Vec::new(),
                         methods: vec![entry_only_constructor()],
                         annotations: Vec::new(),
-                        raw: Vec::new().into(),
+                        raw: Arc::new(JarBytes::plain(Vec::new())),
                         meta: ClassParsedMeta::default(),
                     }),
                 ),
@@ -50307,7 +50370,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -51132,7 +51195,7 @@ mandatory = true
                 method("duplicateDouble", "()D", 0, vec![0x0f, 0x5c, 0x63, 0xaf]),
             ],
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -55291,7 +55354,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -55366,7 +55429,7 @@ mandatory = true
             methods: Vec::new(),
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         assert_eq!(
@@ -55411,7 +55474,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -55561,7 +55624,7 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -55602,7 +55665,7 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -55654,7 +55717,7 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([class]);
@@ -56252,7 +56315,7 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let classes = BTreeMap::from([(target.name.clone(), target)]);
@@ -56746,7 +56809,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let caller = ClassFile::from(ClassBody {
@@ -56801,7 +56864,7 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([caller, target]);
@@ -56881,7 +56944,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([target]);
@@ -59551,7 +59614,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let callback = ClassFile::from(ClassBody {
@@ -59574,7 +59637,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([target, callback]);
@@ -59619,7 +59682,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let callback = |name: &str| {
@@ -59642,7 +59705,7 @@ mandatory = true
                 }],
 
                 annotations: Vec::new(),
-                raw: Vec::new().into(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
                 meta: ClassParsedMeta::default(),
             })
         };
@@ -59698,7 +59761,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let callback = ClassFile::from(ClassBody {
@@ -59721,7 +59784,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([target, callback]);
@@ -59770,7 +59833,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let callback = ClassFile::from(ClassBody {
@@ -59792,7 +59855,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([target, callback]);
@@ -59839,7 +59902,7 @@ mandatory = true
                 exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let code = if override_result {
@@ -59880,7 +59943,7 @@ mandatory = true
                 exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([target, callback]);
@@ -59947,7 +60010,7 @@ mandatory = true
                 exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let callback = ClassFile::from(ClassBody {
@@ -59969,7 +60032,7 @@ mandatory = true
                 exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([target, callback]);
@@ -60088,7 +60151,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let replacement = ClassFile::from(ClassBody {
@@ -60110,7 +60173,7 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([target, replacement]);
@@ -60409,7 +60472,7 @@ mandatory = true
                 test_method("run", "(I)V", body, Vec::new()),
             ],
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         })
     }
@@ -60441,7 +60504,7 @@ mandatory = true
                 order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         })
     }
@@ -60864,7 +60927,7 @@ mandatory = true
                 order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([target_class(), mixin]);
@@ -61000,7 +61063,7 @@ mandatory = true
                 order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         })
     }
@@ -61123,7 +61186,7 @@ mandatory = true
                 order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         });
         let jar = NativeJar::from_classes([target_class(), mixin]);
@@ -61181,7 +61244,7 @@ mandatory = true
                 Vec::new(),
             )],
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         })
     }
@@ -61229,7 +61292,7 @@ mandatory = true
                 Vec::new(),
             )],
             annotations: Vec::new(),
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         })
     }
@@ -61495,7 +61558,7 @@ mandatory = true
                 order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new().into(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
         })
     }
@@ -62317,7 +62380,7 @@ mandatory = true
                 methods: Vec::new(),
                 fields: Vec::new(),
                 annotations: Vec::new(),
-                raw: Vec::new().into(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
                 meta: ClassParsedMeta::default(),
             }),
         );
@@ -62331,7 +62394,7 @@ mandatory = true
                 methods: Vec::new(),
                 fields: Vec::new(),
                 annotations: Vec::new(),
-                raw: Vec::new().into(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
                 meta: ClassParsedMeta::default(),
             }),
         );
