@@ -11,7 +11,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::StdHost;
+use horizon_native_java::{NativeError, StdHost, Value};
 use javac_fixture::Fixture;
 
 const PROBE: &str = r#"package demo;
@@ -68,12 +68,28 @@ public final class Probe {
 }
 "#;
 
-/// The text `method` returns and the unknown host calls it counted.
-fn run(method: &str) -> (String, Vec<(String, usize)>) {
+/// `method`'s answer and the unknown host calls it counted.
+fn run(method: &str) -> (Result<Value, NativeError>, Vec<(String, usize)>) {
     let fixture = Fixture::build("host-entry-set", &[("demo/Probe.java", PROBE)]);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = fixture.text_on(&mut host, method);
-    (text, host.unknown_host_calls())
+    let answer = fixture.jar.invoke_method(
+        "demo/Probe",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    (answer, host.unknown_host_calls())
+}
+
+/// The text `method` returns and the unknown host calls it counted.
+fn run_text(method: &str) -> (String, Vec<(String, usize)>) {
+    let (answer, calls) = run(method);
+    let text = match answer {
+        Ok(Value::Ref(Some(text))) => text,
+        other => panic!("{method} did not return a string: {other:?}"),
+    };
+    (text, calls)
 }
 
 fn counted(name: &str, times: usize) -> Vec<(String, usize)> {
@@ -81,20 +97,35 @@ fn counted(name: &str, times: usize) -> Vec<(String, usize)> {
 }
 
 /// JDK 25: `gk gk gv gk gk gv => true,false`. The first opaque entry access
-/// taints the backing map; obtaining the next entry view and reading that
-/// view must both count. An exact empty placeholder would hide the second read.
+/// taints the backing map; obtaining the next entry view must count. An
+/// exact empty placeholder would hide that read. Under #705 the counted view
+/// is an unknown reference, so the `contains` on it is refused.
 #[test]
 fn a_hash_map_entry_set_contains_a_jar_entry_is_counted() {
-    let (_, unknown) = run("hashMapEntrySetContainsJarEntry");
-    let mut expected = counted("contains", 2);
-    expected.insert(0, ("java/util/HashMap#entrySet()Ljava/util/Set;".into(), 1));
-    assert_eq!(unknown, expected);
+    let (answer, unknown) = run("hashMapEntrySetContainsJarEntry");
+    let refused = answer.as_ref().err().and_then(|error| match error {
+        NativeError::UnknownValueUsed { call } => Some(call.clone()),
+        other => panic!("not an unknown-value refusal: {other:?}"),
+    });
+    let expected = horizon_native_java::MethodRef {
+        owner: "java/util/HashMap".into(),
+        name: "entrySet".into(),
+        descriptor: "()Ljava/util/Set;".into(),
+    };
+    assert_eq!(refused, Some(expected));
+    assert_eq!(
+        unknown,
+        vec![
+            ("java/util/HashMap#entrySet()Ljava/util/Set;".into(), 1),
+            ("java/util/Set#contains(Ljava/lang/Object;)Z".into(), 1),
+        ]
+    );
 }
 
 /// JDK 25: `gv gk => true`.
 #[test]
 fn a_tree_map_entry_set_contains_a_jar_entry_is_counted() {
-    let (_, unknown) = run("treeMapEntrySetContainsJarEntry");
+    let (_, unknown) = run_text("treeMapEntrySetContainsJarEntry");
     assert_eq!(unknown, counted("contains", 1));
 }
 
@@ -102,7 +133,7 @@ fn a_tree_map_entry_set_contains_a_jar_entry_is_counted() {
 /// map, so its following size read must count as well.
 #[test]
 fn a_hash_map_entry_set_remove_of_a_jar_entry_is_counted() {
-    let (_, unknown) = run("hashMapEntrySetRemoveJarEntry");
+    let (_, unknown) = run_text("hashMapEntrySetRemoveJarEntry");
     let mut expected = counted("remove", 1);
     expected.insert(0, ("java/util/HashMap#size()I".into(), 1));
     assert_eq!(unknown, expected);

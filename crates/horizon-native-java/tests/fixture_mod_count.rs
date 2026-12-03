@@ -273,24 +273,67 @@ fn sub_lists_write_through_to_their_list() {
 }
 
 /// `trimToSize`, `Vector.removeElement` and `List.replaceAll` are counted
-/// by the host but still move `modCount` (`12CME`, as JDK 25).
+/// by the host but still move `modCount` (`12CME`, as JDK 25). The counted
+/// `trimToSize` leaves its list uncertain, so the text read after it counts
+/// too and #705 refuses that counted reference.
 #[test]
 fn members_the_host_counts_still_move_mod_count() {
     let fixture = fixture("members-the-host-counts-still-move-mod-c");
     let cases: &[(&str, &[(&str, usize)])] = &[
-        ("trimInLoop", &[("java/util/ArrayList#trimToSize()V", 1)]),
         (
             "vectorRemoveMissing",
-            &[("java/util/Vector#removeElement(Ljava/lang/Object;)Z", 1)],
+            &[
+                (
+                    "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
+                    1,
+                ),
+                ("java/util/Iterator#hasNext()Z", 1),
+                ("java/util/Vector#removeElement(Ljava/lang/Object;)Z", 1),
+            ],
         ),
         (
             "replaceAllInLoop",
-            &[(
-                "java/util/List#replaceAll(Ljava/util/function/UnaryOperator;)V",
-                1,
-            )],
+            &[
+                (
+                    "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
+                    1,
+                ),
+                ("java/util/Iterator#hasNext()Z", 1),
+                (
+                    "java/util/List#replaceAll(Ljava/util/function/UnaryOperator;)V",
+                    1,
+                ),
+            ],
         ),
     ];
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "trimInLoop",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, horizon_native_java::NativeError::UnknownValueUsed { call }
+            if call.owner == "java/lang/String" && call.name == "valueOf"
+                && call.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;"),
+        "{error:?}"
+    );
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![
+            (
+                "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(),
+                1
+            ),
+            ("java/util/ArrayList#trimToSize()V".into(), 1),
+            ("java/util/Iterator#hasNext()Z".into(), 1),
+        ]
+    );
     let mut host = fixture.jar.seed_host(StdHost::new());
     let error = fixture
         .jar
@@ -320,14 +363,30 @@ fn members_the_host_counts_still_move_mod_count() {
 
     for (method, expected) in cases {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        fixture.text_on(&mut host, method);
-        let counted = host.unknown_host_calls();
-        for (call, count) in *expected {
-            assert!(
-                counted.iter().any(|(c, n)| c == call && n == count),
-                "{method}: {counted:?}"
-            );
-        }
+        let error = fixture
+            .jar
+            .invoke_method(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, horizon_native_java::NativeError::UnknownValueUsed { call }
+                if call.owner == "java/lang/String" && call.name == "valueOf"
+                    && call.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;"),
+            "{method}: {error:?}"
+        );
+        let mut counted = host.unknown_host_calls();
+        counted.sort();
+        let mut expected: Vec<(String, usize)> = expected
+            .iter()
+            .map(|(c, n)| ((*c).to_owned(), *n))
+            .collect();
+        expected.sort();
+        assert_eq!(counted, expected, "{method}");
     }
 }
 

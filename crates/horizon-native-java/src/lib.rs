@@ -40437,6 +40437,35 @@ impl<H: Host> Runtime<'_, H> {
         let unknown_before = self.host.counted_unknown_calls();
         let method_unknown_before = self.counted_boundary_calls(&r, op, receiver.as_ref());
         let mut dispatched: Option<Value> = None;
+        // From here a dispatched arm holds this call's operands, so a throw it
+        // raises after the host counted (`List#sort` under a comparator that
+        // changed the list) taints what that counted code could have reached,
+        // exactly as an answer does (`finish_invoke_dispatch`). The arms above
+        // ran before the operands existed and keep the first definition.
+        macro_rules! invoke_or_catch {
+            ($at:expr, $call:expr) => {
+                match $call {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.taint_thrown_call(
+                            &r,
+                            jar_body,
+                            self.counted_boundary_calls(&r, op, taint_receiver.as_ref())
+                                > method_unknown_before,
+                            taint_receiver.as_ref(),
+                            &args,
+                            unknown_before,
+                        );
+                        let (handler, value) =
+                            self.deliver_throw(error, file, class, method, desc, $at)?;
+                        stack.clear();
+                        stack.push(value);
+                        pc = handler;
+                        return Ok((InvokeFrameStep::Continue, pc, frame_modified_identity));
+                    }
+                }
+            };
+        }
         // SetFromMap inherits AbstractSet.equals. Handle it at
         // the runtime boundary so an argument whose class is a
         // jar implementation of Set is checked through its own
@@ -41587,6 +41616,33 @@ impl<H: Host> Runtime<'_, H> {
         Ok((InvokeFrameStep::Next, pc, frame_modified_identity))
     }
 
+    /// A dispatched call that threw after the host counted: the same taint an answer gets
+    /// (`finish_invoke_dispatch`), since the counted code ran before it threw. Known calls
+    /// only drop the static-root cache, as a modelled reference write may add an edge.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn taint_thrown_call(
+        &mut self,
+        r: &MethodRef,
+        jar_body: bool,
+        method_counted: bool,
+        taint_receiver: Option<&Value>,
+        args: &[Value],
+        unknown_before: usize,
+    ) {
+        if self.host.counted_unknown_calls() > unknown_before {
+            self.post_dispatch_counted_taint(
+                r,
+                jar_body,
+                method_counted,
+                taint_receiver,
+                args,
+                &Value::Void,
+            );
+        }
+        self.invalidate_static_graph_after_known_call(unknown_before, args);
+    }
+
     /// The steps every answer `invoke_method_instruction` dispatched goes through before it
     /// reaches the operand stack: counted taint, the counted-answer mark, Optional answers,
     /// the `modCount` check and synchronized sub-list tags. Shared with
@@ -41666,13 +41722,26 @@ impl<H: Host> Runtime<'_, H> {
             PendingInvoke::Jar(pending) => pending,
             PendingInvoke::Callback(pending) => return self.invoke_pending_callback(*pending),
         };
-        let value = self.invoke(
+        let value = match self.invoke(
             &method.owner,
             &method.name,
             &method.descriptor,
             receiver,
             &args,
-        )?;
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                self.taint_thrown_call(
+                    &call_site,
+                    true,
+                    false,
+                    taint_receiver.as_ref(),
+                    &args,
+                    unknown_before,
+                );
+                return Err(error);
+            }
+        };
         if self.host.counted_unknown_calls() > unknown_before {
             self.post_dispatch_counted_taint(
                 &call_site,
@@ -41708,15 +41777,35 @@ impl<H: Host> Runtime<'_, H> {
             mod_token,
             sync_sub_list_tag,
         } = pending;
-        let value = match self.invoke_callback(&receiver, &args)? {
+        let thrown = |this: &mut Self, error| {
+            this.taint_thrown_call(
+                &call_site,
+                false,
+                this.counted_boundary_calls(&call_site, opcode, taint_receiver.as_ref())
+                    > method_unknown_before,
+                taint_receiver.as_ref(),
+                &args,
+                unknown_before,
+            );
+            error
+        };
+        let value = match self.invoke_callback(&receiver, &args) {
+            Ok(value) => value,
+            Err(error) => return Err(thrown(self, error)),
+        };
+        let value = match value {
             // A method reference whose target returns a primitive (`list::add` as a
             // `Function`) is boxed by the lambda's own synthetic method in Java, which the
             // callback path bypasses; a library interface's answer is boxed or unboxed to
             // the interface method's return the same way (`lambda_boxing.rs`).
-            Some(value) => box_callback_result(self, &receiver, value, &method.descriptor)?,
+            Some(value) => box_callback_result(self, &receiver, value, &method.descriptor),
             // A lambda the runtime cannot run is the host's call to answer (and count),
             // not a silent default.
-            None => self.invoke_host_or_client_reload_instance(&method, &receiver, &args)?,
+            None => self.invoke_host_or_client_reload_instance(&method, &receiver, &args),
+        };
+        let value = match value {
+            Ok(value) => value,
+            Err(error) => return Err(thrown(self, error)),
         };
         self.finish_invoke_dispatch(
             &call_site,

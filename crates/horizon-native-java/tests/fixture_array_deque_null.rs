@@ -14,7 +14,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::StdHost;
+use horizon_native_java::{NativeError, StdHost};
 
 const ORACLE: &str = include_str!("fixtures/array_deque_null/java25.txt");
 
@@ -66,17 +66,40 @@ fn array_deque_rejects_null_elements_exactly_as_java_25_does() {
 /// the array first, so the layout `forEach` reads is no longer known: the
 /// `forEach` after it is counted, not answered from the layout that predates
 /// the call. (Java's answer is in the oracle; the layout model does not
-/// follow a call that threw, so Horizon does not claim it.)
+/// follow a call that threw, so Horizon does not claim it.) The counted
+/// `forEach` reaches the builder its action appends to, so the text read of
+/// that builder counts and #705 refuses the counted reference.
 #[test]
 fn for_each_after_a_failed_add_all_stays_counted() {
     let fixture = fixture();
     let mut host = fixture.jar.seed_host(StdHost::new());
-    fixture.text_on(&mut host, LAYOUT_ROW);
-    let counted = host.unknown_host_calls();
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            LAYOUT_ROW,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
     assert!(
-        counted
-            .iter()
-            .any(|(call, _)| call == "java/util/ArrayDeque#forEach(Ljava/util/function/Consumer;)V"),
-        "forEach was answered after a failed addAll: {counted:?}"
+        matches!(&error, NativeError::UnknownValueUsed { call }
+            if call.owner == "java/lang/String" && call.name == "valueOf"
+                && call.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;"),
+        "{error:?}"
+    );
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![
+            (
+                "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(),
+                1
+            ),
+            (
+                "java/util/ArrayDeque#forEach(Ljava/util/function/Consumer;)V".into(),
+                1
+            ),
+        ]
     );
 }
