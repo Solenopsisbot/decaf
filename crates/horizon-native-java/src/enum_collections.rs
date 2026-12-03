@@ -1,11 +1,12 @@
-//! EnumSet/EnumMap factories require the complete enum universe. Jar values()
-//! and captured host enum lists supply it; outside classes without either stay
-//! counted. New uncertain collections carry the same taint as mutated ones.
+//! Full-universe operations require independently captured completeness facts.
+//! Sparse collections may still hold verified known constants of a partial
+//! model. Unknown members and unknown observations count and taint their results.
 
 use super::*;
 
 enum EnumUniverse {
     Exact(Vec<Value>),
+    Partial(Vec<Value>),
     NotEnum,
     Unknown,
 }
@@ -62,20 +63,62 @@ impl<H: Host> Runtime<'_, H> {
         if let Some(values) = crate::host_jdk_constant::enum_values(class) {
             return Ok(EnumUniverse::Exact(values));
         }
-        let values = MethodRef {
-            owner: class.to_owned(),
-            name: "values".into(),
-            descriptor: format!("()[L{class};"),
-        };
-        let before = self.host.unknown_call_count();
-        if let Some(array) = self.invoke_game_enum_values(&values) {
-            if self.host.unknown_call_count() != before {
+        if class == crate::host_path::FML_PATHS_CLASS {
+            return Ok(EnumUniverse::Partial(
+                crate::enum_universes_263::FML_PATH_MEMBERS
+                    .iter()
+                    .map(|name| crate::host_path::fml_path_value(name))
+                    .collect(),
+            ));
+        }
+        // The values() model is not a completeness authority. Check its named
+        // inventory against a separate real-jar capture before trusting it.
+        let expected = if class.starts_with("net/minecraft/") {
+            let Some(expected) = crate::enum_universes_263::game_constants(class) else {
+                return Ok(EnumUniverse::Unknown);
+            };
+            let model = crate::game_enum_constants(class)
+                .or_else(|| crate::entity_registration::enum_constant_names(class))
+                .or_else(|| crate::vanilla_values::enum_constant_names(class));
+            if model != Some(expected) {
                 return Ok(EnumUniverse::Unknown);
             }
-            return Ok(self
-                .array(&array)
-                .map(|values| EnumUniverse::Exact(values.into_owned()))
-                .unwrap_or(EnumUniverse::Unknown));
+            Some(expected.len())
+        } else {
+            // Independently captured JDK / loader inventories (their model
+            // modules cite the API/version). No arbitrary successful values()
+            // implementation can opt a new class into this boundary.
+            match class {
+                "java/nio/file/StandardOpenOption" => Some(10),
+                "java/nio/file/LinkOption" => Some(1),
+                "java/nio/file/StandardCopyOption" => Some(3),
+                "java/util/stream/Collector$Characteristics" => Some(3),
+                "org/slf4j/event/Level" => Some(5),
+                "net/fabricmc/loader/api/metadata/ModOrigin$Kind" => Some(3),
+                "net/fabricmc/loader/api/metadata/ModEnvironment" => Some(3),
+                "net/fabricmc/loader/api/metadata/CustomValue$CvType" => Some(6),
+                "net/fabricmc/api/EnvType" => Some(2),
+                "net/neoforged/fml/config/ModConfig$Type" => Some(4),
+                _ => None,
+            }
+        };
+        if let Some(expected) = expected {
+            let values = MethodRef {
+                owner: class.to_owned(),
+                name: "values".into(),
+                descriptor: format!("()[L{class};"),
+            };
+            let before = self.host.unknown_call_count();
+            if let Some(array) = self.invoke_game_enum_values(&values) {
+                if self.host.unknown_call_count() != before {
+                    return Ok(EnumUniverse::Unknown);
+                }
+                return Ok(self
+                    .owned_array(&array)
+                    .filter(|values| values.len() == expected)
+                    .map(|values| EnumUniverse::Exact(values.into_owned()))
+                    .unwrap_or(EnumUniverse::Unknown));
+            }
         }
         if crate::jvm_dispatch::jdk_skeleton_proves_not_enum(class) {
             Ok(EnumUniverse::NotEnum)
@@ -113,6 +156,23 @@ impl<H: Host> Runtime<'_, H> {
             Value::Ref(Some(class)) => Some(class.clone()),
             value => host_class::class_name(value).map(str::to_owned),
         }
+    }
+
+    pub(crate) fn enum_map_knows_key(
+        &mut self,
+        map: &Value,
+        key: &Value,
+    ) -> Result<Option<bool>, NativeError> {
+        let Some(class) = crate::jar_object::object_key(map)
+            .and_then(|marker| self.enum_type_field(marker, "enum-map-type"))
+        else {
+            return Ok(None);
+        };
+        let members = match self.enum_universe(&class)? {
+            EnumUniverse::Exact(values) | EnumUniverse::Partial(values) => values,
+            _ => return Ok(Some(false)),
+        };
+        Ok(Some(members.contains(key)))
     }
 
     fn make_enum_set(&mut self, class: &str, values: Vec<Value>) -> Option<Value> {
@@ -185,6 +245,43 @@ impl<H: Host> Runtime<'_, H> {
             // paths to enforce their element type. Keep them COUNTED until
             // those paths are modelled; never let the generic host list
             // silently accept a foreign enum.
+            if r.name == "addAll" {
+                if self.collection_uncertain(receiver) {
+                    return self.count_and_taint_collection(r, receiver).map(Some);
+                }
+                let Some(source) = args.first() else {
+                    return self.count_and_taint_collection(r, receiver).map(Some);
+                };
+                let typed_source = crate::jar_object::object_key(source)
+                    .and_then(|marker| self.enum_type_field(marker, "enum-set-type"))
+                    .is_some();
+                if !typed_source || self.collection_uncertain(source) {
+                    return self.count_and_taint_collection(r, receiver).map(Some);
+                }
+                let universe = match self.enum_universe(&enum_class)? {
+                    EnumUniverse::Exact(values) | EnumUniverse::Partial(values) => values,
+                    _ => return self.count_and_taint_collection(r, receiver).map(Some),
+                };
+                let (Some(mut values), Some(incoming)) = (
+                    self.host.mutable_collection_values(receiver),
+                    self.host.mutable_collection_values(source),
+                ) else {
+                    return self.count_and_taint_collection(r, receiver).map(Some);
+                };
+                if incoming.iter().any(|value| !universe.contains(value)) {
+                    return self.count_and_taint_collection(r, receiver).map(Some);
+                }
+                let old_len = values.len();
+                for value in incoming {
+                    if !values.contains(&value) {
+                        values.push(value);
+                    }
+                }
+                values.sort_by_key(|value| universe.iter().position(|constant| constant == value));
+                let changed = values.len() != old_len;
+                self.host.replace_mutable_collection(receiver, values);
+                return Ok(Some(Value::Int(i32::from(changed))));
+            }
             if matches!(
                 r.name.as_str(),
                 "addAll" | "retainAll" | "removeAll" | "removeIf"
@@ -222,8 +319,9 @@ impl<H: Host> Runtime<'_, H> {
                 if self.collection_uncertain(receiver) {
                     return self.count_and_taint_collection(r, receiver).map(Some);
                 }
-                let EnumUniverse::Exact(universe) = self.enum_universe(&enum_class)? else {
-                    return self.count_and_taint_collection(r, receiver).map(Some);
+                let universe = match self.enum_universe(&enum_class)? {
+                    EnumUniverse::Exact(values) | EnumUniverse::Partial(values) => values,
+                    _ => return self.count_and_taint_collection(r, receiver).map(Some),
                 };
                 let Some(mut values) = self.host.mutable_collection_values(receiver) else {
                     return self.count_and_taint_collection(r, receiver).map(Some);
@@ -256,7 +354,7 @@ impl<H: Host> Runtime<'_, H> {
                         .map(Some);
                 };
                 return Ok(Some(match self.enum_universe(class)? {
-                    EnumUniverse::Exact(_) => {
+                    EnumUniverse::Exact(_) | EnumUniverse::Partial(_) => {
                         self.host.register_mutable_collection(receiver, "map");
                         if let Some(marker) = crate::jar_object::object_key(receiver) {
                             self.fields.insert(
@@ -327,7 +425,7 @@ impl<H: Host> Runtime<'_, H> {
                     return Ok(Some(value));
                 };
                 return Ok(Some(match self.enum_universe(&class)? {
-                    EnumUniverse::Exact(universe) => {
+                    EnumUniverse::Exact(universe) | EnumUniverse::Partial(universe) => {
                         if source_values
                             .chunks(2)
                             .any(|pair| pair.len() != 2 || !universe.contains(&pair[0]))
@@ -411,7 +509,10 @@ impl<H: Host> Runtime<'_, H> {
                         frame: None,
                     });
                 }
-                EnumUniverse::Unknown => self.counted_enum_result(r)?,
+                EnumUniverse::Partial(_) if r.name == "noneOf" => self
+                    .make_enum_set(class, Vec::new())
+                    .ok_or_else(|| NativeError::UnknownHostCall(r.clone()))?,
+                EnumUniverse::Partial(_) | EnumUniverse::Unknown => self.counted_enum_result(r)?,
             }
         } else if r.name == "range"
             && r.descriptor == "(Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;"
@@ -423,7 +524,9 @@ impl<H: Host> Runtime<'_, H> {
             };
             let universe = match self.enum_universe(&class)? {
                 EnumUniverse::Exact(values) => values,
-                EnumUniverse::Unknown => return Ok(Some(self.counted_enum_result(r)?)),
+                EnumUniverse::Partial(_) | EnumUniverse::Unknown => {
+                    return Ok(Some(self.counted_enum_result(r)?));
+                }
                 EnumUniverse::NotEnum => return Ok(Some(self.counted_enum_result(r)?)),
             };
             let (Some(start), Some(end)) = (
@@ -516,7 +619,7 @@ impl<H: Host> Runtime<'_, H> {
                 return Ok(Some(self.counted_enum_result(r)?));
             };
             let universe = match self.enum_universe(&class)? {
-                EnumUniverse::Exact(values) => values,
+                EnumUniverse::Exact(values) | EnumUniverse::Partial(values) => values,
                 EnumUniverse::Unknown => return Ok(Some(self.counted_enum_result(r)?)),
                 EnumUniverse::NotEnum => return Ok(Some(self.counted_enum_result(r)?)),
             };
@@ -541,7 +644,7 @@ impl<H: Host> Runtime<'_, H> {
                 return Ok(Some(self.counted_enum_result(r)?));
             };
             let universe = match self.enum_universe(&class)? {
-                EnumUniverse::Exact(values) => values,
+                EnumUniverse::Exact(values) | EnumUniverse::Partial(values) => values,
                 EnumUniverse::Unknown => return Ok(Some(self.counted_enum_result(r)?)),
                 EnumUniverse::NotEnum => return Ok(Some(self.counted_enum_result(r)?)),
             };

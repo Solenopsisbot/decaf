@@ -191,6 +191,9 @@ impl<H: Host> Runtime<'_, H> {
     /// Resolve a known enum constant's ordinal (either host-modelled or
     /// declared in a jar enum class).
     pub(crate) fn known_enum_ordinal(&mut self, value: &Value) -> Option<i32> {
+        if let Some(name) = crate::runtime::host_path::fml_path_name(value) {
+            return crate::runtime::enum_universes_263::fml_path_ordinal(name);
+        }
         if let Value::Host(handle) = value
             && let Some(values) = handle
                 .class()
@@ -330,7 +333,13 @@ impl<H: Host> Runtime<'_, H> {
         }
         if !matches!(
             r.name.as_str(),
-            "put" | "compute" | "computeIfAbsent" | "computeIfPresent" | "merge" | "replaceAll"
+            "put"
+                | "putAll"
+                | "compute"
+                | "computeIfAbsent"
+                | "computeIfPresent"
+                | "merge"
+                | "replaceAll"
         ) {
             return Ok(None);
         }
@@ -345,6 +354,55 @@ impl<H: Host> Runtime<'_, H> {
         };
         if !is_map_owner(&class) {
             return Ok(None);
+        }
+        if class == "java/util/EnumMap" && r.name == "putAll" {
+            let Some(source) = args.first() else {
+                return self.count_and_taint_collection(r, map).map(Some);
+            };
+            if self.collection_uncertain(source)
+                || crate::runtime::jar_object::object_class(source)
+                    .is_some_and(|class| self.class(class).is_some())
+            {
+                return self.count_and_taint_collection(r, map).map(Some);
+            }
+            let Some(incoming) = self.host.mutable_collection_values(source) else {
+                return self.count_and_taint_collection(r, map).map(Some);
+            };
+            if incoming.len() % 2 != 0 {
+                return self.count_and_taint_collection(r, map).map(Some);
+            }
+            let mut entries = self.collection_elements(map)?;
+            for pair in incoming.as_chunks::<2>().0 {
+                if self.enum_map_knows_key(map, &pair[0])? != Some(true) {
+                    return self.count_and_taint_collection(r, map).map(Some);
+                }
+                if let Some(index) = entries
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .position(|entry| entry[0] == pair[0])
+                {
+                    entries[index * 2 + 1] = pair[1].clone();
+                } else {
+                    entries.extend_from_slice(pair);
+                }
+            }
+            if !self.sort_enum_map_entries(&mut entries) {
+                return self.count_and_taint_collection(r, map).map(Some);
+            }
+            self.host.replace_mutable_collection(map, entries);
+            return Ok(Some(Value::Void));
+        }
+        if class == "java/util/EnumMap"
+            && matches!(
+                r.name.as_str(),
+                "put" | "compute" | "computeIfAbsent" | "computeIfPresent" | "merge"
+            )
+            && let Some(key) = args.first()
+            && self.enum_map_knows_key(map, key)? == Some(false)
+            && (*key != Value::Ref(None) || self.host.unknown_call_count() != 0)
+        {
+            return self.count_and_taint_collection(r, map).map(Some);
         }
         // Keep `EnumMap` entries in enum ordinal order on `put`.
         if class == "java/util/EnumMap"
@@ -364,7 +422,9 @@ impl<H: Host> Runtime<'_, H> {
                 std::mem::replace(&mut entries[idx * 2 + 1], value.clone())
             } else {
                 entries.extend([key.clone(), value.clone()]);
-                self.sort_enum_map_entries(&mut entries);
+                if !self.sort_enum_map_entries(&mut entries) {
+                    return self.count_and_taint_collection(r, map).map(Some);
+                }
                 Value::Ref(None)
             };
             self.host.replace_mutable_collection(map, entries);
@@ -463,8 +523,8 @@ impl<H: Host> Runtime<'_, H> {
                     live[idx * 2 + 1] = val.clone();
                 } else {
                     live.extend([key.clone(), val.clone()]);
-                    if kind == OtherMapKind::EnumMap {
-                        self.sort_enum_map_entries(&mut live);
+                    if kind == OtherMapKind::EnumMap && !self.sort_enum_map_entries(&mut live) {
+                        return self.count_and_taint_collection(r, map).map(Some);
                     }
                 }
                 self.host.replace_mutable_collection(map, live);
@@ -554,8 +614,8 @@ impl<H: Host> Runtime<'_, H> {
             live[idx * 2 + 1] = new_val.clone();
         } else {
             live.extend([key.clone(), new_val.clone()]);
-            if kind == OtherMapKind::EnumMap {
-                self.sort_enum_map_entries(&mut live);
+            if kind == OtherMapKind::EnumMap && !self.sort_enum_map_entries(&mut live) {
+                return self.count_and_taint_collection(r, map).map(Some);
             }
         }
         self.host.replace_mutable_collection(map, live);

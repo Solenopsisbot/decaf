@@ -136,8 +136,7 @@ const CASES: &[(&str, Outcome)] = &[
     ("fWatchKind", Counted),
     ("fWatchSvc", Counted),
     ("fmlEnum", Counted),
-    // FMLPaths models selected roots, not the complete enum universe (#605).
-    ("fmlEnumMap", Counted),
+    ("fmlEnumMap", Exact(r#"{MODSDIR=1}"#)),
     ("fmlHashSet", Exact(r#"2true"#)),
     ("fmlJij", Counted),
     ("fmlSwitch", Counted),

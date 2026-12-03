@@ -121,7 +121,6 @@ fn unknown_universes_count_each_factory_and_each_later_read() {
             "noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
         ),
         ("libraryMap", "EnumMap", "<init>(Ljava/lang/Class;)V"),
-        ("fmlMapClass", "EnumMap", "<init>(Ljava/lang/Class;)V"),
         (
             "unknownClassAll",
             "EnumSet",

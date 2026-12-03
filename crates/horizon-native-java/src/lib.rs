@@ -75,6 +75,7 @@ mod dfu_pair_ops;
 mod entity_registration;
 mod entrypoint_role;
 mod enum_collections;
+mod enum_universes_263;
 mod enum_value_of;
 pub mod events;
 mod executors;
@@ -18533,9 +18534,9 @@ fn game_enum_constants(owner: &str) -> Option<&'static [&'static str]> {
             &["ADD_VALUE", "ADD_MULTIPLIED_BASE", "ADD_MULTIPLIED_TOTAL"]
         }
         "net/minecraft/world/entity/HumanoidArm" => &["LEFT", "RIGHT"],
-        "net/minecraft/world/entity/EquipmentSlot" => {
-            &["MAINHAND", "OFFHAND", "FEET", "LEGS", "CHEST", "HEAD"]
-        }
+        "net/minecraft/world/entity/EquipmentSlot" => &[
+            "MAINHAND", "OFFHAND", "FEET", "LEGS", "CHEST", "HEAD", "BODY", "SADDLE",
+        ],
         "net/minecraft/world/level/block/Rotation" => &[
             "NONE",
             "CLOCKWISE_90",
