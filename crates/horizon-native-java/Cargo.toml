@@ -21,3 +21,7 @@ libc = "=0.2.190"
 
 [lints]
 workspace = true
+
+[[example]]
+name = "pack-memory-slope"
+path = "../../tools/pack-memory-slope/main.rs"
