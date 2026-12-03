@@ -1940,7 +1940,7 @@ impl<'a> PoolBuilder<'a> {
         if let Some(index) = self.position(|cp| matches!(cp, Cp::Utf8(v) if v == value)) {
             return Ok(index);
         }
-        self.push(Cp::Utf8(value.to_owned()))
+        self.push(Cp::Utf8(value.into()))
     }
 
     fn class(&mut self, name: &str) -> Result<u16, String> {
@@ -2030,7 +2030,7 @@ fn pool_push(pool: &mut Vec<Cp>, constant: Cp) -> u16 {
 }
 
 fn pool_utf8(pool: &mut Vec<Cp>, value: &str) -> u16 {
-    pool_push(pool, Cp::Utf8(value.to_owned()))
+    pool_push(pool, Cp::Utf8(value.into()))
 }
 
 fn pool_class(pool: &mut Vec<Cp>, name: &str) -> u16 {
@@ -10020,7 +10020,7 @@ mod tests {
         assert_eq!(class.write().unwrap(), woven, "woven class round-trips");
         let method = class.method(name, descriptor).unwrap();
         (
-            method.code.clone().unwrap(),
+            method.code.as_deref().unwrap().to_vec(),
             method.max_stack,
             method.max_locals,
         )

@@ -73,6 +73,11 @@ impl LinkedClassTable {
             .map(|(marker, bytes)| (marker.as_str(), bytes.as_slice()))
     }
 
+    /// The shared payload of a resource a linked jar holds.
+    pub(crate) fn resource_payload(&self, name: &str) -> Option<&ResourceBytes> {
+        self.resources.get(name).map(|(_, bytes)| bytes)
+    }
+
     /// Per-jar `data/` resource layers across all linked/nested jars.
     pub(crate) fn data_layers(&self) -> &[crate::runtime::pack_order::JarDataLayer] {
         &self.data_layers

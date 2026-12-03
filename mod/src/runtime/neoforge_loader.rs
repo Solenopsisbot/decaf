@@ -610,8 +610,8 @@ const MODS_TOML: &str = "META-INF/neoforge.mods.toml";
 /// A jar's mod file list: `neoforge.mods.toml`, or an older NeoForge's or
 /// Forge's `mods.toml`.
 pub(crate) fn mods_toml(
-    resources: &std::collections::BTreeMap<String, Vec<u8>>,
-) -> Option<&Vec<u8>> {
+    resources: &std::collections::BTreeMap<String, crate::runtime::ResourceBytes>,
+) -> Option<&crate::runtime::ResourceBytes> {
     resources
         .get(MODS_TOML)
         .or_else(|| resources.get("META-INF/mods.toml"))
@@ -619,7 +619,7 @@ pub(crate) fn mods_toml(
 
 /// Whether `toml` (a `neoforge.mods.toml`) declares mod `id` under
 /// `modLoader="javafml"`: FML then builds an `FMLModContainer` for it.
-fn is_javafml(toml: Option<&Vec<u8>>, id: &str) -> bool {
+fn is_javafml(toml: Option<&crate::runtime::ResourceBytes>, id: &str) -> bool {
     toml.is_some_and(|bytes| javafml_mod_ids(&String::from_utf8_lossy(bytes)).contains(&id))
 }
 

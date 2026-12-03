@@ -473,7 +473,7 @@ fn method_code<'a, H: Host>(
         .ok_or_else(|| format!("{class} is not a jar class"))?;
     let code = file
         .method(name, descriptor)
-        .and_then(|method| method.code.clone())
+        .and_then(|method| method.code.as_deref().map(<[u8]>::to_vec))
         .ok_or_else(|| format!("{class}.{name}{descriptor} has no code"))?;
     let handlers = file
         .exception_handlers(name, descriptor)

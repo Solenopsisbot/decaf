@@ -2915,8 +2915,8 @@ fn subscribe_methods(
         };
         let target = MethodRef {
             owner: class.to_owned(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         };
         out.listeners.push(GameListener {
             event,

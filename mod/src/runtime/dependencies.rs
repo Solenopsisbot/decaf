@@ -92,7 +92,7 @@ impl LoadPlan {
 /// same either way.
 fn mod_ids(jar: &NativeJar) -> Vec<String> {
     let mut bundled = Vec::new();
-    let entry = |name: &str| jar.resource_bytes.get(name).cloned();
+    let entry = |name: &str| jar.resource_bytes.get(name).map(|bytes| bytes.to_vec());
     let mut budget = MAX_NESTED_MODS;
     fabric_provided(&entry, 0, &mut budget, &mut bundled);
     let mut budget = MAX_NESTED_MODS;

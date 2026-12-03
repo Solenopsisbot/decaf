@@ -50,7 +50,7 @@ impl ClassFile {
                     .ok()
                     .map(SwitchLabel::Class),
                 Cp::String(text) => match self.pool.get(*text as usize)? {
-                    Cp::Utf8(text) => Some(SwitchLabel::String(text.clone())),
+                    Cp::Utf8(text) => Some(SwitchLabel::String(text.to_string())),
                     _ => None,
                 },
                 Cp::LossyString => Some(SwitchLabel::LossyString),
