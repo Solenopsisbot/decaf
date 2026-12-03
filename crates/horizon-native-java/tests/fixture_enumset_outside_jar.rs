@@ -2,7 +2,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::StdHost;
+use horizon_native_java::{NativeError, StdHost, Value};
 use javac_fixture::Fixture;
 
 const PROBE: &str = include_str!("fixtures/enumset_outside_jar/demo/Probe.java");
@@ -42,112 +42,245 @@ fn known_universes_match_java25_without_counting() {
     }
 }
 
+/// What a counted row must do on the combined tree: the factory's (or an
+/// earlier counted call's) answer is an opaque placeholder since #705, so the
+/// first observation of it refuses, naming the counted call it came from.
+/// `EnumMap` constructors return nothing to observe, so their rows still run to
+/// a counted `size()` and answer its neutral placeholder.
+enum Outcome {
+    /// `NativeError::UnknownValueUsed` naming this counted call.
+    Refused(&'static str),
+    /// A neutral counted answer (not the JVM's, so its text is not asserted).
+    Neutral,
+}
+use Outcome::{Neutral, Refused};
+
 #[test]
 fn unknown_universes_count_each_factory_and_each_later_read() {
     let fixture = fixture("enumset-outside-jar-counted");
-    // Explicit counted rows: check every arity and both copy overloads separately.
-    let rows = [
+    // Explicit counted rows: check every arity and both copy overloads separately,
+    // each with the exact counted calls of a fresh host.
+    //
+    // Since #705 a counted reference is opaque. `Thread.State` constants are
+    // themselves counted static reads, so the `EnumSet.of` rows refuse at the
+    // first constant they pass (an array store, for the varargs row) before
+    // the factory runs; every other `EnumSet` row refuses at the `size()` read
+    // of the counted factory's set. The old "and its later read counts" check
+    // is that refusal: no later read of the set can answer.
+    let rows: &[(&str, Outcome, &[(&str, usize)])] = &[
         (
             "jdkAll",
-            "EnumSet",
-            "allOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+            Refused("java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;"),
+            &[(
+                "java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+                1,
+            )],
         ),
         (
             "jdkNone",
-            "EnumSet",
-            "noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+            Refused("java/util/EnumSet#noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;"),
+            &[(
+                "java/util/EnumSet#noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+                1,
+            )],
         ),
         (
             "jdkRange",
-            "EnumSet",
-            "range(Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            Refused("java/util/EnumSet#range(Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;"),
+            &[
+                ("java/time/DayOfWeek#MONDAYLjava/time/DayOfWeek;", 1),
+                ("java/time/DayOfWeek#WEDNESDAYLjava/time/DayOfWeek;", 1),
+                (
+                    "java/util/EnumSet#range(Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;",
+                    1,
+                ),
+            ],
         ),
         (
             "jdkOf1",
-            "EnumSet",
-            "of(Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            Refused("java/lang/Thread$State#NEWLjava/lang/Thread$State;"),
+            &[("java/lang/Thread$State#NEWLjava/lang/Thread$State;", 1)],
         ),
         (
             "jdkOf2",
-            "EnumSet",
-            "of(Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            Refused("java/lang/Thread$State#NEWLjava/lang/Thread$State;"),
+            &[
+                ("java/lang/Thread$State#NEWLjava/lang/Thread$State;", 1),
+                ("java/lang/Thread$State#RUNNABLELjava/lang/Thread$State;", 1),
+            ],
         ),
         (
             "jdkOf3",
-            "EnumSet",
-            "of(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            Refused("java/lang/Thread$State#NEWLjava/lang/Thread$State;"),
+            &[
+                ("java/lang/Thread$State#BLOCKEDLjava/lang/Thread$State;", 1),
+                ("java/lang/Thread$State#NEWLjava/lang/Thread$State;", 1),
+                ("java/lang/Thread$State#RUNNABLELjava/lang/Thread$State;", 1),
+            ],
         ),
         (
             "jdkOf4",
-            "EnumSet",
-            "of(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            Refused("java/lang/Thread$State#NEWLjava/lang/Thread$State;"),
+            &[
+                ("java/lang/Thread$State#BLOCKEDLjava/lang/Thread$State;", 1),
+                ("java/lang/Thread$State#NEWLjava/lang/Thread$State;", 1),
+                ("java/lang/Thread$State#RUNNABLELjava/lang/Thread$State;", 1),
+                ("java/lang/Thread$State#WAITINGLjava/lang/Thread$State;", 1),
+            ],
         ),
         (
             "jdkOf5",
-            "EnumSet",
-            "of(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            Refused("java/lang/Thread$State#NEWLjava/lang/Thread$State;"),
+            &[
+                ("java/lang/Thread$State#BLOCKEDLjava/lang/Thread$State;", 1),
+                ("java/lang/Thread$State#NEWLjava/lang/Thread$State;", 1),
+                ("java/lang/Thread$State#RUNNABLELjava/lang/Thread$State;", 1),
+                (
+                    "java/lang/Thread$State#TIMED_WAITINGLjava/lang/Thread$State;",
+                    1,
+                ),
+                ("java/lang/Thread$State#WAITINGLjava/lang/Thread$State;", 1),
+            ],
         ),
         (
             "jdkVarargs",
-            "EnumSet",
-            "of(Ljava/lang/Enum;[Ljava/lang/Enum;)Ljava/util/EnumSet;",
+            Refused("java/lang/Thread$State#RUNNABLELjava/lang/Thread$State;"),
+            &[
+                ("java/lang/Thread$State#NEWLjava/lang/Thread$State;", 1),
+                ("java/lang/Thread$State#RUNNABLELjava/lang/Thread$State;", 1),
+            ],
         ),
         (
             "jdkComplement",
-            "EnumSet",
-            "complementOf(Ljava/util/EnumSet;)Ljava/util/EnumSet;",
+            Refused("java/util/EnumSet#complementOf(Ljava/util/EnumSet;)Ljava/util/EnumSet;"),
+            &[
+                (
+                    "java/util/EnumSet#complementOf(Ljava/util/EnumSet;)Ljava/util/EnumSet;",
+                    1,
+                ),
+                (
+                    "java/util/EnumSet#noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+                    1,
+                ),
+            ],
         ),
         (
             "jdkCopyCollection",
-            "EnumSet",
-            "copyOf(Ljava/util/Collection;)Ljava/util/EnumSet;",
+            Refused("java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;"),
+            &[(
+                "java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+                1,
+            )],
         ),
         (
             "jdkCopySet",
-            "EnumSet",
-            "copyOf(Ljava/util/EnumSet;)Ljava/util/EnumSet;",
+            Refused("java/util/EnumSet#noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;"),
+            &[(
+                "java/util/EnumSet#noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+                1,
+            )],
         ),
-        ("jdkMapClass", "EnumMap", "<init>(Ljava/lang/Class;)V"),
-        ("jdkMapMap", "EnumMap", "<init>(Ljava/util/Map;)V"),
-        ("jdkMapEnumMap", "EnumMap", "<init>(Ljava/util/EnumMap;)V"),
+        (
+            "jdkMapClass",
+            Neutral,
+            &[
+                ("java/util/EnumMap#<init>(Ljava/lang/Class;)V", 1),
+                ("java/util/EnumMap#size()I", 1),
+            ],
+        ),
+        (
+            "jdkMapMap",
+            Neutral,
+            &[
+                ("java/util/EnumMap#<init>(Ljava/lang/Class;)V", 1),
+                ("java/util/EnumMap#<init>(Ljava/util/Map;)V", 1),
+                ("java/util/EnumMap#size()I", 1),
+            ],
+        ),
+        (
+            "jdkMapEnumMap",
+            Neutral,
+            &[
+                ("java/util/EnumMap#<init>(Ljava/lang/Class;)V", 1),
+                ("java/util/EnumMap#<init>(Ljava/util/EnumMap;)V", 1),
+                ("java/util/EnumMap#size()I", 1),
+            ],
+        ),
         (
             "libraryAll",
-            "EnumSet",
-            "allOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+            Refused("java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;"),
+            &[(
+                "java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+                1,
+            )],
         ),
         (
             "libraryNone",
-            "EnumSet",
-            "noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+            Refused("java/util/EnumSet#noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;"),
+            &[(
+                "java/util/EnumSet#noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+                1,
+            )],
         ),
-        ("libraryMap", "EnumMap", "<init>(Ljava/lang/Class;)V"),
+        (
+            "libraryMap",
+            Neutral,
+            &[
+                ("java/util/EnumMap#<init>(Ljava/lang/Class;)V", 1),
+                ("java/util/EnumMap#size()I", 1),
+            ],
+        ),
         (
             "unknownClassAll",
-            "EnumSet",
-            "allOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+            Refused("java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;"),
+            &[
+                (
+                    "java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+                    1,
+                ),
+                ("outside/LibraryEnum#type()Ljava/lang/Class;", 1),
+            ],
         ),
         (
             "unknownClassNone",
-            "EnumSet",
-            "noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+            Refused("java/util/EnumSet#noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;"),
+            &[
+                (
+                    "java/util/EnumSet#noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+                    1,
+                ),
+                ("outside/LibraryEnum#type()Ljava/lang/Class;", 1),
+            ],
         ),
-        ("unknownClassMap", "EnumMap", "<init>(Ljava/lang/Class;)V"),
+        (
+            "unknownClassMap",
+            Refused("outside/LibraryEnum#type()Ljava/lang/Class;"),
+            &[("outside/LibraryEnum#type()Ljava/lang/Class;", 1)],
+        ),
     ];
-    for (method, owner, factory) in rows {
+    for (method, outcome, expected) in rows {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        let before = host.unknown_host_calls();
-        let _neutral = fixture.text_on(&mut host, method);
-        let calls = host.unknown_host_calls();
-        assert_ne!(calls, before, "{method}");
-        let factory = format!("java/util/{owner}#{factory}");
-        let read = format!("java/util/{owner}#size()I");
-        for expected in [factory, read] {
-            assert!(
-                calls
-                    .iter()
-                    .any(|(call, count)| call == &expected && *count > 0),
-                "{method}: missing {expected}: {calls:?}"
-            );
+        let answer = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        match (outcome, &answer) {
+            (Refused(call), Err(NativeError::UnknownValueUsed { call: used })) => assert_eq!(
+                format!("{}#{}{}", used.owner, used.name, used.descriptor),
+                *call,
+                "{method}"
+            ),
+            (Neutral, Ok(Value::Ref(Some(_)))) => {}
+            _ => panic!("{method}: unexpected {answer:?}"),
         }
+        let expected: Vec<(String, usize)> = expected
+            .iter()
+            .map(|(call, count)| ((*call).to_owned(), *count))
+            .collect();
+        assert_eq!(host.unknown_host_calls(), expected, "{method}");
     }
 }

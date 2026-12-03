@@ -1,7 +1,7 @@
 //! Real 26.3 / loader 12.0.12 oracle for universe completeness and sparse enum maps.
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
-use horizon_native_java::{StdHost, Value};
+use horizon_native_java::{NativeError, StdHost, Value};
 use javac_fixture::Fixture;
 
 const ORACLE: &str = include_str!("fixtures/enum_universe_review/java25.txt");
@@ -89,49 +89,60 @@ fn sparse_enum_maps_keep_known_contents_exact() {
     );
 }
 
+/// Runs `method` on a fresh host and checks that it refuses on the opaque
+/// answer of `call` (#705: a counted reference is opaque, and its first
+/// observation refuses), and that exactly `expected` was counted.
+fn refused_with_exact_counts(
+    fixture: &Fixture,
+    method: &str,
+    call: &str,
+    expected: &[(&str, usize)],
+) {
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let answer = fixture.jar.invoke_method_with_args(
+        "demo/Probe",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    );
+    match &answer {
+        Err(NativeError::UnknownValueUsed { call: used }) => assert_eq!(
+            format!("{}#{}{}", used.owner, used.name, used.descriptor),
+            call,
+            "{method}"
+        ),
+        other => panic!("{method}: expected a refusal on {call}, got {other:?}"),
+    }
+    let expected: Vec<(String, usize)> = expected
+        .iter()
+        .map(|(call, count)| ((*call).to_owned(), *count))
+        .collect();
+    assert_eq!(host.unknown_host_calls(), expected, "{method}");
+}
+
+/// `FMLPaths.FMLCONFIG` is a counted static read. Since #705 its answer is
+/// opaque, and `EnumMap.put` refuses on that key before it can write (or
+/// taint) the map, so neither the `put` nor the later `size()` is reached.
+/// The known enum class's `EnumMap` constructor still runs uncounted.
 #[test]
 fn unknown_keys_taint_a_sparse_enum_map() {
     let fixture = fixture("enum-universe-review-unknown");
-    let mut host = fixture.jar.seed_host(StdHost::new());
-    let _neutral = fixture.text_on(&mut host, "fmlUnknownKey");
-    let calls = host.unknown_host_calls();
-    for expected in [
-        "net/neoforged/fml/loading/FMLPaths#FMLCONFIGLnet/neoforged/fml/loading/FMLPaths;",
-        "java/util/EnumMap#put(Ljava/lang/Enum;Ljava/lang/Object;)Ljava/lang/Object;",
-        "java/util/EnumMap#size()I",
-    ] {
-        assert!(
-            calls
-                .iter()
-                .any(|(call, count)| call == expected && *count == 1),
-            "{expected}: {calls:?}"
-        );
-    }
-    assert!(
-        !calls
-            .iter()
-            .any(|(call, _)| call.contains("EnumMap#<init>")),
-        "known enum class constructor was counted: {calls:?}"
-    );
+    let config = "net/neoforged/fml/loading/FMLPaths#FMLCONFIGLnet/neoforged/fml/loading/FMLPaths;";
+    refused_with_exact_counts(&fixture, "fmlUnknownKey", config, &[(config, 1)]);
 }
 
+/// The counted `allOf` answers an opaque set (#705); its `size()` refuses.
 #[test]
 fn a_historical_owner_without_real_263_class_files_is_not_a_trusted_universe() {
     let fixture = fixture("enum-universe-review-excluded");
-    let mut host = fixture.jar.seed_host(StdHost::new());
-    let _neutral = fixture.text_on(&mut host, "excludedOwner");
-    assert_eq!(
-        host.unknown_host_calls(),
-        vec![
-            (
-                "java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;".into(),
-                1
-            ),
-            ("java/util/EnumSet#size()I".into(), 1),
-        ]
-    );
+    let all_of = "java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;";
+    refused_with_exact_counts(&fixture, "excludedOwner", all_of, &[(all_of, 1)]);
 }
 
+/// Each counted factory answers an opaque set (#705), and the later `size()`
+/// read refuses on it rather than answering a neutral count.
 #[test]
 fn partial_models_count_full_universe_operations_and_later_reads() {
     let fixture = fixture("enum-universe-review-partial");
@@ -146,13 +157,7 @@ fn partial_models_count_full_universe_operations_and_later_reads() {
             "range(Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;",
         ),
     ] {
-        let mut host = fixture.jar.seed_host(StdHost::new());
-        let _neutral = fixture.text_on(&mut host, method);
-        let mut expected = vec![
-            (format!("java/util/EnumSet#{factory}"), 1),
-            ("java/util/EnumSet#size()I".into(), 1),
-        ];
-        expected.sort();
-        assert_eq!(host.unknown_host_calls(), expected, "{method}");
+        let factory = format!("java/util/EnumSet#{factory}");
+        refused_with_exact_counts(&fixture, method, &factory, &[(&factory, 1)]);
     }
 }
