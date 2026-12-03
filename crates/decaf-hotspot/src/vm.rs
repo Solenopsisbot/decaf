@@ -1,0 +1,376 @@
+//! A process owns at most one HotSpot VM, even after a successful shutdown.
+
+use jni::errors::{Error as JniError, JniError::ThreadDetached, StartJvmError};
+use jni::{AttachGuard, InitArgsBuilder, JNIEnv, JNIVersion, JavaVM, JvmError};
+use std::env;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum VmError {
+    #[error("HotSpot startup has already been attempted in this process")]
+    AlreadyStarted,
+    #[error("unknown DECAF_JVM_PROFILE {0:?} (expected lowmem or throughput)")]
+    UnknownProfile(String),
+    #[error("{0} contains non-Unicode text")]
+    InvalidEnvironment(&'static str),
+    #[error("cannot read runtime information from {}: {source}", path.display())]
+    Release {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("expected a Java 25 runtime at {}, found JAVA_VERSION={version:?}", home.display())]
+    WrongRuntime { home: PathBuf, version: String },
+    #[error("invalid JVM option: {0}")]
+    Options(#[from] JvmError),
+    #[error("starting HotSpot: {0}")]
+    Start(#[from] StartJvmError),
+    #[error("this thread is already attached")]
+    AlreadyAttached,
+    #[error("attaching to HotSpot: {0}")]
+    Attach(#[source] JniError),
+    #[error("JNI thread did not detach")]
+    Detach,
+    #[error("unsupported implicit or unmanaged JVM option: {0}")]
+    Unmanaged(String),
+    #[error("starting JVM shutdown worker: {0}")]
+    ShutdownWorker(#[source] std::io::Error),
+    #[error("HotSpot shutdown exceeded its deadline")]
+    ShutdownTimeout,
+    #[error("HotSpot shutdown worker disconnected")]
+    ShutdownDisconnected,
+    #[error("destroying HotSpot: {0}")]
+    Destroy(#[source] JniError),
+}
+
+pub struct VmConfig {
+    pub java_home: PathBuf,
+    pub class_path: String,
+    pub options: Vec<String>,
+}
+
+impl VmConfig {
+    pub fn from_env(class_path: &str) -> Result<Self, VmError> {
+        fn setting(key: &'static str) -> Result<String, VmError> {
+            match env::var(key) {
+                Ok(s) => Ok(s),
+                Err(env::VarError::NotPresent) => Ok(String::new()),
+                Err(_) => Err(VmError::InvalidEnvironment(key)),
+            }
+        }
+        let profile = match setting("DECAF_JVM_PROFILE")?.as_str() {
+            "" => "",
+            "lowmem" => include_str!("../scripts/runtime/lowmem.opts"),
+            "throughput" => include_str!("../scripts/runtime/throughput.opts"),
+            other => return Err(VmError::UnknownProfile(other.into())),
+        };
+        let extra = setting("DECAF_JVM_OPTS")?;
+        let java_home = match env::var_os("DECAF_JAVA_HOME").or_else(|| env::var_os("JAVA_HOME")) {
+            Some(home) if !home.is_empty() => PathBuf::from(home),
+            _ => java_locator::locate_java_home()
+                .map_err(StartJvmError::NotFound)?
+                .into(),
+        };
+        Ok(Self {
+            java_home,
+            class_path: class_path.into(),
+            options: profile
+                .lines()
+                .chain(extra.split_whitespace())
+                .map(String::from)
+                .collect(),
+        })
+    }
+}
+
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+#[must_use = "the process owner must explicitly shut down the VM after releasing JNI resources"]
+pub struct Vm(JavaVM);
+
+impl Vm {
+    pub fn create(config: &VmConfig) -> Result<Self, VmError> {
+        if STARTED.load(Ordering::Acquire) {
+            return Err(VmError::AlreadyStarted);
+        }
+        let path = config.java_home.join("release");
+        let release =
+            std::fs::read_to_string(&path).map_err(|source| VmError::Release { path, source })?;
+        let version = release
+            .lines()
+            .find_map(|line| line.strip_prefix("JAVA_VERSION="))
+            .unwrap_or("")
+            .trim_matches('"');
+        if version.split(['.', '+', '-']).next() != Some("25") {
+            return Err(VmError::WrongRuntime {
+                home: config.java_home.clone(),
+                version: version.into(),
+            });
+        }
+        let mut implicit = false;
+        for key in ["_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"] {
+            if let Some(value) = env::var_os(key).filter(|v| !v.is_empty()) {
+                implicit = true;
+                // HotSpot interprets quoted words here, outside the invocation arguments.
+                // Reject indirect flag files and archive controls that it could apply
+                // after our own options. Preserve unrelated inherited tuning/properties.
+                let flags = value.to_string_lossy().replace(['"', '\''], "");
+                if flags.split_whitespace().any(|f| {
+                    f.starts_with("-XX:AOT")
+                        || f.starts_with("-XX:SharedArchiveFile")
+                        || f.starts_with("-XX:Flags=")
+                        || f.starts_with("-XX:VMOptionsFile=")
+                        || f.starts_with("-Xshare:")
+                        || f == "-XX:+RequireSharedSpaces"
+                }) {
+                    return Err(VmError::Unmanaged(key.into()));
+                }
+            }
+        }
+        let mut options = config.options.clone();
+        let raw_archive = |opt: &str| {
+            opt.starts_with("-XX:AOTCache=")
+                || opt.starts_with("-XX:SharedArchiveFile=")
+                || opt.starts_with("-XX:AOTMode=")
+                || opt == "-Xshare:on"
+                || opt == "-XX:+RequireSharedSpaces"
+        };
+        if options.iter().any(|s| raw_archive(s)) {
+            eprintln!(
+                "Decaf: ignoring unkeyed archive options; starting without application archive"
+            );
+            options.retain(|s| !raw_archive(s));
+            options.push("-Xshare:off".into());
+        }
+        for opt in &options {
+            if opt.starts_with("-XX:AOT")
+                || opt == "-Xshare:dump"
+                || opt.starts_with("-XX:Flags=")
+                || opt.starts_with("-XX:VMOptionsFile=")
+                || opt.starts_with("-Djava.class.path=")
+            {
+                return Err(VmError::Unmanaged(opt.clone()));
+            }
+        }
+        if cfg!(debug_assertions) {
+            options.push("-Xss4m".into());
+        }
+        let effective = VmConfig {
+            java_home: config.java_home.clone(),
+            class_path: config.class_path.clone(),
+            options,
+        };
+        if STARTED.swap(true, Ordering::AcqRel) {
+            return Err(VmError::AlreadyStarted);
+        }
+        let managed = if implicit && env::var_os("DECAF_ARCHIVE_MODE").is_some() {
+            eprintln!("Decaf: implicit JVM options present; starting without application archive");
+            vec!["-Xshare:off".into()]
+        } else {
+            crate::archive::managed_options(&effective)
+        };
+        let cp = format!("-Djava.class.path={}", config.class_path);
+        let mut args = InitArgsBuilder::new().version(JNIVersion::V8).option(&*cp);
+        for opt in effective.options.iter().chain(&managed) {
+            args = args.option(opt.as_str());
+        }
+        let args = args.build().inspect_err(|_| {
+            STARTED.store(false, Ordering::Release);
+        })?;
+        let dir = if cfg!(windows) {
+            "bin/server"
+        } else {
+            "lib/server"
+        };
+        let lib = java_locator::get_jvm_dyn_lib_file_name();
+        let result = JavaVM::with_libjvm(args, || Ok(config.java_home.join(dir).join(lib)));
+        // dlopen errors occur before JNI_CreateJavaVM. A failed JNI invocation
+        // can have partially initialized process-wide state, so do not retry that case.
+        if matches!(result, Err(StartJvmError::LoadError(..))) {
+            STARTED.store(false, Ordering::Release);
+        }
+        Ok(Self(result?))
+    }
+
+    /// One guard per native thread. Reuse it for nested calls to keep local refs valid.
+    pub fn attach(&self) -> Result<ThreadAttachment<'_>, VmError> {
+        match self.0.get_env() {
+            Err(JniError::JniCall(ThreadDetached)) => (),
+            Ok(_) => return Err(VmError::AlreadyAttached),
+            Err(e) => return Err(VmError::Attach(e)),
+        }
+        self.0
+            .attach_current_thread()
+            .map(|guard| ThreadAttachment {
+                guard: Some(guard),
+                vm: &self.0,
+            })
+            .map_err(VmError::Attach)
+    }
+
+    /// Destroy the VM after reporting. On timeout the worker retains the VM and continues shutdown.
+    ///
+    /// # Safety
+    /// The caller must uphold the same contract as `destroy`.
+    pub unsafe fn destroy_bounded(self, deadline: std::time::Duration) -> Result<(), VmError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("decaf-vm-shutdown".into())
+            .spawn(move || {
+                // SAFETY: exclusive ownership and caller's shutdown contract.
+                let _ = tx.send(unsafe { self.0.destroy() }.map_err(VmError::Destroy));
+            })
+            .map_err(VmError::ShutdownWorker)?;
+        match rx.recv_timeout(deadline) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(VmError::ShutdownTimeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(VmError::ShutdownDisconnected)
+            }
+        }
+    }
+
+    /// Destroy this VM with the default five-second deadline. Timeout leaves shutdown in progress.
+    /// Keep the JVM library, registered native code and callback dependencies loaded.
+    ///
+    /// # Safety
+    /// Release all JNI state first, including global/weak references and independent
+    /// JavaVM handles obtained from JNIEnv. Quiesce all native callbacks and detach
+    /// all native workers (including daemons). Call from outside a Java stack frame.
+    pub unsafe fn destroy(self) -> Result<(), VmError> {
+        // SAFETY: the caller upholds JavaVM::destroy's shutdown contract.
+        unsafe { self.destroy_bounded(std::time::Duration::from_secs(5)) }
+    }
+}
+
+/// Detaches on drop. Neither the attachment nor its environment can move across threads.
+pub struct ThreadAttachment<'vm> {
+    guard: Option<AttachGuard<'vm>>,
+    vm: &'vm JavaVM,
+}
+
+impl ThreadAttachment<'_> {
+    pub fn find_class(&mut self, name: &str) -> jni::errors::Result<jni::objects::JClass<'_>> {
+        // SAFETY: this operation only returns a local ref tied to this guard.
+        unsafe { self.raw_env() }.find_class(name)
+    }
+
+    /// # Safety
+    /// Keep independent JavaVM handles, derived environments and their local references
+    /// within this attachment. Never detach or destroy the VM through a derived handle.
+    ///
+    /// ```compile_fail
+    /// use decaf_hotspot::vm::ThreadAttachment;
+    /// fn escape(guard: &mut ThreadAttachment<'_>) -> jni::JavaVM {
+    ///     guard.raw_env().get_java_vm().unwrap()
+    /// }
+    /// ```
+    pub unsafe fn raw_env(&mut self) -> JNIEnv<'_> {
+        // SAFETY: guard is exclusively borrowed, caller upholds the escape contract.
+        unsafe {
+            JNIEnv::from_raw(self.guard.as_ref().unwrap().get_raw()).expect("attached environment")
+        }
+    }
+
+    fn release(&mut self) -> Result<(), VmError> {
+        if let Some(guard) = self.guard.take() {
+            drop(guard);
+            // jni-rs discards DetachCurrentThread's return code. Verify via JNI GetEnv.
+            match self.vm.get_env() {
+                Err(JniError::JniCall(ThreadDetached)) => (),
+                _ => return Err(VmError::Detach),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn detach(mut self) -> Result<(), VmError> {
+        self.release()
+    }
+}
+
+impl Drop for ThreadAttachment<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.release() {
+            eprintln!("Decaf: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn lifecycle() {
+        let config = VmConfig::from_env("").unwrap();
+        let bad_home = VmConfig {
+            java_home: PathBuf::from("missing-jdk-for-vm-test"),
+            ..VmConfig::from_env("").unwrap()
+        };
+        assert!(matches!(
+            Vm::create(&bad_home),
+            Err(VmError::Release { .. })
+        ));
+        let vm = std::thread::scope(|threads| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| threads.spawn(|| Vm::create(&config)))
+                .collect();
+            let mut owners =
+                workers
+                    .into_iter()
+                    .filter_map(|worker| match worker.join().unwrap() {
+                        Ok(vm) => Some(vm),
+                        Err(VmError::AlreadyStarted) => None,
+                        Err(e) => panic!("unexpected startup error: {e}"),
+                    });
+            let owner = owners.next().expect("one successful invocation");
+            assert!(owners.next().is_none());
+            owner
+        });
+        assert!(matches!(Vm::create(&config), Err(VmError::AlreadyStarted)));
+        // Even an invalid second config is rejected before inspecting any files.
+        assert!(matches!(
+            Vm::create(&bad_home),
+            Err(VmError::AlreadyStarted)
+        ));
+        let barrier = Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let guard = vm.attach();
+                    barrier.wait();
+                    let mut guard = guard.unwrap();
+                    assert!(matches!(vm.attach(), Err(VmError::AlreadyAttached)));
+                    guard.find_class("java/lang/String").unwrap();
+                    guard.detach().unwrap();
+                    assert!(matches!(
+                        vm.0.get_env(),
+                        Err(JniError::JniCall(ThreadDetached))
+                    ));
+                    vm.attach().unwrap().find_class("java/lang/Object").unwrap();
+                });
+            }
+        });
+        {
+            let mut guard = vm.attach().unwrap();
+            // SAFETY: fixture retains no JavaVM, environment or references past the guard.
+            let mut env = unsafe { guard.raw_env() };
+            assert_eq!(
+                crate::native::boundary(&mut env, 0, |_| panic!("native fixture")),
+                0
+            );
+            let thrown = env.exception_occurred().unwrap();
+            env.exception_clear().unwrap();
+            assert!(
+                env.is_instance_of(thrown, "java/lang/InternalError")
+                    .unwrap()
+            );
+        }
+        // SAFETY: all four workers have joined; no JNI resources escape them.
+        unsafe { vm.destroy() }.unwrap();
+        assert!(matches!(Vm::create(&config), Err(VmError::AlreadyStarted)));
+    }
+}
