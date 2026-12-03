@@ -314,6 +314,16 @@ def measure(stdout, timeout, cmd):
                           "stderr_tail": errors.read().decode(errors="replace")}))
 
 
+def parity_env(runtime, work):
+    env = {k: os.environ[k] for k in ("JAVA_HOME", "PATH", "LD_LIBRARY_PATH") if k in os.environ}
+    env.update(TMPDIR=work, HOME=work, LANG="C.UTF-8", TZ="UTC")
+    if runtime == "hotspot":
+        # HotSpot uses the last -D for a property. Keep tuning flags from the caller.
+        opts = os.environ.get("DECAF_JVM_OPTS", "")
+        env["DECAF_JVM_OPTS"] = f"{opts} -Duser.language=en -Duser.country=US -Duser.timezone=UTC".strip()
+    return env
+
+
 def sample(cmd, runtime, kind, timeout, tmp):
     with tempfile.TemporaryDirectory(dir=tmp) as work:
         stdout = Path(work) / "stdout"
@@ -321,12 +331,9 @@ def sample(cmd, runtime, kind, timeout, tmp):
         if runtime == "hotspot":
             report_path = Path(work) / "facts.json"
             cmd = [*cmd, "--report-file", report_path]
-        env = {k: os.environ[k] for k in ("JAVA_HOME", "PATH", "LD_LIBRARY_PATH", "DECAF_JVM_OPTS")
-               if k in os.environ}
-        env.update(TMPDIR=work, HOME=work, LANG="C.UTF-8")
         measured = subprocess.run(
             [sys.executable, __file__, "--measure", stdout, str(timeout), "unshare", "-rn", "--", *cmd],
-            cwd=work, env=env, capture_output=True, text=True, check=True)
+            cwd=work, env=parity_env(runtime, work), capture_output=True, text=True, check=True)
         usage = json.loads(measured.stdout)
         code = usage["exit"]
         if usage["stderr_tail"].startswith("unshare:"):
@@ -459,9 +466,7 @@ def warm_measurements(rows, root, args, tmp, libs):
         for side in ("decaf", "hotspot"):
             cmd = ["unshare", "-rn", "--", SPIKE / "target/release/decaf-hotspot",
                    "run" if side == "decaf" else "bare", "--facts-json", "--kind", side, "--cp", cp, "--n", str(args.runs), path]
-            env = {k: os.environ[k] for k in ("JAVA_HOME", "PATH", "LD_LIBRARY_PATH", "DECAF_JVM_OPTS")
-                   if k in os.environ}
-            env.update(TMPDIR=work, HOME=work, LANG="C.UTF-8")
+            env = parity_env(side, work)
             pending = dict(zip((r["jar"] for r in rows), rows))
             while pending:
                 path.write_text(json.dumps([m for m in manifest if m["jar"] in pending]))
@@ -610,7 +615,16 @@ export DECAF_JVM_OPTS="-XX:+UseSerialGC -XX:+UseCompactObjectHeaders -Xmx640m"
 
 
 def self_test():
+    from unittest.mock import patch
+
     with tempfile.TemporaryDirectory() as tmp:
+        with patch.dict(os.environ, LANG="de_DE.UTF-8", LC_ALL="de_DE.UTF-8", TZ="Europe/Berlin",
+                        DECAF_JVM_OPTS="-Xmx128m -Duser.timezone=Europe/Berlin"):
+            for side in ("decaf", "hotspot"):
+                env = parity_env(side, tmp)
+                assert (env["LANG"], env["TZ"], env.get("LC_ALL")) == ("C.UTF-8", "UTC", None)
+            assert parity_env("hotspot", tmp)["DECAF_JVM_OPTS"].split() == [
+                "-Xmx128m", "-Duser.timezone=Europe/Berlin", "-Duser.language=en", "-Duser.country=US", "-Duser.timezone=UTC"]
         cli = ROOT / "target/fast/horizon-native-java"
         if cli.is_file():
             # Golden stdout from the legacy release CLI. This refused entrypoint
@@ -619,11 +633,12 @@ def self_test():
             with zipfile.ZipFile(jar, "w") as archive:
                 archive.writestr("fabric.mod.json", json.dumps(
                     {"id": "demo", "version": "1", "entrypoints": {"main": ["demo.Missing"]}}))
-            old = subprocess.run([cli, "--json", jar, "main"], capture_output=True)
+            env = parity_env("decaf", tmp)
+            old = subprocess.run([cli, "--json", jar, "main"], env=env, capture_output=True)
             expected = (br'{"status":"error","stage":"execute","error":"main demo.Missing: MissingMethod(\"class demo.Missing\")",'
                         b'"unknown_host_call_count":0,"unknown_host_calls":[],"parked_threads":[]}\n')
             assert (old.returncode, old.stdout, old.stderr) == (1, expected, b"")
-            opt_in = subprocess.check_output([cli, "--parity-facts", jar, "main"])
+            opt_in = subprocess.check_output([cli, "--parity-facts", jar, "main"], env=env)
             failure = normalize(json.loads(opt_in), "decaf", "main")["stops"][0]
             assert (failure["stage"], failure["site"], failure["error_class"]) == (
                 "entrypoints", "demo.Missing", "NativeError::MissingMethod")
