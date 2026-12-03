@@ -345,6 +345,7 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     pub(crate) fn java_hash(&mut self, value: &Value) -> Result<Option<i32>, NativeError> {
+        crate::runtime::unknown_observation::value(&*self.host, value)?;
         if self.has_any_uncertain_collection() && self.count_uncertain_hash(value)? {
             return Ok(None);
         }
@@ -568,6 +569,8 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `a.equals(b)` for a non-null `a`, as the JVM runs it.
     pub(crate) fn java_equals(&mut self, a: &Value, b: &Value) -> Result<bool, NativeError> {
+        crate::runtime::unknown_observation::value(&*self.host, a)?;
+        crate::runtime::unknown_observation::value(&*self.host, b)?;
         if self.has_any_uncertain_collection() && self.count_uncertain_equals(a, b)? {
             return Ok(false);
         }
@@ -982,6 +985,8 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `Objects.equals(a, b)`: `a == b || a != null && a.equals(b)`.
     pub(crate) fn objects_equals(&mut self, a: &Value, b: &Value) -> Result<bool, NativeError> {
+        crate::runtime::unknown_observation::value(&*self.host, a)?;
+        crate::runtime::unknown_observation::value(&*self.host, b)?;
         if matches!(a, Value::Host(h) if h.kind() == crate::runtime::host_ref::HostKind::ShapeProbe)
             || matches!(b, Value::Host(h) if h.kind() == crate::runtime::host_ref::HostKind::ShapeProbe)
         {

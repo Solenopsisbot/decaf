@@ -1,0 +1,13 @@
+prepare=prepared
+contains=true
+index=0
+lastIndex=0
+reversedEquals=true
+equals=true
+nestedEquals=true
+remove=true
+hash=31
+objectsNull=true
+objectsNonNull=false
+objectsEquals=true
+narrowStore=array-store

@@ -276,6 +276,7 @@ mod scanner_model;
 pub mod screen_models;
 mod server_values;
 mod tool_material;
+mod unknown_observation;
 mod vanilla_entity_data_pool;
 mod vanilla_registry_captures;
 mod vec2;
@@ -3128,9 +3129,16 @@ pub trait Host {
         None
     }
 
-    /// Whether any element of the collection `value` (a map's keys and values alike) satisfies
-    /// `test`, `None` for no collection: [`Self::mutable_collection_values`] without copying
-    /// the elements where the host can read them in place.
+    /// Conservative fast-path gate for scans of stored opaque references.
+    fn has_unknown_values(&self) -> bool {
+        true
+    }
+
+    /// A marker may arrive from another interpreter sharing this host.
+    fn note_unknown_values(&mut self) {}
+
+    /// Whether any element (a map's keys and values alike) satisfies `test`,
+    /// without copying the elements where the host can read them in place.
     fn collection_any(&self, value: &Value, test: &mut dyn FnMut(&Value) -> bool) -> Option<bool> {
         Some(self.mutable_collection_values(value)?.iter().any(test))
     }
@@ -4565,6 +4573,7 @@ pub struct StdHost {
     /// host callers keep the neutral answer used by existing model callers.
     emit_unknown_value_markers: bool,
     last_unknown_reference_call: Option<(MethodRef, usize)>,
+    has_unknown_values: bool,
     next_lazy_optional: usize,
     next_fabric_event: usize,
     next_iterator: usize,
@@ -4930,6 +4939,7 @@ impl StdHost {
             strict_unknown_host_calls: false,
             emit_unknown_value_markers: false,
             last_unknown_reference_call: None,
+            has_unknown_values: false,
             next_lazy_optional: 0,
             next_fabric_event: 0,
             next_iterator: 0,
@@ -5317,6 +5327,7 @@ impl StdHost {
         let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
         *self.unknown_host_calls.entry(key).or_default() += 1;
         if result_descriptor(&r.descriptor).starts_with(['L', '[']) {
+            self.has_unknown_values = true;
             self.last_unknown_reference_call = Some((r.clone(), self.unknown_host_call_count()));
         }
     }
@@ -9515,6 +9526,14 @@ impl Host for StdHost {
         self.mutable_values(value)
     }
 
+    fn has_unknown_values(&self) -> bool {
+        self.has_unknown_values
+    }
+
+    fn note_unknown_values(&mut self) {
+        self.has_unknown_values = true;
+    }
+
     fn collection_any(&self, value: &Value, test: &mut dyn FnMut(&Value) -> bool) -> Option<bool> {
         // A collection's own row, read in place: no view over it and no row of the derived
         // kinds `mutable_values` tries first (a Guava table's, a `SetFromMap`'s, a repeated
@@ -10942,6 +10961,7 @@ impl Host for StdHost {
     }
 
     fn invoke(&mut self, r: &MethodRef, args: &[Value]) -> Result<Value, NativeError> {
+        unknown_observation::check(self, r, None, args)?;
         if let Some(value) = block_use::static_call(self, r, args) {
             return value;
         }
@@ -12493,6 +12513,7 @@ impl Host for StdHost {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        unknown_observation::check(self, r, Some(receiver), args)?;
         if !self.placement_contexts.is_empty()
             && let Some(value) = self.placement_context_call(r, receiver)
         {
@@ -18953,6 +18974,7 @@ struct HostNested<'a>(Option<&'a mut StdHost>);
 
 impl host_ref::Nested for HostNested<'_> {
     fn hash(&mut self, value: &Value) -> Result<Option<i32>, NativeError> {
+        refuse_unknown_value(value)?;
         let _level = host_recursion::enter()?;
         Ok(match value {
             // An object's own `hashCode` is jar code (or an identity hash).
@@ -18966,6 +18988,8 @@ impl host_ref::Nested for HostNested<'_> {
     }
 
     fn equals(&mut self, a: &Value, b: &Value) -> Result<Option<bool>, NativeError> {
+        refuse_unknown_value(a)?;
+        refuse_unknown_value(b)?;
         let _level = host_recursion::enter()?;
         Ok(match a {
             // `a == b` answers for any object; its own `equals` is jar code.
@@ -31272,7 +31296,8 @@ impl<H: Host> Runtime<'_, H> {
         args: &[Value],
         stack: &mut Vec<Value>,
     ) -> Result<bool, NativeError> {
-        if !args.iter().any(is_unknown_value) {
+        let opaque_argument = args.iter().any(is_unknown_value);
+        if !opaque_argument && !unknown_observation::observes(r) {
             return Ok(false);
         }
         if self.jvm_selected_jar_body(r, opcode, receiver)?.is_some()
@@ -31288,6 +31313,25 @@ impl<H: Host> Runtime<'_, H> {
                 })
         {
             return Ok(false);
+        }
+        if opaque_argument {
+            self.host.note_unknown_values();
+        }
+        unknown_observation::check(&mut *self.host, r, receiver, args)?;
+        self.check_unknown_array_observation(r, receiver, args)?;
+        if !opaque_argument {
+            return Ok(false);
+        }
+        // A modelled primitive predicate must not turn an opaque reference
+        // into a neutral boolean or integer that bytecode can branch on.
+        if (self.host.models_class(&r.owner) || jvm_dispatch::library_modelled(&r.owner))
+            && !return_desc(&r.descriptor).starts_with(['L', '[', 'V'])
+            && !(r.name == "add"
+                && receiver.is_some_and(|value| {
+                    self.host_collection_kind(value) == Some(object_methods::CollectionKind::List)
+                }))
+        {
+            refuse_unknown_values(args)?;
         }
         self.calls += 1;
         self.host.unknown_operand_call(r)?;
@@ -31312,6 +31356,25 @@ impl<H: Host> Runtime<'_, H> {
             });
         }
         Ok(true)
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn check_unknown_array_observation(
+        &self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<(), NativeError> {
+        if !unknown_observation::observes(r) || !self.host.has_unknown_values() {
+            return Ok(());
+        }
+        for value in receiver.into_iter().chain(args) {
+            unknown_observation::value_with_arrays(&*self.host, value, |array| {
+                self.owned_array(array).map(|items| items.into_owned())
+            })?;
+        }
+        Ok(())
     }
 
     /// Runtime models sometimes discard an unknown call's answer and build a
@@ -38811,6 +38874,7 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<Value>,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        unknown_observation::note(&mut *self.host, receiver.as_ref(), args);
         if !frame_bound::admits_frame(self.depth) {
             return Err(NativeError::CallDepthExceeded {
                 class: class.to_owned(),

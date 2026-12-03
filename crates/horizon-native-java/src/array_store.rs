@@ -276,15 +276,18 @@ impl<H: Host> Runtime<'_, H> {
         array: &Value,
         value: &Value,
     ) -> Result<(), NativeError> {
-        if crate::is_unknown_value(value) {
-            return Ok(());
-        }
         let Some(class) = host_array::exact_class(array) else {
             return Ok(());
         };
         let Some(component) = host_array::component_of(class) else {
             return Ok(());
         };
+        if crate::is_unknown_value(value) {
+            if component != "java/lang/Object" {
+                crate::refuse_unknown_value(value)?;
+            }
+            return Ok(());
+        }
         match self.store_fits(component, value) {
             Some(true) => Ok(()),
             Some(false) => match self.stored_class(value) {
@@ -305,6 +308,12 @@ impl<H: Host> Runtime<'_, H> {
         values: &[Value],
     ) -> Result<Option<usize>, NativeError> {
         for (index, value) in values.iter().enumerate() {
+            if crate::is_unknown_value(value) {
+                if component != "java/lang/Object" {
+                    crate::refuse_unknown_value(value)?;
+                }
+                continue;
+            }
             match self.store_fits(component, value) {
                 Some(true) => {}
                 Some(false) => return Ok(Some(index)),
