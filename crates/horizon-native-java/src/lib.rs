@@ -2011,6 +2011,8 @@ enum AnchorOutcome {
 
 struct PendingJarInvoke {
     method: MethodRef,
+    // Taint policy belongs to the symbolic call site, not the resolved owner.
+    call_site: MethodRef,
     receiver: Option<Value>,
     args: Vec<Value>,
     taint_receiver: Option<Value>,
@@ -39578,6 +39580,7 @@ impl<H: Host> Runtime<'_, H> {
     fn invoke_pending_jar(&mut self, pending: PendingJarInvoke) -> Result<Value, NativeError> {
         let PendingJarInvoke {
             method,
+            call_site,
             receiver,
             args,
             taint_receiver,
@@ -39591,7 +39594,7 @@ impl<H: Host> Runtime<'_, H> {
             &args,
         )?;
         if self.host.counted_unknown_calls() > unknown_before {
-            self.post_dispatch_counted_taint(&method, true, taint_receiver.as_ref(), &args);
+            self.post_dispatch_counted_taint(&call_site, true, taint_receiver.as_ref(), &args);
         }
         Ok(self.materialize_host_value(value))
     }
@@ -40049,6 +40052,7 @@ impl<H: Host> Runtime<'_, H> {
                 jvm_dispatch::Dispatched::Body(owner) => {
                     return Ok((
                         InvokeFrameStep::InvokeJar(PendingJarInvoke {
+                            call_site: r.as_ref().clone(),
                             method: MethodRef {
                                 owner,
                                 name: r.name.clone(),
@@ -40783,6 +40787,7 @@ impl<H: Host> Runtime<'_, H> {
                 } else if jar_owned {
                     return Ok((
                         InvokeFrameStep::InvokeJar(PendingJarInvoke {
+                            call_site: r.as_ref().clone(),
                             method: resolved.into_owned(),
                             receiver,
                             args,
