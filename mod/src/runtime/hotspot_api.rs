@@ -43,7 +43,14 @@ impl Access {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteId {
     table: u64,
-    index: usize,
+    index: i32,
+}
+
+impl RouteId {
+    /// Java int for this route within the table that issued it.
+    pub fn index(self) -> i32 {
+        self.index
+    }
 }
 
 struct Route {
@@ -71,6 +78,15 @@ impl Default for Routes {
 }
 
 impl Routes {
+    /// Resolve an untrusted JNI int against this table.
+    pub fn get(&self, index: i32) -> Option<RouteId> {
+        self.entries.get(index as usize)?;
+        Some(RouteId {
+            table: self.id,
+            index,
+        })
+    }
+
     /// Bind one method or field, retaining its decoded call site for the full
     /// dispatch path. These private sites consume no process-global JDK sites.
     pub fn bind(&mut self, access: Access, method: MethodRef) -> Result<RouteId, NativeError> {
@@ -93,18 +109,23 @@ impl Routes {
                 "invalid {access:?} member {method:?}"
             )));
         }
+        let index = i32::try_from(self.entries.len()).map_err(|_| {
+            NativeError::Metadata("model route table exceeds Java int range".into())
+        })?;
+        let id = RouteId {
+            table: self.id,
+            index,
+        };
+        // Mixin's refused constant-pool entries are cached by frame class name.
+        let name = format!("horizon/jdk/CallSite$Host{}_{}", id.table, index);
         let (bytes, _) = jdk_call::build_site(
-            "horizon/jdk/CallSite$Host",
+            &name,
             access.site(),
             &method.owner,
             &method.name,
             descriptor,
         )?;
         let site = ClassFile::parse(&bytes)?;
-        let id = RouteId {
-            table: self.id,
-            index: self.entries.len(),
-        };
         let arguments = match access {
             Access::PutField | Access::PutStatic => 1,
             Access::GetField | Access::GetStatic => 0,
@@ -193,6 +214,103 @@ pub struct HostContext<'call, 'host> {
     routes: &'call Routes,
 }
 
+/// A movable, exclusively accessed session for a native bridge. Keep it under
+/// the bridge lock and borrow a context for each JNI entry. The heap stays
+/// loaded until the next tick boundary or explicit finish.
+pub struct HostSession {
+    // Drop order matters: destroy the borrower before releasing its backing.
+    runtime: Option<Box<Runtime<'static, StdHost>>>,
+    backing: BackingAllocation,
+    routes: Arc<Routes>,
+}
+
+struct Backing {
+    jar: NativeJar,
+    host: StdHost,
+    callbacks: CallbackInfos,
+}
+
+// Runtime is also used on the interpreter stack, where it borrows all three
+// objects. Keep its owner at a stable address here. No live Box points at the
+// allocation while the runtime has exclusive references into it.
+struct BackingAllocation(std::ptr::NonNull<Backing>);
+
+// SAFETY: the allocation has one owner. The Runtime and all backing data must
+// independently be Send. The API only lends a context under an exclusive borrow.
+unsafe impl Send for BackingAllocation where Backing: Send {}
+
+impl Drop for BackingAllocation {
+    fn drop(&mut self) {
+        // SAFETY: created by Box::leak, freed exactly once, after runtime drops.
+        unsafe { drop(Box::from_raw(self.0.as_ptr())) }
+    }
+}
+
+impl HostSession {
+    pub fn new(jar: NativeJar, host: StdHost, routes: Arc<Routes>) -> Self {
+        let backing = Box::new(Backing {
+            jar,
+            host,
+            callbacks: CallbackInfos::new(),
+        });
+        let mut session = Self {
+            runtime: None,
+            backing: BackingAllocation(std::ptr::NonNull::from(Box::leak(backing))),
+            routes,
+        };
+        session.open();
+        session
+    }
+
+    fn open(&mut self) {
+        assert!(self.runtime.is_none());
+        // SAFETY: the previous Runtime has been dropped. No references into
+        // backing are exposed independently of borrowing this session. Moving
+        // the session moves only the pointer. The private 'static lifetime
+        // ends before backing is reborrowed or freed, including on unwind.
+        let backing = unsafe { &mut *self.backing.0.as_ptr() };
+        let mut runtime = backing.jar.persistent_runtime(
+            &mut backing.host,
+            &mut backing.callbacks,
+            &ExecutionBudget::UNBOUNDED,
+        );
+        runtime.adopt_resident_heap();
+        self.runtime = Some(Box::new(runtime));
+    }
+
+    /// Short borrow for one or more JNI calls. This builds no runtime or heap.
+    pub fn enter(&mut self) -> HostContext<'_, 'static> {
+        HostContext {
+            runtime: self.runtime.as_deref_mut().expect("open model session"),
+            routes: &self.routes,
+        }
+    }
+
+    fn store(&mut self) -> Result<(), NativeError> {
+        let mut runtime = self.runtime.take().expect("open model session");
+        let class_state = runtime.persist_class_state();
+        let io_state = runtime.persist_io_state();
+        runtime.persist_resident_heap()?;
+        class_state.and(io_state)
+    }
+
+    /// Tick boundary. Persist rooted state, run the interpreter's threshold
+    /// check, and adopt the resulting heap, including after a capacity error.
+    pub fn collection_point(&mut self) -> Result<(), NativeError> {
+        let result = self.store();
+        self.open();
+        result
+    }
+
+    /// Commit the last tick and recover the host for ordinary interpreter use.
+    pub fn finish(mut self) -> Result<StdHost, NativeError> {
+        self.store()?;
+        // SAFETY: store dropped the last runtime borrowing the allocation.
+        let backing = unsafe { self.backing.0.as_mut() };
+        Ok(std::mem::take(&mut backing.host))
+    }
+}
+
 /// Open the heap once for a sequence of calls, then return it to the host.
 /// Mutations made before a Java exception are committed too. The result is
 /// rooted through the final heap store. Use [`HostContext::retain`] for other
@@ -264,7 +382,7 @@ impl HostContext<'_, '_> {
         let route = self
             .routes
             .entries
-            .get(id.index)
+            .get(id.index as usize)
             .filter(|_| id.table == self.routes.id)
             .ok_or_else(|| NativeError::Metadata("unknown model route".into()))?;
         let m = &route.method;
@@ -278,6 +396,15 @@ impl HostContext<'_, '_> {
             return Err(NativeError::Metadata(format!("invalid operands for {m:?}")));
         }
         self.runtime.refuse_exhausted_allocations(&m.owner)?;
+        // A released JNI handle may outlive the fields it named. Refuse before
+        // a fluent model can recreate fields on an allocation the GC freed.
+        if self.runtime.host.freed_object_ranges() != 0
+            || self.runtime.host.freed_menu_objects.ranges() != 0
+        {
+            for operand in receiver.into_iter().chain(args) {
+                self.runtime.refuse_collected(operand, m)?;
+            }
+        }
         let result = self.dispatch(route, receiver, args)?;
         self.runtime.refuse_exhausted_allocations(&m.owner)?;
         Ok(result)
@@ -292,11 +419,12 @@ impl HostContext<'_, '_> {
         let m = &route.method;
         let rt = &mut self.runtime;
         // An empty model jar has no overrides, merged members, or jar class
-        // initializers. The operand guards exclude opaque or foreign receivers.
+        // initializers. The two operations that read through references apply
+        // the same receiver/array-element uncertainty check as the instruction.
+        // The factories neither inspect a collection nor invoke their callback.
         if let Some(fast) = route.fast
             && rt.classes.is_empty()
             && rt.linked.is_empty()
-            && !rt.has_any_uncertain_collection()
         {
             let answer = match (fast, receiver, args) {
                 (DirectModel::ContentBuilder, None, []) => {
@@ -311,16 +439,18 @@ impl HostContext<'_, '_> {
                     rt.invoke_game_codec_factory(m)
                 }
                 (DirectModel::LoadedSpec, Some(v), [])
-                    if jar_object::object_class(v) == Some(m.owner.as_str()) =>
+                    if jar_object::object_class(v) == Some(m.owner.as_str())
+                        && rt.uncertain_identity_root(v, m).is_none() =>
                 {
                     jar_object::object_key(v).and_then(|key| rt.mcs_loaded_answer(key))
                 }
                 (DirectModel::ShapeUnion, None, [Value::Host(shape), rest])
                     if shape.kind() == HostKind::VoxelShape
                         && rt.owned_array(rest).is_some_and(|values| {
-                            values.iter().all(
-                                |v| matches!(v, Value::Host(h) if h.kind() == HostKind::VoxelShape),
-                            )
+                            values.iter().all(|v| {
+                                matches!(v, Value::Host(h) if h.kind() == HostKind::VoxelShape)
+                                    && rt.uncertain_identity_root(v, m).is_none()
+                            })
                         }) =>
                 {
                     rt.shape_union(m, args)?
@@ -383,6 +513,45 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    #[test]
+    fn unrelated_uncertainty_keeps_direct_dispatch_and_matching_counts() {
+        let spec = "net/neoforged/neoforge/common/ModConfigSpec";
+        let builder = format!("{spec}$Builder");
+        let mut routes = Routes::default();
+        let new = bind(&mut routes, Access::Constructor, &builder, "<init>", "()V");
+        let build = bind(
+            &mut routes,
+            Access::Virtual,
+            &builder,
+            "build",
+            &format!("()L{spec};"),
+        );
+        let fast = bind(&mut routes, Access::Virtual, spec, "isLoaded", "()Z");
+        let general = bind(&mut routes, Access::Virtual, spec, "isLoaded", "()Z");
+        routes.entries[general.index as usize].fast = None;
+        with_host_context(&NativeJar::default(), &mut StdHost::new(), &routes, |ctx| {
+            let builder = ctx.call(new, None, &[])?;
+            let spec = ctx.call(build, Some(&builder), &[])?;
+            let unrelated = ctx.allocate("java/util/IdentityHashMap")?;
+            ctx.runtime.mark_collection_uncertain(&unrelated);
+            assert!(ctx.runtime.collection_uncertain(&unrelated));
+            let frame = ctx.runtime.next_frame_id;
+            let direct = ctx.call(fast, Some(&spec), &[])?;
+            assert_eq!(ctx.runtime.next_frame_id, frame);
+            assert_eq!(ctx.call(general, Some(&spec), &[])?, direct);
+            assert!(ctx.runtime.next_frame_id > frame);
+            assert_eq!(ctx.host().unknown_host_call_count(), 0);
+            // Directly tainting the receiver must still take the counted path.
+            ctx.runtime.mark_collection_uncertain(&spec);
+            let counted = ctx.call(fast, Some(&spec), &[])?;
+            assert_eq!(ctx.host().unknown_host_call_count(), 1);
+            assert_eq!(ctx.call(general, Some(&spec), &[])?, counted);
+            assert_eq!(ctx.host().unknown_host_call_count(), 2);
+            Ok(Value::Void)
+        })
+        .unwrap();
     }
 
     #[test]

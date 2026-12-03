@@ -1,5 +1,7 @@
 //! Run with `cargo run --profile fast -p horizon-native-java --example bench_host_context`.
-use horizon_native_java::hotspot_api::{Access, HostContext, RouteId, Routes, with_host_context};
+use horizon_native_java::hotspot_api::{
+    Access, HostContext, HostSession, RouteId, Routes, with_host_context,
+};
 use horizon_native_java::{MethodRef, NativeError, NativeJar, StdHost, Value, callback_test_token};
 use std::{hint::black_box, time::Instant};
 
@@ -10,13 +12,22 @@ fn measure(
     receiver: Option<&Value>,
     args: &[Value],
 ) -> Result<(), NativeError> {
+    measure_calls(label, || {
+        ctx.call(black_box(id), black_box(receiver), black_box(args))
+    })
+}
+
+fn measure_calls(
+    label: &str,
+    mut call: impl FnMut() -> Result<Value, NativeError>,
+) -> Result<(), NativeError> {
     const CALLS: u32 = 100_000;
     for _ in 0..1_000 {
-        black_box(ctx.call(id, receiver, args)?);
+        black_box(call()?);
     }
     let start = Instant::now();
     for _ in 0..CALLS {
-        black_box(ctx.call(black_box(id), black_box(receiver), black_box(args))?);
+        black_box(call()?);
     }
     println!(
         "{label}: {:.1} ns/call",
@@ -113,5 +124,31 @@ fn main() -> Result<(), NativeError> {
         assert_eq!(ctx.host().unknown_host_call_count(), 0);
         Ok(Value::Void)
     })?;
+    let routes = std::sync::Arc::new(routes);
+    let session = std::sync::Mutex::new(HostSession::new(jar, host, routes.clone()));
+    let spec = {
+        let mut guard = session.lock().unwrap();
+        let mut ctx = guard.enter();
+        let builder = ctx.call(new, None, &[])?;
+        let spec = ctx.call(build, Some(&builder), &[])?;
+        ctx.retain(&spec);
+        spec
+    };
+    measure_calls("OwnedSession.isLoaded", || {
+        let mut guard = session.lock().unwrap();
+        let route = routes.get(black_box(loaded.index())).unwrap();
+        guard.enter().call(route, Some(black_box(&spec)), &[])
+    })?;
+    let mut session = session.into_inner().unwrap();
+    session.collection_point()?;
+    let mut host = session.finish()?;
+    let jar = NativeJar::default();
+    measure_calls("ReopenedScope.isLoaded", || {
+        with_host_context(&jar, &mut host, &routes, |ctx| {
+            ctx.call(black_box(loaded), Some(black_box(&spec)), &[])
+        })
+    })?;
+    host.release(&spec);
+    assert_eq!(host.unknown_host_call_count(), 0);
     Ok(())
 }

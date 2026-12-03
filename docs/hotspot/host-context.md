@@ -1,31 +1,52 @@
 # Calling the interpreter's game models
 
-Bind the shim's members once, then run its Java entrypoints and callbacks inside one
-`with_host_context` scope. The scope borrows the seeded `StdHost` and keeps the
-interpreter's allocator, heap, class tables and model state live across native calls.
-The original interpreter and the external engine execute the same Rust model bodies.
+Keep one `HostSession` under H2's session lock. JNI entrypoints borrow the live
+runtime through `enter()`. Construction, integer route binding and heap adoption
+happen outside the per-call path. The interpreter and H2 use the same model bodies.
 
 ## Bridge contract
 
 ```rust
-use horizon_native_java::{MethodRef, NativeJar, StdHost, Value};
-use horizon_native_java::hotspot_api::{Access, Routes, with_host_context};
+use horizon_native_java::{MethodRef, NativeJar, StdHost};
+use horizon_native_java::hotspot_api::{Access, HostSession, Routes};
+use std::sync::{Arc, Mutex};
 
 let mut routes = Routes::default();
-let constructor = routes.bind(Access::Constructor, MethodRef {
+let java_id = routes.bind(Access::Constructor, MethodRef {
     owner: "net/neoforged/neoforge/common/ModConfigSpec$Builder".into(),
     name: "<init>".into(),
     descriptor: "()V".into(),
-})?;
-let models = NativeJar::default();
-let mut host = StdHost::new();
-let builder = with_host_context(&models, &mut host, &routes, |ctx| {
-    ctx.call(constructor, None, &[])
-})?;
+})?.index();
+let routes = Arc::new(routes);
+let session = Mutex::new(HostSession::new(NativeJar::default(), StdHost::new(), routes.clone()));
+
+let builder = {
+    let mut lock = session.lock().unwrap();
+    let mut ctx = lock.enter();
+    let route = routes.get(java_id).expect("linker-issued route");
+    let value = ctx.call(route, None, &[])?;
+    ctx.retain(&value); // insert into the JNI slab
+    value
+};
+session.lock().unwrap().collection_point()?; // tick boundary
+session.lock().unwrap().enter().release(&builder); // slab entry reaped
+let host = session.into_inner().unwrap().finish()?;
 ```
 
-- Keep the returned `RouteId` in H2's native member table. IDs select a vector entry and belong to the table that issued them. A table can serve several contexts. Direct model calls require an empty jar, an empty linked class table, known operand kinds and no uncertain collection. Every other call executes its prepared instruction. Each general route holds a private decoded class containing one call or field instruction. The routes impose no load on the process-wide cache of JDK call sites.
-- Open the scope **once per batch of Java work**. A scoped native backend can borrow the context across successive JNI entries. The closure returns a `Result<Value, NativeError>`. The host owns the resident state again on normal return and on a returned error, including mutations completed before a throw. A result is a root of that heap store. Pair `retain` and `release` for other handles Java keeps beyond a store. Heap collection takes place at a scope boundary. A long-running bridge must provide such boundaries and retain live Java handles across them.
+- Cache the Java `int` from `RouteId::index()` at link time. `Routes::get(i32)` returns `None` for a negative or out-of-range index. Use the table belonging to that engine, since different tables can use the same integer. Rust route IDs also carry their issuing table's identity. Each decoded instruction has its own class name keyed by table and index so Mixin's refused pool entries stay local to the site.
+- Retain a model handle **on slab insert** and release it **on reap**, once per retained entry. A Java reaper thread queues releases. Drain the queue while holding the session lock, then call `collection_point()` at the tick boundary. Held roots and their reachable fields survive the store. Once collected, a stale builder is refused on use. Leaked retains accumulate roots and reachable state until a live-heap limit (`MAX_RESIDENT_FIELDS`, `MAX_RESIDENT_ARRAYS` or `MAX_RESIDENT_BYTES`) refuses a store. The bounds measure heap contents, so the retain table itself can grow even for handles with little resident state.
+- `collection_point()` publishes class, I/O and heap state, checks the interpreter's ordinary collection threshold and opens the next tick with that resident state. Per-execution scratch ends at this boundary. Handle a failed store as a refusal. `finish()` performs the final store and returns the seeded host for normal interpreter or loader calls. The scoped `with_host_context` API remains available for code that already borrows a jar and host.
+- Direct model calls require an empty jar and linked class table. Uncertainty checks cover the receiver or array elements each direct model reads. An unrelated uncertain collection leaves eligible calls on the direct path.
+
+| H2 route kind | H4 access at binding |
+|---|---|
+| `Static` | `Static` for `invokestatic` |
+| `Virtual` | `Virtual` for `invokevirtual`, `Interface` for `invokeinterface`, `Special` for a non-constructor `invokespecial`, `Constructor` for `<init>` |
+| `StaticField` | `GetStatic` for reads, `PutStatic` for writes |
+| `InstanceField` | `GetField` for reads, `PutField` for writes |
+
+H2's four coarse kinds need the generator's original invoke opcode and field direction to distinguish all nine accesses. Bind getters and setters separately.
+
 - Use the opcode of the declared member, including interface calls and all four field opcodes. A constructor takes either `None` or a receiver from the same allocator and **returns the initialized handle**. Install this handle on the shim. Several constructors, including recipe serializers and sound events, replace the original allocation with a typed value. Sending a builder's calls straight to `StdHost` because its receiver has kind `JarObject` loses the builder model.
 - Marshal operands to their verified JVM types. `allocate` gives imported objects distinct identities in the model's own allocation space. `array` imports a Java array's descriptor and elements. `array_elements` reads a runtime-owned array. Keep one model handle per Java array. To refresh changed elements in place, import the new contents into a temporary array and call the modelled `System.arraycopy` with the existing handle as its destination. H2 owns copying model writes back to Java.
 - An empty model jar runs game and loader models. Pass a jar containing callback bodies when the interpreter owns those bodies and their object state. The normal virtual dispatch rules then select the actual jar implementation. A Java-owned callback needs its engine/loader adapter to invoke it in Java. H4 supplies neither a Java callback trampoline nor Java object field replication.
@@ -55,7 +76,15 @@ Runes exercised `Component.withStyle` and `StreamCodec.composite`. Its counted `
 
 The general route runs the interpreter's actual instruction. A missing method uses the seeded host's own counter and return policy. Strict hosts raise `NativeError::UnknownHostCall`. Java exceptions carry their Java class and message. The API rejects a foreign route ID, a mismatched operand count or an unsupported descriptor with a metadata error. Binding currently accepts ASCII class and member names. H2 must refuse operands it cannot translate to the verified JVM type.
 
-At the branch point (`736812bdb`) and on the checked main (`bbc331683`), `HostKind::UnknownValue` from PR #705 is absent. Both currently use `StdHost::unknown_host_call` and `neutral_unmodelled_result`, including declared-type collection, array, builder and codec placeholders. H4 returns those values unmodified. A missing array-returning method is tested against the interpreter in both permissive and strict mode. Once #705 lands, its new observation rules also need to cover Java uses of a returned placeholder in H2/H6.
+**Pending: #705 (`HostKind::UnknownValue`).** The variant is on `main` (merge train #707, `8000a5e4b`) but not on `hotspot` (base `c6966799c`), so nothing here handles it yet. This base uses `StdHost::unknown_host_call` and `neutral_unmodelled_result`, including declared-type collection, array, builder and codec placeholders. H4 returns those values unmodified. A missing array-returning method is tested against the interpreter in both permissive and strict mode.
+
+When #705 reaches `hotspot`, three changes are owed before H2 relies on this API:
+
+- Refuse an `Ok(UnknownValue)` result from `ctx.call`. H2 must not expose the placeholder to Java as if it were a real object.
+- Map `NativeError::UnknownValueUsed` to H2's `Refused` exception, so a model that reads through a placeholder stops instead of answering.
+- Add a route test that passes an `UnknownValue` receiver and asserts the refusal.
+
+A control on the original H4 commit (`11c742ef8`) collected a builder and then called `comment` on the stale handle. It counted once and returned null. Replaying its constructor recreated the fields on that allocation, after which `comment` succeeded without another count. On the revised API both stale calls fail before dispatch. The regression also retains the builder across an earlier collection and verifies that it still works.
 
 A built config spec starts unloaded. Reading its declared default succeeds. Reading the configured value before loading throws NeoForge's exception. A spec that escaped to an unknown loader keeps the interpreter's counted read. The config test covers the `comment → define → build` sequence that failed in Nature's Compass. The bus test uses compiled Java consumers with different instance fields, registers them in separate H4 calls, and fires the later game tick through the interpreter. Both values and registration order are observed in the callbacks with zero unknowns. A separate JDK 25 probe covers inherited instance and static fields, including a wide `long`, and a virtual override. The public clock test supplies two successive world times to the same level handle. Whole-jar Nature's Compass parity depends on H2/H5/H8 running the real entrypoint.
 
@@ -75,6 +104,16 @@ for sample in 1 2 3; do target/fast/examples/bench_host_context; done
 | `ModConfigSpec.isLoaded()` | 167.7 |
 | `StringRepresentable.fromEnum(supplier)` | 117.2 |
 | `Shapes.or(empty, new VoxelShape[0])` | 86.9 |
+
+`ModConfigSpec.isLoaded()` was measured again on base `c6966799c`, three samples each, the way the bridge calls it. Through the session guard, each call locks the `Mutex<HostSession>`, resolves its route int with `Routes::get` and calls through `enter()`, with no scope opened per call. The control opens a `with_host_context` scope on every call.
+
+| `ModConfigSpec.isLoaded()` | Sample 1 | Sample 2 | Sample 3 | Median ns/call |
+|---|---:|---:|---:|---:|
+| Owned `HostSession` guard | 106.9 | 118.1 | 103.4 | **106.9** |
+| Scope reopened per call | 658.9 | 631.7 | 667.9 | **658.9** |
+| Inside one open scope (table above, rerun) | 81.6 | 89.6 | 83.4 | **83.4** |
+
+The guard costs about 23 ns over a call inside an already open scope, and about 550 ns less than reopening the scope. The review's measurements for the same contrast were 807 ns and 168 ns.
 
 For a control, the same executable also calls `Identifier.fromNamespaceAndPath("spike", "probe")`, the spike's exact method and operands, through the general instruction route. Its median was **3,723.4 ns/call**. The spike measured **29,800 ns/call** through Java, JNI and a newly built runtime. This benchmark starts with Rust `Value` operands and includes dispatch and model execution.
 

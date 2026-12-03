@@ -135,3 +135,118 @@ fn prepared_members_resolve_inherited_fields_and_virtual_overrides() {
     .unwrap();
     assert_eq!(host.unknown_host_call_count(), 0);
 }
+
+#[test]
+fn refused_mixin_pool_entries_belong_to_their_route() {
+    let fixture = Fixture::build_with_mod_json_and_extra(
+        "hotspot_pool_identity",
+        &[
+            (
+                "demo/Plain.java",
+                "package demo; public class Plain { public static int answer() { return 42; } }",
+            ),
+            (
+                "demo/mixin/Hidden.java",
+                "package demo.mixin; public class Hidden { public static int answer() { return 17; } }",
+            ),
+        ],
+        r#"{"id":"probe","version":"1","mixins":["probe.mixins.json"]}"#,
+        &[(
+            "probe.mixins.json",
+            br#"{"package":"demo.mixin","mixins":[]}"#,
+        )],
+    );
+    let mut host = fixture
+        .jar
+        .seed_host(StdHost::new().with_strict_unknown_host_calls());
+    for refused_first in [false, true] {
+        let mut routes = Routes::default();
+        let mut bind = |owner: &str| {
+            routes
+                .bind(
+                    Access::Static,
+                    MethodRef {
+                        owner: owner.into(),
+                        name: "answer".into(),
+                        descriptor: "()I".into(),
+                    },
+                )
+                .unwrap()
+        };
+        let plain = bind("demo/Plain");
+        let hidden = bind("demo/mixin/Hidden");
+        with_host_context(&fixture.jar, &mut host, &routes, |ctx| {
+            for id in if refused_first { [hidden, plain] } else { [plain, hidden] } {
+                let result = ctx.call(id, None, &[]);
+                if id == plain {
+                    assert_eq!(result?, Value::Int(42));
+                } else {
+                    assert!(matches!(result, Err(horizon_native_java::NativeError::UnknownHostCall(ref call)) if call.owner == "demo/mixin/Hidden" && call.name == "<load>"), "{result:?}");
+                }
+            }
+            Ok(Value::Void)
+        }).unwrap();
+    }
+    assert_eq!(host.unknown_host_call_count(), 2);
+}
+
+#[test]
+fn retained_builder_survives_ticks_and_reaped_builder_is_refused_after_collection() {
+    use horizon_native_java::hotspot_api::HostSession;
+    fn assert_send<T: Send>() {}
+    assert_send::<HostSession>();
+    let mut routes = Routes::default();
+    let builder = "net/neoforged/neoforge/common/ModConfigSpec$Builder";
+    let mut bind = |access, name: &str, desc: &str| {
+        routes
+            .bind(
+                access,
+                MethodRef {
+                    owner: builder.into(),
+                    name: name.into(),
+                    descriptor: desc.into(),
+                },
+            )
+            .unwrap()
+    };
+    let new = bind(Access::Constructor, "<init>", "()V");
+    let comment = bind(
+        Access::Virtual,
+        "comment",
+        &format!("(Ljava/lang/String;)L{builder};"),
+    );
+    assert_eq!(routes.get(new.index()), Some(new));
+    assert_eq!(routes.get(comment.index()), Some(comment));
+    assert!(routes.get(-1).is_none());
+    assert!(routes.get(2).is_none());
+    let routes = Arc::new(routes);
+    let mut session = HostSession::new(NativeJar::default(), StdHost::new(), routes.clone());
+    let object = session.enter().call(new, None, &[]).unwrap();
+    session.enter().retain(&object);
+    let args = [Value::Ref(Some("retained".into()))];
+    for cycle in 1..=2 {
+        // Exceed the interpreter's 1,024-entry slack with tiny dead arrays.
+        for _ in 0..1100 {
+            session.enter().array("[I", vec![]).unwrap();
+        }
+        session.collection_point().unwrap();
+        assert_eq!(session.enter().host().collection_count(), cycle);
+        let result =
+            session
+                .enter()
+                .call(routes.get(comment.index()).unwrap(), Some(&object), &args);
+        if cycle == 1 {
+            assert_eq!(result.unwrap(), object);
+            session.enter().release(&object);
+        } else {
+            assert!(
+                matches!(result, Err(horizon_native_java::NativeError::Metadata(ref text)) if text.contains("was collected")),
+                "{result:?}"
+            );
+            // Replaying the constructor would otherwise recreate the discarded rows.
+            assert!(matches!(session.enter().call(new, Some(&object), &[]),
+                Err(horizon_native_java::NativeError::Metadata(ref text)) if text.contains("was collected")));
+        }
+    }
+    assert_eq!(session.finish().unwrap().retained_count(), 0);
+}

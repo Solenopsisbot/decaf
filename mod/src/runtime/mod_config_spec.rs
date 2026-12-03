@@ -290,9 +290,19 @@ fn define_shape(name: &str, descriptor: &str) -> Option<Shape> {
     })
 }
 
+// Config getters often consult several fields of the same long class marker.
+// Allocate the exact key size before copying the two dynamic pieces.
+fn field_key(marker: &str, field: &str) -> String {
+    let mut key = String::with_capacity(marker.len() + 1 + field.len());
+    key.push_str(marker);
+    key.push('|');
+    key.push_str(field);
+    key
+}
+
 impl<H: Host> Runtime<'_, H> {
     pub(super) fn mcs_get(&self, marker: &str, key: &str) -> Option<&Value> {
-        self.fields.get(&format!("{marker}|{key}"))
+        self.fields.get(&field_key(marker, key))
     }
 
     pub(super) fn mcs_int(&self, marker: &str, key: &str) -> i32 {
@@ -303,7 +313,7 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     pub(super) fn mcs_set(&mut self, marker: &str, key: &str, value: Value) {
-        self.fields.insert(format!("{marker}|{key}"), value);
+        self.fields.insert(field_key(marker, key), value);
     }
 
     fn mcs_path(&self, builder: &str) -> Vec<String> {

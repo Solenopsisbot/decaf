@@ -26334,10 +26334,32 @@ impl NativeJar {
         budget: &ExecutionBudget,
         action: impl FnOnce(&mut Runtime<'_, H>) -> Result<Value, NativeError>,
     ) -> Result<Value, NativeError> {
+        let mut callback_infos = CallbackInfos::new();
+        let mut runtime = self.persistent_runtime(host, &mut callback_infos, budget);
+        let resident = runtime.adopt_resident_heap();
+        let mut crossing = roots.to_vec();
+        let result = action(&mut runtime);
+        let persistence = runtime.persist_class_state();
+        let io_persistence = runtime.persist_io_state();
+        if resident {
+            crossing.extend(result.as_ref().ok().cloned());
+            runtime.persist_resident_heap_crossing(&crossing)?;
+        }
+        persistence?;
+        io_persistence?;
+        result
+    }
+
+    /// Construct the same runtime for a scoped interpreter call or a JNI session.
+    fn persistent_runtime<'a, H: Host>(
+        &'a self,
+        host: &'a mut H,
+        callback_infos: &'a mut CallbackInfos,
+        budget: &'a ExecutionBudget,
+    ) -> Runtime<'a, H> {
         let (static_fields, initialized_classes) = host.persistent_class_state_shared();
         let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
-        let mut callback_infos = CallbackInfos::new();
-        let mut runtime = Runtime {
+        Runtime {
             classes: &self.classes,
             mixin_index: interface_mixins::RuntimeMixinState::from_jar(self, host),
             linked: host.linked_class_table().cloned().unwrap_or_default(),
@@ -26381,7 +26403,7 @@ impl NativeJar {
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
-            callback_infos: &mut callback_infos,
+            callback_infos,
             invoke_hooks: None,
             anchor_hooks: None,
             modify_hooks: None,
@@ -26394,19 +26416,7 @@ impl NativeJar {
             check_shape_probes: false,
             heap_flags: 0,
             budget,
-        };
-        let resident = runtime.adopt_resident_heap();
-        let mut crossing = roots.to_vec();
-        let result = action(&mut runtime);
-        let persistence = runtime.persist_class_state();
-        let io_persistence = runtime.persist_io_state();
-        if resident {
-            crossing.extend(result.as_ref().ok().cloned());
-            runtime.persist_resident_heap_crossing(&crossing)?;
         }
-        persistence?;
-        io_persistence?;
-        result
     }
 
     /// Decode a JSON value through a modelled DFU `Codec` handle constructed by this jar.
