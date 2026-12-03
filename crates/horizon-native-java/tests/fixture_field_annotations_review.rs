@@ -278,11 +278,5 @@ fn unheld_method_annotation_is_independently_counted() {
         ),
         "{result:?}"
     );
-    assert!(
-        host.unknown_host_calls().iter().any(|(call, count)| call
-            .contains("java/lang/reflect/Method#getAnnotation")
-            && *count == 1),
-        "{:?}",
-        host.unknown_host_calls()
-    );
+    assert_eq!(host.unknown_host_calls(), vec![("java/lang/reflect/Method#getAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;".into(), 1)]);
 }

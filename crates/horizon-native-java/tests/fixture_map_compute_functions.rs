@@ -428,15 +428,24 @@ fn run_suite(
                 &mut host,
             );
             let after = host.unknown_host_calls();
-            assert!(
-                host.unknown_host_call_count() > before
-                    && after.iter().any(|(call, n)| call.ends_with("#size()I")
-                        && *n
-                            > unknown
-                                .iter()
-                                .find(|(old, _)| old == call)
-                                .map_or(0, |(_, n)| *n)),
-                "{method}: later invocation did not count saved map size: {_later:?}; before={unknown:?}; after={after:?}"
+            let signature = "java/util/Map#size()I";
+            let previous = unknown
+                .iter()
+                .find(|(call, _)| call == signature)
+                .map_or(0, |(_, n)| *n);
+            assert_eq!(
+                host.unknown_host_call_count() - before,
+                1,
+                "{method}: {_later:?}; {after:?}"
+            );
+            assert_eq!(
+                after
+                    .iter()
+                    .find(|(call, _)| call == signature)
+                    .map_or(0, |(_, n)| *n)
+                    - previous,
+                1,
+                "{method}"
             );
         }
         let actual = match outcome {
@@ -968,17 +977,26 @@ fn counted_jdk_maps_remain_tainted_in_a_second_invocation() {
             None,
             &mut host,
         );
-        assert!(
-            host.unknown_host_calls()
+        let signature = "java/util/Map#size()I";
+        let previous = before
+            .iter()
+            .find(|(call, _)| call == signature)
+            .map_or(0, |(_, n)| *n);
+        let after = host.unknown_host_calls();
+        assert_eq!(
+            after.iter().map(|(_, n)| *n).sum::<usize>()
+                - before.iter().map(|(_, n)| *n).sum::<usize>(),
+            1,
+            "{method}: {result:?}"
+        );
+        assert_eq!(
+            after
                 .iter()
-                .any(|(call, n)| call.ends_with("#size()I")
-                    && *n
-                        > before
-                            .iter()
-                            .find(|(old, _)| old == call)
-                            .map_or(0, |(_, n)| *n)),
-            "{method}: {result:?}; before={before:?}; after={:?}",
-            host.unknown_host_calls()
+                .find(|(call, _)| call == signature)
+                .map_or(0, |(_, n)| *n)
+                - previous,
+            1,
+            "{method}"
         );
     }
 }
