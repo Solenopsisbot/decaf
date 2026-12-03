@@ -17,13 +17,16 @@ fn arrays_fill_matches_java25() {
         Ok(horizon_native_java::Value::Ref(Some(text))) => text,
         other => format!("{other:?}"),
     };
-    let expected = ORACLE
-        .lines()
-        .filter(|line| !line.starts_with("object-nonstr=") && !line.starts_with("char-surrogate="))
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    assert_eq!(text, expected);
+    assert_eq!(
+        ORACLE.lines().count(),
+        15,
+        "oracle must capture the current 15-row probe"
+    );
+    assert_eq!(text, ORACLE);
+    assert_eq!(
+        include_str!("fixtures/arrays-fill/java25-counted.txt"),
+        "object-nonstr=true\nchar-surrogate=true\n"
+    );
     assert_eq!(host.unknown_host_call_count(), 0);
     // Observe each opaque result separately so an unknown row cannot stand
     // in for the known rows' combined StringBuilder result.

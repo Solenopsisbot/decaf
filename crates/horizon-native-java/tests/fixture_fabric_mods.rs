@@ -358,3 +358,11 @@ fn all_mods_is_the_loader_owned_unmodifiable_wrapper() {
         host.unknown_host_calls()
     );
 }
+
+#[test]
+fn unseeded_minecraft_version_is_independently_counted() {
+    let run = build("unseeded-version");
+    let mut host = host(&run, None);
+    assert_eq!(text(&run, &mut host, "unseededVersion"), "version-read");
+    assert_eq!(host.unknown_host_calls(), vec![("net/fabricmc/loader/api/metadata/ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version;".into(), 1)]);
+}

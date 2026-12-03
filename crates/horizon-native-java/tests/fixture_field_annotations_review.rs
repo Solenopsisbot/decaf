@@ -101,6 +101,9 @@ public final class Probe {
         + Child.class.isAnnotationPresent(I.class);
   }
 
+  public static String unheldMethodAnnotation() throws Exception {
+    return Boolean.toString(String.class.getDeclaredMethod("length").getAnnotation(A.class) == null);
+  }
   public static String unheld() throws Exception {
     Class<?> type = String.class;
     Method method = String.class.getDeclaredMethod("length");
@@ -254,5 +257,32 @@ fn unheld_class_and_method_queries_are_counted() {
             .iter()
             .any(|(call, _)| call.contains("java/lang/Class#getAnnotation")),
         "{unknown:?}"
+    );
+}
+
+#[test]
+fn unheld_method_annotation_is_independently_counted() {
+    let fixture = Fixture::build("method-annotation-counted", &[("demo/Probe.java", PROBE)]);
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        "unheldMethodAnnotation",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+        ),
+        "{result:?}"
+    );
+    assert!(
+        host.unknown_host_calls().iter().any(|(call, count)| call
+            .contains("java/lang/reflect/Method#getAnnotation")
+            && *count == 1),
+        "{:?}",
+        host.unknown_host_calls()
     );
 }

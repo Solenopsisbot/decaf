@@ -458,6 +458,8 @@ public class Probe {
             + "," + new JsonPrimitive(Short.valueOf((short) -3)) + "," + new JsonPrimitive(Long.valueOf(Long.MIN_VALUE));
     }
 
+    public static String floatExact() { return new JsonPrimitive(Float.valueOf(0.1f)).toString(); }
+
     /** What the model counts instead of answering. */
     public static String counted() {
         String ambiguous = new JsonPrimitive(Float.valueOf(0.1f)).toString();
@@ -728,4 +730,13 @@ fn what_the_model_cannot_answer_is_counted() {
             "{call} was not counted: {counted:?}"
         );
     }
+}
+
+#[test]
+fn boxed_float_point_one_remains_exact() {
+    let fixture = Fixture::build("floatExact");
+    assert_eq!(
+        fixture.exact("floatExact"),
+        include_str!("fixtures/gson_float/java25.txt").trim_end()
+    );
 }

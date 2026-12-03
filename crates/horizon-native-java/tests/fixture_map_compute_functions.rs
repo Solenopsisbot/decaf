@@ -418,6 +418,27 @@ fn run_suite(
             &outcome,
             Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
         );
+        if counted_list == COUNTED_JDK && counted_map.contains_key(method) {
+            let before = host.unknown_host_call_count();
+            let _later = fixture.jar.invoke_method(
+                class,
+                "readSavedMap",
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            );
+            let after = host.unknown_host_calls();
+            assert!(
+                host.unknown_host_call_count() > before
+                    && after.iter().any(|(call, n)| call.ends_with("#size()I")
+                        && *n
+                            > unknown
+                                .iter()
+                                .find(|(old, _)| old == call)
+                                .map_or(0, |(_, n)| *n)),
+                "{method}: later invocation did not count saved map size: {_later:?}; before={unknown:?}; after={after:?}"
+            );
+        }
         let actual = match outcome {
             Ok(Value::Ref(Some(text))) => Ok(text),
             Ok(other) => Err(format!("non-string result: {other:?}")),
@@ -917,4 +938,47 @@ fn round6_identity_only_members_stay_exact_and_overrides_still_count() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn counted_jdk_maps_remain_tainted_in_a_second_invocation() {
+    let fixture = Fixture::build(
+        "map-counted-later-invocation",
+        &[("demo/Probe.java", PROBE)],
+    );
+    let later = parse_oracle(include_str!(
+        "fixtures/map_compute_functions/later_read_java25.txt"
+    ));
+    assert_eq!(later.len(), COUNTED_JDK.len());
+    for (method, _java_size) in later {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        assert!(host.unknown_host_call_count() > 0, "{method}: {result:?}");
+        let before = host.unknown_host_calls();
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            "readSavedMap",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        assert!(
+            host.unknown_host_calls()
+                .iter()
+                .any(|(call, n)| call.ends_with("#size()I")
+                    && *n
+                        > before
+                            .iter()
+                            .find(|(old, _)| old == call)
+                            .map_or(0, |(_, n)| *n)),
+            "{method}: {result:?}; before={before:?}; after={:?}",
+            host.unknown_host_calls()
+        );
+    }
 }

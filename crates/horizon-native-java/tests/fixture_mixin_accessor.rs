@@ -403,6 +403,7 @@ public interface InfosAccessor {
 import demo.InfosAccessor;
 import java.util.Map;
 public final class Main {
+    public static String staticInvokerOnly() { InfosAccessor.callBootstrap(null); return "invoked"; }
     public static void main() {
         Map<Class<?>, Object> first = InfosAccessor.getByClass();
         Probe.check("map", first != null);
@@ -441,4 +442,16 @@ public final class Main {
     );
     assert!(checks(&host).is_empty());
     assert_eq!(host.unknown_host_call_count(), 1);
+    let mut invoker_host = StdHost::new();
+    let result = jar
+        .invoke_method(
+            "demoprobe/Main",
+            "staticInvokerOnly",
+            "()Ljava/lang/String;",
+            None,
+            &mut invoker_host,
+        )
+        .unwrap();
+    assert_eq!(result, Value::Ref(Some("invoked".into())));
+    assert_eq!(invoker_host.unknown_host_calls(), vec![("net/minecraft/commands/synchronization/ArgumentTypeInfos#bootstrap(Ljava/lang/Object;)Ljava/lang/Object;".into(), 1)]);
 }

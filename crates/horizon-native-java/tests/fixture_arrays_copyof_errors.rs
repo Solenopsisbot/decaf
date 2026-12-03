@@ -55,3 +55,43 @@ fn a_class_the_runtime_does_not_know_stays_counted() {
             .any(|(call, count)| call.starts_with("java/util/Arrays#copyOf") && *count > 0)
     );
 }
+
+#[test]
+fn each_unknown_array_copy_is_reached_and_counted() {
+    let fixture = Fixture::build("arrays-three-counted-copies", &[("demo/Probe.java", PROBE)]);
+    for (method, name) in [
+        ("countedNegativeCopy", "copyOf"),
+        ("countedPaddedCopy", "copyOf"),
+        ("countedRangeCopy", "copyOfRange"),
+    ] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        assert!(
+            result.is_ok() || matches!(result, Err(NativeError::UnknownValueUsed { .. })),
+            "{method}: {result:?}"
+        );
+        let signature = format!(
+            "java/util/Arrays#{name}{}",
+            if name == "copyOf" {
+                "([Ljava/lang/Object;I)[Ljava/lang/Object;"
+            } else {
+                "([Ljava/lang/Object;II)[Ljava/lang/Object;"
+            }
+        );
+        assert_eq!(
+            host.unknown_host_calls()
+                .iter()
+                .find(|(call, _)| call == &signature)
+                .map(|(_, n)| *n),
+            Some(1),
+            "{method}: {:?}",
+            host.unknown_host_calls()
+        );
+    }
+}

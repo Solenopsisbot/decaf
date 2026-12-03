@@ -21,5 +21,6 @@ public class Probe {
   return s.toString(); }
  public static String countedObject(){Object[] a={new Object()};return Arrays.toString(a);}
  public static String countedChar(){char[] a={'x'};Arrays.fill(a,'\uD800');return Arrays.toString(a);}
- public static void main(String[] x){System.out.print(rows());}
+ public static String countedRows(){String object=countedObject();String chars=countedChar();return "object-nonstr="+(object.startsWith("[java.lang.Object@")&&object.endsWith("]"))+"\nchar-surrogate="+(chars.length()==3&&chars.charAt(1)=='\uD800')+"\n";}
+ public static void main(String[] x){System.out.print(x.length==0?rows():countedRows());}
 }

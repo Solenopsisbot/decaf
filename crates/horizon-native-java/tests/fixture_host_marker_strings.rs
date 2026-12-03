@@ -29,6 +29,9 @@ const ORACLE: &str = include_str!("fixtures/host_marker_strings/java25.txt");
 /// the case mapping is never answered (the row prints `null` where the oracle has the text).
 const CASE_COUNTED_ROWS: [&str; 3] = ["methods2", "methods3", "methods5"];
 
+/// Optional text that still resembles an internal marker is explicitly counted.
+const OPTIONAL_COUNTED_ROWS: [&str; 4] = ["optional0", "optional1", "optional2", "optional5"];
+
 #[test]
 fn marker_spelled_strings_print_as_java25() {
     let fixture = Fixture::build("host-marker-strings", &[("demo/Probe.java", PROBE)]);
@@ -53,7 +56,7 @@ fn marker_spelled_strings_print_as_java25() {
                 "{label}: {result:?}"
             );
             assert!(host.unknown_host_call_count() > 0);
-        } else if kind == "optional" && host.unknown_host_call_count() > 0 {
+        } else if OPTIONAL_COUNTED_ROWS.contains(&label) {
             assert!(
                 matches!(result, Ok(Value::Host(ref handle)) if handle.kind() == HostKind::UnknownValue)
                     || matches!(result, Err(NativeError::UnknownValueUsed { .. }))
@@ -91,5 +94,34 @@ fn collections_holding_a_lambda_count_their_text_and_leak_no_key() {
             "case {index}: {result:?}"
         );
         assert!(host.unknown_host_call_count() > 0);
+    }
+}
+
+#[test]
+fn optional_plain_strings_remain_exact_with_zero_unknown_calls() {
+    let fixture = Fixture::build(
+        "optional-exact-marker-strings",
+        &[("demo/Probe.java", PROBE)],
+    );
+    for index in [3, 4] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let result = fixture
+            .jar
+            .invoke_method_with_args(
+                "demo/Probe",
+                "stringRow",
+                "(ILjava/lang/String;)Ljava/lang/String;",
+                None,
+                &[Value::Int(index), Value::Ref(Some("optional".into()))],
+                &mut host,
+            )
+            .unwrap();
+        let label = format!("optional{index}=");
+        let expected = ORACLE
+            .lines()
+            .find_map(|row| row.strip_prefix(&label))
+            .unwrap();
+        assert_eq!(result, Value::Ref(Some(expected.into())));
+        assert_eq!(host.unknown_host_call_count(), 0);
     }
 }

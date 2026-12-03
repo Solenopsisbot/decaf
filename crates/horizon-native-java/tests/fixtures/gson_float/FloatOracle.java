@@ -1,0 +1,1 @@
+public class FloatOracle { public static void main(String[] args) { System.out.println(new com.google.gson.JsonPrimitive(Float.valueOf(0.1f)).toString()); } }

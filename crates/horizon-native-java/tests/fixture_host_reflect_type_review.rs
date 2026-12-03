@@ -105,3 +105,24 @@ fn unread_type_use_annotations_are_counted() {
         }
     }
 }
+
+#[test]
+fn annotated_type_predicate_is_independently_counted() {
+    let fixture = fixture();
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        "annotatedPredicate",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![(
+            "java/lang/reflect/AnnotatedType#isAnnotationPresent(Ljava/lang/Class;)Z".into(),
+            1
+        )]
+    );
+}

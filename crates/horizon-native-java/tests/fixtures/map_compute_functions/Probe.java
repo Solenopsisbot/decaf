@@ -7,6 +7,8 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 public final class Probe {
+    static Map<?, ?> savedMap;
+    public static String readSavedMap() { return Integer.toString(savedMap.size()); }
     public enum EKey { A, B, C }
 
     // --- Jar classes implementing Function / BiFunction / Predicate ---
@@ -131,6 +133,7 @@ public final class Probe {
 
     public static String hashMapComputeInnerCounted() {
         Map<String, Integer> m = new HashMap<>();
+        savedMap = m;
         m.put("a", 1);
         Integer r = m.compute("a", (k, v) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -184,6 +187,7 @@ public final class Probe {
 
     public static String hashMapComputeIfAbsentInnerCounted() {
         Map<String, Integer> m = new HashMap<>();
+        savedMap = m;
         m.put("a", 1);
         Integer r = m.computeIfAbsent("b", k -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get("b") + "|" + m.toString() + "|" + m.entrySet();
@@ -239,6 +243,7 @@ public final class Probe {
 
     public static String hashMapComputeIfPresentInnerCounted() {
         Map<String, Integer> m = new HashMap<>();
+        savedMap = m;
         m.put("a", 1);
         Integer r = m.computeIfPresent("a", (k, v) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -293,6 +298,7 @@ public final class Probe {
 
     public static String hashMapMergeInnerCounted() {
         Map<String, Integer> m = new HashMap<>();
+        savedMap = m;
         m.put("a", 1);
         Integer r = m.merge("a", 2, (o, n) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -324,6 +330,7 @@ public final class Probe {
 
     public static String hashMapReplaceAllInnerCounted() {
         Map<String, Integer> m = new HashMap<>();
+        savedMap = m;
         m.put("a", 1);
         m.replaceAll((k, v) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -359,6 +366,7 @@ public final class Probe {
 
     public static String hashMapViewRemoveIfInnerCounted() {
         Map<String, Integer> m = new HashMap<>();
+        savedMap = m;
         m.put("a", 1);
         boolean r = m.keySet().removeIf(k -> Runtime.getRuntime().freeMemory() >= 0L);
         return r + "|" + m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -403,6 +411,7 @@ public final class Probe {
 
     public static String linkedHashMapInnerCounted() {
         Map<String, Integer> m = new LinkedHashMap<>();
+        savedMap = m;
         m.put("a", 1);
         Integer r = m.merge("a", 2, (o, n) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -458,6 +467,7 @@ public final class Probe {
 
     public static String treeMapInnerCounted() {
         TreeMap<String, Integer> m = new TreeMap<>();
+        savedMap = m;
         m.put("a", 1);
         Integer r = m.computeIfPresent("a", (k, v) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -508,6 +518,7 @@ public final class Probe {
 
     public static String hashtableComputeInnerCounted() {
         Hashtable<String, Integer> m = new Hashtable<>();
+        savedMap = m;
         m.put("a", 1);
         Integer r = m.compute("a", (k, v) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -551,6 +562,7 @@ public final class Probe {
 
     public static String hashtableMergeInnerCounted() {
         Hashtable<String, Integer> m = new Hashtable<>();
+        savedMap = m;
         m.put("a", 1);
         Integer r = m.merge("a", 2, (o, n) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -569,6 +581,7 @@ public final class Probe {
 
     public static String hashtableReplaceAllMultiCounted() {
         Hashtable<String, Integer> m = new Hashtable<>();
+        savedMap = m;
         m.put("a", 1); m.put("b", 2);
         m.replaceAll(new AddBiFn<String>(10));
         return m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -620,6 +633,7 @@ public final class Probe {
 
     public static String identityMapInnerCounted() {
         IdentityHashMap<EKey, Integer> m = new IdentityHashMap<>();
+        savedMap = m;
         m.put(EKey.A, 1);
         Integer r = m.compute(EKey.A, (k, v) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get(EKey.A) + "|" + m.toString() + "|" + m.entrySet();
@@ -636,6 +650,7 @@ public final class Probe {
 
     public static String identityMapReplaceAllMultiCounted() {
         IdentityHashMap<EKey, Integer> m = new IdentityHashMap<>();
+        savedMap = m;
         m.put(EKey.A, 1); m.put(EKey.B, 2);
         m.replaceAll(new AddBiFn<EKey>(10));
         return m.size() + "|" + m.get(EKey.A);
@@ -683,6 +698,7 @@ public final class Probe {
 
     public static String weakHashMapInnerCounted() {
         WeakHashMap<String, Integer> m = new WeakHashMap<>();
+        savedMap = m;
         m.put("a", 1);
         Integer r = m.computeIfPresent("a", (k, v) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -700,6 +716,7 @@ public final class Probe {
 
     public static String weakHashMapReplaceAllMultiCounted() {
         WeakHashMap<String, Integer> m = new WeakHashMap<>();
+        savedMap = m;
         m.put("a", 1); m.put("b", 2);
         m.replaceAll(new AddBiFn<String>(10));
         return m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -746,6 +763,7 @@ public final class Probe {
 
     public static String chmMutateSameKey() {
         ConcurrentHashMap<String, Integer> m = new ConcurrentHashMap<>();
+        savedMap = m;
         m.put("a", 1);
         String ex = "none";
         try {
@@ -758,6 +776,7 @@ public final class Probe {
 
     public static String chmMutateAbsentSameKey() {
         ConcurrentHashMap<String, Integer> m = new ConcurrentHashMap<>();
+        savedMap = m;
         String ex = "none";
         try {
             m.computeIfAbsent("a", k -> { m.put("a", 99); return 5; });
@@ -769,6 +788,7 @@ public final class Probe {
 
     public static String chmInnerCounted() {
         ConcurrentHashMap<String, Integer> m = new ConcurrentHashMap<>();
+        savedMap = m;
         m.put("a", 1);
         Integer r = m.compute("a", (k, v) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -785,6 +805,7 @@ public final class Probe {
 
     public static String chmReplaceAllMultiCounted() {
         ConcurrentHashMap<String, Integer> m = new ConcurrentHashMap<>();
+        savedMap = m;
         m.put("a", 1); m.put("b", 2);
         m.replaceAll(new AddBiFn<String>(10));
         return m.size() + "|" + m.get("a") + "|" + m.toString() + "|" + m.entrySet();
@@ -840,6 +861,7 @@ public final class Probe {
 
     public static String enumMapInnerCounted() {
         EnumMap<EKey, Integer> m = new EnumMap<>(EKey.class);
+        savedMap = m;
         m.put(EKey.A, 1);
         Integer r = m.compute(EKey.A, (k, v) -> Runtime.getRuntime().freeMemory() >= 0L ? 99 : 0);
         return r + "|" + m.size() + "|" + m.get(EKey.A) + "|" + m.toString() + "|" + m.entrySet();

@@ -1,0 +1,3 @@
+countedNegativeCopy=java.lang.NegativeArraySizeException
+countedPaddedCopy=copied
+countedRangeCopy=java.lang.IllegalArgumentException
