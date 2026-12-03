@@ -1,0 +1,261 @@
+# HotSpot JDK boundaries
+
+HotSpot runs in-memory JDK operations directly. Decaf models, counts or refuses calls that can reach the
+outside world or read ambient state. The mod loader applies the policy before defining classes from a mod
+or its nested jars. It uses the same `StdHost` count table and virtual filesystem as the interpreter.
+
+## Interpreter inventory and HotSpot behavior
+
+| Surface | Interpreter | HotSpot |
+|---|---|---|
+| URLs, connections and DNS | `host_url.rs` models `URI.toURL` and basic URL observations. Opening a URL is counted. DNS and socket operations fall back to unknown calls. | `URI.toURL` uses the host's URL model and a handler with no network access. Connection operations and DNS count, including calls naming an inherited `URLConnection` member through a mod subclass. The no-arg `Socket` constructor can create an unbound object. Constructors that can connect or bind are refused. |
+| HTTP | `http_client.rs` models request and client builders and client options. Requests and transfers such as `send` and `sendAsync` are separate. Transfer calls and unmodelled body factories count. | Request builders run on the JDK. The client builder makes an inert client with the modeled defaults and options. Transfers count without starting a selector thread. |
+| Files | `invoke_io`, `host_path.rs`, `file_attributes.rs`, `files_copy.rs`, `files_move.rs` and `open_options.rs` model a persistent virtual filesystem. Relative paths use `/horizon/game`, and the config directory is `/horizon/game/config`. An outside path never names a real host file. Some outside observations count, such as reading an unseeded absolute path outside `/horizon`. | The interpreter answers whole-file text, line and byte reads, whole-file writes, common UTF-8 buffered readers and writers, directory listing, basic stats, creation and deletion, absolute and real paths, and common `File` methods. Byte and option arrays for writers are built in the interpreter so its open-option validation and VFS bounds apply. The bridge materializes loader config paths as Java `Path` values. Unsupported file operations count or are refused before a provider is called. |
+| Resources and console | `StdHost` exposes explicitly seeded resources and byte streams. The host captures console writes in memory. | Resource lookups source their names and bytes from `StdHost`. Resource URLs use an inert handler. Direct reads of `System.out` and `System.err` reach the host console sink. |
+| Processes | `ProcessBuilder.start` is counted. `Runtime.exec` ends with `MissingMethod` before starting a process. | An inert `ProcessBuilder` can be constructed. Starting a process counts and answers null. Direct `Runtime.exec` is refused. |
+| Exit and halt | `System.exit` counts and returns void. `Runtime.halt` ends with `MissingMethod`. The `Runtime` host model treats shutdown-hook registration as a no-op. | Exit counts and returns, halt is refused, and shutdown-hook and other modeled `Runtime` calls use `StdHost`. |
+| Environment and properties | `System.getenv` exposes the seeded environment, with an immutable map for the no-arg call. Properties come from the host or the live modeled `Properties` object. | Both environment accessors and both property lookups use seeded values. Mods sharing a loader see the same `Properties` object across VM threads. Process environment and JVM-global property mutation are outside the model. |
+| Threads, executors, timers and futures | `parked_threads.rs` counts `Thread.start` without running the thread. `executors.rs` runs modeled tasks and one-shot scheduled work inline. A latch that would block, periodic jobs and `CompletableFuture` async operations count. An unmodelled `Timer` allocation can survive as an object with no worker. | `Thread.start` and async calls count. Supported factories and interface-typed calls on constructed pools run inline. The latch guard counts waits that would block. `Timer` construction is refused because the JDK constructor starts a worker immediately. |
+| Sleep and time | `Thread.sleep` counts. `System.currentTimeMillis` returns the seeded value, which defaults to 0. `nanoTime` is elapsed real monotonic time from the host's own origin. `Instant.now` counts. | Sleep counts without waiting. The two `System` clocks call the host. `Instant.now` counts and answers null. |
+| Randomness | `random_source.rs` models explicitly seeded `Random` draws and models the default seed with a seed uniquifier and monotonic time. Unsupported draws and secure-random factories count. | Explicitly seeded LCG draws use the JDK implementation. No-arg `Random` is initialized without ambient entropy and its unmodeled draws count. Unsupported draws and secure-random factories count. Secure-random constructors are refused. |
+| Reflection and method handles | `host_reflect.rs`, `reflect_override.rs`, `jdk_reflect_proxy.rs` and `method_handles.rs` model local member resolution and access. Reflective `Runtime.exec` counts at `Method.invoke`. A direct handle lookup for it throws `NoSuchMethodException`. Shim internals and `Unsafe` are outside the interpreter's class universe. | Reflective execution, construction, field access and lookup are guarded. Reflection and handle lookup for `Runtime.exec` have the interpreter outcomes above. Reflection on a guarded JDK method counts at `Method.invoke`. The guards refuse access to shim and runtime internals and privileged reflection across the mod loader boundary. Local access checks remain on HotSpot. |
+| Class definition and instrumentation | The interpreter runs classes from its class table. `Lookup.defineClass` counts and answers null. It does not expose a live JVM instrumentation service. | Lookup class definition counts. Loader class definition, instrumentation entry points, unsupported bootstraps, and raw dynamic constants and method-handle constants are refused. |
+| Native libraries | `native_library.rs` ends the invocation with a named `NativeLibrary` error for `System.load`, `System.loadLibrary` and their `Runtime` counterparts. | The load is refused and logged before JNI loading. Mod classes declaring native methods are refused before definition. |
+
+## Package policy
+
+`java.util` and its subpackages pass for in-memory work, including collections, locks and atomics,
+functions, sequential streams, regex and checksums. `java.lang` passes for strings, boxing, math,
+`Iterable`, `ThreadLocal`, records and enums. Exception constructors and value reflection such as
+`Modifier` and `ParameterizedType` pass. `java.lang.ref`, `java.math`, `java.text` and `java.time`
+pass for their in-memory operations. In-memory `java.io` carriers, heap byte buffers and a few typed
+values from gated packages also pass. Other value families that need no host state pass too:
+`java.awt.Color`, `java.awt.geom`, `BufferedImage` with `Raster` and `DataBuffer`, the typed NIO
+buffers with `ByteOrder`, `DataInput` and `DataOutput`, the methods of `java.io` exceptions,
+`MessageDigest`, seeded `SplittableRandom`, the `Date` getters, `AccessController.doPrivileged`
+(which runs its action), `Thread.isInterrupted`, `isAlive` and `holdsLock`,
+`System.identityHashCode`, and the `ScheduledThreadPoolExecutor` constructor. Its scheduling
+methods still count. `Throwable.printStackTrace()` writes to the console sink. The gates
+below take precedence over package defaults.
+
+| Gate | Reason |
+|---|---|
+| `java.lang.System`, `Runtime`, `ProcessBuilder`, `Process` and `ProcessHandle` | Environment and JVM state, native loading, process creation, and VM termination. |
+| `java.lang.Thread`, `ThreadGroup`, `Object` monitors and `java.lang.ref.Cleaner` | Starting workers, waiting or interrupting, and scheduling cleanup. A thread object can be constructed without starting it. |
+| `java.util.concurrent` and `java.util.stream` async entry points | Executors, fork/join, futures, parallel maps, arrays and streams can submit work or create workers. Modeled pools run inline and modeled parallel streams evaluate serially. |
+| `java.util.Timer` and `TimerTask` | Timer construction and scheduling can start workers. |
+| Ambient random, time and charset entry points | Unseeded generators, secure entropy, UUIDs, `now` and system clocks can read machine state. Locale and timezone defaults pass; see "Locale and timezone". |
+| `ClassLoader`, class definition, `java.lang.instrument`, `java.lang.foreign`, `Unsafe` and JVM internals | Bytecode and native loading, privileged runtime access, and access to non-Java memory. |
+| `java.lang.reflect` and `java.lang.invoke` privileged operations | Reflective execution, accessible members and handle lookups can reach gated APIs or shims. Pure metadata stays on the JDK. |
+| `java.util.ServiceLoader` and `ResourceBundle` resolution | Discovery can load host providers or bundle classes. A mod-owned service discovers its local providers through the supplied mod jars. |
+| File-backed `java.io`, `Scanner`, `Formatter`, ZIP and JAR APIs | File constructors, serialization, archive access and implicit ZIP entry timestamps can reach the host. |
+| `java.nio.file` | Files, directory providers and real paths can reach the host filesystem. |
+| `java.nio.channels` | Channels can open files or sockets, map memory, and perform asynchronous I/O. |
+| `java.net` and `javax.net` | Socket, URL and DNS transports can access the network. |
+| `java.net.http` | Requests can open connections and start selector threads. |
+| `java.util.logging` | The manager can load configuration and its handlers can open files or sockets. See "Logging". |
+| `java.util.prefs` | Reads and writes persistent user or system preferences. |
+| `java.beans` | Expressions, event handlers and decoders can invoke other APIs indirectly. |
+| `java.awt` | Toolkit, desktop and display operations can reach host services. The JVM runs with `-Djava.awt.headless=true`. `BufferedImage.getGraphics` and `createGraphics` count. |
+| `javax.imageio` | Image factories can discover providers, open streams or write files. |
+| `javax.xml`, `org.w3c.dom` and `org.xml.sax` | Parsers and resolvers can fetch documents or external entities. |
+| `jdk.jfr` | Recording touches VM state and can write to disk. |
+| `java.lang.management` and `javax.management` | Management APIs expose host state and control JVM services. |
+| `javax.script` | Engine discovery and evaluation can execute code through another runtime. |
+| `java.rmi` | Remote lookup and invocation can open network connections. |
+| `javax.naming` | Naming providers can perform remote lookups and load objects. |
+| Other JDK packages | A new or unclassified package defaults to counting. An unmodeled constructor is refused because HotSpot needs a typed initialized object. |
+
+The loader resolves declared members before inheriting a JDK rule. Ordinary mod calls keep their
+targets. Protected direct invocations link through a typed `invokedynamic` site. A virtual site caches
+the resolved target by receiver class. Frequently seen mod or trusted-library overrides get a direct
+typed target so repeated calls avoid reflection, boxing and the bridge.
+The classfile pass keeps line numbers. It drops local-variable tables in rewritten methods because
+a refused constructor can make their slots unreachable. The loader routes method references through synthetic forwarders when necessary, preserving
+the original target and bytecode offset in Decaf's lambda keys. Ordinary lambda bodies are transformed
+along with their enclosing class. Refusals appear under `bridge_refusals`. Calls returning a counted
+placeholder appear in `unknown_host_calls` under the interpreter's owner, name, and descriptor.
+
+## Logging
+
+`Logger.getLogger(String)` returns the real logger, so a mod's log lines reach the player. Before
+the first mod class loads, trusted loader code resets the `LogManager` with an empty configuration
+and installs one root handler. Its output is `Boundary.console(true)`, the host console sink, and
+never the process's own stderr. The JVM options reject inherited `java.util.logging.*` system
+properties, so no mod or environment can select another configuration file or class.
+
+| `java.util.logging` member | Behavior |
+|---|---|
+| `Logger`, except the two rows below | Pass. |
+| `Logger.getLogger(String, String)`, `Logger.getAnonymousLogger(String)`, `Logger.setResourceBundle` | Count: they load a resource bundle. |
+| `Level`, `Handler`, `StreamHandler`, `Filter` | Pass. A handler's stream is whatever the mod supplies. |
+| `LogManager.readConfiguration`, `updateConfiguration`, `reset` | Count, without touching the trusted configuration. |
+| `LogRecord.getMillis`, `getInstant`, `getSequenceNumber`, `getThreadID`, `getLongThreadID` | Count: clocks and thread identity. |
+| `SimpleFormatter.format` | Count, because it reads the clock. The root handler has its own formatter. |
+| `FileHandler`, `SocketHandler` | Refused. |
+| Anything else in the package | Count; constructors are refused. |
+
+## Locale and timezone
+
+`Locale.getDefault()` and `TimeZone.getDefault()` pass, and so do the JDK operations that use them
+implicitly, such as `String.format` and `DateFormat`. The player's real locale and timezone are the
+true answer, where the interpreter counts these calls and answers a placeholder. This is a
+deliberate HotSpot-better difference. `Locale.setDefault` and `TimeZone.setDefault` count. Nothing
+in production pins either value; the parity harness pins them only to compare the two runtimes.
+
+## Rewrite cache
+
+Each loader memoizes the policy decision by symbolic owner, name, descriptor and invocation kind.
+It checks inherited declarations only when the owner chain can reach a gated member. All loaders
+share parsed platform class shapes. On a restart, the disk cache serves both transformed classes
+and decisions to pass a class through unchanged.
+
+**Layout.** There is one cache file per source jar. Its name is a SHA-256 of the JDK build, a
+digest of the transformer's own classes, the loader class, the facts hash and the jar's
+fingerprint. A class is an entry in that file, keyed by its entry name. A jar with a `Class-Path`
+manifest attribute disables caching, because `URLClassLoader` would follow jars that are not
+fingerprinted.
+
+**Transformer version.** The cache version is derived from the compiled classes that shape the
+rewrite: `decaf.rt.sandbox.*`, `ModClassLoader`, `ShimFields` and `Lambdas`, with everything else
+in the same `decaf.rt` artifact. A policy change therefore invalidates every cache file on the
+next build. A test recompiles `Policy` with one action changed and expects a miss.
+
+**Dependencies.** Each entry records the class resources the decision read. Platform classes need
+no per-class hashing: the JDK build is part of the file name. Classes of a local jar use that jar's
+fingerprint, and classes of a trusted parent jar, such as shims, use that jar's CRC32 and size,
+computed once per JVM. Only a class from a directory classpath entry is hashed on its own.
+
+**Integrity and size.** A file ends with a CRC32 of its payload and is published by an atomic
+rename. Its payload is checked before use. Missing, damaged and unreadable files fall back to
+rewriting. Leftover `.part` files older than an hour are deleted, and when the directory exceeds
+512 MiB the least recently used files are evicted.
+
+The default path is `~/.cache/decaf/hotspot/rewrites`. Set `-Ddecaf.rewrite.cache=/path` to choose
+a trusted local directory or `-Ddecaf.rewrite.cache=off` to disable it. The cache stores executable
+bytecode and must be writable only by the trusted launcher user. The fingerprints of mod and parent
+jars are change detectors, not security controls. The file name keeps SHA-256, because two
+different jars must never share a cache file.
+
+## Scope and remaining gaps
+
+- The pass covers classes defined by `ModClassLoader`. Parent-loaded libraries, JDK internal calls and
+  code transformed or generated outside that loader can perform operations that never visit these
+  guards. The launcher supplies trusted jars only on the parent classpath. Any future Mixin or
+  alternate-loader path must run the policy after its last bytecode transformation. The product
+  isolation gate still needs operating-system restrictions. In-memory call families may make
+  indirect JDK calls to load default data, such as locale data in formatters. The package policy
+  covers the explicit entry points listed above.
+- The VFS adapter covers common config operations. Stateful file stream and writer constructors,
+  memory-mapped and provider-specific I/O, and the modeled copy, move and watch APIs need more bridge
+  support. The direct `FileReader` divergence has a regression probe. Non-default buffered-writer
+  options and edge cases such as malformed input may differ. Seeded resource streams carry the bytes,
+  while some stream state and URL identity observations still differ. Host-side consumers of a changed Java `Properties` object still see the
+  original host snapshot.
+- The guards cover the listed entry points and common indirect access. The rest of the JDK and
+  trusted dependency surface still needs an audit for filesystem, entropy, clocks, ambient settings
+  and concurrency. Thread metadata, executor exceptions and chosen
+  implementation classes can differ. The interpreter counts `CountDownLatch::countDown` when called
+  through a method reference. On HotSpot that reference executes the modeled latch operation.
+  Reflection can produce additional refusals when the interpreter
+  would have modeled a JDK member.
+- `Refused` extends Java `Error`, and its constructor logs the refusal in Rust, so a refusal thrown
+  from anywhere reaches the refusal log. The Fabric and NeoForge stage wrappers
+  (`Driver.fabric`, `Driver.neoforge`) compare the refusal count before and after the call, and
+  `Boundary.stageGuard` offers the same check to another trusted loader. A mod that catches a
+  refusal cannot therefore convert a refused stage to success. Code in a catch-all handler can
+  still run before the stage returns. Interpreter fatal errors cut execution off earlier.
+- The interpreter can represent an unknown constructor with an inert object. HotSpot refuses constructors
+  that could run outside-world code, including file-backed logging and formatting, JavaBeans and JFR.
+  The probes explicitly preserve these refusal differences.
+- H4 should take over the VFS and resource adapters when the shared model context is available. H8 can
+  use the count table and refusal log to distinguish placeholder parity from deliberate early stops.
+
+## Checks and measurements
+
+Strict Clippy reports zero diagnostics across the rebased crate. All Rust tests passed under
+JDK 25. At the previous revision, the Collective Fabric entrypoint ran under `unshare -rn` with the
+generated Fabric shims and returned `ran-hollow`, with zero entrypoint failures and zero bridge
+refusals. Its three counts were `URL.openConnection` once and the two existing unknown `MapColor`
+fields. That entrypoint run was not repeated after the changes on this page.
+
+The differential test replays 60 extra review probes: **39 match the interpreter and 21 are
+HotSpot-better**, with none gated. HotSpot-better means the JDK or model returns an exact usable
+answer with no count where the interpreter counts or approximates. The former `julLogger` probe
+was the one gated case; it now returns a real logger.
+
+The static sweep of 40 Fabric and 20 NeoForge jars found **11,541 gated symbolic JDK invoke sites**
+at the previous revision. The review reported 16,279 at the member-list revision and 6,866 before
+count-by-default. That count includes 3,971 modeled calls, 3,745 counted calls, 3,092 refused
+sites, 668 guarded calls and 65 initialization replacements. It is a static count. It excludes
+nested jars, inherited calls named on mod classes, dynamic targets and execution frequency. The
+explicit AWT gate accounted for 2,516 RGB/RGBA `Color` constructor sites, which now pass. The
+sweep was not repeated after that change.
+
+A pattern `switch` over enum constants compiles to a `typeSwitch` bootstrap whose labels are
+dynamic constants of `Enum$EnumDesc`. Those constants are exactly the enum's own constants, so the
+rewriter accepts them, and a pattern switch on an enum now passes.
+
+The load benchmark uses Temurin 25.0.5+8 on agentbox standard-4. Each column is a median of three
+fresh JVMs, and the later-mod columns take the second and third loader of each. **Loop** is the eager
+transform of every class in the jar with the class bytes already in memory. **Loader** is the
+`ModClassLoader` construction that precedes it: parsing the facts file, the one-time logging setup
+and the fingerprints. The cold row's loop includes writing the cache file.
+
+| Mod | Classes | Cold loop, ms | Cold loader, ms | Warm loop, first mod in a fresh JVM, ms | Warm loader, first mod, ms | Warm loop, later mod, ms | Warm loader, later mod, ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Collective Fabric 26.3.0-8.88 | 809 | 495.87 | 87.31 | 46.60 | 70.45 | 10.17 | 9.02 |
+| Xaero's Minimap NeoForge 26.3-26.6.2 | 662 | 420.50 | 79.26 | 33.06 | 64.79 | 6.84 | 10.88 |
+
+With the cache off, one run each measured 542.67 ms for Collective and 428.93 ms for Xaero's.
+
+A warm mod costs about **19 ms once the JVM has loaded one mod**: about 10 ms of lookups and about
+10 ms of loader construction, which meets the target of about 25 ms. The first mod in a fresh JVM
+pays about 117 ms for Collective and 98 ms for Xaero's. Most of that is one-time work before any
+JIT compilation: lazily loaded JDK classes (about 700 in a local run), the logging setup and the
+SHA-256 providers. These measurements exclude ZIP input reads, class verification and full
+modpack startup.
+
+The warmed 12-million-call loop measures guarded dispatch after JIT compilation, as the median of
+three fresh JVMs:
+
+| Probe | ns per call |
+|---|---:|
+| Ordinary mod computation | 3.42 |
+| Mod executor through its class | 3.31 |
+| JDK-interface call on a mod receiver | 3.30 |
+| The same interface call with eight receiver classes | 11.94 |
+| Guarded `Field.get` on a mod field | 4.12 |
+| Guarded `Method.invoke` on a mod method | 4.57 |
+
+The review measured 68–78 ns for the megamorphic case and 325–341 ns for the guarded reflection
+calls. A virtual site now selects its target through a per-receiver-class `ClassValue`, and
+reflection caches its decision per `Member` and calls through an exact invoker. The earlier
+unguarded baseline measured 3.58 and 3.72 ns/call for the first two probes.
+
+Set `COLLECTIVE`, `XAERO` and `CORPUS` to the two read-only jars and the 60-jar corpus root.
+`CacheBench` takes a jar, a facts file, then optionally a probe jar and a number of loaders to
+construct in one JVM. The following runs a cold/warm pair for each mod, the call benchmark and the
+static sweep. Use fresh cache paths and repeat three times for the medians.
+
+```sh
+P=crates/decaf-hotspot
+F=$P/java/decaf/rt/sandbox/fixtures
+mkdir -p scratch
+B=$(mktemp -d scratch/h6-bench.XXXXXX)
+mkdir -p "$B"/{rt,probe}
+javac --release 25 -d "$B/rt" "$P"/java/decaf/rt/*.java "$P"/java/decaf/rt/sandbox/*.java "$F"/{CacheBench,Sweep}.java
+javac --release 25 -d "$B/probe" "$F"/Probe.java
+bench() {
+    java -Xms128m -Xmx512m -XX:+UseSerialGC -Ddecaf.rewrite.cache="$1" -cp "$B/rt" decaf.rt.CacheBench "${@:2}"
+}
+for phase in cold warm; do
+    bench "$B/collective" "$COLLECTIVE" "$P/facts/fabric.txt" ""
+    bench "$B/xaero" "$XAERO" "$P/facts/neoforge.txt" ""
+done
+# Three loaders in one JVM: the first is cold, the later ones show the steady state.
+bench "$B/steady" "$COLLECTIVE" "$P/facts/fabric.txt" "" 3
+bench off "$COLLECTIVE" "$P/facts/fabric.txt" "$B/probe"
+java -Xmx384m -cp "$B/rt" decaf.rt.sandbox.Sweep "$CORPUS"/{fabric,neoforge}/*.jar |
+    awk -F '\t' '{ sites += $2 } END { print sites }'
+```

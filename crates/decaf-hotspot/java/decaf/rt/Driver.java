@@ -1,5 +1,6 @@
 package decaf.rt;
 
+import decaf.rt.sandbox.Boundary;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.MethodModel;
@@ -46,6 +47,13 @@ public final class Driver {
 
     /** A Fabric entrypoint: no-arg constructor, then {@code method}. Null, or why it failed. */
     public static String fabric(String cls, String method) {
+        int before = Boundary.refusalCount();
+        String outcome = runFabric(cls, method);
+        String refused = Boundary.refusalAt(before);
+        return refused == null ? outcome : refused;
+    }
+
+    private static String runFabric(String cls, String method) {
         try {
             Class<?> c = Class.forName(cls, true, loader);
             Object o = c.getDeclaredConstructor().newInstance();
@@ -62,6 +70,13 @@ public final class Driver {
      * with FML's injectables by type and neutral values for the rest.
      */
     public static String neoforge(String cls, Object bus, Object container, Object dist) {
+        int before = Boundary.refusalCount();
+        String outcome = runNeoForge(cls, bus, container, dist);
+        String refused = Boundary.refusalAt(before);
+        return refused == null ? outcome : refused;
+    }
+
+    private static String runNeoForge(String cls, Object bus, Object container, Object dist) {
         try {
             Class<?> c = Class.forName(cls, true, loader);
             String first = firstConstructor(cls);

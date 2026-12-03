@@ -86,6 +86,13 @@ impl VmConfig {
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+fn managed_property(option: &str) -> bool {
+    let name = option
+        .strip_prefix("-D")
+        .and_then(|property| property.split('=').next());
+    name.is_some_and(|name| name.starts_with("java.util.logging.") || name == "java.awt.headless")
+}
+
 #[must_use = "the process owner must explicitly shut down the VM after releasing JNI resources"]
 pub struct Vm(JavaVM);
 
@@ -113,11 +120,12 @@ impl Vm {
             if let Some(value) = env::var_os(key).filter(|v| !v.is_empty()) {
                 implicit = true;
                 // HotSpot interprets quoted words here, outside the invocation arguments.
-                // Reject indirect flag files and archive controls that it could apply
+                // Reject indirect flag files and managed options it could apply
                 // after our own options. Preserve unrelated inherited tuning/properties.
                 let flags = value.to_string_lossy().replace(['"', '\''], "");
                 if flags.split_whitespace().any(|f| {
-                    f.starts_with("-XX:AOT")
+                    managed_property(f)
+                        || f.starts_with("-XX:AOT")
                         || f.starts_with("-XX:SharedArchiveFile")
                         || f.starts_with("-XX:Flags=")
                         || f.starts_with("-XX:VMOptionsFile=")
@@ -144,7 +152,8 @@ impl Vm {
             options.push("-Xshare:off".into());
         }
         for opt in &options {
-            if opt.starts_with("-XX:AOT")
+            if managed_property(opt)
+                || opt.starts_with("-XX:AOT")
                 || opt == "-Xshare:dump"
                 || opt.starts_with("-XX:Flags=")
                 || opt.starts_with("-XX:VMOptionsFile=")
@@ -153,6 +162,7 @@ impl Vm {
                 return Err(VmError::Unmanaged(opt.clone()));
             }
         }
+        options.push("-Djava.awt.headless=true".into());
         if cfg!(debug_assertions) {
             options.push("-Xss4m".into());
         }
@@ -302,6 +312,28 @@ impl Drop for ThreadAttachment<'_> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn rejects_managed_jvm_properties() {
+        const CHILD: &str = "DECAF_VM_MANAGED_OPTIONS_TEST";
+        if env::var_os(CHILD).is_some() {
+            let config = VmConfig::from_env("").unwrap();
+            assert!(matches!(Vm::create(&config), Err(VmError::Unmanaged(name))
+                if name == "JAVA_TOOL_OPTIONS" || name.starts_with("-Djava.util.logging.")));
+            return;
+        }
+        for key in ["JAVA_TOOL_OPTIONS", "DECAF_JVM_OPTS"] {
+            let child = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", "vm::tests::rejects_managed_jvm_properties"])
+                .env(CHILD, "1")
+                .env_remove("JAVA_TOOL_OPTIONS")
+                .env_remove("DECAF_JVM_OPTS")
+                .env(key, "-Djava.util.logging.config.file=blocked-test-file")
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{key}: {child:?}");
+        }
+    }
 
     #[test]
     fn lifecycle() {

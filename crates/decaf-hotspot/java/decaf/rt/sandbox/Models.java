@@ -1,0 +1,317 @@
+package decaf.rt.sandbox;
+
+import decaf.rt.Bridge;
+import decaf.rt.ModClassLoader;
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/** Translate the JDK carriers of model values. */
+final class Models {
+    private static final Class<?> DEFAULT_PATH = Path.of("").getClass();
+    private static final Map<ClassLoader, SystemValues> SYSTEM = new java.util.WeakHashMap<>();
+    private static final java.lang.ref.ReferenceQueue<java.util.Random> DEAD_RANDOMS = new java.lang.ref.ReferenceQueue<>();
+    private static final java.util.Set<RandomIdentity> UNSEEDED = new java.util.HashSet<>();
+
+    private static final class RandomIdentity extends java.lang.ref.WeakReference<java.util.Random> {
+        private final int hash;
+
+        RandomIdentity(java.util.Random random, java.lang.ref.ReferenceQueue<java.util.Random> queue) {
+            super(random, queue);
+            hash = System.identityHashCode(random);
+        }
+
+        @Override public int hashCode() { return hash; }
+        @Override public boolean equals(Object other) {
+            if (this == other) return true;
+            var random = get();
+            return random != null && other instanceof RandomIdentity key && key.get() == random;
+        }
+    }
+
+    static synchronized void unseeded(java.util.Random random) {
+        for (var dead = DEAD_RANDOMS.poll(); dead != null; dead = DEAD_RANDOMS.poll()) UNSEEDED.remove(dead);
+        UNSEEDED.add(new RandomIdentity(random, DEAD_RANDOMS));
+    }
+
+    private static synchronized boolean isUnseeded(java.util.Random random) {
+        return UNSEEDED.contains(new RandomIdentity(random, null));
+    }
+
+    private static final class SystemValues {
+        Properties properties;
+        Map<String, String> environment;
+    }
+
+    private Models() {}
+
+    static Object invoke(ClassLoader loader, String owner, String name, String desc, Object[] args) throws ClassNotFoundException {
+        if (name.equals("printStackTrace")) {
+            ((Throwable) args[0]).printStackTrace(Boundary.console(true));
+            return null;
+        }
+        if (owner.equals("java/lang/Class") && name.equals("forName")) {
+            if (!(args[0] instanceof String binaryName)) return Boundary.counted(owner, name, desc, Class.class);
+            ClassLoader requested = args.length == 1 ? loader : (ClassLoader) args[2];
+            Class<?> type = Class.forName(binaryName, false, requested);
+            if ((args.length == 1 || (boolean) args[1]) && type.getClassLoader() == loader) {
+                return Class.forName(binaryName, true, loader);
+            }
+            return type;
+        }
+        if (owner.equals("java/nio/charset/Charset")) return StandardCharsets.UTF_8;
+        if (owner.equals("java/util/ServiceLoader")) {
+            Class<?> service = (Class<?>) args[0];
+            if (loader instanceof ModClassLoader modLoader &&
+                    service != null && service.getClassLoader() == loader &&
+                    (args.length == 1 || args[1] == loader)) {
+                return modLoader.localServices(service);
+            }
+            return Boundary.counted(owner, name, desc, java.util.ServiceLoader.class);
+        }
+        if (owner.equals("java/text/NumberFormat")) {
+            if (args.length != 0 && !java.util.Locale.US.equals(args[0])) {
+                throw Bridge.refuse(owner + "#" + name + desc + " (only Locale.US is modeled)");
+            }
+            return java.text.NumberFormat.getIntegerInstance(java.util.Locale.US);
+        }
+        if (owner.equals("java/util/UUID")) {
+            return java.util.UUID.fromString((String) Boundary.model(owner, name, desc, new String[0]));
+        }
+        if (owner.equals("java/lang/Thread")) {
+            Thread thread = (Thread) args[0];
+            if (thread.getState() == Thread.State.NEW) thread.setName((String) args[1]);
+            else Boundary.count(owner, name, desc);
+            return null;
+        }
+        if (owner.equals("java/util/Random")) return random(name, desc, args);
+        if (name.equals("parallelStream")) return ParallelStreams.parallel(((java.util.Collection<?>) args[0]).stream());
+        if (owner.equals("java/util/stream/StreamSupport")) return ParallelStreams.source(name, args);
+        if (owner.startsWith("java/util/stream/")) {
+            if (name.equals("parallel")) return ParallelStreams.parallel((java.util.stream.BaseStream<?, ?>) args[0]);
+            var type = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();
+            return ParallelStreams.concat(type, (java.util.stream.BaseStream<?, ?>) args[0],
+                    (java.util.stream.BaseStream<?, ?>) args[1]);
+        }
+        if (owner.equals("java/lang/System") || owner.equals("java/lang/Boolean")) {
+            return system(loader, owner, name, desc, args);
+        }
+        if (owner.equals("java/lang/Runtime")) return Boundary.model(owner, name, desc, new String[0]);
+        if (owner.equals("java/util/concurrent/Executors")) return InlineExecutor.factory(name, desc, args);
+        if (owner.equals("java/util/concurrent/CountDownLatch")) {
+            long count = ((CountDownLatch) args[0]).getCount();
+            if (args.length == 1) {
+                if (count != 0) Boundary.count(owner, name, desc);
+                return null;
+            }
+            long nanos = ((TimeUnit) args[2]).toNanos((long) args[1]);
+            if (count == 0) return true;
+            if (nanos > 0) Boundary.count(owner, name, desc);
+            return false;
+        }
+        if (owner.equals("java/net/http/HttpClient")) return OfflineHttpClient.builder();
+        if (owner.equals("java/net/URI")) {
+            String url = (String) Boundary.model(owner, name, desc, new String[] {args[0].toString()});
+            return url == null ? null : url(URI.create(url), url);
+        }
+        if (owner.endsWith("ClassLoader") || owner.equals("java/lang/Class") || args.length > 0 &&
+                args[0] instanceof ClassLoader) return resource(name, args);
+        if (args[0] instanceof File file) {
+            String path = file.getPath();
+            Path parsed = Path.of(path);
+            return Boundary.model("java/io/File", name, desc, new String[] { parsed.toString() });
+        }
+        if (owner.equals("java/nio/file/Files")) {
+            Path path = (Path) args[0];
+            String text = pathText(path);
+            String payload = null;
+            int options = 0;
+            for (int i = 1; i < args.length; i++) {
+                Object arg = args[i];
+                if (arg instanceof CharSequence s) payload = s.toString();
+                else if (arg instanceof byte[] bytes) payload = Base64.getEncoder().encodeToString(bytes);
+                else if (name.equals("write") && arg instanceof Iterable<?>) continue;
+                else if (arg == StandardCharsets.UTF_8) continue;
+                else if (arg instanceof java.nio.charset.Charset) {
+                    Boundary.count(owner, name, desc);
+                    return name.equals("readAllLines") ? new java.util.ArrayList<>() : null;
+                }
+                else if (arg instanceof Object[] arr) {
+                    for (Object entry : arr) {
+                        if (entry instanceof StandardOpenOption option) options |= 1 << option.ordinal();
+                        else if (entry != java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                            throw Bridge.refuse(owner + "#" + name + desc + " (unsupported file option)");
+                    }
+                } else throw Bridge.refuse(owner + "#" + name + desc + " (unsupported file operand)");
+            }
+            if (name.equals("newBufferedWriter")) {
+                if (options != 0) {
+                    Boundary.count(owner, name, desc);
+                    return null;
+                }
+                writeText(text, "");
+                return new java.io.BufferedWriter(new java.io.StringWriter() {
+                    @Override public void flush() { writeText(text, toString()); }
+                    @Override public void close() { flush(); }
+                });
+            }
+            if (name.equals("newBufferedReader")) {
+                Object data = Boundary.model(owner, "readString", "(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        new String[] {text, null, "0"});
+                return data == null ? null : new java.io.BufferedReader(new java.io.StringReader((String) data));
+            }
+            Object result = Boundary.model(owner, name, desc, new String[] { text, payload, Integer.toString(options) });
+            if (name.equals("readAllLines")) return result == null ? null
+                    : new java.util.ArrayList<>(java.util.Arrays.asList((String[]) result));
+            if (name.equals("list")) return result == null ? null
+                    : java.util.Arrays.stream((String[]) result).map(Path::of);
+            if (name.equals("readAllBytes")) {
+                return result == null ? new byte[0] : Base64.getDecoder().decode((String) result);
+            }
+            return result instanceof String && desc.endsWith(")Ljava/nio/file/Path;") ? path : result;
+        }
+        if (args[0] instanceof Path path) {
+            Object result = Boundary.model("java/nio/file/Path", name, desc, new String[] { pathText(path) });
+            return result == null ? null : Path.of((String) result);
+        }
+        throw Bridge.refuse(owner + "#" + name + desc);
+    }
+
+    private static String pathText(Path path) {
+        if (path == null) return null;
+        if (path.getClass() != DEFAULT_PATH) throw Bridge.refuse("non-default filesystem Path");
+        return path.toString();
+    }
+
+    private static Object system(ClassLoader loader, String owner, String name, String desc, Object[] args) {
+        SystemValues system;
+        synchronized (SYSTEM) {
+            system = SYSTEM.computeIfAbsent(loader, unused -> new SystemValues());
+        }
+        synchronized (system) {
+            return systemValue(system, owner, name, desc, args);
+        }
+    }
+
+    private static Object systemValue(SystemValues system, String owner, String name, String desc, Object[] args) {
+        if (name.equals("getProperties")) return properties(system, owner, name, desc);
+        if (name.equals("getenv") && args.length == 0) {
+            if (system.environment == null) {
+                Map<String, String> env = new HashMap<>();
+                String[] entries = (String[]) Boundary.model(owner, name, desc, new String[0]);
+                for (int i = 0; i < entries.length; i += 2) env.put(entries[i], entries[i + 1]);
+                system.environment = Collections.unmodifiableMap(env);
+            }
+            return system.environment;
+        }
+        if (system.properties != null && (name.equals("getProperty") || name.equals("getBoolean"))) {
+            String key = (String) args[0];
+            if (key == null) return name.equals("getBoolean") ? Boolean.FALSE : null;
+            String value = system.properties.getProperty(key);
+            if (name.equals("getBoolean")) return "true".equalsIgnoreCase(value);
+            return value == null && args.length > 1 ? args[1] : value;
+        }
+        return Boundary.model(owner, name, desc, java.util.Arrays.copyOf(args, args.length, String[].class));
+    }
+
+    private static Properties properties(SystemValues system, String owner, String name, String desc) {
+        if (system.properties == null) {
+            String[] entries = (String[]) Boundary.model(owner, name, desc, new String[0]);
+            Properties properties = new Properties();
+            for (int i = 0; i < entries.length; i += 2) properties.setProperty(entries[i], entries[i + 1]);
+            system.properties = properties;
+        }
+        return system.properties;
+    }
+
+    private static Object resource(String name, Object[] args) {
+        String path = (String) args[args.length - 1];
+        if (name.equals("getResourceAsStream") || name.equals("getSystemResourceAsStream")) {
+            byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
+                    "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});
+            return bytes == null ? null : new ResourceStream(bytes);
+        }
+        String marker = (String) Boundary.model("java/lang/ClassLoader", "getSystemResource",
+                "(Ljava/lang/String;)Ljava/net/URL;", new String[] {path});
+        URL url = marker == null ? null : url(URI.create("decaf-resource:/"), marker);
+        List<URL> urls = url == null ? List.of() : List.of(url);
+        return switch (name) {
+            case "getResources", "getSystemResources" -> Collections.enumeration(urls);
+            case "resources" -> {
+                Boundary.count("java/lang/ClassLoader", name, "(Ljava/lang/String;)Ljava/util/stream/Stream;");
+                yield null;
+            }
+            default -> url;
+        };
+    }
+
+    private static URL url(URI uri, String marker) {
+        try {
+            return URL.of(uri, new ResourceUrl(marker));
+        } catch (java.net.MalformedURLException e) {
+            throw Bridge.refuse("cannot carry modeled URL " + marker);
+        }
+    }
+
+    private static void writeText(String path, String text) {
+        Boundary.model("java/nio/file/Files", "writeString",
+                "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                new String[] {path, text, "0"});
+    }
+
+    private static Object random(String name, String desc, Object[] args) {
+        var random = (java.util.Random) args[0];
+        if (random instanceof java.security.SecureRandom || isUnseeded(random)) {
+            Class<?> result = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();
+            return Boundary.counted("java/util/Random", name, desc, result);
+        }
+        if (name.equals("setSeed")) {
+            random.setSeed((long) args[1]);
+            return null;
+        }
+        return switch (name) {
+            case "nextInt" -> args.length == 1 ? random.nextInt() : random.nextInt((int) args[1]);
+            case "nextLong" -> random.nextLong();
+            case "nextFloat" -> random.nextFloat();
+            case "nextDouble" -> random.nextDouble();
+            case "nextBoolean" -> random.nextBoolean();
+            default -> throw new AssertionError(name);
+        };
+    }
+
+    private static final class ResourceUrl extends URLStreamHandler {
+        private final String marker;
+
+        ResourceUrl(String marker) { this.marker = marker; }
+
+        @Override protected URLConnection openConnection(URL url) {
+            throw Bridge.refuse("java/net/URL#openConnection()Ljava/net/URLConnection;");
+        }
+        @Override protected String toExternalForm(URL url) { return marker; }
+        @Override protected synchronized java.net.InetAddress getHostAddress(URL url) { return null; }
+    }
+
+    private static final class ResourceStream extends ByteArrayInputStream {
+        ResourceStream(byte[] bytes) { super(bytes); }
+        @Override public void close() { pos = count; }
+    }
+
+    static boolean isLocalModel(Object receiver) {
+        return receiver instanceof InlineExecutor || receiver instanceof InlineExecutor.Factory ||
+                receiver instanceof OfflineHttpClient || receiver instanceof OfflineHttpClient.Builder;
+    }
+}

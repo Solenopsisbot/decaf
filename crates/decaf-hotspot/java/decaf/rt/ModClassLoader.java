@@ -2,9 +2,17 @@ package decaf.rt;
 
 import static java.lang.constant.ConstantDescs.*;
 
+import decaf.rt.sandbox.ClassInputs;
+import decaf.rt.sandbox.Boundary;
+import decaf.rt.sandbox.Rewrite;
+import decaf.rt.sandbox.RewriteCache;
+
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.classfile.ClassBuilder;
 import java.lang.classfile.ClassElement;
+import java.lang.classfile.ClassTransform;
+import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.ClassModel;
@@ -29,15 +37,17 @@ import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.ServiceLoader;
 
 /**
  * Loads one mod set's classes (the jar and its nested jars, extracted by Rust) on the real
- * JDK, with two load-time rewrites and nothing else:
+ * JDK, with load-time rewrites for sandboxed calls, shim fields and lambda identity:
  *
  * <ul>
  *   <li>{@code getstatic/putstatic/getfield/putfield} on a shim class become
@@ -52,12 +62,27 @@ import java.util.Set;
  * Everything else is HotSpot's own: verification, linking, the JDK, invokedynamic string
  * concatenation, records, switch-on-strings.
  */
-public final class ModClassLoader extends URLClassLoader {
+public class ModClassLoader extends URLClassLoader {
     /** Shim classes: internal name to {interface?}. */
     private final Map<String, Boolean> shims;
     /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
     private final Set<String> enumConstants = new HashSet<>();
     private final ShimFields fullFields;
+    private final ClassInputs inputs = new ClassInputs(this::getResource);
+    private final Rewrite sandbox = new Rewrite(inputs);
+    private final RewriteCache rewriteCache;
+    private final ClassLoader serviceResources = new ClassLoader(null) {
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            return ModClassLoader.this.loadClass(name, resolve);
+        }
+
+        @Override
+        public Enumeration<URL> getResources(String name) throws IOException {
+            return ModClassLoader.this.findResources(name);
+        }
+    };
+    public int cacheHits;
     public int transformed;
     public long transformNanos;
 
@@ -67,12 +92,14 @@ public final class ModClassLoader extends URLClassLoader {
 
     public ModClassLoader(String[] jars, String facts, ClassLoader parent) throws IOException {
         super(urls(jars), parent);
+        Boundary.initializeLogging();
+        rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass());
         try (var rows = Files.newBufferedReader(Path.of(facts))) {
             String first = rows.readLine();
             if (first != null && first.startsWith("# decaf-shims 1 ")) {
                 var index = ShimFields.index(parent, first.substring("# decaf-shims 1 ".length()));
                 shims = index.classes();
-                fullFields = new ShimFields(this, index);
+                fullFields = new ShimFields(this, inputs, index);
                 return;
             }
             fullFields = null;
@@ -97,21 +124,59 @@ public final class ModClassLoader extends URLClassLoader {
         URL url = findResource(path);
         if (url == null) throw new ClassNotFoundException(name);
         byte[] bytes;
-        try (InputStream in = url.openStream()) {
+        try (InputStream in = ClassInputs.open(url)) {
             bytes = in.readAllBytes();
         } catch (IOException e) {
             throw new ClassNotFoundException(name, e);
         }
         long t0 = System.nanoTime();
-        bytes = transform(bytes);
+        bytes = transform(bytes, RewriteCache.key(url, null));
         transformNanos += System.nanoTime() - t0;
         return defineClass(name, bytes, 0, bytes.length);
     }
 
     byte[] transform(byte[] bytes) {
+        return transform(bytes, RewriteCache.key(null, bytes));
+    }
+
+    /** A class read from {@code resource}, a {@code jar:} URL, as the loader's own lookup does. */
+    byte[] transform(byte[] bytes, URL resource) {
+        return transform(bytes, RewriteCache.key(resource, bytes));
+    }
+
+    private byte[] transform(byte[] bytes, String key) {
+        var cache = rewriteCache.forClass(key);
+        if (cache == null) return rewriteClass(bytes);
+        byte[] cached = cache.lookup(key, bytes);
+        if (cached != null) {
+            cacheHits++;
+            return cached;
+        }
+        Set<String> previous = inputs.begin();
+        Set<String> dependencies;
+        byte[] rewritten;
+        try {
+            rewritten = rewriteClass(bytes);
+        } finally {
+            dependencies = inputs.end(previous);
+        }
+        // Cache even a pass-through decision. Otherwise warm startup must classify
+        // all of the ordinary classes again.
+        cache.store(key, dependencies, bytes, rewritten);
+        return rewritten;
+    }
+
+    @Override public void close() throws IOException {
+        rewriteCache.flush();
+        super.close();
+    }
+
+    private byte[] rewriteClass(byte[] bytes) {
         ClassFile plain = ClassFile.of();
         ClassModel cm = plain.parse(bytes);
-        if (!needsTransform(cm)) return bytes;
+        sandbox.validate(cm);
+        Set<String> methods = rewrittenMethods(cm);
+        if (methods.isEmpty()) return bytes;
         transformed++;
         String cls = cm.thisClass().asInternalName();
         // Stack maps are regenerated; the hierarchy comes from this loader's resources (the
@@ -120,35 +185,66 @@ public final class ModClassLoader extends URLClassLoader {
         ClassHierarchyResolver resolver = ClassHierarchyResolver.ofResourceParsing(this)
                 .orElse(ClassHierarchyResolver.defaultResolver())
                 .orElse(desc -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object));
-        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
-        return cf.transformClass(cm, (clb, ce) -> {
-            if (ce instanceof MethodModel mm && mm.code().isPresent()) {
-                String source = cls + "#" + mm.methodName().stringValue();
-                List<Integer> sites = indySites(mm.code().get());
-                int[] next = {0};
-                clb.transformMethod(mm, (mb, me) -> {
-                    if (me instanceof CodeModel code) {
-                        mb.transformCode(code, (cob, coe) -> rewrite(cob, coe, source, sites, next));
-                    } else {
-                        mb.with(me);
-                    }
-                });
-            } else {
-                clb.with(ce);
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(type -> {
+            if (type.isClassOrInterface()) {
+                String descriptor = type.descriptorString();
+                inputs.depend(descriptor.substring(1, descriptor.length() - 1));
+            }
+            return resolver.getClassInfo(type);
+        }));
+        Rewrite.Pass sandboxPass = sandbox.forClass(cm);
+        return cf.transformClass(cm, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder clb, ClassElement ce) {
+                if (ce instanceof MethodModel mm && methods.contains(methodKey(mm))) {
+                    String source = cls + "#" + mm.methodName().stringValue();
+                    List<Integer> sites = indySites(mm.code().get());
+                    int[] next = {0};
+                    clb.transformMethod(mm, (mb, me) -> {
+                        if (me instanceof CodeModel code) {
+                            mb.transformCode(code, (cob, coe) -> rewrite(cob, coe, source, sites, next, sandboxPass));
+                        } else {
+                            mb.with(me);
+                        }
+                    });
+                } else {
+                    clb.with(ce);
+                }
+            }
+
+            @Override
+            public void atEnd(ClassBuilder clb) {
+                sandboxPass.finish(clb);
             }
         });
     }
 
-    boolean needsTransform(ClassModel cm) {
+    private static String methodKey(MethodModel method) {
+        return method.methodName().stringValue() + method.methodType().stringValue();
+    }
+
+    private Set<String> rewrittenMethods(ClassModel cm) {
+        Set<String> methods = new HashSet<>();
         for (MethodModel mm : cm.methods()) {
             if (mm.code().isEmpty()) continue;
             for (CodeElement e : mm.code().get()) {
-                if (e instanceof InvokeInstruction call && fullFields != null && fullFields.routedOwner(call) != null) return true;
-                if (e instanceof FieldInstruction fi && rewritesField(fi)) return true;
-                if (e instanceof InvokeDynamicInstruction idi && isLambda(idi)) return true;
+                if (e instanceof InvokeInstruction call && fullFields != null && fullFields.routedOwner(call) != null ||
+                        e instanceof FieldInstruction fi && rewritesField(fi) ||
+                        e instanceof InvokeDynamicInstruction idi && isLambda(idi) || sandbox.needs(e)) {
+                    methods.add(methodKey(mm));
+                    break;
+                }
             }
         }
-        return false;
+        return methods;
+    }
+
+    public boolean isShim(String name) {
+        return shims.containsKey(name);
+    }
+
+    public <T> ServiceLoader<T> localServices(Class<T> service) {
+        return ServiceLoader.load(service, serviceResources);
     }
 
     boolean rewritesField(FieldInstruction fi) {
@@ -189,7 +285,15 @@ public final class ModClassLoader extends URLClassLoader {
             DirectMethodHandleDesc.Kind.STATIC, ClassDesc.ofInternalName("decaf/rt/Lambdas"), "metafactory",
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_Object.arrayType()));
 
-    void rewrite(java.lang.classfile.CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next) {
+    void rewrite(CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next,
+            Rewrite.Pass sandboxPass) {
+        // A refused constructor can make a local slot unreachable. Keep line numbers.
+        if (coe instanceof java.lang.classfile.instruction.LocalVariable ||
+                coe instanceof java.lang.classfile.instruction.LocalVariableType) return;
+        if (sandbox.rewrite(cob, coe)) {
+            if (coe instanceof InvokeDynamicInstruction) next[0]++;
+            return;
+        }
         if (coe instanceof InvokeInstruction call && fullFields != null) {
             String symbolic = fullFields.routedOwner(call);
             if (symbolic == null) { cob.with(coe); return; }
@@ -240,6 +344,7 @@ public final class ModClassLoader extends URLClassLoader {
                 return;
             }
             List<ConstantDesc> args = new ArrayList<>(idi.bootstrapArgs());
+            args.add(sandboxPass.lambda(idi, args));
             args.add(source);
             args.add(site);
             args.add(idi.bootstrapMethod().methodName().equals("altMetafactory") ? "alt" : "meta");
