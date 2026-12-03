@@ -172,6 +172,7 @@ mod host_services;
 mod host_type_token;
 mod host_url;
 mod host_watch;
+pub mod hotspot_api;
 mod http_client;
 mod immutable_collections;
 mod iteration_guard;
@@ -26336,10 +26337,32 @@ impl NativeJar {
         budget: &ExecutionBudget,
         action: impl FnOnce(&mut Runtime<'_, H>) -> Result<Value, NativeError>,
     ) -> Result<Value, NativeError> {
+        let mut callback_infos = CallbackInfos::new();
+        let mut runtime = self.persistent_runtime(host, &mut callback_infos, budget);
+        let resident = runtime.adopt_resident_heap();
+        let mut crossing = roots.to_vec();
+        let result = action(&mut runtime);
+        let persistence = runtime.persist_class_state();
+        let io_persistence = runtime.persist_io_state();
+        if resident {
+            crossing.extend(result.as_ref().ok().cloned());
+            runtime.persist_resident_heap_crossing(&crossing)?;
+        }
+        persistence?;
+        io_persistence?;
+        result
+    }
+
+    /// Construct the same runtime for a scoped interpreter call or a JNI session.
+    fn persistent_runtime<'a, H: Host>(
+        &'a self,
+        host: &'a mut H,
+        callback_infos: &'a mut CallbackInfos,
+        budget: &'a ExecutionBudget,
+    ) -> Runtime<'a, H> {
         let (static_fields, initialized_classes) = host.persistent_class_state_shared();
         let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
-        let mut callback_infos = CallbackInfos::new();
-        let mut runtime = Runtime {
+        Runtime {
             classes: &self.classes,
             mixin_index: interface_mixins::RuntimeMixinState::from_jar(self, host),
             linked: host.linked_class_table().cloned().unwrap_or_default(),
@@ -26383,7 +26406,7 @@ impl NativeJar {
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
-            callback_infos: &mut callback_infos,
+            callback_infos,
             invoke_hooks: None,
             anchor_hooks: None,
             modify_hooks: None,
@@ -26396,19 +26419,7 @@ impl NativeJar {
             check_shape_probes: false,
             heap_flags: 0,
             budget,
-        };
-        let resident = runtime.adopt_resident_heap();
-        let mut crossing = roots.to_vec();
-        let result = action(&mut runtime);
-        let persistence = runtime.persist_class_state();
-        let io_persistence = runtime.persist_io_state();
-        if resident {
-            crossing.extend(result.as_ref().ok().cloned());
-            runtime.persist_resident_heap_crossing(&crossing)?;
         }
-        persistence?;
-        io_persistence?;
-        result
     }
 
     /// Decode a JSON value through a modelled DFU `Codec` handle constructed by this jar.
@@ -33631,24 +33642,12 @@ impl<H: Host> Runtime<'_, H> {
         if let Some(value) = self.content_builder_call(r, receiver, args)? {
             return Ok(Some(value));
         }
-        // `Shapes.or(VoxelShape, VoxelShape...)`: needs the runtime-owned varargs array.
         if r.owner == voxel_shape::SHAPES
             && r.name == "or"
-            && r.descriptor
-                == "(Lnet/minecraft/world/phys/shapes/VoxelShape;[Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;"
+            && r.descriptor == voxel_shape::OR_ARRAY_DESC
+            && let Some(value) = self.shape_union(r, args)?
         {
-            let first = args.first().unwrap_or(&Value::Ref(None));
-            let rest_arg = args.get(1).unwrap_or(&Value::Ref(None));
-            if *rest_arg == Value::Ref(None) {
-                return Err(NativeError::UncaughtException {
-                    class: "java/lang/NullPointerException".into(),
-                    message: None,
-                    frame: None,
-                });
-            }
-            if let Some(others) = self.owned_array(rest_arg).map(|v| v.into_owned()) {
-                return self.host.voxel_shape_or_array(r, first, &others).map(Some);
-            }
+            return Ok(Some(value));
         }
         if let Some(value) = block_use::invoke_runtime_helper(self, r, receiver, args)? {
             return Ok(Some(value));
@@ -38665,7 +38664,7 @@ impl<H: Host> Runtime<'_, H> {
         }
         stack_walk::enter(class, method);
         let result = self
-            .invoke_frame(class, method, desc, receiver, args, frame_id)
+            .invoke_frame(class, method, desc, receiver, args, frame_id, None)
             .and_then(|value| self.refuse_exhausted_allocations(class).map(|()| value));
         stack_walk::leave();
         self.check_shape_probes = prev_check_shape_probes;
@@ -41066,6 +41065,7 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<Value>,
         args: &[Value],
         frame_id: u64,
+        prepared: Option<&ClassFile>,
     ) -> Result<Value, NativeError> {
         // Kotlin stdlib facades and holder methods are registration/runtime
         // surfaces: the native interpreter records their exact bounded result
@@ -41102,7 +41102,7 @@ impl<H: Host> Runtime<'_, H> {
         // `&mut self` calls the instruction loop makes.
         let linked = Arc::clone(&self.linked);
         let site;
-        let file = if let Some(file) = self.classes.get(class) {
+        let file = if let Some(file) = prepared.or_else(|| self.classes.get(class)) {
             file
         } else {
             // A JDK body's call-site frame (`jdk_call.rs`).

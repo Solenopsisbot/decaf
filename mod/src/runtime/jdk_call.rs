@@ -49,6 +49,14 @@ pub(crate) enum Site {
     Interface,
     /// `invokestatic owner.name descriptor`.
     Static,
+    /// `invokespecial` (including a constructor).
+    Special,
+    /// Initialize an allocated receiver and return its initialized alias.
+    Construct,
+    GetStatic,
+    PutStatic,
+    GetField,
+    PutField,
     /// `instanceof owner`.
     InstanceOf,
 }
@@ -176,7 +184,7 @@ fn return_of(descriptor: &str) -> u8 {
 /// The class file of one call site: `public static <ret> call(<receiver>,
 /// <params>)` whose body is the one instruction. Version 52 (Java 8), so no
 /// `StackMapTable` is needed for a body without branches.
-fn build_site(
+pub(super) fn build_site(
     class: &str,
     kind: Site,
     owner: &str,
@@ -193,34 +201,59 @@ fn build_site(
     let super_class = pool.class("java/lang/Object");
     let (parameters, returns) = match kind {
         Site::InstanceOf => (vec!["Ljava/lang/Object;".to_owned()], "Z".to_owned()),
+        Site::GetStatic => (vec![], descriptor.to_owned()),
+        Site::PutStatic => (vec![descriptor.to_owned()], "V".to_owned()),
+        Site::GetField => (vec!["Ljava/lang/Object;".to_owned()], descriptor.to_owned()),
+        Site::PutField => (
+            vec!["Ljava/lang/Object;".to_owned(), descriptor.to_owned()],
+            "V".to_owned(),
+        ),
         Site::Static => (
             descriptor_arguments(descriptor),
             return_desc(descriptor).into(),
         ),
-        Site::Virtual | Site::Interface => {
+        Site::Virtual | Site::Interface | Site::Special | Site::Construct => {
             let mut parameters = vec!["Ljava/lang/Object;".to_owned()];
             parameters.extend(descriptor_arguments(descriptor));
-            (parameters, return_desc(descriptor).into())
+            (
+                parameters,
+                if kind == Site::Construct {
+                    format!("L{owner};")
+                } else {
+                    return_desc(descriptor).into()
+                },
+            )
         }
     };
     let method_descriptor = format!("({}){returns}", parameters.concat());
+    if [owner, name, descriptor, &method_descriptor]
+        .iter()
+        .any(|text| text.len() > u16::MAX as usize)
+    {
+        return Err(NativeError::Metadata(
+            "call-site constant exceeds the class-file limit".into(),
+        ));
+    }
     let mut code = Vec::new();
     let mut slot: u16 = 0;
     for parameter in &parameters {
         let (load, width) = load_of(parameter);
+        if slot + u16::from(width) > 255 {
+            return Err(NativeError::Metadata(format!(
+                "JDK call site {owner}.{name}{descriptor} has too many arguments"
+            )));
+        }
         code.push(load);
         code.push(slot as u8);
+        if slot == 0 && kind == Site::Construct {
+            code.push(0x59); // dup: a constructor may replace this alias with a typed handle.
+        }
         slot += u16::from(width);
     }
-    if slot > 255 {
-        return Err(NativeError::Metadata(format!(
-            "JDK call site {owner}.{name}{descriptor} has too many arguments"
-        )));
-    }
     match kind {
-        Site::Virtual => {
+        Site::Virtual | Site::Special | Site::Construct => {
             let index = pool.member(10, owner, name, descriptor);
-            code.push(0xb6);
+            code.push(if kind == Site::Virtual { 0xb6 } else { 0xb7 });
             code.extend_from_slice(&index.to_be_bytes());
         }
         Site::Static => {
@@ -234,6 +267,16 @@ fn build_site(
             code.extend_from_slice(&index.to_be_bytes());
             code.push(slot as u8);
             code.push(0);
+        }
+        Site::GetStatic | Site::PutStatic | Site::GetField | Site::PutField => {
+            let index = pool.member(9, owner, name, descriptor);
+            code.push(match kind {
+                Site::GetStatic => 0xb2,
+                Site::PutStatic => 0xb3,
+                Site::GetField => 0xb4,
+                _ => 0xb5,
+            });
+            code.extend_from_slice(&index.to_be_bytes());
         }
         Site::InstanceOf => {
             let index = pool.class(owner);
@@ -456,6 +499,17 @@ impl<H: Host> Runtime<'_, H> {
         values: &[Value],
     ) -> Result<Value, NativeError> {
         let (class, descriptor) = site_for(kind, &r.owner, &r.name, &r.descriptor)?;
+        self.run_site_frame(r, values, &class, &descriptor, None)
+    }
+
+    pub(super) fn run_site_frame(
+        &mut self,
+        r: &MethodRef,
+        values: &[Value],
+        class: &str,
+        descriptor: &str,
+        prepared: Option<&ClassFile>,
+    ) -> Result<Value, NativeError> {
         if !frame_bound::admits_frame(self.depth) {
             return Err(NativeError::CallDepthExceeded {
                 class: r.owner.clone(),
@@ -474,7 +528,15 @@ impl<H: Host> Runtime<'_, H> {
         let frame_id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1);
         self.depth += 1;
-        let result = self.invoke_frame(&class, SITE_METHOD, &descriptor, None, values, frame_id);
+        let result = self.invoke_frame(
+            class,
+            SITE_METHOD,
+            descriptor,
+            None,
+            values,
+            frame_id,
+            prepared,
+        );
         self.depth -= 1;
         // A throw that started in the call itself names no jar frame: the
         // site is not one, and the JDK body has no frame label here.

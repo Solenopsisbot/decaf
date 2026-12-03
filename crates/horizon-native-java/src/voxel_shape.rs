@@ -1555,6 +1555,30 @@ fn boolean_op_of(value: &Value) -> Option<BooleanOpKind> {
         .flatten()
 }
 
+pub(crate) const OR_ARRAY_DESC: &str = "(Lnet/minecraft/world/phys/shapes/VoxelShape;[Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;";
+
+impl<H: crate::Host> crate::Runtime<'_, H> {
+    /// The varargs overload needs the runtime's actual array elements.
+    pub(super) fn shape_union(
+        &mut self,
+        r: &MethodRef,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let first = args.first().unwrap_or(&Value::Ref(None));
+        let rest = args.get(1).unwrap_or(&Value::Ref(None));
+        if *rest == Value::Ref(None) {
+            return Err(npe());
+        }
+        let Some(values) = crate::host_array::array_key(rest).and_then(|key| self.arrays.get(key))
+        else {
+            return Ok(None);
+        };
+        self.host
+            .voxel_shape_or_array(r, first, &values.values())
+            .map(Some)
+    }
+}
+
 pub(crate) fn or_array_call(
     host: &mut StdHost,
     r: &MethodRef,

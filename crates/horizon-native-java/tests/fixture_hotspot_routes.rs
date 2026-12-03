@@ -1,0 +1,252 @@
+//! A native caller's field instructions and calls, checked against Probe.main on JDK 25.
+#[path = "support/javac_fixture.rs"]
+mod javac_fixture;
+
+use horizon_native_java::events::{EventContext, EventFacade, EventFiring, FacadeLevel, GameEvent};
+use horizon_native_java::hotspot_api::{Access, Routes, with_host_context};
+use horizon_native_java::{GameObject, NativeJar};
+use horizon_native_java::{MethodRef, StdHost, Value};
+use javac_fixture::Fixture;
+use std::sync::Arc;
+
+#[test]
+fn level_reads_the_clock_supplied_for_each_firing() {
+    let mut routes = Routes::default();
+    let time = routes
+        .bind(
+            Access::Virtual,
+            MethodRef {
+                owner: "net/minecraft/server/level/ServerLevel".into(),
+                name: "getGameTime".into(),
+                descriptor: "()J".into(),
+            },
+        )
+        .unwrap();
+    let mut host = StdHost::new().with_strict_unknown_host_calls();
+    let jar = NativeJar::default();
+    with_host_context(&jar, &mut host, &routes, |ctx| {
+        let id = "minecraft:overworld";
+        let level = GameObject::level(id).value();
+        for clock in [314_159, 314_160] {
+            let facade = EventFacade {
+                levels: vec![FacadeLevel {
+                    id: id.into(),
+                    game_time: clock,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            ctx.set_game_event_firing(Some(EventFiring::new(
+                GameEvent::ServerTickEnd,
+                Arc::new(facade),
+                EventContext::default(),
+            )));
+            assert_eq!(ctx.call(time, Some(&level), &[])?, Value::Long(clock));
+        }
+        ctx.set_game_event_firing(None);
+        Ok(Value::Void)
+    })
+    .unwrap();
+    assert_eq!(host.unknown_host_call_count(), 0);
+}
+
+#[test]
+fn unrelated_tables_and_oversize_descriptors_refuse_at_the_boundary() {
+    let mut routes = Routes::default();
+    let mut method = MethodRef {
+        owner: "example/Probe".into(),
+        name: "test".into(),
+        descriptor: "()I".into(),
+    };
+    let foreign = Routes::default()
+        .bind(Access::Static, method.clone())
+        .unwrap();
+    routes.bind(Access::Static, method.clone()).unwrap();
+    method.descriptor = format!("({})V", "J".repeat(128));
+    assert!(routes.bind(Access::Static, method.clone()).is_err());
+    method.descriptor = format!("(){}I", "[".repeat(256));
+    assert!(routes.bind(Access::Static, method).is_err());
+    let mut host = StdHost::new();
+    assert!(
+        with_host_context(&NativeJar::default(), &mut host, &routes, |ctx| ctx.call(
+            foreign,
+            None,
+            &[]
+        ))
+        .is_err()
+    );
+    assert_eq!(host.unknown_host_call_count(), 0);
+}
+
+#[test]
+fn prepared_members_resolve_inherited_fields_and_virtual_overrides() {
+    let fixture = Fixture::build(
+        "hotspot_routes",
+        &[(
+            "demo/Probe.java",
+            include_str!("fixtures/hotspot_routes/Probe.java"),
+        )],
+    );
+    let mut routes = Routes::default();
+    let mut bind = |access, name: &str, descriptor: &str| {
+        routes
+            .bind(
+                access,
+                MethodRef {
+                    owner: "demo/Probe".into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            )
+            .unwrap()
+    };
+    let ctor = bind(Access::Constructor, "<init>", "(Ljava/lang/String;)V");
+    let get_label = bind(Access::GetField, "label", "Ljava/lang/String;");
+    let set_label = bind(Access::PutField, "label", "Ljava/lang/String;");
+    let get_count = bind(Access::GetStatic, "counter", "J");
+    let set_count = bind(Access::PutStatic, "counter", "J");
+    let inspect = bind(
+        Access::Static,
+        "inspect",
+        "(Ldemo/Parent;)Ljava/lang/String;",
+    );
+    let expected: Vec<_> = include_str!("fixtures/hotspot_routes/java25.txt")
+        .lines()
+        .collect();
+    let mut host = StdHost::new();
+    with_host_context(&fixture.jar, &mut host, &routes, |ctx| {
+        let value = ctx.call(ctor, None, &[Value::Ref(Some("before".into()))])?;
+        assert_eq!(
+            ctx.call(get_count, None, &[])?,
+            Value::Long(expected[0].parse().unwrap())
+        );
+        assert_eq!(
+            ctx.call(get_label, Some(&value), &[])?,
+            Value::Ref(Some(expected[1].into()))
+        );
+        ctx.call(set_label, Some(&value), &[Value::Ref(Some("after".into()))])?;
+        ctx.call(set_count, None, &[Value::Long(-0x1_0000_0007)])?;
+        assert_eq!(
+            ctx.call(inspect, None, &[value])?,
+            Value::Ref(Some(expected[2].into()))
+        );
+        Ok(Value::Void)
+    })
+    .unwrap();
+    assert_eq!(host.unknown_host_call_count(), 0);
+}
+
+#[test]
+fn refused_mixin_pool_entries_belong_to_their_route() {
+    let fixture = Fixture::build_with_mod_json_and_extra(
+        "hotspot_pool_identity",
+        &[
+            (
+                "demo/Plain.java",
+                "package demo; public class Plain { public static int answer() { return 42; } }",
+            ),
+            (
+                "demo/mixin/Hidden.java",
+                "package demo.mixin; public class Hidden { public static int answer() { return 17; } }",
+            ),
+        ],
+        r#"{"id":"probe","version":"1","mixins":["probe.mixins.json"]}"#,
+        &[(
+            "probe.mixins.json",
+            br#"{"package":"demo.mixin","mixins":[]}"#,
+        )],
+    );
+    let mut host = fixture
+        .jar
+        .seed_host(StdHost::new().with_strict_unknown_host_calls());
+    for refused_first in [false, true] {
+        let mut routes = Routes::default();
+        let mut bind = |owner: &str| {
+            routes
+                .bind(
+                    Access::Static,
+                    MethodRef {
+                        owner: owner.into(),
+                        name: "answer".into(),
+                        descriptor: "()I".into(),
+                    },
+                )
+                .unwrap()
+        };
+        let plain = bind("demo/Plain");
+        let hidden = bind("demo/mixin/Hidden");
+        with_host_context(&fixture.jar, &mut host, &routes, |ctx| {
+            for id in if refused_first { [hidden, plain] } else { [plain, hidden] } {
+                let result = ctx.call(id, None, &[]);
+                if id == plain {
+                    assert_eq!(result?, Value::Int(42));
+                } else {
+                    assert!(matches!(result, Err(horizon_native_java::NativeError::UnknownHostCall(ref call)) if call.owner == "demo/mixin/Hidden" && call.name == "<load>"), "{result:?}");
+                }
+            }
+            Ok(Value::Void)
+        }).unwrap();
+    }
+    assert_eq!(host.unknown_host_call_count(), 2);
+}
+
+#[test]
+fn retained_builder_survives_ticks_and_reaped_builder_is_refused_after_collection() {
+    use horizon_native_java::hotspot_api::HostSession;
+    fn assert_send<T: Send>() {}
+    assert_send::<HostSession>();
+    let mut routes = Routes::default();
+    let builder = "net/neoforged/neoforge/common/ModConfigSpec$Builder";
+    let mut bind = |access, name: &str, desc: &str| {
+        routes
+            .bind(
+                access,
+                MethodRef {
+                    owner: builder.into(),
+                    name: name.into(),
+                    descriptor: desc.into(),
+                },
+            )
+            .unwrap()
+    };
+    let new = bind(Access::Constructor, "<init>", "()V");
+    let comment = bind(
+        Access::Virtual,
+        "comment",
+        &format!("(Ljava/lang/String;)L{builder};"),
+    );
+    assert_eq!(routes.get(new.index()), Some(new));
+    assert_eq!(routes.get(comment.index()), Some(comment));
+    assert!(routes.get(-1).is_none());
+    assert!(routes.get(2).is_none());
+    let routes = Arc::new(routes);
+    let mut session = HostSession::new(NativeJar::default(), StdHost::new(), routes.clone());
+    let object = session.enter().call(new, None, &[]).unwrap();
+    session.enter().retain(&object);
+    let args = [Value::Ref(Some("retained".into()))];
+    for cycle in 1..=2 {
+        // Exceed the interpreter's 1,024-entry slack with tiny dead arrays.
+        for _ in 0..1100 {
+            session.enter().array("[I", vec![]).unwrap();
+        }
+        session.collection_point().unwrap();
+        assert_eq!(session.enter().host().collection_count(), cycle);
+        let result =
+            session
+                .enter()
+                .call(routes.get(comment.index()).unwrap(), Some(&object), &args);
+        if cycle == 1 {
+            assert_eq!(result.unwrap(), object);
+            session.enter().release(&object);
+        } else {
+            assert!(
+                matches!(result, Err(horizon_native_java::NativeError::Metadata(ref text)) if text.contains("was collected")),
+                "{result:?}"
+            );
+            // Replaying the constructor would otherwise recreate the discarded rows.
+            assert!(matches!(session.enter().call(new, Some(&object), &[]),
+                Err(horizon_native_java::NativeError::Metadata(ref text)) if text.contains("was collected")));
+        }
+    }
+    assert_eq!(session.finish().unwrap().retained_count(), 0);
+}
