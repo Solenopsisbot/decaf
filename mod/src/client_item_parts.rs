@@ -30,11 +30,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, TryLockError};
 
 use mod_api::{
-    ClientHost, ClientTooltipComponent, DrawContext, GuiDraw, Identifier, ItemModelPropertyInput,
+    ClientHost, ClientTooltipComponent, DrawContext, Identifier, ItemModelPropertyInput,
     RegisterRangeSelectItemModelPropertyEvent, Tag, TooltipComponent, TooltipComponentData,
     TooltipFont,
 };
 
+use super::menu_screen::GuiDraw;
 use super::{LoadedJar, State};
 use crate::runtime::{
     ExecutionBudget, ItemHook, ItemModelHolder, StackComponents, TooltipComponentSize,
@@ -695,7 +696,7 @@ impl ClientTooltipComponent for JavaTooltip {
         for step in plan {
             match step {
                 PaintStep::Gui(draws) => {
-                    if draw.gui_paint(&draws).is_err() {
+                    if super::menu_screen::paint(draw, &draws).is_err() {
                         refused = Some("tooltip_image:gui_paint_refused");
                         break;
                     }
@@ -813,9 +814,6 @@ mod tests {
     }
 
     impl mod_api::prelude::ClientTextClientHost for GameFont {
-        fn text_visual_order(&self, _text: &Text) -> Vec<mod_api::VisualTextCharacter> {
-            unimplemented!("not asked here")
-        }
         fn text_width(&self, text: &Text) -> i32 {
             Self::plain(text).chars().map(|c| advance(c).unwrap()).sum()
         }

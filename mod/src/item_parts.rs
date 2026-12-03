@@ -23,9 +23,9 @@
 use std::sync::{Arc, Mutex};
 
 use mod_api::{
-    ClickedStackResult, Flow, Hand, HostSide, InteractionResult, ItemBarEvent, ItemDestroyedEvent,
+    ClickAction, Flow, Hand, HostSide, InteractionResult, ItemBarEvent, ItemDestroyedEvent,
     ItemPart, ItemStack, ItemStackedOnOtherEvent, MenuSlotBacking, PlayerRef, ServerHost,
-    StackResult, StackedOnOther, StackedOnOtherDirection, StackedOnOtherResult, UseItemEvent,
+    StackResult, StackedOnOther, StackedOnOtherDirection, UseItemEvent,
 };
 
 use crate::level_random::run_with_level_random;
@@ -244,10 +244,7 @@ fn plain_inventory_slot(
         if !menu.slot_gives(host, click.slot).unwrap_or(false) {
             return None;
         }
-        for stack in [click.carried.as_ref(), click.clicked.as_ref()]
-            .into_iter()
-            .flatten()
-        {
+        for stack in [click.carried(), click.clicked()].into_iter().flatten() {
             let item_max = host.max_stack_size(stack.item())?;
             if menu.slot_holds(host, click.slot, stack)
                 != Some(item_max.min(INVENTORY_MAX_STACK_SIZE))
@@ -307,10 +304,7 @@ fn client_plain_inventory_slot(
         Some(false) => return ClientSlotGate::NotPlain,
         None => return ClientSlotGate::Unavailable,
     }
-    for stack in [click.carried.as_ref(), click.clicked.as_ref()]
-        .into_iter()
-        .flatten()
-    {
+    for stack in [click.carried(), click.clicked()].into_iter().flatten() {
         let Some(item_max) = host.max_stack_size(stack.item()) else {
             return ClientSlotGate::Unavailable;
         };
@@ -323,8 +317,35 @@ fn client_plain_inventory_slot(
     ClientSlotGate::Plain(index)
 }
 
+/// What the Java click override did to the clicked slot.
+#[derive(Clone, Debug, PartialEq)]
+enum ClickedResult {
+    /// Left it alone.
+    Keep,
+    /// Wrote it directly (`Slot.set`): `None` empties it.
+    Set(Option<ItemStack>),
+    /// Took this many through `Slot.safeTake`.
+    Take(u32),
+}
+
+/// Make the override's answer on Sunrise's click (`item_stacked_on_other` v7 lends the click's
+/// working stacks): the slot's edit, then the cursor's. Sunrise applies them in that order once
+/// every phase answered.
+fn apply_click(click: &mut StackedOnOther<'_>, carried: StackResult, clicked: ClickedResult) {
+    match clicked {
+        ClickedResult::Keep => {}
+        ClickedResult::Set(stack) => click.set_clicked(stack),
+        ClickedResult::Take(count) => {
+            click.take_clicked(count);
+        }
+    }
+    if let StackResult::Set(stack) = carried {
+        click.set_carried(stack);
+    }
+}
+
 /// Convert the Java click override's final slot and cursor stacks into Sunrise's
-/// [`StackResult`] / [`ClickedStackResult`], sending `Keep` whenever Java left a stack unchanged.
+/// [`StackResult`] / [`ClickedResult`], sending `Keep` whenever Java left a stack unchanged.
 fn resolve_click_results(
     host: &dyn mod_api::Host,
     native: &NativeJar,
@@ -332,21 +353,21 @@ fn resolve_click_results(
     click: &StackedOnOther,
     slot_before: &Option<ItemStack>,
     outcome: &crate::runtime::ItemClickOutcome,
-) -> Result<(StackResult, ClickedStackResult), &'static str> {
+) -> Result<(StackResult, ClickedResult), &'static str> {
     if outcome.takes > 1 {
         return Err("item_stacked_on_other:several takes");
     }
     // Never write back a slot or the cursor when Java didn't change it: compare with
     // what was read from the slot/cursor, and send Keep.
     let clicked = if outcome.takes == 0 && outcome.slot_unchanged {
-        ClickedStackResult::Keep
+        ClickedResult::Keep
     } else {
         let Some(slot_after) = game_stack(host, native, jar_host, &outcome.slot) else {
             return Err("item_stacked_on_other:unconvertible stack");
         };
         match (outcome.takes, slot_before) {
-            (0, before) if *before == slot_after => ClickedStackResult::Keep,
-            (0, _) => ClickedStackResult::Set(slot_after),
+            (0, before) if *before == slot_after => ClickedResult::Keep,
+            (0, _) => ClickedResult::Set(slot_after),
             // `Slot.safeTake` on a plain inventory slot splits its stack: what is left
             // is the same item and components, fewer of them.
             (_, Some(before))
@@ -357,7 +378,7 @@ fn resolve_click_results(
                 }) =>
             {
                 let left = slot_after.as_ref().map_or(0, ItemStack::count);
-                ClickedStackResult::Take(before.count() - left)
+                ClickedResult::Take(before.count() - left)
             }
             _ => return Err("item_stacked_on_other:take shape"),
         }
@@ -368,7 +389,7 @@ fn resolve_click_results(
         let Some(carried_after) = game_stack(host, native, jar_host, &outcome.carried) else {
             return Err("item_stacked_on_other:unconvertible stack");
         };
-        if carried_after == click.carried {
+        if carried_after.as_ref() == click.carried() {
             StackResult::Keep
         } else {
             StackResult::Set(carried_after)
@@ -454,10 +475,7 @@ fn note_failed(
 /// vanilla click would answer as if the override had returned `false` (a plain swap), which
 /// the override never said. The clicking client predicted vanilla; the server's answer corrects
 /// it, as for every click this part answers.
-fn refuse_click(result: &mut StackedOnOtherResult) -> Flow {
-    result.carried = StackResult::Keep;
-    result.clicked = ClickedStackResult::Keep;
-    result.handled = true;
+fn refuse_click() -> Flow {
     Flow::Cancel
 }
 
@@ -466,16 +484,16 @@ impl ItemPart for JavaItemPart {
     fn item_stacked_on_other(
         &self,
         host: HostSide,
-        event: &mut ItemStackedOnOtherEvent<'_>,
+        event: &mut ItemStackedOnOtherEvent<'_, '_>,
     ) -> Flow {
-        let direction = match event.event.direction {
+        let direction = match event.click.direction {
             StackedOnOtherDirection::CarriedOnOther => ItemClickDirection::CarriedOnOther,
             StackedOnOtherDirection::OtherStackedOnMe => ItemClickDirection::OtherStackedOnMe,
             _ => return Flow::Continue,
         };
         match host {
-            HostSide::Server(host) => self.server_click(host, event.event, event.result, direction),
-            HostSide::Client(host) => self.client_click(host, event.event, event.result, direction),
+            HostSide::Server(host) => self.server_click(host, event.click, direction),
+            HostSide::Client(host) => self.client_click(host, event.click, direction),
         }
     }
 
@@ -497,7 +515,7 @@ impl ItemPart for JavaItemPart {
         client.java_item_bar(host, &self.item_id, event.stack, event.bar);
     }
 
-    fn item_destroyed(&self, host: &mut dyn ServerHost, event: &mut ItemDestroyedEvent<'_>) {
+    fn item_destroyed(&self, host: &mut dyn ServerHost, event: &mut ItemDestroyedEvent<'_, '_>) {
         self.server_destroyed(host, event.item, event.stack, event.drops);
     }
 
@@ -524,12 +542,11 @@ impl JavaItemPart {
     }
 
     /// `item_stacked_on_other` on the server: the click Sunrise describes in `click`, answered
-    /// in `result`.
+    /// on it.
     pub(crate) fn server_click(
         &self,
         host: &mut dyn ServerHost,
-        click: &StackedOnOther,
-        result: &mut StackedOnOtherResult,
+        click: &mut StackedOnOther<'_>,
         direction: ItemClickDirection,
     ) -> Flow {
         let hook = match direction {
@@ -619,15 +636,15 @@ impl JavaItemPart {
                         .note_unknown_game_hook("item_stacked_on_other:stacks unreadable");
                     return Flow::Continue;
                 };
-                if slot_before != click.clicked {
+                if slot_before.as_ref() != click.clicked() {
                     log::warn!(
                         "{LOG}: {jar_id}: {label}: inventory slot {inventory_slot} stack disagrees with clicked event stack; refusing click"
                     );
                     jar.host
                         .note_unknown_game_hook("item_stacked_on_other:clicked slot mismatch");
-                    return refuse_click(result);
+                    return refuse_click();
                 }
-                let carried = match &click.carried {
+                let carried = match click.carried() {
                     None => Some(StdHost::empty_item_stack()),
                     Some(stack) => {
                         java_stack(&*host, &native, &mut jar.host, None, stack, &jar_types)
@@ -646,7 +663,7 @@ impl JavaItemPart {
                     direction,
                     inventory_slot: inventory_slot as i32,
                     carried,
-                    primary: click.primary,
+                    primary: click.action == ClickAction::Primary,
                 };
                 let level = player.entity().level(&*host);
                 let sound_streams = jar.host.unknown_sound_streams().clone();
@@ -676,7 +693,7 @@ impl JavaItemPart {
                     Ok(Ok(outcome)) => outcome,
                     Ok(Err(error)) => {
                         note_failed(jar, &label, FAILED, &error.to_string(), &no_counts);
-                        return refuse_click(result);
+                        return refuse_click();
                     }
                     Err(panic) => {
                         note_failed(
@@ -686,7 +703,7 @@ impl JavaItemPart {
                             &format!("panicked: {panic}"),
                             &no_counts,
                         );
-                        return refuse_click(result);
+                        return refuse_click();
                     }
                 };
                 if let Some(failure) = &outcome.report.failure {
@@ -699,7 +716,7 @@ impl JavaItemPart {
                         failure,
                         &outcome.report.unknown_host_calls,
                     );
-                    return refuse_click(result);
+                    return refuse_click();
                 }
                 if !outcome.report.exact() || !outcome.effects.is_empty() {
                     // A counted call's placeholder may have steered it: vanilla's answer stands, and
@@ -737,9 +754,7 @@ impl JavaItemPart {
                         sound_streams,
                     });
                 }
-                result.carried = carried;
-                result.clicked = clicked;
-                result.handled = outcome.handled;
+                apply_click(click, carried, clicked);
                 if outcome.handled {
                     Flow::Cancel
                 } else {
@@ -787,8 +802,7 @@ impl JavaItemPart {
     pub(crate) fn client_click(
         &self,
         host: &mut dyn mod_api::ClientHost,
-        click: &StackedOnOther,
-        result: &mut StackedOnOtherResult,
+        click: &mut StackedOnOther<'_>,
         direction: ItemClickDirection,
     ) -> Flow {
         let hook = match direction {
@@ -865,14 +879,14 @@ impl JavaItemPart {
                     jar_host.note_unknown_game_hook("item_stacked_on_other:stacks unreadable");
                     return Flow::Continue;
                 };
-                if slot_before != click.clicked {
+                if slot_before.as_ref() != click.clicked() {
                     log::warn!(
                         "{LOG}: {jar_id}: {label}: inventory slot {inventory_slot} stack disagrees with clicked event stack; refusing click"
                     );
                     jar_host.note_unknown_game_hook("item_stacked_on_other:clicked slot mismatch");
-                    return refuse_click(result);
+                    return refuse_click();
                 }
-                let carried = match &click.carried {
+                let carried = match click.carried() {
                     None => Some(StdHost::empty_item_stack()),
                     Some(stack) => java_stack(&*host, &native, jar_host, None, stack, &jar_types),
                 };
@@ -886,7 +900,7 @@ impl JavaItemPart {
                     direction,
                     inventory_slot: inventory_slot as i32,
                     carried,
-                    primary: click.primary,
+                    primary: click.action == ClickAction::Primary,
                 };
                 let sound_streams = jar_host.unknown_sound_streams().clone();
                 let budget = ExecutionBudget::within(JAR_BUDGET);
@@ -909,12 +923,12 @@ impl JavaItemPart {
                     Ok(Err(error)) => {
                         log::warn!("{LOG}: {jar_id}: {label} failed: {error}");
                         jar_host.note_unknown_game_hook(FAILED);
-                        return refuse_click(result);
+                        return refuse_click();
                     }
                     Err(panic) => {
                         log::warn!("{LOG}: {jar_id}: {label} panicked: {panic}");
                         jar_host.note_unknown_game_hook(FAILED);
-                        return refuse_click(result);
+                        return refuse_click();
                     }
                 };
                 if let Some(failure) = &outcome.report.failure {
@@ -933,7 +947,7 @@ impl JavaItemPart {
                     }
                     log::warn!("{LOG}: {jar_id}: {label} failed: {failure}");
                     jar_host.note_unknown_game_hook(FAILED);
-                    return refuse_click(result);
+                    return refuse_click();
                 }
                 if !outcome.report.exact() || !outcome.effects.is_empty() {
                     // A counted call's placeholder may have steered it: vanilla prediction stands,
@@ -965,9 +979,7 @@ impl JavaItemPart {
                         sound_streams,
                     });
                 }
-                result.carried = carried;
-                result.clicked = clicked;
-                result.handled = outcome.handled;
+                apply_click(click, carried, clicked);
                 if outcome.handled {
                     Flow::Cancel
                 } else {
@@ -1376,7 +1388,7 @@ impl JavaItemPart {
         host: &mut dyn ServerHost,
         item: mod_api::ItemEntityRef,
         stack: &ItemStack,
-        drops: &mut Vec<ItemStack>,
+        drops: &mut mod_api::HookList<'_, ItemStack, mod_api::StackWriteError>,
     ) {
         let mut guard = self.lock();
         let Some((jar_index, item_value, owner)) =
@@ -1476,7 +1488,15 @@ impl JavaItemPart {
                     }
                 }
             }
-            *drops = spilled;
+            // `item_destroyed` v2 lends the game's drop list: each stack is checked as it goes in.
+            // One the game refuses leaves the list short of what Java spawned: counted.
+            drops.clear();
+            for stack in spilled {
+                if drops.push(stack).is_err() {
+                    jar.host
+                        .note_unknown_game_hook("item_destroyed:drop refused");
+                }
+            }
         })();
         guard.jars[jar_index].host.end_transient_rows(scope);
     }
