@@ -219,6 +219,48 @@ fn pool_operand(op: u8) -> Option<(bool, usize)> {
     }
 }
 
+impl NativeJar {
+    /// Class loads a second JVM must not silently allow. Use the same selected mixin
+    /// packages, accessor exemptions, supertype walk and bootstrap refusal as execution.
+    pub fn fabric_refused_classes(&self, host: &mut StdHost) -> Result<Vec<String>, NativeError> {
+        let mut refused = Vec::new();
+        self.with_persistent_runtime(host, &[], |runtime| {
+            runtime.refuse_failed_game_mixin_target()?;
+            for name in self
+                .classes
+                .keys()
+                .chain(runtime.mixin_index.failed_required_targets.keys())
+            {
+                if runtime.in_refused_mixin_package(name)
+                    || runtime.class_load_failure(name, 0) == LoadFailure::Fails
+                {
+                    refused.push(name.replace('/', "."));
+                }
+            }
+            Ok(Value::Void)
+        })?;
+        Ok(refused)
+    }
+
+    /// Fabric's pre-invocation checks for an entrypoint whose bytecode runs in a second JVM.
+    /// An uncertain load is counted and continues. A certain failure carries Knot's reason.
+    pub fn check_fabric_entrypoint(
+        &self,
+        kind: &str,
+        class: &str,
+        host: &mut StdHost,
+    ) -> Result<(), NativeError> {
+        self.prepare_config_plugins_for_entrypoint(kind, host);
+        self.with_persistent_runtime(host, &[], |runtime| {
+            if let Some(reason) = runtime.entrypoint_load_failure(&class.replace('.', "/"))? {
+                return Err(NativeError::Metadata(reason));
+            }
+            Ok(Value::Void)
+        })?;
+        Ok(())
+    }
+}
+
 impl<H: Host> Runtime<'_, H> {
     /// The internal-name prefixes (`demo/`) of every Mixin config selected on this side,
     /// the primary jar's and each linked jar's.

@@ -281,6 +281,26 @@ fn is_host_provided(id: &str) -> bool {
         .any(|host| host.eq_ignore_ascii_case(id))
 }
 
+impl NativeJar {
+    /// Metadata node for planning an already-selected Fabric class path. Each selected JiJ
+    /// archive is its own node. A universal jar contributes only its Fabric document.
+    pub fn fabric_dependency_node(&self) -> Result<Self, crate::NativeError> {
+        let bytes = self
+            .resource_bytes
+            .get("fabric.mod.json")
+            .ok_or_else(|| crate::NativeError::Metadata("missing fabric.mod.json".into()))?;
+        let (fabric_id, fabric_version, _, required_mods) =
+            crate::parse_metadata(&String::from_utf8_lossy(bytes))?;
+        Ok(Self {
+            fabric_id,
+            fabric_version,
+            required_mods,
+            fabric_provides: self.fabric_provides.clone(),
+            ..Self::default()
+        })
+    }
+}
+
 /// Build the run order, link closure and missing-dependency rows for `jars`.
 pub fn plan(jars: &[(&str, &NativeJar)]) -> LoadPlan {
     let mut candidates: BTreeMap<String, Vec<(usize, bool, Option<String>, bool)>> =

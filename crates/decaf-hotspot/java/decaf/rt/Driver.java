@@ -45,26 +45,6 @@ public final class Driver {
         }
     }
 
-    /** A Fabric entrypoint: no-arg constructor, then {@code method}. Null, or why it failed. */
-    public static String fabric(String cls, String method) {
-        int before = Boundary.refusalCount();
-        String outcome = runFabric(cls, method);
-        String refused = Boundary.refusalAt(before);
-        return refused == null ? outcome : refused;
-    }
-
-    private static String runFabric(String cls, String method) {
-        try {
-            Class<?> c = Class.forName(cls, true, loader);
-            Object o = c.getDeclaredConstructor().newInstance();
-            Method m = c.getMethod(method);
-            m.invoke(o);
-            return null;
-        } catch (Throwable t) {
-            return describe(t);
-        }
-    }
-
     /**
      * A NeoForge {@code @Mod} class: its first constructor in class-file order (Decaf's choice),
      * with FML's injectables by type and neutral values for the rest.
@@ -121,7 +101,7 @@ public final class Driver {
         return "()V";
     }
 
-    static String describe(Throwable t) {
+    public static String describe(Throwable t) {
         while ((t instanceof InvocationTargetException || t instanceof ExceptionInInitializerError)
                 && t.getCause() != null) {
             t = t.getCause();

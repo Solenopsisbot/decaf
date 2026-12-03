@@ -6,7 +6,7 @@ set -e
 SPIKE=crates/decaf-hotspot
 OUT=scratch/build; rm -rf $OUT; mkdir -p $OUT/classes
 LIBS=$(ls scratch/libs/*.jar | tr '\n' ':')
-javac --release 25 -d $OUT/classes $SPIKE/java/decaf/rt/*.java $SPIKE/java/decaf/rt/sandbox/*.java $SPIKE/tools/shimgen/*.java
+find "$SPIKE/java" -name '*.java' -not -path '*/fixtures/*' -print0 | xargs -0 javac --release 25 -d "$OUT/classes" "$SPIKE"/tools/shimgen/*.java
 for side in fabric neoforge; do
   java -cp $OUT/classes:$LIBS decaf.rt.ShimGen $SPIKE/facts/$side.txt $OUT/shims-$side
   (cd $OUT/shims-$side && jar cf ../shims-$side.jar .)
