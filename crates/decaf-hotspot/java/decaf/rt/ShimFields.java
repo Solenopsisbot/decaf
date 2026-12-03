@@ -3,6 +3,8 @@ package decaf.rt;
 import static java.lang.classfile.ClassFile.*;
 import static java.lang.constant.ConstantDescs.*;
 
+import decaf.rt.sandbox.ClassInputs;
+import decaf.rt.sandbox.Rewrite;
 import java.io.*;
 import java.lang.classfile.*;
 import java.lang.classfile.instruction.FieldInstruction;
@@ -21,11 +23,13 @@ final class ShimFields {
     private final Map<String, Boolean> modClasses = new ConcurrentHashMap<>();
     private final Set<String> overridden;
     private final ClassLoader loader;
+    private final ClassInputs inputs;
     private final Map<String, Boolean> shims;
     private final Map<String, Optional<Node>> nodes = new ConcurrentHashMap<>();
 
-    ShimFields(ClassLoader loader, Index index) {
+    ShimFields(ClassLoader loader, ClassInputs inputs, Index index) {
         this.loader = loader;
+        this.inputs = inputs;
         this.shims = index.classes;
         this.overridden = index.overridden;
     }
@@ -49,6 +53,11 @@ final class ShimFields {
                 return index;
             }
         }
+    }
+
+    private Optional<Node> node(String owner) {
+        inputs.depend(owner);
+        return nodes.computeIfAbsent(owner, this::read);
     }
 
     private Optional<Node> read(String owner) {
@@ -85,7 +94,7 @@ final class ShimFields {
 
     private Hit lookup(String owner, Key key, Set<String> seen) {
         if (owner == null || !seen.add(owner)) return null;
-        Node node = nodes.computeIfAbsent(owner, this::read).orElse(null);
+        Node node = node(owner).orElse(null);
         if (node == null) return null;
         Field f = node.fields.get(key);
         if (f != null) return new Hit(node, f);
@@ -98,18 +107,19 @@ final class ShimFields {
 
     String routedOwner(java.lang.classfile.instruction.InvokeInstruction call) {
         String owner = call.owner().asInternalName();
-        if (call.name().stringValue().startsWith("<") || owner.startsWith("[")) return null;
+        if (call.name().stringValue().startsWith("<") || owner.startsWith("[") || Rewrite.platformOwner(owner)) return null;
         var key = new Key(call.name().stringValue(), call.type().stringValue());
         // Decaf walks the mod's own superclasses until it finds a body or leaves the mod.
         var seen = new HashSet<String>();
         while (!shims.containsKey(owner)) {
+            inputs.dependLocal(owner);
             if (!seen.add(owner) || !(loader instanceof ModClassLoader mods)
                     || !modClasses.computeIfAbsent(owner, n -> mods.findResource(n + ".class") != null)) return null;
-            var mod = nodes.computeIfAbsent(owner, this::read).orElse(null);
+            var mod = node(owner).orElse(null);
             if (mod == null || mod.methods.contains(key) || mod.parent == null) return null;
             owner = mod.parent;
         }
-        var node = nodes.computeIfAbsent(owner, this::read).orElseThrow();
+        var node = node(owner).orElseThrow();
         if (node.methods.contains(key)) {
             boolean virtual = call.opcode() == Opcode.INVOKEVIRTUAL || call.opcode() == Opcode.INVOKEINTERFACE;
             return virtual && (node.iface || overridden.contains(owner + "#" + key.name + key.descriptor)) ? owner : null;
@@ -121,7 +131,7 @@ final class ShimFields {
 
     private boolean declaresShimMethod(String name, Key key, Set<String> seen) {
         if (!shims.containsKey(name) || !seen.add(name)) return false;
-        Node n = nodes.computeIfAbsent(name, this::read).orElseThrow();
+        Node n = node(name).orElseThrow();
         return n.methods.contains(key) || declaresShimMethod(n.parent, key, seen)
                 || n.interfaces.stream().anyMatch(i -> declaresShimMethod(i, key, seen));
     }
@@ -131,6 +141,7 @@ final class ShimFields {
     }
 
     Access resolve(FieldInstruction fi) {
+        if (Rewrite.platformOwner(fi.owner().asInternalName())) return null;
         Hit hit = lookup(fi.owner().asInternalName(), new Key(fi.name().stringValue(), fi.type().stringValue()),
                 new HashSet<>());
         if (hit == null || !hit.field.mediated) return null;

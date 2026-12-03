@@ -253,7 +253,7 @@ public final class ShimGen {
             } else {
                 // Calling a real library constructor on invented arguments could have real side effects.
                 c.ldc("external superclass constructor: " + cls.name() + " -> " + cls.sup())
-                        .invokestatic(BRIDGE, "refuse", MethodTypeDesc.of(ClassDesc.of("java.lang.RuntimeException"), CD_String))
+                        .invokestatic(BRIDGE, "refuse", MethodTypeDesc.of(ClassDesc.of("decaf.rt.Refused"), CD_String))
                         .athrow();
                 return;
             }
@@ -422,7 +422,7 @@ public final class ShimGen {
                 else if (!emitExternalSuper(c, cls, m)) {
                     line("X " + cls.name() + " " + mt.descriptorString() + " " + root);
                     c.loadConstant(id).ldc(root).invokestatic(BRIDGE, "refuseConstructor",
-                            MethodTypeDesc.of(ClassDesc.of("java.lang.RuntimeException"), CD_int, CD_String)).athrow();
+                            MethodTypeDesc.of(ClassDesc.of("decaf.rt.Refused"), CD_int, CD_String)).athrow();
                     return;
                 }
             }

@@ -34,9 +34,9 @@ final class VfsCalls {
     }
 
     static java.util.List<String> list(Path path) throws IOException {
-        try (var entries = Files.list(path)) {
-            return entries.map(entry -> entry.toString()).toList();
-        }
+        // Consuming this virtual snapshot opens no directory handle.
+        // The real in-memory carrier returned to the mod handles close().
+        return Files.list(path).map(entry -> entry.toString()).toList();
     }
 
     private static OpenOption[] options(int flags) {

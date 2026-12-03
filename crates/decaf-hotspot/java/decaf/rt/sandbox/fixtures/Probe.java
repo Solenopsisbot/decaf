@@ -21,6 +21,21 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.IntConsumer;
 
 public final class Probe {
+    public interface LocalService {
+        String name();
+    }
+
+    public static final class LocalProvider implements LocalService {
+        @Override public String name() { return "pack provider"; }
+    }
+
+    public static String localService() {
+        for (LocalService service : java.util.ServiceLoader.load(LocalService.class)) {
+            return service.name();
+        }
+        return "missing";
+    }
+
     public static String nullConstant() {
         return echo(null) == null ? "null" : "value";
     }
@@ -554,6 +569,13 @@ public final class Probe {
         var executor = new HotExecutor(seed);
         executor.execute(() -> {});
         return executor.value;
+    }
+
+    public static int hotExecutorInterface(int seed) {
+        var local = new HotExecutor(seed);
+        java.util.concurrent.Executor executor = local;
+        executor.execute(() -> {});
+        return local.value;
     }
 
     public static int hot(int seed) {

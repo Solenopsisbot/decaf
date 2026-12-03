@@ -3,6 +3,7 @@ package decaf.rt.sandbox;
 import static java.lang.constant.ConstantDescs.*;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.classfile.ClassBuilder;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
@@ -25,6 +26,7 @@ import java.lang.constant.MethodTypeDesc;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -40,15 +42,22 @@ public final class Rewrite {
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType,
                     CD_String, CD_String, CD_String, CD_int, CD_int));
 
-    private final ClassLoader loader;
+    private static final ConcurrentHashMap<String, Optional<Shape>> JDK_SHAPES = new ConcurrentHashMap<>();
+
+    private final ClassInputs inputs;
     private final ConcurrentHashMap<String, Shape> shapes = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<Member, String> declarations = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Chain> chains = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Member, Resolution> sites = new ConcurrentHashMap<>();
 
     private record Shape(String superclass, List<String> interfaces, Set<String> methods) {}
-    private record Member(String owner, String name, String descriptor) {}
+    private record Chain(Set<String> gatedOwners, Set<String> inputs) {}
+    private record Member(String owner, String name, String descriptor, int kind) {}
+    private record Resolution(Site site, Set<String> inputs) {}
 
-    public Rewrite(ClassLoader loader) {
-        this.loader = loader;
+    public static boolean platformOwner(String owner) { return Policy.jdk(owner); }
+
+    public Rewrite(ClassInputs inputs) {
+        this.inputs = inputs;
     }
 
     public void validate(ClassModel model) {
@@ -226,43 +235,100 @@ public final class Rewrite {
     }
 
     private Site site(String owner, String name, String descriptor, int kind) {
-        Action action = Policy.direct(owner, name, descriptor);
-        if (action == Action.PASS && !name.equals("<init>") && !owner.startsWith("[") && !Policy.jdk(owner)) {
-            Member member = new Member(owner, name, descriptor);
-            String declared = declarations.computeIfAbsent(member, m ->
-                    declaration(m.owner, m.name + m.descriptor, new HashSet<>()));
-            if (!declared.isEmpty()) {
-                Action inherited = Policy.direct(declared, name, descriptor);
-                if (inherited != Action.PASS) return new Site(declared, name, descriptor, inherited, kind);
-            }
-        }
-        return new Site(owner, name, descriptor, action, kind);
+        Member member = new Member(owner, name, descriptor, kind);
+        Resolution result = sites.computeIfAbsent(member, this::resolve);
+        inputs.dependAll(result.inputs);
+        return result.site;
     }
 
-    private String declaration(String owner, String member, Set<String> seen) {
+    private Resolution resolve(Member member) {
+        String owner = member.owner, name = member.name, descriptor = member.descriptor;
+        Action action = Policy.direct(owner, name, descriptor);
+        Site site = new Site(owner, name, descriptor, action, member.kind);
+        if (action != Action.PASS || name.equals("<init>") || owner.startsWith("[") || Policy.jdk(owner)) {
+            return new Resolution(site, Set.of());
+        }
+        Set<String> dependencies = new HashSet<>();
+        Shape own = shape(owner, dependencies);
+        String key = name + descriptor;
+        if (own.methods.contains(key)) return new Resolution(site, Set.copyOf(dependencies));
+
+        Chain chain = chains.computeIfAbsent(owner, this::chain);
+        dependencies.addAll(chain.inputs);
+        boolean monitor = name.equals("wait") || name.equals("notify") || name.equals("notifyAll");
+        if (monitor || chain.gatedOwners.stream().anyMatch(parent ->
+                Policy.direct(parent, name, descriptor) != Action.PASS)) {
+            String declared = declaration(owner, key, new HashSet<>(), dependencies);
+            if (!declared.isEmpty()) {
+                Action inherited = Policy.direct(declared, name, descriptor);
+                if (inherited != Action.PASS) site = new Site(declared, name, descriptor, inherited, member.kind);
+            }
+        }
+        return new Resolution(site, Set.copyOf(dependencies));
+    }
+
+    private Chain chain(String owner) {
+        Set<String> names = new HashSet<>();
+        Set<String> dependencies = new HashSet<>();
+        List<String> queue = new ArrayList<>();
+        queue.add(owner);
+        Set<String> gated = new HashSet<>();
+        for (int i = 0; i < queue.size(); i++) {
+            String type = queue.get(i);
+            if (!names.add(type) || type.equals("java/lang/Object")) continue;
+            if (Policy.canGateMethods(type)) gated.add(type);
+            Shape shape = shape(type, dependencies);
+            if (shape.superclass != null) queue.add(shape.superclass);
+            queue.addAll(shape.interfaces);
+        }
+        return new Chain(Set.copyOf(gated), Set.copyOf(dependencies));
+    }
+
+    private String declaration(String owner, String member, Set<String> seen, Set<String> dependencies) {
         if (owner == null || !seen.add(owner)) return "";
-        Shape shape = shapes.computeIfAbsent(owner, this::readShape);
+        Shape shape = shape(owner, dependencies);
         if (shape.methods.contains(member)) return owner;
-        String parent = declaration(shape.superclass, member, seen);
+        String parent = declaration(shape.superclass, member, seen, dependencies);
         if (!parent.isEmpty()) return parent;
         for (String iface : shape.interfaces) {
-            parent = declaration(iface, member, seen);
+            parent = declaration(iface, member, seen, dependencies);
             if (!parent.isEmpty()) return parent;
         }
         return "";
     }
 
-    private Shape readShape(String type) {
-        try (var in = loader.getResourceAsStream(type + ".class")) {
-            if (in == null) return new Shape(null, List.of(), Set.of());
-            ClassModel model = ClassFile.of().parse(in.readAllBytes());
-            List<String> interfaces = model.interfaces().stream().map(c -> c.asInternalName()).toList();
-            Set<String> methods = new HashSet<>();
-            model.methods().forEach(m -> methods.add(m.methodName().stringValue() + m.methodType().stringValue()));
-            return new Shape(model.superclass().map(c -> c.asInternalName()).orElse(null), interfaces, methods);
-        } catch (IOException e) {
-            throw new IllegalArgumentException("Cannot inspect class hierarchy for " + type, e);
+    private Shape shape(String type, Set<String> dependencies) {
+        if (Policy.jdk(type)) {
+            dependencies.add(ClassInputs.platformKey(type));
+            var platform = JDK_SHAPES.computeIfAbsent(type, Rewrite::readPlatformShape);
+            if (platform.isPresent()) return platform.get();
         }
+        dependencies.add(type);
+        return shapes.computeIfAbsent(type, this::readShape);
+    }
+
+    private static Optional<Shape> readPlatformShape(String type) {
+        var url = ClassLoader.getPlatformClassLoader().getResource(type + ".class");
+        if (url == null || !url.getProtocol().equals("jrt")) return Optional.empty();
+        try (var in = url.openStream()) {
+            return Optional.of(parseShape(in.readAllBytes()));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private Shape readShape(String type) {
+        byte[] bytes = inputs.bytes(type);
+        if (bytes == null) return new Shape(null, List.of(), Set.of());
+        return parseShape(bytes);
+    }
+
+    private static Shape parseShape(byte[] bytes) {
+        ClassModel model = ClassFile.of().parse(bytes);
+        List<String> interfaces = model.interfaces().stream().map(c -> c.asInternalName()).toList();
+        Set<String> methods = new HashSet<>();
+        model.methods().forEach(m -> methods.add(m.methodName().stringValue() + m.methodType().stringValue()));
+        return new Shape(model.superclass().map(c -> c.asInternalName()).orElse(null), interfaces, methods);
     }
 
     private static boolean executorCast(TypeCheckInstruction t) {

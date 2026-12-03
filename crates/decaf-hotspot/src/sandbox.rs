@@ -2,6 +2,7 @@
 //! virtual filesystem, including its count keys and persistent file state.
 
 use crate::{bridge, facts::split_method};
+use decaf_hotspot::native;
 use horizon_native_java::{
     ClassFile, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, StdHost, Value,
 };
@@ -58,17 +59,19 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
     .map_err(|e| format!("RegisterNatives (sandbox): {e}"))
 }
 
-extern "system" fn refusal_count(_: JNIEnv<'_>, _: JClass<'_>) -> i32 {
-    bridge::with(|s| s.refusals.len() as i32)
+extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
+    native::boundary(&mut env, 0, |_| bridge::with(|s| s.refusals.len() as i32))
 }
 
-extern "system" fn refusal_at(env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
-    bridge::with(|s| {
-        s.refusals
-            .get(index as usize)
-            .and_then(|text| env.new_string(text).ok())
+extern "system" fn refusal_at(mut env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        bridge::with(|s| {
+            s.refusals
+                .get(index as usize)
+                .and_then(|text| env.new_string(text).ok())
+        })
+        .map_or(std::ptr::null_mut(), JString::into_raw)
     })
-    .map_or(std::ptr::null_mut(), JString::into_raw)
 }
 
 fn member(
@@ -85,10 +88,12 @@ fn member(
 }
 
 extern "system" fn write_console<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, text: JString<'l>) {
-    if let Ok(text) = env.get_string(&text) {
-        let text = String::from(text);
-        bridge::with(|s| s.host.write_console(&text));
-    }
+    native::boundary(&mut env, (), |env| {
+        if let Ok(text) = env.get_string(&text) {
+            let text = String::from(text);
+            bridge::with(|s| s.host.write_console(&text));
+        }
+    })
 }
 
 extern "system" fn count<'l>(
@@ -98,23 +103,27 @@ extern "system" fn count<'l>(
     name: JString<'l>,
     desc: JString<'l>,
 ) -> i32 {
-    let Ok(call) = member(&mut env, owner, name, desc) else {
-        return 0;
-    };
-    match bridge::with(|s| s.host.unknown_operand_call(&call)) {
-        Ok(Value::Host(handle)) if handle.kind() == HostKind::UnknownArray => 4,
-        Ok(Value::Host(handle)) if handle.kind() == HostKind::Collection => match handle.class() {
-            Some("java/util/ArrayList") => 1,
-            Some("java/util/LinkedHashSet") => 2,
-            Some("java/util/LinkedHashMap") => 3,
-            _ => 0,
-        },
-        Ok(_) => 0,
-        Err(e) => {
-            raise(&mut env, &call, e);
-            0
+    native::boundary(&mut env, 0, |env| {
+        let Ok(call) = member(env, owner, name, desc) else {
+            return 0;
+        };
+        match bridge::with(|s| s.host.unknown_operand_call(&call)) {
+            Ok(Value::Host(handle)) if handle.kind() == HostKind::UnknownArray => 4,
+            Ok(Value::Host(handle)) if handle.kind() == HostKind::Collection => {
+                match handle.class() {
+                    Some("java/util/ArrayList") => 1,
+                    Some("java/util/LinkedHashSet") => 2,
+                    Some("java/util/LinkedHashMap") => 3,
+                    _ => 0,
+                }
+            }
+            Ok(_) => 0,
+            Err(e) => {
+                raise(env, &call, e);
+                0
+            }
         }
-    }
+    })
 }
 
 extern "system" fn model<'l>(
@@ -125,39 +134,41 @@ extern "system" fn model<'l>(
     desc: JString<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
-    let result = (|| -> jni::errors::Result<JObject<'l>> {
-        let call = member(&mut env, owner, name, desc)?;
-        let mut values = Vec::new();
-        for i in 0..env.get_array_length(&args)? {
-            let arg = JString::from(env.get_object_array_element(&args, i)?);
-            let value = if arg.is_null() {
-                None
-            } else {
-                Some(env.get_string(&arg)?.into())
-            };
-            env.delete_local_ref(arg)?;
-            values.push(Value::Ref(value));
-        }
-        let answer = bridge::with(|s| answer(&mut s.host, &call, values));
-        match answer {
-            Ok(answer) => to_java(&mut env, &call, answer),
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        let result = (|| -> jni::errors::Result<JObject<'l>> {
+            let call = member(env, owner, name, desc)?;
+            let mut values = Vec::new();
+            for i in 0..env.get_array_length(&args)? {
+                let arg = JString::from(env.get_object_array_element(&args, i)?);
+                let value = if arg.is_null() {
+                    None
+                } else {
+                    Some(env.get_string(&arg)?.into())
+                };
+                env.delete_local_ref(arg)?;
+                values.push(Value::Ref(value));
+            }
+            let answer = bridge::with(|s| answer(&mut s.host, &call, values));
+            match answer {
+                Ok(answer) => to_java(env, &call, answer),
+                Err(e) => {
+                    raise(env, &call, e);
+                    Ok(JObject::null())
+                }
+            }
+        })();
+        match result {
+            Ok(o) => o.into_raw(),
             Err(e) => {
-                raise(&mut env, &call, e);
-                Ok(JObject::null())
+                if !env.exception_check().unwrap_or(true) {
+                    let message = e.to_string();
+                    bridge::with(|s| s.refusals.push(message.clone()));
+                    let _ = env.throw_new("decaf/rt/Refused", message);
+                }
+                std::ptr::null_mut()
             }
         }
-    })();
-    match result {
-        Ok(o) => o.into_raw(),
-        Err(e) => {
-            if !env.exception_check().unwrap_or(true) {
-                let message = e.to_string();
-                bridge::with(|s| s.refusals.push(message.clone()));
-                let _ = env.throw_new("decaf/rt/Refused", message);
-            }
-            std::ptr::null_mut()
-        }
-    }
+    })
 }
 
 enum Answer {
@@ -468,6 +479,13 @@ mod tests {
         std::fs::create_dir_all(&classes).unwrap();
         std::fs::create_dir_all(&mods).unwrap();
         std::fs::write(mods.join("sandbox-probe.txt"), b"AB").unwrap();
+        let services = mods.join("META-INF/services");
+        std::fs::create_dir_all(&services).unwrap();
+        std::fs::write(
+            services.join("sandboxprobe.Probe$LocalService"),
+            b"sandboxprobe.Probe$LocalProvider\n",
+        )
+        .unwrap();
         let files = [rt.clone(), rt.join("sandbox")]
             .into_iter()
             .flat_map(|dir| std::fs::read_dir(dir).unwrap())
@@ -480,6 +498,8 @@ mod tests {
         compile.push(shim.to_str().unwrap());
         let policy_probe = rt.join("sandbox/fixtures/PolicyProbe.java");
         compile.push(policy_probe.to_str().unwrap());
+        let cache_probe = rt.join("sandbox/fixtures/CacheProbe.java");
+        compile.push(cache_probe.to_str().unwrap());
         tool("javac", &compile);
         tool(
             "javac",
@@ -490,6 +510,7 @@ mod tests {
                 "-d",
                 mods.to_str().unwrap(),
                 rt.join("sandbox/fixtures/Probe.java").to_str().unwrap(),
+                rt.join("sandbox/fixtures/Extra.java").to_str().unwrap(),
             ],
         );
         let jar = scratch.0.join("probe.jar");
@@ -545,15 +566,58 @@ mod tests {
 
     #[test]
     fn mod_boundary_matches_interpreter_and_blocks_privileged_calls() {
-        let (_scratch, classes, facts, path) = setup();
+        if std::env::var_os("DECAF_H6_TEST_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sandbox::tests::mod_boundary_matches_interpreter_and_blocks_privileged_calls",
+                    "--nocapture",
+                ])
+                .env("DECAF_H6_TEST_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}
+{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if std::env::var_os("DECAF_H6_REVIEW").is_some() {
+                eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            }
+            return;
+        }
+        let (scratch, classes, facts, path) = setup();
         let jar = NativeJar::from_path(&path).unwrap();
-        let (vm, _) = crate::create_vm(classes.to_str().unwrap()).unwrap();
-        let mut env = vm.attach_current_thread_permanently().unwrap();
+        let mut owner = None;
+        let (vm, _) = crate::create_vm(&mut owner, classes.to_str().unwrap()).unwrap();
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI locals and global references are released before detaching.
+        let mut env = unsafe { attachment.raw_env() };
         crate::register(&mut env).unwrap();
         env.call_static_method("decaf/rt/sandbox/PolicyProbe", "check", "()V", &[])
             .map_err(|_| crate::java_error(&mut env))
             .unwrap();
-        bridge::install(bridge::State::new(seeded(&jar), Facts::default()));
+        let cache_root = env.new_string(scratch.0.to_str().unwrap()).unwrap();
+        env.call_static_method(
+            "decaf/rt/CacheProbe",
+            "check",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&cache_root)],
+        )
+        .map_err(|_| crate::java_error(&mut env))
+        .unwrap();
+        let setting = env.new_string("decaf.rewrite.cache").unwrap();
+        let off = env.new_string("off").unwrap();
+        env.call_static_method(
+            "java/lang/System",
+            "setProperty",
+            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&setting), JValue::Object(&off)],
+        )
+        .unwrap();
+        let installation = bridge::install(bridge::State::new(seeded(&jar), Facts::default()));
 
         let jars = crate::jstrings(&mut env, &[path.to_str().unwrap().to_owned()]).unwrap();
         let facts = env.new_string(facts.to_str().unwrap()).unwrap();
@@ -590,8 +654,159 @@ mod tests {
                 .collect()
         }
 
+        let extra_name = env.new_string("sandboxprobe/Extra").unwrap();
+        let extra = JClass::from(
+            env.call_static_method(
+                "decaf/rt/Driver",
+                "classFor",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&extra_name)],
+            )
+            .unwrap()
+            .l()
+            .unwrap(),
+        );
+        assert!(!extra.is_null());
+        for method in [
+            "weakHashMap",
+            "weakRef",
+            "threadLocal",
+            "threadLocalSub",
+            "reentrantLock",
+            "rwLock",
+            "bitSet",
+            "iterableForEach",
+            "iterableLoop",
+            "charSeq",
+            "streamSupport",
+            "collectorsUnmod",
+            "collectorsAvg",
+            "atomicIntArray",
+            "atomicUpdate",
+            "clq",
+            "skipList",
+            "concurrentMapIface",
+            "longAdder",
+            "semaphore",
+            "julLogger",
+            "decimalFormat",
+            "messageFormat",
+            "intSummary",
+            "identityHash",
+            "modifierStatic",
+            "classModifiers",
+            "paramType",
+            "printStackTrace",
+            "threadInterruptedFlag",
+            "threadStack",
+            "uncheckedIo",
+            "indexOob",
+            "numberFormatEx",
+            "arithmeticEx",
+            "propertiesLoad",
+            "messageDigest",
+            "hexFormat",
+            "stringFormat",
+            "recordToString",
+            "enumValueOf",
+            "spliteratorSub",
+            "optionalChain",
+            "timerTaskSub",
+            "inheritedDefault",
+            "inheritedDefaultViaIface",
+            "overriddenDefaultViaIface",
+            "overrideModelViaJdk",
+            "inheritedModel",
+            "inheritedStart",
+            "inheritedStatic",
+            "bridgeViaJdk",
+            "bridgeViaMod",
+            "covariantViaJdk",
+            "abstractViaMod",
+            "overrideBelowModOwner",
+            "maximallySpecific",
+            "modExecViaIface",
+            "modServiceCtor",
+            "crc32",
+        ] {
+            let before = interpreter.unknown_host_calls();
+            let (counted, refusal_count) =
+                bridge::with(|s| (s.host.unknown_host_calls(), s.refusals.len()));
+            let actual = hotspot(&mut env, &extra, method);
+            let baseline = jar.invoke_method_with_args(
+                "sandboxprobe/Extra",
+                method,
+                DESC,
+                None,
+                &[],
+                &mut interpreter,
+            );
+            let interpreter_counts = delta(&before, interpreter.unknown_host_calls());
+            let (hotspot_counts, refusals) = bridge::with(|s| {
+                (
+                    delta(&counted, s.host.unknown_host_calls()),
+                    s.refusals[refusal_count..].to_vec(),
+                )
+            });
+            let exact_answer = match method {
+                "reentrantLock" | "semaphore" | "printStackTrace" => Some("true"),
+                "rwLock" => Some("ok"),
+                "bitSet" | "atomicUpdate" => Some("2"),
+                "streamSupport" => Some("3"),
+                "collectorsAvg" => Some("1.5"),
+                "atomicIntArray" | "longAdder" => Some("1"),
+                "skipList" => Some("a"),
+                "decimalFormat" => Some("1.50"),
+                "messageFormat" => Some("a-b"),
+                "intSummary" => Some("5"),
+                "uncheckedIo" => Some("java.io.IOException: u"),
+                "hexFormat" => Some("0a0b"),
+                "inheritedModel" => Some("false"),
+                "crc32" => Some("1438416925"),
+                _ => None,
+            };
+            let grade = if let Some(answer) = exact_answer {
+                assert_eq!(actual, Ok(Some(answer.to_owned())), "{method}");
+                assert!(hotspot_counts.is_empty(), "{method}: {hotspot_counts:?}");
+                assert!(
+                    !interpreter_counts.is_empty()
+                        || (method == "uncheckedIo" && matches!(baseline, Ok(Value::Ref(None)))),
+                    "{method}: {baseline:?}"
+                );
+                "HotSpot-better"
+            } else if method == "julLogger" {
+                assert!(matches!(&baseline, Ok(Value::Ref(Some(name))) if name == "decaf.h6"));
+                assert!(interpreter_counts.is_empty());
+                assert_eq!(actual, Err("java.lang.NullPointerException".into()));
+                assert_eq!(
+                    hotspot_counts,
+                    [("java/util/logging/Logger#getLogger(Ljava/lang/String;)Ljava/util/logging/Logger;".into(), 1)]
+                );
+                "gated"
+            } else {
+                let equal = match (&actual, &baseline) {
+                    (Ok(value), Ok(Value::Ref(reference))) => value == reference,
+                    (
+                        Err(class),
+                        Err(NativeError::UncaughtException {
+                            class: reference, ..
+                        }),
+                    ) => class == &reference.replace('/', "."),
+                    _ => false,
+                };
+                assert!(
+                    equal,
+                    "{method}: HotSpot {actual:?}, interpreter {baseline:?}"
+                );
+                assert_eq!(hotspot_counts, interpreter_counts, "{method}");
+                "same"
+            };
+            assert!(refusals.is_empty(), "{method}: {refusals:?}");
+            eprintln!("H6REVIEW {grade} {method}");
+        }
         let mut differences = Vec::new();
         for (method, expected) in [
+            ("localService", "pack provider"),
             ("nullConstant", "null"),
             ("url", "null"),
             ("http", "null"),
@@ -683,7 +898,25 @@ mod tests {
             let actual = hotspot(&mut env, &class, method);
             let reference =
                 jar.invoke_method_with_args(CLASS, method, DESC, None, &[], &mut interpreter);
-            let interpreter_counts = delta(&before, interpreter.unknown_host_calls());
+            let mut interpreter_counts = delta(&before, interpreter.unknown_host_calls());
+            if method == "directoryList" {
+                assert_eq!(
+                    interpreter_counts,
+                    [("java/util/stream/Stream#close()V".to_owned(), 1)]
+                );
+                interpreter_counts.clear();
+            }
+            if method == "localService" {
+                assert_eq!(
+                    interpreter_counts,
+                    [(
+                        "sandboxprobe/Probe$LocalProvider#<service-provider>()Ljava/lang/Object;"
+                            .to_owned(),
+                        1
+                    )]
+                );
+                interpreter_counts.clear();
+            }
             let (hotspot_counts, refusals) = bridge::with(|s| {
                 (
                     delta(&counted, s.host.unknown_host_calls()),
@@ -839,5 +1072,9 @@ mod tests {
         assert_eq!(shared, "changed");
         assert!(!Path::new("config/decaf-hotspot-sandbox-probe.txt").exists());
         assert!(differences.is_empty(), "{}", differences.join("\n"));
+        drop(installation);
+        attachment.detach().unwrap();
+        // SAFETY: the test has released bridge state and its only attachment.
+        unsafe { owner.take().unwrap().destroy() }.unwrap();
     }
 }

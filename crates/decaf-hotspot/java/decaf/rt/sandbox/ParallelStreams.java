@@ -55,6 +55,25 @@ final class ParallelStreams implements InvocationHandler {
                 ? p : null;
     }
 
+    @SuppressWarnings("unchecked")
+    static Object source(String name, Object[] args) {
+        var source = args[0] instanceof java.util.function.Supplier<?> s ? s :
+                (java.util.function.Supplier<java.util.Spliterator<?>>) () -> (java.util.Spliterator<?>) args[0];
+        boolean parallel = (boolean) args[args.length - 1];
+        int characteristics = args.length == 3 ? (int) args[1] : ((java.util.Spliterator<?>) args[0]).characteristics();
+        BaseStream<?, ?> stream = switch (name) {
+            case "intStream" -> java.util.stream.StreamSupport.intStream(
+                    (java.util.function.Supplier<java.util.Spliterator.OfInt>) source, characteristics, false);
+            case "longStream" -> java.util.stream.StreamSupport.longStream(
+                    (java.util.function.Supplier<java.util.Spliterator.OfLong>) source, characteristics, false);
+            case "doubleStream" -> java.util.stream.StreamSupport.doubleStream(
+                    (java.util.function.Supplier<java.util.Spliterator.OfDouble>) source, characteristics, false);
+            default -> java.util.stream.StreamSupport.stream(
+                    (java.util.function.Supplier<java.util.Spliterator<Object>>) source, characteristics, false);
+        };
+        return parallel ? parallel(stream) : stream;
+    }
+
     static Object concat(Class<?> type, BaseStream<?, ?> first, BaseStream<?, ?> second) {
         ParallelStreams a = handler(first);
         ParallelStreams b = handler(second);

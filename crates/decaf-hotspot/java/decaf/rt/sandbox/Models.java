@@ -1,6 +1,7 @@
 package decaf.rt.sandbox;
 
 import decaf.rt.Bridge;
+import decaf.rt.ModClassLoader;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.net.URI;
@@ -19,7 +20,7 @@ import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-/** Translate the JDK carriers of model values. This code opens no paths, URLs or providers. */
+/** Translate the JDK carriers of model values. */
 final class Models {
     private static final Class<?> DEFAULT_PATH = Path.of("").getClass();
     private static final Map<ClassLoader, SystemValues> SYSTEM = new java.util.WeakHashMap<>();
@@ -69,6 +70,15 @@ final class Models {
             return type;
         }
         if (owner.equals("java/nio/charset/Charset")) return StandardCharsets.UTF_8;
+        if (owner.equals("java/util/ServiceLoader")) {
+            Class<?> service = (Class<?>) args[0];
+            if (loader instanceof ModClassLoader modLoader &&
+                    service != null && service.getClassLoader() == loader &&
+                    (args.length == 1 || args[1] == loader)) {
+                return modLoader.localServices(service);
+            }
+            return Boundary.counted(owner, name, desc, java.util.ServiceLoader.class);
+        }
         if (owner.equals("java/text/NumberFormat")) {
             if (args.length != 0 && !java.util.Locale.US.equals(args[0])) {
                 throw Bridge.refuse(owner + "#" + name + desc + " (only Locale.US is modeled)");
@@ -86,6 +96,7 @@ final class Models {
         }
         if (owner.equals("java/util/Random")) return random(name, desc, args);
         if (name.equals("parallelStream")) return ParallelStreams.parallel(((java.util.Collection<?>) args[0]).stream());
+        if (owner.equals("java/util/stream/StreamSupport")) return ParallelStreams.source(name, args);
         if (owner.startsWith("java/util/stream/")) {
             if (name.equals("parallel")) return ParallelStreams.parallel((java.util.stream.BaseStream<?, ?>) args[0]);
             var type = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();
@@ -260,7 +271,7 @@ final class Models {
 
     private static Object random(String name, String desc, Object[] args) {
         var random = (java.util.Random) args[0];
-        if (isUnseeded(random)) {
+        if (random instanceof java.security.SecureRandom || isUnseeded(random)) {
             Class<?> result = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();
             return Boundary.counted("java/util/Random", name, desc, result);
         }

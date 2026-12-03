@@ -389,10 +389,10 @@ impl State {
             .strip_prefix('L')
             .and_then(|t| t.strip_suffix(';'))
             .unwrap_or(ty);
-        if declared == "java/lang/Object" {
-            if let Value::Ref(Some(s)) = &value {
-                return Ok(env.new_string(s)?.into());
-            }
+        if declared == "java/lang/Object"
+            && let Value::Ref(Some(s)) = &value
+        {
+            return Ok(env.new_string(s)?.into());
         }
         // A shim enum: the constant whose host value this is.
         if let Some(shim) = self

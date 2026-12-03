@@ -35,7 +35,7 @@ public final class Bridge {
     /** Bind the same member kind and descriptor under a mod instruction's symbolic owner. */
     public static native int alias(int declaration, String owner);
 
-    public static native RuntimeException refuseConstructor(int member, String externalSuperclass);
+    public static native Refused refuseConstructor(int member, String externalSuperclass);
 
     /** Crossing benchmarks: an empty native, and one that reads a long and returns one. */
     public static native void nop();

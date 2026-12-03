@@ -24,6 +24,7 @@ final class Policy {
     private Policy() {}
 
     static Action direct(String owner, String name, String type) {
+        if (name.equals("<init>") && jdk(owner) && !internal(owner) && Audited.throwable(owner)) return Action.PASS;
         return switch (owner) {
             case "java/lang/System" -> switch (name) {
                 case "getenv", "getProperty", "getProperties", "currentTimeMillis", "nanoTime",
@@ -54,7 +55,7 @@ final class Policy {
                         "setContextClassLoader", "setDefaultUncaughtExceptionHandler" -> Action.COUNT;
                 case "setName" -> Action.MODEL;
                 case "<init>", "currentThread", "getName", "getId", "threadId", "setDaemon",
-                        "isDaemon", "getContextClassLoader", "run" -> Action.PASS;
+                        "isDaemon", "getContextClassLoader", "getStackTrace", "run" -> Action.PASS;
                 default -> Action.COUNT;
             };
             case "java/lang/ThreadGroup", "java/util/Timer" -> Action.REFUSE;
@@ -82,7 +83,7 @@ final class Policy {
             case "java/util/concurrent/Executor", "java/util/concurrent/ExecutorService",
                     "java/util/concurrent/AbstractExecutorService",
                     "java/util/concurrent/ScheduledExecutorService", "java/util/concurrent/ThreadFactory" ->
-                    Action.GUARD;
+                    name.equals("<init>") ? Action.PASS : Action.GUARD;
             case "java/lang/Object" -> switch (name) {
                 case "wait", "notify", "notifyAll" -> Action.COUNT;
                 default -> Action.PASS;
@@ -148,9 +149,15 @@ final class Policy {
                         "getDeclaredFields", "getDeclaredField", "getConstructor", "getConstructors",
                         "getDeclaredConstructor", "getDeclaredConstructors", "getEnumConstants",
                         "desiredAssertionStatus", "descriptorString", "toString" -> Action.PASS;
-                default -> Action.COUNT;
+                default -> Action.PASS;
             };
-            case "java/nio/charset/Charset" -> name.equals("defaultCharset") ? Action.MODEL : other(owner, name, type);
+            case "java/nio/charset/Charset" -> switch (name) {
+                case "defaultCharset" -> Action.MODEL;
+                case "name", "toString", "aliases", "isRegistered" -> Action.PASS;
+                default -> other(owner, name, type);
+            };
+            case "java/lang/reflect/Proxy" ->
+                    name.equals("getInvocationHandler") ? Action.COUNT : Action.PASS;
             case "java/lang/reflect/Method", "java/lang/reflect/Constructor", "java/lang/reflect/Field",
                     "java/lang/reflect/AccessibleObject", "java/lang/reflect/Executable" ->
                     reflectiveOperation(name) ? Action.GUARD : Action.PASS;
@@ -177,6 +184,28 @@ final class Policy {
                     (type.equals("()V") ? Action.INIT : type.equals("(J)V") ? Action.PASS : Action.REFUSE) : Action.COUNT;
             case "java/text/NumberFormat" -> name.equals("getIntegerInstance") ?
                     Action.MODEL : other(owner, name, type);
+            case "java/util/Calendar", "java/util/GregorianCalendar" ->
+                    name.equals("<init>") ? Action.REFUSE : name.equals("getInstance") ? Action.COUNT : Action.PASS;
+            case "java/util/Locale", "java/util/TimeZone" ->
+                    name.equals("getDefault") || name.equals("setDefault") ? Action.COUNT : Action.PASS;
+            case "java/util/concurrent/ConcurrentHashMap" ->
+                    type.startsWith("(J") && (name.startsWith("forEach") || name.startsWith("search")
+                            || name.startsWith("reduce")) ? Action.COUNT : Action.PASS;
+            case "java/util/Collections" ->
+                    name.equals("shuffle") && type.equals("(Ljava/util/List;)V") ? Action.COUNT : Action.PASS;
+            case "java/util/ServiceLoader" -> switch (name) {
+                case "load" -> type.startsWith("(Ljava/lang/Class;") ? Action.MODEL : Action.COUNT;
+                case "loadInstalled" -> Action.COUNT;
+                default -> Action.PASS;
+            };
+            case "java/util/ResourceBundle" -> name.equals("getBundle") || name.equals("clearCache")
+                    ? Action.COUNT : Action.PASS;
+            case "java/util/Properties" ->
+                    name.equals("loadFromXML") ? Action.COUNT : Action.PASS;
+            case "java/util/stream/StreamSupport" -> Action.MODEL;
+            case "java/util/stream/Gatherers" -> name.equals("mapConcurrent") ? Action.COUNT : Action.PASS;
+            case "java/awt/image/BufferedImage" -> name.equals("<init>") && type.equals("(III)V")
+                    ? Action.PASS : name.equals("<init>") ? Action.REFUSE : Action.COUNT;
             case "java/util/UUID" -> name.equals("randomUUID") ? Action.MODEL : other(owner, name, type);
             case "java/lang/Math", "java/lang/StrictMath" -> name.equals("random") ? Action.COUNT : Action.PASS;
             default -> other(owner, name, type);
@@ -201,10 +230,22 @@ final class Policy {
         if (owner.startsWith("decaf/rt/") || owner.startsWith("jdk/internal/") ||
                 owner.startsWith("sun/misc/") || owner.startsWith("java/lang/instrument/") ||
                 owner.startsWith("java/lang/foreign/") || owner.startsWith("com/sun/tools/attach/") ||
-                owner.startsWith("java/lang/management/") || owner.startsWith("javax/management/") || owner.startsWith("javax/naming/") ||
+                owner.startsWith("javax/management/") || owner.startsWith("javax/naming/") ||
                 owner.startsWith("java/sql/DriverManager") || owner.startsWith("java/awt/Desktop") ||
                 owner.startsWith("java/awt/Robot")) {
             return Action.REFUSE;
+        }
+        if (owner.startsWith("java/lang/management/") || owner.startsWith("java/lang/ref/Cleaner")
+                || owner.startsWith("java/util/logging/") || owner.startsWith("java/util/prefs/")
+                || owner.startsWith("java/util/jar/JarFile") || owner.startsWith("java/util/zip/ZipFile")
+                || (owner.equals("java/util/zip/ZipOutputStream") ||
+                        owner.equals("java/util/jar/JarOutputStream")) && name.equals("putNextEntry")
+                || owner.equals("java/util/Formatter") && name.equals("<init>") &&
+                        (type.startsWith("(Ljava/lang/String;") || type.startsWith("(Ljava/io/File;")
+                                || type.startsWith("(Ljava/io/OutputStream;"))
+                || owner.equals("java/util/TimerTask") && !name.equals("<init>")
+                || owner.startsWith("java/time/Clock$")) {
+            return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
         }
         if (owner.startsWith("java/net/http/HttpClient$") || owner.startsWith("java/net/http/HttpResponse")
                 || owner.endsWith("Exception") && owner.startsWith("java/net/")) return Action.PASS;
@@ -217,8 +258,10 @@ final class Policy {
             return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
         }
         if (owner.startsWith("java/time/") && (name.equals("now") ||
-                owner.equals("java/time/Clock") && (name.startsWith("system") || name.startsWith("tick")) ||
-                owner.equals("java/time/ZoneId") && name.equals("systemDefault"))) return Action.COUNT;
+                owner.equals("java/time/Clock") && (name.startsWith("system") ||
+                        name.startsWith("tick") && !name.equals("tick")) ||
+                owner.equals("java/time/ZoneId") && name.equals("systemDefault") ||
+                owner.equals("java/time/InstantSource") && name.equals("system"))) return Action.COUNT;
         if (owner.equals("java/util/Arrays") && name.startsWith("parallel")) return Action.COUNT;
         if (owner.startsWith("java/util/stream/") && (name.equals("parallel") ||
                 name.equals("concat") && Set.of("java/util/stream/Stream", "java/util/stream/IntStream",
@@ -241,10 +284,35 @@ final class Policy {
         return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
     }
 
+    static boolean canGateMethods(String owner) {
+        return jdk(owner) && (!Audited.purePackage(owner) ||
+                owner.startsWith("java/lang/invoke/") || owner.startsWith("java/lang/reflect/") ||
+                owner.startsWith("java/lang/ref/Cleaner") || owner.startsWith("java/lang/management/") ||
+                owner.startsWith("java/lang/instrument/") || owner.startsWith("java/lang/foreign/") ||
+                owner.startsWith("java/lang/Thread") || owner.startsWith("java/lang/Process") ||
+                owner.startsWith("java/lang/Class") || owner.startsWith("java/lang/Module") ||
+                owner.startsWith("java/util/stream/") || owner.startsWith("java/util/concurrent/") ||
+                owner.startsWith("java/util/logging/") || owner.startsWith("java/util/prefs/") ||
+                owner.startsWith("java/util/zip/") || owner.startsWith("java/util/jar/") ||
+                owner.startsWith("java/util/random/") || owner.startsWith("java/time/") ||
+                Set.of("java/lang/Object", "java/lang/System", "java/lang/Runtime", "java/lang/IO",
+                        "java/lang/Boolean", "java/lang/Integer", "java/lang/Long", "java/lang/Math",
+                        "java/lang/StrictMath", "java/util/Arrays", "java/util/Collections",
+                        "java/util/Collection", "java/util/List", "java/util/Set", "java/util/Random",
+                        "java/util/Timer", "java/util/TimerTask", "java/util/Date", "java/util/Locale",
+                        "java/util/Calendar", "java/util/GregorianCalendar",
+                        "java/util/TimeZone", "java/util/UUID", "java/util/Formatter",
+                        "java/util/Properties", "java/util/SplittableRandom", "java/util/Scanner",
+                        "java/util/ServiceLoader", "java/util/ResourceBundle",
+                        "java/text/NumberFormat").contains(owner));
+    }
+
     static boolean jdk(String owner) {
         return owner.startsWith("java/") || owner.startsWith("javax/") || owner.startsWith("jdk/")
                 || owner.startsWith("sun/") || owner.startsWith("com/sun/")
-                || owner.startsWith("org/xml/sax/") || owner.startsWith("org/w3c/dom/");
+                || owner.startsWith("org/xml/sax/") || owner.startsWith("org/w3c/dom/")
+                || owner.startsWith("org/ietf/jgss/") || owner.startsWith("org/jcp/xml/dsig/")
+                || owner.startsWith("netscape/javascript/");
     }
 
     static boolean internal(String owner) {

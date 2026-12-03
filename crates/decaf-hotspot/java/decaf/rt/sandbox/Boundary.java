@@ -28,11 +28,14 @@ import java.util.concurrent.ThreadPoolExecutor;
 /** Links only rewritten sites. Ordinary mod invocations never enter this class. */
 public final class Boundary {
     private static final MethodHandle DISPATCH;
+    private static final MethodHandle EXACT_RECEIVER;
 
     static {
         try {
-            DISPATCH = MethodHandles.lookup().findVirtual(Site.class, "invoke",
-                    MethodType.methodType(Object.class, Object[].class));
+            var lookup = MethodHandles.lookup();
+            DISPATCH = lookup.findVirtual(Site.class, "invoke", MethodType.methodType(Object.class, Object[].class));
+            EXACT_RECEIVER = lookup.findStatic(Boundary.class, "sameReceiverClass",
+                    MethodType.methodType(boolean.class, Class.class, Object.class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -96,25 +99,74 @@ public final class Boundary {
                 default -> caller.findVirtual(type.parameterType(0), name, memberType);
             }).asFixedArity();
         }
-        Site site = new Site(caller, owner, name, desc, plan, kind == 1, original, type.returnType(),
-                type, memberType, kind == 0 ? declaring : null);
-        return new ConstantCallSite(DISPATCH.bindTo(site).asCollector(Object[].class, type.parameterCount()).asType(type));
+        Site site = new Site(caller, owner, name, desc, plan, kind, original, type, memberType);
+        return site.callSite;
     }
 
-    private record Site(MethodHandles.Lookup lookup, String owner, String name, String desc, Action plan,
-            boolean isStatic, MethodHandle original, Class<?> result, MethodType type,
-            MethodType memberType, Class<?> virtualOwner) {
-        Object invoke(Object[] args) throws Throwable {
-            if (!isStatic) Objects.requireNonNull(args[0]);
-            if (virtualOwner != null && args[0].getClass() != virtualOwner &&
-                    !Policy.jdk(internal(args[0].getClass())) && !Policy.internal(internal(args[0].getClass()))) {
-                Method method = selected(args[0].getClass(), name, desc);
-                if (method != null && !Policy.jdk(internal(method.getDeclaringClass()))
-                        && !Policy.internal(internal(method.getDeclaringClass()))) {
+    private static boolean sameReceiverClass(Class<?> expected, Object receiver) {
+        return receiver != null && receiver.getClass() == expected;
+    }
+
+    private static final class Site {
+        final MethodHandles.Lookup lookup;
+        final String owner, name, desc;
+        final Action plan;
+        final boolean isStatic, isVirtual;
+        final MethodHandle original;
+        final Class<?> result;
+        final MethodType type, memberType;
+        final CallSite callSite;
+        private final ClassValue<java.util.Optional<MethodHandle>> overrides = new ClassValue<>() {
+            @Override protected java.util.Optional<MethodHandle> computeValue(Class<?> receiver) {
+                if (Policy.jdk(internal(receiver)) || Policy.internal(internal(receiver))) {
+                    return java.util.Optional.empty();
+                }
+                Method method = selected(receiver, name, desc);
+                if (method == null || Policy.jdk(internal(method.getDeclaringClass())) ||
+                        Policy.internal(internal(method.getDeclaringClass()))) return java.util.Optional.empty();
+                try {
                     MethodHandle target = original != null ? original :
                             lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity();
-                    return target.invokeWithArguments(args);
+                    install(receiver, target);
+                    return java.util.Optional.of(target);
+                } catch (ReflectiveOperationException inaccessible) {
+                    return java.util.Optional.empty();
                 }
+            }
+        };
+        private int guards;
+
+        Site(MethodHandles.Lookup lookup, String owner, String name, String desc, Action plan,
+                int kind, MethodHandle original, MethodType type, MethodType memberType) {
+            this.lookup = lookup;
+            this.owner = owner;
+            this.name = name;
+            this.desc = desc;
+            this.plan = plan;
+            this.original = original;
+            this.type = type;
+            this.memberType = memberType;
+            isStatic = kind == 1;
+            isVirtual = kind == 0;
+            result = type.returnType();
+            MethodHandle fallback = DISPATCH.bindTo(this).asCollector(Object[].class, type.parameterCount()).asType(type);
+            callSite = isVirtual ? new java.lang.invoke.MutableCallSite(fallback) : new ConstantCallSite(fallback);
+        }
+
+        private synchronized void install(Class<?> receiver, MethodHandle target) {
+            if (guards == 4) return;
+            var site = (java.lang.invoke.MutableCallSite) callSite;
+            MethodHandle test = EXACT_RECEIVER.bindTo(receiver).asType(MethodType.methodType(boolean.class, type.parameterType(0)));
+            site.setTarget(MethodHandles.guardWithTest(test, target.asType(type), site.getTarget()));
+            java.lang.invoke.MutableCallSite.syncAll(new java.lang.invoke.MutableCallSite[] {site});
+            guards++;
+        }
+
+        Object invoke(Object[] args) throws Throwable {
+            if (!isStatic) Objects.requireNonNull(args[0]);
+            if (isVirtual) {
+                MethodHandle target = overrides.get(args[0].getClass()).orElse(null);
+                if (target != null) return target.invokeWithArguments(args);
             }
             return switch (plan) {
                 case COUNT -> counted(owner, name, desc, result);

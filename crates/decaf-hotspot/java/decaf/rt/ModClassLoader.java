@@ -2,7 +2,9 @@ package decaf.rt;
 
 import static java.lang.constant.ConstantDescs.*;
 
+import decaf.rt.sandbox.ClassInputs;
 import decaf.rt.sandbox.Rewrite;
+import decaf.rt.sandbox.RewriteCache;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -34,11 +36,13 @@ import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.ServiceLoader;
 
 /**
  * Loads one mod set's classes (the jar and its nested jars, extracted by Rust) on the real
@@ -63,7 +67,21 @@ public final class ModClassLoader extends URLClassLoader {
     /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
     private final Set<String> enumConstants = new HashSet<>();
     private final ShimFields fullFields;
-    private final Rewrite sandbox = new Rewrite(this);
+    private final ClassInputs inputs = new ClassInputs(this::getResource, this::findResource);
+    private final Rewrite sandbox = new Rewrite(inputs);
+    private final RewriteCache rewriteCache;
+    private final ClassLoader serviceResources = new ClassLoader(null) {
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            return ModClassLoader.this.loadClass(name, resolve);
+        }
+
+        @Override
+        public Enumeration<URL> getResources(String name) throws IOException {
+            return ModClassLoader.this.findResources(name);
+        }
+    };
+    public int cacheHits;
     public int transformed;
     public long transformNanos;
 
@@ -73,12 +91,13 @@ public final class ModClassLoader extends URLClassLoader {
 
     public ModClassLoader(String[] jars, String facts, ClassLoader parent) throws IOException {
         super(urls(jars), parent);
+        rewriteCache = new RewriteCache(inputs, Path.of(facts));
         try (var rows = Files.newBufferedReader(Path.of(facts))) {
             String first = rows.readLine();
             if (first != null && first.startsWith("# decaf-shims 1 ")) {
                 var index = ShimFields.index(parent, first.substring("# decaf-shims 1 ".length()));
                 shims = index.classes();
-                fullFields = new ShimFields(this, index);
+                fullFields = new ShimFields(this, inputs, index);
                 return;
             }
             fullFields = null;
@@ -115,6 +134,28 @@ public final class ModClassLoader extends URLClassLoader {
     }
 
     byte[] transform(byte[] bytes) {
+        if (!rewriteCache.enabled()) return rewriteClass(bytes);
+        String key = rewriteCache.key(bytes);
+        byte[] cached = rewriteCache.lookup(key, bytes);
+        if (cached != null) {
+            cacheHits++;
+            return cached;
+        }
+        Set<String> previous = inputs.begin();
+        Set<String> dependencies;
+        byte[] rewritten;
+        try {
+            rewritten = rewriteClass(bytes);
+        } finally {
+            dependencies = inputs.end(previous);
+        }
+        // Cache even a pass-through decision. Otherwise warm startup must classify
+        // all of the ordinary classes again.
+        rewriteCache.store(key, dependencies, bytes, rewritten);
+        return rewritten;
+    }
+
+    private byte[] rewriteClass(byte[] bytes) {
         ClassFile plain = ClassFile.of();
         ClassModel cm = plain.parse(bytes);
         sandbox.validate(cm);
@@ -128,7 +169,13 @@ public final class ModClassLoader extends URLClassLoader {
         ClassHierarchyResolver resolver = ClassHierarchyResolver.ofResourceParsing(this)
                 .orElse(ClassHierarchyResolver.defaultResolver())
                 .orElse(desc -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object));
-        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(type -> {
+            if (type.isClassOrInterface()) {
+                String descriptor = type.descriptorString();
+                inputs.depend(descriptor.substring(1, descriptor.length() - 1));
+            }
+            return resolver.getClassInfo(type);
+        }));
         Rewrite.Pass sandboxPass = sandbox.forClass(cm);
         return cf.transformClass(cm, new ClassTransform() {
             @Override
@@ -178,6 +225,10 @@ public final class ModClassLoader extends URLClassLoader {
 
     public boolean isShim(String name) {
         return shims.containsKey(name);
+    }
+
+    public <T> ServiceLoader<T> localServices(Class<T> service) {
+        return ServiceLoader.load(service, serviceResources);
     }
 
     boolean rewritesField(FieldInstruction fi) {

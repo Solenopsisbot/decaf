@@ -143,7 +143,7 @@ fn register(env: &mut JNIEnv) -> Result<(), String> {
         ),
         n(
             "refuseConstructor",
-            "(ILjava/lang/String;)Ljava/lang/RuntimeException;",
+            "(ILjava/lang/String;)Ldecaf/rt/Refused;",
             bridge::refuse_constructor as *mut c_void,
         ),
         n("nop", "()V", bridge::nop as *mut c_void),
