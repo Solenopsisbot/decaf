@@ -61,12 +61,14 @@ The fixture's `EnvType` has an initializer that calls a native. Reading its cons
 A host model stores Java objects across calls: event listeners, consumers, deferred work, attachment serializers and IMC suppliers. Java holds them weakly in the identity table, so the bridge must pin them.
 
 ```rust
-state.retain_for_model(env, handle)?;   // a JNI global root and one StdHost::retain hold
-state.release_for_model(handle);       // drops both; the object lives on as an ordinary handle
-state.pinned_object(handle);           // the Java object, for model code that fires it
+state.retain_for_model(env, handle)?;      // a JNI global root and one StdHost::retain hold
+state.release_for_model(handle);          // drops both; the object lives on as an ordinary handle
+state.pinned_object(handle);              // the Java object, for model code that fires it
+state.pinned_object_for(&value);          // the same, found by the value a model stored
+state.adopted_value(handle);              // the value a Java object was adopted onto
 ```
 
-This is the embedder half of H4's `HostContext::retain` / `release` pair. A route whose model keeps an argument pins it: NeoForge bus `addListener`, `register` and `enqueueWork`, Fabric API `register` calls, `InterModComms#send` suppliers and attachment serializers. `unregister` releases its target. The report says how many objects are pinned (`model_pins`).
+This is the embedder half of H4's `HostContext::retain` / `release` pair. A route whose model keeps an argument pins it: NeoForge bus `addListener` and `register`, work queued on a lifecycle event (`enqueueWork`), a `DeferredRegister` entry's supplier, Fabric API `register` calls, attachment serializers and `InterModComms#send` suppliers. `InterModComms#sendTo` keeps its supplier only when the host accepted the message, and bus `unregister` releases its target. The report says how many objects are pinned (`model_pins`).
 
 A handle is pinned by its origin, not by its shape: the slab records whether Rust minted the handle's value for a Java object. A lambda crosses as a callback token and a listener as any Java object. Pinning by shape pinned none of Collective's 58 crossed lambdas.
 
@@ -78,7 +80,7 @@ The mod loader rewrites an instruction whose symbolic owner is not the class tha
 
 At link time the bootstrap resolves the alias route once (`Bridge.declaredRoute`, then `Bridge.alias`) and bakes it into the call site. Per call the adapter parks the alias in a thread-local slot for the few instructions between itself and the stub. The stub is unchanged: it still asks `SymbolicCall.route` for its route by its declaration's ID, so the executed shim code and its route IDs are the generated ones, and H3's count-key fixture keeps its meaning.
 
-H3's count-key fixture (`tools/shimgen/test.py`) does not run on `hotspot` at the moment, with or without this branch. H6's rewrite guards the fixture's own reflective calls on its generated shims (`getAnnotation`, `getDeclaredField("STABLE").getLong(null)`) and denies them, which reaches `Bridge.refuse` from a recording transport that has no such method. On untouched `origin/hotspot` the recording run fails with `NoSuchMethodError: 'decaf.rt.Refused decaf.rt.Bridge.refuse(java.lang.String)'`. The bridge's own fixture covers the adapter's count key against the real bridge: a static inherited call is counted once under its symbolic owner and not under the declaration's.
+H3's count-key fixture (`crates/decaf-hotspot/tools/shimgen/test.py`) fails on `hotspot` at the moment, with or without this branch. It fails in its own recording phase, before it reaches any bridge. H6's rewrite guards the fixture's own reflective calls on its generated shims (`getAnnotation`, `getDeclaredField("STABLE").getLong(null)`) and denies them, which reaches `Bridge.refuse` from a recording transport that has no such method. On untouched `origin/hotspot` the recording run fails with `NoSuchMethodError: 'decaf.rt.Refused decaf.rt.Bridge.refuse(java.lang.String)'`. The bridge's own fixture covers the adapter's count key against the real bridge: a static inherited call is counted once under its symbolic owner and not under the declaration's.
 
 The parking window is exact:
 
@@ -93,7 +95,7 @@ The declaration is looked up on the call site's receiver type, as the JVM select
 
 ## Upcalls
 
-A native decodes and encodes reference values by calling back into Java. On HotSpot an upcall costs 1,057–1,112 ns when its class and method are looked up by name on every call, and 110–115 ns through a class and method ID found once. The session caches the IDs of the hot upcalls: `Bridge.describe`, `Bridge.metadata`, `Bridge.object`, `Bridge.adopt` and the boxes' `valueOf`. They belong to the runtime's classes and the JDK's, which are never unloaded.
+A native decodes and encodes reference values by calling back into Java. On HotSpot an upcall costs about 1.25–1.33 µs when its class and method are looked up by name on every call, and 109–122 ns through a class and method ID found once. The session caches the IDs of the hot upcalls: `Bridge.describe`, `Bridge.metadata`, `Bridge.object`, `Bridge.adopt` and the boxes' `valueOf`. They belong to the runtime's classes and the JDK's, which are never unloaded.
 
 `Bridge.describe(Object)` answers one upcall where the bridge used to make three JNI steps and eight instance checks: a linked handle's ID, a box's class, or a request to mint a value.
 
@@ -159,6 +161,23 @@ One path still builds a runtime per call. To classify a jar's `@EventBusSubscrib
 
 What this does not yet fix: field writes have no model route, since the route table does not say which direction a field access takes. `putstatic` and `putfield` on a shim still refuse, counted, in Java.
 
+## H5b: the NeoForge loader
+
+`loader::neoforge::run` is the whole of `decaf-hotspot run --kind neoforge[-client]`. It opens one bridge session for the load (`bridge::scope`, then `bridge::install`) and hands the bridge the jar with `State::set_neoforge_jar`. From then on the bridge does four things for that run that it does not do for a Fabric run.
+
+- **Listeners.** A call to `IEventBus#register`, `addListener` or `unregister` goes through the jar's own listener validator, which reads the jar's `@SubscribeEvent` annotations and callback signatures. The validator runs against the host's stored state, so the session stores first.
+- **Objects allocated from a shim class.** `new ModConfigSpec$Builder()` makes a real JVM object. It has no interpreter body, but its state lives in the model session, which answers for it. In a NeoForge run a call on any such object goes to the session when the session has a route for the member; otherwise it goes to the host as before, and is counted there if the host has no model. In any run the config builders (`ModConfigSpec` and its inner classes, `ModContainer#registerConfig`) go to the session: the interpreter's own Fabric census answers a builder's calls through its model without counting one.
+- **IMC reads.** `InterModComms#getMessages(key, predicate)` answers a stream of the host's queue, filtered by a predicate that is the mod's own Java code. The native counts the call, takes a snapshot of the queue and hands the rest back unfinished. The predicate then runs with the state released, since it may call into the bridge, and the messages it accepts are encoded and streamed. `getMessages(key)` reads the whole queue the same way. With a null predicate Decaf counts the call and leaves the queue in place; the mod receives an empty stream rather than the counted `null`.
+- **Callbacks that outlive their call.** The loader runs a supplier when the attachment stage binds a holder (`Lifecycle.attachmentType`), a deferred task when its stage comes (`Lifecycle.runWork`), and a registered listener when its event is posted. Each is found through `pinned_object_for`, so every one of those callbacks must have been pinned when it was registered, which is what the retention rule above is for. The value a supplier answers is adopted back with `Bridge.adopt` and `adopted_value`.
+
+Nothing in the loader holds the state while mod code runs. `bridge::with` is used only between calls.
+
+With `--facts-json` the loader prints the census that H8's parity harness compares, in the schema the Fabric driver already prints. It records each phase as that phase ends: what failed in it, and the host's registrations and listeners at that moment. The phases are named as the interpreter's NeoForge census names them, `entrypoints`, `inject_event_subscribers` and `lifecycle.<stage>` for each lifecycle stage. The two phases this loader does not run, the mixin bootstrap and the content defaults, are listed as missing. The verdict, the counted calls and the final registrations are built by the same code as the Fabric report. Before this the loader ignored `--facts-json`, and the harness stopped on the first NeoForge jar that loaded.
+
+The harness's self-test compared the interpreter's legacy output with a line recorded before the interpreter's probe began to report `registrations` in every outcome. The recorded line now carries that field too.
+
+H5b's fixture (`tests/neoforge.rs`) runs the same jar on both runtimes and checks that the lifecycle steps they share record the same six registrations in the same order, and that HotSpot alone takes two steps more: the constructor sees the real `Dist.DEDICATED_SERVER`, and an attachment's supplier runs. It also checks that a sandbox refusal the mod catches still fails its stage. One assertion in it was changed for this bridge. It used to require a Fabric run to count `ModConfigSpec$Builder#comment` as an unknown call, which was the old bridge's limit. The interpreter's census does not count that call, and neither does this bridge, so the test now requires both runtimes to answer it.
+
 ## Lifetime and counting
 
 A weak identity table holds Java wrappers. A reference-queue daemon releases the Rust slab slot when HotSpot collects a wrapper. Slot reuse increments the ID's upper 32-bit generation, so an old handle cannot name the replacement. A same-thread callback into an already active bridge call raises a counted refusal.
@@ -177,15 +196,15 @@ Agentbox standard-4, release, Temurin 25. The crossing benchmark is pinned to on
 
 | Warm operation | JNI, ns | FFM downcall, ns |
 |---|---:|---:|
-| Empty native | 7.7 | 10.5 |
-| `BlockPos.getX` | 189.0 | 196.7 |
-| `Registry.containsKey` | 209.5 | 203.8 |
-| Forge `IEventBus.post` | 186.2 | 176.9 |
-| `List.size` on a host singleton list | 205.7 | 205.2 |
+| Empty native | 8.1 | 10.8 |
+| `BlockPos.getX` | 194.3 | 190.0 |
+| `Registry.containsKey` | 214.4 | 205.8 |
+| Forge `IEventBus.post` | 188.4 | 178.0 |
+| `List.size` on a host singleton list | 199.6 | 193.1 |
 
-The target is under 200 ns. `BlockPos.getX` and Forge `IEventBus.post` meet it on this run; `Registry.containsKey` and `List.size` are 5–6 ns over. Run to run the four move by about ±15 ns on this worker, even pinned to one CPU.
+Each figure is the median of three processes. The target is under 200 ns. `BlockPos.getX` and Forge `IEventBus.post` meet it in all three processes, with medians of 191–200 ns and 183–190 ns. `List.size` meets it in two (198–210 ns). `Registry.containsKey` does not (202–223 ns). Run to run the four move by about ±15 ns on this worker, even pinned to one CPU, and the worker is shared: its load average was between 1.3 and 3.5 during these runs.
 
-The crossing itself is 7.7 ns. The rest splits in two. The bridge's own share is about 55 ns: the session lock (about 5 ns), the thread's admission, the route lookup and the answer's conversion. The other part is the host model: measured alone in Rust, without JNI or the bridge, the four calls take 118, 157, 147 and 118 ns. Skipping the host's recording of each call changed those by less than 5 ns, so the cost is the model's own string-keyed dispatch. `Registry.containsKey` misses the target for that reason.
+The crossing itself is 8.1 ns. The rest splits in two. The bridge's own share is about 55 ns: the session lock (about 5 ns), the thread's admission, the route lookup and the answer's conversion. The other part is the host model: measured alone in Rust, without JNI or the bridge, the four calls take 118, 157, 147 and 118 ns. Skipping the host's recording of each call changed those by less than 5 ns, so the cost is the model's own string-keyed dispatch. `Registry.containsKey` misses the target for that reason.
 
 FFM was measured as an alternative transport and is not faster here. JNI remains the transport. A critical FFM downcall cannot be used for a call that takes the session lock, since HotSpot requires a critical function to return almost immediately.
 
@@ -195,26 +214,26 @@ One answered route three ways: a call with a cached handle, a lane stub called d
 
 | Warm operation | ns |
 |---|---:|
-| Direct call with a cached handle | 195.7 |
-| Lane stub called directly | 207.5 |
-| Same stub through the linked adapter | 217.1 |
-| Same stub through the legacy adapter | 3,582.9 |
+| Direct call with a cached handle | 185.7 |
+| Lane stub called directly | 193.7 |
+| Same stub through the linked adapter | 211.0 |
+| Same stub through the legacy adapter | 3,501.1 |
 
 ### Upcalls
 
 | One native-to-Java upcall | ns |
 |---|---:|
-| `Bridge.describe`, class and method looked up by name | 1,241.3 |
-| `Bridge.describe`, class and method ID found once | 120.9 |
+| `Bridge.describe`, class and method looked up by name | 1,288.3 |
+| `Bridge.describe`, class and method ID found once | 109.3 |
 
 ### Collective's `onWorldTick`
 
 H3's pinned shims (`70d9b323f`), which are the boxed stub ABI. One answered `ServerLevel.getGameTime` per firing.
 
-| Fired from | ns per firing |
+| Fired from | ns per firing, six processes |
 |---|---:|
-| Java | 796–859, median 845 |
-| Rust | 972–991, median 986 |
+| Java | 784–954, median 885 |
+| Rust | 963–1,023, median 986 |
 
 The target is under 1 µs, and the tick meets it. It was 10.4–11.7 µs on these shims before the three fixes below, and 1.53 µs on the lane-stub artifacts before this branch's work.
 
@@ -222,19 +241,19 @@ The target is under 1 µs, and the tick meets it. It was 10.4–11.7 µs on thes
 - The listener's call is an inherited call. Its site now links to the adapter that resolves the alias once; the legacy adapter cost about 3.5 µs per call.
 - The host answered the level's clock in about 850 ns through its general dispatch. It now answers from the event facade in about 233 ns.
 
-Each process made exactly one answered host call per firing. The slowest of each process's seven rounds was 3.4 µs per firing in two of the three processes.
+Each process made exactly one answered host call per firing, and no unknown call. The fastest round of each process took 780–843 ns. The slowest took 3.3–3.7 µs in four of the six processes.
 
-A tick boundary after every firing, `bridge::collection_point()`, brought the Rust-fired figure to 1,825, 2,415 and 1,881 ns. The boundary itself costs about 0.9 µs. It publishes the model session's state and lets the interpreter collect, and it is where uncertainty inherited from the identity epoch drops.
+A tick boundary after every firing, `bridge::collection_point()`, brought the Rust-fired figure to 1,875–2,532 ns, with a median of 1,966 ns. The boundary itself costs about 0.9 µs. It publishes the model session's state and lets the interpreter collect, and it is where uncertainty inherited from the identity epoch drops.
 
 ### Where the time goes
 
 | What | ns |
 |---|---:|
-| The JNI crossing alone (`Bridge.nop`) | 7.7 |
+| The JNI crossing alone (`Bridge.nop`) | 8.1 |
 | The host model, `BlockPos.getX`, measured alone in Rust | 118 |
 | The host model, `Registry.containsKey`, measured alone in Rust | 157 |
-| A native-to-Java upcall, class and method looked up by name | 1,241.3 |
-| A native-to-Java upcall through a cached method ID | 120.9 |
+| A native-to-Java upcall, class and method looked up by name | 1,288.3 |
+| A native-to-Java upcall through a cached method ID | 109.3 |
 
 Three cuts were tried on the bridge's own share and measured against the previous binary, interleaved on one pinned CPU: reading the route by borrow instead of an `Arc` clone, a spin-then-yield session lock, and hashing the host's method log only when a call is not a repeat of the previous one. Together they moved the four calls by at most 10 ns, inside run-to-run noise. They are kept because each is correct and none is slower.
 
@@ -294,17 +313,32 @@ The shared interpreter changes this bridge relies on are in `host_ref.rs`, `host
 
 ## Parity with the interpreter
 
-H8's harness, `tools/hotspot_parity.py`, runs 70 corpus jars on both runtimes and compares them. Each column is one run on agentbox standard-4.
+H8's harness, `tools/hotspot_parity.py`, runs 70 corpus jars on both runtimes and compares them. Each figure is one run on agentbox standard-4. Since H5b merged, the 30 NeoForge jars are loaded by the NeoForge loader and compared with the interpreter's NeoForge census. Before that they were loaded as Fabric mods, which is not a like-for-like comparison, so the groups are given separately.
 
-| Grade | `hotspot` base `59adfeb24` | This branch |
+| Group | Jars | MATCH | UNVERIFIED | WORSE | NOT_REACHED | DIVERGENT | Census bug |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Fabric | 40 | 15 | 4 | 10 | 5 | 5 | 1 |
+| NeoForge | 20 | 7 | 3 | 2 | 5 | 2 | 1 |
+| NeoForge libraries ("oracle") | 10 | 0 | 1 | 1 | 2 | 6 | 0 |
+| All | 70 | 22 | 8 | 13 | 12 | 13 | 2 |
+
+No jar failed as a process. `HOTSPOT_UNVERIFIED` means HotSpot got further than the interpreter or records counts the interpreter does not; `HOTSPOT_WORSE` means the interpreter got further.
+
+H8's published scoreboard ([parity.md](parity.md)) is the comparison point. It ran the same 70 jars three times per runtime on base `59adfeb24`:
+
+| Grade | Base `59adfeb24` | This branch |
 |---|---:|---:|
-| MATCH | 22 | 24 |
-| HOTSPOT_UNVERIFIED | 9 | 9 |
-| HOTSPOT_WORSE | 10 | 12 |
-| NOT_REACHED | 14 | 13 |
-| DIVERGENT | 13 | 10 |
+| MATCH | 22 | 22 |
+| HOTSPOT_UNVERIFIED | 9 | 8 |
+| HOTSPOT_WORSE | 10 | 13 |
+| NOT_REACHED | 14 | 12 |
+| DIVERGENT | 13 | 13 |
 | INTERPRETER_CENSUS_BUG | 2 | 2 |
 | PROCESS_FAILURE | 0 | 0 |
+
+Against that base the same number of jars match, 22, but not the same jars. Six came to match. On Fabric they are CrashAssistant, locator-heads, servux and takeitout. On NeoForge they are ImmediatelyFast, whose subscriber phase HotSpot now reports, and fancymenu, whose object listeners now register. Six stopped matching, and five of them for reasons outside this bridge. HotSpot's Fabric loader finds no entrypoint for combat-hitbox or midnightlib (H5a). The sandbox counts a file write in sound-physics-remastered (H6). The NeoForge loader now runs the constructors of the libraries GlitchCore and Balm, so each runtime refuses them at a different point (H5b). The sixth is this bridge's rule on counted placeholders, described below: shogi on Fabric ran hollow with the base bridge and is refused now.
+
+The Fabric group is the same, jar for jar, as on the board taken before H5b merged, so the NeoForge port changed none of its grades.
 
 The three jars this work was aimed at:
 
@@ -312,20 +346,24 @@ The three jars this work was aimed at:
 |---|---|---|
 | Runes 1.3.2 | Stopped on an "ambiguous" `Identifier` after 3 of 17 registrations | All 17 registrations, in the interpreter's order. Its BundleAPI entrypoint still stops at a counted placeholder (below) |
 | Collective 8.88 | Stopped on an "ambiguous" `Path` | `ran-hollow` on both. The same eight event kinds the interpreter has after the Fabric stages. The interpreter census also injects the jar's NeoForge subscribers, which HotSpot's driver does not run, and the harness grades that a census bug |
-| Nature's Compass 3.3.1 | Stopped on the opaque `PermissionTypes.BOOLEAN` | `ran-hollow` on both. The same three listeners. Every count HotSpot makes is the interpreter's |
+| Nature's Compass 3.3.1 | Stopped on the opaque `PermissionTypes.BOOLEAN` | `ran-hollow` on both, as a NeoForge load. The same three listeners. Every count HotSpot makes is the interpreter's |
 
-The named blockers are gone. `Path#getFileSystem` no longer crosses, since a `Path` is the JDK's own object: 11 jars stopped there. `FabricLoader#getModContainer` crosses as `Optional`: two jars. `FMLEnvironment#getDist` crosses as the enum constant: 16 jars. `IEventBus#register(Object)` recognises a mod object: fancymenu's six subscriptions register, and the jar matches. `Component#translatable(String, Object[])` imports its array, and JEI reaches the interpreter's own stop.
+The named blockers are gone. `Path#getFileSystem` no longer crosses, since a `Path` is the JDK's own object: 11 jars stopped there. `FabricLoader#getModContainer` crosses as `Optional`: two jars. `FMLEnvironment#getDist` crosses as the enum constant: 16 jars. `IEventBus#register(Object)` recognises a mod object: fancymenu's NeoForge jar registers its subscriptions and matches. `Component#translatable(String, Object[])` imports its array.
 
 What still stops a jar on the bridge's side, and why:
 
-- **A counted answer that is a modelled placeholder** is refused, not handed to the mod, where the interpreter goes on with it. Five jars: Runes (`ContainerComponentManipulators#ALL_MANIPULATORS`, an empty map), armor-stand-poses (`ComponentSerialization#CODEC`), BedrockSkins, Jade and shogi (`ByteBufCodecs` factories). Each is an opaque codec or an empty collection. The interpreter answers null checks and identity for such a value through its models; on HotSpot a real object would answer them itself. The alternative is to cross them as objects whose every method call goes back to the host. That is not built.
-- **An object the interpreter's model allocated from a library class** has no carrier. Curios' `ModConfigSpec$Builder#configure` answers an `ImmutablePair`.
+- **A counted answer that is a modelled placeholder** is refused, not handed to the mod, where the interpreter goes on with it. Nine jars: Runes (`ContainerComponentManipulators#ALL_MANIPULATORS`, an empty map), armor-stand-poses, lithostitched and Bookshelf (a `Codec` constant), and BedrockSkins, Jade and shogi, each as a Fabric and as a NeoForge load (`ByteBufCodecs` factories). Each is an opaque codec or an empty collection. The interpreter answers null checks and identity for such a value through its models; on HotSpot a real object would answer them itself.
 
-The rest of the board is other workstreams', and is listed here so nobody has to rediscover it:
+  The base bridge handed such a value to the mod as an object of its shim class, with no state of its own, and the mod went on. Refusing it costs grades against the base board. On Fabric, BedrockSkins, armor-stand-poses and shogi ran hollow on HotSpot and matched the interpreter's verdict; Runes and Jade also went further than they do now. All five are refused earlier on this bridge. The alternative is to cross a placeholder as that object and let its methods answer as an object the host never made. This bridge does not.
+- **An object the interpreter's model made has no class on the JVM to carry it.** Two shapes, two jars. Curios' `ModConfigSpec$Builder#configure` answers an `ImmutablePair`, which the config model allocates from a library class. Jade's `enqueueWork` answers a handle for the queued work, which the mod is to receive as a `CompletableFuture`. Both refuse, counted.
 
-- Nine Fabric jars stop with "no entrypoint" and three with an opaque refusal: H5a's dependency resolution, where the interpreter census runs the jar on its own.
-- Eight jars stop on a class that is missing: seven name another mod's class, and shogi names one of its own.
-- The rest are the subscriber injection HotSpot does not run yet (H5b), counts that differ because the real JDK answers calls the interpreter counts (H6), and one mixin accessor (H7).
+The rest of the board belongs to other workstreams, and is listed here so nobody has to rediscover it:
+
+- Nine Fabric jars stop with "no entrypoint": H5a's dependency resolution, where the interpreter census runs the jar on its own.
+- Five NeoForge loads stop first on a library class that is missing: moreculling, Biomes O' Plenty, Visual Workbench and Waystones name one, and Collective 8.8.2 names a Forge class, which the harness grades a census bug.
+- Seven jars record H6's sandbox refusing a file write or open, on HotSpot only, since the interpreter has no sandbox: clientsort, PatPat, e4mc, sound-physics-remastered and Xaero's two.
+- The NeoForge libraries fail in their own constructors or in a dependency's: Balm and PuzzlesLib on a null `Registry`, GlitchCore, TerraBlender and e4mc in an initializer. This is the loader surface H5b is building.
+- The rest are the subscriber injection HotSpot does not run, and counts that differ because the real JDK answers calls the interpreter counts.
 
 ## Earlier measurements
 
