@@ -31300,10 +31300,17 @@ impl<H: Host> Runtime<'_, H> {
         stack: &mut Vec<Value>,
     ) -> Result<bool, NativeError> {
         let opaque_argument = args.iter().any(is_unknown_value);
-        if !opaque_argument && !unknown_observation::observes(r) {
+        if !opaque_argument
+            && (!unknown_observation::observes(r) || !self.host.has_unknown_values())
+        {
             return Ok(false);
         }
-        if self.jvm_selected_jar_body(r, opcode, receiver)?.is_some()
+        // Resolution errors belong to the invocation's normal Java catch
+        // path. This preliminary check must not throw them outside it.
+        let Ok(selected_jar_body) = self.jvm_selected_jar_body(r, opcode, receiver) else {
+            return Ok(false);
+        };
+        if selected_jar_body.is_some()
             || self
                 .dispatch_owner(r, opcode, receiver)
                 .is_some_and(|(owner, jar)| {
