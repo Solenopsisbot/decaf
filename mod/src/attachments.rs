@@ -497,7 +497,16 @@ mod tests {
                 &budget,
             )
             .unwrap();
-            assert!(jar.register_attachment_types(&mut host, &budget).is_empty());
+            // Since #705 the counted `serialize` of the fixture's unmodelled serializer answers
+            // an opaque builder, so `demo:opaque`'s supplier refuses at registration, by name
+            // (the runtime's own `Fixture::registered` in neoforge_attachments_tests.rs expects
+            // the same single problem).
+            assert_eq!(
+                jar.register_attachment_types(&mut host, &budget),
+                vec![
+                    "demo:opaque: unknown value from counted host call net/neoforged/neoforge/attachment/AttachmentType$Builder#serialize(Lcom/mojang/serialization/MapCodec;)Lnet/neoforged/neoforge/attachment/AttachmentType$Builder; was used"
+                ]
+            );
             Self {
                 jar,
                 host,
@@ -669,8 +678,23 @@ mod tests {
     #[test]
     fn an_unmodelled_serializer_is_refused_and_the_store_never_holds_it() {
         let mut run = Run::new();
-        let answer = run.batch(Lifecycle::None, |run| run.call("get", OPAQUE).unwrap());
-        assert_eq!(answer, Value::Ref(None));
+        // `demo:opaque` refused at registration (`Run::new`), so its `DeferredHolder` is never
+        // bound, and the jar's `get` reads it as NeoForge's own unbound holder does.
+        let answer = run.batch(Lifecycle::None, |run| run.call("get", OPAQUE));
+        match answer {
+            Err(NativeError::UncaughtException {
+                class,
+                message: Some(message),
+                ..
+            }) => {
+                assert_eq!(class, "java/lang/NullPointerException");
+                assert_eq!(
+                    message,
+                    "Trying to access unbound value: ResourceKey[neoforge:attachment_types / demo:opaque]"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(run.saved("opaque"), None);
         assert!(run.store.to_nbt().is_empty());
     }
