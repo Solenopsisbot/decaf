@@ -62152,6 +62152,7 @@ mandatory = true
             check_shape_probes: false,
             heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         assert!(runtime.class_is_instance("demo/Leaf", "java/lang/Object"));
         assert!(!runtime.class_is_instance("java/lang/Object", "demo/Leaf"));
