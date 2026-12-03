@@ -9,12 +9,12 @@
 //! The text is exactly what the decoder produced, so reading a pool entry
 //! answers what it did before. Interning only changes who owns the bytes.
 
-use crate::fx_hash::FxHashSet;
+use crate::interner::Interner;
 use std::borrow::Borrow;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// One constant pool's UTF-8 text: a thin, shared, immutable string.
 ///
@@ -95,53 +95,13 @@ impl PartialEq<String> for PoolText {
 }
 
 /// The process-wide table [`intern`] shares text through.
-struct Interner {
-    set: FxHashSet<PoolText>,
-    /// Table size at which the next [`Interner::sweep`] runs.
-    sweep_at: usize,
-}
-
-/// Smallest table size worth sweeping: below it a sweep costs more than the
-/// entries it could free.
-const MIN_SWEEP: usize = 1 << 16;
-
-impl Interner {
-    /// Drop entries only the table still holds, once the table has doubled
-    /// since the last sweep. Classes that were dropped (a jar the loader
-    /// refused, a test's runtime) then release their text; the amortised cost
-    /// stays constant per interned string.
-    fn sweep(&mut self) {
-        if self.set.len() < self.sweep_at {
-            return;
-        }
-        self.set.retain(|text| Arc::strong_count(&text.0) > 1);
-        self.set.shrink_to_fit();
-        self.sweep_at = (self.set.len() * 2).max(MIN_SWEEP);
-    }
-}
-
-static INTERNER: Mutex<Option<Interner>> = Mutex::new(None);
+static TEXT: Interner<String> = Interner::new();
 
 /// `text` as shared [`PoolText`]: the copy already interned when one is live,
 /// otherwise `text` itself, which later pools then share.
-pub(crate) fn intern(text: String) -> PoolText {
-    // A panic while the lock was held cannot leave the set inconsistent
-    // (every operation on it is a single insert or retain), so a poisoned
-    // lock is still usable.
-    let mut guard = INTERNER.lock().unwrap_or_else(|poison| poison.into_inner());
-    let interner = guard.get_or_insert_with(|| Interner {
-        set: FxHashSet::default(),
-        sweep_at: MIN_SWEEP,
-    });
-    if let Some(existing) = interner.set.get(text.as_str()) {
-        return existing.clone();
-    }
-    interner.sweep();
-    let mut text = text;
+pub(crate) fn intern(mut text: String) -> PoolText {
     text.shrink_to_fit();
-    let fresh = PoolText::from(text);
-    interner.set.insert(fresh.clone());
-    fresh
+    PoolText(TEXT.intern(text))
 }
 
 #[cfg(test)]

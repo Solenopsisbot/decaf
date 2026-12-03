@@ -161,7 +161,7 @@ pub(crate) struct InterfaceWeaveSummary {
     pub(crate) accounted_mixins: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct StaticShadowField {
     /// `@Mutable`: Mixin strips `ACC_FINAL` from the target field when it merges this shadow.
     is_mutable: bool,
@@ -285,7 +285,13 @@ struct ActiveInterfaceMixin {
 }
 
 /// Runtime metadata for any `@Mixin` class (active or inactive, interface-injecting or not).
-#[derive(Debug, Clone)]
+///
+/// Every root's runtime index holds one per Mixin class across the primary jar
+/// and all linked jars, so a pack of N roots would hold N copies of each
+/// linked class's metadata. The index stores it interned ([`MIXIN_META`]):
+/// equal metadata is one shared allocation. Each root still computes its own
+/// value exactly as before; only equal results are shared.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MixinClassMeta {
     targets: Vec<String>,
     active_interface_targets: BTreeSet<String>,
@@ -309,9 +315,12 @@ pub(crate) struct RuntimeMixinIndex {
     by_target: BTreeMap<String, Vec<String>>,
     /// Host-modelled target internal name → active interface-injection mixins targeting it.
     interface_by_target: BTreeMap<String, Vec<ActiveInterfaceMixin>>,
-    /// Mixin internal name → member classification metadata.
-    meta: BTreeMap<String, MixinClassMeta>,
+    /// Mixin internal name → member classification metadata (interned).
+    meta: BTreeMap<String, std::sync::Arc<MixinClassMeta>>,
 }
+
+/// The table [`RuntimeMixinIndex::meta`] values are interned through.
+static MIXIN_META: crate::interner::Interner<MixinClassMeta> = crate::interner::Interner::new();
 
 /// Non-private, non-static methods declared by `java/lang/Object`.
 const JAVA_OBJECT_METHODS: &[(&str, &str)] = &[
@@ -3271,7 +3280,7 @@ impl RuntimeMixinIndex {
         }
         self.meta.insert(
             details.mixin,
-            MixinClassMeta {
+            MIXIN_META.intern(MixinClassMeta {
                 targets: details.targets,
                 active_interface_targets,
                 added_instance_fields: details.added_instance_fields,
@@ -3282,7 +3291,7 @@ impl RuntimeMixinIndex {
                 extends_game_class: details.extends_game_class,
                 declared_chain_fields: details.declared_chain_fields,
                 invalid: details.invalid,
-            },
+            }),
         );
     }
 }
