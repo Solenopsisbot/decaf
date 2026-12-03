@@ -114,6 +114,31 @@ pub struct ImcHandle {
 }
 
 impl ImcHandle {
+    /// Snapshot the queue before evaluating user predicates, which can themselves send messages.
+    pub fn pending(&self, receiver: &str) -> Vec<(usize, Option<String>)> {
+        let state = lock(&self.bus);
+        state
+            .queues
+            .get(receiver)
+            .into_iter()
+            .flatten()
+            .map(|&id| (id, state.messages[id].method.clone()))
+            .collect()
+    }
+
+    /// Finish an eager read after every predicate has run, retaining the messages that missed.
+    pub fn take_messages(&self, receiver: &str, taken: &[usize]) -> Vec<Value> {
+        let mut state = lock(&self.bus);
+        if let Some(queue) = state.queues.get_mut(receiver) {
+            queue.retain(|id| !taken.contains(id));
+        }
+        taken
+            .iter()
+            .copied()
+            .map(crate::runtime::host_events::imc_message)
+            .collect()
+    }
+
     pub(crate) fn root_texts_owned(&self, out: &mut Vec<String>) {
         let state = lock(&self.bus);
         for message in &state.messages {
@@ -174,7 +199,7 @@ impl ImcBus {
 
 /// Sets the container FML's `ModLoadingContext` holds while a construction, a post or a deferred
 /// task runs; answers the one it replaces.
-pub(crate) fn set_active<H: Host + ?Sized>(host: &mut H, id: Option<&str>) -> Option<String> {
+pub fn set_active<H: Host + ?Sized>(host: &mut H, id: Option<&str>) -> Option<String> {
     host.neoforge_imc()?;
     ACTIVE_CONTAINER
         .with(|active| std::mem::replace(&mut *active.borrow_mut(), id.map(str::to_owned)))
@@ -346,7 +371,7 @@ impl<H: Host> Runtime<'_, H> {
         let Some((imc, unknown)) = self.host.neoforge_imc() else {
             return Ok(Value::Ref(None));
         };
-        let bus = Arc::clone(&imc.bus);
+        let imc = imc.clone();
         if predicate == Some(&Value::Ref(None)) {
             count(
                 unknown,
@@ -355,19 +380,8 @@ impl<H: Host> Runtime<'_, H> {
             );
             return Ok(self.new_stream(class, method, Vec::new()));
         }
-        // A copy of the queue: the predicate is jar code, and may send.
-        let queued: Vec<(usize, Option<String>)> = {
-            let state = lock(&bus);
-            let Some(queue) = state.queues.get(&receiver) else {
-                return Ok(self.new_stream(class, method, Vec::new()));
-            };
-            queue
-                .iter()
-                .map(|&id| (id, state.messages[id].method.clone()))
-                .collect()
-        };
         let mut taken = Vec::new();
-        for (id, name) in queued {
+        for (id, name) in imc.pending(&receiver) {
             if let Some(predicate) = predicate {
                 let name = Value::Ref(name);
                 let result = match self.invoke_callback(predicate, std::slice::from_ref(&name))? {
@@ -388,15 +402,7 @@ impl<H: Host> Runtime<'_, H> {
             }
             taken.push(id);
         }
-        let mut state = lock(&bus);
-        if let Some(queue) = state.queues.get_mut(&receiver) {
-            queue.retain(|id| !taken.contains(id));
-        }
-        drop(state);
-        let values = taken
-            .into_iter()
-            .map(crate::runtime::host_events::imc_message)
-            .collect();
+        let values = imc.take_messages(&receiver, &taken);
         Ok(self.new_stream(class, method, values))
     }
 

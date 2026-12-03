@@ -114,7 +114,7 @@ pub(crate) fn bus_kind(receiver: Option<&Value>) -> BusKind {
 
 /// One listener a jar added, in registration order.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct BusListener {
+pub struct BusListener {
     /// The event class it listens to (`net/neoforged/neoforge/event/tick/ServerTickEvent$Post`).
     pub class: String,
     /// An index into [`crate::runtime::events::order::PRIORITIES`].

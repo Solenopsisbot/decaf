@@ -1,9 +1,6 @@
 package decaf.rt;
 
 import decaf.rt.sandbox.Boundary;
-import java.lang.classfile.ClassFile;
-import java.lang.classfile.ClassModel;
-import java.lang.classfile.MethodModel;
 import java.lang.invoke.LambdaMetafactory;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -76,62 +73,6 @@ public final class Driver {
         } catch (Throwable t) {
             return describe(t);
         }
-    }
-
-    /**
-     * A NeoForge {@code @Mod} class: its first constructor in class-file order (Decaf's choice),
-     * with FML's injectables by type and neutral values for the rest.
-     */
-    public static String neoforge(String cls, Object bus, Object container, Object dist) {
-        int before = Boundary.refusalCount();
-        String outcome = runNeoForge(cls, bus, container, dist);
-        String refused = Boundary.refusalAt(before);
-        return refused == null ? outcome : refused;
-    }
-
-    private static String runNeoForge(String cls, Object bus, Object container, Object dist) {
-        try {
-            Class<?> c = Class.forName(cls, true, loader);
-            String first = firstConstructor(cls);
-            Constructor<?> ctor = null;
-            for (Constructor<?> k : c.getDeclaredConstructors()) {
-                if (MethodType.methodType(void.class, k.getParameterTypes()).toMethodDescriptorString().equals(first)) {
-                    ctor = k;
-                }
-            }
-            if (ctor == null) return "no constructor " + first;
-            Class<?>[] ps = ctor.getParameterTypes();
-            Object[] args = new Object[ps.length];
-            for (int i = 0; i < ps.length; i++) {
-                String n = ps[i].getName();
-                args[i] = switch (n) {
-                    case "net.neoforged.bus.api.IEventBus" -> bus;
-                    case "net.neoforged.fml.ModContainer" -> container;
-                    case "net.neoforged.api.distmarker.Dist" -> dist;
-                    case "boolean" -> false;
-                    case "int", "short", "byte", "char" -> 0;
-                    case "long" -> 0L;
-                    case "float" -> 0f;
-                    case "double" -> 0d;
-                    default -> null;
-                };
-            }
-            ctor.setAccessible(true);
-            ctor.newInstance(args);
-            return null;
-        } catch (Throwable t) {
-            return describe(t);
-        }
-    }
-
-    static String firstConstructor(String cls) throws Exception {
-        try (var in = loader.getResourceAsStream(cls.replace('.', '/') + ".class")) {
-            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
-            for (MethodModel mm : cm.methods()) {
-                if (mm.methodName().stringValue().equals("<init>")) return mm.methodType().stringValue();
-            }
-        }
-        return "()V";
     }
 
     public static String describe(Throwable t) {

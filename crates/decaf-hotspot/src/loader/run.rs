@@ -1,10 +1,9 @@
 use super::fabric;
 use crate::{
-    Args, bridge, create_vm, crossings, extract_nested, facts, java_error, jstrings, ms,
-    neoforge_args, register, rss, tick_bench,
+    Args, bridge, create_vm, crossings, extract_nested, facts, java_error, jstrings, ms, register,
+    rss, tick_bench,
 };
 use decaf_hotspot::vm::Vm;
-use horizon_native_java::{NativeJar, StdHost};
 use jni::objects::JValue;
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
@@ -13,8 +12,6 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     let rss_start = rss();
     let path = PathBuf::from(args.jars.first().ok_or("no jar")?);
     let server = !fabric::stages(&args.kind).0;
-    let side = if server { "SERVER" } else { "CLIENT" };
-    let neoforge = matches!(args.kind.as_str(), "neoforge" | "neoforge-client");
     if args.facts_json && args.kind == "decaf" {
         return crate::parity::warm(args, None);
     }
@@ -23,13 +20,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     // the jar (resources, mod list), exactly as `horizon-native-java`'s probe does.
     let t = Instant::now();
     let facts = facts::Facts::read(&args.facts);
-    let (jar, host, mut fabric) = if neoforge {
-        let jar = NativeJar::from_path(&path).map_err(|e| format!("load: {e}"))?;
-        let host = jar
-            .try_seed_host(StdHost::new().with_environment_type(side))
-            .map_err(|e| format!("seed: {e}"))?;
-        (jar, host, None)
-    } else {
+    let (jar, host, mut fabric) = {
         let game_classes: Vec<_> = facts
             .iter()
             .flat_map(|f| f.classes.keys())
@@ -59,14 +50,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                "registrations": horizon_native_java::verdict::registration_facts(&host),
                "events": horizon_native_java::verdict::event_facts(&host, &jar, server)})
     });
-    let entrypoints = if let Some(plan) = &mut fabric {
-        std::mem::take(&mut plan.entries)
-    } else {
-        jar.discover_entrypoints_on("neoforge", side)
-            .into_iter()
-            .map(|e| ("neoforge".to_owned(), e))
-            .collect()
-    };
+    // NeoForge runs go through `loader::neoforge::run`; this path is Fabric only.
+    let entrypoints = std::mem::take(&mut fabric.as_mut().expect("fabric plan").entries);
     let seed_ms = ms(t);
     let facts = facts?;
 
@@ -118,25 +103,13 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             continue;
         }
         let cls = env.new_string(&entry.class).map_err(|e| e.to_string())?;
-        let outcome = if neoforge {
-            neoforge_args(&mut env, &jar).and_then(|(bus, container, dist)| {
-                env.call_static_method(
-                    "decaf/rt/Driver",
-                    "neoforge",
-                    "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String;",
-                    &[JValue::Object(&cls), JValue::Object(&bus), JValue::Object(&container), JValue::Object(&dist)],
-                )
-                .map_err(|_| java_error(&mut env))
-            })
-        } else {
-            fabric::invoke(
-                &mut env,
-                &cls,
-                entry,
-                kind,
-                fabric.as_ref().unwrap().slots[index],
-            )
-        };
+        let outcome = fabric::invoke(
+            &mut env,
+            &cls,
+            entry,
+            kind,
+            fabric.as_ref().unwrap().slots[index],
+        );
         match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
             Ok(o) if o.is_null() => ran += 1,
             Ok(o) => {

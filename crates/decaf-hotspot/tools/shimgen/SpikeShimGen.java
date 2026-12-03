@@ -312,7 +312,7 @@ final class SpikeShimGen {
                 if (m.kind == 'M' && JDK_FINAL.contains(m.name + m.desc)) continue;
                 if (m.kind == 'F') {
                     fieldAccessors(cb, c, m);
-                } else if (m.name.equals("<clinit>") || m.name.equals("<init>")) {
+                } else if (m.name.equals("<clinit>") || m.name.equals("<init>") || JDK_FINAL.contains(m.name + m.desc)) {
                     continue;
                 } else if (m.isStatic()) {
                     method(cb, m, ACC_PUBLIC | ACC_STATIC, true);
@@ -394,7 +394,12 @@ final class SpikeShimGen {
             cb.withFlags(ACC_PUBLIC | ACC_SUPER | ACC_SYNTHETIC);
             cb.withSuperclass(CD_Object);
             cb.withInterfaceSymbols(ClassDesc.ofInternalName(k.getName().replace('.', '/')));
-            namedMethods(cb, k, new HashSet<>());
+            // A host-owned interface value can be a counted placeholder. Even a default
+            // method must first ask the host whether this particular receiver is modelled.
+            Set<String> seen = new HashSet<>();
+            for (Method method : ordered(k.getMethods())) {
+                if (!Modifier.isStatic(method.getModifiers())) named(cb, method, seen, ACC_PUBLIC);
+            }
         });
     }
 

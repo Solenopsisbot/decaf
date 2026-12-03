@@ -105,7 +105,7 @@ impl NativeJar {
     }
 
     /// The id of a class's NeoForge `@Mod` annotation.
-    pub(crate) fn neoforge_mod_id(&self, class: &str) -> Option<&str> {
+    pub fn neoforge_mod_id(&self, class: &str) -> Option<&str> {
         let annotation = self
             .classes
             .get(class)?
@@ -113,6 +113,40 @@ impl NativeJar {
             .iter()
             .find(|annotation| annotation.descriptor == MOD)?;
         string_member(annotation, "value").filter(|id| !id.is_empty() && !id.contains('/'))
+    }
+
+    /// Subscriber classes FML initializes for one container, in Decaf's class-file scan order.
+    pub fn neoforge_subscriber_classes(&self, container: &str, server: bool) -> Vec<String> {
+        let dist = if server { "DEDICATED_SERVER" } else { "CLIENT" };
+        self.classes
+            .iter()
+            .filter_map(|(class, file)| {
+                let annotation = file
+                    .annotations
+                    .iter()
+                    .find(|a| a.descriptor == EVENT_BUS_SUBSCRIBER)?;
+                let modid = string_member(annotation, "modid")
+                    .or_else(|| self.neoforge_mod_id(class))
+                    .unwrap_or(container);
+                (modid == container
+                    && sides(annotation).is_none_or(|sides| sides.iter().any(|side| side == dist)))
+                .then(|| class.clone())
+            })
+            .collect()
+    }
+
+    /// Continue injection after the VM owning the class has run its static initializer.
+    pub fn register_initialized_subscriber(
+        &self,
+        host: &mut StdHost,
+        class: &str,
+        container: &str,
+    ) -> Result<(), NativeError> {
+        self.with_resident_runtime(host, &ExecutionBudget::UNBOUNDED, |runtime| {
+            runtime
+                .inject_class(class, &mod_bus(Some(container)))
+                .map_err(wrap)
+        })?
     }
 
     /// `AutomaticEventSubscriber.inject` for every container of this jar whose `@Mod` classes all
@@ -149,34 +183,9 @@ impl crate::runtime::Runtime<'_, StdHost> {
         jar: &NativeJar,
         container: &str,
     ) -> Result<(), NativeError> {
-        let dist = if self.host.environment_type == "SERVER" {
-            "DEDICATED_SERVER"
-        } else {
-            "CLIENT"
-        };
-        let subscribers: Vec<(String, crate::runtime::Annotation)> = jar
-            .classes
-            .iter()
-            .filter_map(|(name, file)| {
-                let annotation = file
-                    .annotations
-                    .iter()
-                    .find(|annotation| annotation.descriptor == EVENT_BUS_SUBSCRIBER)?;
-                Some((name.clone(), annotation.clone()))
-            })
-            .collect();
-        for (class, annotation) in subscribers {
-            // 1. The mod id.
-            let modid = string_member(&annotation, "modid")
-                .or_else(|| jar.neoforge_mod_id(&class))
-                .unwrap_or(container);
-            if modid != container {
-                continue;
-            }
-            // 2. The side.
-            if sides(&annotation).is_some_and(|sides| !sides.iter().any(|side| side == dist)) {
-                continue;
-            }
+        let server = self.host.environment_type == "SERVER";
+        for class in jar.neoforge_subscriber_classes(container, server) {
+            self.ensure_initialized(&class).map_err(wrap)?;
             self.inject_class(&class, &mod_bus(Some(container)))
                 .map_err(wrap)?;
         }
@@ -185,7 +194,6 @@ impl crate::runtime::Runtime<'_, StdHost> {
 
     /// Steps 3 and 4 for one class.
     fn inject_class(&mut self, class: &str, container_bus: &Value) -> Result<(), NativeError> {
-        self.ensure_initialized(class)?;
         let methods: Vec<crate::runtime::Method> = self
             .class(class)
             .map(|file| file.methods.clone())

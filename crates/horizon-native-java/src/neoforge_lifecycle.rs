@@ -107,6 +107,21 @@ impl LoadingStage {
         LoadingStage::NetworkSetup,
     ];
 
+    /// Apply registry binding before the first post following construction.
+    pub fn begin(self, host: &mut StdHost) {
+        if self != Self::Construct {
+            host.holders_bound();
+        }
+    }
+
+    /// The host handle for this event. Network setup shares one event across all containers.
+    pub fn event_value(self, server: bool, id: &str) -> Value {
+        crate::host_game_event::lifecycle_event(
+            self.event(server),
+            (self != Self::NetworkSetup).then_some(id),
+        )
+    }
+
     /// The step's name, as FML's progress bar and log name it.
     pub fn name(self) -> &'static str {
         match self {
@@ -156,7 +171,7 @@ pub(crate) fn delivered(class: &str, server: bool) -> bool {
 
 /// One piece of work `enqueueWork` queued.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DeferredTask {
+pub struct DeferredTask {
     /// The mod id of the container that queued it (`TaskInfo.owner`).
     pub container: String,
     /// The `Runnable` or `Supplier`.
@@ -165,6 +180,11 @@ pub(crate) struct DeferredTask {
 }
 
 impl StdHost {
+    /// Snapshot the stage's queue before invoking any tasks, as DeferredWorkQueue does.
+    pub fn take_neoforge_deferred_work(&mut self) -> Vec<DeferredTask> {
+        std::mem::take(&mut self.neoforge_bus.deferred)
+    }
+
     /// The lifecycle event objects' own methods; `None` leaves a call to the rest of the chain,
     /// which counts it.
     pub(crate) fn neoforge_lifecycle_instance(
@@ -223,16 +243,14 @@ impl NativeJar {
     ) -> Vec<String> {
         // Every `RegisterEvent` fires between construction and common setup: from here on a
         // holder is bound (`host_registry::Binding`).
-        if stage != LoadingStage::Construct {
-            host.holders_bound();
-        }
+        stage.begin(host);
         let server = host.environment_type == "SERVER";
         let class = stage.event(server);
         let containers = self.neoforge_container_ids();
         let mut failures = Vec::new();
         if stage == LoadingStage::NetworkSetup {
             // `ModLoader.postEvent`: one event, phase by phase, every container within a phase.
-            let event = crate::host_game_event::lifecycle_event(class, None);
+            let event = stage.event_value(server, "");
             for priority in 0..5u8 {
                 for id in &containers {
                     let listeners = self.posted_listeners(host, class, id, Some(priority));
@@ -245,7 +263,7 @@ impl NativeJar {
             return failures;
         }
         for id in &containers {
-            let event = crate::host_game_event::lifecycle_event(class, Some(id));
+            let event = stage.event_value(server, id);
             let listeners = self.posted_listeners(host, class, id, None);
             if let Err(failure) = self.post(stage, id, &listeners, &event, host, budget) {
                 failures.push(failure);
@@ -257,7 +275,7 @@ impl NativeJar {
     /// The listeners container `id`'s bus holds for `class` (of one priority, or all), in the
     /// order its `post` runs them: priority, then registration. Taken before the post runs: a
     /// listener added while it runs is not part of it.
-    fn posted_listeners(
+    pub fn posted_listeners(
         &self,
         host: &StdHost,
         class: &str,
@@ -331,22 +349,10 @@ impl NativeJar {
     /// `DeferredWorkQueue#runTasks`: every task this jar's containers queued, in enqueue order.
     /// Answers one line per task that threw; the rest still run.
     pub fn run_deferred_work(&self, host: &mut StdHost, budget: &ExecutionBudget) -> Vec<String> {
-        let tasks = std::mem::take(&mut host.neoforge_bus.deferred);
+        let tasks = host.take_neoforge_deferred_work();
         let mut failures = Vec::new();
         for task in tasks {
-            let Some(callback) = self.work_callback(&task) else {
-                // A `Runnable` the runtime cannot run: counted, never skipped silently.
-                let kind = if task.supplier {
-                    "Supplier"
-                } else {
-                    "Runnable"
-                };
-                *host
-                    .unknown_host_calls
-                    .entry(format!(
-                        "net/neoforged/fml/DeferredWorkQueue#runTasks()V (a {kind} the runtime cannot run)"
-                    ))
-                    .or_default() += 1;
+            let Some(callback) = self.deferred_callback(host, &task) else {
                 continue;
             };
             let container = &task.container;
@@ -359,6 +365,30 @@ impl NativeJar {
             }
         }
         failures
+    }
+
+    /// Resolve a queued task and account for one whose callback Decaf cannot run.
+    pub fn deferred_callback(
+        &self,
+        host: &mut StdHost,
+        task: &DeferredTask,
+    ) -> Option<ListenerCallback> {
+        let callback = self.work_callback(task);
+        if callback.is_none() {
+            // A `Runnable` the runtime cannot run: counted, never skipped silently.
+            let kind = if task.supplier {
+                "Supplier"
+            } else {
+                "Runnable"
+            };
+            *host
+                    .unknown_host_calls
+                    .entry(format!(
+                        "net/neoforged/fml/DeferredWorkQueue#runTasks()V (a {kind} the runtime cannot run)"
+                    ))
+                    .or_default() += 1;
+        }
+        callback
     }
 
     /// How a queued `Runnable#run` or `Supplier#get` is reached: a lambda or method reference, or

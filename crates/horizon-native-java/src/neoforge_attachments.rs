@@ -375,7 +375,63 @@ impl AttachmentState {
     }
 }
 
+/// A pending attachment registry entry. The loader executes the supplier before binding it.
+pub struct AttachmentRegistration {
+    pub id: String,
+    pub supplier: Value,
+    holder: String,
+}
+
+impl AttachmentRegistration {
+    /// Bind only an attachment type this host's model built.
+    pub fn bind(self, host: &mut StdHost, result: Option<Value>) -> Result<(), String> {
+        let state = &mut host.neoforge_attachments;
+        let Some((value, made)) = result.as_ref().and_then(|value| {
+            let made = key_of(value, HostKind::AttachmentType)?;
+            state
+                .types
+                .contains_key(made)
+                .then(|| (value.clone(), made.to_owned()))
+        }) else {
+            return Err(format!(
+                "{}: the supplier answered {result:?}, not an AttachmentType",
+                self.id
+            ));
+        };
+        state.bound.insert(self.holder.clone(), made.clone());
+        state.ids.insert(made, self.id);
+        if let Ok(serial) = self.holder.parse() {
+            host.holders.insert(serial, value);
+        }
+        Ok(())
+    }
+}
+
 impl StdHost {
+    /// Snapshot this jar's attachment RegisterEvent suppliers exactly once, in registration order.
+    pub fn take_attachment_registrations(&mut self) -> Vec<AttachmentRegistration> {
+        if self.neoforge_attachments.registration_done {
+            return Vec::new();
+        }
+        self.neoforge_attachments.registration_done = true;
+        self.holders_registering();
+        self.neoforge_attachments
+            .registers
+            .iter()
+            .filter(|register| register.bus_registered)
+            .flat_map(|register| {
+                register
+                    .entries
+                    .iter()
+                    .map(|(path, supplier, key)| AttachmentRegistration {
+                        id: format!("{}:{path}", register.namespace),
+                        supplier: supplier.clone(),
+                        holder: key.clone(),
+                    })
+            })
+            .collect()
+    }
+
     /// The ids (`ns:path`) of this jar's registered types the bridge runs: the keys the mod reads
     /// into each batch's snapshot.
     pub fn attachment_store_ids(&self) -> Vec<String> {
@@ -1400,66 +1456,18 @@ impl NativeJar {
         host: &mut StdHost,
         budget: &ExecutionBudget,
     ) -> Vec<String> {
-        if host.neoforge_attachments.registration_done {
-            return Vec::new();
-        }
-        host.neoforge_attachments.registration_done = true;
-        // The registry step: which holders are bound is no longer known until it ends.
-        host.holders_registering();
-        let entries: Vec<(String, String, Value, String)> = host
-            .neoforge_attachments
-            .registers
-            .iter()
-            .filter(|register| register.bus_registered)
-            .flat_map(|register| {
-                register.entries.iter().map(|(path, supplier, key)| {
-                    (
-                        register.namespace.clone(),
-                        path.clone(),
-                        supplier.clone(),
-                        key.clone(),
-                    )
-                })
-            })
-            .collect();
         let mut problems = Vec::new();
-        for (namespace, path, supplier, key) in entries {
-            let id = format!("{namespace}:{path}");
-            // The supplier's unmodelled calls are counted like any other. They cannot make a
-            // type look bridgeable: the type is whatever the modelled builder recorded, and a
-            // serializer built on a neutral answer is refused by name on every holder call.
+        for entry in host.take_attachment_registrations() {
+            // The supplier runs on the VM that owns it. A thrown supplier leaves its holder unbound.
             let ran = self.with_resident_runtime(host, budget, |runtime| {
-                runtime.invoke_callback(&supplier, &[])
+                runtime.invoke_callback(&entry.supplier, &[])
             });
-            let (made, made_value) = match ran {
-                Ok(Ok(Some(value)))
-                    if key_of(&value, HostKind::AttachmentType)
-                        .is_some_and(|key| host.neoforge_attachments.types.contains_key(key)) =>
-                {
-                    (
-                        key_of(&value, HostKind::AttachmentType)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        value,
-                    )
-                }
-                Ok(Ok(other)) => {
-                    problems.push(format!(
-                        "{id}: the supplier answered {other:?}, not an AttachmentType"
-                    ));
-                    continue;
-                }
-                Ok(Err(error)) | Err(error) => {
-                    problems.push(format!("{id}: {error}"));
-                    continue;
-                }
+            let result = match ran {
+                Ok(Ok(value)) => entry.bind(host, value),
+                Ok(Err(error)) | Err(error) => Err(format!("{}: {error}", entry.id)),
             };
-            let state = &mut host.neoforge_attachments;
-            state.bound.insert(key.clone(), made.clone());
-            state.ids.insert(made.clone(), id);
-            // `DeferredHolder.get()` through the host's own path answers the type too.
-            if let Ok(serial) = key.parse() {
-                host.holders.insert(serial, made_value);
+            if let Err(error) = result {
+                problems.push(error);
             }
         }
         problems
