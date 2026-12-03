@@ -1445,6 +1445,28 @@ pub(crate) fn select_checked_for_side(
 }
 
 impl NativeJar {
+    /// The nested archives this one jar declares and selects on this physical side (NeoForge
+    /// JarJar), as parsed jars with their original ZIP bytes, in class-path order. The same
+    /// discovery and selection the interpreter runs, so a JVM loader stages exactly those.
+    pub fn selected_nested_archives(
+        &self,
+        side: &str,
+    ) -> Result<Vec<(NativeJar, Vec<u8>)>, String> {
+        let mut archives = Vec::new();
+        let candidates = discover(self, side, None, &mut |bytes| {
+            archives.push(bytes.to_owned())
+        });
+        Ok(select_candidates(self, candidates)?
+            .into_iter()
+            .map(|candidate| {
+                (
+                    candidate.jar,
+                    std::mem::take(&mut archives[candidate.order]),
+                )
+            })
+            .collect())
+    }
+
     /// Parsed jar and original ZIP bytes for each nested archive selected on this physical
     /// side, in class-path order. ZIP names are never interpreted as filesystem paths.
     pub fn selected_fabric_archives(

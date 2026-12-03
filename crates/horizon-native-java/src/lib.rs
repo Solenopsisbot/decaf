@@ -5733,6 +5733,13 @@ impl StdHost {
             .map(String::as_str)
     }
 
+    /// The embedding VM executes mod bytecode. Link subsequent jars and their
+    /// nested archives as metadata, services and resources for the host models.
+    pub fn with_metadata_only_classpath(mut self) -> Self {
+        Arc::make_mut(&mut self.linked_classes).metadata_only = true;
+        self
+    }
+
     /// Link the classes of another jar so this jar's symbols resolve against
     /// them.
     ///
@@ -22464,6 +22471,8 @@ fn host_models_class(name: &str) -> bool {
 /// ([`PLATFORM_CLASS_ROOTS`]) are never registered: the host answers those.
 #[derive(Debug, Clone, Default)]
 pub struct LinkedClassTable {
+    /// The embedding VM owns the linked bytecode. Only read resources and service descriptors.
+    metadata_only: bool,
     /// Every linked class in class-path order: the first jar that declares a
     /// name keeps it, which is the precedence a JVM class path applies.
     classes: BTreeMap<String, ClassFile>,
@@ -22529,6 +22538,11 @@ impl LinkedClassTable {
         jar: &NativeJar,
     ) -> Result<usize, NativeError> {
         let id = id.into();
+        if self.metadata_only {
+            self.link_resources(&id, jar);
+            self.link_services(jar);
+            return Ok(0);
+        }
         let added = self.link_classes(id.clone(), jar.classes.values().cloned())?;
         self.link_resources(&id, jar);
         self.link_services(jar);
@@ -26076,17 +26090,15 @@ impl NativeJar {
                 {
                     Some(built) => built,
                     None => {
-                        let constructor = file
-                            .methods
-                            .iter()
-                            .find(|candidate| {
-                                candidate.name == "<init>"
-                                    && (candidate.descriptor == "()V" || is_neoforge)
-                            })
-                            .cloned()
-                            .ok_or_else(|| {
-                                NativeError::MissingMethod(format!("{class_name}#<init>"))
-                            })?;
+                        let constructor = if is_neoforge {
+                            self.neoforge_constructor(&class_name)
+                        } else {
+                            file.method("<init>", "()V")
+                        }
+                        .cloned()
+                        .ok_or_else(|| {
+                            NativeError::MissingMethod(format!("{class_name}#<init>"))
+                        })?;
                         let constructor_args =
                             self.entry_constructor_args(&class_name, &constructor);
                         runtime.construct_entrypoint_instance(

@@ -777,15 +777,7 @@ fn execution_json(
             .iter()
             .map(|registration| registration.direction.clone())
             .collect::<Vec<_>>(),
-        "registrations": host
-            .registrations()
-            .iter()
-            .map(|entry| serde_json::json!({
-                "registry": entry.registry,
-                "id": entry.id,
-                "typed": entry.declaration.is_some(),
-            }))
-            .collect::<Vec<_>>(),
+        "registrations": horizon_native_java::verdict::registration_facts(host),
         "content": {
             "blocks": content(true),
             "items": content(false),
@@ -1178,6 +1170,7 @@ fn main() -> ExitCode {
                     serde_json::json!({
                         "status": "error",
                         "stage": "execute",
+                        "registrations": horizon_native_java::verdict::registration_facts(&host),
                         "error": error.to_string(),
                         "unknown_host_call_count": host.unknown_host_call_count(),
                         "unknown_host_calls": host.unknown_host_calls(),

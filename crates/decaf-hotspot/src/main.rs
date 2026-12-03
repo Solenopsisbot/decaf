@@ -59,6 +59,8 @@ struct Args {
     tick_loop: Option<Vec<i32>>,
     n: i32,
     jars: Vec<String>,
+    /// Repeatable `--link JAR`: sibling metadata for a NeoForge run (`loader::neoforge`).
+    links: Vec<String>,
 }
 
 fn parse_args() -> Args {
@@ -75,11 +77,13 @@ fn parse_args() -> Args {
         tick_loop: None,
         n: 1,
         jars: Vec::new(),
+        links: Vec::new(),
     };
     while let Some(x) = it.next() {
         match x.as_str() {
             "--report-file" => a.report_file = Some(it.next().unwrap_or_default().into()),
             "--facts-json" => a.facts_json = true,
+            "--link" => a.links.push(it.next().unwrap_or_default()),
             "--facts" => a.facts = it.next().unwrap_or_default(),
             "--cp" => a.cp = it.next().unwrap_or_default(),
             "--kind" => a.kind = it.next().unwrap_or_default(),
@@ -234,6 +238,8 @@ fn driver() -> u8 {
     let mut owner = None;
     let result = match args.cmd.as_str() {
         "bare" => bare(&args, &mut owner),
+        "run" if args.kind.starts_with("neoforge") => loader::neoforge::run(&args, &mut owner),
+        "run" if !args.links.is_empty() => Err("--link requires --kind neoforge".into()),
         "run" => loader::run(&args, &mut owner),
         "copies" => copies(&args, &mut owner),
         other => Err(format!("unknown command {other:?}")),

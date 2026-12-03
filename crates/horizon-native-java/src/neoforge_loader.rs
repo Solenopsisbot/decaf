@@ -56,6 +56,15 @@ pub(crate) fn reflected_static_descriptor(
 }
 
 impl NativeJar {
+    /// The first constructor in class-file order, as selected by NeoForge entrypoint execution.
+    pub fn neoforge_constructor(&self, class: &str) -> Option<&Method> {
+        self.classes
+            .get(class)?
+            .methods
+            .iter()
+            .find(|m| m.name == "<init>")
+    }
+
     /// The arguments an entry class's constructor receives.
     ///
     /// FML constructs a `@Mod` class with its own mod's container: the
@@ -85,7 +94,7 @@ impl NativeJar {
     /// Mod `id`'s one container (`host_neoforge_loader.rs`), as
     /// [`StdHost::neoforge_container`] builds it from the same
     /// `neoforge.mods.toml` (the running jar's, which `seed_host` copies).
-    pub(crate) fn neoforge_container(&self, id: &str) -> Value {
+    pub fn neoforge_container(&self, id: &str) -> Value {
         loader::container(id, is_javafml(self.resource_bytes.get(MODS_TOML), id))
     }
 

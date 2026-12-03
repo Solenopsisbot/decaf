@@ -43,9 +43,13 @@ impl From<jni::errors::Error> for Fail {
     }
 }
 
+use crate::loader::neoforge::{self, CallResult};
+
 pub struct State {
     pub host: StdHost,
     aliases: HashMap<(usize, String), jint>,
+    model_roots: HashMap<String, GlobalRef>,
+    neoforge_jar: Option<std::sync::Arc<NativeJar>>,
     pub facts: Facts,
     /// Java id → the value it stands for.
     by_id: HashMap<i64, Value>,
@@ -98,6 +102,8 @@ impl State {
         Self {
             host,
             aliases: HashMap::new(),
+            model_roots: HashMap::new(),
+            neoforge_jar: None,
             facts,
             by_id: HashMap::new(),
             by_value: HashMap::new(),
@@ -112,6 +118,13 @@ impl State {
             models: NativeJar::default(),
             host_only: std::env::var_os("DECAF_HOST_ONLY").is_some(),
         }
+    }
+
+    /// H5b: a NeoForge run. Until then every NeoForge hook below stays inert.
+    pub fn set_neoforge_jar(&mut self, jar: std::sync::Arc<NativeJar>) {
+        self.neoforge_jar = Some(jar);
+        // Keep JVM-issued jar objects disjoint from model allocations.
+        self.next_object = 1usize.checked_shl(40).unwrap_or(1 << 28);
     }
 
     pub fn unknown_calls(&self) -> Vec<(String, usize)> {
@@ -290,7 +303,7 @@ impl State {
 
     // ---- Value → Java ----------------------------------------------------------------------
 
-    fn encode_value<'l>(
+    pub(crate) fn encode_value<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         value: Value,
@@ -504,13 +517,32 @@ impl State {
         answer.map_err(native_fail)
     }
 
-    fn invoke(
+    pub(crate) fn invoke(
         &mut self,
         r: &MethodRef,
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<Value, Fail> {
         self.host_calls += 1;
+        let answer = self.answer(r, receiver, args)?;
+        // H2 hook (`retain_for_model`): when the host model keeps the callback it was just
+        // handed, the JVM object must outlive this JNI frame. NeoForge only.
+        if self.neoforge_jar.is_some()
+            && neoforge::holds_callback(r)
+            && !(r.name == "sendTo" && answer == Value::Int(0))
+            && let Some(callback) = args.last()
+        {
+            self.retain_for_model(callback);
+        }
+        Ok(answer)
+    }
+
+    fn answer(
+        &mut self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Value, Fail> {
         if let Some(answer) = self
             .host
             .allocating_call(r, receiver, args, &mut self.next_object)
@@ -521,8 +553,23 @@ impl State {
         // no class body to interpret and every call lands on a game model, the runtime's own
         // (text components, stream codecs, content builders) or the host's. A receiver that
         // is a mod object stays on the host door: the runtime would look for its class.
-        let jar_object =
+        let mut jar_object =
             matches!(receiver, Some(Value::Host(h)) if h.kind() == HostKind::JarObject);
+        // H5b hooks (NeoForge only). Bus registration uses the jar's own listener validator.
+        // An object the JVM allocated from a shim class has no interpreter body, but its
+        // state lives in the model runtime (`ModConfigSpec.Builder`), which answers for it.
+        // Fabric and H1 runs keep their measured routing.
+        if !self.host_only
+            && let Some(jar) = &self.neoforge_jar
+        {
+            if let Some(result) =
+                neoforge::register_listener(jar, &mut self.host, r, receiver, args)
+            {
+                return result.map_err(native_fail);
+            }
+            jar_object &= !matches!(receiver, Some(Value::Host(h)) if h.kind() == HostKind::JarObject
+                && h.key().rsplit_once('#').is_some_and(|(class, _)| self.facts.classes.contains_key(class)));
+        }
         match receiver {
             Some(recv) if self.host_only || jar_object => self.host.invoke_instance(r, recv, args),
             None if self.host_only => self.host.invoke(r, args),
@@ -566,7 +613,7 @@ impl State {
         member: usize,
         recv: &JObject,
         args: &JObjectArray,
-    ) -> Result<JObject<'l>, Fail> {
+    ) -> Result<CallResult<'l>, Fail> {
         let (r, is_static, _) = self.method_ref(member)?;
         let (params, ret) = split_method(&r.descriptor);
         let receiver = if recv.is_null() || is_static {
@@ -575,8 +622,17 @@ impl State {
             Some(self.decode_value(env, recv, &format!("L{};", r.owner))?)
         };
         let values = self.args(env, args, &params)?;
+        // H5b hook (NeoForge only): an IMC read runs the mod's Java predicate while the
+        // bridge is free, so it hands back the rest of the work instead of a value.
+        if !self.host_only
+            && self.neoforge_jar.is_some()
+            && let Some(result) = neoforge::message_read(self, env, &r, &values)?
+        {
+            return Ok(result);
+        }
         let answer = self.invoke(&r, receiver.as_ref(), &values)?;
         self.encode_value(env, answer, &ret)
+            .map(CallResult::Returned)
     }
 
     fn call_named<'l>(
@@ -610,6 +666,29 @@ impl State {
         self.host_calls += 1;
         let v = self.host.get_field(&receiver, &r).map_err(native_fail)?;
         self.encode_value(env, v, &r.descriptor.clone())
+    }
+
+    // H2 integration point. These callbacks can outlive the JNI frame that registered them.
+    fn retain_for_model(&mut self, value: &Value) {
+        if let Some(object) = self.by_value.get(&key(value)) {
+            self.model_roots
+                .entry(key(value))
+                .or_insert_with(|| object.clone());
+        }
+    }
+
+    pub fn retained_value(&self, id: i64) -> Result<Value, String> {
+        self.by_id
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("JVM object {id} has no bound host value"))
+    }
+
+    pub fn retained_object(&self, value: &Value) -> Option<GlobalRef> {
+        self.model_roots
+            .get(&key(value))
+            .or_else(|| self.by_value.get(&key(value)))
+            .cloned()
     }
 
     /// The host value for a Java object handed in by Rust (the tick bench's level).
@@ -692,7 +771,11 @@ pub extern "system" fn call<'l>(
     args: JObjectArray<'l>,
 ) -> jobject {
     dispatch(&mut env, std::ptr::null_mut(), |env| {
-        match with(|s| s.call(env, member as usize, &recv, &args)) {
+        let result = with(|s| s.call(env, member as usize, &recv, &args));
+        match result.and_then(|call| match call {
+            CallResult::Returned(value) => Ok(value),
+            CallResult::ImcRead(read) => read.stream(env),
+        }) {
             Ok(o) => o.into_raw(),
             Err(f) => raise(env, f, || member_text(member)),
         }
