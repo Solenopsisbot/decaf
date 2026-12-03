@@ -78,6 +78,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("raw", type=Path)
     p.add_argument("executable", type=Path)
+    p.add_argument("--callers", metavar="SITE",
+                   help="instead, group the live bytes whose innermost site starts with SITE "
+                        "(e.g. jar_bytes.rs:110) by the chain of Decaf frames that called it")
+    p.add_argument("--depth", type=int, default=6, help="caller frames per chain (--callers)")
     args = p.parse_args()
     ip, parent, (base, end), live = read_trace(args.raw)
     ancestors = set()
@@ -88,6 +92,22 @@ def main():
     # Heaptrack stores the return address. Symbolize the preceding instruction.
     offsets = {ip[s] - base - 1 for s in ancestors if base < ip[s] <= end}
     labels = source_lines(args.executable, offsets)
+    if args.callers:
+        chains = Counter()
+        for stack, size in live.items():
+            frames = []
+            while stack and len(frames) <= args.depth:
+                label = labels.get(ip[stack] - base - 1)
+                if label and (not frames or frames[-1] != label):
+                    frames.append(label)
+                stack = parent[stack]
+            if frames and frames[0][0].startswith(args.callers):
+                chains[tuple(f"{source} {function[:60]}" for source, function in frames[1:])] += size
+        for chain, size in chains.most_common(25):
+            print(size)
+            for frame in chain:
+                print("    ", frame)
+        return
     sites = Counter()
     for stack, size in live.items():
         while stack:
