@@ -78,6 +78,20 @@ The branch was rebased onto main at `8000a5e4b`, which added the counted-placeho
 
 `Component.literal` is an interpreter model, so it has no direct host call to time. On this base, `fixture_host_call_rss` grew RSS by 15,716 KiB over one million calls on main and by 0 KiB on the branch.
 
+## On main after pack memory #717
+
+The branch was rebased again onto main at `1f027e78d`, which added the reachable taint (#718) and the shared jar bytes and interned pool text (#717). The cached member still lives in the per-class pool-ref cache, which is built once per class, so a call borrows its route and adds no allocation. The same driver and method as the previous section ran against that main and the rebased branch: medians of three paired runs of one million calls after 128 warm-up calls, release, four vCPUs, zero unknown calls in every run. The branch's own test suite ran in a separate sandbox at the same time.
+
+| Operation | Jar, main, ns | Jar, branch, ns | Direct, main, ns | Direct, branch, ns |
+|---|---:|---:|---:|---:|
+| Registry.containsKey | 4,788.5 | 1,005.5 | 678.7 | 254.0 |
+| BlockPos.getX | 3,539.2 | 759.5 | 159.7 | 135.5 |
+| IEventBus.post | 7,728.9 | 1,160.5 | 1,757.8 | 268.4 |
+| Component.literal | 5,522.2 | 851.2 | — | — |
+| List.size on a singleton list | 8,462.5 | 1,028.8 | 1,701.2 | 223.9 |
+
+`fixture_host_call_rss` grew RSS by 15,716 KiB over one million calls on main (the test fails there) and by 0 KiB on the branch.
+
 ## Reproduce
 
 Run these commands in the Decaf development agentbox with the JDK on PATH. The fixture builds its jar on demand and times the Java calls in-process.
