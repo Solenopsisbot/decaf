@@ -15,6 +15,8 @@
 
 mod bridge;
 mod facts;
+#[path = "bin/parity.rs"]
+mod parity;
 
 use decaf_hotspot::vm::{Vm, VmConfig, VmError};
 use horizon_native_java::{Host, MethodRef, NativeJar, StdHost, Value};
@@ -49,6 +51,7 @@ struct Args {
     facts: String,
     cp: String,
     kind: String,
+    facts_json: bool,
     bench_listener: Option<String>,
     crossings: bool,
     tick_loop: Option<Vec<i32>>,
@@ -64,6 +67,7 @@ fn parse_args() -> Args {
         facts: String::new(),
         cp: String::new(),
         kind: "main".into(),
+        facts_json: false,
         bench_listener: None,
         crossings: false,
         tick_loop: None,
@@ -73,6 +77,7 @@ fn parse_args() -> Args {
     while let Some(x) = it.next() {
         match x.as_str() {
             "--report-file" => a.report_file = Some(it.next().unwrap_or_default().into()),
+            "--facts-json" => a.facts_json = true,
             "--facts" => a.facts = it.next().unwrap_or_default(),
             "--cp" => a.cp = it.next().unwrap_or_default(),
             "--kind" => a.kind = it.next().unwrap_or_default(),
@@ -267,6 +272,11 @@ fn bare(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String
     // SAFETY: this driver retains no independent VM handles or environments.
     let mut env = unsafe { attachment.raw_env() };
     let t = Instant::now();
+    if args.facts_json {
+        let report = parity::warm(args, Some(&mut env))?;
+        attachment.detach().map_err(|e| e.to_string())?;
+        return Ok(report);
+    }
     env.find_class("java/util/ArrayList")
         .map_err(|e| e.to_string())?;
     let report = json!({
@@ -337,6 +347,10 @@ fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String>
     let server = !args.kind.contains("client");
     let side = if server { "SERVER" } else { "CLIENT" };
     let kind = args.kind.replace("-client", "");
+
+    if args.facts_json && args.kind == "decaf" {
+        return parity::warm(args, None);
+    }
 
     // 1. Decaf's own reading of the jar: metadata, entrypoints, and the host seeded with
     // the jar (resources, mod list), exactly as `horizon-native-java`'s probe does.
@@ -424,6 +438,13 @@ fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String>
     }
     let entry_ms = ms(t);
     let rss_after_entry = rss();
+    if args.facts_json {
+        let report = bridge::with(|s| parity::facts_json(s, &jar, server, ran, &failures, t_all));
+        let _ = std::fs::remove_dir_all(&nested_dir);
+        drop(bridge_installation);
+        attachment.detach().map_err(|e| e.to_string())?;
+        return Ok(report);
+    }
     let transformed = env
         .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
         .and_then(|l| l.l())

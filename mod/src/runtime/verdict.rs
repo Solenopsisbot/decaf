@@ -26,6 +26,52 @@ pub fn verdict(stages_ran: usize, failed_stages: usize, unknown_host_calls: usiz
     }
 }
 
+/// The census and the embedded VM compare the same observable host state, including
+/// registrations and subscriptions made before a failing entrypoint stopped.
+pub fn registration_facts(host: &crate::runtime::StdHost) -> Vec<serde_json::Value> {
+    use crate::runtime::RegistryDeclaration::*;
+    host.registrations()
+        .iter()
+        .map(|e| {
+            let kind = e.declaration.as_ref().map(|d| match d {
+                Block { .. } => "block".into(),
+                Item { .. } => "item".into(),
+                MobEffect { .. } => "mob_effect".into(),
+                Recipe { .. } => "recipe".into(),
+                Ingredient { .. } => "ingredient".into(),
+                Custom { kind, .. } => format!("custom:{kind}"),
+            });
+            serde_json::json!({
+                "registry": e.registry, "id": e.id, "type": kind, "typed": kind.is_some(),
+            })
+        })
+        .collect()
+}
+
+/// A warm load resolves entrypoint types without running their initializers.
+pub fn entry_class_loaded(jar: &crate::runtime::NativeJar, binary_name: &str) -> bool {
+    jar.classes.contains_key(&binary_name.replace('.', "/"))
+}
+
+/// All counted keys, including the diagnostic rows suppressed in the legacy CLI list.
+pub fn counted_calls(host: &crate::runtime::StdHost) -> &std::collections::BTreeMap<String, usize> {
+    &host.unknown_host_calls
+}
+
+/// Game-dispatchable subscriptions by event, and unsupported subscriptions by source.
+pub fn event_facts(
+    host: &crate::runtime::StdHost,
+    jar: &crate::runtime::NativeJar,
+    server: bool,
+) -> serde_json::Value {
+    let found = host.game_listeners(jar, server);
+    let mut events = std::collections::BTreeMap::<&str, usize>::new();
+    for listener in &found.listeners {
+        *events.entry(listener.event.name()).or_default() += 1;
+    }
+    serde_json::json!({ "events": events, "unsupported": found.unsupported })
+}
+
 #[cfg(test)]
 mod tests {
     use super::verdict;

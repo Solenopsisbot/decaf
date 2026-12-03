@@ -2,6 +2,8 @@
 name = "decaf-hotspot"
 version = "0.0.0"
 edition = "2024"
+# src/bin/parity.rs implements the --facts-json mode of this single driver.
+autobins = false
 license = "MIT"
 publish = false
 description = "Decaf-on-HotSpot: mod bytecode on an embedded HotSpot JVM with the real JDK; game/loader classes are shims bound to Decaf's Rust host (docs/hotspot/README.md)"
@@ -9,6 +11,10 @@ description = "Decaf-on-HotSpot: mod bytecode on an embedded HotSpot JVM with th
 # A spike, not part of the main workspace or the mod: its own workspace and lock file, so it
 # never changes the main Cargo.lock or CI.
 [workspace]
+
+[[bin]]
+name = "decaf-hotspot"
+path = "src/main.rs"
 
 [dependencies]
 horizon-native-java = { path = "../horizon-native-java" }
