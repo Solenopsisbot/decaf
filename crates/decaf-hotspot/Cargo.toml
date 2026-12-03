@@ -1,5 +1,4 @@
 [package]
-autobins = false
 name = "decaf-hotspot"
 version = "0.0.0"
 edition = "2024"

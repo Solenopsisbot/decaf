@@ -15,6 +15,9 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     let server = !fabric::stages(&args.kind).0;
     let side = if server { "SERVER" } else { "CLIENT" };
     let neoforge = matches!(args.kind.as_str(), "neoforge" | "neoforge-client");
+    if args.facts_json && args.kind == "decaf" {
+        return crate::parity::warm(args, None);
+    }
 
     // 1. Decaf's own reading of the jar: metadata, entrypoints, and the host seeded with
     // the jar (resources, mod list), exactly as `horizon-native-java`'s probe does.

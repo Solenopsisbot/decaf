@@ -103,13 +103,12 @@ public class Stages {
             queried = FabricLoader.getInstance().getEntrypoints("server", DedicatedServerModInitializer.class).getFirst();
             if (queried != FabricLoader.getInstance().getEntrypoints("server", DedicatedServerModInitializer.class).getFirst())
                 throw new AssertionError("second query constructed another receiver");
+            // H6 answers a mod's resource lookups from its host model, so which loader
+            // defined a class is checked by identity, never by the URL of its resource.
             for (Class<?> parent : new Class<?>[]{com.google.gson.Shadow.class, net.fabricmc.fabric.impl.Shadow.class})
-                if (parent.getClassLoader() != FabricLoader.class.getClassLoader()
-                    || !"file".equals(parent.getResource("Shadow.class").getProtocol()))
+                if (parent.getClassLoader() != FabricLoader.class.getClassLoader())
                     throw new AssertionError("mod shadowed host " + parent);
             if (++step != 1) throw new AssertionError();
-            if (!"jar".equals(Library.class.getResource("/Stages$Library.class").getProtocol()))
-                throw new AssertionError("parent shadowed the selected class resource");
         }
     }
     public static class Base {

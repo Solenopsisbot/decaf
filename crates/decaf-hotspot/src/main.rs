@@ -275,6 +275,11 @@ fn bare(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String
     // SAFETY: this driver retains no independent VM handles or environments.
     let mut env = unsafe { attachment.raw_env() };
     let t = Instant::now();
+    if args.facts_json {
+        let report = parity::warm(args, Some(&mut env))?;
+        attachment.detach().map_err(|e| e.to_string())?;
+        return Ok(report);
+    }
     env.find_class("java/util/ArrayList")
         .map_err(|e| e.to_string())?;
     let report = json!({
