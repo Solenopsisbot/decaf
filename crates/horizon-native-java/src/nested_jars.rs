@@ -2292,7 +2292,7 @@ mod tests {
                         fabric_id: Some(id.clone()),
                         fabric_version: Some(version.clone()),
                         fabric_provides: provides.clone(),
-                        resource_bytes: BTreeMap::from([(String::from("fabric.mod.json"), metadata.into_bytes())]),
+                        resource_bytes: BTreeMap::from([(String::from("fabric.mod.json"), metadata.into_bytes().into())]),
                         ..NativeJar::default()
                     };
                     let depth = depths[label];
