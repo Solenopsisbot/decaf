@@ -4,7 +4,6 @@ use crate::{
     sandbox, tick_bench,
 };
 use decaf_hotspot::vm::Vm;
-use horizon_native_java::{NativeJar, StdHost};
 use jni::objects::JValue;
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
@@ -69,12 +68,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     sandbox::register(&mut env)?;
     // One bridge session for the whole load: the natives, the state and its teardown.
     let report = bridge::scope(&mut env, |env| -> Result<serde_json::Value, String> {
-        let mut state = bridge::State::try_new(host, facts)?;
-        if neoforge {
-            // The bridge classifies this jar's event subscribers itself.
-            state.backend.neoforge_jar = Some(std::sync::Arc::clone(&jar));
-        }
-        let _session = bridge::install(state);
+        let _session = bridge::install(bridge::State::try_new(host, facts)?);
 
         let t = Instant::now();
         let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));

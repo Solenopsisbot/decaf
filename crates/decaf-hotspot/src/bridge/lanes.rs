@@ -2,7 +2,9 @@
 //! descriptor. No descriptor parsing, JNI object reads or heap argument
 //! buffers are needed for a warm primitive/handle call.
 
-use super::{Backend, Fail, State, native_call, native_object, null_receiver, object_for_id};
+use super::{
+    Backend, Fail, Produced, State, native_call, native_object, null_receiver, object_for_id,
+};
 use crate::bridge::routes::Keeps;
 use crate::bridge::routes::{Route, RouteKind};
 use horizon_native_java::Value;
@@ -137,7 +139,7 @@ pub(super) fn invoke<const N: usize>(
         && let Some(route) = state.routes.get(id)
     {
         let route = Arc::clone(route);
-        state.keep_model_arguments(env, &route, &args)?;
+        state.keep_model_arguments(env, &route, &args, &answer)?;
     }
     bits(result_code, answer)
 }
@@ -172,13 +174,24 @@ macro_rules! lane {
                     }
                     s.shape_union(env, &route, &first, array)?
                 } else {
+                    if route.imc_read {
+                        // The arguments arrive as handles; an IMC read needs
+                        // their values to find the queue and the predicate.
+                        let mut values = Vec::with_capacity(args.len());
+                        for (&ty, &raw) in route.param_codes.iter().zip(args.iter()) {
+                            values.push(value(&s.handles, ty, raw)?);
+                        }
+                        if let Some(read) = s.imc_read(env, &route, &values)? {
+                            return Ok(Produced::Imc(read));
+                        }
+                    }
                     let arrays = s.lane_arrays(env, &route, args)?;
                     let answer = dispatch(&mut s.backend, &s.handles, &route, recv, args, &arrays)?;
                     s.install_constructor(&route, recv, &answer)?;
-                    s.keep_model_arguments(env, &route, &args)?;
+                    s.keep_model_arguments(env, &route, &args, &answer)?;
                     answer
                 };
-                Ok((answer, route.result.clone()))
+                Ok(Produced::Value(answer, route.result.clone()))
             })
         }
     }

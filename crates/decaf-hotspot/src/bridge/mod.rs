@@ -66,7 +66,7 @@ impl From<jni::errors::Error> for Fail {
 
 pub struct State {
     pub backend: Backend,
-    facts: Facts,
+    facts: Arc<Facts>,
     routes: Routes,
     handles: Handles,
     next_java_object: usize,
@@ -104,6 +104,8 @@ pub struct Backend {
     bound: usize,
     pub neoforge_jar: Option<Arc<NativeJar>>,
     host_only: bool,
+    /// The shim classes, to tell an object the JVM allocated from one.
+    facts: Arc<Facts>,
 }
 
 // Java-only identities do not collide with small interpreter allocation serials.
@@ -360,6 +362,7 @@ impl State {
             },
         });
         let mut routes = Routes::from_table(table)?;
+        let facts = Arc::new(facts);
         let mut backend = Backend {
             host_calls: 0,
             next_object: 1,
@@ -368,6 +371,7 @@ impl State {
             bound: 0,
             neoforge_jar: None,
             host_only: std::env::var_os("DECAF_HOST_ONLY").is_some(),
+            facts: Arc::clone(&facts),
         };
         backend.open_session(host, &mut routes, &facts)?;
         Ok(Self {
@@ -525,6 +529,27 @@ impl State {
         self.model_pins.get(&id).map(|pin| pin.object.clone())
     }
 
+    /// The Java object pinned for `value`: the JVM object of a callback a host
+    /// model kept when it was registered, which a loader runs later.
+    pub fn pinned_object_for(&self, value: &Value) -> Option<GlobalRef> {
+        self.handles.id(value).and_then(|id| self.pinned_object(id))
+    }
+
+    /// The value a Java object adopted through `Bridge.adopt` stands for.
+    pub fn adopted_value(&self, id: i64) -> Result<Value, String> {
+        self.handles
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("JVM object {id} has no bound host value"))
+    }
+
+    /// A NeoForge run: listener registration goes through the jar's own
+    /// validator, and an object the JVM allocated from a shim class is
+    /// answered by the model session.
+    pub fn set_neoforge_jar(&mut self, jar: Arc<NativeJar>) {
+        self.backend.neoforge_jar = Some(jar);
+    }
+
     /// The pinned Java object of the first crossed lambda whose key contains `part`.
     pub fn model_object(&self, part: &str) -> Option<GlobalRef> {
         let id = self.lambdas.iter().find(|(key, _)| key.contains(part))?.1;
@@ -537,16 +562,22 @@ impl State {
     }
 
     /// Pin, or give back, what the route's model kept of its Java-origin
-    /// arguments. Run once the model has accepted them.
+    /// arguments. Run once the model has answered: a call it did not accept
+    /// kept nothing.
     fn keep_model_arguments(
         &mut self,
         env: &mut JNIEnv,
         route: &routes::Route,
         args: &[i64],
+        answer: &Value,
     ) -> Result<(), Fail> {
-        match route.keeps {
+        let keeps = match (route.keeps, answer) {
+            (Keeps::Accepted(_), Value::Int(0)) => Keeps::None,
+            (keeps, _) => keeps,
+        };
+        match keeps {
             Keeps::None => {}
-            Keeps::Argument(i) => {
+            Keeps::Argument(i) | Keeps::Accepted(i) => {
                 if let Some(&id) = args.get(i)
                     && id != 0
                     && self.handles.java_origin(id)
@@ -1214,14 +1245,14 @@ impl State {
 
     /// A boxed shim call up to its answer, with the declared result type.
     /// The caller encodes the answer; see [`native_object`].
-    fn boxed_answer(
+    fn boxed_answer<'l>(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut JNIEnv<'l>,
         id: i32,
         kind: Option<RouteKind>,
         recv: &JObject,
         args: Option<&JObjectArray>,
-    ) -> Result<(Value, String), Fail> {
+    ) -> Result<Produced<'l>, Fail> {
         self.ensure_models_bound()?;
         let route = Arc::clone(self.route(id)?);
         if kind.is_some_and(|kind| kind != route.kind)
@@ -1247,12 +1278,17 @@ impl State {
             let first = self.decode_value(env, &first, &route.params[0])?;
             let rest = env.get_object_array_element(args, 1)?;
             let answer = self.shape_union(env, &route, &first, rest)?;
-            return Ok((answer, route.result.clone()));
+            return Ok(Produced::Value(answer, route.result.clone()));
         }
         let args = match args {
             Some(args) => self.args(env, args, &route.params)?,
             None => Vec::new(),
         };
+        if route.imc_read
+            && let Some(read) = self.imc_read(env, &route, &args)?
+        {
+            return Ok(Produced::Imc(read));
+        }
         let arrays = self.boxed_arrays(env, &route, &args)?;
         let answer = self
             .backend
@@ -1266,8 +1302,64 @@ impl State {
             .iter()
             .map(|v| self.handles.id(v).unwrap_or(0))
             .collect();
-        self.keep_model_arguments(env, &route, &ids)?;
-        Ok((answer, route.result.clone()))
+        self.keep_model_arguments(env, &route, &ids, &answer)?;
+        Ok(Produced::Value(answer, route.result.clone()))
+    }
+
+    /// `InterModComms.getMessages(key[, predicate])`. The queue is the host's
+    /// and the call counts as a host call. With a predicate the read is handed
+    /// back unfinished: the predicate is the mod's own Java code and may call
+    /// into the bridge, so it runs once the state is released.
+    fn imc_read<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        args: &[Value],
+    ) -> Result<Option<ImcRead<'l>>, Fail> {
+        let Some(Value::Ref(Some(receiver))) = args.first() else {
+            return Ok(None);
+        };
+        if args.get(1) == Some(&Value::Ref(None)) {
+            // Decaf counts the null predicate and leaves the queue in place.
+            // The mod then gets an empty stream, not the counted `null`.
+            let arrays = self.boxed_arrays(env, route, args)?;
+            self.backend.dispatch(route, None, args, &arrays)?;
+            let empty = env
+                .call_static_method(
+                    "java/util/stream/Stream",
+                    "empty",
+                    "()Ljava/util/stream/Stream;",
+                    &[],
+                )?
+                .l()?;
+            return Ok(Some(ImcRead::empty(empty)));
+        }
+        self.backend.host_calls += 1;
+        let predicate = match args.get(1) {
+            None | Some(Value::Ref(None)) => None,
+            Some(value) => {
+                let id = self
+                    .handles
+                    .id(value)
+                    .ok_or_else(|| Fail::Refuse("IMC predicate has no JVM object".into()))?;
+                let object = self.object_for(env, id)?;
+                if object.is_null() {
+                    return Err(Fail::Refuse("collected IMC predicate".into()));
+                }
+                Some(object)
+            }
+        };
+        let (bus, _) = self
+            .backend
+            .host()
+            .neoforge_imc()
+            .ok_or_else(|| Fail::Refuse("the host has no IMC queue".into()))?;
+        Ok(Some(ImcRead {
+            bus: bus.clone(),
+            receiver: receiver.clone(),
+            predicate,
+            empty: None,
+        }))
     }
 
     fn shape_union(
@@ -1611,7 +1703,24 @@ impl Backend {
         // no class body to interpret and every call lands on a game model, the runtime's own
         // (text components, stream codecs, content builders) or the host's. A receiver that
         // is a mod object stays on the host door: the runtime would look for its class.
-        let jar_object = !route.config_model && receiver.is_some_and(java_allocated);
+        //
+        // An object the JVM allocated from a shim class is the exception. It has
+        // no interpreter body either, but its state lives in the model runtime,
+        // which answers for it. A NeoForge run sends every such object there,
+        // as long as the session has a route for the member; the interpreter's
+        // NeoForge census answers these calls through its model. In any run the
+        // config builders go there, as the interpreter's Fabric census does.
+        let shim_class = |v: &Value| {
+            matches!(v, Value::Host(handle) if handle
+                .key()
+                .rsplit_once('#')
+                .is_some_and(|(class, _)| self.facts.classes.contains_key(class)))
+        };
+        let model_object = route.config_model
+            || (self.neoforge_jar.is_some()
+                && route.model.is_some()
+                && receiver.is_some_and(shim_class));
+        let jar_object = !model_object && receiver.is_some_and(java_allocated);
         match receiver {
             Some(recv) if self.host_only || jar_object => self
                 .host()
@@ -1741,17 +1850,118 @@ fn initialize_class(env: &mut JNIEnv, class: &str) -> Result<(), Fail> {
     Ok(())
 }
 
+/// What a native that answers with a reference has produced: a value to
+/// encode as its declared type, or a read of the IMC queue that must finish
+/// with the state released.
+pub(crate) enum Produced<'l> {
+    Value(Value, String),
+    Imc(ImcRead<'l>),
+}
+
+/// An `InterModComms.getMessages` call. The queue is the host's; the
+/// predicate and the stream handed back are the JVM's.
+pub(crate) struct ImcRead<'l> {
+    bus: horizon_native_java::neoforge_imc::ImcHandle,
+    receiver: String,
+    /// The mod's predicate, for the length of the native call.
+    predicate: Option<JObject<'l>>,
+    /// The stream of a call that has no work left.
+    empty: Option<JObject<'l>>,
+}
+
+impl<'l> ImcRead<'l> {
+    fn empty(stream: JObject<'l>) -> Self {
+        Self {
+            bus: Default::default(),
+            receiver: String::new(),
+            predicate: None,
+            empty: Some(stream),
+        }
+    }
+
+    /// Run the predicate on each pending message, take the messages it
+    /// accepts and stream them as `IMCMessage` objects.
+    fn stream(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
+        if let Some(stream) = self.empty {
+            return Ok(stream);
+        }
+        let mut taken = Vec::new();
+        for (id, method) in self.bus.pending(&self.receiver) {
+            if let Some(predicate) = &self.predicate {
+                let matches = env.with_local_frame(4, |env| {
+                    let name = match &method {
+                        Some(name) => JObject::from(env.new_string(name)?),
+                        None => JObject::null(),
+                    };
+                    env.call_method(
+                        predicate,
+                        "test",
+                        "(Ljava/lang/Object;)Z",
+                        &[(&name).into()],
+                    )?
+                    .z()
+                })?;
+                if !matches {
+                    continue;
+                }
+            }
+            taken.push(id);
+        }
+        let messages = self.bus.take_messages(&self.receiver, &taken);
+        let array = env.new_object_array(
+            i32::try_from(messages.len())
+                .map_err(|_| Fail::Refuse("too many IMC messages".into()))?,
+            "java/lang/Object",
+            JObject::null(),
+        )?;
+        for (index, value) in messages.into_iter().enumerate() {
+            let object = retrying(env, |state, env| {
+                state.encode_value(
+                    env,
+                    value.clone(),
+                    "Lnet/neoforged/fml/InterModComms$IMCMessage;",
+                )
+            })
+            .map_err(|fail| match fail {
+                Fail::Refuse(text) => Fail::Refuse(format!("IMC message: {text}")),
+                other => other,
+            })?;
+            env.set_object_array_element(&array, index as i32, &object)?;
+            env.delete_local_ref(object)?;
+        }
+        Ok(env
+            .call_static_method(
+                "java/util/Arrays",
+                "stream",
+                "([Ljava/lang/Object;)Ljava/util/stream/Stream;",
+                &[(&array).into()],
+            )?
+            .l()?)
+    }
+}
+
 /// A native that answers with a reference. The call runs exactly once, so
 /// its side effects happen once. Encoding the answer may have to let a class
 /// initializer run, and only that encoding is retried.
 fn native_object<'l>(
     env: &mut JNIEnv<'l>,
     site: impl FnOnce(&State) -> String,
-    call: impl Fn(&mut State, &mut JNIEnv<'l>) -> Result<(Value, String), Fail>,
+    call: impl Fn(&mut State, &mut JNIEnv<'l>) -> Result<Produced<'l>, Fail>,
 ) -> jobject {
     decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
         let (answer, ty) = match retrying(env, call) {
-            Ok(answer) => answer,
+            Ok(Produced::Value(answer, ty)) => (answer, ty),
+            // The predicate is mod code and may call into the bridge, so the
+            // read finishes here with the state released.
+            Ok(Produced::Imc(read)) => {
+                return match read.stream(env) {
+                    Ok(stream) => stream.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Err(fail) => {
                 native_failure(env, fail, site);
                 return std::ptr::null_mut();

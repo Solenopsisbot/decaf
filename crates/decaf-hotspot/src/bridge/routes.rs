@@ -30,6 +30,9 @@ pub(super) struct Route {
     pub(super) shape_union: bool,
     pub(super) config_model: bool,
     pub(super) neoforge_listener: bool,
+    /// `InterModComms.getMessages`: the host's queue, filtered by a predicate
+    /// that is the mod's own code and runs once the state is released.
+    pub(super) imc_read: bool,
     /// The argument a model keeps past the call. The bridge pins that
     /// argument's Java object until the model gives it up.
     pub(super) keeps: Keeps,
@@ -53,12 +56,16 @@ pub(super) struct Route {
 pub(super) enum Keeps {
     None,
     Argument(usize),
+    /// The argument, when the model accepted the call: `InterModComms.sendTo`
+    /// keeps its supplier only when it answers `true`.
+    Accepted(usize),
     Release(usize),
 }
 
 impl Keeps {
     fn new(kind: RouteKind, m: &MethodRef, params: &[String]) -> Self {
         let reference = |i: usize| params.get(i).is_some_and(|p| p.starts_with('L'));
+        let last = params.len().checked_sub(1);
         let bus = matches!(
             m.owner.as_str(),
             "net/neoforged/bus/api/IEventBus"
@@ -75,6 +82,25 @@ impl Keeps {
                 _ => Self::None,
             };
         }
+        // Work a lifecycle event queues. The host runs it at the next stage.
+        if kind == RouteKind::Virtual
+            && m.name == "enqueueWork"
+            && m.owner.starts_with("net/neoforged/fml/event/lifecycle/")
+            && let Some(last) = last
+            && reference(last)
+        {
+            return Self::Argument(last);
+        }
+        // A `DeferredRegister` entry's supplier. The host records it; a loader
+        // that runs mod bytecode may run it later.
+        if kind == RouteKind::Virtual
+            && m.owner == "net/neoforged/neoforge/registries/DeferredRegister"
+            && m.name == "register"
+            && let Some(last) = last
+            && params[last].starts_with("Ljava/util/function/")
+        {
+            return Self::Argument(last);
+        }
         // Every Fabric API event registers its listener through one `register`.
         if m.name == "register"
             && params.len() == 1
@@ -84,13 +110,13 @@ impl Keeps {
         {
             return Self::Argument(0);
         }
-        if let Some(last) = params.len().checked_sub(1)
+        if let Some(last) = last
             && kind == RouteKind::Static
-            && m.owner == "net/neoforged/neoforge/intermod/InterModComms"
+            && m.owner == "net/neoforged/fml/InterModComms"
             && matches!(m.name.as_str(), "send" | "sendTo")
             && params[last] == "Ljava/util/function/Supplier;"
         {
-            return Self::Argument(last);
+            return Self::Accepted(last);
         }
         // Attachment serializers run when a level saves.
         if m.owner.contains("Attachment") && m.name != "<init>" && params.len() == 1 && reference(0)
@@ -139,6 +165,14 @@ impl Route {
                 && matches!(
                     spec.member.name.as_str(),
                     "addListener" | "register" | "unregister"
+                ),
+            imc_read: spec.kind == RouteKind::Static
+                && spec.member.owner == "net/neoforged/fml/InterModComms"
+                && spec.member.name == "getMessages"
+                && matches!(
+                    desc.as_str(),
+                    "(Ljava/lang/String;)Ljava/util/stream/Stream;"
+                        | "(Ljava/lang/String;Ljava/util/function/Predicate;)Ljava/util/stream/Stream;"
                 ),
             keeps: Keeps::new(spec.kind, &spec.member, &params),
             has_array_param: params.iter().any(|p| p.starts_with('[')),
@@ -456,12 +490,50 @@ mod tests {
         );
         assert_eq!(
             keeps(
-                "net/neoforged/neoforge/intermod/InterModComms",
-                "send",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/util/function/Supplier;)V",
+                "net/neoforged/fml/InterModComms",
+                "sendTo",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/util/function/Supplier;)Z",
                 RouteKind::Static
             ),
-            Keeps::Argument(2)
+            Keeps::Accepted(2)
+        );
+        // Work a lifecycle event queues, and a `DeferredRegister` entry's supplier.
+        assert_eq!(
+            keeps(
+                "net/neoforged/fml/event/lifecycle/ParallelDispatchEvent",
+                "enqueueWork",
+                "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+                RouteKind::Virtual
+            ),
+            Keeps::Argument(0)
+        );
+        assert_eq!(
+            keeps(
+                "net/neoforged/neoforge/registries/DeferredRegister",
+                "register",
+                "(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;",
+                RouteKind::Virtual
+            ),
+            Keeps::Argument(1)
+        );
+        // A registration without a callback keeps nothing.
+        assert_eq!(
+            keeps(
+                "net/neoforged/neoforge/registries/DeferredRegister",
+                "register",
+                "(Lnet/neoforged/bus/api/IEventBus;)V",
+                RouteKind::Virtual
+            ),
+            Keeps::None
+        );
+        assert_eq!(
+            keeps(
+                "net/neoforged/fml/InterModComms",
+                "getMessages",
+                "(Ljava/lang/String;Ljava/util/function/Predicate;)Ljava/util/stream/Stream;",
+                RouteKind::Static
+            ),
+            Keeps::None
         );
         // A primitive-only call, and a registration outside the loader APIs, keep nothing.
         assert_eq!(
