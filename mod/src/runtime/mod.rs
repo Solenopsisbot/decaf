@@ -26159,6 +26159,27 @@ impl NativeJar {
         })
     }
 
+    /// `owner.name(args)` as a jar's `invokestatic` site runs it, against the host's
+    /// persistent class state and resident heap: the runtime's own game models first
+    /// (`StreamCodec.composite`, content builders, `Shapes.or`), then the host's.
+    ///
+    /// For `decaf-hotspot-spike`, which calls it on an empty jar so that nothing is
+    /// interpreted: the interpreter's model layer, reached from mod code that runs on
+    /// HotSpot. Not used by the mod.
+    #[doc(hidden)]
+    pub fn invoke_static_site_with_args<H: Host>(
+        &self,
+        owner: &str,
+        method: &str,
+        descriptor: &str,
+        args: &[Value],
+        host: &mut H,
+    ) -> Result<Value, NativeError> {
+        self.with_persistent_runtime(host, args, |runtime| {
+            runtime.call_static(owner, method, descriptor, args)
+        })
+    }
+
     /// Invoke one jar method the way a later firing of a registered callback
     /// runs: against the host's persistent class state and resident heap (so a
     /// listener sees the statics and objects its entrypoint built, and the next
