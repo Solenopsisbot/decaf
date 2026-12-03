@@ -234,6 +234,25 @@ pub(crate) fn lock_state(owner: &HorizonJava) -> StateGuard<'_> {
     lock_parts(&owner.state, &owner.dispatch_gate)
 }
 
+/// Whatever can lock the mod's state as [`lock_state`] does: the mod itself, or a
+/// [`StateHandle`] a part or callback holds. Code that runs both from a `Hooks` method and from
+/// a part (a menu's close, from `MenuPart::menu_removed`) takes this instead of `&HorizonJava`.
+pub(crate) trait LockState {
+    fn lock_state(&self) -> StateGuard<'_>;
+}
+
+impl LockState for HorizonJava {
+    fn lock_state(&self) -> StateGuard<'_> {
+        lock_state(self)
+    }
+}
+
+impl LockState for StateHandle {
+    fn lock_state(&self) -> StateGuard<'_> {
+        self.lock()
+    }
+}
+
 /// The mod's state as a `'static` callback reaches it: a server command executor
 /// (`Command::executes`) outlives any `&HorizonJava` borrow, so it holds the owner's state and
 /// gate themselves and locks them exactly as [`lock_state`] does.
@@ -253,6 +272,11 @@ impl StateHandle {
 
     pub(crate) fn lock(&self) -> StateGuard<'_> {
         lock_parts(&self.state, &self.gate)
+    }
+
+    /// The bare state, for a part that locks it without the gate (`JavaMenuPart`'s clicks).
+    pub(crate) fn state(&self) -> Arc<Mutex<State>> {
+        Arc::clone(&self.state)
     }
 }
 

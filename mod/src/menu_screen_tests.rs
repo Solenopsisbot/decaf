@@ -18,10 +18,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mod_api::__private::game::BackendRefOf;
 use mod_api::client::hud_layout::Blend;
+use mod_api::client::hud_layout::PoseOp;
 use mod_api::{
-    Backend, BackendRef, ClientHost, DrawContext, GuiDraw, GuiPaintError, Hooks, Host,
-    MenuScreenFrame, MenuScreenOpen, ModEntry, Registrar, RegistrationContext, Text,
+    Backend, BackendRef, ClientHost, DrawContext, FluidStack, GuiBlitRegion, GuiCanvas,
+    GuiDrawError, GuiEntity, GuiEntityView, GuiSpriteRegion, GuiVertex, Hooks, Host, Identifier,
+    ItemStack, MenuScreenFrame, MenuScreenOpen, ModEntry, Registrar, RegistrationContext, Text,
+    TextLayoutSize, TextLayoutSpec, TextMeshRef,
 };
+
+use crate::client::menu_screen::GuiDraw;
 use zip::write::SimpleFileOptions;
 
 use crate::HorizonJava;
@@ -70,14 +75,200 @@ impl mod_api::prelude::ClientOptionsClientHost for ScreenHost {
     }
 }
 
-/// The window's draw context for one frame: what the screen painted.
+/// The window's draw context for one frame: what the screen painted, read back from Sunrise's
+/// canvas calls as the ops `menu_screen::paint` makes them from (a group commits only when its
+/// drawing returns `Ok`, as the game's does).
 #[derive(Default)]
 struct Painted(Vec<GuiDraw>);
 
 impl DrawContext for Painted {
-    fn gui_paint(&mut self, draws: &[GuiDraw]) -> Result<(), GuiPaintError> {
-        self.0.extend_from_slice(draws);
+    fn draw_gui(
+        &mut self,
+        draw: &mut dyn FnMut(&mut dyn GuiCanvas) -> Result<(), GuiDrawError>,
+    ) -> Result<(), GuiDrawError> {
+        let mut group = Recorder(Vec::new());
+        draw(&mut group)?;
+        self.0.extend(group.0);
         Ok(())
+    }
+}
+
+/// A canvas that records the draws `menu_screen::paint` makes; any other draw is refused.
+struct Recorder(Vec<GuiDraw>);
+
+/// A whole-pixel coordinate the recorder got back.
+fn whole(value: f32) -> i32 {
+    assert_eq!(value.fract(), 0.0, "a recorded draw is on whole GUI pixels");
+    value as i32
+}
+
+impl GuiCanvas for Recorder {
+    fn size(&self) -> [f32; 2] {
+        [0.0, 0.0]
+    }
+    fn scope(
+        &mut self,
+        _ops: &[PoseOp],
+        _scissor: Option<[f32; 4]>,
+        _draw: &mut dyn FnMut(&mut dyn GuiCanvas) -> Result<(), GuiDrawError>,
+    ) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+    fn fill(&mut self, [x, y, w, h]: [f32; 4], argb: u32) -> Result<(), GuiDrawError> {
+        let (x0, y0) = (whole(x), whole(y));
+        self.0.push(GuiDraw::Fill {
+            x0,
+            y0,
+            x1: x0 + whole(w),
+            y1: y0 + whole(h),
+            color: argb,
+        });
+        Ok(())
+    }
+    fn fill_gradient(
+        &mut self,
+        [x, y, w, h]: [f32; 4],
+        top: u32,
+        bottom: u32,
+    ) -> Result<(), GuiDrawError> {
+        let (x0, y0) = (whole(x), whole(y));
+        self.0.push(GuiDraw::FillGradient {
+            x0,
+            y0,
+            x1: x0 + whole(w),
+            y1: y0 + whole(h),
+            top,
+            bottom,
+        });
+        Ok(())
+    }
+    fn triangles(&mut self, _triangles: &[[GuiVertex; 3]]) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+    fn text(
+        &mut self,
+        text: &Text,
+        [x, y]: [f32; 2],
+        argb: u32,
+        shadow: bool,
+    ) -> Result<(), GuiDrawError> {
+        self.0.push(GuiDraw::Text {
+            text: text.clone(),
+            x: whole(x),
+            y: whole(y),
+            color: argb,
+            shadow,
+        });
+        Ok(())
+    }
+    fn text_with_word_wrap(
+        &mut self,
+        _text: &Text,
+        _at: [f32; 2],
+        _spec: TextLayoutSpec,
+        _argb: u32,
+        _shadow: bool,
+    ) -> Result<TextLayoutSize, GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+    fn draw_text_mesh(&mut self, _mesh: TextMeshRef, _argb: u32) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+    fn item(&mut self, _stack: &ItemStack, _at: [f32; 2], _seed: i32) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+    fn item_tinted(
+        &mut self,
+        _stack: &ItemStack,
+        _at: [f32; 2],
+        _seed: i32,
+        _argb: u32,
+    ) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+    fn item_decorations(
+        &mut self,
+        _stack: &ItemStack,
+        _at: [f32; 2],
+        _count: Option<&str>,
+    ) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+    fn blit_sprite(
+        &mut self,
+        name: &str,
+        [x, y, w, h]: [f32; 4],
+        region: Option<GuiSpriteRegion>,
+        argb: u32,
+        blend: Blend,
+    ) -> Result<(), GuiDrawError> {
+        assert!(region.is_none(), "paint draws whole sprites");
+        self.0.push(GuiDraw::Sprite {
+            sprite: name.to_owned(),
+            x: whole(x),
+            y: whole(y),
+            w: whole(w),
+            h: whole(h),
+            color: argb,
+            blend,
+        });
+        Ok(())
+    }
+    fn atlas_sprite(
+        &mut self,
+        _name: &str,
+        _dst: [f32; 4],
+        _argb: u32,
+    ) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+    fn fluid(&mut self, _fluid: &FluidStack, _rect: [f32; 4]) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+    fn blit(
+        &mut self,
+        texture: &str,
+        [x, y, w, h]: [f32; 4],
+        region: GuiBlitRegion,
+        argb: u32,
+        blend: Blend,
+    ) -> Result<(), GuiDrawError> {
+        self.0.push(GuiDraw::Blit {
+            texture: texture.to_owned(),
+            blend,
+            x: whole(x),
+            y: whole(y),
+            w: whole(w),
+            h: whole(h),
+            uv: region.uv,
+            src: region.src,
+            tex: region.tex,
+            color: argb,
+        });
+        Ok(())
+    }
+    fn texture(
+        &mut self,
+        _id: &Identifier,
+        _dst: [f32; 4],
+        _region: GuiBlitRegion,
+        _argb: u32,
+    ) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+    fn player_face(
+        &mut self,
+        _uuid: u128,
+        _at: [f32; 2],
+        _size: f32,
+        _hat: bool,
+        _flip: bool,
+        _argb: u32,
+    ) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+    fn entity(&mut self, _entity: &GuiEntity, _view: GuiEntityView) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
     }
 }
 

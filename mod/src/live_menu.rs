@@ -60,12 +60,12 @@
 //!
 //! # Closes
 //!
-//! A window that closes runs the Java close (`removed`, `clearContainer`) from `menu_closed`
+//! A window that closes runs the Java close (`removed`, `clearContainer`) from `menu_removed`
 //! ([`close_held`]) with the flags vanilla's `dropOrPlaceInInventory` reads, matching Sunrise's own
 //! rule for its processing menus (`MenuRemoval::drops_items`, which the mod API doesn't carry):
 //! a live player, or a dimension change, gets the inputs back; a dead player's close (Sunrise
 //! closes a dead player's menu with `Killed`) is a removal for a reason other than a dimension
-//! change, and one Sunrise tells after the player left (`menu_closed` follows the disconnect)
+//! change, and one Sunrise tells after the player left (`menu_removed` follows the disconnect)
 //! is a disconnect: both drop them, at the player's last known position when Sunrise has no
 //! player to drop from. Sunrise already put the cursor back (or dropped it), so the call starts
 //! from an empty one ([`runtime::MenuPlayerFacts::carried`]). A logout or respawn that reaches
@@ -89,10 +89,12 @@ use std::sync::{Arc, Mutex};
 
 use mod_api::{
     Flow, HostTransaction, ItemPlace, ItemResource, ItemStack, LevelRef, MenuClickedEvent,
-    MenuPart, MenuRef, MenuSlotBacking, PlayerRef, ServerHost, StatType, TransactionContext,
+    MenuPart, MenuRef, MenuRemovedEvent, MenuSlotBacking, PlayerRef, ServerHost, StatType,
+    TransactionContext,
 };
 
 use crate::block_use::{self, MenuApplied};
+use crate::game_dispatch::StateHandle;
 use crate::level_random::run_with_level_random;
 use crate::runtime::{
     self, BlockUsePlayerData, ContainerInput, ExecutionBudget, LiveMenuEffect, LiveMenuOutcome,
@@ -110,6 +112,12 @@ pub(crate) struct Bridge {
     layouts: BTreeMap<String, BTreeMap<String, Result<MenuLayout, String>>>,
     /// What each player's `ServerPlayer.tick` check read at `entity_tick_pre`.
     tick_facts: BTreeMap<u128, TickFacts>,
+    /// Players who logged out while a jar held a Java menu for them, with their `ServerPlayer`'s
+    /// game objects. `PlayerList.remove` posts the logout before `Player.remove` closes the
+    /// menu, so the logout's listeners still see it held; the close (a disconnect's) runs from
+    /// the removal hooks that follow ([`close_held`]), and only then is the old `ServerPlayer`
+    /// forgotten ([`finish_disconnect`]).
+    pub(crate) disconnecting: BTreeMap<u128, Vec<crate::runtime::GameObject>>,
 }
 
 impl Bridge {
@@ -160,11 +168,17 @@ const BLOCK_INTERACTION_RANGE: &str = "minecraft:block_interaction_range";
 /// bridge.
 pub(crate) struct JavaMenuPart {
     state: Arc<Mutex<State>>,
+    /// The state and dispatch gate, locked as the mod's own hooks lock them, for the close a
+    /// `menu_removed` runs (`block_use::menu_closed`).
+    handle: StateHandle,
 }
 
 impl JavaMenuPart {
-    pub(crate) fn new(state: Arc<Mutex<State>>) -> Self {
-        Self { state }
+    pub(crate) fn new(handle: StateHandle) -> Self {
+        Self {
+            state: handle.state(),
+            handle,
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -233,6 +247,16 @@ impl MenuPart for JavaMenuPart {
         let mut state = self.lock();
         record(&mut state, prepared, applied);
         Flow::Cancel
+    }
+
+    /// `AbstractContainerMenu.removed` for a window of a Java menu type: the player closed it,
+    /// walked out of reach, died, changed level, opened another menu, or left. The jar holding
+    /// the Java menu runs its close (`block_use::menu_closed`). With
+    /// `Hooks::player_container_close` this replaced the global `menu_closed` hook the pinned SDK removed: Sunrise asks this part
+    /// only when this mod owns the menu type (its package is `served_by` this mod), and the
+    /// later `player_container_close` finds the window already closed then.
+    fn menu_removed(&self, host: &mut dyn ServerHost, event: &mut MenuRemovedEvent<'_>) {
+        block_use::menu_closed(&self.handle, host, event.uuid, event.window);
     }
 }
 
@@ -1368,7 +1392,7 @@ pub(crate) fn record(state: &mut State, prepared: Prepared, applied: Applied) {
 }
 
 /// The window a jar holds a Java menu in for the player, if any.
-fn held_window(state: &State, uuid: u128) -> Option<i32> {
+pub(crate) fn held_window(state: &State, uuid: u128) -> Option<i32> {
     state.jars.iter().find_map(|jar| {
         jar.host
             .player_open_menu(uuid)
@@ -1376,8 +1400,8 @@ fn held_window(state: &State, uuid: u128) -> Option<i32> {
     })
 }
 
-/// Whether any jar holds a Java menu for any player: what `entity_tick_listened` answers, so the
-/// game keeps no entity tick list while no menu needs one.
+/// Whether any jar holds a Java menu for any player. `entity_tick_pre`/`_post` are told for every
+/// ticking entity, so a player's tick looks nothing else up while no menu is held.
 pub(crate) fn any_held(java: &crate::HorizonJava) -> bool {
     let state = java.lock();
     state.jars.iter().any(|jar| {
@@ -1448,10 +1472,14 @@ fn tick_facts(host: &dyn ServerHost, player: PlayerRef, access_pos: Option<[i32;
 pub(crate) fn entity_tick_pre(
     java: &crate::HorizonJava,
     host: &mut dyn ServerHost,
-    entities: &[u32],
-    kinds: &[&str],
+    entity: u32,
+    kind: &str,
 ) {
-    for uuid in ticking_players(host, entities, kinds) {
+    // Nothing to check for other entities, or while no Java menu is held.
+    if kind != "minecraft:player" || !any_held(java) {
+        return;
+    }
+    if let Some(uuid) = ticking_player(host, entity, kind) {
         let access = {
             let state = java.lock();
             state
@@ -1460,7 +1488,7 @@ pub(crate) fn entity_tick_pre(
                 .find_map(|jar| jar.host.player_open_menu(uuid).map(|open| open.access_pos))
         };
         let (Some(access), Some(player)) = (access, host.player(uuid)) else {
-            continue;
+            return;
         };
         let before = tick_facts(&*host, player, access);
         java.lock().live_menus.tick_facts.insert(uuid, before);
@@ -1476,27 +1504,27 @@ pub(crate) fn entity_tick_pre(
 pub(crate) fn entity_tick_post(
     java: &crate::HorizonJava,
     host: &mut dyn ServerHost,
-    entities: &[u32],
-    kinds: &[&str],
+    entity: u32,
+    kind: &str,
 ) {
-    for uuid in ticking_players(host, entities, kinds) {
+    if let Some(uuid) = ticking_player(host, entity, kind) {
         let mut state = java.lock();
         let Some(before) = state.live_menus.tick_facts.remove(&uuid) else {
-            continue;
+            return;
         };
         let Some(jar_index) = state
             .jars
             .iter()
             .position(|jar| jar.host.player_open_menu(uuid).is_some())
         else {
-            continue;
+            return;
         };
         let access = state.jars[jar_index]
             .host
             .player_open_menu(uuid)
             .and_then(|open| open.access_pos);
         let Some(player) = host.player(uuid) else {
-            continue;
+            return;
         };
         if tick_facts(&*host, player, access) != before {
             state.jars[jar_index]
@@ -1506,20 +1534,18 @@ pub(crate) fn entity_tick_post(
     }
 }
 
-/// The players among an entity tick's entities, by UUID.
-fn ticking_players(host: &dyn ServerHost, entities: &[u32], kinds: &[&str]) -> Vec<u128> {
-    let players = host.players().server_players();
-    entities
+/// The ticking entity's UUID when it is a server player (`entity_tick_pre`/`_post` v5 tell one
+/// entity per call, for every observed entity family, so the kind is checked before anything
+/// else is looked up).
+fn ticking_player(host: &dyn ServerHost, entity: u32, kind: &str) -> Option<u128> {
+    if kind != "minecraft:player" {
+        return None;
+    }
+    host.players()
+        .server_players()
         .iter()
-        .zip(kinds)
-        .filter(|(_, kind)| **kind == "minecraft:player")
-        .filter_map(|(id, _)| {
-            players
-                .iter()
-                .find(|player| player.entity().id() == *id)
-                .map(|player| player.uuid())
-        })
-        .collect()
+        .find(|player| player.entity().id() == entity)
+        .map(|player| player.uuid())
 }
 
 /// `ServerPlayer.doTick`'s second `stillValid` (offsets 18-38), from `player_tick_post`.
@@ -1529,16 +1555,25 @@ pub(crate) fn player_tick(java: &crate::HorizonJava, host: &mut dyn ServerHost, 
 
 /// Sunrise closed window `window` (the player closed it, walked away, died, or left): the jar
 /// that holds its Java menu runs `doCloseContainer` with the flags vanilla would see. A player
-/// Sunrise still has is a live close, or a killed one when they are dying (Sunrise closes a dead
-/// player's menu with `MenuRemoval::Killed`); one it no longer has left (Sunrise tells the close
-/// after the disconnect). `false` when no jar holds that window.
+/// whose logout was told, or whom Sunrise no longer has, left (Sunrise tells the close after
+/// the logout, as `Player.remove` follows `PlayerList.remove`'s logout event); a player it still
+/// has is a live close, or a killed one when they are dying (Sunrise closes a dead player's menu
+/// with `MenuRemoval::Killed`). `false` when no jar holds that window.
 pub(crate) fn close_held(
-    java: &crate::HorizonJava,
+    java: &dyn crate::game_dispatch::LockState,
     host: &mut dyn ServerHost,
     uuid: u128,
     window: i32,
 ) -> bool {
+    let disconnecting = java
+        .lock_state()
+        .live_menus
+        .disconnecting
+        .contains_key(&uuid);
     let removal = match host.player(uuid) {
+        // A player whose logout was told: `Player.remove` after `PlayerList.remove`'s logout,
+        // whether or not Sunrise can still read them.
+        _ if disconnecting => Removal::Disconnected,
         None => Removal::Disconnected,
         Some(player) => {
             let dying = host
@@ -1553,17 +1588,35 @@ pub(crate) fn close_held(
         }
     };
     let prepared = {
-        let mut state = java.lock();
+        let mut state = java.lock_state();
         if held_window(&state, uuid) != Some(window) {
             return false;
         }
         prepare(&mut state, host, uuid, window, Call::Close(removal), None)
     };
     if let Some(prepared) = prepared {
-        let applied = apply_and_show(host, &prepared, || java.lock());
-        record(&mut java.lock(), prepared, applied);
+        let applied = apply_and_show(host, &prepared, || java.lock_state());
+        record(&mut java.lock_state(), prepared, applied);
+    }
+    if disconnecting {
+        finish_disconnect(&mut java.lock_state(), uuid);
     }
     true
+}
+
+/// A logged-out player's menu closed: their old `ServerPlayer` is gone now, and so is what the
+/// jars kept for it (its game objects, its menus), as `player_logged_out` does for a player who
+/// held no Java menu.
+pub(crate) fn finish_disconnect(state: &mut State, uuid: u128) {
+    let Some(objects) = state.live_menus.disconnecting.remove(&uuid) else {
+        return;
+    };
+    for object in &objects {
+        crate::game_hooks::forget(state, object);
+    }
+    for jar in &mut state.jars {
+        jar.host.server_player_removed(uuid);
+    }
 }
 
 /// The player's `ServerPlayer` is going (a logout, a respawn's new player): a Java menu a jar

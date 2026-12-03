@@ -7,11 +7,11 @@
 //! is too late for that, so the jars run here instead: once per process, in this module, and the
 //! remaining hooks fire the listeners they registered.
 //!
-//! Reading the jars needs the game's `config/` folder, and the scoped config service
-//! (`Host::config_files`) first exists in the Config phase. This module reads
-//! `config/horizon_java/java-mods` with `std::fs` instead: the game folder is the process's working
-//! directory (`--game-dir` is a `set_current_dir`), and native mods are trusted code. The report
-//! still goes through the config service, where it exists.
+//! Reading the jars needs the game's `config/` folder, and registration has no host
+//! (`Host::config_dir`) yet. This module reads `config/horizon_java/java-mods` with `std::fs`
+//! instead: the game folder is the process's working directory (`--game-dir` is a
+//! `set_current_dir`), and native mods are trusted code. The report is written under
+//! `Host::config_dir` (with `std::fs` too: the SDK has no config-file service any more).
 //!
 //! Transcription is deliberately narrow. `runtime::content` maps a typed
 //! `RegistryDeclaration::{Block, Item}` into the content vocabulary (the template and the property
@@ -452,12 +452,46 @@ pub(crate) fn declare_component_types(
                 );
                 continue;
             }
-            event.register(kind.id);
+            // `ComponentType` v5: a jar's `DataComponentType` has no per-stack instance
+            // identity (vanilla has no such flag), so none is asked for.
+            event.register(mod_api::ComponentType::new(kind.id));
         }
     }
     if !declared.is_empty() {
         log::info!("{LOG}: content: {} component type(s)", declared.len());
     }
+}
+
+/// Declare the game attachment type of each Java attachment type the jars registered
+/// (`attachments::register_keys`), in `Hooks::register` once the jars ran. Only an id the game
+/// lets this mod declare is declared: a usable id in a namespace this mod owns or an installed
+/// content package serves through it, as for component types.
+pub(crate) fn register_attachment_keys(
+    state: &State,
+    registrar: &mut dyn Registrar,
+    context: &RegistrationContext,
+) {
+    let owned = owned_namespaces(context);
+    let types: Vec<(
+        &str,
+        Vec<crate::runtime::neoforge_attachments::AttachmentStoreType>,
+    )> = state
+        .jars
+        .iter()
+        .map(|jar| (jar.row.id.as_str(), jar.host.attachment_store_types()))
+        .collect();
+    crate::attachments::register_keys(
+        registrar,
+        types.iter().flat_map(|(jar, types)| {
+            types.iter().map(|kind| crate::attachments::KeySpec {
+                jar,
+                id: &kind.id,
+                serializable: kind.serializable,
+                copy_on_death: kind.copy_on_death,
+            })
+        }),
+        |id| usable_id(id) && (owns(&owned, id) || served_namespace(context, id)),
+    );
 }
 
 /// Whether an installed content package that names this mod in `served_by` owns the id's
@@ -597,6 +631,7 @@ pub(crate) fn declare_items(
 /// key validation always succeeds).
 pub(crate) fn register_block_parts(
     state: &Arc<Mutex<State>>,
+    handle: &crate::game_dispatch::StateHandle,
     registrar: &mut dyn Registrar,
     context: &RegistrationContext,
     client: &Arc<Mutex<crate::client::State>>,
@@ -624,7 +659,7 @@ pub(crate) fn register_block_parts(
     // never opened, so its part is never asked.
     let menus = attachable_registrations(&guard.jars, context, "minecraft:menu");
     for id in &menus {
-        registrar.menu_part(id, crate::live_menu::JavaMenuPart::new(Arc::clone(state)));
+        registrar.menu_part(id, crate::live_menu::JavaMenuPart::new(handle.clone()));
         // Its client screen: the one the jar registers with `MenuScreens.register`, found
         // when the client opens the menu (client entrypoints run later, at client setup).
         // A menu type no jar gave a screen opens none, as vanilla's `MenuScreens.create`.
@@ -1194,7 +1229,13 @@ public final class Main {
                 })
             },
         );
-        assert_eq!(types, ["served_api:pouch", "horizon_java:own"]);
+        let ids: Vec<&str> = types.iter().map(|kind| kind.answer.id.as_str()).collect();
+        assert_eq!(ids, ["served_api:pouch", "horizon_java:own"]);
+        assert!(
+            types
+                .iter()
+                .all(|kind| !kind.answer.per_stack_instance_identity)
+        );
     }
 
     /// The game asks for blocks and items in two hook calls. Each jar's entrypoints must run once:

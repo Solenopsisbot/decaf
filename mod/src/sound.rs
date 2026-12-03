@@ -728,7 +728,7 @@ pub(crate) fn apply_level_write_sounds(
         let SoundTarget::Position(pos) = effect.target else {
             return Err("level write sound entity-bound unsupported by LevelWriteHost");
         };
-        let source = to_api_source(effect.source).index();
+        let source = to_api_source(effect.source);
         if !level.play_sound(&effect.sound_id, pos, source, effect.volume, effect.pitch) {
             return Err("level write sound refused by Sunrise LevelWriteHost");
         }
@@ -1376,7 +1376,7 @@ mod tests {
     struct WriteSoundRecord {
         sound: String,
         at: [f64; 3],
-        source: usize,
+        source: ApiSoundSource,
         volume: f32,
         pitch: f32,
     }
@@ -1415,7 +1415,7 @@ mod tests {
             &mut self,
             sound: &str,
             at: [f64; 3],
-            source: usize,
+            source: ApiSoundSource,
             volume: f32,
             pitch: f32,
         ) -> bool {
@@ -1495,7 +1495,7 @@ mod tests {
             vec![WriteSoundRecord {
                 sound: "demo:place".into(),
                 at: [2.5, 65.5, 3.5],
-                source: ApiSoundSource::Blocks.index(),
+                source: ApiSoundSource::Blocks,
                 volume: 0.9,
                 pitch: 1.1,
             }]

@@ -7,9 +7,9 @@
 //! # Milestone 0: the shell
 //!
 //! `server_about_to_start` and `client_setup` each log one line, and the server start writes
-//! this mod's report, `config/horizon_java/java-runtime.json`, through the mod API's own config
-//! service (`Host::config_files`), so the game files it beside every other mod's config under
-//! `config/`. With no jars to run the report is the empty form:
+//! this mod's report, `config/horizon_java/java-runtime.json`, in the game's config folder
+//! (`Host::config_dir`, with `std::fs`), beside every other mod's config under `config/`. With
+//! no jars to run the report is the empty form:
 //!
 //! ```json
 //! {"schema":1,"jars":[]}
@@ -20,7 +20,7 @@
 //! Every `.jar` in `config/horizon_java/java-mods/` is read as bytes, loaded by the runtime from
 //! memory, and run with its own [`StdHost`]: no game bindings yet, so a call the runtime does not
 //! model is counted, not answered by the world. (Milestone 3 moved the read before the content
-//! phase, where `config_files` does not exist yet; [`content`] explains why it is `std::fs`.)
+//! phase, where no host exists yet; [`content`] explains where it finds the folder.)
 //! Each jar logs one line and gets one row in the report:
 //!
 //! * `ran-clean`: every server entrypoint stage ran and no host call was unmodelled;
@@ -86,14 +86,13 @@ use mod_api::{
     ClientLevelLoadEvent, ClientLevelUnloadEvent, ClientPlayerCloneEvent,
     ClientPlayerLoggingOutEvent, ClientSetupContext, ClientSetupEvent, ClientStoppingEvent,
     Command, CommandArgumentValue, CommandInvocation, CommandSource, ComponentTypesEvent,
-    ConfigFileError, ConfigPath, DamageContainerView, DimensionKey, EntityInteractEvent,
-    EntityJoinLevelEvent, EntityLeaveLevelEvent, EntityRef, Flow, GameRuleChangedEvent, Hand,
-    HitHost, Hooks, Host, HostSide, HurtSource, InteractionResult, ItemsEvent, LeftClickBlockEvent,
-    LevelDimension, LevelLoadEvent, LevelRef, LevelSide, LevelTickPostEvent, LevelTickPreEvent,
-    LevelUnloadEvent, LivingDamagePostEvent, LivingDeathEvent, LivingDeathPostEvent,
-    LivingIncomingDamageEvent, PlayerChangedDimensionEvent, PlayerCloneEvent,
-    PlayerDestroyedBlockEvent, PlayerDiedEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent,
-    PlayerRef, PlayerRespawnedEvent, PlayerTickPostEvent, PlayerTickPreEvent,
+    DamageContainerView, DimensionKey, EntityInteractEvent, EntityJoinLevelEvent,
+    EntityLeaveLevelEvent, EntityRef, Flow, GameRuleChangedEvent, Hand, HitHost, Hooks, Host,
+    HostSide, HurtSource, InteractionResult, ItemsEvent, LeftClickBlockEvent, LevelDimension,
+    LevelLoadEvent, LevelRef, LevelSide, LevelTickPostEvent, LevelTickPreEvent, LevelUnloadEvent,
+    LivingDamagePostEvent, LivingDeathEvent, LivingDeathPostEvent, LivingIncomingDamageEvent,
+    PlayerChangedDimensionEvent, PlayerCloneEvent, PlayerDestroyedBlockEvent, PlayerLoggedInEvent,
+    PlayerLoggedOutEvent, PlayerRef, PlayerRespawnedEvent, PlayerTickPostEvent, PlayerTickPreEvent,
     RegisterCommandsEvent, Registrar, RegistrationContext, RightClickBlockEvent,
     RightClickItemEvent, ServerAboutToStartEvent, ServerHost, ServerStartedEvent,
     ServerStartingEvent, ServerStoppedEvent, ServerStoppingEvent, ServerTickEvent, ServerTickPhase,
@@ -360,6 +359,9 @@ mod sound;
 #[cfg(test)]
 mod client_dispatch_tests;
 
+#[cfg(test)]
+mod test_log;
+
 /// This mod's report, in its own `config/horizon_java/` folder.
 const REPORT: &str = "horizon_java/java-runtime.json";
 /// The folder every jar to run is dropped in, beside the report.
@@ -431,6 +433,11 @@ struct State {
     live_menus: live_menu::Bridge,
     /// Whether the open server is a dedicated one, from `server_about_to_start`.
     dedicated: bool,
+    /// Whether `server_stopping` was told for the server now stopping (reset when it starts).
+    /// Since sdk-814d486 it is not told after a failed start or a failed tick loop, where
+    /// Fabric's `SERVER_STOPPING` and `MinecraftServer.stopServer` still run: `server_stopped`
+    /// counts the callbacks that would have run there.
+    stopping_told: bool,
     /// The world folder and registries the host gives (`server_facts.rs`), read at
     /// `server_about_to_start` and again as each level loads.
     server: Arc<ServerFacts>,
@@ -687,13 +694,18 @@ fn hyphenated_uuid(uuid: u128) -> String {
 impl Hooks for HorizonJava {
     /// Register scoped Sunrise block parts (placement and block-use hooks) for Java mod blocks.
     fn register(&self, registrar: &mut dyn Registrar, context: &RegistrationContext) {
-        // A player's `entity_tick_pre` / `entity_tick_post` come right around its own
-        // `ServerPlayer.tick`, where a held Java menu's first `stillValid` runs (`live_menu.rs`).
-        registrar.entity_tick_each("minecraft:player");
         let mut state = self.lock();
         content::register_placement_parts(&mut state, context, registrar, Arc::clone(&self.state));
         drop(state);
-        content::register_block_parts(&self.state, registrar, context, &self.client);
+        content::register_block_parts(
+            &self.state,
+            &game_dispatch::StateHandle::new(self),
+            registrar,
+            context,
+            &self.client,
+        );
+        // The jars ran (and registered their NeoForge attachment types) in the parts above.
+        content::register_attachment_keys(&self.lock(), registrar, context);
         content::register_item_parts(&self.state, registrar, context, &self.client);
         self.refresh_game_hook_plan_bits();
     }
@@ -783,6 +795,7 @@ impl Hooks for HorizonJava {
         self.ensure_jars(host.game_version());
         let mut state = self.lock();
         state.dedicated = event.dedicated;
+        state.stopping_told = false;
         state.players.clear();
         state.levels.clear();
         state.tick_count = 0;
@@ -828,8 +841,10 @@ impl Hooks for HorizonJava {
         );
     }
 
-    /// Immediately after `server_about_to_start`, before the server accepts play (NeoForge's
-    /// `ServerStartingEvent`). The runtime records that event on `server_started` with the
+    /// After the levels loaded, the spawn was prepared and the first save ran, before the server
+    /// accepts play: NeoForge's `ServerStartingEvent` at the end of `initServer`, where v3 of the
+    /// hook tells it on both servers (v2 told an integrated server's right after
+    /// `server_about_to_start`). The runtime records that event on `server_started` with the
     /// Fabric field; its source keeps the two apart.
     fn server_starting(&self, host: &mut dyn ServerHost, event: &mut ServerStartingEvent) {
         self.fire_bridged(
@@ -871,6 +886,7 @@ impl Hooks for HorizonJava {
             Some((Some(GameObject::server(state.dedicated)), Vec::new()))
         });
         let mut state = self.lock();
+        state.stopping_told = true;
         // One line per jar with the counts the report now holds: the report is the authority, but
         // the log must never make a jar with failing listeners, or one that leaned on a counted
         // call since its start, look like a clean one.
@@ -887,6 +903,7 @@ impl Hooks for HorizonJava {
     /// state stays: the entrypoints ran at the content phase, and the next world this process
     /// hosts reuses it.
     fn server_stopped(&self, host: &mut dyn ServerHost, event: &mut ServerStoppedEvent) {
+        self.count_untold_stopping();
         self.fire_bridged(
             Some(&mut *host),
             Lifecycle::None,
@@ -1039,31 +1056,26 @@ impl Hooks for HorizonJava {
         self.on_player_tick_post(host, event.player);
     }
 
-    /// Whether the game should tell entity ticks: while a jar holds a Java menu for a player,
-    /// whose `ServerPlayer.tick` runs the menu's first check (`live_menu.rs`).
-    fn entity_tick_listened(
+    /// A player is about to tick (`tickNonPassenger`): its held Java menu's `broadcastChanges`
+    /// and first `stillValid` (`ServerPlayer.tick` offsets 38-65). `entity_tick_pre` v5 is told
+    /// for every observed entity, one per call (the `entity_tick_listened` opt-in and the
+    /// `entity_tick_each` filter are gone), so `live_menu` checks the kind first. Never cancels.
+    fn entity_tick_pre(
         &self,
         host: HostSide<'_>,
-        event: &mut mod_api::EntityTickListenedEvent,
-    ) {
-        if matches!(host, HostSide::Server(_)) && live_menu::any_held(self) {
-            event.listened = true;
-        }
-    }
-
-    /// A player is about to tick (`tickNonPassenger`): its held Java menu's `broadcastChanges`
-    /// and first `stillValid` (`ServerPlayer.tick` offsets 38-65).
-    fn entity_tick_pre(&self, host: HostSide<'_>, event: &mut mod_api::EntityTickPreEvent<'_>) {
+        event: &mut mod_api::EntityTickPreEvent<'_>,
+    ) -> Flow {
         if let HostSide::Server(host) = host {
-            live_menu::entity_tick_pre(self, host, event.entities, event.kinds);
+            live_menu::entity_tick_pre(self, host, event.entity, event.kind);
         }
+        Flow::Continue
     }
 
     /// A player ticked: whether its menu's first check ran before a block change it would have
     /// seen (`live_menu.rs`).
     fn entity_tick_post(&self, host: HostSide<'_>, event: &mut mod_api::EntityTickPostEvent<'_>) {
         if let HostSide::Server(host) = host {
-            live_menu::entity_tick_post(self, host, event.entities, event.kinds);
+            live_menu::entity_tick_post(self, host, event.entity, event.kind);
         }
     }
 
@@ -1187,6 +1199,42 @@ impl Hooks for HorizonJava {
     /// A player joined (Fabric's `ServerPlayConnectionEvents.JOIN` and
     /// `ServerPlayerEvents.JOIN`, NeoForge's `PlayerLoggedInEvent`).
     fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
+        // A Java menu of this player's last `ServerPlayer` whose close Sunrise never told after
+        // their logout: it closes now, as a disconnect's, before the new `ServerPlayer` exists,
+        // and is counted (the moment is not vanilla's).
+        let untold: Vec<String> = {
+            let state = self.lock();
+            if state.live_menus.disconnecting.contains_key(&event.player) {
+                (state.jars.iter())
+                    .filter(|jar| jar.host.player_open_menu(event.player).is_some())
+                    .map(|jar| jar.row.id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if self
+            .lock()
+            .live_menus
+            .disconnecting
+            .contains_key(&event.player)
+        {
+            live_menu::close_for_removal(
+                self,
+                &mut *host,
+                event.player,
+                live_menu::Removal::Disconnected,
+                None,
+            );
+            let mut state = self.lock();
+            for jar in &mut state.jars {
+                if untold.contains(&jar.row.id) {
+                    jar.host
+                        .note_unknown_game_hook("sunrise#live_menu:removal_not_told");
+                }
+            }
+            live_menu::finish_disconnect(&mut state, event.player);
+        }
         // A login is a new `ServerPlayer`: its session. An entry left from an earlier session
         // that never heard its logout is not this player.
         self.lock().forget_leaver(event.player);
@@ -1230,33 +1278,35 @@ impl Hooks for HorizonJava {
     }
 
     /// A player left (Fabric's `ServerPlayConnectionEvents.DISCONNECT` and
-    /// `ServerPlayerEvents.LEAVE`, NeoForge's `PlayerLoggedOutEvent`). The player is already off
-    /// the list when a listener hears it, as the hook says.
+    /// `ServerPlayerEvents.LEAVE`, NeoForge's `PlayerLoggedOutEvent`), told at `PlayerList.remove`
+    /// entry, before `Player.remove` closes their menu. While the listeners run, the façade has
+    /// them off its online list and as the departing player (`departed`).
     fn player_logged_out(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
-        // A Java menu still held for the leaver (Sunrise told no `menu_closed` before this):
-        // `Player.remove` closes it, and a disconnected player's inputs drop (`live_menu.rs`).
-        live_menu::close_for_removal(
-            self,
-            &mut *host,
-            event.player,
-            live_menu::Removal::Disconnected,
-            None,
-        );
         // The leaver's last entry, taken before the refresh drops them (or kept by an earlier
         // refresh that already did): the same `ServerPlayer`.
         let leaving = {
             let mut state = self.lock();
             let leaving = state.take_leaver(event.player);
-            // The leaver's `ServerPlayer` is gone: what callbacks kept on it is dropped, and so
-            // is any Java menu a jar held as its `containerMenu`.
-            for object in leaving
+            let objects: Vec<GameObject> = leaving
                 .iter()
                 .filter_map(|entry| game_hooks::player_of(entry, 0))
-            {
-                game_hooks::forget(&mut state, &object);
-            }
-            for jar in &mut state.jars {
-                jar.host.server_player_removed(event.player);
+                .collect();
+            if live_menu::held_window(&state, event.player).is_some() {
+                // `PlayerList.remove` posts the logout first and `Player.remove` closes the menu
+                // after (sdk-814d486's `player_logged_out` v3 is told at `PlayerList.remove`
+                // entry): the listeners below still see the Java menu held, and its close runs
+                // from the removal hooks that follow, which then forget the old `ServerPlayer`
+                // (`live_menu::close_held`, `finish_disconnect`).
+                state.live_menus.disconnecting.insert(event.player, objects);
+            } else {
+                // The leaver's `ServerPlayer` is gone: what callbacks kept on it is dropped, and
+                // so is anything a jar kept as its `containerMenu`.
+                for object in &objects {
+                    game_hooks::forget(&mut state, object);
+                }
+                for jar in &mut state.jars {
+                    jar.host.server_player_removed(event.player);
+                }
             }
             leaving
         };
@@ -1297,13 +1347,6 @@ impl Hooks for HorizonJava {
         );
     }
 
-    /// A window a mod opened closed (the player closed it, something replaced it, or the
-    /// player left). A jar holding the Java menu behind it runs its close, and what that close
-    /// opens goes out on Sunrise (`block_use.rs`).
-    fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClosedEvent) {
-        block_use::menu_closed(self, host, event.uuid, event.window);
-    }
-
     /// A menu opened for a player, by anything: the `ServerPlayer`'s `containerCounter` moved,
     /// which every jar's block-use model follows (`block_use.rs`). It is read from the player
     /// (`PlayerRef::container_counter`), not from the menu: Sunrise has no handle for some menus
@@ -1319,6 +1362,28 @@ impl Hooks for HorizonJava {
             .and_then(|player| player.container_counter(&*host));
         let mut state = self.lock();
         block_use::container_opened(&mut state, event.player, container_id);
+    }
+
+    /// A menu closed for a player (`ServerPlayer.doCloseContainer`, after the menu's `removed`):
+    /// a Java menu a jar holds behind that window runs its close (`block_use::menu_closed`).
+    ///
+    /// The pinned SDK told this through the global `menu_closed` hook, which sdk-814d486 removed.
+    /// Its replacement for a menu's own teardown, `MenuPart::menu_removed`, reaches only the
+    /// part of the package that owns the menu type: this mod's part (`live_menu::JavaMenuPart`)
+    /// only when the jar's baked package is `served_by` this mod. This hook is told for every
+    /// close, so it carries the close for the rest. Running the close is idempotent: once one
+    /// hook ran it, no jar holds the window any more and the other does nothing.
+    fn player_container_close(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerContainerCloseEvent<'_>,
+    ) {
+        // `None` for menus Sunrise has no handle for (crafting tables, merchants...), which are
+        // never a jar's mod menu.
+        let Some(window) = event.menu.and_then(|menu| menu.container_id(&*host)) else {
+            return;
+        };
+        block_use::menu_closed(self, host, event.player.uuid(), window);
     }
 
     /// A player's data was copied to their new player (Fabric's `COPY_FROM`, NeoForge's
@@ -1383,18 +1448,6 @@ impl Hooks for HorizonJava {
         }
     }
 
-    /// A player is about to die (`ServerPlayer.die` HEAD): the game-class callbacks bound there.
-    fn player_died(&self, host: &mut dyn ServerHost, event: &mut PlayerDiedEvent<'_>) {
-        let (uuid, cause) = (event.player, event.cause.unwrap_or("unknown").to_owned());
-        self.game_hooks(Some(host), "player_died", |state| {
-            let source = game_hooks::damage_source(state, &cause);
-            Some((
-                Some(game_hooks::player(state, uuid, 0)?),
-                vec![Arg::Object(source)],
-            ))
-        });
-    }
-
     /// A player moved to another dimension (Fabric's `AFTER_PLAYER_CHANGE_LEVEL`, NeoForge's
     /// `PlayerChangedDimensionEvent`).
     fn player_changed_dimension(
@@ -1441,7 +1494,14 @@ impl Hooks for HorizonJava {
 
     /// An entity left a server level (Fabric's `ServerEntityEvents.ENTITY_UNLOAD`, NeoForge's
     /// `EntityLeaveLevelEvent`).
-    fn entity_leave_level(&self, host: &mut dyn ServerHost, event: &mut EntityLeaveLevelEvent<'_>) {
+    ///
+    /// `entity_leave_level` v4 is told on both sides; the bridge hears the server's, as Fabric's
+    /// `ServerEntityEvents.ENTITY_UNLOAD` (a client level's untracking was never told before
+    /// this version, and no client event is bridged from it).
+    fn entity_leave_level(&self, host: HostSide<'_>, event: &mut EntityLeaveLevelEvent<'_>) {
+        let HostSide::Server(host) = host else {
+            return;
+        };
         let context = EventContext {
             level: Some(event.dimension.to_owned()),
             entity: Some(FacadeEntity {
@@ -1503,11 +1563,13 @@ impl Hooks for HorizonJava {
     /// `Level.removeBlock` succeeded; NeoForge has no event here). The level is the acting
     /// player's (`destroyBlock`'s `this.level`), and the `BlockEntity` argument is `null` when no
     /// block entity stood there.
-    fn player_destroyed_block(
-        &self,
-        host: &mut dyn ServerHost,
-        event: &mut PlayerDestroyedBlockEvent,
-    ) {
+    ///
+    /// v2 is also told on the breaking client (its predicted removal); Fabric's `AFTER` is
+    /// server-side (`ServerPlayerGameMode.destroyBlock`), so only the server's is bridged.
+    fn player_destroyed_block(&self, host: HostSide<'_>, event: &mut PlayerDestroyedBlockEvent) {
+        let HostSide::Server(host) = host else {
+            return;
+        };
         let level = host
             .players()
             .acting_player()
@@ -1715,7 +1777,9 @@ impl Hooks for HorizonJava {
         let context = EventContext {
             entity: Some(FacadeEntity {
                 id: event.entity as i32,
-                // The hook names the dead entity and the killing blow, not its type.
+                // The type stays unnamed, as v1 of the hook gave none. v2 names it
+                // (`event.kind`): using it changes what a listener's type reads answer, which
+                // needs its own fixture first (a follow-up, not part of the SDK bump).
                 kind: String::new(),
                 level: None,
             }),
@@ -1732,8 +1796,19 @@ impl Hooks for HorizonJava {
         );
     }
 
-    /// A living entity is about to die (Fabric's `ServerLivingEntityEvents.ALLOW_DEATH`, NeoForge's
-    /// `LivingDeathEvent`).
+    /// A living entity is about to die. The three Java moments of a death, in vanilla's order:
+    ///
+    /// 1. Fabric's `ServerLivingEntityEvents.ALLOW_DEATH`, in `LivingEntity.hurtServer` before
+    ///    `die` is called: a cancel there means `die` never runs, nor anything in it;
+    /// 2. the `die(DamageSource)` HEAD callbacks a jar's Mixins inject (`ServerPlayer.die` for a
+    ///    server player, `LivingEntity.die` for a mob: `ServerPlayer.die` does not call it);
+    /// 3. NeoForge's `LivingDeathEvent`, which `CommonHooks.onLivingDeath` posts at the start of
+    ///    `die`'s own body, after its HEAD injections: a cancel returns from `die`.
+    ///
+    /// The bridged event is one runtime event for both loaders (`GameEvent::LivingAllowDeath`),
+    /// so it fires twice, split by loader around the HEAD callbacks: a NeoForge listener sees
+    /// what a HEAD callback did, and its cancel no longer keeps that callback from running.
+    /// Either cancel is the hook's (`Flow::Cancel`): Sunrise then skips the death.
     fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
         let context = EventContext {
             entity: Some(FacadeEntity {
@@ -1744,34 +1819,29 @@ impl Hooks for HorizonJava {
             damage: Some(event.source.damage_type.to_owned()),
             ..EventContext::default()
         };
-        let fired = self.fire_bridged(
+        let fabric =
+            |listener: &GameListener| listener.loader == runtime::events::EventLoader::Fabric;
+        let allowed = self.fire_bridged(
+            Some(&mut *host),
+            Lifecycle::None,
+            GameEvent::LivingAllowDeath,
+            self.dedicated(),
+            context.clone(),
+            fabric,
+        );
+        if allowed.cancelled {
+            return Flow::Cancel;
+        }
+        self.run_die_head(host, event);
+        let posted = self.fire_bridged(
             Some(&mut *host),
             Lifecycle::None,
             GameEvent::LivingAllowDeath,
             self.dedicated(),
             context,
-            |_| true,
+            |listener| !fabric(listener),
         );
-        // `LivingEntity.die(DamageSource)` HEAD, for a mob: `ServerPlayer.die` does not call it.
-        // The hook's cancel keeps the mob alive, a Mixin's skips only `die`'s body: a jar with a
-        // cancellable callback here is not run (`game_hooks.rs`).
-        // Fabric's `ALLOW_DEATH` runs in `hurtServer` before `die`: a cancel there means `die`,
-        // and its HEAD callbacks, never run. (NeoForge runs them first, then `LivingDeathEvent`:
-        // a departure for NeoForge jars.) Vanilla subclasses that work before `super.die`
-        // (Villager, Wolf, Raider...) do it after these callbacks here: a named departure.
-        if event.kind != "minecraft:player" && !fired.cancelled {
-            let (id, kind) = (event.entity as i32, event.kind.to_owned());
-            let damage = event.source.damage_type.to_owned();
-            self.game_hooks(Some(host), "living_death", |state| {
-                let source = game_hooks::damage_source(state, &damage);
-                let mut mob = GameObject::entity(id, &kind, true);
-                if let Some(incarnation) = state.entity_incarnation(id) {
-                    mob = mob.with_entity_incarnation(incarnation);
-                }
-                Some((Some(mob), vec![Arg::Object(source)]))
-            });
-        }
-        if fired.cancelled {
+        if posted.cancelled {
             Flow::Cancel
         } else {
             Flow::Continue
@@ -1817,7 +1887,7 @@ impl Hooks for HorizonJava {
         host: &mut dyn ServerHost,
         event: &mut EntityJoinLevelEvent<'_>,
     ) -> Flow {
-        let entity_id = event.entity as i32;
+        let entity_id = event.subject.id() as i32;
         if event.kind != "minecraft:player" {
             self.lock().begin_entity(entity_id);
         }
@@ -1943,6 +2013,71 @@ impl HorizonJava {
         // The player's held Java menu: `ServerPlayer.tick`'s `broadcastChanges` and
         // `stillValid`, then `doTick`'s second `stillValid` (`live_menu.rs`).
         live_menu::player_tick(self, host, player);
+    }
+
+    /// The `die(DamageSource)` HEAD callbacks of a death no Fabric `ALLOW_DEATH` listener
+    /// cancelled ([`Hooks::living_death`] step 2).
+    ///
+    /// A server player runs the `player_died` site (`ServerPlayer.die` HEAD): Sunrise's own
+    /// `player_died` hook is gone from the pinned SDK, and `living_death` is told at the same
+    /// death. A mob runs the `living_death` site (`LivingEntity.die` HEAD). A cancellable callback
+    /// at either site is refused when it registers (`game_hooks.rs`): a Mixin's cancel would skip
+    /// only `die`'s body, which the hook cannot carry. Vanilla subclasses that work before
+    /// `super.die` (Villager, Wolf, Raider...) do it after these callbacks here: a named
+    /// departure.
+    fn run_die_head(&self, host: &mut dyn ServerHost, event: &LivingDeathEvent<'_>) {
+        let damage = event.source.damage_type.to_owned();
+        if event.kind == "minecraft:player" {
+            let player = host
+                .players()
+                .server_players()
+                .into_iter()
+                .find(|player| player.entity().id() == event.entity)
+                .map(|player| player.uuid());
+            match player {
+                Some(uuid) => self.game_hooks(Some(host), "player_died", |state| {
+                    let source = game_hooks::damage_source(state, &damage);
+                    Some((
+                        Some(game_hooks::player(state, uuid, 0)?),
+                        vec![Arg::Object(source)],
+                    ))
+                }),
+                // A player entity the server does not list: no object to run the callbacks on,
+                // counted as unlisted like any other firing with no player.
+                None => self.game_hooks(Some(host), "player_died", |_| None),
+            };
+        } else {
+            let (id, kind) = (event.entity as i32, event.kind.to_owned());
+            self.game_hooks(Some(host), "living_death", |state| {
+                let source = game_hooks::damage_source(state, &damage);
+                let mut mob = GameObject::entity(id, &kind, true);
+                if let Some(incarnation) = state.entity_incarnation(id) {
+                    mob = mob.with_entity_incarnation(incarnation);
+                }
+                Some((Some(mob), vec![Arg::Object(source)]))
+            });
+        }
+    }
+
+    /// `server_stopping` v2 is NeoForge's `ServerStoppingEvent` exactly: not told when the
+    /// start failed or the tick loop ended in an error. Fabric's `SERVER_STOPPING` and a Mixin
+    /// at `MinecraftServer.stopServer` HEAD run on those paths all the same, so a jar with one
+    /// that never ran is counted (`sunrise#server_stopping:not_told`) instead of looking clean.
+    pub(crate) fn count_untold_stopping(&self) {
+        let mut state = self.lock();
+        if std::mem::replace(&mut state.stopping_told, false) {
+            return;
+        }
+        for jar in &mut state.jars {
+            let fabric = jar.listeners.iter().any(|listener| {
+                listener.event == GameEvent::ServerStopping
+                    && listener.loader == runtime::events::EventLoader::Fabric
+            });
+            if fabric || !jar.hooks.entries("server_stopping").is_empty() {
+                jar.host
+                    .note_unknown_game_hook("sunrise#server_stopping:not_told");
+            }
+        }
     }
 
     #[cfg(test)]
@@ -2310,9 +2445,7 @@ impl HorizonJava {
     /// clocks the host does not give is left out: a level in `getAllLevels()` with a made-up
     /// time would answer `getGameTime()` with a value nobody read.
     fn refresh_levels(&self, host: &dyn ServerHost) {
-        let levels: Vec<FacadeLevel> = host
-            .levels()
-            .list_levels()
+        let levels: Vec<FacadeLevel> = server_levels(host)
             .into_iter()
             .filter_map(|level| level_entry(host, level))
             .collect();
@@ -3075,6 +3208,18 @@ fn level_entry(host: &dyn Host, level: LevelRef) -> Option<FacadeLevel> {
     })
 }
 
+/// The loaded server levels (`MinecraftServer.getAllLevels`), Overworld first, from the levels
+/// service's visit. A service that cannot answer (no world) lists none, so every read that
+/// needs a level refuses instead of guessing one.
+pub(crate) fn server_levels(host: &dyn ServerHost) -> Vec<LevelRef> {
+    let mut levels = Vec::new();
+    let _ = host.levels().visit_levels(&mut |level| {
+        levels.push(level);
+        std::ops::ControlFlow::Continue(())
+    });
+    levels
+}
+
 /// The runtime's view of the command source.
 ///
 /// Every source's level is the fact the mod API names, and unknown when it names none. A
@@ -3086,7 +3231,7 @@ fn level_entry(host: &dyn Host, level: LevelRef) -> Option<FacadeLevel> {
 /// the level the host names for the player's entity, or unknown when it names none.
 fn runtime_source(source: &CommandSource, host: &dyn ServerHost) -> RuntimeSource {
     let level = source.permission().level();
-    let levels = host.levels().list_levels();
+    let levels = server_levels(host);
     let dimension_of = |key: DimensionKey| {
         levels
             .iter()
@@ -3943,34 +4088,54 @@ fn report_json(state: &State, client: &client::State) -> serde_json::Value {
     })
 }
 
+/// Write the report to `config/horizon_java/java-runtime.json` in the game's config folder
+/// (`ConfigHost::config_dir`, NeoForge's `FMLPaths.CONFIGDIR`). The SDK's config-file service
+/// is gone: mods write their own files there with `std::fs`, creating the folder themselves.
 fn write_report(
     host: &dyn Host,
     state: &mut State,
     client: &client::State,
-) -> Result<String, ConfigFileError> {
-    let path = ConfigPath::new(REPORT)?;
+) -> std::io::Result<String> {
+    let path = host.config_dir().join(REPORT);
     state.sync_counted();
     let report = report_json(state, client);
     let mut bytes = serde_json::to_vec_pretty(&report).unwrap_or_default();
     bytes.push(b'\n');
-    host.config_files().write(&path, &bytes)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, &bytes)?;
     Ok(format!("config/{REPORT}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mod_api::{
-        ConfigEntry, ConfigFileError, ConfigFiles, ConfigPath, Dist, EntityRef, Identifier,
-        PermissionLevel, WorldEpoch,
-    };
-    use std::path::PathBuf;
+    use mod_api::{Dist, EntityRef, Identifier, PermissionLevel, WorldEpoch};
+    use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    static REPORT_BYTES: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+    /// The test host's `config/` folder: one per test process, so the report the code under
+    /// test writes there with `std::fs` is read back from disk.
+    fn report_config_dir() -> &'static Path {
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            std::env::temp_dir()
+                .join(format!("horizon-java-report-test-{}", std::process::id()))
+                .join("config")
+        })
+    }
 
-    fn report_bytes() -> &'static Mutex<Option<Vec<u8>>> {
-        REPORT_BYTES.get_or_init(|| Mutex::new(None))
+    /// Remove the report a previous test wrote.
+    fn clear_report() {
+        let _ = std::fs::remove_file(report_config_dir().join(REPORT));
+    }
+
+    /// The report as written, parsed.
+    fn read_report() -> serde_json::Value {
+        let bytes =
+            std::fs::read(report_config_dir().join(REPORT)).expect("the report was written");
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     /// The tests that read `REPORT_BYTES` back hold this for their whole run: each clears the
@@ -3982,37 +4147,6 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
-    struct ReportFiles;
-    impl ConfigFiles for ReportFiles {
-        fn read(&self, _file: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
-            report_bytes()
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or(ConfigFileError::NotFound)
-        }
-        fn write(&self, _file: &ConfigPath, bytes: &[u8]) -> Result<(), ConfigFileError> {
-            *report_bytes().lock().unwrap() = Some(bytes.to_vec());
-            Ok(())
-        }
-        fn list(
-            &self,
-            _folder: &ConfigPath,
-            _after: Option<&str>,
-            _limit: u32,
-        ) -> Result<Vec<ConfigEntry>, ConfigFileError> {
-            Ok(Vec::new())
-        }
-        fn stat(&self, _path: &ConfigPath) -> Result<Option<mod_api::ConfigStat>, ConfigFileError> {
-            Ok(None)
-        }
-        fn remove(&self, _file: &ConfigPath) -> Result<bool, ConfigFileError> {
-            Ok(report_bytes().lock().unwrap().take().is_some())
-        }
-    }
-
-    static REPORT_FILES: ReportFiles = ReportFiles;
 
     struct ReportHost;
     impl Host for ReportHost {}
@@ -4029,12 +4163,8 @@ mod tests {
         fn on(&self, _mod_id: &str) -> bool {
             true
         }
-        fn setting(&self, _mod_id: &str, _key: &str) -> Option<String> {
-            None
-        }
-        fn set_setting(&self, _mod_id: &str, _key: &str, _value: &str) {}
-        fn config_files(&self) -> &'static dyn ConfigFiles {
-            &REPORT_FILES
+        fn config_dir(&self) -> &Path {
+            report_config_dir()
         }
         fn dimension(&self) -> &'static str {
             "minecraft:overworld"
@@ -4048,18 +4178,6 @@ mod tests {
     }
     impl mod_api::prelude::ConfigClientHost for ReportHost {
         fn translate(&self, _key: &str) -> Option<String> {
-            None
-        }
-        fn setting_bool(&self, _key: &str) -> Option<bool> {
-            None
-        }
-        fn setting_choice(&self, _key: &str) -> Option<u32> {
-            None
-        }
-        fn setting_f64(&self, _key: &str) -> Option<f64> {
-            None
-        }
-        fn setting_color(&self, _key: &str) -> Option<u32> {
             None
         }
     }
@@ -4076,7 +4194,7 @@ mod tests {
     #[test]
     fn client_setup_leave_rejoin_stop_and_second_setup_keep_one_listener() {
         let _serial = report_test_guard();
-        *report_bytes().lock().unwrap() = None;
+        clear_report();
         let java = HorizonJava::default();
         install_client_fixture(&java);
         let mut host = ReportHost;
@@ -4094,8 +4212,7 @@ mod tests {
         java.on_client_stopping(&mut host);
         assert_eq!(java.lock_client().resident_count(), 0);
         assert!(!java.lock_client().world_loaded());
-        let report: serde_json::Value =
-            serde_json::from_slice(report_bytes().lock().unwrap().as_ref().unwrap()).unwrap();
+        let report = read_report();
         assert_eq!(report["client_jars"].as_array().unwrap().len(), 1);
         java.on_client_setup();
         let client = java.lock_client();
@@ -4106,14 +4223,13 @@ mod tests {
     #[test]
     fn client_stages_run_and_persist_success_failure_counters() {
         let _serial = report_test_guard();
-        *report_bytes().lock().unwrap() = None;
+        clear_report();
         let java = HorizonJava::default();
         install_client_fixture(&java);
         let mut host = ReportHost;
         java.on_client_setup();
         java.on_client_stopping(&mut host);
-        let report: serde_json::Value =
-            serde_json::from_slice(report_bytes().lock().unwrap().as_ref().unwrap()).unwrap();
+        let report = read_report();
         let row = &report["client_jars"][0];
         assert_eq!(row["verdict"], "ran-partial");
         assert_eq!(row["client"]["entrypoints_ran"], 2);
@@ -4868,6 +4984,7 @@ mod tests {
             damage_type: "minecraft:player_attack",
             causing: 3,
             direct: 3,
+            direct_type: Some("minecraft:player"),
             position: None,
         };
         // A fresh hit has an original and nothing else set, so the context takes the base from

@@ -7,36 +7,53 @@
 //!
 //! 1. [`open`] reads every online player's entry for each of the jar's registered types into a
 //!    snapshot the runtime answers holder calls from: absent, one of this jar's values (the
-//!    [`JavaAttachment`] marker this bridge stored, by token), or a saved compound not decoded yet;
+//!    [`GameAttachment::Java`] marker this bridge stored, by token), or a saved compound not
+//!    decoded yet;
 //! 2. the listeners (or the command) run;
 //! 3. [`close`] lets the runtime re-encode every live value (R1, departure D4), then applies the
 //!    runtime's journal of `store`/`discard` calls to the game's store.
 //!
-//! The marker stored as the value is an `Arc<JavaAttachment>`: the Java object itself never leaves
-//! the runtime. Values are stored with `sync: false` (D5) and the per-type compound the codec
-//! wrote as `encoded`, which the game saves under `horizon:attachments.<ns>.<path>.value` (D1).
+//! The game reaches a value only through a typed [`AttachmentKey`] its registration issued
+//! (since sdk-814d486; the string-keyed store is the engine's own). [`register_keys`] declares
+//! one game attachment type per bridged Java id in `Hooks::register`, after the jars ran their
+//! `RegisterEvent`: persistent when NeoForge's is (`serialize`), copied on death when NeoForge's
+//! is (`copyOnDeath`), never synced (D5). The game can declare an id only in a namespace this
+//! mod owns or serves; a jar type outside them has no key, and every holder call on it is
+//! refused by name (counted) instead of being answered.
+//!
+//! The value under a key is a [`GameAttachment`]: the Java object itself never leaves the
+//! runtime. Its codec saves the compound the Java codec last wrote (R1), which the game keeps
+//! under the id in its own envelope (D1), and reads a saved compound back as
+//! [`GameAttachment::Saved`] for the runtime to decode with the jar's codec.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use mod_api::{
-    AttachmentCodec, AttachmentError, AttachmentForm, AttachmentPolicy, AttachmentStore,
-    AttachmentType, AttachmentWrite, Compound, Holder, OriginalPlayer, ServerHost, Tag,
+    AttachmentCodec, AttachmentDescriptor, AttachmentError, AttachmentKey, CodecContext, Compound,
+    Holder, Host, OriginalPlayer, Registrar, ServerHost, Tag,
 };
 
-use crate::runtime::neoforge_attachments::{StoreEntry, StoreWrite, StoreWriteKind};
+use crate::runtime::neoforge_attachments::{StoreEntry, StoreWrite};
 use crate::runtime::{ExecutionBudget, NativeJar, Nbt, NbtCompound, StdHost};
 use crate::{JAR_BUDGET, LOG};
 
-/// The value this bridge stores in the game's store for one Java attachment value: which jar's
-/// runtime holds the object, and the token it was stored with. A later batch whose snapshot finds
-/// the same token knows the runtime's object is current; anything else (a respawn copy, a
-/// restart's saved compound) is read from the store instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct JavaAttachment {
-    pub(crate) jar: String,
-    pub(crate) token: u64,
+/// The value this bridge keeps in the game's store under a jar attachment's id.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum GameAttachment {
+    /// One of a jar's live Java values: which jar's runtime holds the object, the token it was
+    /// stored with, and the saved form the Java codec last wrote (`None`: nothing to save). A
+    /// later batch whose snapshot finds the same jar and token knows the runtime's object is
+    /// current.
+    Java {
+        jar: String,
+        token: u64,
+        encoded: Option<Compound>,
+    },
+    /// A saved compound the game read back (a restart's save, a respawn's death copy) that no
+    /// jar has decoded yet: the runtime decodes it with the jar's own codec.
+    Saved(Compound),
 }
 
 /// A lifecycle step the runtime must take inside a batch, before the listeners run.
@@ -54,7 +71,144 @@ pub(crate) enum Lifecycle<'a> {
     Left(u128),
 }
 
+type Keys = BTreeMap<String, AttachmentKey<GameAttachment>>;
+
+/// The keys [`register_keys`] was issued this installation, by Java id (`ns:path`): declared on
+/// the registration thread, read by the server's hooks.
+#[cfg(not(test))]
+static KEYS: Mutex<Keys> = Mutex::new(BTreeMap::new());
+
+// The API's test installations are per test thread, so the keys they issue are too: tests run
+// in parallel and each installs its own parts.
+#[cfg(test)]
+thread_local! {
+    static KEYS: RefCell<Keys> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// The key the game issued for `id`, if it declared one.
+fn key(id: &str) -> Option<AttachmentKey<GameAttachment>> {
+    #[cfg(not(test))]
+    return KEYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(id)
+        .cloned();
+    #[cfg(test)]
+    return KEYS.with_borrow(|keys| keys.get(id).cloned());
+}
+
+/// Replace the issued keys with a new installation's.
+fn set_keys(keys: Keys) {
+    #[cfg(not(test))]
+    {
+        *KEYS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = keys;
+    }
+    #[cfg(test)]
+    KEYS.with_borrow_mut(|installed| *installed = keys);
+}
+
+/// The game's codec for every persistent bridged type: the saved form is exactly the compound
+/// the jar's codec last wrote (or a saved compound passed through unread); `Ok(None)` (nothing
+/// saved) for a value whose encode produced no bytes, as NeoForge leaves such a key out.
+const CODEC: AttachmentCodec<GameAttachment> = AttachmentCodec {
+    encode: encode_saved_form,
+    decode: decode_saved_form,
+};
+
+fn encode_saved_form(
+    value: &GameAttachment,
+    _: &CodecContext,
+) -> Result<Option<Compound>, AttachmentError> {
+    Ok(match value {
+        GameAttachment::Java { encoded, .. } => encoded.clone(),
+        GameAttachment::Saved(saved) => Some(saved.clone()),
+    })
+}
+
+fn decode_saved_form(
+    saved: &Compound,
+    _: &CodecContext,
+) -> Result<GameAttachment, AttachmentError> {
+    Ok(GameAttachment::Saved(saved.clone()))
+}
+
+/// The types' default. The bridge never reads a value that inserts one (it reads with
+/// `get_existing`, which never inserts), and no other mod is given these keys.
+fn unread_default() -> GameAttachment {
+    GameAttachment::Saved(Compound::new())
+}
+
+/// One Java attachment type the jars registered, as [`register_keys`] declares it.
+pub(crate) struct KeySpec<'a> {
+    pub(crate) jar: &'a str,
+    pub(crate) id: &'a str,
+    pub(crate) serializable: bool,
+    pub(crate) copy_on_death: bool,
+}
+
+/// Declare the game attachment type of every bridged Java id (`Hooks::register`, after the jars
+/// ran NeoForge's `RegisterEvent`), and keep the issued keys for the batches. `may_declare` says
+/// whether the game lets this mod declare an id (its namespace is owned or served: a refused
+/// declaration would fail the whole installation). An id two jars registered is declared once,
+/// for the first; the second jar's values are another jar's under the same key (`Foreign`), as
+/// two NeoForge mods registering one id would collide.
+pub(crate) fn register_keys<'a>(
+    registrar: &mut dyn Registrar,
+    specs: impl IntoIterator<Item = KeySpec<'a>>,
+    may_declare: impl Fn(&str) -> bool,
+) {
+    let mut keys = BTreeMap::new();
+    for spec in specs {
+        if keys.contains_key(spec.id) {
+            log::warn!(
+                "{LOG}: {}: attachment type {} is registered by another jar too; only the first \
+                 is declared to the game",
+                spec.jar,
+                spec.id
+            );
+            continue;
+        }
+        if !may_declare(spec.id) {
+            log::info!(
+                "{LOG}: {}: attachment type {} not declared to the game: its namespace is \
+                 neither owned nor served by {}; its holder calls are refused (run tools/bake.py)",
+                spec.jar,
+                spec.id,
+                crate::content::MOD_ID
+            );
+            continue;
+        }
+        let mut descriptor = AttachmentDescriptor::new(interned(spec.id), unread_default);
+        if spec.serializable {
+            descriptor = descriptor.serialize(CODEC);
+            if spec.copy_on_death {
+                descriptor = descriptor.copy_on_death();
+            }
+        }
+        match registrar.register_attachment_type(descriptor) {
+            Ok(key) => {
+                keys.insert(spec.id.to_owned(), key);
+            }
+            Err(error) => log::warn!(
+                "{LOG}: {}: attachment type {} refused by the game: {error}",
+                spec.jar,
+                spec.id
+            ),
+        }
+    }
+    set_keys(keys);
+}
+
+/// Why calls on `id` are refused when the game issued no key for it.
+fn undeclared(id: &str) -> StoreEntry {
+    StoreEntry::Unreadable(format!(
+        "{id} has no game attachment type (its namespace is neither owned nor served by {})",
+        crate::content::MOD_ID
+    ))
+}
+
 /// The game's `namespace`/`name` of a registered id.
+#[cfg(test)]
 fn split_id(id: &str) -> (&str, &str) {
     id.split_once(':').unwrap_or(("minecraft", id))
 }
@@ -138,45 +292,51 @@ pub(crate) fn tag_to_game(tag: &Nbt) -> Tag {
 /// read (`MissingHolder`, `HolderBusy`) is an `Err` naming the store's answer, so the runtime
 /// refuses their holder calls by name.
 pub(crate) fn snapshot(
-    store: &mut dyn AttachmentStore,
+    host: &mut dyn Host,
     jar: &str,
     ids: &[String],
     players: &[u128],
 ) -> BTreeMap<u128, Result<BTreeMap<String, StoreEntry>, String>> {
     players
         .iter()
-        .map(|&uuid| (uuid, holder_entries(store, jar, ids, Holder::Player(uuid))))
+        .map(|&uuid| (uuid, holder_entries(host, jar, ids, Holder::Player(uuid))))
         .collect()
 }
 
+/// What a stored value is to jar `jar`'s runtime.
+fn entry_of(jar: &str, value: &GameAttachment) -> StoreEntry {
+    match value {
+        GameAttachment::Java {
+            jar: holder, token, ..
+        } if holder == jar => StoreEntry::Ours(*token),
+        GameAttachment::Java { .. } => StoreEntry::Foreign,
+        GameAttachment::Saved(saved) => match to_runtime(saved) {
+            Ok(saved) => StoreEntry::Raw(saved),
+            Err(why) => StoreEntry::Unreadable(why),
+        },
+    }
+}
+
 /// One holder's entries for `ids`, read from the game's store, or why the store could not answer.
+/// `get_existing` lends a decoded value, or reads a saved one back as [`GameAttachment::Saved`]
+/// (which saves the same bytes again), and never inserts a default.
 fn holder_entries(
-    store: &mut dyn AttachmentStore,
+    host: &mut dyn Host,
     jar: &str,
     ids: &[String],
     holder: Holder,
 ) -> Result<BTreeMap<String, StoreEntry>, String> {
     ids.iter()
         .map(|id| {
-            let (namespace, name) = split_id(id);
-            let entry = match store.decoded(holder, namespace, name) {
-                Err(error) => return Err(format!("the game's store answered {error:?}")),
-                Ok(Some(value)) => match value.downcast_ref::<JavaAttachment>() {
-                    Some(ours) if ours.jar == jar => StoreEntry::Ours(ours.token),
-                    _ => StoreEntry::Foreign,
-                },
-                Ok(None) => match store.saved(holder, namespace, name) {
-                    Ok(Some(saved)) => match to_runtime(&saved) {
-                        Ok(saved) => StoreEntry::Raw(saved),
-                        Err(why) => StoreEntry::Unreadable(why),
-                    },
-                    Ok(None) => StoreEntry::Absent,
-                    Err(error) => StoreEntry::Unreadable(format!(
-                        "the saved entry could not be read: {error:?}"
-                    )),
-                },
+            let Some(key) = key(id) else {
+                return Ok((id.clone(), undeclared(id)));
             };
-            Ok((id.clone(), entry))
+            let entry = key
+                .get_existing(host, holder, |value| {
+                    value.map(|value| entry_of(jar, value))
+                })
+                .map_err(|error| format!("the game's store answered {error:?}"))?;
+            Ok((id.clone(), entry.unwrap_or(StoreEntry::Absent)))
         })
         .collect()
 }
@@ -196,19 +356,8 @@ impl OriginalEntries for RefCell<&mut OriginalPlayer<'_>> {
 }
 
 /// The old player's entries for `ids`: the same `Ours`/`Foreign`/`Raw`/`Absent` answers
-/// [`holder_entries`] gives for a live player, from the old player's own store.
-///
-/// Since d404b5f02f the game lends that store only through [`OriginalPlayer`]'s typed
-/// `AttachmentType<T>` reads (`Holder::OriginalPlayer` on the server's store is gone), so each id
-/// is read with two keys of this bridge's value type, neither of which writes anything:
-///
-/// 1. `with_decoded_attachment` borrows a decoded value. A [`JavaAttachment`] is ours or another
-///    jar's, as before. An error is the store's answer for the whole holder, as before.
-/// 2. Otherwise `existing_attachment` with a probe codec: a value decoded as another Rust type
-///    answers `TypeMismatch` (another mod's value: `Foreign`); a saved compound reaches the
-///    probe's `decode`, which copies it out and fails, so nothing is decoded or cached (`Raw`);
-///    nothing at all is `Ok(None)` (`Absent`). Any other error is the saved read's
-///    (`Unreadable`), as `store.saved` failing was before.
+/// [`holder_entries`] gives for a live player, from the old player's own store, which the game
+/// lends through [`OriginalPlayer::existing_attachment`] with the same keys.
 fn original_entries(
     original: &mut OriginalPlayer<'_>,
     jar: &str,
@@ -216,88 +365,20 @@ fn original_entries(
 ) -> Result<BTreeMap<String, StoreEntry>, String> {
     ids.iter()
         .map(|id| {
-            let (namespace, name) = split_id(id);
-            let (namespace, name) = (interned(namespace), interned(name));
-            let decoded = AttachmentType::<JavaAttachment> {
-                namespace,
-                name,
-                default: unread_default,
-                codec: None,
-                copy_on_death: false,
-                sync: false,
+            let Some(key) = key(id) else {
+                return Ok((id.clone(), undeclared(id)));
             };
-            let ours = |value: &JavaAttachment| {
-                if value.jar == jar {
-                    StoreEntry::Ours(value.token)
-                } else {
-                    StoreEntry::Foreign
-                }
-            };
-            match original.with_decoded_attachment(&decoded, |value| value.map(ours)) {
-                Err(error) => return Err(format!("the game's store answered {error:?}")),
-                Ok(Some(entry)) => return Ok((id.clone(), entry)),
-                Ok(None) => {}
-            }
-            let probe = AttachmentType::<JavaAttachment> {
-                namespace,
-                name,
-                default: unread_default,
-                codec: Some(AttachmentCodec {
-                    encode: probe_encode,
-                    decode: probe_decode,
-                }),
-                copy_on_death: false,
-                sync: false,
-            };
-            SAVED_PROBE.with(|slot| slot.borrow_mut().take());
-            let answer = original.existing_attachment(&probe);
-            let saved = SAVED_PROBE.with(|slot| slot.borrow_mut().take());
-            let entry = match (saved, answer) {
-                (Some(saved), _) => match to_runtime(&saved) {
-                    Ok(saved) => StoreEntry::Raw(saved),
-                    Err(why) => StoreEntry::Unreadable(why),
-                },
-                (None, Ok(None)) => StoreEntry::Absent,
-                // A decoded `JavaAttachment` step 1 already answered; kept for completeness.
-                (None, Ok(Some(value))) => ours(&value),
-                (None, Err(AttachmentError::TypeMismatch)) => StoreEntry::Foreign,
-                (None, Err(error)) => {
-                    StoreEntry::Unreadable(format!("the saved entry could not be read: {error:?}"))
-                }
-            };
-            Ok((id.clone(), entry))
+            let entry = original
+                .existing_attachment(&key, |value| value.map(|value| entry_of(jar, value)))
+                .map_err(|error| format!("the game's store answered {error:?}"))?;
+            Ok((id.clone(), entry.unwrap_or(StoreEntry::Absent)))
         })
         .collect()
 }
 
-thread_local! {
-    /// The saved compound [`probe_decode`] was handed, for [`original_entries`] on this thread.
-    static SAVED_PROBE: RefCell<Option<Compound>> = const { RefCell::new(None) };
-}
-
-/// The probe key's decoder: copies the saved compound out and refuses, so the store keeps the
-/// entry saved (`AttachmentType::get_existing` stores only a value that decoded).
-fn probe_decode(saved: &Compound) -> Result<JavaAttachment, AttachmentError> {
-    SAVED_PROBE.with(|slot| *slot.borrow_mut() = Some(saved.clone()));
-    Err(AttachmentError::Decode)
-}
-
-/// The probe key's encoder. Only a store calls it, and the probe never stores.
-fn probe_encode(_: &JavaAttachment) -> Result<Compound, AttachmentError> {
-    Err(AttachmentError::Encode)
-}
-
-/// The reading keys' default. Neither read inserts a default, so nothing ever sees it.
-fn unread_default() -> JavaAttachment {
-    JavaAttachment {
-        jar: String::new(),
-        token: 0,
-    }
-}
-
-/// `AttachmentType` names a key with `&'static str`; a jar's attachment ids are known only at
-/// run time. Each distinct namespace and path is leaked once and reused, so the leak is bounded
-/// by the attachment types the loaded jars registered.
+/// `AttachmentDescriptor` names a type with a `&'static str`; a jar's attachment ids are known
+/// only at run time. Each distinct id is leaked once and reused, so the leak is bounded by the
+/// attachment types the loaded jars registered.
 fn interned(text: &str) -> &'static str {
     static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
     let mut names = NAMES
@@ -311,14 +392,22 @@ fn interned(text: &str) -> &'static str {
     name
 }
 
-/// Applies the runtime's journal to the game's store, in order, and answers a line for each
-/// write the store refused.
-pub(crate) fn apply(
-    store: &mut dyn AttachmentStore,
-    jar: &str,
-    writes: Vec<StoreWrite>,
-) -> Vec<String> {
-    let mut refused = Vec::new();
+/// What [`apply`] could not carry out: a line for each write the store refused, and the counted
+/// calls for each write it carried out only approximately.
+#[derive(Default)]
+pub(crate) struct Applied {
+    pub(crate) refused: Vec<String>,
+    pub(crate) counted: Vec<&'static str>,
+}
+
+/// Applies the runtime's journal to the game's store, in order.
+///
+/// The game decides death copies per type (the descriptor's `copy_on_death`), where the runtime
+/// decides per value: a value of a `copyOnDeath` type whose last encode failed keeps NeoForge's
+/// empty child on save but is not copied on death. The game would copy it, so such a store is
+/// counted (`sunrise#attachment:copy_on_death_per_value`) rather than told as exact.
+pub(crate) fn apply(host: &mut dyn Host, jar: &str, writes: Vec<StoreWrite>) -> Applied {
+    let mut applied = Applied::default();
     for write in writes {
         let (player, id, result) = match write {
             StoreWrite::Store {
@@ -327,41 +416,45 @@ pub(crate) fn apply(
                 token,
                 encoded,
                 copy_on_death,
-                write,
+                write: _,
             } => {
-                let (namespace, name) = split_id(&id);
-                let form = AttachmentForm {
-                    encoded: encoded.as_ref().map(to_game),
-                    // Never `copy_on_death` without bytes: the game's death copy would fail as a
-                    // whole (`InvalidCopyPolicy`) and keep every entry.
-                    policy: AttachmentPolicy {
-                        copy_on_death: copy_on_death && encoded.is_some(),
-                        sync: false,
-                    },
-                    write: match write {
-                        StoreWriteKind::Decoded => AttachmentWrite::Decoded,
-                        StoreWriteKind::Default => AttachmentWrite::Default,
-                        StoreWriteKind::Set => AttachmentWrite::Set,
-                    },
+                let Some(key) = key(&id) else {
+                    applied.refused.push(format!(
+                        "{id} on player {player:032x}: no game attachment type"
+                    ));
+                    continue;
                 };
-                let value = Arc::new(JavaAttachment {
+                if key.policy().copy_on_death && !copy_on_death && encoded.is_some() {
+                    applied
+                        .counted
+                        .push("sunrise#attachment:copy_on_death_per_value");
+                }
+                let value = GameAttachment::Java {
                     jar: jar.to_owned(),
                     token,
-                });
-                let result = store.store(Holder::Player(player), namespace, name, value, form);
+                    encoded: encoded.as_ref().map(to_game),
+                };
+                let result = key.set(host, Holder::Player(player), value);
                 (player, id, result)
             }
             StoreWrite::Discard { player, id } => {
-                let (namespace, name) = split_id(&id);
-                let result = store.discard(Holder::Player(player), namespace, name, false);
+                let Some(key) = key(&id) else {
+                    applied.refused.push(format!(
+                        "{id} on player {player:032x}: no game attachment type"
+                    ));
+                    continue;
+                };
+                let result = key.remove(host, Holder::Player(player)).map(drop);
                 (player, id, result)
             }
         };
         if let Err(error) = result {
-            refused.push(format!("{id} on player {player:032x}: {error:?}"));
+            applied
+                .refused
+                .push(format!("{id} on player {player:032x}: {error:?}"));
         }
     }
-    refused
+    applied
 }
 
 /// Opens one jar's batch if it has types the bridge runs, and takes the lifecycle step. Answers
@@ -388,7 +481,7 @@ pub(crate) fn open(
             _ => None,
         })
         .collect();
-    let view = snapshot(server.attachments(), id, &ids, &players);
+    let view = snapshot(server, id, &ids, &players);
     let before = host.unknown_host_call_count();
     host.open_attachment_batch(view);
     let budget = ExecutionBudget::within(JAR_BUDGET);
@@ -418,8 +511,12 @@ pub(crate) fn close(
         let batch_unknown = host.unknown_host_call_count().saturating_sub(before);
         jar.attachment_batch_end(host, &ExecutionBudget::within(JAR_BUDGET), batch_unknown);
         let writes = host.close_attachment_batch();
-        for refused in apply(server.attachments(), id, writes) {
+        let applied = apply(server, id, writes);
+        for refused in applied.refused {
             log::warn!("{LOG}: {id}: the game's attachment store refused {refused}");
+        }
+        for tag in applied.counted {
+            host.note_unknown_game_hook(tag);
         }
     }
     for line in host.take_attachment_log() {
@@ -454,18 +551,22 @@ pub(crate) fn stats_json(
 
 #[cfg(test)]
 mod tests {
-    //! The bridge against the game's own store (`mod_api::Attachments`, which answers for any
-    //! holder): its `to_nbt` envelope, its death copy and its load are the game's code, not a
-    //! fake. The Java side is the runtime's fixture mod, carryon-shaped, compiled with `javac`
-    //! (`crates/horizon-native-java/tests/fixtures/attachments`), with expected bytes from the JVM
-    //! oracle run against NeoForge 26.3.
+    //! The bridge against the game's own store (`mod_api::Attachments`, the test host's, which
+    //! answers for any holder) through keys a real registration issued (`register_keys`, run by
+    //! the API's parts installation): the envelope its save writes, its death copy and its load
+    //! are the game's code, not a fake. The Java side is the runtime's fixture mod,
+    //! carryon-shaped, compiled with `javac` (`crates/horizon-native-java/tests/fixtures/
+    //! attachments`), with expected bytes from the JVM oracle run against NeoForge 26.3.
     use super::*;
-    use crate::runtime::neoforge_attachments::SYNC_NOT_SENT;
     use crate::runtime::neoforge_attachments::tests::{
         compound, fixture_jar_bytes, oracle, original_player, player,
     };
+    use crate::runtime::neoforge_attachments::{AttachmentStoreType, SYNC_NOT_SENT};
     use crate::runtime::{MethodRef, NativeError, Value};
-    use mod_api::{AttachmentError, Attachments};
+    use mod_api::testing::FakeHost;
+    use mod_api::{
+        AttachmentStore, Attachments, Hooks, ModEntry, RegistrationContext, SharedCodecContext,
+    };
     use std::time::Duration;
 
     const P: u128 = 0x00ff_00ff_00ff_00ff_00ff_00ff_00ff_00ff;
@@ -474,10 +575,50 @@ mod tests {
     const KEPT: i32 = 1;
     const OPAQUE: i32 = 3;
 
+    /// A package that declares `types` as `register_keys` does for a jar named `demo`.
+    struct Declares {
+        types: Vec<AttachmentStoreType>,
+        may_declare: fn(&str) -> bool,
+    }
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Declares {
+        fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+            register_keys(
+                registrar,
+                self.types.iter().map(|kind| KeySpec {
+                    jar: "demo",
+                    id: &kind.id,
+                    serializable: kind.serializable,
+                    copy_on_death: kind.copy_on_death,
+                }),
+                self.may_declare,
+            );
+        }
+    }
+
+    /// Run `body` with `types` installed by the package `demo` (which owns the `demo` namespace).
+    fn installed(
+        types: Vec<AttachmentStoreType>,
+        may_declare: fn(&str) -> bool,
+        body: impl FnOnce(),
+    ) {
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "demo",
+            Box::new(Declares { types, may_declare }),
+        )]
+        .into();
+        mod_api::testing::with_mods(mods.clone(), || {
+            mod_api::__private::part_tests::install_parts_fixture(&mods)
+                .expect("install the parts");
+            body();
+        });
+    }
+
     struct Run {
         jar: NativeJar,
         host: StdHost,
-        store: Attachments,
+        game: FakeHost,
     }
 
     impl Run {
@@ -510,8 +651,14 @@ mod tests {
             Self {
                 jar,
                 host,
-                store: Attachments::default(),
+                game: FakeHost::new(),
             }
+        }
+
+        /// The fixture's types, declared to the game for the run's body.
+        fn installed(self, body: impl FnOnce(Self)) {
+            let types = self.host.attachment_store_types();
+            installed(types, |_| true, || body(self));
         }
 
         fn call(&mut self, name: &str, which: i32) -> Result<Value, NativeError> {
@@ -551,7 +698,7 @@ mod tests {
         /// One batch through the bridge's real snapshot and journal, over the game's store.
         fn batch<R>(&mut self, lifecycle: Lifecycle, body: impl FnOnce(&mut Self) -> R) -> R {
             let ids = self.host.attachment_store_ids();
-            let view = snapshot(&mut self.store, "demo", &ids, &[P]);
+            let view = snapshot(&mut self.game, "demo", &ids, &[P]);
             let before = self.host.unknown_host_call_count();
             self.host.open_attachment_batch(view);
             let budget = ExecutionBudget::within(Duration::from_secs(20));
@@ -571,19 +718,38 @@ mod tests {
             self.jar
                 .attachment_batch_end(&mut self.host, &budget, unknown);
             let writes = self.host.close_attachment_batch();
-            assert_eq!(apply(&mut self.store, "demo", writes), Vec::<String>::new());
+            let applied = apply(&mut self.game, "demo", writes);
+            assert_eq!(applied.refused, Vec::<String>::new());
+            assert_eq!(applied.counted, Vec::<&str>::new());
             result
         }
 
-        /// What the game saves under `horizon:attachments` for `demo:<name>`.
+        /// The game's save of the store (`AttachmentHolder.serializeAttachments`).
+        fn save(&self) -> Compound {
+            self.game
+                .attachments
+                .try_to_nbt(SharedCodecContext::empty().as_ref())
+                .unwrap()
+        }
+
+        /// What the game saves for `demo:<name>`.
         fn saved(&self, name: &str) -> Option<Compound> {
-            match self.store.to_nbt().get(&"demo".into()) {
+            match self.save().get(&"demo".into()) {
                 Some(Tag::Compound(names)) => match names.get(&name.into()) {
                     Some(Tag::Compound(envelope)) => Some(envelope.clone()),
                     _ => None,
                 },
                 _ => None,
             }
+        }
+
+        /// The game's death copy of the store, as `guest_respawn` makes it.
+        fn death_copy(&self) -> Attachments {
+            self.game.attachments.copy_on_death(
+                SharedCodecContext::empty().as_ref(),
+                |_, _| None,
+                |owner, namespace, name, error| panic!("{owner} {namespace}:{name}: {error:?}"),
+            )
         }
     }
 
@@ -600,109 +766,229 @@ mod tests {
         }
     }
 
+    /// The fixture's bridged types are declared as NeoForge built them: persistent ones with
+    /// the codec, `kept` copied on death, and the type whose serializer is not modelled never
+    /// offered to the game at all.
+    #[test]
+    fn the_fixtures_types_are_declared_as_neoforge_built_them() {
+        let run = Run::new();
+        let types = run.host.attachment_store_types();
+        let ids: Vec<&str> = types.iter().map(|kind| kind.id.as_str()).collect();
+        assert!(ids.contains(&"demo:data") && ids.contains(&"demo:kept"));
+        assert!(!ids.contains(&"demo:opaque"));
+        let kept = types.iter().find(|kind| kind.id == "demo:kept").unwrap();
+        assert!(kept.serializable && kept.copy_on_death);
+        let data = types.iter().find(|kind| kind.id == "demo:data").unwrap();
+        assert!(data.serializable && !data.copy_on_death);
+        run.installed(|_| {
+            let data = key("demo:data").expect("declared");
+            assert!(data.has_codec() && !data.is_synced() && !data.policy().copy_on_death);
+            let kept = key("demo:kept").expect("declared");
+            assert!(kept.has_codec() && kept.policy().copy_on_death);
+            assert!(key("demo:opaque").is_none());
+        });
+    }
+
     #[test]
     fn a_carryon_shaped_value_is_saved_with_neoforges_bytes_inside_the_games_envelope() {
-        let mut run = Run::new();
-        run.batch(Lifecycle::None, |run| run.call("get", DATA).unwrap());
-        // D1: `horizon:attachments.demo.data`, then `value`: the oracle's child, and no
-        // `copy_on_death` or `sync` byte (no copyOnDeath; sync is never sent, D5).
-        assert_eq!(
-            run.saved("data"),
-            Some(envelope(oracle_child("encode/empty")))
-        );
-        assert_eq!(
-            run.host
-                .unknown_host_calls()
-                .into_iter()
-                .find(|(key, _)| key == SYNC_NOT_SENT)
-                .map(|(_, count)| count),
-            Some(1)
-        );
-        assert!(run.store.take_sync_changes().is_empty());
-        // An in-place change reaches the saved bytes at the end of its batch (R1).
-        let value = run.batch(Lifecycle::None, |run| run.call("get", DATA).unwrap());
-        run.batch(Lifecycle::None, |run| run.select(&value, 3));
-        let expected = Compound::from([(
-            "CarryOnData".into(),
-            Tag::Compound(Compound::from([("selected".into(), Tag::Int(3))])),
-        )]);
-        assert_eq!(run.saved("data"), Some(envelope(expected)));
+        Run::new().installed(|mut run| {
+            run.batch(Lifecycle::None, |run| run.call("get", DATA).unwrap());
+            // D1: the game's envelope for `demo:data`, then `value`: the oracle's child, and no
+            // `copy_on_death` or `sync` byte (no copyOnDeath; sync is never sent, D5).
+            assert_eq!(
+                run.saved("data"),
+                Some(envelope(oracle_child("encode/empty")))
+            );
+            assert_eq!(
+                run.host
+                    .unknown_host_calls()
+                    .into_iter()
+                    .find(|(key, _)| key == SYNC_NOT_SENT)
+                    .map(|(_, count)| count),
+                Some(1)
+            );
+            assert!(!run.game.attachments.has_pending_sync());
+            // An in-place change reaches the saved bytes at the end of its batch (R1).
+            let value = run.batch(Lifecycle::None, |run| run.call("get", DATA).unwrap());
+            run.batch(Lifecycle::None, |run| run.select(&value, 3));
+            let expected = Compound::from([(
+                "CarryOnData".into(),
+                Tag::Compound(Compound::from([("selected".into(), Tag::Int(3))])),
+            )]);
+            assert_eq!(run.saved("data"), Some(envelope(expected)));
+        });
     }
 
     #[test]
     fn a_restart_reads_the_saved_bytes_back_at_join() {
-        let mut run = Run::new();
-        let value = run.batch(Lifecycle::None, |run| run.call("get", DATA).unwrap());
-        run.batch(Lifecycle::None, |run| run.select(&value, 4));
-        // The game's save and load: the map round-trips through NBT, the runtime starts empty.
-        run.store = Attachments::from_nbt(run.store.to_nbt());
-        run.host.reset_attachment_values();
-        let reloaded = run.batch(Lifecycle::Joined(P), |run| run.call("get", DATA).unwrap());
-        assert_ne!(reloaded, value);
-        assert_eq!(run.host.attachment_stats().decoded, 1);
-        assert_eq!(run.host.attachment_stats().defaults_created, 1);
+        Run::new().installed(|mut run| {
+            let value = run.batch(Lifecycle::None, |run| run.call("get", DATA).unwrap());
+            run.batch(Lifecycle::None, |run| run.select(&value, 4));
+            // The game's save and load: the map round-trips through NBT, the runtime starts empty.
+            let saved = run.save();
+            run.game.attachments = Attachments::from_nbt(saved.clone());
+            run.host.reset_attachment_values();
+            let reloaded = run.batch(Lifecycle::Joined(P), |run| run.call("get", DATA).unwrap());
+            assert_ne!(reloaded, value);
+            assert_eq!(run.host.attachment_stats().decoded, 1);
+            assert_eq!(run.host.attachment_stats().defaults_created, 1);
+            // The value the jar decoded saves the same bytes again.
+            assert_eq!(run.save(), saved);
+        });
     }
 
     #[test]
     fn the_games_death_copy_keeps_copy_on_death_types_and_drops_carryons() {
-        let mut run = Run::new();
-        run.batch(Lifecycle::None, |run| {
-            let carried = run.call("get", DATA).unwrap();
-            run.select(&carried, 2);
-            let kept = run.call("get", KEPT).unwrap();
-            run.select(&kept, 5);
+        Run::new().installed(|mut run| {
+            run.batch(Lifecycle::None, |run| {
+                let carried = run.call("get", DATA).unwrap();
+                run.select(&carried, 2);
+                let kept = run.call("get", KEPT).unwrap();
+                run.select(&kept, 5);
+            });
+            assert_eq!(
+                run.saved("kept")
+                    .and_then(|e| e.get(&"copy_on_death".into()).cloned()),
+                Some(Tag::Byte(1))
+            );
+            // `guest_respawn`: `copy_on_death` then `replace_contents`, before `player_clone`.
+            let copy = run.death_copy();
+            run.game.attachments.replace_contents(copy);
+            let (kept, has_data) = run.batch(
+                // The harness takes the copy step only; the old player's own reads have their
+                // tests.
+                Lifecycle::Cloned(P, true, &NoOriginal),
+                |run| {
+                    (
+                        run.call("get", KEPT).unwrap(),
+                        run.call("has", DATA).unwrap(),
+                    )
+                },
+            );
+            assert_eq!(has_data, Value::Int(0));
+            assert_ne!(kept, Value::Ref(None));
+            assert_eq!(run.host.attachment_stats().decoded, 1);
         });
-        assert_eq!(
-            run.saved("kept")
-                .and_then(|e| e.get(&"copy_on_death".into()).cloned()),
-            Some(Tag::Byte(1))
-        );
-        // `guest_respawn`: `copy_on_death` then `replace_contents`, before `player_clone`.
-        let copy = run.store.copy_on_death().unwrap();
-        run.store.replace_contents(copy);
-        let (kept, has_data) = run.batch(
-            // The harness takes the copy step only; the old player's own reads have their tests.
-            Lifecycle::Cloned(P, true, &NoOriginal),
-            |run| {
-                (
-                    run.call("get", KEPT).unwrap(),
-                    run.call("has", DATA).unwrap(),
-                )
-            },
-        );
-        assert_eq!(has_data, Value::Int(0));
-        assert_ne!(kept, Value::Ref(None));
-        assert_eq!(run.host.attachment_stats().decoded, 1);
     }
 
     #[test]
     fn an_unmodelled_serializer_is_refused_and_the_store_never_holds_it() {
-        let mut run = Run::new();
-        // `demo:opaque` refused at registration (`Run::new`), so its `DeferredHolder` is never
-        // bound, and the jar's `get` reads it as NeoForge's own unbound holder does.
-        let answer = run.batch(Lifecycle::None, |run| run.call("get", OPAQUE));
-        match answer {
-            Err(NativeError::UncaughtException {
-                class,
-                message: Some(message),
-                ..
-            }) => {
-                assert_eq!(class, "java/lang/NullPointerException");
-                assert_eq!(
-                    message,
-                    "Trying to access unbound value: ResourceKey[neoforge:attachment_types / demo:opaque]"
-                );
+        Run::new().installed(|mut run| {
+            // `demo:opaque` refused at registration (`Run::new`, #705), so its `DeferredHolder`
+            // is never bound, and the jar's `get` reads it as NeoForge's own unbound holder does.
+            let answer = run.batch(Lifecycle::None, |run| run.call("get", OPAQUE));
+            match answer {
+                Err(NativeError::UncaughtException {
+                    class,
+                    message: Some(message),
+                    ..
+                }) => {
+                    assert_eq!(class, "java/lang/NullPointerException");
+                    assert_eq!(
+                        message,
+                        "Trying to access unbound value: ResourceKey[neoforge:attachment_types / demo:opaque]"
+                    );
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(run.saved("opaque"), None);
-        assert!(run.store.to_nbt().is_empty());
+            assert_eq!(run.saved("opaque"), None);
+            assert!(run.save().is_empty());
+        });
+    }
+
+    /// A type whose namespace this mod neither owns nor serves gets no game key (declaring it
+    /// would fail the whole installation): every holder call on it is refused by name and
+    /// counted, never answered, and nothing reaches the game's store.
+    #[test]
+    fn a_type_the_game_cannot_declare_is_refused_and_counted() {
+        let run = Run::new();
+        let types = run.host.attachment_store_types();
+        installed(
+            types,
+            |id| id != "demo:data",
+            || {
+                let mut run = run;
+                assert!(key("demo:data").is_none());
+                assert!(key("demo:kept").is_some());
+                let ids = run.host.attachment_store_ids();
+                let view = snapshot(&mut run.game, "demo", &ids, &[P]);
+                let entries = view[&P].as_ref().unwrap();
+                assert_eq!(entries["demo:data"], undeclared("demo:data"));
+                assert_eq!(entries["demo:kept"], StoreEntry::Absent);
+                run.host.open_attachment_batch(view);
+                let before = run.host.unknown_host_calls();
+                let refused = run.call("get", DATA);
+                // The refused `getData` answers no value, and is counted once by name, with why.
+                assert_eq!(refused.expect("getData returns"), Value::Ref(None));
+                let mut grew = run.host.unknown_host_calls();
+                grew.retain(|call| !before.contains(call));
+                assert_eq!(
+                    grew,
+                    [(
+                        "net/minecraft/world/entity/player/Player#getData(Ljava/util/function/\
+                         Supplier;)Ljava/lang/Object; (attachment demo:data: saved value not \
+                         readable: demo:data has no game attachment type (its namespace is neither \
+                         owned nor served by horizon_java))"
+                            .to_owned(),
+                        1
+                    )]
+                );
+                let writes = run.host.close_attachment_batch();
+                let applied = apply(&mut run.game, "demo", writes);
+                assert!(applied.refused.is_empty() && applied.counted.is_empty());
+                assert!(run.save().is_empty());
+            },
+        );
+    }
+
+    /// The game decides a death copy per type; the runtime decides per value. A store of a
+    /// `copyOnDeath` type's value that the runtime would not copy (its encode failed) is counted.
+    #[test]
+    fn a_value_the_game_would_copy_against_the_runtime_is_counted() {
+        let types = vec![AttachmentStoreType {
+            id: "demo:kept".into(),
+            serializable: true,
+            copy_on_death: true,
+        }];
+        installed(
+            types,
+            |_| true,
+            || {
+                let mut game = FakeHost::new();
+                let store = |copy_on_death| StoreWrite::Store {
+                    player: P,
+                    id: "demo:kept".into(),
+                    token: 1,
+                    encoded: Some(NbtCompound::new()),
+                    copy_on_death,
+                    write: crate::runtime::neoforge_attachments::StoreWriteKind::Set,
+                };
+                let applied = apply(&mut game, "demo", vec![store(true)]);
+                assert!(applied.refused.is_empty() && applied.counted.is_empty());
+                let applied = apply(&mut game, "demo", vec![store(false)]);
+                assert_eq!(
+                    applied.counted,
+                    ["sunrise#attachment:copy_on_death_per_value"]
+                );
+                // An id the game has no key for is refused by name.
+                let applied = apply(
+                    &mut game,
+                    "demo",
+                    vec![StoreWrite::Discard {
+                        player: P,
+                        id: "demo:undeclared".into(),
+                    }],
+                );
+                assert_eq!(applied.refused.len(), 1);
+            },
+        );
     }
 
     #[test]
     fn a_player_the_store_cannot_reach_is_refused_by_name() {
-        struct Gone;
-        impl mod_api::AttachmentHost for Gone {
+        /// A store with no holder.
+        struct NoHolder;
+        impl mod_api::AttachmentHost for NoHolder {
             fn validate_attachment(
                 &self,
                 _: &str,
@@ -719,10 +1005,29 @@ mod tests {
                 Err(AttachmentError::MissingHolder)
             }
         }
-        let view = snapshot(&mut Gone, "demo", &["demo:data".into()], &[P]);
-        assert_eq!(
-            view.get(&P),
-            Some(&Err("the game's store answered MissingHolder".to_owned()))
+        struct Gone(NoHolder);
+        impl Host for Gone {}
+        mod_api::impl_host_areas!(Gone, except(mod_state));
+        impl mod_api::prelude::ModStateHost for Gone {
+            fn attachments(&mut self) -> &mut dyn AttachmentStore {
+                &mut self.0
+            }
+        }
+        let types = vec![AttachmentStoreType {
+            id: "demo:data".into(),
+            serializable: true,
+            copy_on_death: false,
+        }];
+        installed(
+            types,
+            |_| true,
+            || {
+                let view = snapshot(&mut Gone(NoHolder), "demo", &["demo:data".into()], &[P]);
+                assert_eq!(
+                    view.get(&P),
+                    Some(&Err("the game's store answered MissingHolder".to_owned()))
+                );
+            },
         );
     }
 
@@ -778,80 +1083,101 @@ mod tests {
     }
 
     /// Every answer [`original_entries`] gives, from the old player's own store: this jar's value,
-    /// another jar's, another mod's Rust type, a saved compound (which it must leave saved, not
-    /// decode or cache), and nothing.
+    /// another jar's under the same id, a saved compound (read back as itself), nothing, and an
+    /// id the game declared no type for. (Another mod's Rust type under the id can no longer
+    /// happen: the game issues one typed key per id.)
     #[test]
-    fn the_original_players_entries_are_read_without_writing() {
-        let key = |name: &'static str| AttachmentType::<JavaAttachment> {
-            namespace: "demo",
-            name,
-            default: unread_default,
-            codec: None,
-            copy_on_death: false,
-            sync: false,
-        };
-        let other_type = AttachmentType::<i32> {
-            namespace: "demo",
-            name: "other_type",
-            default: || 0,
-            codec: None,
-            copy_on_death: false,
-            sync: false,
-        };
-        let saved = Compound::from([("n".into(), Tag::Int(5))]);
-        let mut old = Attachments::from_nbt(Compound::from([(
-            "demo".into(),
-            Tag::Compound(Compound::from([(
-                "raw".into(),
-                Tag::Compound(envelope(saved.clone())),
-            )])),
-        )]));
-        let value = |jar: &str, token| JavaAttachment {
-            jar: jar.into(),
-            token,
-        };
-        key("ours")
-            .set(&mut old, Holder::Level, value("demo", 9))
-            .unwrap();
-        key("theirs")
-            .set(&mut old, Holder::Level, value("other", 4))
-            .unwrap();
-        other_type.set(&mut old, Holder::Level, 3).unwrap();
-        let mut lent = Lent { old };
-        let ids: Vec<String> = ["ours", "theirs", "other_type", "raw", "absent"]
-            .iter()
-            .map(|name| format!("demo:{name}"))
-            .collect();
-        // The loan ends with this block, as the game's does with the hook.
-        let entries = {
-            let mut original = mod_api::OriginalPlayer::new(&mut lent);
-            let reader = RefCell::new(&mut original);
-            OriginalEntries::entries(&reader, "demo", &ids).unwrap()
-        };
-        assert_eq!(
-            entries,
-            BTreeMap::from([
-                ("demo:ours".to_owned(), StoreEntry::Ours(9)),
-                ("demo:theirs".to_owned(), StoreEntry::Foreign),
-                ("demo:other_type".to_owned(), StoreEntry::Foreign),
-                (
-                    "demo:raw".to_owned(),
-                    StoreEntry::Raw(to_runtime(&saved).unwrap())
-                ),
-                ("demo:absent".to_owned(), StoreEntry::Absent),
-            ])
+    fn the_original_players_entries_are_read_from_its_own_store() {
+        let types = ["ours", "theirs", "raw", "absent"]
+            .map(|name| AttachmentStoreType {
+                id: format!("demo:{name}"),
+                serializable: true,
+                copy_on_death: false,
+            })
+            .to_vec();
+        installed(
+            types,
+            |_| true,
+            || {
+                let saved = Compound::from([("n".into(), Tag::Int(5))]);
+                let (namespace, raw) = split_id("demo:raw");
+                let mut game = FakeHost::new();
+                game.attachments = Attachments::from_nbt(Compound::from([(
+                    namespace.into(),
+                    Tag::Compound(Compound::from([(
+                        raw.into(),
+                        Tag::Compound(envelope(saved.clone())),
+                    )])),
+                )]));
+                let value = |jar: &str, token| GameAttachment::Java {
+                    jar: jar.into(),
+                    token,
+                    encoded: None,
+                };
+                key("demo:ours")
+                    .unwrap()
+                    .set(&mut game, Holder::Level, value("demo", 9))
+                    .unwrap();
+                key("demo:theirs")
+                    .unwrap()
+                    .set(&mut game, Holder::Level, value("other", 4))
+                    .unwrap();
+                let mut lent = Lent {
+                    old: std::mem::take(&mut game.attachments),
+                };
+                let ids: Vec<String> = ["ours", "theirs", "raw", "absent", "undeclared"]
+                    .iter()
+                    .map(|name| format!("demo:{name}"))
+                    .collect();
+                // The loan ends with this block, as the game's does with the hook.
+                let entries = {
+                    let mut original = mod_api::OriginalPlayer::new(&mut lent);
+                    let reader = RefCell::new(&mut original);
+                    OriginalEntries::entries(&reader, "demo", &ids).unwrap()
+                };
+                assert_eq!(
+                    entries,
+                    BTreeMap::from([
+                        ("demo:ours".to_owned(), StoreEntry::Ours(9)),
+                        ("demo:theirs".to_owned(), StoreEntry::Foreign),
+                        (
+                            "demo:raw".to_owned(),
+                            StoreEntry::Raw(to_runtime(&saved).unwrap())
+                        ),
+                        ("demo:absent".to_owned(), StoreEntry::Absent),
+                        ("demo:undeclared".to_owned(), undeclared("demo:undeclared")),
+                    ])
+                );
+                // Reading the saved entry decoded it as itself: the old player's save is unchanged.
+                let saved_after = lent
+                    .old
+                    .try_to_nbt(SharedCodecContext::empty().as_ref())
+                    .unwrap();
+                assert_eq!(
+                    saved_after
+                        .get(&"demo".into())
+                        .and_then(|names| match names {
+                            Tag::Compound(names) => names.get(&"raw".into()).cloned(),
+                            _ => None,
+                        }),
+                    Some(Tag::Compound(envelope(saved)))
+                );
+                // Reading `demo:absent` inserted nothing: the old player's store still holds no
+                // value under it (`get_existing` never inserts the default), and its save has
+                // no entry for it.
+                let names = match saved_after.get(&"demo".into()) {
+                    Some(Tag::Compound(names)) => names.clone(),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(names.get(&"absent".into()), None);
+                let mut old = FakeHost::new();
+                old.attachments = std::mem::take(&mut lent.old);
+                assert_eq!(
+                    key("demo:absent").unwrap().has(&mut old, Holder::Level),
+                    Ok(false)
+                );
+            },
         );
-        // The saved entry is still only saved: nothing decoded it, cached it or inserted a default.
-        assert!(
-            AttachmentStore::decoded(&mut lent.old, Holder::Level, "demo", "raw")
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            AttachmentStore::saved(&mut lent.old, Holder::Level, "demo", "raw").unwrap(),
-            Some(saved)
-        );
-        assert!(!AttachmentStore::holds(&mut lent.old, Holder::Level, "demo", "absent").unwrap());
     }
 
     /// `getOriginal().getData(...)` on a death: the game lends the old player's own store
@@ -861,53 +1187,53 @@ mod tests {
     /// the new one has nothing.
     #[test]
     fn the_original_player_answers_its_own_pre_death_object() {
-        let mut run = Run::new();
-        let carried = run.batch(Lifecycle::None, |run| {
-            let carried = run.call("get", DATA).unwrap();
-            run.select(&carried, 2);
-            carried
-        });
-        // `guest_respawn`: the old map is lent as it was, the new player gets the death copy.
-        let old = std::mem::take(&mut run.store);
-        let copy = old.copy_on_death().unwrap();
-        let mut new = Attachments::default();
-        new.replace_contents(copy);
-        let mut lent = Lent { old };
-        let mut original = mod_api::OriginalPlayer::new(&mut lent);
-        let original = RefCell::new(&mut original);
+        Run::new().installed(|mut run| {
+            let carried = run.batch(Lifecycle::None, |run| {
+                let carried = run.call("get", DATA).unwrap();
+                run.select(&carried, 2);
+                carried
+            });
+            // `guest_respawn`: the old map is lent as it was, the new player gets the death copy.
+            let copy = run.death_copy();
+            let old = std::mem::take(&mut run.game.attachments);
+            run.game.attachments.replace_contents(copy);
+            let mut lent = Lent { old };
+            let mut original = mod_api::OriginalPlayer::new(&mut lent);
+            let original = RefCell::new(&mut original);
 
-        let ids = run.host.attachment_store_ids();
-        let view = snapshot(&mut new, "demo", &ids, &[P]);
-        run.host.open_attachment_batch(view);
-        // What `open` hands the runtime for `Lifecycle::Cloned`.
-        let entries = OriginalEntries::entries(&original, "demo", &ids);
-        run.host.open_original_attachments(P, entries);
-        let budget = ExecutionBudget::within(Duration::from_secs(20));
-        run.jar
-            .attachment_player_cloned(&mut run.host, &budget, P, true);
-        let on = |run: &mut Run, holder: Value, name: &str| {
-            let descriptor = match name {
-                "has" => format!("({PLAYER}I)Z"),
-                _ => format!("({PLAYER}I)Ljava/lang/Object;"),
-            };
+            let ids = run.host.attachment_store_ids();
+            let view = snapshot(&mut run.game, "demo", &ids, &[P]);
+            run.host.open_attachment_batch(view);
+            // What `open` hands the runtime for `Lifecycle::Cloned`.
+            let entries = OriginalEntries::entries(&original, "demo", &ids);
+            run.host.open_original_attachments(P, entries);
+            let budget = ExecutionBudget::within(Duration::from_secs(20));
             run.jar
-                .invoke_persistent(
-                    &MethodRef {
-                        owner: "demo/Demo".into(),
-                        name: name.into(),
-                        descriptor,
-                    },
-                    None,
-                    &[holder, Value::Int(DATA)],
-                    &mut run.host,
-                    &budget,
-                )
-                .unwrap()
-        };
-        let from_original = on(&mut run, original_player(P), "get");
-        assert_eq!(from_original, carried);
-        assert_eq!(on(&mut run, player(P), "has"), Value::Int(0));
-        run.host.close_attachment_batch();
+                .attachment_player_cloned(&mut run.host, &budget, P, true);
+            let on = |run: &mut Run, holder: Value, name: &str| {
+                let descriptor = match name {
+                    "has" => format!("({PLAYER}I)Z"),
+                    _ => format!("({PLAYER}I)Ljava/lang/Object;"),
+                };
+                run.jar
+                    .invoke_persistent(
+                        &MethodRef {
+                            owner: "demo/Demo".into(),
+                            name: name.into(),
+                            descriptor,
+                        },
+                        None,
+                        &[holder, Value::Int(DATA)],
+                        &mut run.host,
+                        &budget,
+                    )
+                    .unwrap()
+            };
+            let from_original = on(&mut run, original_player(P), "get");
+            assert_eq!(from_original, carried);
+            assert_eq!(on(&mut run, player(P), "has"), Value::Int(0));
+            run.host.close_attachment_batch();
+        });
     }
 
     #[test]
