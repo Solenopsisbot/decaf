@@ -388,13 +388,13 @@ impl State {
                 .facts
                 .classes
                 .get(c)
-                .is_some_and(|s| !s.interface && !s.is_enum)
+                .is_some_and(|s| !s.needs_adapter && !s.is_enum)
         {
             class = Some(c.to_owned());
         }
         if class.is_none() {
             class = match self.facts.classes.get(declared) {
-                Some(s) if !s.interface => Some(declared.to_owned()),
+                Some(s) if !s.needs_adapter => Some(declared.to_owned()),
                 _ => Some(format!("decaf/impl/{declared}$$Impl")),
             };
         }

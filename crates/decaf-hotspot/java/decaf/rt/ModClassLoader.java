@@ -53,9 +53,10 @@ import java.util.Set;
  */
 public final class ModClassLoader extends URLClassLoader {
     /** Shim classes: internal name to {interface?}. */
-    private final Map<String, Boolean> shims = new HashMap<>();
+    private final Map<String, Boolean> shims;
     /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
     private final Set<String> enumConstants = new HashSet<>();
+    private final ShimFields fullFields;
     public int transformed;
     public long transformNanos;
 
@@ -65,10 +66,20 @@ public final class ModClassLoader extends URLClassLoader {
 
     public ModClassLoader(String[] jars, String facts, ClassLoader parent) throws IOException {
         super(urls(jars), parent);
-        for (String line : Files.readAllLines(Path.of(facts))) {
-            String[] p = line.split(" ");
-            if (p[0].equals("C")) shims.put(p[2], (Integer.decode(p[1]) & ClassFile.ACC_INTERFACE) != 0);
-            else if (p[0].equals("E")) enumConstants.add(p[1] + "." + p[2]);
+        try (var rows = Files.newBufferedReader(Path.of(facts))) {
+            String first = rows.readLine();
+            if (first != null && first.startsWith("# decaf-shims 1 ")) {
+                shims = ShimFields.index(parent, first.substring("# decaf-shims 1 ".length()));
+                fullFields = new ShimFields(this, shims);
+                return;
+            }
+            fullFields = null;
+            shims = new HashMap<>();
+            for (String line = first; line != null; line = rows.readLine()) {
+                String[] p = line.split(" ");
+                if (p[0].equals("C")) shims.put(p[2], (Integer.decode(p[1]) & ClassFile.ACC_INTERFACE) != 0);
+                else if (p[0].equals("E")) enumConstants.add(p[1] + "." + p[2]);
+            }
         }
     }
 
@@ -138,6 +149,7 @@ public final class ModClassLoader extends URLClassLoader {
     }
 
     boolean rewritesField(FieldInstruction fi) {
+        if (fullFields != null) return fullFields.resolve(fi) != null;
         String owner = fi.owner().asInternalName();
         return shims.containsKey(owner) && !enumConstants.contains(owner + "." + fi.name().stringValue());
     }
@@ -175,6 +187,12 @@ public final class ModClassLoader extends URLClassLoader {
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_Object.arrayType()));
 
     void rewrite(java.lang.classfile.CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next) {
+        if (coe instanceof FieldInstruction fi && fullFields != null) {
+            var access = fullFields.resolve(fi);
+            if (access == null) cob.with(coe);
+            else access.emit(cob);
+            return;
+        }
         if (coe instanceof FieldInstruction fi && rewritesField(fi)) {
             ClassDesc owner = fi.owner().asSymbol();
             boolean iface = shims.get(fi.owner().asInternalName());
