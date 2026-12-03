@@ -1162,6 +1162,20 @@ mod tests {
                         }),
                     Some(Tag::Compound(envelope(saved)))
                 );
+                // Reading `demo:absent` inserted nothing: the old player's store still holds no
+                // value under it (`get_existing` never inserts the default), and its save has
+                // no entry for it.
+                let names = match saved_after.get(&"demo".into()) {
+                    Some(Tag::Compound(names)) => names.clone(),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(names.get(&"absent".into()), None);
+                let mut old = FakeHost::new();
+                old.attachments = std::mem::take(&mut lent.old);
+                assert_eq!(
+                    key("demo:absent").unwrap().has(&mut old, Holder::Level),
+                    Ok(false)
+                );
             },
         );
     }

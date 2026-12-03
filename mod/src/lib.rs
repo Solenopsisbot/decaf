@@ -359,6 +359,9 @@ mod sound;
 #[cfg(test)]
 mod client_dispatch_tests;
 
+#[cfg(test)]
+mod test_log;
+
 /// This mod's report, in its own `config/horizon_java/` folder.
 const REPORT: &str = "horizon_java/java-runtime.json";
 /// The folder every jar to run is dropped in, beside the report.
@@ -1196,6 +1199,42 @@ impl Hooks for HorizonJava {
     /// A player joined (Fabric's `ServerPlayConnectionEvents.JOIN` and
     /// `ServerPlayerEvents.JOIN`, NeoForge's `PlayerLoggedInEvent`).
     fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
+        // A Java menu of this player's last `ServerPlayer` whose close Sunrise never told after
+        // their logout: it closes now, as a disconnect's, before the new `ServerPlayer` exists,
+        // and is counted (the moment is not vanilla's).
+        let untold: Vec<String> = {
+            let state = self.lock();
+            if state.live_menus.disconnecting.contains_key(&event.player) {
+                (state.jars.iter())
+                    .filter(|jar| jar.host.player_open_menu(event.player).is_some())
+                    .map(|jar| jar.row.id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if self
+            .lock()
+            .live_menus
+            .disconnecting
+            .contains_key(&event.player)
+        {
+            live_menu::close_for_removal(
+                self,
+                &mut *host,
+                event.player,
+                live_menu::Removal::Disconnected,
+                None,
+            );
+            let mut state = self.lock();
+            for jar in &mut state.jars {
+                if untold.contains(&jar.row.id) {
+                    jar.host
+                        .note_unknown_game_hook("sunrise#live_menu:removal_not_told");
+                }
+            }
+            live_menu::finish_disconnect(&mut state, event.player);
+        }
         // A login is a new `ServerPlayer`: its session. An entry left from an earlier session
         // that never heard its logout is not this player.
         self.lock().forget_leaver(event.player);
@@ -1239,33 +1278,35 @@ impl Hooks for HorizonJava {
     }
 
     /// A player left (Fabric's `ServerPlayConnectionEvents.DISCONNECT` and
-    /// `ServerPlayerEvents.LEAVE`, NeoForge's `PlayerLoggedOutEvent`). The player is already off
-    /// the list when a listener hears it, as the hook says.
+    /// `ServerPlayerEvents.LEAVE`, NeoForge's `PlayerLoggedOutEvent`), told at `PlayerList.remove`
+    /// entry, before `Player.remove` closes their menu. While the listeners run, the façade has
+    /// them off its online list and as the departing player (`departed`).
     fn player_logged_out(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
-        // A Java menu still held for the leaver (Sunrise told no `menu_removed` before this):
-        // `Player.remove` closes it, and a disconnected player's inputs drop (`live_menu.rs`).
-        live_menu::close_for_removal(
-            self,
-            &mut *host,
-            event.player,
-            live_menu::Removal::Disconnected,
-            None,
-        );
         // The leaver's last entry, taken before the refresh drops them (or kept by an earlier
         // refresh that already did): the same `ServerPlayer`.
         let leaving = {
             let mut state = self.lock();
             let leaving = state.take_leaver(event.player);
-            // The leaver's `ServerPlayer` is gone: what callbacks kept on it is dropped, and so
-            // is any Java menu a jar held as its `containerMenu`.
-            for object in leaving
+            let objects: Vec<GameObject> = leaving
                 .iter()
                 .filter_map(|entry| game_hooks::player_of(entry, 0))
-            {
-                game_hooks::forget(&mut state, &object);
-            }
-            for jar in &mut state.jars {
-                jar.host.server_player_removed(event.player);
+                .collect();
+            if live_menu::held_window(&state, event.player).is_some() {
+                // `PlayerList.remove` posts the logout first and `Player.remove` closes the menu
+                // after (sdk-814d486's `player_logged_out` v3 is told at `PlayerList.remove`
+                // entry): the listeners below still see the Java menu held, and its close runs
+                // from the removal hooks that follow, which then forget the old `ServerPlayer`
+                // (`live_menu::close_held`, `finish_disconnect`).
+                state.live_menus.disconnecting.insert(event.player, objects);
+            } else {
+                // The leaver's `ServerPlayer` is gone: what callbacks kept on it is dropped, and
+                // so is anything a jar kept as its `containerMenu`.
+                for object in &objects {
+                    game_hooks::forget(&mut state, object);
+                }
+                for jar in &mut state.jars {
+                    jar.host.server_player_removed(event.player);
+                }
             }
             leaving
         };
@@ -1755,8 +1796,19 @@ impl Hooks for HorizonJava {
         );
     }
 
-    /// A living entity is about to die (Fabric's `ServerLivingEntityEvents.ALLOW_DEATH`, NeoForge's
-    /// `LivingDeathEvent`).
+    /// A living entity is about to die. The three Java moments of a death, in vanilla's order:
+    ///
+    /// 1. Fabric's `ServerLivingEntityEvents.ALLOW_DEATH`, in `LivingEntity.hurtServer` before
+    ///    `die` is called: a cancel there means `die` never runs, nor anything in it;
+    /// 2. the `die(DamageSource)` HEAD callbacks a jar's Mixins inject (`ServerPlayer.die` for a
+    ///    server player, `LivingEntity.die` for a mob: `ServerPlayer.die` does not call it);
+    /// 3. NeoForge's `LivingDeathEvent`, which `CommonHooks.onLivingDeath` posts at the start of
+    ///    `die`'s own body, after its HEAD injections: a cancel returns from `die`.
+    ///
+    /// The bridged event is one runtime event for both loaders (`GameEvent::LivingAllowDeath`),
+    /// so it fires twice, split by loader around the HEAD callbacks: a NeoForge listener sees
+    /// what a HEAD callback did, and its cancel no longer keeps that callback from running.
+    /// Either cancel is the hook's (`Flow::Cancel`): Sunrise then skips the death.
     fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
         let context = EventContext {
             entity: Some(FacadeEntity {
@@ -1767,61 +1819,29 @@ impl Hooks for HorizonJava {
             damage: Some(event.source.damage_type.to_owned()),
             ..EventContext::default()
         };
-        let fired = self.fire_bridged(
+        let fabric =
+            |listener: &GameListener| listener.loader == runtime::events::EventLoader::Fabric;
+        let allowed = self.fire_bridged(
+            Some(&mut *host),
+            Lifecycle::None,
+            GameEvent::LivingAllowDeath,
+            self.dedicated(),
+            context.clone(),
+            fabric,
+        );
+        if allowed.cancelled {
+            return Flow::Cancel;
+        }
+        self.run_die_head(host, event);
+        let posted = self.fire_bridged(
             Some(&mut *host),
             Lifecycle::None,
             GameEvent::LivingAllowDeath,
             self.dedicated(),
             context,
-            |_| true,
+            |listener| !fabric(listener),
         );
-        // `ServerPlayer.die(DamageSource)` HEAD, for a server player. Sunrise's `player_died`
-        // hook (which fired where `ServerPlayer.die` starts) is gone from the pinned SDK; this
-        // hook is told at the same death, just before it (the death decision `die` opens with
-        // under NeoForge), so the player's HEAD callbacks run here once nothing has cancelled,
-        // under the same rules as a mob's below. `ServerPlayer.die` does not call
-        // `LivingEntity.die`, so a player never runs the `living_death` site.
-        if event.kind == "minecraft:player" && !fired.cancelled {
-            let player = host
-                .players()
-                .server_players()
-                .into_iter()
-                .find(|player| player.entity().id() == event.entity)
-                .map(|player| player.uuid());
-            let damage = event.source.damage_type.to_owned();
-            match player {
-                Some(uuid) => self.game_hooks(Some(host), "player_died", |state| {
-                    let source = game_hooks::damage_source(state, &damage);
-                    Some((
-                        Some(game_hooks::player(state, uuid, 0)?),
-                        vec![Arg::Object(source)],
-                    ))
-                }),
-                // A player entity the server does not list: no object to run the callbacks on,
-                // counted as unlisted like any other firing with no player.
-                None => self.game_hooks(Some(host), "player_died", |_| None),
-            };
-        }
-        // `LivingEntity.die(DamageSource)` HEAD, for a mob: `ServerPlayer.die` does not call it.
-        // The hook's cancel keeps the mob alive, a Mixin's skips only `die`'s body: a jar with a
-        // cancellable callback here is not run (`game_hooks.rs`).
-        // Fabric's `ALLOW_DEATH` runs in `hurtServer` before `die`: a cancel there means `die`,
-        // and its HEAD callbacks, never run. (NeoForge runs them first, then `LivingDeathEvent`:
-        // a departure for NeoForge jars.) Vanilla subclasses that work before `super.die`
-        // (Villager, Wolf, Raider...) do it after these callbacks here: a named departure.
-        if event.kind != "minecraft:player" && !fired.cancelled {
-            let (id, kind) = (event.entity as i32, event.kind.to_owned());
-            let damage = event.source.damage_type.to_owned();
-            self.game_hooks(Some(host), "living_death", |state| {
-                let source = game_hooks::damage_source(state, &damage);
-                let mut mob = GameObject::entity(id, &kind, true);
-                if let Some(incarnation) = state.entity_incarnation(id) {
-                    mob = mob.with_entity_incarnation(incarnation);
-                }
-                Some((Some(mob), vec![Arg::Object(source)]))
-            });
-        }
-        if fired.cancelled {
+        if posted.cancelled {
             Flow::Cancel
         } else {
             Flow::Continue
@@ -1993,6 +2013,50 @@ impl HorizonJava {
         // The player's held Java menu: `ServerPlayer.tick`'s `broadcastChanges` and
         // `stillValid`, then `doTick`'s second `stillValid` (`live_menu.rs`).
         live_menu::player_tick(self, host, player);
+    }
+
+    /// The `die(DamageSource)` HEAD callbacks of a death no Fabric `ALLOW_DEATH` listener
+    /// cancelled ([`Hooks::living_death`] step 2).
+    ///
+    /// A server player runs the `player_died` site (`ServerPlayer.die` HEAD): Sunrise's own
+    /// `player_died` hook is gone from the pinned SDK, and `living_death` is told at the same
+    /// death. A mob runs the `living_death` site (`LivingEntity.die` HEAD). A cancellable callback
+    /// at either site is refused when it registers (`game_hooks.rs`): a Mixin's cancel would skip
+    /// only `die`'s body, which the hook cannot carry. Vanilla subclasses that work before
+    /// `super.die` (Villager, Wolf, Raider...) do it after these callbacks here: a named
+    /// departure.
+    fn run_die_head(&self, host: &mut dyn ServerHost, event: &LivingDeathEvent<'_>) {
+        let damage = event.source.damage_type.to_owned();
+        if event.kind == "minecraft:player" {
+            let player = host
+                .players()
+                .server_players()
+                .into_iter()
+                .find(|player| player.entity().id() == event.entity)
+                .map(|player| player.uuid());
+            match player {
+                Some(uuid) => self.game_hooks(Some(host), "player_died", |state| {
+                    let source = game_hooks::damage_source(state, &damage);
+                    Some((
+                        Some(game_hooks::player(state, uuid, 0)?),
+                        vec![Arg::Object(source)],
+                    ))
+                }),
+                // A player entity the server does not list: no object to run the callbacks on,
+                // counted as unlisted like any other firing with no player.
+                None => self.game_hooks(Some(host), "player_died", |_| None),
+            };
+        } else {
+            let (id, kind) = (event.entity as i32, event.kind.to_owned());
+            self.game_hooks(Some(host), "living_death", |state| {
+                let source = game_hooks::damage_source(state, &damage);
+                let mut mob = GameObject::entity(id, &kind, true);
+                if let Some(incarnation) = state.entity_incarnation(id) {
+                    mob = mob.with_entity_incarnation(incarnation);
+                }
+                Some((Some(mob), vec![Arg::Object(source)]))
+            });
+        }
     }
 
     /// `server_stopping` v2 is NeoForge's `ServerStoppingEvent` exactly: not told when the

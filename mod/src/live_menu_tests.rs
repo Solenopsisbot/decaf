@@ -512,6 +512,14 @@ impl MenuTestHost {
         self.deliver_closes();
     }
 
+    /// The player logs out as Sunrise tells it: `player_logged_out` at `PlayerList.remove`
+    /// entry, with the player still there and their menu open, then `Player.remove`: Sunrise
+    /// takes them off, closes the window and tells the close.
+    fn log_out(&mut self) {
+        mod_api::dispatch_player_logged_out(self, UUID, "Alex");
+        self.disconnect();
+    }
+
     fn place_stack(&self, place: &ItemPlace) -> Option<Option<ItemStack>> {
         match place {
             ItemPlace::MenuSlot { menu, slot } => {
@@ -1487,6 +1495,13 @@ impl Hooks for BridgeMod {
         event: &mut mod_api::PlayerContainerCloseEvent<'_>,
     ) {
         Hooks::player_container_close(&*self.java, host, event);
+    }
+    fn player_logged_out(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerLoggedOutEvent<'_>,
+    ) {
+        Hooks::player_logged_out(&*self.java, host, event);
     }
     fn server_stopping(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerStoppingEvent) {
         Hooks::server_stopping(&*self.java, host, event);
@@ -2757,7 +2772,7 @@ fn data_slots_open_with_their_values_and_a_mismatched_layout_never_opens() {
 /// (`MenuRemoval::drops_items`). Nothing is lost or doubled: the stacks in the world and the
 /// inventory are the ones the player had. A dead player throws nothing (`drop_stack` refuses), so
 /// the stack is spawned where `Player.drop` puts it; a player Sunrise no longer has, at their last
-/// known position. A logout that reaches the mod first closes the menu the same way.
+/// known position. A logout, told before the close, ends the same way.
 #[test]
 fn a_disconnect_or_a_death_drops_what_the_menu_held() {
     on_a_big_stack("live-menu-removal", || {
@@ -2780,18 +2795,9 @@ fn a_disconnect_or_a_death_drops_what_the_menu_held() {
                         host.deliver_closes();
                     }
                     _ => {
-                        // The logout reaches the mod before any `menu_removed`.
-                        host.present = false;
-                        crate::live_menu::close_for_removal(
-                            &java,
-                            &mut host,
-                            UUID,
-                            crate::live_menu::Removal::Disconnected,
-                            None,
-                        );
-                        assert_eq!(held_window(&java), None);
-                        host.close_window();
-                        host.deliver_closes();
+                        // The logout is told first, with the menu still held; the close
+                        // follows it (`Player.remove`).
+                        host.log_out();
                     }
                 }
                 assert_eq!(held_window(&java), None, "{how}");
@@ -2880,6 +2886,152 @@ fn a_disconnect_drops_the_inputs_in_slot_order() {
                     ),
                 ]
             );
+        });
+    });
+}
+
+/// A bench whose menu's `removed` records that it ran, and a Fabric `ServerPlayerEvents.LEAVE`
+/// listener that reads that record: `PlayerList.remove` posts the logout before
+/// `Player.remove` closes the menu, so in Java the listener sees `removed=false` and the menu is
+/// removed after it.
+const LEAVE_SOURCES: &[(&str, &str)] = &[
+    (
+        "net/fabricmc/fabric/api/event/Event.java",
+        "package net.fabricmc.fabric.api.event; \
+         public abstract class Event<T> { public abstract void register(T listener); }",
+    ),
+    (
+        "net/minecraft/server/level/ServerPlayer.java",
+        "package net.minecraft.server.level; \
+         public class ServerPlayer extends net.minecraft.world.entity.player.Player {}",
+    ),
+    (
+        "net/fabricmc/fabric/api/entity/event/v1/ServerPlayerEvents.java",
+        "package net.fabricmc.fabric.api.entity.event.v1; \
+         import net.fabricmc.fabric.api.event.Event; \
+         import net.minecraft.server.level.ServerPlayer; \
+         public final class ServerPlayerEvents { \
+           public static Event<Leave> LEAVE; \
+           public interface Leave { void onLeave(ServerPlayer player); } }",
+    ),
+    (
+        "demo/LeaveProbe.java",
+        "package demo;\n\
+         import net.fabricmc.api.ModInitializer;\n\
+         import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;\n\
+         import net.minecraft.core.Registry;\n\
+         import net.minecraft.core.registries.BuiltInRegistries;\n\
+         import net.minecraft.resources.Identifier;\n\
+         import net.minecraft.world.level.block.state.BlockBehaviour;\n\
+         public final class LeaveProbe implements ModInitializer {\n\
+           @Override public void onInitialize() {\n\
+             new Probe().onInitialize();\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"flag_bench\"), new FlagBench(BlockBehaviour.Properties.of()));\n\
+             ServerPlayerEvents.LEAVE.register(player -> System.out.println(\"mod: leave saw removed=\" + FlagMenu.REMOVED));\n\
+           }\n\
+         }",
+    ),
+    (
+        "demo/FlagBench.java",
+        "package demo;\n\
+         import net.minecraft.core.BlockPos;\n\
+         import net.minecraft.network.chat.Component;\n\
+         import net.minecraft.world.InteractionResult;\n\
+         import net.minecraft.world.SimpleMenuProvider;\n\
+         import net.minecraft.world.entity.player.Player;\n\
+         import net.minecraft.world.inventory.ContainerLevelAccess;\n\
+         import net.minecraft.world.level.Level;\n\
+         import net.minecraft.world.level.block.Block;\n\
+         import net.minecraft.world.level.block.state.BlockState;\n\
+         import net.minecraft.world.phys.BlockHitResult;\n\
+         public class FlagBench extends Block {\n\
+           public FlagBench(Properties properties) { super(properties); }\n\
+           @Override protected InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos, Player player, BlockHitResult hit) {\n\
+             if (level.isClientSide()) return InteractionResult.SUCCESS;\n\
+             player.openMenu(new SimpleMenuProvider((id, inventory, p) -> new FlagMenu(id, inventory, ContainerLevelAccess.create(level, pos)), Component.translatable(\"container.demo.bench\")));\n\
+             return InteractionResult.CONSUME;\n\
+           }\n\
+         }",
+    ),
+    (
+        "demo/FlagMenu.java",
+        "package demo;\n\
+         import net.minecraft.world.entity.player.Inventory;\n\
+         import net.minecraft.world.entity.player.Player;\n\
+         import net.minecraft.world.inventory.ContainerLevelAccess;\n\
+         import net.minecraft.world.level.block.state.BlockState;\n\
+         public class FlagMenu extends BenchMenu {\n\
+           public static boolean REMOVED;\n\
+           public FlagMenu(int id, Inventory inventory, ContainerLevelAccess access) { super(id, inventory, access); }\n\
+           @Override protected boolean isValidBlock(BlockState state) { return true; }\n\
+           @Override public void removed(Player player) {\n\
+             super.removed(player);\n\
+             REMOVED = true;\n\
+             System.out.println(\"mod: removed\");\n\
+           }\n\
+         }",
+    ),
+];
+
+/// A logout is heard while the player's Java menu is still open: `player_logged_out` v3 is told
+/// at `PlayerList.remove` entry, and the menu's `removed` runs from the close Sunrise tells
+/// after it (`Player.remove`), as Java orders them.
+#[test]
+fn a_logout_is_heard_before_the_menu_is_removed() {
+    crate::test_log::install();
+    on_a_big_stack("live-menu-logout-order", || {
+        let jar = Arc::new(
+            NativeJar::from_bytes(&javac_jar(
+                &[STUBS, DEMO_SOURCES, LEAVE_SOURCES],
+                "demo.LeaveProbe",
+            ))
+            .expect("load the fixture jar"),
+        );
+        let java = java_with(jar);
+        {
+            let mut state: std::sync::MutexGuard<'_, State> = java.state.lock().unwrap();
+            let loaded = &mut state.jars[0];
+            let listeners = loaded.host.game_listeners(&loaded.jar, true).listeners;
+            assert_eq!(listeners.len(), 1, "the LEAVE listener");
+            loaded.listeners = listeners;
+            state.players = vec![crate::runtime::events::FacadePlayer {
+                uuid: UUID,
+                name: "Alex".into(),
+                level: Some("minecraft:overworld".into()),
+                entity_id: Some(ENTITY_ID as i32),
+                session: 1,
+                life: 0,
+            }];
+        }
+        with_bridge(&java, BENCH_MENUS, || {
+            let mut host = MenuTestHost::new(BENCH_ITEMS, BENCH_TYPES);
+            host.block = "demo:flag_bench".to_owned();
+            assert_eq!(
+                bench_part(&java, "demo:flag_bench").dispatch(
+                    &mut host,
+                    test_block_state(),
+                    &right_click(),
+                    false
+                ),
+                Some(InteractionResult::Consume)
+            );
+            assert!(held_window(&java).is_some());
+            // A tick, so the bridge has seen the player where they stand.
+            host.tick();
+            host.log_out();
+            assert_eq!(held_window(&java), None);
+            // What Java printed, in order: the logged lines, then whatever is still unlogged.
+            let ours = |line: &str| line.starts_with("mod: leave saw") || line == "mod: removed";
+            let mut printed = crate::test_log::take_printed("fixture", ours);
+            printed.extend(
+                (java.state.lock().unwrap().jars[0]
+                    .host
+                    .take_stdout()
+                    .lines())
+                .filter(|line| ours(line))
+                .map(str::to_owned),
+            );
+            assert_eq!(printed, ["mod: leave saw removed=false", "mod: removed"]);
         });
     });
 }
@@ -6071,7 +6223,8 @@ pub(crate) mod click_compat {
                 handled: matches!(flow, Flow::Cancel),
                 ..StackedOnOtherResult::default()
             };
-            for edit in edits.since(0) {
+            let journal = edits.since(0).to_vec();
+            for edit in &journal {
                 match edit {
                     StackedEdit::Carried(stack) => result.carried = StackResult::Set(stack.clone()),
                     StackedEdit::Clicked(stack) => {
@@ -6080,6 +6233,24 @@ pub(crate) mod click_compat {
                     StackedEdit::Take(count) => result.clicked = ClickedStackResult::Take(*count),
                 }
             }
+            // The two-part answer stands for the whole ordered journal only when the journal is
+            // exactly its edits, slot first: anything else (a second slot or cursor edit, the
+            // cursor first) fails here instead of collapsing into a later edit.
+            let expected: Vec<StackedEdit> = [
+                match &result.clicked {
+                    ClickedStackResult::Keep => None,
+                    ClickedStackResult::Set(stack) => Some(StackedEdit::Clicked(stack.clone())),
+                    ClickedStackResult::Take(count) => Some(StackedEdit::Take(*count)),
+                },
+                match &result.carried {
+                    StackResult::Keep => None,
+                    StackResult::Set(stack) => Some(StackedEdit::Carried(stack.clone())),
+                },
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            assert_eq!(journal, expected, "the click's whole edit journal");
             result
         }
     }
