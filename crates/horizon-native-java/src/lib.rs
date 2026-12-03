@@ -31,8 +31,10 @@ mod array_data;
 mod array_deque;
 mod class_bytes;
 mod pool_text;
+mod resource_bytes;
 pub use class_bytes::Bytecode;
 use pool_text::PoolText;
+pub use resource_bytes::ResourceBytes;
 mod array_store;
 mod array_views;
 mod attachment_codec;
@@ -4281,16 +4283,16 @@ pub struct StdHost {
     resources: BTreeMap<String, String>,
     /// Bounded bytes for resources explicitly supplied by a loaded jar or
     /// adapter. Marker-only resources keep an empty stream.
-    resource_bytes: BTreeMap<String, Vec<u8>>,
+    resource_bytes: BTreeMap<String, ResourceBytes>,
     /// `data/` resources seeded directly on this host (`seed_host` / `with_resource_bytes`),
     /// kept separate from `resource_bytes` (which also merges linked-jar classpath resources
     /// first-wins for `ClassLoader.getResourceAsStream`).
-    primary_data_layer: BTreeMap<String, Vec<u8>>,
+    primary_data_layer: BTreeMap<String, ResourceBytes>,
     /// Scanner tracking `data/` namespaces (and malformed/conflicting entries) on the primary
     /// seeded jar or direct `with_resource_bytes` entries.
     primary_data_scanner: pack_order::DataNamespaceScanner,
     /// Ordered explicit datapack layers stacked above all loaded jars (lowest -> highest).
-    data_pack_layers: Vec<(String, BTreeMap<String, Vec<u8>>)>,
+    data_pack_layers: Vec<(String, BTreeMap<String, ResourceBytes>)>,
     /// Monotonic counter bumped whenever resources, linked jars, or datapack layers change.
     resource_generation: u64,
     /// Per-call container stack clamp resolved virtually for `SimpleContainer.setItem`.
@@ -4320,7 +4322,8 @@ pub struct StdHost {
     /// a key handed out again after a release would make a context the jar
     /// kept answer for a different placement.
     next_placement_handle: u64,
-    resource_streams: BTreeMap<String, (Vec<u8>, usize)>,
+    /// Open resource streams: the shared payload and the read position.
+    resource_streams: BTreeMap<String, (ResourceBytes, usize)>,
     resource_marks: BTreeMap<String, usize>,
     /// Explicitly seeded class names exposed through `ClassLoader.loadClass`.
     /// Values are class markers, and no host classpath or filesystem lookup is
@@ -5305,7 +5308,7 @@ impl StdHost {
     ) {
         let normalized = resources
             .into_iter()
-            .map(|(k, v)| (k.trim_start_matches('/').to_owned(), v))
+            .map(|(k, v)| (k.trim_start_matches('/').to_owned(), ResourceBytes::from(v)))
             .collect();
         self.data_pack_layers.push((id.into(), normalized));
         self.resource_generation = self.resource_generation.wrapping_add(1);
@@ -5365,7 +5368,7 @@ impl StdHost {
         )
     }
 
-    pub(crate) fn ordered_data_layers(&self) -> Vec<(&str, &BTreeMap<String, Vec<u8>>)> {
+    pub(crate) fn ordered_data_layers(&self) -> Vec<(&str, &BTreeMap<String, ResourceBytes>)> {
         self.ordered_data_packs().layers
     }
 
@@ -5812,13 +5815,24 @@ impl StdHost {
         self.resources.insert(name, marker.clone());
         self.resource_streams
             .entry(marker)
-            .or_insert((Vec::new(), 0));
+            .or_insert((ResourceBytes::from(Vec::new()), 0));
         self
     }
 
     /// Seed bounded bytes for an explicitly supplied resource. This never
     /// opens a host path or consults a process classpath.
-    pub fn with_resource_bytes(mut self, name: impl Into<String>, bytes: Vec<u8>) -> Self {
+    pub fn with_resource_bytes(self, name: impl Into<String>, bytes: Vec<u8>) -> Self {
+        self.with_shared_resource_bytes(name, ResourceBytes::from(bytes))
+    }
+
+    /// [`Self::with_resource_bytes`] for a payload a jar already holds: the
+    /// host, its data layer and the resource's stream share it instead of
+    /// each copying it.
+    pub(crate) fn with_shared_resource_bytes(
+        mut self,
+        name: impl Into<String>,
+        bytes: ResourceBytes,
+    ) -> Self {
         let raw_name = name.into();
         self.primary_data_scanner.record_entry(&raw_name);
         let name = raw_name.trim_start_matches('/').to_owned();
@@ -5872,11 +5886,7 @@ impl StdHost {
         };
         let bytes = self.resource_bytes.get(name).cloned().or_else(|| {
             (!self.resources.contains_key(name))
-                .then(|| {
-                    self.linked_classes
-                        .resource(name)
-                        .map(|(_, bytes)| bytes.to_vec())
-                })
+                .then(|| self.linked_classes.resource_payload(name).cloned())
                 .flatten()
         });
         if let Some(bytes) = bytes {
@@ -5884,7 +5894,7 @@ impl StdHost {
         } else {
             self.resource_streams
                 .entry(marker.clone())
-                .or_insert((Vec::new(), 0));
+                .or_insert((ResourceBytes::from(Vec::new()), 0));
         }
         Value::Ref(Some(marker))
     }
@@ -22747,7 +22757,7 @@ pub struct LinkedClassTable {
     providers: usize,
     /// Each linked jar's resources by name, with the marker the host answers
     /// for them (`linked_resources.rs`).
-    resources: BTreeMap<String, (String, Vec<u8>)>,
+    resources: BTreeMap<String, (String, ResourceBytes)>,
     /// Per-jar `data/` resource layers with Fabric metadata for datapack recipe/tag ordering.
     data_layers: Vec<pack_order::JarDataLayer>,
     /// Per-linked-jar Mixin configs, config sides, cached config plugins, and declared
@@ -22997,7 +23007,9 @@ pub struct NativeJar {
     /// expose host file handles or arbitrary bytes, but loader code can still
     /// resolve the same resource names it would see on the jar classpath.
     resources: BTreeMap<String, String>,
-    resource_bytes: BTreeMap<String, Vec<u8>>,
+    /// Payloads, shared with every host and linked table this jar feeds
+    /// ([`resource_bytes`]).
+    resource_bytes: BTreeMap<String, ResourceBytes>,
     /// Valid immediate `data/<ns>/` namespace directories discovered in the jar (including empty
     /// `data/<ns>/` directory entries with no files inside, matching `ModNioPackResources.readNamespaces`).
     data_namespaces: BTreeSet<String>,
@@ -24796,7 +24808,7 @@ impl NativeJar {
                     if !metadata_entry {
                         resource_total = resource_total.saturating_add(bytes.len());
                     }
-                    resource_bytes.insert(name.clone(), bytes.clone());
+                    resource_bytes.insert(name.clone(), ResourceBytes::from(bytes.as_slice()));
                 }
                 let text = || {
                     String::from_utf8(bytes.clone())
@@ -26004,7 +26016,7 @@ impl NativeJar {
         for (name, marker) in &self.resources {
             host = host.with_resource(name, marker);
             if let Some(bytes) = self.resource_bytes.get(name) {
-                host = host.with_resource_bytes(name, bytes.clone());
+                host = host.with_shared_resource_bytes(name, bytes.clone());
             }
         }
         if !self.data_namespaces.is_empty() || self.data_namespaces_unknown {
@@ -48668,15 +48680,17 @@ mandatory = true
         let mut jar = NativeJar::default();
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"id":"ordered","mixins":["zeta.mixins.json","alpha.mixins.json"]}"#.to_vec(),
+            br#"{"id":"ordered","mixins":["zeta.mixins.json","alpha.mixins.json"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes.insert(
             "zeta.mixins.json".into(),
-            br#"{"mixins":["demo.ZetaMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.ZetaMixin"]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "alpha.mixins.json".into(),
-            br#"{"mixins":["demo.AlphaMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.AlphaMixin"]}"#.to_vec().into(),
         );
         assert_eq!(
             jar.mixin_configs()
@@ -48696,11 +48710,13 @@ mandatory = true
             jar.resources
                 .insert(name.into(), format!("jar-resource/{name}"));
         }
-        jar.resource_bytes
-            .insert("fabric.mod.json".into(), br#"{"id":"undeclared"}"#.to_vec());
+        jar.resource_bytes.insert(
+            "fabric.mod.json".into(),
+            br#"{"id":"undeclared"}"#.to_vec().into(),
+        );
         jar.resource_bytes.insert(
             "root.mixins.json".into(),
-            br#"{"mixins":["demo.RootMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.RootMixin"]}"#.to_vec().into(),
         );
         assert!(
             jar.mixin_configs().is_empty(),
@@ -48716,7 +48732,7 @@ mandatory = true
             .insert("root.mixins.json".into(), "jar-resource/root".into());
         jar.resource_bytes.insert(
             "root.mixins.json".into(),
-            br#"{"mixins":["demo.RootMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.RootMixin"]}"#.to_vec().into(),
         );
         jar.resources.insert(
             "META-INF/neoforge.mods.toml".into(),
@@ -48733,15 +48749,16 @@ environment="client"
 [[mixins]]
 config="common.mixins.json"
 "#
-            .to_vec(),
+            .to_vec()
+            .into(),
         );
         jar.resource_bytes.insert(
             "nested/nested.mixins.json".into(),
-            br#"{"mixins":["demo.NestedMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.NestedMixin"]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "common.mixins.json".into(),
-            br#"{"mixins":["demo.CommonMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.CommonMixin"]}"#.to_vec().into(),
         );
 
         let configs = jar.mixin_configs();
@@ -48821,7 +48838,8 @@ modId="minecraft"
                 " extra.mixins.json\r\n",
             )
             .as_bytes()
-            .to_vec(),
+            .to_vec()
+            .into(),
         );
         for path in ["legacy.mixins.json", "extra.mixins.json"] {
             jar.resource_bytes.insert(
@@ -48830,7 +48848,8 @@ modId="minecraft"
                     r#"{{"mixins":["demo.{}"]}}"#,
                     path.trim_end_matches(".mixins.json")
                 )
-                .into_bytes(),
+                .into_bytes()
+                .into(),
             );
         }
         let paths = jar
@@ -60483,10 +60502,12 @@ mandatory = true
         let mut jar = NativeJar::from_classes(classes);
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"id":"demo","version":"1","mixins":["demo.mixins.json"]}"#.to_vec(),
+            br#"{"id":"demo","version":"1","mixins":["demo.mixins.json"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes
-            .insert("demo.mixins.json".into(), config.as_bytes().to_vec());
+            .insert("demo.mixins.json".into(), config.as_bytes().to_vec().into());
         jar
     }
 
@@ -60681,7 +60702,7 @@ mandatory = true
         ]);
         jar.resource_bytes.insert(
             "demo.mixins.json".into(),
-            br#"{"mixins":["demo.ZuluMixin","demo.BravoMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.ZuluMixin","demo.BravoMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("demo.mixins.json".into(), "jar-resource/demo".into());
@@ -60714,11 +60735,13 @@ mandatory = true
         // class with no annotation priority must sort before the default 1000.
         jar.resource_bytes.insert(
             "a.mixins.json".into(),
-            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes.insert(
             "b.mixins.json".into(),
-            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("a.mixins.json".into(), "jar-resource/a".into());
@@ -60739,11 +60762,13 @@ mandatory = true
         let mut jar = NativeJar::from_classes([target_class(), zulu, bravo]);
         jar.resource_bytes.insert(
             "a.mixins.json".into(),
-            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes.insert(
             "b.mixins.json".into(),
-            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("a.mixins.json".into(), "jar-resource/a".into());
@@ -60761,15 +60786,15 @@ mandatory = true
         ]);
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"mixins":[{"config":"client.json","environment":"client"},{"config":"common.json"}]}"#.to_vec(),
+            br#"{"mixins":[{"config":"client.json","environment":"client"},{"config":"common.json"}]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "client.json".into(),
-            br#"{"priority":1,"mixins":["demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"priority":1,"mixins":["demo.ZuluMixin"]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "common.json".into(),
-            br#"{"mixins":["demo.BravoMixin","demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.BravoMixin","demo.ZuluMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("fabric.mod.json".into(), "fabric".into());
