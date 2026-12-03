@@ -7,6 +7,10 @@ const PROBE: &str = include_str!("fixtures/entity_type_lookup/demo/Probe.java");
 const ORACLE: &str = include_str!("fixtures/entity_type_lookup/java25.txt");
 const STUBS: &[(&str, &str)] = &[
     (
+        "net/minecraft/core/Holder.java",
+        "package net.minecraft.core; public interface Holder<T> { class Reference<T> implements Holder<T> {} }",
+    ),
+    (
         "net/minecraft/resources/Identifier.java",
         "package net.minecraft.resources; public final class Identifier { public static Identifier parse(String s){ throw new AssertionError(); } }",
     ),
@@ -16,7 +20,7 @@ const STUBS: &[(&str, &str)] = &[
     ),
     (
         "net/minecraft/core/Registry.java",
-        "package net.minecraft.core; import net.minecraft.resources.Identifier; import java.util.Optional; public interface Registry<T>{ Optional<T> getOptional(Identifier i); Optional<T> get(Identifier i); T getValue(Identifier i); boolean containsKey(Identifier i); }",
+        "package net.minecraft.core; import net.minecraft.resources.Identifier; import java.util.Optional; public interface Registry<T>{ Optional<T> getOptional(Identifier i); Optional<Holder.Reference<T>> get(Identifier i); T getValue(Identifier i); boolean containsKey(Identifier i); }",
     ),
     (
         "net/minecraft/core/DefaultedRegistry.java",

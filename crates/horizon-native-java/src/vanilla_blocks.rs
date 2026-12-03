@@ -21,6 +21,14 @@ pub(crate) fn field_id(field: &str) -> Option<String> {
     Some(format!("minecraft:{path}"))
 }
 
+/// Whether `id` is one of the complete 26.3 block registry entries captured
+/// from the `Blocks` fields.
+pub(crate) fn is_vanilla_id(id: &str) -> bool {
+    FIELDS
+        .iter()
+        .any(|field| field_id(field).as_deref() == Some(id))
+}
+
 /// Every `public static final Block` of 26.3's `Blocks`, sorted (bytewise) for
 /// the binary search.
 #[rustfmt::skip]
