@@ -111,6 +111,23 @@ public final class GuardProbe {
         return list.size();
     }
 
+    /** Reachable from every static: a counted opaque call may have changed it (#718). */
+    static List<String> cache = Stream.of("a", "b").collect(Collectors.toList());
+
+    /**
+     * A routed `Registry.containsKey` that is itself counted (an id outside the
+     * vanilla tables, #696) is an opaque call: it taints every collection it
+     * could reach, statics included, so `cache`'s routed `size()` after it
+     * counts. With a vanilla id the call is answered, reaches nothing, and the
+     * size stays exact.
+     */
+    public static String sizeAfterRoutedRegistry(Registry registry, Identifier key) {
+        int before = cache.size();
+        boolean found = registry.containsKey(key);
+        int after = cache.size();
+        return before + "," + found + "," + after;
+    }
+
     /** #696: a registry id outside the vanilla tables is counted, never `false`. */
     public static int unknownRegistryIds(int count, Registry registry, Identifier key) {
         int found = 0;

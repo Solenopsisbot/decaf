@@ -180,6 +180,71 @@ fn routed_registry_counts_unknown_ids() {
     }
 }
 
+/// #718: a cached route that is itself counted still taints what an opaque call
+/// reaches. The routed `Registry.containsKey` of an id outside the vanilla tables
+/// counts, so a host list held in a jar static is uncertain afterwards and its
+/// routed `size()` counts. With a vanilla id the same route answers, counts
+/// nothing and taints nothing.
+#[test]
+fn counted_routed_call_taints_what_it_reaches() {
+    let fixture = Fixture::build("host-call-fastpath-reach", SOURCES);
+    let descriptor = format!("({REGISTRY}{IDENTIFIER})Ljava/lang/String;");
+    let contains = "net/minecraft/core/Registry#containsKey(Lnet/minecraft/resources/Identifier;)Z";
+    for seed in [StdHost::new, StdHost::with_counted_history] {
+        // Answered: Java's own `2,true,2`, nothing counted.
+        let mut host = fixture.jar.seed_host(seed());
+        let answer = fixture
+            .jar
+            .invoke_method_with_args(
+                GUARD,
+                "sizeAfterRoutedRegistry",
+                &descriptor,
+                None,
+                &[
+                    handle(HostKind::Registry, "2minecraft:entity_type"),
+                    handle(HostKind::Identifier, "minecraft:pig"),
+                ],
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(answer, Value::Ref(Some("2,true,2".into())));
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+
+        // Counted: the size before is exact, the one after is counted
+        // (`0` is its placeholder default, not an answer).
+        let mut host = fixture.jar.seed_host(seed());
+        let answer = fixture
+            .jar
+            .invoke_method_with_args(
+                GUARD,
+                "sizeAfterRoutedRegistry",
+                &descriptor,
+                None,
+                &[
+                    handle(HostKind::Registry, "2minecraft:entity_type"),
+                    handle(HostKind::Identifier, "othermod:wisp"),
+                ],
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(answer, Value::Ref(Some("2,false,0".into())));
+        let mut calls = host.unknown_host_calls();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                ("java/util/List#size()I".to_owned(), 1),
+                (contains.to_owned(), 1)
+            ]
+        );
+    }
+}
+
 /// #705: a counted placeholder reaching any routed call site is refused (or,
 /// as an argument of a call whose answer is itself a placeholder, counted and
 /// refused at its first observation), never answered by a route.
