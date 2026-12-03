@@ -144,9 +144,9 @@ fn every_review_case_answers_as_java_or_counts() {
 }
 
 #[test]
-fn unheld_class_assignability_is_independently_counted() {
+fn unmodelled_jdk_class_assignability_is_independently_counted() {
     let fixture = javac_fixture::Fixture::build(
-        "callbacks-unheld-assignability",
+        "callbacks-unmodelled-assignability",
         &[
             ("demo/Probe.java", PROBE),
             ("lib/Cb.java", CB),
@@ -156,7 +156,7 @@ fn unheld_class_assignability_is_independently_counted() {
     let mut host = fixture.jar.seed_host(StdHost::new());
     let result = fixture.jar.invoke_method(
         "demo/Probe",
-        "unheldAssignable",
+        "unmodelledAssignable",
         "()Ljava/lang/String;",
         None,
         &mut host,
@@ -171,6 +171,6 @@ fn unheld_class_assignability_is_independently_counted() {
     );
     assert_eq!(
         include_str!("fixtures/callbacks_review/java25-assignability.txt").trim_end(),
-        "unheldAssignable=true"
+        "unmodelledAssignable=true"
     );
 }
