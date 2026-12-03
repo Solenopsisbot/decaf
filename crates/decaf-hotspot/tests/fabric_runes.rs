@@ -7,8 +7,14 @@ use std::process::Command;
 #[test]
 #[ignore = "requires external Runes jar, runtime libraries and matching generated shims"]
 fn runes_registers_bundle_components_altar_stones_and_pouches_in_order() {
-    let jar = std::env::var_os("RUNES_JAR").expect("RUNES_JAR");
-    let cp = std::env::var_os("DECAF_FABRIC_CP").expect("RUNES_JAR requires DECAF_FABRIC_CP");
+    // `--include-ignored` runs this without the external inputs; say why instead of failing.
+    let (Some(jar), Some(cp)) = (
+        std::env::var_os("RUNES_JAR"),
+        std::env::var_os("DECAF_FABRIC_CP"),
+    ) else {
+        eprintln!("skipped: RUNES_JAR and DECAF_FABRIC_CP are unset");
+        return;
+    };
     let facts = std::env::var_os("DECAF_FABRIC_FACTS").unwrap_or_else(|| {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("facts/fabric.txt")

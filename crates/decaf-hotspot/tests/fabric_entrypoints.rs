@@ -1,5 +1,7 @@
 //! A generated two-level JiJ with a private static custom method, a repeated declaration,
 //! an inherited initializer, and a side stage. Each step checks what the previous one did.
+//! The tests after it pin three loads the loader must never answer silently.
+use horizon_native_java::{MixinSide, MixinSkipReason, NativeJar, StdHost};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Cursor, Write};
@@ -14,6 +16,13 @@ impl Drop for Work {
     }
 }
 
+fn work(name: &str) -> Work {
+    let dir = std::env::temp_dir().join(format!("decaf-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    Work(dir)
+}
+
 fn jar(metadata: Value, files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let opts = SimpleFileOptions::default();
@@ -26,24 +35,58 @@ fn jar(metadata: Value, files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
-#[test]
-fn selected_libraries_and_entrypoint_receivers_share_one_vm() {
-    let work =
-        Work(std::env::temp_dir().join(format!("decaf-entrypoint-fixture-{}", std::process::id())));
-    fs::create_dir(&work.0).unwrap();
+fn write(path: &Path, text: &str) -> PathBuf {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+    path.to_path_buf()
+}
+
+fn class(dir: &Path, name: &str) -> Vec<u8> {
+    fs::read(dir.join(name)).unwrap()
+}
+
+/// `javac` of `sources` into `out`, with the compiler's output on failure.
+fn javac(flags: &[&str], sources: &[PathBuf], out: &Path) {
+    let compiled = Command::new("javac")
+        .args(flags)
+        .arg("-d")
+        .arg(out)
+        .args(sources)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+}
+
+/// The decaf runtime (`Entrypoints` and what it pulls in, H6's sandbox package included)
+/// over stand-ins for the loader API, plus the directories a launch reads.
+struct Runtime {
+    /// The parent class path: runtime classes and the library shadows a mod may bundle.
+    classes: PathBuf,
+    /// Stand-in classes compiled for the fixture mods, in `classes` or in a jar.
+    fixture: PathBuf,
+    facts: PathBuf,
+    tmp: PathBuf,
+}
+
+fn runtime(work: &Work) -> Runtime {
     let classes = work.0.join("rt");
     let fixture = work.0.join("fixture");
     fs::create_dir(&classes).unwrap();
     fs::create_dir(&fixture).unwrap();
-    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
-    let mut javac = Command::new("javac");
-    javac
-        .args(["--release", "25", "-d"])
-        .arg(&classes)
-        .arg("-sourcepath")
-        .arg(runtime.ancestors().nth(2).unwrap());
-    javac.arg(runtime.join("fabric/Entrypoints.java"));
-    for (class, source) in [
+    // The runtime compiles as scripts/build.sh does: the loader, H6's sandbox package and
+    // the Fabric entrypoints, with the sandbox's own probe fixtures left out.
+    let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
+    let mut sources: Vec<PathBuf> = ["", "sandbox", "fabric"]
+        .into_iter()
+        .flat_map(|dir| fs::read_dir(rt.join(dir)).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
+        .collect();
+    for (name, text) in [
         (
             "net/fabricmc/api/DedicatedServerModInitializer",
             "package net.fabricmc.api; public interface DedicatedServerModInitializer { void onInitializeServer(); }",
@@ -51,46 +94,88 @@ fn selected_libraries_and_entrypoint_receivers_share_one_vm() {
         (
             "net/fabricmc/loader/api/FabricLoader",
             r#"package net.fabricmc.loader.api;
-         public interface FabricLoader {
+          public interface FabricLoader {
             static FabricLoader getInstance() { return new FabricLoader() {}; }
             default <T> java.util.List<T> getEntrypoints(String kind, Class<T> type) {
                 throw new AssertionError("entrypoint query was not routed");
             }
-         }"#,
+          }"#,
         ),
         (
             "com/google/gson/Shadow",
             "package com.google.gson; public class Shadow {}",
         ),
         (
+            "com/electronwill/nightconfig/core/Shadow",
+            "package com.electronwill.nightconfig.core; public class Shadow {}",
+        ),
+        (
             "net/fabricmc/fabric/impl/Shadow",
             "package net.fabricmc.fabric.impl; public class Shadow {}",
         ),
-        (
-            "decaf/rt/sandbox/Boundary",
-            r#"package decaf.rt.sandbox;
-          public class Boundary {
-            private static int refusals;
-            public static void mark() { refusals++; }
-            public static int refusalCount() { return refusals; }
-            public static String refusalAt(int i) { return i < refusals ? "fixture sandbox refusal" : null; }
-          }"#,
-        ),
     ] {
-        let path = work.0.join(format!("{class}.java"));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, source).unwrap();
-        javac.arg(path);
+        sources.push(write(&work.0.join(format!("{name}.java")), text));
     }
-    let compiled = javac.output().unwrap();
+    javac(&["--release", "25"], &sources, &classes);
+    let facts = work.0.join("facts.txt");
+    fs::write(&facts, "").unwrap();
+    let tmp = work.0.join("tmp");
+    fs::create_dir(&tmp).unwrap();
+    Runtime {
+        classes,
+        fixture,
+        facts,
+        tmp,
+    }
+}
+
+/// One `decaf-hotspot run`; `census` selects the `--facts-json` report.
+fn launch(rt: &Runtime, jars: &[&Path], stage: &str, census: bool) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    command
+        .env("TMPDIR", &rt.tmp)
+        .args(["run", "--kind", stage, "--cp"])
+        .arg(&rt.classes)
+        .arg("--facts")
+        .arg(&rt.facts)
+        .args(jars);
+    if census {
+        command.arg("--facts-json");
+    }
+    let out = command.output().unwrap();
     assert!(
-        compiled.status.success(),
+        out.status.success(),
         "{}",
-        String::from_utf8_lossy(&compiled.stderr)
+        String::from_utf8_lossy(&out.stderr)
     );
-    let source = work.0.join("Stages.java");
-    fs::write(
-        &source,
+    assert!(
+        !fs::read_dir(&rt.tmp)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("decaf-fabric-"))
+    );
+    serde_json::from_slice::<Value>(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+}
+
+/// The census phase named `stage`.
+fn phase<'a>(report: &'a Value, stage: &str) -> &'a Value {
+    report["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["stage"] == stage)
+        .unwrap_or_else(|| panic!("no {stage} phase: {report}"))
+}
+
+#[test]
+fn selected_libraries_and_entrypoint_receivers_share_one_vm() {
+    let work = work("entrypoint-fixture");
+    let rt = runtime(&work);
+    let classes = &rt.classes;
+    let fixture = &rt.fixture;
+    let stages = write(
+        &work.0.join("Stages.java"),
         r#"
 import net.fabricmc.api.DedicatedServerModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
@@ -108,6 +193,9 @@ public class Stages {
             for (Class<?> parent : new Class<?>[]{com.google.gson.Shadow.class, net.fabricmc.fabric.impl.Shadow.class})
                 if (parent.getClassLoader() != FabricLoader.class.getClassLoader())
                     throw new AssertionError("mod shadowed host " + parent);
+            // Night-config is no game library: a copy the mod bundles wins over the parent's.
+            if (com.electronwill.nightconfig.core.Shadow.class.getClassLoader() != Library.class.getClassLoader())
+                throw new AssertionError("parent shadowed a bundled library");
             if (++step != 1) throw new AssertionError();
         }
     }
@@ -121,31 +209,20 @@ public class Stages {
     public static class Side implements DedicatedServerModInitializer {
         public void onInitializeServer() { if (this != queried || ++step != 4) throw new AssertionError(); }
     }
-    public static void sandbox() { decaf.rt.sandbox.Boundary.mark(); }
+    // A refused JDK call: H6 records the refusal even though the mod catches what it throws.
+    public static void sandbox() { try { System.loadLibrary("decaf-fixture-absent"); } catch (Throwable ignored) {} }
     public static void custom() { if (++step != 5) throw new AssertionError(); }
 }"#,
-    )
-    .unwrap();
-    assert!(
-        Command::new("javac")
-            .arg("-d")
-            .arg(&fixture)
-            .arg("-cp")
-            .arg(&classes)
-            .arg(source)
-            .status()
-            .unwrap()
-            .success()
     );
+    javac(&["-cp", classes.to_str().unwrap()], &[stages], fixture);
     // A regular selected mod wins over its parent shadow. Game libraries and Fabric API use the parent.
     fs::copy(
         fixture.join("Stages$Library.class"),
         classes.join("Stages$Library.class"),
     )
     .unwrap();
-    let callback = work.0.join("TargetMixin.java");
-    fs::write(
-        &callback,
+    let callback = write(
+        &work.0.join("TargetMixin.java"),
         r#"
 package hooks;
 import org.spongepowered.asm.mixin.Mixin;
@@ -156,43 +233,28 @@ public class TargetMixin {
     @Inject(method = "run()V", at = @At("HEAD"))
     private static void before(CallbackInfo ci) { throw new IllegalStateException("woven callback"); }
 }"#,
-    )
-    .unwrap();
+    );
     let annotations = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../horizon-native-java/tests/fixtures/host_values/p7/stubs");
-    assert!(
-        Command::new("javac")
-            .arg("-sourcepath")
-            .arg(&annotations)
-            .arg("-d")
-            .arg(&fixture)
-            .arg(annotations.parent().unwrap().join("demo/Target.java"))
-            .arg(callback)
-            .status()
-            .unwrap()
-            .success()
+    javac(
+        &["-sourcepath", annotations.to_str().unwrap()],
+        &[
+            annotations.parent().unwrap().join("demo/Target.java"),
+            callback,
+        ],
+        fixture,
     );
-    let cross = work.0.join("Cross.java");
-    fs::write(
-        &cross,
+    let cross = write(
+        &work.0.join("Cross.java"),
         "public class Cross { public static void run() { demo.Target.run(); } }",
-    )
-    .unwrap();
-    assert!(
-        Command::new("javac")
-            .arg("-cp")
-            .arg(&fixture)
-            .arg("-d")
-            .arg(&fixture)
-            .arg(cross)
-            .status()
-            .unwrap()
-            .success()
     );
-    let file = |name| (name, fs::read(fixture.join(name)).unwrap());
+    javac(&["-cp", fixture.to_str().unwrap()], &[cross], fixture);
     let lib = jar(
         json!({"id":"lib","version":"1","entrypoints":{"main":[{"value":"Stages$Library::start","adapter":"kotlin"}]}}),
-        vec![file("Stages$Library.class")],
+        vec![(
+            "Stages$Library.class",
+            class(fixture, "Stages$Library.class"),
+        )],
     );
     let middle = jar(
         json!({"id":"middle","version":"1","jars":[{"file":"shared/lib.jar"}]}),
@@ -204,20 +266,27 @@ public class TargetMixin {
         "server":["Stages$Side"],"check":["Stages::custom"],"guard":["demo.Target::run"],"blocked":["Stages::sandbox"]}}),
         vec![
             ("inner/lib.jar", middle),
-            file("Stages.class"),
+            ("Stages.class", class(fixture, "Stages.class")),
             (
                 "com/google/gson/Shadow.class",
-                fs::read(classes.join("com/google/gson/Shadow.class")).unwrap(),
+                class(classes, "com/google/gson/Shadow.class"),
             ),
             (
                 "net/fabricmc/fabric/impl/Shadow.class",
-                fs::read(classes.join("net/fabricmc/fabric/impl/Shadow.class")).unwrap(),
+                class(classes, "net/fabricmc/fabric/impl/Shadow.class"),
             ),
-            file("Stages$Main.class"),
-            file("Stages$Base.class"),
-            file("Stages$Side.class"),
-            file("demo/Target.class"),
-            file("hooks/TargetMixin.class"),
+            (
+                "com/electronwill/nightconfig/core/Shadow.class",
+                class(classes, "com/electronwill/nightconfig/core/Shadow.class"),
+            ),
+            ("Stages$Main.class", class(fixture, "Stages$Main.class")),
+            ("Stages$Base.class", class(fixture, "Stages$Base.class")),
+            ("Stages$Side.class", class(fixture, "Stages$Side.class")),
+            ("demo/Target.class", class(fixture, "demo/Target.class")),
+            (
+                "hooks/TargetMixin.class",
+                class(fixture, "hooks/TargetMixin.class"),
+            ),
             (
                 "hooks.json",
                 br#"{"package":"hooks","mixins":["TargetMixin"]}"#.to_vec(),
@@ -226,44 +295,14 @@ public class TargetMixin {
     );
     let path = work.0.join("root.jar");
     fs::write(&path, root).unwrap();
-    let model = horizon_native_java::NativeJar::from_path(&path)
+    let model = NativeJar::from_path(&path)
         .unwrap()
-        .plan_load_time_weave(horizon_native_java::MixinSide::Server);
+        .plan_load_time_weave(MixinSide::Server);
     assert!(
         model.classes.classes.contains_key("demo/Target"),
         "{model:?}"
     );
-    let facts = work.0.join("facts.txt");
-    fs::write(&facts, "").unwrap();
-    let tmp = work.0.join("tmp");
-    fs::create_dir(&tmp).unwrap();
-    let run = |jars: &[&Path], stage, census| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
-        command
-            .env("TMPDIR", &tmp)
-            .args(["run", "--kind", stage, "--cp"])
-            .arg(&classes)
-            .arg("--facts")
-            .arg(&facts)
-            .args(jars);
-        if census {
-            command.arg("--facts-json");
-        }
-        let out = command.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            !fs::read_dir(&tmp)
-                .unwrap()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("decaf-fabric-"))
-        );
-        serde_json::from_slice::<Value>(&out.stdout)
-            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
-    };
+    let run = |jars: &[&Path], stage, census| launch(&rt, jars, stage, census);
     let report = run(&[&path], "main,server,check", false);
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(
@@ -290,14 +329,14 @@ public class TargetMixin {
         blocked["failed"][0]
             .as_str()
             .unwrap()
-            .contains("fixture sandbox refusal")
+            .contains("java/lang/System#loadLibrary")
     );
 
     // The declaring jar and its nested target share no class bytes. Decaf identifies
     // the external weave explicitly. HotSpot permits the original class with a load count.
     let target = jar(
         json!({"id":"target","version":"1"}),
-        vec![file("demo/Target.class")],
+        vec![("demo/Target.class", class(fixture, "demo/Target.class"))],
     );
     let sibling = work.0.join("sibling.jar");
     fs::write(&sibling, &target).unwrap();
@@ -306,8 +345,11 @@ public class TargetMixin {
         "jars":[{"file":"target.jar"}],"entrypoints":{"check":["Cross::run"]}}),
         vec![
             ("target.jar", target),
-            file("Cross.class"),
-            file("hooks/TargetMixin.class"),
+            ("Cross.class", class(fixture, "Cross.class")),
+            (
+                "hooks/TargetMixin.class",
+                class(fixture, "hooks/TargetMixin.class"),
+            ),
             (
                 "hooks.json",
                 br#"{"package":"hooks","mixins":["TargetMixin"]}"#.to_vec(),
@@ -319,20 +361,24 @@ public class TargetMixin {
         fs::write(&p, external).unwrap();
         p
     };
-    let runner = horizon_native_java::NativeJar::from_path(&external).unwrap();
+    let runner = NativeJar::from_path(&external).unwrap();
     assert!(
         runner
-            .plan_load_time_weave(horizon_native_java::MixinSide::Server)
+            .plan_load_time_weave(MixinSide::Server)
             .skipped
             .iter()
             .any(|row| row.target.owner == "demo/Target"
-                && row.reason == horizon_native_java::MixinSkipReason::TargetOutsideJar)
+                && row.reason == MixinSkipReason::TargetOutsideJar)
     );
     let mut native_host = runner
-        .try_seed_host(horizon_native_java::StdHost::with_counted_history())
+        .try_seed_host(StdHost::with_counted_history())
         .unwrap();
     let native = runner.execute("Cross", Some("run"), "main", &mut native_host);
     assert!(native.is_ok(), "{native:?}");
+    // Known interpreter bug (#714): a mixin whose target is in another jar weaves
+    // nothing, and the interpreter records no count for running the target unwoven.
+    // The assertion pins that answer so a fix in `horizon-native-java` shows up here;
+    // HotSpot counts the load below.
     assert!(
         native_host.unknown_host_calls().is_empty(),
         "{:?}",
@@ -349,4 +395,291 @@ public class TargetMixin {
             "{census}"
         );
     }
+}
+
+/// A class on no path: the JVM raises `NoClassDefFoundError` where the bytecode resolves
+/// it, and a mod may catch that. The absence is Decaf's, not necessarily the pack's, so
+/// every such lookup counts one load of the missing class, caught or not, from a mod
+/// package and from a parent-first game package alike.
+#[test]
+fn caught_no_class_def_found_error_counts_the_missing_class() {
+    let work = work("ncdfe-fixture");
+    let rt = runtime(&work);
+    let stubs = work.0.join("stubs");
+    fs::create_dir(&stubs).unwrap();
+    let absent = [
+        write(
+            &work.0.join("com/example/missing/Api.java"),
+            "package com.example.missing; public class Api { public static int call() { return 7; } }",
+        ),
+        write(
+            &work.0.join("net/minecraft/world/level/NotInShims.java"),
+            "package net.minecraft.world.level; public class NotInShims { public static int call() { return 7; } }",
+        ),
+    ];
+    javac(&[], &absent, &stubs);
+    let main = write(
+        &work.0.join("n/Main.java"),
+        r#"package n;
+public class Main {
+    public static int caught;
+    public static void lib() {
+        try { com.example.missing.Api.call(); }
+        catch (NoClassDefFoundError e) { caught++; }
+    }
+    public static void game() {
+        try { net.minecraft.world.level.NotInShims.call(); }
+        catch (NoClassDefFoundError e) { caught++; }
+    }
+    public static void forname() {
+        try { Class.forName("com.example.missing.Other", false, Main.class.getClassLoader()); }
+        catch (ClassNotFoundException e) { caught++; }
+    }
+    public static void uncaught() { com.example.missing.Api.call(); }
+}"#,
+    );
+    javac(&["-cp", stubs.to_str().unwrap()], &[main], &rt.fixture);
+    // Only the mod's own class goes into the jars: the stand-ins stay the absent classes.
+    let main_class = ("n/Main.class", class(&rt.fixture, "n/Main.class"));
+    let caught = work.0.join("caught.jar");
+    fs::write(
+        &caught,
+        jar(
+            json!({"id":"ncdfe","version":"1","entrypoints":{"main":
+                ["n.Main::lib", "n.Main::game", "n.Main::forname"]}}),
+            vec![main_class.clone()],
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&caught], "main", true);
+    assert_eq!(census["verdict"], "hollow", "{census}");
+    assert_eq!(
+        phase(&census, "entrypoints")["failures"],
+        json!([]),
+        "{census}"
+    );
+    assert_eq!(
+        census["counted_calls"],
+        json!({
+            "com/example/missing/Api#<load>()V": 1,
+            "net/minecraft/world/level/NotInShims#<load>()V": 1,
+            "com/example/missing/Other#<load>()V": 1,
+        }),
+        "{census}"
+    );
+    // Uncaught, the same lookup fails the entrypoint; the load still counts.
+    let uncaught = work.0.join("uncaught.jar");
+    fs::write(
+        &uncaught,
+        jar(
+            json!({"id":"ncdfe","version":"1","entrypoints":{"main":["n.Main::uncaught"]}}),
+            vec![main_class],
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&uncaught], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    assert!(
+        census["reason"]
+            .as_str()
+            .unwrap()
+            .contains("java.lang.NoClassDefFoundError"),
+        "{census}"
+    );
+    assert_eq!(
+        census["counted_calls"],
+        json!({"com/example/missing/Api#<load>()V": 1}),
+        "{census}"
+    );
+}
+
+/// A mixin config plugin's `onLoad` sets a static the entrypoint reads. The launcher
+/// evaluates the plugin on the interpreter's host, so that static exists there and Java
+/// initializes a second copy without it. The copy's load counts.
+#[test]
+fn mixin_config_plugin_state_counts_the_second_java_initialization() {
+    let work = work("plugin-fixture");
+    let rt = runtime(&work);
+    let stubs = work.0.join("stubs");
+    fs::create_dir(&stubs).unwrap();
+    let api = [
+        write(
+            &work.0.join("org/objectweb/asm/tree/ClassNode.java"),
+            "package org.objectweb.asm.tree; public class ClassNode {}",
+        ),
+        write(
+            &work
+                .0
+                .join("org/spongepowered/asm/mixin/extensibility/IMixinInfo.java"),
+            "package org.spongepowered.asm.mixin.extensibility; public interface IMixinInfo {}",
+        ),
+        write(
+            &work
+                .0
+                .join("org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin.java"),
+            r#"package org.spongepowered.asm.mixin.extensibility;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+public interface IMixinConfigPlugin {
+    void onLoad(String mixinPackage);
+    String getRefMapperConfig();
+    boolean shouldApplyMixin(String targetClassName, String mixinClassName);
+    void acceptTargets(Set<String> myTargets, Set<String> otherTargets);
+    List<String> getMixins();
+    void preApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo);
+    void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo);
+}"#,
+        ),
+    ];
+    javac(&[], &api, &stubs);
+    let demo = [
+        write(
+            &work.0.join("demo/Main.java"),
+            r#"package demo;
+public final class Main {
+    public static String CONFIG;
+    public static void run() {
+        if (CONFIG == null) throw new IllegalStateException("The mixin plugin did not initialize the config!");
+    }
+}"#,
+        ),
+        write(
+            &work.0.join("demo/InitPlugin.java"),
+            r#"package demo;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class InitPlugin implements IMixinConfigPlugin {
+    public void onLoad(String mixinPackage) { Main.CONFIG = "loaded " + mixinPackage; }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { return true; }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#,
+        ),
+    ];
+    javac(&["-cp", stubs.to_str().unwrap()], &demo, &rt.fixture);
+    let plugin = work.0.join("plugin.jar");
+    fs::write(
+        &plugin,
+        jar(
+            json!({"id":"plugdemo","version":"1","mixins":["init.mixins.json"],
+                "entrypoints":{"main":["demo.Main::run"]}}),
+            vec![
+                ("demo/Main.class", class(&rt.fixture, "demo/Main.class")),
+                (
+                    "demo/InitPlugin.class",
+                    class(&rt.fixture, "demo/InitPlugin.class"),
+                ),
+                (
+                    "init.mixins.json",
+                    br#"{"required":true,"package":"demo.mixin","plugin":"demo.InitPlugin","mixins":["LeaveMixin"]}"#.to_vec(),
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+    // The plugin class is in the jar, so the launcher runs it before the entrypoint.
+    let census = launch(&rt, &[&plugin], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    assert!(
+        census["reason"]
+            .as_str()
+            .unwrap()
+            .contains("mixin plugin did not initialize"),
+        "{census}"
+    );
+    assert_eq!(
+        census["counted_calls"],
+        json!({"demo/Main#<load>()V": 1}),
+        "{census}"
+    );
+}
+
+/// A mixin the bounded weaver cannot weave targets a class of its own jar. Real Mixin
+/// applies it, so loading the original class runs the wrong bytecode: that load counts
+/// until H7 supplies the transformed bytes.
+#[test]
+fn rejected_weave_on_a_provider_class_counts_the_unwoven_load() {
+    let work = work("unwoven-fixture");
+    let rt = runtime(&work);
+    let annotations = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../horizon-native-java/tests/fixtures/host_values/p7/stubs");
+    let sources = [
+        write(
+            &work.0.join("demo/Target.java"),
+            "package demo; public class Target { public static int count() { return 5; } }",
+        ),
+        write(
+            &work.0.join("hooks2/CountMixin.java"),
+            r#"package hooks2;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(demo.Target.class)
+public class CountMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+        ),
+        write(
+            &work.0.join("Cross2.java"),
+            "public class Cross2 { public static int seen; public static void run() { seen = demo.Target.count(); } }",
+        ),
+    ];
+    javac(
+        &["-sourcepath", annotations.to_str().unwrap()],
+        &sources,
+        &rt.fixture,
+    );
+    let own = work.0.join("own.jar");
+    fs::write(
+        &own,
+        jar(
+            json!({"id":"own","version":"1","mixins":["h2.json"],"entrypoints":{"main":["Cross2::run"]}}),
+            vec![
+                ("demo/Target.class", class(&rt.fixture, "demo/Target.class")),
+                ("Cross2.class", class(&rt.fixture, "Cross2.class")),
+                (
+                    "hooks2/CountMixin.class",
+                    class(&rt.fixture, "hooks2/CountMixin.class"),
+                ),
+                (
+                    "h2.json",
+                    br#"{"package":"hooks2","mixins":["CountMixin"]}"#.to_vec(),
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+    // A cancellable injection at the head of a value-returning method has no woven shape,
+    // and nothing else in the jar needs a weave.
+    let weave = NativeJar::from_path(&own)
+        .unwrap()
+        .plan_load_time_weave(MixinSide::Server);
+    assert!(
+        weave
+            .skipped
+            .iter()
+            .any(|row| row.target.owner == "demo/Target"
+                && row.reason == MixinSkipReason::Cancellable),
+        "{weave:?}"
+    );
+    assert!(weave.classes.classes.is_empty(), "{weave:?}");
+    let census = launch(&rt, &[&own], "main", true);
+    assert_eq!(census["verdict"], "hollow", "{census}");
+    assert_eq!(
+        phase(&census, "entrypoints")["failures"],
+        json!([]),
+        "{census}"
+    );
+    assert_eq!(
+        census["counted_calls"],
+        json!({"demo/Target#<load>()V": 1}),
+        "{census}"
+    );
 }

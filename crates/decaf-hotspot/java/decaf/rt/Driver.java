@@ -36,8 +36,16 @@ public final class Driver {
         Thread.currentThread().setContextClassLoader(loader);
     }
 
+    /** Classes the mod set's loader was asked for and no path supplied; see {@link ModClassLoader#missingLoads()}. */
+    public static String[] missingLoads() {
+        return loader.missingLoads();
+    }
+
     /** A class of the mod set by internal name, loaded but not initialized; null if absent. */
     public static Class<?> classFor(String internal) {
+        // The bridge's own lookup, not mod code: its miss is the bridge's refusal. An
+        // array name has no class resource and resolves its element class as before.
+        if (!internal.startsWith("[") && loader.getResource(internal + ".class") == null) return null;
         try {
             return Class.forName(internal.replace('/', '.'), false, loader);
         } catch (ClassNotFoundException | LinkageError e) {

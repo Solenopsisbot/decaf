@@ -39,7 +39,9 @@ final class FabricClassLoader extends ModClassLoader {
         return result;
     }
 
-    // The host models Fabric API, including its implementation state.
+    // The host models Fabric API, including its implementation state. Only libraries
+    // the game itself ships are parent-first: a mod may bundle its own copy of any other
+    // library (night-config, for instance), and Knot would load that copy first.
     private static boolean parentFirst(String name) {
         int dot = name.lastIndexOf('.');
         return (dot >= 0 && PLATFORM_PACKAGES.contains(name.substring(0, dot)))
@@ -49,7 +51,7 @@ final class FabricClassLoader extends ModClassLoader {
                 || name.startsWith("net.fabricmc.fabric.")
                 || name.startsWith("com.google.gson.") || name.startsWith("com.google.common.")
                 || name.startsWith("com.google.thirdparty.") || name.startsWith("com.google.errorprone.")
-                || name.startsWith("com.electronwill.nightconfig.") || name.startsWith("org.slf4j.")
+                || name.startsWith("org.slf4j.")
                 || name.startsWith("it.unimi.dsi.fastutil.") || name.startsWith("io.netty.")
                 || name.startsWith("org.apache.") || name.startsWith("org.joml.")
                 || name.startsWith("org.lwjgl.") || name.startsWith("org.objectweb.asm.");

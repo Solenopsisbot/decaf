@@ -152,6 +152,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     if let Some(plan) = &fabric {
         fabric::record_refused_loads(&mut env, plan)?;
     }
+    fabric::record_missing_loads(&mut env)?;
     let entry_ms = ms(t);
     let rss_after_entry = rss();
     if args.facts_json {

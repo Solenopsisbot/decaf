@@ -1,11 +1,11 @@
 //! Assemble one shared Fabric class path from Decaf's checked resolver. A selected JiJ
 //! archive is both a class path entry and an entrypoint provider.
 use horizon_native_java::{
-    BootstrapUnit, Entrypoint, ExecutionBudget, Host, MethodRef, MixinSide, NativeJar, StdHost,
-    dependencies, run_selected_bootstrap_injectors,
+    BootstrapUnit, Entrypoint, ExecutionBudget, Host, MethodRef, MixinSide, MixinSkipReason,
+    NativeJar, StdHost, dependencies, run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
-use jni::objects::{JObject, JValue};
+use jni::objects::{JObject, JObjectArray, JValue};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -215,10 +215,16 @@ pub fn prepare(
             };
             let weave = provider.plan_load_time_weave(side);
             for skipped in &weave.skipped {
-                if skipped.reason == horizon_native_java::MixinSkipReason::TargetOutsideJar
-                    && providers
-                        .iter()
-                        .any(|p| p.contains_class(&skipped.target.owner))
+                // A class no config lists, or one listed for the other side only, is
+                // never applied by real Mixin. Any other plan names a class that real
+                // Fabric weaves with this jar, or fails to load: until H7 supplies the
+                // transformed bytes, count the original class's load.
+                if !matches!(
+                    skipped.reason,
+                    MixinSkipReason::NotInConfig | MixinSkipReason::OtherSide
+                ) && providers
+                    .iter()
+                    .any(|p| p.contains_class(&skipped.target.owner))
                 {
                     counted_classes.insert(skipped.target.owner.replace('/', "."));
                 }
@@ -261,14 +267,6 @@ pub fn prepare(
         }],
         &ExecutionBudget::UNBOUNDED,
     );
-    // The interpreter owns these static values. Count a Java load that can
-    // initialize a second copy until bootstrap itself runs on the JVM.
-    for name in host.persistent_class_state_shared().1.iter() {
-        if providers.iter().any(|p| p.contains_class(name)) {
-            counted_classes.insert(name.replace('/', "."));
-        }
-    }
-    counted_classes.retain(|name| !refused_classes.contains(name));
     let mut entries = Vec::new();
     let mut entry_failures = BTreeMap::new();
     // Evaluate Decaf's config plugins and load decisions on the declaring jar, on the
@@ -282,6 +280,15 @@ pub fn prepare(
         }
         entries.push((stage.to_owned(), entry));
     }
+    // The interpreter owns these static values: the bootstrap injectors above and the
+    // config plugins an entrypoint check runs both set them on the same host. Count a
+    // Java load that can initialize a second copy until bootstrap itself runs on the JVM.
+    for name in host.persistent_class_state_shared().1.iter() {
+        if providers.iter().any(|p| p.contains_class(name)) {
+            counted_classes.insert(name.replace('/', "."));
+        }
+    }
+    counted_classes.retain(|name| !refused_classes.contains(name));
     Ok((
         root_jars.into_iter().next().unwrap(),
         host,
@@ -331,6 +338,48 @@ pub fn record_refused_loads(env: &mut JNIEnv, plan: &Plan) -> Result<(), String>
                     .unknown_operand_call(&call)
                     .map_err(|e| e.to_string())?;
             }
+        }
+        Ok(())
+    })
+}
+
+/// Count each class the mod loader was asked for and no path supplied. The JVM raised
+/// `NoClassDefFoundError` for the lookup, which the mod may catch, so the count is the
+/// only trace of a dependency that is absent from Decaf's class path. Both loaders
+/// record it (`ModClassLoader.missingLoads`).
+pub fn record_missing_loads(env: &mut JNIEnv) -> Result<(), String> {
+    let array = env
+        .call_static_method(
+            "decaf/rt/Driver",
+            "missingLoads",
+            "()[Ljava/lang/String;",
+            &[],
+        )
+        .and_then(|v| v.l())
+        .map_err(|_| crate::java_error(env))?;
+    let array = JObjectArray::from(array);
+    let length = env.get_array_length(&array).map_err(|e| e.to_string())?;
+    let mut names = Vec::with_capacity(length as usize);
+    for i in 0..length {
+        let element = env
+            .get_object_array_element(&array, i)
+            .map_err(|e| e.to_string())?;
+        let name: String = env
+            .get_string((&element).into())
+            .map_err(|e| e.to_string())?
+            .into();
+        names.push(name);
+    }
+    crate::bridge::with(|s| {
+        for name in names {
+            let call = MethodRef {
+                owner: name.replace('.', "/"),
+                name: "<load>".into(),
+                descriptor: "()V".into(),
+            };
+            s.host
+                .unknown_operand_call(&call)
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     })
