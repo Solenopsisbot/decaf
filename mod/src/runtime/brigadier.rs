@@ -521,7 +521,10 @@ fn level_of(value: &Value) -> Option<u8> {
     if let Some((_, level)) = handles::permission_of(value) {
         return Some(level);
     }
-    let name = expect_ref(value)?.strip_prefix(&format!("enum/{PERMISSION_LEVEL}/"))?;
+    let name = expect_ref(value)?
+        .strip_prefix("enum/")?
+        .strip_prefix(PERMISSION_LEVEL)?
+        .strip_prefix('/')?;
     PERMISSION_LEVELS
         .iter()
         .position(|n| *n == name)
@@ -1532,20 +1535,18 @@ impl StdHost {
                 answer => answer,
             };
         }
-        let text = crate::runtime::game_object::text(receiver)?.clone();
+        let text = crate::runtime::game_object::text(receiver)?;
         // The objects `new` made of permission and exception classes.
         if name == "<init>" {
-            return self.brigadier_init(r, &text, args);
+            return self.brigadier_init(r, text, args);
         }
         if let Some(answer) = self.permission_call(r, receiver, args) {
             return Some(answer);
         }
-        if let Some(type_marker) = text
-            .strip_prefix("com/mojang/brigadier/exceptions/SimpleCommandExceptionType#")
-            .map(|_| text.clone())
+        if text.starts_with("com/mojang/brigadier/exceptions/SimpleCommandExceptionType#")
             && matches!(name, "create" | "createWithContext")
         {
-            let message = match self.brigadier.exception_types.get(&type_marker) {
+            let message = match self.brigadier.exception_types.get(text) {
                 Some(message) => match CommandText::of(message, &self.component_states) {
                     Some(message) => message,
                     None => return Some(self.unknown_host_call(r)),
@@ -1559,7 +1560,7 @@ impl StdHost {
         }
         // `player.sendSystemMessage(component)` while a command runs: to them.
         if self.brigadier.exec.is_some()
-            && let Some(uuid) = crate::runtime::game_object::player_uuid(&text)
+            && let Some(uuid) = crate::runtime::game_object::player_uuid(text)
             && name == "sendSystemMessage"
             && r.descriptor == "(Lnet/minecraft/network/chat/Component;)V"
         {
@@ -2020,22 +2021,6 @@ impl StdHost {
             _ => Err(unknown()),
         }
     }
-
-    /// How many host calls the log holds, so a command's calls can be rolled
-    /// back once it ran (a command run every tick must not grow the log).
-    fn brigadier_log_marks(&self) -> (usize, usize, usize) {
-        (
-            self.calls.len(),
-            self.invocations.len(),
-            self.posted_events.len(),
-        )
-    }
-
-    fn brigadier_truncate_log(&mut self, (calls, invocations, posted): (usize, usize, usize)) {
-        self.calls.truncate(calls);
-        self.invocations.truncate(invocations);
-        self.posted_events.truncate(posted);
-    }
 }
 
 impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
@@ -2196,7 +2181,7 @@ impl NativeJar {
         sources: Vec<CommandSource>,
         f: impl FnOnce(&Self, &mut StdHost) -> T,
     ) -> (T, Vec<Pending>) {
-        let marks = host.brigadier_log_marks();
+        let marks = host.call_log_mark();
         let strict = std::mem::replace(&mut host.strict_unknown_host_calls, true);
         let context = EventContext {
             level: sources.first().and_then(|s| s.dimension.clone()),
@@ -2221,7 +2206,7 @@ impl NativeJar {
         }
         host.game_event = outer_event;
         host.strict_unknown_host_calls = strict;
-        host.brigadier_truncate_log(marks);
+        host.rewind_call_log(marks);
         (out, exec.map(|e| e.pending).unwrap_or_default())
     }
 

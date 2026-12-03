@@ -832,7 +832,7 @@ fn execution_json(
                 .collect::<Vec<_>>(),
         },
         "listeners": host.listener_registrations().count(),
-        "events": host.posted_events().len(),
+        "events": host.posted_event_count(),
         "mixin_targets": mixin_target_labels(
             jar.discovered_mixin_targets().iter()
         ),
@@ -981,7 +981,7 @@ fn main() -> ExitCode {
     } else {
         "SERVER"
     };
-    let mut seed = StdHost::new().with_environment_type(side);
+    let mut seed = StdHost::with_counted_history().with_environment_type(side);
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }

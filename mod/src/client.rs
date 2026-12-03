@@ -1596,7 +1596,7 @@ fn prepare_jar(
     if entrypoints.is_empty() {
         return Err(Row::refused(&file, id, "no client entrypoint"));
     }
-    let mut seed = StdHost::new().with_environment_type("CLIENT");
+    let mut seed = StdHost::with_counted_history().with_environment_type("CLIENT");
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }
@@ -1721,7 +1721,7 @@ fn run_prepared(
     let mut loaded = LoadedJar {
         row,
         jar,
-        host: StdHost::new().with_environment_type("CLIENT"),
+        host: StdHost::with_counted_history().with_environment_type("CLIENT"),
         listeners: Vec::new(),
         orderings: Vec::new(),
     };
@@ -1766,7 +1766,7 @@ fn run_prepared(
     }
     loaded.host = imc
         .reclaim(&loaded.row.file)
-        .unwrap_or_else(|| StdHost::new().with_environment_type("CLIENT"));
+        .unwrap_or_else(|| StdHost::with_counted_history().with_environment_type("CLIENT"));
     let registered = loaded.host.game_listeners(&loaded.jar, false);
     loaded.listeners = registered.listeners;
     loaded.orderings = registered.phase_orderings;

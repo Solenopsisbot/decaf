@@ -2077,6 +2077,10 @@ impl<H: Host> Runtime<'_, H> {
         Ok(())
     }
 
+    pub(super) fn has_game_member_mixins(&self) -> bool {
+        !self.runtime_mixin_index().meta.is_empty()
+    }
+
     /// Dispatch a method call on a game handle through an active interface-injection Mixin
     /// (or redirect a `@Shadow` method on a Mixin class to its target on the host).
     ///
