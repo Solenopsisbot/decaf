@@ -1,6 +1,6 @@
 # Fabric on HotSpot
 
-Runes 1.3.2 registers all 17 interpreter rows in order on HotSpot, including both BundleAPI components and the three typed rune pouches. Across the 40 Fabric corpus jars, 39 ordered registration sequences, 20 verdicts and 14 counted-call histograms agree. Fourteen jars agree on all three. Architectury accounts for the missing registration.
+Runes 1.3.2 registers all 17 interpreter rows in order on HotSpot, including both BundleAPI components and the three typed rune pouches. Across the 40 Fabric corpus jars, 39 ordered registration sequences, 20 verdicts and 14 counted-call histograms agree. Fourteen jars agree on all three. Architectury accounts for the missing registration with the spike shims. A second 40-jar run with H3’s full API shims matches every ordered registration sequence.
 
 ## Loader contract
 
@@ -8,7 +8,7 @@ The launcher reads each root with Decaf's `NativeJar` and uses its checked, side
 
 The loader passes the Fabric identity, version, `provides` and required ids of each selected mod to Decaf's dependency planner. It seeds one host with the primary root and links the remaining roots. Metadata queries, registered content, callbacks and bootstrap share that host. A missing required provider refuses the launch during resolution. A jar containing both loader documents supplies its Fabric identity once.
 
-All selected mod URLs share one Java context class loader so a nested entrypoint and its parent see the same class identity, static state and resources. Its parent supplies the JDK, runtime, real libraries and shims. The launcher runs dependencies first, uses mod id to break ties and preserves declaration order within each provider and stage. It invokes a fresh receiver for each instance declaration and resolves inherited initializers. Static method references run directly.
+All selected mod URLs share one Java context class loader so a nested entrypoint and its parent see the same class identity, static state and resources. The parent defines the JDK, Decaf runtime and shared game and loader API types. Selected mod implementations and their class resources take precedence over copies in the parent. This matters for Fabric API implementation classes bundled inside Sodium. The launcher runs dependencies first, uses mod id to break ties and preserves declaration order within each provider and stage. It invokes a fresh receiver for each instance declaration and resolves inherited initializers. Static method references run directly.
 
 | Requested kind | Stages on the selected side |
 |---|---|
@@ -76,7 +76,7 @@ Registration equality requires the complete ordered sequence of `(registry, id, 
 
 Runes' two BundleAPI registrations occur while Decaf runs BundleAPI's mixin bootstrap callbacks on the shared host. The first is a typed data component, the second a data-component predicate. BundleAPI's own `main` entrypoint then runs before the two Runes declarations. HotSpot registers the sound, recipe type, serializer, menu, altar block and item, six stones and three pouches in interpreter order. The pouches exercise the 26.3 `SimpleMutableContainer(List)` and `GrowableContainerContents(List)` constructor chain and its inherited `items` field. The separate spike shim change retains the supplied Java list.
 
-With the shared corpus facts, HotSpot records 12 unknowns across seven sites. The interpreter records zero. The focused spike facts produce the same registrations and nine unknowns. Both HotSpot runs complete every entrypoint. The corpus-shim release command below took a median 488 ms through startup and entrypoint execution over three fresh Runes processes on standard-4. Throughput and interpreter wall-clock time were not measured.
+With the shared corpus facts, HotSpot records 12 unknowns across seven sites. The interpreter records zero. The focused spike facts produce the same registrations and nine unknowns. Both HotSpot runs complete every entrypoint. The corpus-shim release command below took a median 476 ms through startup and entrypoint execution over three fresh Runes processes on standard-4. Throughput and interpreter wall-clock time were not measured.
 
 | HotSpot counted member | Corpus occurrences | Follow-up |
 |---|---:|---|
@@ -94,6 +94,20 @@ With the shared corpus facts, HotSpot records 12 unknowns across seven sites. Th
 - H2 cannot marshal the modelled `FileSystem` returned by `Path.getFileSystem` into a JDK object. Several entrypoints stop there. It also refuses a modelled `Optional` at `FabricLoader.getModContainer`. H3 owns JVM linkage errors such as the missing `IntegratedServer extends MinecraftServer` edge, the instance/static mismatch on `LogUtils.getLogger` and the class/interface mismatch on `DebugScreenEntry`. In Architectury, the missing first row is the typed `fabric:attachment_type` registration `architectury:item_entity_lifespan`.
 - The JDK executes methods such as `HexFormat.of` and `String.toUpperCase` directly. H6 owns side-effect accounting where a difference involves files, threads or networking. H4 owns host-state-dependent answers reached after successful marshalling. H8 should retain the stage and failure reason even when verdicts match. For example, Iris reaches dependency resolution on HotSpot and entrypoint discovery in the interpreter. The standalone interpreter also runs NeoForge subscriber injection for some universal archives after Fabric entry. Collective's two subscriber-injection counts come from that probe behavior.
 - A matched histogram can describe a shared failure. Servux reaches the same throwing bootstrap callback on both runtimes. Swinging Lanterns reaches the same counted copper-lantern field before a null receiver stops initialization.
+
+### Cross-check with H3 full API shims
+
+With H3’s `57c40b4f3` Fabric surface, **40/40 ordered registration sequences match**. Architectury contributes one typed attachment, Runes contributes 17 registrations and the other 38 sequences are empty on both runtimes. Verdicts match on 20/40, counted-call histograms on 14/40, and all three measures on 14/40. Every measure was stable in three fresh launches. Three rows change compared with the spike-shim table.
+
+| Jar | H3 verdict | Registrations | Counted calls | Excess sites I/H3 |
+|---|---|---:|---:|---:|
+| Jade 26.3.5 | refused | 0 | 7 | 1/0 |
+| Architectury 22.1.7 | ran-clean | 1 | 0 | 1/0 |
+| Runes 1.3.2 | ran-hollow | 17 | 9 | 0/6 |
+
+This run paired the unmodified H3 `facts.txt` and `shims.jar` from `decaf-hotspot-shims/57c40b4f3/fabric.tgz` with H3's facts reader, bridge adapter selection and field resolver in a scratch build of this loader. The library class path included 26.3's `com.mojang:logging:1.7.12`. The same release commands, jar hashes, stages and JVM flags apply. H3's class hierarchy and the real logging library let Architectury complete both entrypoints. In Sodium all four bundled Fabric lifecycle/renderer entrypoints run, and the root's remaining failure is the H2 `Optional` conversion.
+
+Jade reaches `GameRules.registerInteger`. Its `jade.classtweaker` makes that exact private method accessible. The shared H3 artifact reflects vanilla access flags. H3 accepts repeatable `--fabric-rules MOD.jar` at surface generation time. Building a pack-specific surface with those declarations was outside this shared-artifact run.
 
 ## Reproduction
 

@@ -57,7 +57,11 @@ public class Stages {
     static int step;
     public static class Library {
         private Library() { throw new AssertionError("static target constructed"); }
-        private static void start() { if (++step != 1) throw new AssertionError(); }
+        private static void start() {
+            if (++step != 1) throw new AssertionError();
+            if (!"jar".equals(Library.class.getResource("/Stages$Library.class").getProtocol()))
+                throw new AssertionError("parent shadowed the selected class resource");
+        }
     }
     public static class Base {
         final int previous = step++;
@@ -82,6 +86,13 @@ public class Stages {
             .unwrap()
             .success()
     );
+    // The full H3 surface also declares Fabric implementation classes. A selected
+    // library's real initializer and its class resource must win over the parent's copy.
+    fs::copy(
+        fixture.join("Stages$Library.class"),
+        classes.join("Stages$Library.class"),
+    )
+    .unwrap();
     let callback = work.0.join("TargetMixin.java");
     fs::write(
         &callback,
