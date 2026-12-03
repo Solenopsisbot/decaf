@@ -64,6 +64,20 @@ Values are medians of three runs. RSS is the median per-process peak. Both binar
 
 The complete census JSON matched for all seven workloads. Hash churn reported `ran-hollow` and the same 17,600 unknown calls. Each other workload reported `ran-clean` and zero unknown calls.
 
+## On main after merge train #707
+
+The branch was rebased onto main at `8000a5e4b`, which added the counted-placeholder refusals (#705), the iteration-guard generations (#693) and the shared call records (#694). The same jar and direct loops ran against that main and against the rebased branch: each side was built from its own tree with one shared driver source. Each value is the median of three paired runs of one million calls after 128 warm-up calls in a release build on a four-vCPU agentbox sandbox. Every run recorded zero unknown calls. The SDK branch's test suite was running in a different sandbox during the runs, so absolute values are noisier than in the tables above. Compare the columns with each other, not with the earlier tables.
+
+| Operation | Jar, main, ns | Jar, branch, ns | Direct, main, ns | Direct, branch, ns |
+|---|---:|---:|---:|---:|
+| Registry.containsKey | 9,717.0 | 1,760.9 | 1,345.4 | 491.2 |
+| BlockPos.getX | 7,475.4 | 1,356.7 | 318.6 | 279.4 |
+| IEventBus.post | 17,931.9 | 1,914.0 | 3,533.9 | 535.3 |
+| Component.literal | 9,670.0 | 1,391.4 | — | — |
+| List.size on a singleton list | 21,695.2 | 1,746.0 | 3,334.8 | 495.5 |
+
+`Component.literal` is an interpreter model, so it has no direct host call to time. On this base, `fixture_host_call_rss` grew RSS by 15,716 KiB over one million calls on main and by 0 KiB on the branch.
+
 ## Reproduce
 
 Run these commands in the Decaf development agentbox with the JDK on PATH. The fixture builds its jar on demand and times the Java calls in-process.
