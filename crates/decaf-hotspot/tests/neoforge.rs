@@ -89,10 +89,8 @@ fn neoforge_lifecycle_matches_the_interpreter() {
             1,
             "HotSpot must run the `{name}` step\n{hs}"
         );
-        assert!(
-            named(&native, name).is_empty(),
-            "the interpreter must not run the `{name}` step\n{native}"
-        );
+        // The interpreter's side of these steps is not asserted: it differs today (#711), and
+        // pinning that difference would make this test fail when the interpreter is fixed.
         hotspot_shared.retain(|r| !r["id"].as_str().is_some_and(|id| id.ends_with(name)));
         native_shared.retain(|r| !r["id"].as_str().is_some_and(|id| id.ends_with(name)));
     }

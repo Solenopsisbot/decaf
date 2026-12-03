@@ -397,7 +397,7 @@ final class SpikeShimGen {
             // A host-owned interface value can be a counted placeholder. Even a default
             // method must first ask the host whether this particular receiver is modelled.
             Set<String> seen = new HashSet<>();
-            for (Method method : k.getMethods()) {
+            for (Method method : ordered(k.getMethods())) {
                 if (!Modifier.isStatic(method.getModifiers())) named(cb, method, seen, ACC_PUBLIC);
             }
         });

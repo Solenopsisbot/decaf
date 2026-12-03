@@ -86,7 +86,6 @@ impl Plan {
 pub fn stages(kind: &str) -> (bool, Vec<&str>) {
     let (kind, client_role) = match kind {
         "fabric-client" => ("fabric", true),
-        "neoforge-client" => ("neoforge", true),
         "main-client" => ("main", true),
         other => (other, false),
     };

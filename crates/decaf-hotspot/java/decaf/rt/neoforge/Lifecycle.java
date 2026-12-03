@@ -18,8 +18,11 @@ public final class Lifecycle {
     private Lifecycle() {}
 
     /** Loads and initializes a class with the mod's loader. */
-    public static Class<?> initialize(String name) throws ClassNotFoundException {
-        return Class.forName(name.replace('/', '.'), true, Driver.loader);
+    public static Class<?> initialize(String name) {
+        // A subscriber class's static initializer is mod code too: guard it like the rest.
+        Class<?>[] loaded = new Class<?>[1];
+        guarded(() -> loaded[0] = Class.forName(name.replace('/', '.'), true, Driver.loader));
+        return loaded[0];
     }
 
     interface Action { void run() throws Throwable; }

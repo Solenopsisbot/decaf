@@ -21,7 +21,7 @@ mod parity;
 mod sandbox;
 
 use decaf_hotspot::vm::{Vm, VmConfig, VmError};
-use horizon_native_java::{Host, MethodRef, NativeJar, StdHost, Value};
+use horizon_native_java::{StdHost, Value};
 use jni::objects::{JObject, JObjectArray, JValue};
 use jni::{JNIEnv, NativeMethod};
 use serde_json::json;
@@ -347,50 +347,6 @@ fn copies(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, Stri
     drop(bridge_installation);
     attachment.detach().map_err(|e| e.to_string())?;
     Ok(report)
-}
-
-/// FML's injectables for a NeoForge `@Mod` constructor: the mod bus, the container, the dist,
-/// as Decaf's host models them (`neoforge_loader.rs` `entry_constructor_args`).
-fn neoforge_args<'l>(
-    env: &mut JNIEnv<'l>,
-    jar: &NativeJar,
-) -> Result<(JObject<'l>, JObject<'l>, JObject<'l>), String> {
-    let id = jar.neoforge_id.clone().unwrap_or_default();
-    let container = horizon_native_java::neoforge_mod_container(&id, true);
-    let bus = bridge::with(|s| {
-        s.host.invoke_instance(
-            &MethodRef {
-                owner: "net/neoforged/fml/ModContainer".into(),
-                name: "getEventBus".into(),
-                descriptor: "()Lnet/neoforged/bus/api/IEventBus;".into(),
-            },
-            &container,
-            &[],
-        )
-    })
-    .map_err(|e| format!("getEventBus: {e}"))?;
-    let dist = bridge::with(|s| {
-        s.host.get_static(&MethodRef {
-            owner: "net/neoforged/api/distmarker/Dist".into(),
-            name: "DEDICATED_SERVER".into(),
-            descriptor: "Lnet/neoforged/api/distmarker/Dist;".into(),
-        })
-    })
-    .map_err(|e| format!("Dist: {e}"))?;
-    // A type no shim exists for is one the constructor can't take (the facts hold every
-    // type the jar names): null, never used.
-    let mut java = |v: Value, ty: &str| -> Result<JObject<'l>, String> {
-        let _ = env.exception_clear();
-        match bridge::with(|s| s.java_for(env, v, ty)) {
-            Some(g) => env.new_local_ref(g.as_obj()).map_err(|e| e.to_string()),
-            None => Ok(JObject::null()),
-        }
-    };
-    Ok((
-        java(bus, "Lnet/neoforged/bus/api/IEventBus;")?,
-        java(container, "Lnet/neoforged/fml/ModContainer;")?,
-        java(dist, "Lnet/neoforged/api/distmarker/Dist;")?,
-    ))
 }
 
 /// A mod's tick listener on warm HotSpot, the way `docs/spikes/embedded-jvm.md` §3b timed
