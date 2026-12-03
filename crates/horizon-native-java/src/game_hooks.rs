@@ -1549,6 +1549,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.host_iterator_next(marker)
     }
 
+    fn host_iterator_can_remove(&self, marker: &str) -> Option<bool> {
+        self.inner.host_iterator_can_remove(marker)
+    }
+
     fn set_host_iterator_cursor(&mut self, marker: &str, cursor: usize) {
         self.inner.set_host_iterator_cursor(marker, cursor)
     }

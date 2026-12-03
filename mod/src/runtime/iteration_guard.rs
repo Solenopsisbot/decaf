@@ -46,6 +46,7 @@
 
 use super::*;
 use mod_count::{ModStamp, ModVerdict};
+use std::rc::Rc;
 
 /// A guarded iterator: what it walks, whose `modCount` it checks, and that
 /// count when the iterator was made.
@@ -58,7 +59,12 @@ pub struct IteratorGuard {
     /// iterators' `cursor < size` (`Some(false)`), or a node iterator.
     cursor: Option<bool>,
     expected: ModStamp,
-    structure: Vec<String>,
+    /// The host collection generation observed alongside `expected`. A
+    /// generation lets a tracked host skip the O(n) structure backstop on
+    /// every `next()`. The backstop still runs after a generation change so
+    /// non-structural writes (`Map.Entry.setValue`) keep their JDK semantics.
+    collection_generation: Option<u64>,
+    structure: Rc<[String]>,
     /// `ArrayDeque`: no `modCount`.
     deque: bool,
     /// An `ArrayDeque` iterator whose layout is known: its `cursor` slot,
@@ -70,7 +76,7 @@ impl IteratorGuard {
     pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
         out.push(self.source.as_str());
         out.push(self.root.as_str());
-        for entry in &self.structure {
+        for entry in self.structure.iter() {
             out.push(entry.as_str());
         }
     }
@@ -240,6 +246,7 @@ impl<H: Host> Runtime<'_, H> {
                 let root = self.mod_count_root(&source_marker);
                 let structure = self.structure_of(&source, how)?;
                 let expected = self.capture_mod_count(&source);
+                let collection_generation = self.host.collection_generation(&source_marker);
                 let deque = !self.has_mod_count(&source);
                 // `DeqIterator`: `cursor = head`, `remaining = size()`.
                 let deque_cursor = (how == FailFast::Deque)
@@ -264,7 +271,8 @@ impl<H: Host> Runtime<'_, H> {
                                 _ => None,
                             },
                             expected,
-                            structure,
+                            collection_generation,
+                            structure: structure.into(),
                             deque,
                             deque_cursor,
                         },
@@ -298,16 +306,36 @@ impl<H: Host> Runtime<'_, H> {
                 self.deque_descending_iterator(receiver)
             }
             ("remove", "()V") => {
-                let Some(guard) = self.host.iterator_guard(&marker) else {
+                let Some(mut guard) = self.host.iterator_guard(&marker) else {
                     return Ok(None);
                 };
-                if guard.deque_cursor.is_none() {
+                if guard.deque_cursor.is_some() {
+                    return self.deque_remove(r, &marker, guard).map(Some);
+                }
+                let Some(can_remove) = self.host.host_iterator_can_remove(&marker) else {
+                    return Ok(None);
+                };
+                if !can_remove {
                     return Ok(None);
                 }
-                self.deque_remove(r, &marker, guard).map(Some)
+                match self.mod_stamp(&guard.root).verdict(guard.expected) {
+                    ModVerdict::Same => {}
+                    ModVerdict::Changed => return Err(concurrent_modification()),
+                    ModVerdict::Unknown => return self.host.unknown_operand_call(r).map(Some),
+                }
+                let answer = self.host.invoke_instance(r, receiver, args)?;
+                let source = crate::runtime::jar_object::stored_value(&guard.source);
+                let how = self
+                    .fail_fast_source(&source)
+                    .map_or(FailFast::MapKeys, |(_, how)| how);
+                guard.expected = self.capture_mod_count(&source);
+                guard.collection_generation = self.host.collection_generation(&guard.source);
+                guard.structure = self.structure_of(&source, how)?.into();
+                self.host.store_iterator_guard(&marker, guard);
+                Ok(Some(answer))
             }
             ("next", "()Ljava/lang/Object;") => {
-                let Some(guard) = self.host.iterator_guard(&marker) else {
+                let Some(mut guard) = self.host.iterator_guard(&marker) else {
                     return Ok(None);
                 };
                 if guard.deque_cursor.is_some() {
@@ -321,13 +349,23 @@ impl<H: Host> Runtime<'_, H> {
                         .fail_fast_source(&source)
                         .map_or(FailFast::MapKeys, |(_, how)| how),
                 };
-                match self.mod_verdict(
-                    &guard.root,
-                    guard.expected,
-                    &source,
-                    how,
-                    &guard.structure,
-                )? {
+                let mod_verdict = self.mod_stamp(&guard.root).verdict(guard.expected);
+                let generation = self.host.collection_generation(&guard.source);
+                let generation_unchanged =
+                    generation.is_some() && generation == guard.collection_generation;
+                let verdict = if mod_verdict == ModVerdict::Same && !generation_unchanged {
+                    let resized = self.resized(&source, how, &guard.structure)?;
+                    guard.collection_generation = generation;
+                    self.host.store_iterator_guard(&marker, guard.clone());
+                    if resized {
+                        ModVerdict::Changed
+                    } else {
+                        ModVerdict::Same
+                    }
+                } else {
+                    mod_verdict
+                };
+                match verdict {
                     // A cursor iterator reads the live array (`elementData[
                     // cursor]`): a `set` since the snapshot shows.
                     ModVerdict::Same if guard.cursor.is_some() => {
@@ -774,6 +812,7 @@ impl<H: Host> Runtime<'_, H> {
         let root = self.mod_count_root(&source_marker);
         let structure = self.structure_of(&source, FailFast::Deque)?;
         let expected = self.capture_mod_count(&source);
+        let collection_generation = self.host.collection_generation(&source_marker);
         let deque = !self.has_mod_count(&source);
         let mut values = runtime_collection_values(self.host, &source)?;
         let size = values.len();
@@ -792,7 +831,8 @@ impl<H: Host> Runtime<'_, H> {
                     root,
                     cursor: None,
                     expected,
-                    structure,
+                    collection_generation,
+                    structure: structure.into(),
                     deque,
                     deque_cursor: Some(DequeCursor {
                         cursor: layout.prev_slot(layout.tail(size)),
