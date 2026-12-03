@@ -276,6 +276,9 @@ impl<H: Host> Runtime<'_, H> {
         array: &Value,
         value: &Value,
     ) -> Result<(), NativeError> {
+        if crate::is_unknown_value(value) {
+            return Ok(());
+        }
         let Some(class) = host_array::exact_class(array) else {
             return Ok(());
         };

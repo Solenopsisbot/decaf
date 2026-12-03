@@ -1386,11 +1386,12 @@ impl<H: Host> Runtime<'_, H> {
         // and a text answered (`callback_marker::CALLBACK_TEXT`), never the
         // `null` a jar would dereference where Java never fails.
         if handle.kind() == crate::host_ref::HostKind::Callback {
-            self.host.unknown_operand_call(&MethodRef {
+            let unknown = self.host.unknown_operand_call(&MethodRef {
                 owner: "java/lang/Object".into(),
                 name: "toString".into(),
                 descriptor: "()Ljava/lang/String;".into(),
             })?;
+            crate::refuse_unknown_value(&unknown)?;
             return Ok(Some(crate::callback_marker::CALLBACK_TEXT.into()));
         }
         if let Some(text) = self.host.registry_text(&Value::Host(handle.clone())) {

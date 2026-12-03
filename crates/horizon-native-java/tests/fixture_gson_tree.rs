@@ -709,16 +709,16 @@ fn gson_reads_text_into_tree_classes() {
 fn what_the_model_cannot_answer_is_counted() {
     let fixture = Fixture::build("counted");
     let mut host = StdHost::new();
-    let answer = fixture.call("counted", &mut host).unwrap();
+    let answer = fixture.call("counted", &mut host).unwrap_err();
+    assert!(matches!(
+        answer,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
     let counted = host
         .unknown_host_calls()
         .iter()
         .map(|(call, _)| call.clone())
         .collect::<Vec<_>>();
-    assert!(
-        matches!(&answer, Value::Ref(Some(text)) if text.starts_with("0.1|")),
-        "a Float's JSON text is its own: {answer:?}"
-    );
     for call in [
         "com/google/gson/JsonNull#hashCode()I",
         "com/google/gson/JsonParser#parseString(Ljava/lang/String;)Lcom/google/gson/JsonElement;",

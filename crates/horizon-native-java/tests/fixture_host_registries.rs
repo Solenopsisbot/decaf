@@ -366,7 +366,23 @@ fn expected(method: &str) -> &'static str {
 /// Run `method`: its text and the unknown calls it counted.
 fn run(fixture: &javac_fixture::Fixture, method: &str) -> (String, Vec<(String, usize)>) {
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = fixture.text_on(&mut host, method);
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    let text = match result {
+        Ok(horizon_native_java::Value::Ref(Some(text))) => text,
+        Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => "refused".into(),
+        Ok(horizon_native_java::Value::Host(handle))
+            if handle.kind() == horizon_native_java::HostKind::UnknownValue =>
+        {
+            "opaque".into()
+        }
+        other => panic!("{method}: {other:?}"),
+    };
     (text, host.unknown_host_calls())
 }
 

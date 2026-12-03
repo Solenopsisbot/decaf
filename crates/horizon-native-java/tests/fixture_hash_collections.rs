@@ -16,7 +16,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::StdHost;
+use horizon_native_java::{HostKind, NativeError, StdHost, Value};
 use javac_fixture::Fixture;
 
 const PROBE: &str = r#"package demo;
@@ -784,7 +784,6 @@ fn identity_hashes_tree_bins_and_view_copies_are_counted() {
         (
             "noHash",
             &[
-                ("java/util/Map#containsKey(Ljava/lang/Object;)Z", 2),
                 ("java/util/Map#get(Ljava/lang/Object;)Ljava/lang/Object;", 1),
                 ("java/util/Set#add(Ljava/lang/Object;)Z", 1),
             ],
@@ -805,7 +804,33 @@ fn identity_hashes_tree_bins_and_view_copies_are_counted() {
     ];
     for (method, expected) in cases {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        fixture.text_on(&mut host, method);
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        if *method == "noHash" {
+            assert!(
+                matches!(result, Err(NativeError::UnknownValueUsed { ref call }) if call.name == "get"),
+                "{result:?}"
+            );
+            // The checkcast of get's opaque result stops before containsKey.
+            assert!(
+                !host
+                    .unknown_host_calls()
+                    .iter()
+                    .any(|(call, _)| call.starts_with("java/util/Map#containsKey"))
+            );
+        } else {
+            assert!(
+                matches!(result, Ok(Value::Ref(Some(_))))
+                    || matches!(result, Ok(Value::Host(ref handle)) if handle.kind() == HostKind::UnknownValue)
+                    || matches!(result, Err(NativeError::UnknownValueUsed { .. })),
+                "{method}: {result:?}"
+            );
+        }
         let counted = host.unknown_host_calls();
         for (call, count) in *expected {
             assert!(

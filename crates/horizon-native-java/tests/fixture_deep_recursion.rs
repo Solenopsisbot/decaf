@@ -19,7 +19,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::StdHost;
+use horizon_native_java::{NativeError, StdHost};
 
 /// `java demo.Probe` on Java 25 (Temurin 25.0.5, `javac --release 21`), the same on two runs.
 const ORACLE: &str = include_str!("fixtures/deep_recursion/java25.txt");
@@ -109,19 +109,35 @@ fn gson_writes_enums_and_serialized_names_as_java_25() {
 }
 
 /// Complex map-key serialization changes Gson's representation for object/array keys.
-/// This model deliberately counts the whole Gson operation until it implements Gson's
-/// array-of-pairs form; the Java 25 + gson-2.14.0 rows are captured in the oracle.
+/// The counted Gson result is then null-tested by the jar. That observation is
+/// refused because the bounded runtime cannot know whether Java returned text.
 #[test]
-fn gson_complex_map_key_serialization_is_counted() {
+fn gson_complex_map_key_serialization_refuses_unknown_result_observation() {
     let fixture = fixture();
-    let expected_unknown = "com/google/gson/Gson#toJson(Ljava/lang/Object;)Ljava/lang/String;";
     for method in [
         "enumMapKeysWithComplexFlag",
         "enumObjectMapKeyWithComplexFlag",
     ] {
-        let (text, unknown) = run(&fixture, method);
-        assert_eq!(text, "counted", "{method}: {unknown:?}");
-        assert_eq!(unknown, vec![expected_unknown], "{method}");
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let error = fixture
+            .jar
+            .invoke_method_with_args(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &[],
+                &mut host,
+            )
+            .expect_err("null-testing a counted Gson result must refuse");
+        match error {
+            NativeError::UnknownValueUsed { call } => {
+                assert_eq!(call.owner, "com/google/gson/Gson");
+                assert_eq!(call.name, "toJson");
+            }
+            other => panic!("{method} returned an unexpected error: {other:?}"),
+        }
+        assert_eq!(host.unknown_host_call_count(), 1, "{method}");
     }
 }
 

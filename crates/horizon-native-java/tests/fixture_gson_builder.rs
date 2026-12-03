@@ -659,24 +659,19 @@ fn long_serialization_policy_strings_a_long() {
 fn an_unapplied_option_makes_the_write_a_counted_unknown() {
     let fixture = Fixture::build("counted");
     let mut host = StdHost::new();
-    let text = match fixture
+    let result = fixture
         .jar
-        .invoke_method_with_args(
+        .invoke_method(
             "demo/Probe",
             "counted",
             "()Ljava/lang/String;",
             None,
-            &[],
             &mut host,
         )
-        .unwrap()
-    {
-        Value::Ref(Some(text)) => text,
-        other => panic!("counted did not return a string: {other:?}"),
-    };
-    // The real Gson would name the keys through the jar's strategy; this model
-    // answers the neutral value and counts the call instead of inventing text.
-    assert_eq!(text, "null");
+        .unwrap();
+    assert!(
+        matches!(result, Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    );
     assert!(
         host.unknown_host_calls()
             .iter()

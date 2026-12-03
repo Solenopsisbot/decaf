@@ -63,7 +63,10 @@ const COUNTED: &[(&str, &[&str])] = &[
     ),
     (
         "getClassAssignable",
-        &["java/lang/Object#getClass()Ljava/lang/Class;"],
+        &[
+            "java/lang/Class#isAssignableFrom(Ljava/lang/Class;)Z",
+            "java/lang/Object#getClass()Ljava/lang/Class;",
+        ],
     ),
     ("hashTwice", &["java/lang/Runnable#hashCode()I"]),
     (
@@ -74,9 +77,9 @@ const COUNTED: &[(&str, &[&str])] = &[
 
 /// The cases whose answer is not Java's, each counted (above), and why.
 const DEPARTURES: &[(&str, &str)] = &[
-    // A lambda's `getClass()` names its hidden class: counted, and the `null`
-    // it answers fails `isAssignableFrom` (P15b models the class).
-    ("getClassAssignable", "NullPointerException"),
+    // A lambda's hidden class is opaque. Assignability on it also counts;
+    // the former neutral null must not trigger a fictional NPE.
+    ("getClassAssignable", "false,false"),
     // `lib.Cb2` is not in the jar, so whether it extends `Runnable` is
     // unknown: counted.
     ("unkSuperRunnable", "false,false"),

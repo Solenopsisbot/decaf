@@ -68,7 +68,14 @@ fn null_title_is_counted() {
     assert_eq!(captured, cases.map(|(method, _)| method));
     for (method, counted) in cases {
         let mut h = f.jar.seed_host(StdHost::new());
-        f.text_on(&mut h, method);
+        let error = f
+            .jar
+            .invoke_method("demo/Probe", method, "()Ljava/lang/String;", None, &mut h)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            horizon_native_java::NativeError::UnknownValueUsed { .. }
+        ));
         assert_eq!(
             h.unknown_host_calls(),
             vec![(counted.to_owned(), 1)],

@@ -141,7 +141,25 @@ fn run(method: &str) -> (String, Vec<(String, usize)>) {
         &[("demo/Probe.java", PROBE)],
     );
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = fixture.text_on(&mut host, method);
+    let text = if method == "overriddenIterator" {
+        let error = fixture
+            .jar
+            .invoke_method(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, horizon_native_java::NativeError::UnknownValueUsed { ref call } if call.owner == "java/util/ArrayList" && call.name == "toString"),
+            "{error:?}"
+        );
+        "refused".into()
+    } else {
+        fixture.text_on(&mut host, method)
+    };
     (text, host.unknown_host_calls())
 }
 
@@ -201,20 +219,16 @@ fn an_lru_map_counts_its_puts() {
 #[test]
 fn an_overridden_iterator_counts_what_iterates_it() {
     let (text, unknown) = run("overriddenIterator");
-    assert_eq!(text, "[a, b]|a,b");
+    assert_eq!(text, "refused");
+    // Unknown list text refuses before String.join can run.
     assert_eq!(
         unknown,
-        calls(&[
-            (
-                "java/lang/String#join(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;",
-                1
-            ),
-            ("java/util/ArrayList#toString()Ljava/lang/String;", 1),
-        ])
+        calls(&[("java/util/ArrayList#toString()Ljava/lang/String;", 1)])
     );
 }
 
 /// JDK 25: `true`: `containsAll` asks the overridden `contains`.
+
 #[test]
 fn an_overridden_contains_counts_contains_all() {
     let (text, unknown) = run("overriddenContains");

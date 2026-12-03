@@ -23,6 +23,7 @@ enum Outcome {
     Exact(&'static str),
     CountedAs(&'static str),
     Counted,
+    Refused,
 }
 use Outcome::*;
 
@@ -198,18 +199,10 @@ fn game_and_lifecycle_events_answer_as_java_25_or_count() {
         ("classToStringRef", vec![tick.clone()], Counted),
         ("classValueOfRef", vec![tick.clone()], Counted),
         // `Class.forName` of an event's name: whether the run's loader provides it (NeoForge) is
-        // not known here, so it is counted, and the class answered (Java:
-        // `truetrue…$Post`, `true…ServerTickEvent`), never a silent `ClassNotFoundException`.
-        (
-            "classForName",
-            vec![tick.clone()],
-            CountedAs("truetruenet.neoforged.neoforge.event.tick.ServerTickEvent$Post"),
-        ),
-        (
-            "classForNameNoInit",
-            vec![tick.clone()],
-            CountedAs("truenet.neoforged.neoforge.event.tick.ServerTickEvent"),
-        ),
+        // not known here. Its counted Class cannot be inspected as a known class
+        // (Java: `truetrue…$Post`, `true…ServerTickEvent`), so the run refuses.
+        ("classForName", vec![tick.clone()], Refused),
+        ("classForNameNoInit", vec![tick.clone()], Refused),
         (
             "classSimple",
             vec![setup.clone()],
@@ -254,6 +247,7 @@ fn game_and_lifecycle_events_answer_as_java_25_or_count() {
         // counted (Java: `false`).
         ("payloadCancellable", vec![payload], Counted),
     ];
+
     let mut failures = Vec::new();
     for (method, args, outcome) in &cases {
         let (answer, unknown) = run(method, args);
@@ -265,6 +259,10 @@ fn game_and_lifecycle_events_answer_as_java_25_or_count() {
                 answer.as_ref() == Ok(&Value::Ref(Some((*expected).into()))) && !unknown.is_empty()
             }
             Counted => !unknown.is_empty(),
+            Refused => {
+                !unknown.is_empty()
+                    && matches!(&answer, Err(why) if why.starts_with("unknown value from counted host call "))
+            }
         };
         if !ok {
             failures.push(format!(

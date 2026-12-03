@@ -30,7 +30,7 @@ public final class Leaks {
         return "ok";
     }
 
-    public static String run() {
+    private static Object[] values() {
         String cap = "c";
         Predicate<String> p = s -> s.isEmpty();
         Object[] values = {
@@ -51,8 +51,19 @@ public final class Leaks {
             Optional.of((Runnable) () -> {}),
             new HashMap<>(Map.of("k", (Runnable) () -> {})),
         };
+        return values;
+    }
+
+    public static String scanOne(int index) {
+        if (index < 16) return scan(values()[index]);
+        Map<String, Runnable> handlers = new HashMap<>();
+        handlers.put("a", () -> {});
+        return scan(handlers.entrySet().iterator().next());
+    }
+
+    public static String run() {
         StringBuilder out = new StringBuilder();
-        for (Object v : values) out.append(scan(v)).append(',');
+        for (Object v : values()) out.append(scan(v)).append(',');
         // An entry of a map holding a lambda, from entrySet().
         Map<String, Runnable> handlers = new HashMap<>();
         handlers.put("a", () -> {});

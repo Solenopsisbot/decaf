@@ -182,6 +182,7 @@ impl<H: Host> Runtime<'_, H> {
     /// Run `checkcast target` on `value`: `Ok` when the cast passes (or was
     /// counted), the `ClassCastException` when it cannot.
     pub(super) fn checkcast(&mut self, value: &Value, target: &str) -> Result<(), NativeError> {
+        crate::refuse_unknown_value(value)?;
         if *value == Value::Ref(None) {
             return Ok(());
         }

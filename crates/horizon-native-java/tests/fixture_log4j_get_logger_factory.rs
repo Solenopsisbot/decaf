@@ -88,7 +88,24 @@ fn a_plain_factory_is_counted() {
     assert_eq!(captured, cases.map(|(method, _)| method));
     for (method, counted) in cases {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        fixture.text_on(&mut host, method);
+        if method == "plainFactory" {
+            let error = fixture
+                .jar
+                .invoke_method(
+                    "demo/Probe",
+                    method,
+                    "()Ljava/lang/String;",
+                    None,
+                    &mut host,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                horizon_native_java::NativeError::UnknownValueUsed { .. }
+            ));
+        } else {
+            fixture.text_on(&mut host, method);
+        }
         assert_eq!(
             host.unknown_host_calls(),
             vec![(counted.to_owned(), 1)],

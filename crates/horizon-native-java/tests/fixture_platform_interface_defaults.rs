@@ -514,12 +514,28 @@ fn exact(test: &str, method: &str) -> String {
 fn counted(test: &str, method: &str, counted: &str) -> String {
     let fixture = fixture(test);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let _ = fixture.text_on(&mut host, method);
-    assert_eq!(
-        host.unknown_host_calls(),
-        vec![(counted.to_owned(), 1)],
-        "{method}"
-    );
+    let result = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap();
+    let mut expected = vec![(counted.to_owned(), 1)];
+    if matches!(&result, horizon_native_java::Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    {
+        expected.push((
+            "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(),
+            1,
+        ));
+        expected.sort();
+    } else {
+        assert!(matches!(result, horizon_native_java::Value::Ref(Some(_))));
+    }
+    assert_eq!(host.unknown_host_calls(), expected, "{method}");
     jdk_answers()[method].clone()
 }
 

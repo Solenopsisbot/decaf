@@ -137,7 +137,9 @@ fn formattable_percent_s_is_counted_until_format_to_is_modelled() {
     // Java 25 calls F.formatTo and produces <F:0:-1:-1>|true|null. The
     // bounded interpreter does not execute that callback yet, so it counts
     // the String.format call instead of falling back to Object.toString().
-    assert_eq!(call(&jar, &mut host, "formattable"), Value::Ref(None));
+    assert!(
+        matches!(call(&jar, &mut host, "formattable"), Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    );
     assert_eq!(host.unknown_host_call_count(), 1);
 }
 
@@ -147,7 +149,9 @@ fn an_unmodelled_conversion_is_an_unknown_host_call() {
     let mut host = StdHost::new();
     // The JDK prints `0x1.0p0`; `%a` is not modelled, so the call is the
     // host's and counted rather than approximated.
-    assert_eq!(call(&jar, &mut host, "unmodelled"), Value::Ref(None));
+    assert!(
+        matches!(call(&jar, &mut host, "unmodelled"), Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    );
     assert_eq!(
         host.unknown_host_calls(),
         vec![(

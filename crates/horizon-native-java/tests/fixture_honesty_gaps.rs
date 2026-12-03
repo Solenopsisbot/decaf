@@ -140,7 +140,23 @@ fn get_class_names_text_and_counts_a_marker_it_cannot_name() {
 
     // The JVM prints `class`; the runtime has no class for the marker, so it
     // keeps the neutral null and counts the call instead of hiding it.
-    assert_eq!(fixture.text_on(&mut host, "hostClass"), "null");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "hostClass",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            horizon_native_java::NativeError::UnknownValueUsed { .. }
+        ),
+        "{error:?}"
+    );
     assert_eq!(counted(&host, GET_CLASS), 1);
 }
 

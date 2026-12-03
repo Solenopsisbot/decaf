@@ -55,12 +55,31 @@ fn build_time_is_counted() {
             .with_run_loader(RunLoader::NeoForge)
             .with_game_version("26.3"),
     );
-    let _ = f.text_on(&mut h, "buildTime");
+    let error = f
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "buildTime",
+            "()Ljava/lang/String;",
+            None,
+            &mut h,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
     assert_eq!(
         h.unknown_host_calls(),
-        vec![(
-            "net/minecraft/WorldVersion#buildTime()Ljava/util/Date;".into(),
-            1
-        )]
+        vec![
+            (
+                "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(),
+                1
+            ),
+            (
+                "net/minecraft/WorldVersion#buildTime()Ljava/util/Date;".into(),
+                1
+            ),
+        ]
     );
 }

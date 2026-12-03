@@ -1323,6 +1323,11 @@ impl NativeJar {
     ) -> Result<R, NativeError> {
         let (static_fields, initialized_classes) = host.persistent_class_state_shared();
         let mut callback_infos = crate::runtime::CallbackInfos::new();
+        let unknown_value_markers = {
+            let previous = host.emit_unknown_value_markers;
+            host.emit_unknown_value_markers = true;
+            previous
+        };
         let mut runtime = Runtime {
             classes: &self.classes,
             mixin_index: crate::runtime::interface_mixins::RuntimeMixinState::from_jar(self, host),
@@ -1380,6 +1385,7 @@ impl NativeJar {
             check_shape_probes: false,
             heap_flags: 0,
             budget,
+            unknown_value_markers: Some(unknown_value_markers),
         };
         let resident = runtime.adopt_resident_heap();
         let result = body(&mut runtime);

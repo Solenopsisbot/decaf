@@ -1,6 +1,6 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
-use horizon_native_java::StdHost;
+use horizon_native_java::{NativeError, StdHost};
 use javac_fixture::Fixture;
 
 const PROBE: &str = include_str!("fixtures/entity_type_lookup/demo/Probe.java");
@@ -48,6 +48,20 @@ fn othermod_lookup_is_counted() {
     sources.push(("demo/Probe.java", PROBE));
     let fixture = Fixture::build("entity-type-lookup-counted", &sources);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    assert_eq!(fixture.text_on(&mut host, "othermod"), "false");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "othermod",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, NativeError::UnknownValueUsed { ref call }
+        if call.owner == "net/minecraft/core/DefaultedRegistry"),
+        "{error:?}"
+    );
     assert_eq!(host.unknown_host_calls(), &[("net/minecraft/core/DefaultedRegistry#getOptional(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;".into(), 1)]);
 }

@@ -198,23 +198,22 @@ fn table_surface_counts_unmodelled_members() {
     assert!(JAVA25.contains("recordKey=1,true"));
     let fixture = fixture();
     let mut host = fixture.jar.seed_host(StdHost::new());
-    assert_eq!(
-        fixture.text_on(&mut host, "core"),
-        "2,4,false,false,4,{b={y=4, z=3}, a={x=1, q=7}},[],[],{b={y=4, z=3}, a={x=1, q=7}}"
-    );
-    let calls = host.unknown_host_calls();
-    for expected in [
-        "com/google/common/collect/Table#column(Ljava/lang/Object;)Ljava/util/Map;",
-        "com/google/common/collect/Table#columnKeySet()Ljava/util/Set;",
-        "com/google/common/collect/Table#containsColumn(Ljava/lang/Object;)Z",
-        "com/google/common/collect/Table#containsRow(Ljava/lang/Object;)Z",
-        "com/google/common/collect/Table#values()Ljava/util/Collection;",
-    ] {
-        assert!(
-            calls.iter().any(|(call, _)| call == expected),
-            "{expected}: {calls:?}"
-        );
-    }
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "core",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
+    assert!(host.unknown_host_calls().iter().any(|(call, _)| call
+        == "com/google/common/collect/Table#column(Ljava/lang/Object;)Ljava/util/Map;"));
     assert_eq!(fixture.text_on(&mut host, "narrow"), "7,true,7,1,1,1,r,c,7");
     assert_eq!(
         fixture.text_on(&mut host, "equalityHashAndCell"),
@@ -230,7 +229,20 @@ fn table_surface_counts_unmodelled_members() {
         fixture.text_on(&mut host, "standaloneCell"),
         "r,c,7|(r,c)=7|142421|true"
     );
-    assert_eq!(fixture.text_on(&mut host, "customKey"), "null,false");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "customKey",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
     assert_eq!(fixture.text_on(&mut host, "userCell"), "false,true,false");
     let calls = host.unknown_host_calls();
     assert!(
@@ -253,7 +265,20 @@ fn record_keys_are_counted_not_compared_raw() {
     // counted instead of answered.
     let fixture = fixture();
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = fixture.text_on(&mut host, "recordKey");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "recordKey",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
     let calls = host.unknown_host_calls();
     for call in [
         "com/google/common/collect/Table#put(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
@@ -262,8 +287,4 @@ fn record_keys_are_counted_not_compared_raw() {
     ] {
         assert!(calls.iter().any(|(c, _)| c == call), "{call}: {calls:?}");
     }
-    assert_ne!(
-        text, "1,true",
-        "a counted call must not pass for Java's answer"
-    );
 }

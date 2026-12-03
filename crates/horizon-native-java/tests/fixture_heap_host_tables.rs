@@ -111,8 +111,30 @@ fn what_a_jar_keeps_in_cached_collections_survives_collections() {
         call(&fixture, &mut host, "demo/Rc226d", "check"),
         expected("check")
     );
+    let license_refused = |host: &mut StdHost| {
+        let before = host.unknown_host_call_count();
+        let error = fixture
+            .jar
+            .invoke_method(
+                "demo/Roots",
+                "checkLicense",
+                "()Ljava/lang/String;",
+                None,
+                host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                horizon_native_java::NativeError::UnknownValueUsed { .. }
+            ),
+            "{error:?}"
+        );
+        assert!(host.unknown_host_call_count() > before);
+    };
     let roots = call(&fixture, &mut host, "demo/Roots", "check");
-    assert_eq!(roots, "true|/horizon/mods/moda|true|1|true");
+    assert_eq!(roots, "true|/horizon/mods/moda|true|1");
+    license_refused(&mut host);
     for round in 1..=3 {
         for _ in 0..40 {
             call(&fixture, &mut host, "demo/Rc226d", "garbage");
@@ -127,6 +149,7 @@ fn what_a_jar_keeps_in_cached_collections_survives_collections() {
             roots,
             "round {round}"
         );
+        license_refused(&mut host);
     }
     assert_eq!(
         host.unknown_host_calls(),

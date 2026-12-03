@@ -441,6 +441,62 @@ pub enum Value {
     Void,
 }
 
+/// The producing call travels in an opaque handle, including across persistent
+/// fields, array slots and callback captures. A separate host kind prevents a
+/// Java string from forging provenance and leaves shape extraction independent.
+#[inline(never)]
+#[cold]
+fn unknown_value_call(value: &Value) -> Option<MethodRef> {
+    let Value::Host(handle) = value else {
+        return None;
+    };
+    if handle.kind() != HostKind::UnknownValue {
+        return None;
+    }
+    let [owner, name, descriptor]: [String; 3] =
+        serde_json::from_str(handle.key()).expect("runtime unknown-value provenance");
+    Some(MethodRef {
+        owner,
+        name,
+        descriptor,
+    })
+}
+
+#[inline(never)]
+#[cold]
+fn is_unknown_value(value: &Value) -> bool {
+    matches!(value, Value::Host(handle) if handle.kind() == HostKind::UnknownValue)
+}
+
+#[inline(never)]
+#[cold]
+fn unknown_value(r: &MethodRef) -> Value {
+    Value::Host(HostRef::new(
+        HostKind::UnknownValue,
+        serde_json::to_string(&[&r.owner, &r.name, &r.descriptor])
+            .expect("encode unknown-value provenance"),
+    ))
+}
+
+#[inline(never)]
+#[cold]
+fn unknown_handle_error(handle: &HostRef) -> NativeError {
+    NativeError::UnknownValueUsed {
+        call: unknown_value_call(&Value::Host(handle.clone())).expect("unknown-value handle"),
+    }
+}
+
+/// Implicit observations inside host models must propagate the same refusal
+/// as a jar's explicit invoke opcode.
+const UNKNOWN_VALUE_METHODS: host_ref::Methods = host_ref::Methods {
+    to_string: |handle, _| Err(unknown_handle_error(handle)),
+    hash_code: |handle, _| Err(unknown_handle_error(handle)),
+    equals: |handle, _, _| Err(unknown_handle_error(handle)),
+    compare_to: Some(|handle, _, _| Err(unknown_handle_error(handle))),
+    instance_of: |_, _, _| None,
+    crosses_jars: |_, _| true,
+};
+
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (&*boxed::canonical(self), &*boxed::canonical(other)) {
@@ -2923,6 +2979,14 @@ pub trait Host {
         None
     }
 
+    /// Enable reference provenance for an interpreter scope, returning the
+    /// previous mode so wrappers and nested runtimes can restore it.
+    #[doc(hidden)]
+    fn replace_unknown_value_markers(&mut self, enabled: bool) -> Option<bool> {
+        self.as_std_host_mut()
+            .map(|host| std::mem::replace(&mut host.emit_unknown_value_markers, enabled))
+    }
+
     /// Count `r` as an unknown host call and answer its neutral default:
     /// a model was handed a jar object it holds no state for
     /// (`jar_operands.rs`). A host that counts nothing errors instead.
@@ -3908,6 +3972,13 @@ pub trait Host {
         0
     }
 
+    /// The latest reference-producing counted call after `before` total calls,
+    /// for a runtime model that builds its own neutral reference result.
+    #[doc(hidden)]
+    fn counted_reference_call_since(&self, _before: usize) -> Option<MethodRef> {
+        None
+    }
+
     /// Whether this host models Fabric's `RecipeSynchronization.synchronizeRecipeSerializer`.
     fn supports_recipe_sync(&self) -> bool {
         false
@@ -4095,6 +4166,7 @@ const MAX_PERSISTENT_IO_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct UnknownCallsMark {
     counted: BTreeMap<String, usize>,
+    last_counted: Option<(MethodRef, usize)>,
     erroneous: std::collections::BTreeSet<String>,
 }
 
@@ -4492,6 +4564,10 @@ pub struct StdHost {
     /// The threads the jar made and started (`parked_threads.rs`).
     threads: parked_threads::ThreadTable,
     strict_unknown_host_calls: bool,
+    /// Interpreter calls preserve provenance on reference placeholders. Direct
+    /// host callers keep the neutral answer used by existing model callers.
+    emit_unknown_value_markers: bool,
+    last_unknown_reference_call: Option<(MethodRef, usize)>,
     next_lazy_optional: usize,
     next_fabric_event: usize,
     next_iterator: usize,
@@ -4855,6 +4931,8 @@ impl StdHost {
             nondeterministic: BTreeSet::new(),
             threads: parked_threads::ThreadTable::default(),
             strict_unknown_host_calls: false,
+            emit_unknown_value_markers: false,
+            last_unknown_reference_call: None,
             next_lazy_optional: 0,
             next_fabric_event: 0,
             next_iterator: 0,
@@ -4983,6 +5061,7 @@ impl StdHost {
     pub fn unknown_calls_mark(&self) -> UnknownCallsMark {
         UnknownCallsMark {
             counted: self.unknown_host_calls.clone(),
+            last_counted: self.last_unknown_reference_call.clone(),
             erroneous: self.erroneous_class_records(),
         }
     }
@@ -4990,6 +5069,7 @@ impl StdHost {
     /// Put the counted-call record back to `mark` ([`Self::unknown_calls_mark`]).
     pub fn rewind_unknown_calls(&mut self, mark: UnknownCallsMark) {
         self.unknown_host_calls = mark.counted;
+        self.last_unknown_reference_call = mark.last_counted;
     }
 
     /// The persistent runtime's erroneous-class records (`class_init.rs`): a class whose
@@ -5230,15 +5310,31 @@ impl StdHost {
         self.unknown_host_call(r)
     }
 
-    pub(crate) fn unknown_host_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+    #[inline(never)]
+    #[cold]
+    fn record_counted_host_call(&mut self, r: &MethodRef) {
         // Every call is counted. The table is bounded by the distinct method
         // references in the jars' constant pools, so it needs no cap; a cap
         // (it was 64 keys) silently dropped every later new method from
         // `unknown_host_call_count()` and the per-phase deltas taken from it.
         let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
         *self.unknown_host_calls.entry(key).or_default() += 1;
+        if result_descriptor(&r.descriptor).starts_with(['L', '[']) {
+            self.last_unknown_reference_call = Some((r.clone(), self.unknown_host_call_count()));
+        }
+    }
+
+    pub(crate) fn unknown_host_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        self.record_counted_host_call(r);
         if self.strict_unknown_host_calls {
             Err(NativeError::UnknownHostCall(r.clone()))
+        } else if self.emit_unknown_value_markers
+            && matches!(
+                result_descriptor(&r.descriptor).as_bytes().first(),
+                Some(b'L' | b'[')
+            )
+        {
+            Ok(unknown_value(r))
         } else if let Some(value) = game_builder_value(r) {
             Ok(value)
         } else {
@@ -5246,13 +5342,11 @@ impl StdHost {
         }
     }
 
-    /// The neutral answer an unmodelled call gives for its declared result.
+    /// A neutral value for host-model callers outside an interpreter scope.
     ///
-    /// Java never returns null from a method declared to return a collection or
-    /// an array, and the caller's very next `iterator()`/`arraylength` fails on
-    /// a null. Both answer an empty modelled value instead, so the call chain
-    /// stays on the bounded path; every other type keeps the neutral default
-    /// (null, 0, false) a handler can observe.
+    /// Collections and arrays get empty stand-ins; other types get their
+    /// descriptor defaults. These are not known Java answers. Interpreter
+    /// scopes emit opaque reference markers before reaching this fallback.
     fn neutral_unmodelled_result(&mut self, descriptor: &str) -> Value {
         if let Some(kind) = empty_collection_kind(result_descriptor(descriptor)) {
             return self.empty_collection(kind);
@@ -9198,6 +9292,12 @@ impl Host for StdHost {
 
     fn counted_unknown_calls(&self) -> usize {
         self.unknown_host_call_count()
+    }
+
+    fn counted_reference_call_since(&self, before: usize) -> Option<MethodRef> {
+        self.last_unknown_reference_call
+            .as_ref()
+            .and_then(|(call, ordinal)| (*ordinal > before).then(|| call.clone()))
     }
 
     fn supports_recipe_sync(&self) -> bool {
@@ -17660,11 +17760,13 @@ fn java_value_text<H: Host>(
     value: &Value,
     desc: &str,
 ) -> Result<String, NativeError> {
+    refuse_unknown_value(value)?;
     if matches!(value, Value::Ref(Some(text)) if stream_pipeline::is_stream_marker(text)) {
         // Object.toString uses the pipeline object's identity hash, which this
         // interpreter cannot reproduce. Count the observable call and never
         // expose the random marker text to the jar.
-        host.unknown_operand_call(&crate::runtime::jar_text::object_to_string())?;
+        let unknown = host.unknown_operand_call(&crate::runtime::jar_text::object_to_string())?;
+        refuse_unknown_value(&unknown)?;
         return Ok(stream_pipeline::STREAM_TEXT.into());
     }
     Ok(match value {
@@ -17674,11 +17776,12 @@ fn java_value_text<H: Host>(
             None => {
                 // A lone surrogate half cannot live in Rust text. Java prints the half itself;
                 // this printed its number. Count the observable `String.valueOf(char)`.
-                host.unknown_operand_call(&MethodRef {
+                let unknown = host.unknown_operand_call(&MethodRef {
                     owner: "java/lang/String".into(),
                     name: "valueOf".into(),
                     descriptor: "(C)Ljava/lang/String;".into(),
                 })?;
+                refuse_unknown_value(&unknown)?;
                 value.to_string()
             }
         },
@@ -19008,7 +19111,10 @@ impl StdHost {
         let answer = match r.name.as_str() {
             // A callback's text: counted, a text answered, never its key.
             "toString" if handle.kind() == HostKind::Callback => {
-                self.unknown_host_call(r)?;
+                let unknown = self.unknown_host_call(r)?;
+                if is_unknown_value(&unknown) {
+                    return Ok(unknown);
+                }
                 Some(Value::Ref(Some(callback_marker::CALLBACK_TEXT.into())))
             }
             "toString" => handle
@@ -20237,33 +20343,37 @@ fn collection_text(
 /// element, an optional's payload): a box prints its value and a model
 /// object its `toString`.
 fn object_text(host: &mut StdHost, value: &Value) -> Result<String, NativeError> {
+    refuse_unknown_value(value)?;
     Ok(match value {
         Value::Boxed(boxed) => boxed.text(),
-        // A handle prints its kind's `toString`; one holding an object the
-        // host cannot print is counted, and keeps the old text. A cycle's
-        // `StackOverflowError` is thrown, as Java's is.
+        // A host-only printer cannot run a held object's toString. Preserve
+        // the counted result before constructing any fallback collection text.
         Value::Host(handle) => match handle.to_string(&mut HostNested(Some(host))) {
             Ok(Some(text)) => text,
+            Err(error @ NativeError::UnknownValueUsed { .. }) => return Err(error),
             Err(error) if host_recursion::is_stack_overflow(&error) => return Err(error),
             _ => {
-                let _ = host.unknown_host_call(&jar_text::object_to_string());
+                let unknown = host.unknown_host_call(&jar_text::object_to_string())?;
+                refuse_unknown_value(&unknown)?;
                 host_text(value)
             }
         },
         Value::Ref(Some(marker)) => {
-            java_tostring::modelled_checked(host, value)?.unwrap_or_else(|| {
-                // An object no model prints (a jar object, an identity hash)
-                // is counted; the element keeps its marker in the text. A
-                // stream is counted too, and never prints its marker.
+            if let Some(text) = java_tostring::modelled_checked(host, value)? {
+                text
+            } else {
+                if stream_pipeline::is_stream_marker(marker)
+                    || crate::runtime::jar_object::packaged_object_class(value).is_some()
+                {
+                    let unknown = host.unknown_host_call(&jar_text::object_to_string())?;
+                    refuse_unknown_value(&unknown)?;
+                }
                 if stream_pipeline::is_stream_marker(marker) {
-                    let _ = host.unknown_host_call(&jar_text::object_to_string());
-                    return stream_pipeline::STREAM_TEXT.into();
+                    stream_pipeline::STREAM_TEXT.into()
+                } else {
+                    marker.clone()
                 }
-                if crate::runtime::jar_object::packaged_object_class(value).is_some() {
-                    let _ = host.unknown_host_call(&jar_text::object_to_string());
-                }
-                marker.clone()
-            })
+            }
         }
         other => value_text(other),
     })
@@ -22222,6 +22332,12 @@ pub enum NativeError {
     },
     /// The fail-closed host mode rejected a call with no bounded model.
     UnknownHostCall(MethodRef),
+    /// The jar observed the opaque result of a counted host call in a way
+    /// whose Java result the bounded runtime cannot know.
+    UnknownValueUsed {
+        /// The counted host call that produced the observed value.
+        call: MethodRef,
+    },
     /// The jar loads native code (`System.load`/`loadLibrary`), which the
     /// bounded runtime cannot run. Not catchable by the jar
     /// (`native_library.rs` says why).
@@ -22241,6 +22357,11 @@ impl std::fmt::Display for NativeError {
                 f,
                 "unknown native host call {}#{}{}",
                 method.owner, method.name, method.descriptor
+            ),
+            Self::UnknownValueUsed { call } => write!(
+                f,
+                "unknown value from counted host call {}#{}{} was used",
+                call.owner, call.name, call.descriptor
             ),
             Self::NativeLibrary { call, library } => write!(
                 f,
@@ -22313,10 +22434,9 @@ impl NativeError {
             // as a separate mod, which the native path cannot link.
             Self::MissingMethod(member)
             | Self::UnknownHostCall(MethodRef { owner: member, .. })
-                if member_is_kotlin_runtime(member) =>
-            {
-                Some(EntrypointSkip::KotlinRuntime)
-            }
+            | Self::UnknownValueUsed {
+                call: MethodRef { owner: member, .. },
+            } if member_is_kotlin_runtime(member) => Some(EntrypointSkip::KotlinRuntime),
             Self::NativeLibrary { .. } => Some(EntrypointSkip::NativeLibrary),
             _ => None,
         }
@@ -25867,6 +25987,7 @@ impl NativeJar {
         let (persistent_static_fields, persistent_initialized_classes) =
             host.persistent_class_state_shared();
         let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
+        let unknown_value_markers = host.replace_unknown_value_markers(true);
         let mut runtime = Runtime {
             classes: &self.classes,
             mixin_index: interface_mixins::RuntimeMixinState::from_jar(self, host),
@@ -25924,6 +26045,7 @@ impl NativeJar {
             check_shape_probes: false,
             heap_flags: 0,
             budget,
+            unknown_value_markers,
         };
         if !runtime.classes.contains_key(&class_name) {
             return Err(NativeError::MissingMethod(format!("class {class}")));
@@ -26131,6 +26253,7 @@ impl NativeJar {
         let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
         let mut callback_infos = CallbackInfos::new();
         let check_shape_probes = shape_extraction.is_some() || host.has_retained_shape_probes();
+        let unknown_value_markers = host.replace_unknown_value_markers(true);
         let mut runtime = Runtime {
             classes: &self.classes,
             mixin_index: interface_mixins::RuntimeMixinState::from_jar(self, host),
@@ -26188,6 +26311,7 @@ impl NativeJar {
             check_shape_probes,
             heap_flags: 0,
             budget,
+            unknown_value_markers,
         };
         // The callback sees the objects its entrypoint built, and the next
         // callback sees what this one changed (`heap.rs`).
@@ -26248,6 +26372,7 @@ impl NativeJar {
         let (static_fields, initialized_classes) = host.persistent_class_state_shared();
         let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
         let mut callback_infos = CallbackInfos::new();
+        let unknown_value_markers = host.replace_unknown_value_markers(true);
         let mut runtime = Runtime {
             classes: &self.classes,
             mixin_index: interface_mixins::RuntimeMixinState::from_jar(self, host),
@@ -26305,6 +26430,7 @@ impl NativeJar {
             check_shape_probes: false,
             heap_flags: 0,
             budget,
+            unknown_value_markers,
         };
         let resident = runtime.adopt_resident_heap();
         let mut crossing = roots.to_vec();
@@ -26516,6 +26642,7 @@ impl NativeJar {
         // next sees, and `<clinit>` runs once.
         let (static_fields, initialized_classes) = host.persistent_class_state_shared();
         let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
+        let unknown_value_markers = host.replace_unknown_value_markers(true);
         let mut runtime = Runtime {
             classes: &self.classes,
             mixin_index: interface_mixins::RuntimeMixinState::from_jar(self, host),
@@ -26573,6 +26700,7 @@ impl NativeJar {
             check_shape_probes: false,
             heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers,
         };
         let resident = runtime.adopt_resident_heap();
         // What the embedder handed over and what it gets back, and everything
@@ -28762,7 +28890,7 @@ pub(crate) struct StreamEntry {
     pub(crate) origin: Option<Value>,
 }
 
-struct Runtime<'a, H> {
+struct Runtime<'a, H: Host> {
     classes: &'a BTreeMap<String, ClassFile>,
     /// Each class a jar `@Mixin` targets, with the mixin classes naming it,
     /// built once on first use from `classes` (which this runtime only
@@ -28907,6 +29035,16 @@ struct Runtime<'a, H> {
     budget: &'a ExecutionBudget,
     /// Instructions charged by this invocation, shared by all nested frames.
     instructions: usize,
+    /// Previous `StdHost` marker mode, restored when this runtime is dropped.
+    unknown_value_markers: Option<bool>,
+}
+
+impl<H: Host> Drop for Runtime<'_, H> {
+    fn drop(&mut self) {
+        if let Some(previous) = self.unknown_value_markers {
+            let _ = self.host.replace_unknown_value_markers(previous);
+        }
+    }
 }
 /// A `Class.isAssignableFrom` answer (`Runtime::class_assignable`).
 enum Assignable {
@@ -30150,6 +30288,18 @@ impl<H: Host> Runtime<'_, H> {
         receiver: &Value,
         r: &MethodRef,
     ) -> Result<Value, NativeError> {
+        let before = self.host.counted_unknown_calls();
+        let result = self.read_instance_field_value(receiver, r);
+        self.finish_host_call(r, before, &[], result)
+    }
+
+    #[inline(never)]
+    fn read_instance_field_value(
+        &mut self,
+        receiver: &Value,
+        r: &MethodRef,
+    ) -> Result<Value, NativeError> {
+        refuse_unknown_value(receiver)?;
         if *receiver == Value::Ref(None) {
             return Err(null_checks::read_field_on_null(r));
         }
@@ -30179,6 +30329,7 @@ impl<H: Host> Runtime<'_, H> {
         r: &MethodRef,
         value: Value,
     ) -> Result<(), NativeError> {
+        refuse_unknown_value(receiver)?;
         if *receiver == Value::Ref(None) {
             return Err(null_checks::assign_field_on_null(r));
         }
@@ -30996,7 +31147,13 @@ impl<H: Host> Runtime<'_, H> {
     /// The result is opaque too: retaining its allocation key makes every later
     /// attempt to turn it into text count rather than printing the key.
     pub(crate) fn counted_unknown(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        let before = self.host.counted_unknown_calls();
         let mut value = self.host.unknown_operand_call(r)?;
+        if self.host.counted_unknown_calls() != before
+            && result_descriptor(&r.descriptor).starts_with(['L', '['])
+        {
+            return Ok(unknown_value(r));
+        }
         // Unknown reference-returning calls use null as the host's neutral
         // answer. A derived String remains a live opaque object in Java, so
         // give it a fresh allocation key for subsequent counted uses.
@@ -31105,19 +31262,135 @@ impl<H: Host> Runtime<'_, H> {
         number
     }
 
-    /// A static call the runtime hands the host's models (a class the jar does not hold): first
-    /// with this heap's allocator, for a model whose answer is a new jar object
-    /// (`Host::allocating_call`, #669), else the plain call. Out of `invoke_frame`, whose frame
-    /// `fixture_deep_recursion` bounds.
+    /// Host models cannot inspect an opaque argument. Forward it through a
+    /// counted boundary before any model can branch, throw or commit effects.
+    /// Jar bodies may forward it through bytecode until an observing opcode.
+    #[inline(never)]
+    #[cold]
+    fn dispatch_unknown_arguments(
+        &mut self,
+        r: &MethodRef,
+        opcode: u8,
+        receiver: Option<&Value>,
+        args: &[Value],
+        stack: &mut Vec<Value>,
+    ) -> Result<bool, NativeError> {
+        if !args.iter().any(is_unknown_value) {
+            return Ok(false);
+        }
+        if self.jvm_selected_jar_body(r, opcode, receiver)?.is_some()
+            || self
+                .dispatch_owner(r, opcode, receiver)
+                .is_some_and(|(owner, jar)| {
+                    jar && !self.host.models_class(&owner)
+                        && !jvm_dispatch::library_modelled(&owner)
+                        && self
+                            .class(&owner)
+                            .and_then(|class| class.method(&r.name, &r.descriptor))
+                            .is_some_and(|method| method.code.is_some())
+                })
+        {
+            return Ok(false);
+        }
+        self.calls += 1;
+        self.host.unknown_operand_call(r)?;
+        if matches!(
+            r.owner.as_str(),
+            "java/lang/StringBuilder" | "java/lang/StringBuffer"
+        ) && let Some(key) = receiver.and_then(jar_object::object_key)
+        {
+            self.counted_strings.insert(key.to_owned());
+        }
+        for value in receiver.into_iter().chain(args) {
+            if self.host_collection_kind(value).is_some() {
+                self.mark_collection_uncertain(value);
+            }
+        }
+        self.post_dispatch_counted_taint(r, false, receiver, args);
+        if return_desc(&r.descriptor) != "V" {
+            stack.push(if return_desc(&r.descriptor).starts_with(['L', '[']) {
+                unknown_value(r)
+            } else {
+                Value::default_for(&r.descriptor)
+            });
+        }
+        Ok(true)
+    }
+
+    /// Runtime models sometimes discard an unknown call's answer and build a
+    /// neutral collection, codec or text themselves. Preserve the actual
+    /// counted call's provenance at their common return boundary too.
+    #[inline(never)]
+    #[cold]
+    fn mark_counted_dispatch_result(
+        &self,
+        r: &MethodRef,
+        jar_body: bool,
+        before: usize,
+        value: Value,
+    ) -> Value {
+        if !jar_body
+            && !is_unknown_value(&value)
+            && result_descriptor(&r.descriptor).starts_with(['L', '['])
+            && let Some(call) = self.host.counted_reference_call_since(before)
+            && call == *r
+        {
+            return unknown_value(&call);
+        }
+        // A custom Host may report counts without StdHost's provenance mode.
+        // Treat its reference result as opaque rather than expose a neutral value.
+        if !jar_body
+            && !is_unknown_value(&value)
+            && self.unknown_value_markers.is_none()
+            && result_descriptor(&r.descriptor).starts_with(['L', '['])
+            && self.host.counted_unknown_calls() != before
+            && self.host.counted_reference_call_since(before).is_none()
+        {
+            return unknown_value(r);
+        }
+        value
+    }
+
+    /// Preserve a counted host result's reference provenance, including when
+    /// a host implementation counts without using StdHost::unknown_host_call.
+    /// Primitive placeholders retain the existing counted neutral behavior.
+    #[inline(never)]
+    fn finish_host_call(
+        &mut self,
+        r: &MethodRef,
+        before: usize,
+        unknown_args: &[Value],
+        result: Result<Value, NativeError>,
+    ) -> Result<Value, NativeError> {
+        let result = result?;
+        if is_unknown_value(&result) {
+            return Ok(result);
+        }
+        if self.host.counted_unknown_calls() != before
+            && result_descriptor(&r.descriptor).starts_with(['L', '['])
+        {
+            if let Some(call) = self.host.counted_reference_call_since(before) {
+                return Ok(unknown_value(&call));
+            }
+            if self.unknown_value_markers.is_none() {
+                return Ok(unknown_value(r));
+            }
+        }
+        refuse_unknown_values(unknown_args)?;
+        Ok(result)
+    }
+
     #[inline(never)]
     fn invoke_host_static(&mut self, r: &MethodRef, args: &[Value]) -> Result<Value, NativeError> {
+        let before = self.host.counted_unknown_calls();
         if let Some(answer) = self
             .host
             .allocating_call(r, None, args, &mut self.next_object)
         {
-            return answer;
+            return self.finish_host_call(r, before, args, answer);
         }
-        self.host.invoke(r, args)
+        let result = self.host.invoke(r, args);
+        self.finish_host_call(r, before, args, result)
     }
 
     /// A `getstatic` the runtime hands the host's models: first with this heap's allocator, for
@@ -31125,10 +31398,12 @@ impl<H: Host> Runtime<'_, H> {
     /// plain read.
     #[inline(never)]
     fn host_static_field(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        let before = self.host.counted_unknown_calls();
         if let Some(answer) = self.host.allocating_static_field(r, &mut self.next_object) {
-            return answer;
+            return self.finish_host_call(r, before, &[], answer);
         }
-        self.host.get_static(r)
+        let result = self.host.get_static(r);
+        self.finish_host_call(r, before, &[], result)
     }
 
     /// The `new` opcode's object: the host's model of `class` or a jar object, refused once
@@ -37033,6 +37308,8 @@ impl<H: Host> Runtime<'_, H> {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        refuse_unknown_value(receiver)?;
+        let before = self.host.counted_unknown_calls();
         // A `Matcher` call that reaches the host unanswered may have moved the
         // matcher: its position is no longer known (`regex_matcher.rs`).
         regex_matcher::note_host_call(r, receiver);
@@ -37041,16 +37318,19 @@ impl<H: Host> Runtime<'_, H> {
             self.host
                 .allocating_call(r, Some(receiver), args, &mut self.next_object)
         {
-            return answer.map(|value| self.materialize_host_array(value));
+            return self
+                .finish_host_call(r, before, args, answer)
+                .map(|value| self.materialize_host_array(value));
         }
         let value = if level_sound::needs_block_pos_resolution(r, args) {
             let mut resolved_args = args.to_vec();
             level_sound::resolve_block_pos_arg(self, r, &mut resolved_args);
-            self.host.invoke_instance(r, receiver, &resolved_args)?
+            self.host.invoke_instance(r, receiver, &resolved_args)
         } else {
-            self.host.invoke_instance(r, receiver, args)?
+            self.host.invoke_instance(r, receiver, args)
         };
-        Ok(self.materialize_host_array(value))
+        self.finish_host_call(r, before, args, value)
+            .map(|value| self.materialize_host_array(value))
     }
 
     #[inline(never)]
@@ -39426,6 +39706,7 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<Option<Value>, NativeError> {
+        refuse_unknown_values(&captured)?;
         // A String from a constructor Decaf counted counts on every
         // later use (#423); its text is not known, so the whole
         // concatenation is counted, never joined from its marker.
@@ -40521,6 +40802,8 @@ impl<H: Host> Runtime<'_, H> {
                 0xa5 | 0xa6 => {
                     let rhs = pop(&mut stack, class, method, at)?;
                     let lhs = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_value(&lhs)?;
+                    refuse_unknown_value(&rhs)?;
                     // A String from a constructor Decaf counted (an unmodelled
                     // charset, ...) counts on every later use, `==` included
                     // (#423): record the comparison before answering it.
@@ -40596,6 +40879,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 0xc6 | 0xc7 => {
                     let value = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_value(&value)?;
                     let is_null = matches!(&value, Value::Ref(None));
                     let take = if op == 0xc6 { is_null } else { !is_null };
                     let offset = read_i16(code, &mut pc)?;
@@ -40669,6 +40953,7 @@ impl<H: Host> Runtime<'_, H> {
                 0xbe => {
                     self.pull_array_views();
                     let array = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_value(&array)?;
                     let data = self.array_data(&array).map_err(|error| {
                         array_operand_error(error, "arraylength", class, method, at)
                     })?;
@@ -40680,6 +40965,7 @@ impl<H: Host> Runtime<'_, H> {
                     self.pull_array_views();
                     let index = pop_int(&mut stack, class, method, at)?;
                     let array = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_value(&array)?;
                     let data = self
                         .array_data(&array)
                         .map_err(|error| array_operand_error(error, "xaload", class, method, at))?;
@@ -40705,6 +40991,7 @@ impl<H: Host> Runtime<'_, H> {
                     let value = pop(&mut stack, class, method, at)?;
                     let index = pop_int(&mut stack, class, method, at)?;
                     let array = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_value(&array)?;
                     let marker = expect_array_key(&array).map_err(|error| {
                         array_operand_error(error, "xastore", class, method, at)
                     })?;
@@ -40807,12 +41094,14 @@ impl<H: Host> Runtime<'_, H> {
                         .last()
                         .cloned()
                         .ok_or_else(|| underflow(class, method, at))?;
+                    refuse_unknown_value(&value)?;
                     invoke_or_catch!(at, self.checkcast(&value, &target));
                 }
                 0xc1 => {
                     let index = read_u16(code, &mut pc)?;
                     let wanted = class_name(&file.pool, index)?;
                     let value = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_value(&value)?;
                     // A callback is an instance of its interfaces and their
                     // supertypes only (`callback_marker.rs`); one the run
                     // cannot decide is counted, never answered from the
@@ -40906,7 +41195,9 @@ impl<H: Host> Runtime<'_, H> {
                     // The bounded runtime is single-threaded; monitorenter
                     // and monitorexit consume their receiver without adding
                     // JVM monitor state. Both still need an object.
-                    if pop(&mut stack, class, method, at)? == Value::Ref(None) {
+                    let monitor = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_value(&monitor)?;
+                    if monitor == Value::Ref(None) {
                         invoke_or_catch!(at, Err(null_checks::enter_monitor_on_null()))
                     }
                 }
@@ -40945,6 +41236,7 @@ impl<H: Host> Runtime<'_, H> {
                         })
                     };
                     let receiver = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_value(&receiver)?;
                     let outcome =
                         self.dispatch_field_anchor(&r, false, None, class, method, desc, at)?;
                     if outcome != AnchorOutcome::Normal && r.descriptor.starts_with(['L', '[']) {
@@ -40978,6 +41270,7 @@ impl<H: Host> Runtime<'_, H> {
                     };
                     let value = pop(&mut stack, class, method, at)?;
                     let receiver = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_value(&receiver)?;
                     let outcome = self.dispatch_field_anchor(
                         &r,
                         true,
@@ -41035,6 +41328,7 @@ impl<H: Host> Runtime<'_, H> {
                     } else {
                         Some(pop(&mut stack, class, method, at)?)
                     };
+                    refuse_unknown_values(receiver.as_slice())?;
                     // `@ModifyArg` replaces one argument before the call runs;
                     // a redirect that replaces the whole call sees (and then
                     // discards) the modified value, deterministically.
@@ -41049,6 +41343,15 @@ impl<H: Host> Runtime<'_, H> {
                         && r.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;"
                     {
                         frame_modified_identity = true;
+                    }
+                    if self.dispatch_unknown_arguments(
+                        &r,
+                        op,
+                        receiver.as_ref(),
+                        &args,
+                        &mut stack,
+                    )? {
+                        continue;
                     }
                     if self.check_shape_probes
                         && (receiver.as_ref().is_some_and(is_shape_probe)
@@ -42392,6 +42695,8 @@ impl<H: Host> Runtime<'_, H> {
                             &args,
                         );
                     }
+                    let value =
+                        self.mark_counted_dispatch_result(&r, jar_body, unknown_before, value);
                     let value = self.materialize_host_value(value);
                     // No JDK or library API answers a `null` Optional: a host
                     // answer of null for one is its empty value.
@@ -42401,7 +42706,8 @@ impl<H: Host> Runtime<'_, H> {
                         // holds (a mod container, a holder) answers
                         // `Optional.of` of it.
                         Some(_)
-                            if !jar_body
+                            if !is_unknown_value(&value)
+                                && !jar_body
                                 && return_desc(&r.descriptor) == "Ljava/util/Optional;"
                                 && !is_optional(&value) =>
                         {
@@ -42535,6 +42841,7 @@ impl<H: Host> Runtime<'_, H> {
                     // its message and cause in the host and returns normally;
                     // only an uncaught throw fails.
                     let thrown = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_value(&thrown)?;
                     if thrown == Value::Ref(None) {
                         invoke_or_catch!(at, Err(null_checks::throw_null()))
                     }
@@ -42603,6 +42910,24 @@ fn underflow(class: &str, method: &str, pc: usize) -> NativeError {
 }
 fn pop(stack: &mut Vec<Value>, class: &str, method: &str, pc: usize) -> Result<Value, NativeError> {
     stack.pop().ok_or_else(|| underflow(class, method, pc))
+}
+
+#[inline(never)]
+#[cold]
+fn refuse_unknown_value(value: &Value) -> Result<(), NativeError> {
+    let Some(call) = unknown_value_call(value) else {
+        return Ok(());
+    };
+    Err(NativeError::UnknownValueUsed { call })
+}
+
+#[inline(never)]
+#[cold]
+fn refuse_unknown_values(values: &[Value]) -> Result<(), NativeError> {
+    for value in values {
+        refuse_unknown_value(value)?;
+    }
+    Ok(())
 }
 
 fn pop_int(
@@ -47316,6 +47641,7 @@ mod tests {
             check_shape_probes: false,
             heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let method = MethodRef {
             owner: "java/lang/String".into(),
@@ -47405,6 +47731,7 @@ mod tests {
             check_shape_probes: false,
             heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let method = MethodRef {
             owner: "java/lang/String".into(),
@@ -47463,6 +47790,7 @@ mod tests {
             .unwrap(),
             Value::Ref(Some("false|0.000001|fffe".into()))
         );
+        drop(runtime);
         assert_eq!(
             host.unknown_host_calls(),
             vec![(
@@ -51108,6 +51436,35 @@ mandatory = true
     }
 
     #[test]
+    fn reference_provenance_ignores_void_calls_and_rewinds_discarded_probes() {
+        let mut host = StdHost::new();
+        let reference = MethodRef {
+            owner: "demo/Unknown".into(),
+            name: "first".into(),
+            descriptor: "()Ljava/lang/Object;".into(),
+        };
+        host.unknown_host_call(&reference).unwrap();
+        let mark = host.unknown_calls_mark();
+        let before = host.counted_unknown_calls();
+        host.unknown_host_call(&MethodRef {
+            owner: "demo/Unknown".into(),
+            name: "effect".into(),
+            descriptor: "()V".into(),
+        })
+        .unwrap();
+        assert_eq!(host.counted_reference_call_since(before), None);
+        let discarded = MethodRef {
+            name: "discarded".into(),
+            ..reference.clone()
+        };
+        host.unknown_host_call(&discarded).unwrap();
+        assert_eq!(host.counted_reference_call_since(before), Some(discarded));
+        host.rewind_unknown_calls(mark);
+        assert_eq!(host.counted_reference_call_since(before), None);
+        assert_eq!(host.counted_reference_call_since(0), Some(reference));
+    }
+
+    #[test]
     fn standard_host_preserves_instance_receivers_and_neutral_unknowns() {
         let mut host = StdHost::new();
         let length = MethodRef {
@@ -54681,6 +55038,7 @@ mandatory = true
             check_shape_probes: false,
             heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let first = runtime.new_object("demo/Fields");
         let second = runtime.new_object("demo/Fields");
@@ -54915,6 +55273,7 @@ mandatory = true
             check_shape_probes: false,
             heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let new_instance = MethodRef {
             owner: "java/lang/reflect/Array".into(),
@@ -55121,6 +55480,7 @@ mandatory = true
             check_shape_probes: false,
             heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         // A stream takes one stage or terminal (`linkedOrConsumed`): each
         // use below gets a fresh stream over the same list.
@@ -55504,6 +55864,7 @@ mandatory = true
             check_shape_probes: false,
             heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let lookup = MethodRef {
             owner: "java/lang/Class".into(),
@@ -55830,6 +56191,7 @@ mandatory = true
             check_shape_probes: false,
             heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let class = host_class::class_value("demo/ReflectiveFields");
         let declared_fields = runtime
@@ -57391,26 +57753,29 @@ mandatory = true
                 .unwrap()
         };
 
-        // Without a linked jar the library is foreign: a static field reads
-        // null, a static call answers the descriptor's default, and
-        // `Class.forName` does not see the class. This is the corpus symptom
-        // the linked table removes.
+        // Without the library the reference field is opaque. Concatenating
+        // it observes unknown text and refuses before the jar can branch on it.
         let mut unlinked = StdHost::new();
-        assert_eq!(
-            probe(&mut unlinked),
-            Value::Ref(Some("null/0/false".into()))
-        );
-        // The entrypoint path sees the same values, and the fixture turns them
-        // into a failure a loader would report.
+        let unlinked_error = entry
+            .invoke_method(
+                "demo/Entry",
+                "probe",
+                "()Ljava/lang/String;",
+                None,
+                &mut unlinked,
+            )
+            .expect_err("the unlinked field has unknown text");
+        assert!(matches!(
+            unlinked_error,
+            NativeError::UnknownValueUsed { .. }
+        ));
         let unlinked_error = entry
             .execute("demo/Entry", None, "main", &mut unlinked)
             .expect_err("the unlinked run must not see the library");
-        assert!(
-            unlinked_error
-                .to_string()
-                .contains("java/lang/IllegalStateException: null/0/false"),
-            "{unlinked_error}"
-        );
+        assert!(matches!(
+            unlinked_error,
+            NativeError::UnknownValueUsed { .. }
+        ));
 
         let mut linked = StdHost::new();
         assert_eq!(linked.link_classes("lib", library).unwrap(), 1);
@@ -57669,15 +58034,11 @@ mandatory = true
                 &mut unlinked,
             )
             .expect_err("the map cannot be sized without the enum's values");
-        // Without the library the enum constant is an unmodelled read that
-        // answers `null`, and the synthetic `$SwitchMap` initialiser's
-        // `ordinal()` on it throws `NullPointerException`; the holder's `try`
-        // only catches `NoSuchFieldError`, so the throw leaves the invocation
-        // as the JDK exception it is.
-        assert!(
-            unlinked_error.to_string().contains("NullPointerException"),
-            "{unlinked_error}"
-        );
+        // The counted values array cannot size the synthetic switch map.
+        assert!(matches!(
+            unlinked_error,
+            NativeError::UnknownValueUsed { .. }
+        ));
 
         let mut linked = StdHost::new();
         linked.link_classes("lib", library).unwrap();
@@ -61166,6 +61527,7 @@ mandatory = true
             check_shape_probes: false,
             heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let grid = runtime.new_multidim_array("[[I", &[2, 3]).unwrap();
         assert_eq!(host_array::exact_class(&grid), Some("[[I"));
@@ -61242,6 +61604,7 @@ mandatory = true
             check_shape_probes: false,
             heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let error = runtime
             .invoke_string_split(

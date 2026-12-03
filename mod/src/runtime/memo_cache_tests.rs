@@ -343,6 +343,7 @@ fn with_test_runtime<R>(
         check_shape_probes: false,
         heap_flags: 0,
         budget: &crate::runtime::ExecutionBudget::UNBOUNDED,
+        unknown_value_markers: None,
     };
     f(&runtime)
 }

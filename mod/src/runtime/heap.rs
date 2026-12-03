@@ -3419,6 +3419,8 @@ mod tests {
             "unknown_host_calls",
             "nondeterministic",
             "strict_unknown_host_calls",
+            "emit_unknown_value_markers",
+            "last_unknown_reference_call",
             "next_lazy_optional",
             "next_fabric_event",
             "next_iterator",

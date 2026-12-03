@@ -234,16 +234,27 @@ fn identity_hash_text_is_counted_not_invented() {
         "bareObject",
         "superToString",
     ] {
-        let run = run(&fixture, method);
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
         assert!(
-            run.unknown
+            host.unknown_host_calls()
                 .iter()
                 .any(|(call, count)| call == OBJECT_TO_STRING && *count == 1),
-            "{method} was not counted: {:?}",
-            run.unknown
+            "{method}: {:?}",
+            host.unknown_host_calls()
         );
-        if let Value::Ref(Some(text)) = &run.value {
-            assert!(!text.contains('#'), "{method} printed a marker: {text}");
+        match result {
+            Ok(Value::Ref(Some(text))) => assert!(!text.contains('#'), "{method}: {text}"),
+            Ok(Value::Host(handle))
+                if handle.kind() == horizon_native_java::HostKind::UnknownValue => {}
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => {}
+            other => panic!("{method}: {other:?}"),
         }
     }
 }

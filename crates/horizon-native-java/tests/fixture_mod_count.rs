@@ -292,7 +292,20 @@ fn members_the_host_counts_still_move_mod_count() {
         ),
     ];
     let mut host = fixture.jar.seed_host(StdHost::new());
-    fixture.text_on(&mut host, "subListRemoveAndSort");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "subListRemoveAndSort",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
     assert_eq!(
         host.unknown_host_calls(),
         vec![

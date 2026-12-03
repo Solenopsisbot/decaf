@@ -552,6 +552,27 @@ public final class Probe {
      * not give it. Each row ends in exactly one counted `find()` and one
      * counted `group()`.
      */
+    public static String countedRow(int index) {
+        out = new StringBuilder();
+        if (index < FAILED_MATCHES.length) {
+            String[] c = FAILED_MATCHES[index]; sequence(c[0], c[1], "mfg");
+        } else if ((index -= FAILED_MATCHES.length) < FAILED_FIND.length) {
+            String[] c = FAILED_FIND[index]; sequence(c[0], c[1], "ffg");
+        } else if ((index -= FAILED_FIND.length) < FAILED_LOOK.length) {
+            String[] c = FAILED_LOOK[index]; sequence(c[0], c[1], "ffg");
+        } else {
+            switch (index - FAILED_LOOK.length) {
+                case 0 -> sequence(HEX, "#111111", "f7fg");
+                case 1 -> sequence("x*", "ab", "fmfg");
+                case 2 -> sequence(HEX, "#ff0000", "fffg");
+                case 3 -> sequence("a.*?b", "axbxab", "ffffg");
+                case 4 -> sequence("\\[[^\\[]*]$", "foo[bar]", "fffg");
+                default -> throw new IllegalArgumentException();
+            }
+        }
+        return out.toString();
+    }
+
     static String counted() {
         out = new StringBuilder();
         for (String[] c : FAILED_MATCHES) {

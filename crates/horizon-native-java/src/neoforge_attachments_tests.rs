@@ -32,7 +32,6 @@ const P: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
 const DATA: i32 = 0;
 const KEPT: i32 = 1;
 const TRANSIENT: i32 = 2;
-const OPAQUE: i32 = 3;
 const FAILS: i32 = 4;
 const TOUCHES: i32 = 5;
 const UNKNOWN_DEFAULT: i32 = 6;
@@ -220,7 +219,12 @@ impl Fixture {
         let problems = fixture
             .jar
             .register_attachment_types(&mut fixture.host, &fixture.budget);
-        assert_eq!(problems, Vec::<String>::new());
+        assert_eq!(
+            problems,
+            vec![
+                "demo:opaque: unknown value from counted host call net/neoforged/neoforge/attachment/AttachmentType$Builder#serialize(Lcom/mojang/serialization/MapCodec;)Lnet/neoforged/neoforge/attachment/AttachmentType$Builder; was used"
+            ]
+        );
         fixture
     }
 
@@ -882,18 +886,23 @@ fn sync_data_is_counted_not_sent_and_only_for_a_synced_type() {
 }
 
 #[test]
-fn an_unmodelled_serializer_is_a_counted_refusal_that_stores_nothing() {
+fn an_unmodelled_serializer_refuses_registration_and_stores_nothing() {
+    // Registration already reports the named native refusal (Fixture::registered),
+    // so no holder call is run on a type whose supplier never completed.
     let mut fixture = Fixture::registered();
     fixture.open();
-    assert_eq!(fixture.on("get", OPAQUE), Value::Ref(None));
-    let value = fixture.fresh(1);
-    assert_eq!(fixture.set(OPAQUE, value), Value::Ref(None));
-    assert_eq!(
-        fixture.unknown("(attachment demo:opaque: serializer not modelled"),
-        2
+    assert!(fixture.unknown("RecordCodecBuilder#mapCodec") > 0);
+    assert!(fixture.unknown("AttachmentType$Builder#serialize") > 0);
+    assert!(
+        !fixture
+            .host
+            .neoforge_attachments
+            .ids
+            .values()
+            .any(|id| id == "demo:opaque")
     );
     assert_eq!(fixture.close(0), Vec::new());
-    assert_eq!(fixture.host.attachment_stats().refused_types, 1);
+    assert!(!fixture.store.contains_key(&(P, "demo:opaque".into())));
 }
 
 #[test]

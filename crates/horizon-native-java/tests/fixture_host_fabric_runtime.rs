@@ -102,7 +102,43 @@ fn run_with_output(test: &str, method: &str) -> (String, Vec<(String, usize)>, S
         .execute("demo.Probe", None, "main", &mut host)
         .unwrap_or_else(|error| panic!("main entrypoint failed: {error}"));
     let printed = host.take_stdout();
-    let text = fixture.text_on(&mut host, method);
+    let text = if method == "otherTypes" {
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+            ),
+            "{result:?}"
+        );
+        "refused".to_owned()
+    } else if method == "forged" {
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        match result {
+            Ok(horizon_native_java::Value::Ref(Some(text))) => text,
+            Ok(horizon_native_java::Value::Host(handle))
+                if handle.kind() == horizon_native_java::HostKind::UnknownValue =>
+            {
+                "opaque".into()
+            }
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => "refused".into(),
+            other => panic!("{other:?}"),
+        }
+    } else {
+        fixture.text_on(&mut host, method)
+    };
     (text, host.unknown_host_calls(), printed)
 }
 
@@ -143,22 +179,21 @@ fn each_mod_container_keeps_its_own_collections() {
             &[],
             &mut host,
         );
-        let text = match answer {
-            Ok(horizon_native_java::Value::Ref(Some(text))) => text,
-            other => format!("{other:?}"),
-        };
-        assert_eq!(&text, expected, "{method}: {:?}", host.unknown_host_calls());
         if *method == "metadata" {
             assert!(
-                !host.unknown_host_calls().is_empty(),
-                "{method} was not counted"
+                matches!(
+                    answer,
+                    Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+                ),
+                "{answer:?}"
             );
+            assert!(!host.unknown_host_calls().is_empty());
         } else {
-            assert!(
-                host.unknown_host_calls().is_empty(),
-                "{method}: {:?}",
-                host.unknown_host_calls()
+            assert_eq!(
+                answer.unwrap(),
+                horizon_native_java::Value::Ref(Some((*expected).into()))
             );
+            assert!(host.unknown_host_calls().is_empty());
         }
     }
 }
@@ -192,7 +227,7 @@ fn metadata_collections_reject_mutation() {
     assert!(
         matches!(
             &result,
-            Ok(horizon_native_java::Value::Ref(Some(text))) if text == "NNNNNU"
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
         ),
         "result={result:?}"
     );
@@ -230,7 +265,7 @@ fn unmodifiable_collection_keeps_object_equality_and_delegates_text() {
     assert!(
         matches!(
             &result,
-            Ok(horizon_native_java::Value::Ref(Some(text))) if text == "TTT[]"
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
         ),
         "result={result:?}"
     );
@@ -537,15 +572,13 @@ fn other_types_and_container_identity_are_java_25s_or_counted() {
         "{text}"
     );
     // The two type checks are what was counted, not answered.
-    for call in [
-        "net/fabricmc/loader/api/FabricLoader#getEntrypoints",
-        "EntrypointContainer#getEntrypoint",
-    ] {
-        assert!(
-            unknown.iter().any(|(counted, _)| counted.contains(call)),
-            "{call}: {unknown:?}"
-        );
-    }
+    assert!(
+        unknown
+            .iter()
+            .any(|(counted, _)| counted
+                .contains("net/fabricmc/loader/api/FabricLoader#getEntrypoints")),
+        "{unknown:?}"
+    );
 }
 
 /// A string spelled like an old marker (`fabric-loader`, `CLIENT`,

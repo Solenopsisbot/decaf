@@ -375,16 +375,19 @@ fn jar(tag: &str) -> NativeJar {
 /// Run one method on a fresh host: its answer and the unknown calls it made.
 fn run(jar: &NativeJar, name: &str) -> (Value, Vec<(String, usize)>) {
     let mut host = StdHost::new();
-    let value = jar
-        .invoke_method_with_args(
-            "demo.ArrayValues",
-            name,
-            "()Ljava/lang/String;",
-            None,
-            &[],
-            &mut host,
-        )
-        .unwrap_or_else(|error| panic!("{name} failed: {error}"));
+    let value = jar.invoke_method_with_args(
+        "demo.ArrayValues",
+        name,
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    );
+    let value = match value {
+        Ok(value) => value,
+        Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => Value::Void,
+        other => panic!("{name}: {other:?}"),
+    };
     (value, host.unknown_host_calls())
 }
 
@@ -516,17 +519,11 @@ const COUNTED: &[(&str, &str, &[(&str, usize)])] = &[
             1,
         )],
     ),
-    // An unmodelled call's array is the shared empty array of its declared type: a narrowing cast is counted, its descriptor an array's (`[Ljava/lang/String;`).
+    // Observing an opaque array refuses before a narrowing cast can decide.
     (
         "castUnmodelled",
         "true",
-        &[
-            (
-                "[Ljava/lang/String;#<checkcast>(Ljava/lang/Object;)[Ljava/lang/String;",
-                1,
-            ),
-            ("java/lang/Class#getSigners()[Ljava/lang/Object;", 1),
-        ],
+        &[("java/lang/Class#getSigners()[Ljava/lang/Object;", 1)],
     ),
     // A `HashSet`'s `toArray(T[])` store failure: its message and partial writes are its own class's, so the call is counted.
     (
@@ -537,17 +534,11 @@ const COUNTED: &[(&str, &str, &[(&str, usize)])] = &[
             1,
         )],
     ),
-    // Two answers of an unmodelled call are shared empty arrays: identity between them is counted, never answered from equal keys.
+    // Identity of opaque arrays refuses before answering equality.
     (
         "twoUnmodelled",
         "true",
-        &[
-            ("java/lang/Class#getSigners()[Ljava/lang/Object;", 2),
-            (
-                "java/lang/Object#if_acmp(Ljava/lang/Object;Ljava/lang/Object;)Z",
-                1,
-            ),
-        ],
+        &[("java/lang/Class#getSigners()[Ljava/lang/Object;", 2)],
     ),
     // `toString()` is `[I@<identity hash>`: no value the runtime has.
     (

@@ -412,6 +412,12 @@ fn run_suite(
         );
         let unknown = host.unknown_host_calls();
         let unknown_count = host.unknown_host_call_count();
+        // An opaque callback result can stop at javac's checkcast before
+        // the later read probes execute. Continued runs must still count them.
+        let refused = matches!(
+            &outcome,
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+        );
         let actual = match outcome {
             Ok(Value::Ref(Some(text))) => Ok(text),
             Ok(other) => Err(format!("non-string result: {other:?}")),
@@ -424,7 +430,7 @@ fn run_suite(
                 failures.push(format!(
                     "{method}: EXPECTED COUNTED ({reason}), got 0 unknown calls (actual={actual:?}, expected={expected:?})"
                 ));
-            } else if !has_tainted_read(&unknown) {
+            } else if !refused && !has_tainted_read(&unknown) {
                 counted += 1;
                 failures.push(format!(
                     "{method}: COUNTED ({reason}) but NO later read (size/get/toString/entrySet) counted — map NOT tainted! unknown={unknown:?}"
