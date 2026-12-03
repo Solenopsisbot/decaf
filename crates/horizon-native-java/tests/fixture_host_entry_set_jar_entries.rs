@@ -103,8 +103,8 @@ fn counted(name: &str, times: usize) -> Vec<(String, usize)> {
 #[test]
 fn a_hash_map_entry_set_contains_a_jar_entry_is_counted() {
     let (answer, unknown) = run("hashMapEntrySetContainsJarEntry");
-    let refused = answer.as_ref().err().and_then(|error| match error {
-        NativeError::UnknownValueUsed { call } => Some(call.clone()),
+    let refused = answer.as_ref().err().map(|error| match error {
+        NativeError::UnknownValueUsed { call } => call.clone(),
         other => panic!("not an unknown-value refusal: {other:?}"),
     });
     let expected = horizon_native_java::MethodRef {
