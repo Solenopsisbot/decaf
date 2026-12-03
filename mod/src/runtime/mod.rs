@@ -32,6 +32,15 @@ mod annotation_values;
 mod array_copy;
 mod array_data;
 mod array_deque;
+mod class_bytes;
+mod interner;
+mod jar_bytes;
+use jar_bytes::JarBytes;
+mod pool_text;
+mod resource_bytes;
+pub use class_bytes::Bytecode;
+pub use pool_text::PoolText;
+pub use resource_bytes::ResourceBytes;
 mod array_store;
 mod array_views;
 mod attachment_codec;
@@ -4280,16 +4289,16 @@ pub struct StdHost {
     resources: BTreeMap<String, String>,
     /// Bounded bytes for resources explicitly supplied by a loaded jar or
     /// adapter. Marker-only resources keep an empty stream.
-    resource_bytes: BTreeMap<String, Vec<u8>>,
+    resource_bytes: BTreeMap<String, ResourceBytes>,
     /// `data/` resources seeded directly on this host (`seed_host` / `with_resource_bytes`),
     /// kept separate from `resource_bytes` (which also merges linked-jar classpath resources
     /// first-wins for `ClassLoader.getResourceAsStream`).
-    primary_data_layer: BTreeMap<String, Vec<u8>>,
+    primary_data_layer: BTreeMap<String, ResourceBytes>,
     /// Scanner tracking `data/` namespaces (and malformed/conflicting entries) on the primary
     /// seeded jar or direct `with_resource_bytes` entries.
     primary_data_scanner: pack_order::DataNamespaceScanner,
     /// Ordered explicit datapack layers stacked above all loaded jars (lowest -> highest).
-    data_pack_layers: Vec<(String, BTreeMap<String, Vec<u8>>)>,
+    data_pack_layers: Vec<(String, BTreeMap<String, ResourceBytes>)>,
     /// Monotonic counter bumped whenever resources, linked jars, or datapack layers change.
     resource_generation: u64,
     /// Per-call container stack clamp resolved virtually for `SimpleContainer.setItem`.
@@ -4319,7 +4328,8 @@ pub struct StdHost {
     /// a key handed out again after a release would make a context the jar
     /// kept answer for a different placement.
     next_placement_handle: u64,
-    resource_streams: BTreeMap<String, (Vec<u8>, usize)>,
+    /// Open resource streams: the shared payload and the read position.
+    resource_streams: BTreeMap<String, (ResourceBytes, usize)>,
     resource_marks: BTreeMap<String, usize>,
     /// Explicitly seeded class names exposed through `ClassLoader.loadClass`.
     /// Values are class markers, and no host classpath or filesystem lookup is
@@ -5304,7 +5314,7 @@ impl StdHost {
     ) {
         let normalized = resources
             .into_iter()
-            .map(|(k, v)| (k.trim_start_matches('/').to_owned(), v))
+            .map(|(k, v)| (k.trim_start_matches('/').to_owned(), ResourceBytes::from(v)))
             .collect();
         self.data_pack_layers.push((id.into(), normalized));
         self.resource_generation = self.resource_generation.wrapping_add(1);
@@ -5364,7 +5374,7 @@ impl StdHost {
         )
     }
 
-    pub(crate) fn ordered_data_layers(&self) -> Vec<(&str, &BTreeMap<String, Vec<u8>>)> {
+    pub(crate) fn ordered_data_layers(&self) -> Vec<(&str, &BTreeMap<String, ResourceBytes>)> {
         self.ordered_data_packs().layers
     }
 
@@ -5811,13 +5821,24 @@ impl StdHost {
         self.resources.insert(name, marker.clone());
         self.resource_streams
             .entry(marker)
-            .or_insert((Vec::new(), 0));
+            .or_insert((ResourceBytes::from(Vec::new()), 0));
         self
     }
 
     /// Seed bounded bytes for an explicitly supplied resource. This never
     /// opens a host path or consults a process classpath.
-    pub fn with_resource_bytes(mut self, name: impl Into<String>, bytes: Vec<u8>) -> Self {
+    pub fn with_resource_bytes(self, name: impl Into<String>, bytes: Vec<u8>) -> Self {
+        self.with_shared_resource_bytes(name, ResourceBytes::from(bytes))
+    }
+
+    /// [`Self::with_resource_bytes`] for a payload a jar already holds: the
+    /// host, its data layer and the resource's stream share it instead of
+    /// each copying it.
+    pub(crate) fn with_shared_resource_bytes(
+        mut self,
+        name: impl Into<String>,
+        bytes: ResourceBytes,
+    ) -> Self {
         let raw_name = name.into();
         self.primary_data_scanner.record_entry(&raw_name);
         let name = raw_name.trim_start_matches('/').to_owned();
@@ -5871,11 +5892,7 @@ impl StdHost {
         };
         let bytes = self.resource_bytes.get(name).cloned().or_else(|| {
             (!self.resources.contains_key(name))
-                .then(|| {
-                    self.linked_classes
-                        .resource(name)
-                        .map(|(_, bytes)| bytes.to_vec())
-                })
+                .then(|| self.linked_classes.resource_payload(name).cloned())
                 .flatten()
         });
         if let Some(bytes) = bytes {
@@ -5883,7 +5900,7 @@ impl StdHost {
         } else {
             self.resource_streams
                 .entry(marker.clone())
-                .or_insert((Vec::new(), 0));
+                .or_insert((ResourceBytes::from(Vec::new()), 0));
         }
         Value::Ref(Some(marker))
     }
@@ -21654,10 +21671,14 @@ fn array_index_out_of_bounds(index: i32, length: usize) -> NativeError {
 
 #[derive(Debug, Clone)]
 pub struct Method {
-    pub name: String,
-    pub descriptor: String,
+    /// The pool's own interned text ([`PoolText`]), so a method costs no
+    /// allocation for its name and descriptor.
+    pub name: PoolText,
+    pub descriptor: PoolText,
     pub access: u16,
-    pub code: Option<Vec<u8>>,
+    /// The `Code` attribute's bytecode: a range of the class file's own bytes
+    /// for a parsed method (see [`class_bytes`]), so a class keeps one copy.
+    pub code: Option<Bytecode>,
     pub max_stack: u16,
     pub max_locals: u16,
     pub annotations: Vec<Annotation>,
@@ -21690,8 +21711,9 @@ struct ExceptionHandler {
 
 #[derive(Debug, Clone)]
 pub struct Field {
-    pub name: String,
-    pub descriptor: String,
+    /// Interned pool text, as for [`Method`].
+    pub name: PoolText,
+    pub descriptor: PoolText,
     pub access: u16,
 }
 
@@ -21721,8 +21743,21 @@ struct ClassParsedMeta {
     pool_refs: PoolRefCache,
 }
 
-#[derive(Debug, Clone)]
-pub struct ClassFile {
+/// A parsed class file.
+///
+/// Every class a pack loads is kept for the life of the process, and the same
+/// class is held by its root jar and again by each host's linked-class table.
+/// The parsed values are immutable after [`Self::parse_with_warnings`], so
+/// they live once in a shared [`ClassBody`]: cloning a `ClassFile` (linking a
+/// jar, seeding a host) shares the body instead of copying the pool, methods
+/// and raw bytes. Fields read through `Deref` exactly as before
+/// (`class.name`, `class.methods`).
+#[derive(Clone)]
+pub struct ClassFile(Arc<ClassBody>);
+
+/// The shared contents of a [`ClassFile`]; see there.
+#[derive(Clone)]
+pub struct ClassBody {
     pub name: String,
     pub super_name: String,
     pool: Vec<Cp>,
@@ -21731,10 +21766,54 @@ pub struct ClassFile {
     pub fields: Vec<Field>,
     pub annotations: Vec<Annotation>,
     /// The class file these values were parsed from, kept so
-    /// [`Self::write`], [`weaver::weave_head`] and [`weaver::weave_return`]
+    /// [`ClassFile::write`], [`weaver::weave_head`] and [`weaver::weave_return`]
     /// can reproduce and rewrite the byte ranges the parser does not model.
-    raw: Vec<u8>,
+    /// Each parsed method's [`Method::code`] is a range of these same bytes.
+    /// A class read from a jar keeps them as the jar stored them (usually
+    /// deflated) until something reads them ([`JarBytes`]).
+    raw: Arc<JarBytes>,
     meta: ClassParsedMeta,
+}
+
+impl std::ops::Deref for ClassFile {
+    type Target = ClassBody;
+
+    fn deref(&self) -> &ClassBody {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ClassFile {
+    /// Copy-on-write: a class shared with another holder is copied before the
+    /// change, so mutating one `ClassFile` never changes another, exactly as
+    /// when every clone was a deep copy. Only hand-built classes in tests
+    /// mutate a parsed class.
+    fn deref_mut(&mut self) -> &mut ClassBody {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<ClassBody> for ClassFile {
+    fn from(body: ClassBody) -> Self {
+        Self(Arc::new(body))
+    }
+}
+
+impl std::fmt::Debug for ClassFile {
+    /// The text the derived `Debug` printed before the body was shared.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClassFile")
+            .field("name", &self.name)
+            .field("super_name", &self.super_name)
+            .field("pool", &self.pool)
+            .field("bootstrap_methods", &self.bootstrap_methods)
+            .field("methods", &self.methods)
+            .field("fields", &self.fields)
+            .field("annotations", &self.annotations)
+            .field("raw", &self.raw)
+            .field("meta", &self.meta)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -21760,6 +21839,28 @@ impl ClassFile {
     /// Each row is already one bounded line, prefixed with the class's internal
     /// name.
     pub fn parse_with_warnings(bytes: &[u8]) -> Result<(Self, Vec<String>), NativeError> {
+        Self::parse_backed(bytes, Arc::new(JarBytes::plain(bytes)))
+    }
+
+    /// [`Self::parse_with_warnings`] for a class a jar entry held: `bytes` is
+    /// what the jar read inflated (and CRC-checked), `deflated` the entry's
+    /// raw stored data when it was deflated. The class keeps `deflated` and
+    /// re-inflates on first use ([`JarBytes::from_entry`]); the parse itself is
+    /// over `bytes`, exactly as before.
+    pub(crate) fn parse_jar_entry(
+        bytes: &[u8],
+        deflated: Option<Vec<u8>>,
+        crc32: u32,
+    ) -> Result<(Self, Vec<String>), NativeError> {
+        Self::parse_backed(
+            bytes,
+            Arc::new(JarBytes::from_entry(bytes, deflated, crc32)),
+        )
+    }
+
+    /// Parse `bytes`, keeping `raw` (which holds the same bytes) as the class
+    /// file's backing.
+    fn parse_backed(bytes: &[u8], raw: Arc<JarBytes>) -> Result<(Self, Vec<String>), NativeError> {
         let mut r = Reader::new(bytes);
         if r.u4()? != 0xCAFE_BABE {
             return Err(NativeError::InvalidClass("bad magic"));
@@ -21800,7 +21901,7 @@ impl ClassFile {
             }
         }
         let fields = read_fields(&mut r, &pool)?;
-        let (methods, method_warnings) = read_methods(&mut r, &pool)?;
+        let (methods, method_warnings) = read_methods(&mut r, &pool, &raw, bytes)?;
         let (annotations, bootstrap_methods, warnings) = read_class_attributes(&mut r, &pool)?;
         let warnings = method_warnings
             .into_iter()
@@ -21808,7 +21909,7 @@ impl ClassFile {
             .map(|warning| format!("{name}: {warning}"))
             .collect();
         Ok((
-            Self {
+            ClassBody {
                 name,
                 super_name,
                 pool,
@@ -21816,14 +21917,15 @@ impl ClassFile {
                 methods,
                 fields,
                 annotations,
-                raw: bytes.to_vec(),
+                raw,
                 meta: ClassParsedMeta {
                     access_flags: Some(access),
                     interfaces,
                     pool_end,
                     pool_refs: PoolRefCache::default(),
                 },
-            },
+            }
+            .into(),
             warnings,
         ))
     }
@@ -22330,7 +22432,7 @@ impl ClassFile {
         }
         let utf8 = |index: u16| match self.pool.get(index as usize) {
             Some(Cp::String(text)) => match self.pool.get(*text as usize) {
-                Some(Cp::Utf8(text)) => Some(text.clone()),
+                Some(Cp::Utf8(text)) => Some(text.to_string()),
                 _ => None,
             },
             _ => None,
@@ -22355,7 +22457,9 @@ impl ClassFile {
 #[derive(Debug, Clone)]
 enum Cp {
     Empty,
-    Utf8(String),
+    /// Interned text shared with every other pool holding the same entry
+    /// ([`pool_text`]); one word, so a slot is two.
+    Utf8(PoolText),
     Integer(i32),
     Float(f32),
     Long(i64),
@@ -22683,7 +22787,7 @@ pub struct LinkedClassTable {
     providers: usize,
     /// Each linked jar's resources by name, with the marker the host answers
     /// for them (`linked_resources.rs`).
-    resources: BTreeMap<String, (String, Vec<u8>)>,
+    resources: BTreeMap<String, (String, ResourceBytes)>,
     /// Per-jar `data/` resource layers with Fabric metadata for datapack recipe/tag ordering.
     data_layers: Vec<pack_order::JarDataLayer>,
     /// Per-linked-jar Mixin configs, config sides, cached config plugins, and declared
@@ -22769,7 +22873,14 @@ impl LinkedClassTable {
     /// failing the link: a service list is metadata, and one oversized file
     /// must not cost the whole jar its classes.
     fn link_services(&mut self, jar: &NativeJar) {
-        for name in jar.resources.keys() {
+        // Only service files are read: a jar keeps most payloads deflated
+        // until first read (`jar_bytes`), and `link_service_file` ignores
+        // every other name, so touching them would only inflate them.
+        for name in jar
+            .resources
+            .keys()
+            .filter(|name| name.starts_with("META-INF/services/"))
+        {
             if let Some(bytes) = jar.resource_bytes.get(name) {
                 self.link_service_file(name, bytes);
             }
@@ -22933,7 +23044,9 @@ pub struct NativeJar {
     /// expose host file handles or arbitrary bytes, but loader code can still
     /// resolve the same resource names it would see on the jar classpath.
     resources: BTreeMap<String, String>,
-    resource_bytes: BTreeMap<String, Vec<u8>>,
+    /// Payloads, shared with every host and linked table this jar feeds
+    /// ([`resource_bytes`]).
+    resource_bytes: BTreeMap<String, ResourceBytes>,
     /// Valid immediate `data/<ns>/` namespace directories discovered in the jar (including empty
     /// `data/<ns>/` directory entries with no files inside, matching `ModNioPackResources.readNamespaces`).
     data_namespaces: BTreeSet<String>,
@@ -22988,6 +23101,29 @@ pub struct NativeJar {
     /// Cached immutable jar metadata and per-`(side, linked, precedence)` runtime
     /// lookup tables (mixin configs, mixin index, unloadable pools, supertype queries).
     meta_cache: Arc<interface_mixins::JarMetaCache>,
+}
+
+/// Entry `index`'s stored data when the jar deflated it, for [`JarBytes`] to
+/// keep instead of the `len` inflated bytes the read already produced.
+///
+/// `None` for an entry too small to be worth it, a stored (uncompressed)
+/// entry, or any read error: the caller then keeps the inflated bytes, so this
+/// never changes what a jar read answers or refuses.
+fn deflated_entry<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    index: usize,
+    len: usize,
+) -> Option<Vec<u8>> {
+    if !jar_bytes::worth_deflating(len) {
+        return None;
+    }
+    let mut raw = zip.by_index_raw(index).ok()?;
+    if raw.compression() != zip::CompressionMethod::Deflated {
+        return None;
+    }
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut raw, &mut out).ok()?;
+    Some(out)
 }
 
 /// Zero-length array backing a host answer such as `Thread.getStackTrace`
@@ -23304,8 +23440,8 @@ fn resolve_mixin_accessor(class: &ClassFile, method: &Method) -> Option<MixinAcc
             },
             accessor: MethodRef {
                 owner: class.name.clone(),
-                name: method.name.clone(),
-                descriptor: method.descriptor.clone(),
+                name: method.name.to_string(),
+                descriptor: method.descriptor.to_string(),
             },
             kind,
             static_target: method.is_static(),
@@ -23315,17 +23451,18 @@ fn resolve_mixin_accessor(class: &ClassFile, method: &Method) -> Option<MixinAcc
         .annotations
         .iter()
         .find(|annotation| annotation.descriptor == MIXIN_INVOKER_DESCRIPTOR)?;
-    let name = annotation_element_string(invoker, "value").unwrap_or_else(|| method.name.clone());
+    let name =
+        annotation_element_string(invoker, "value").unwrap_or_else(|| method.name.to_string());
     Some(MixinAccessorPlan {
         target: MethodRef {
             owner: target_owner,
             name,
-            descriptor: method.descriptor.clone(),
+            descriptor: method.descriptor.to_string(),
         },
         accessor: MethodRef {
             owner: class.name.clone(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         },
         kind: MixinAccessorKind::Invoker,
         static_target: method.is_static(),
@@ -23450,8 +23587,8 @@ impl NativeJar {
             for method in &class.methods {
                 let callback = MethodRef {
                     owner: class.name.clone(),
-                    name: method.name.clone(),
-                    descriptor: method.descriptor.clone(),
+                    name: method.name.to_string(),
+                    descriptor: method.descriptor.to_string(),
                 };
                 for annotation in method
                     .annotations
@@ -23650,8 +23787,8 @@ impl NativeJar {
                                     },
                                     callback: MethodRef {
                                         owner: class.name.clone(),
-                                        name: method.name.clone(),
-                                        descriptor: method.descriptor.clone(),
+                                        name: method.name.to_string(),
+                                        descriptor: method.descriptor.to_string(),
                                     },
                                     at: anchor.anchor.clone(),
                                     cancellable,
@@ -23923,13 +24060,13 @@ impl NativeJar {
                 for owner in &targets {
                     let callback = MethodRef {
                         owner: class.name.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let mut target = MethodRef {
                         owner: owner.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let mut reason =
                         overwrite_shape_reason(self, method, &callback, owner, &mut target);
@@ -24036,8 +24173,8 @@ impl NativeJar {
                 {
                     let callback = MethodRef {
                         owner: class.name.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let method_specs = annotation
                         .values
@@ -24162,8 +24299,8 @@ impl NativeJar {
                 {
                     let callback = MethodRef {
                         owner: class.name.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let method_specs = annotation
                         .values
@@ -24723,16 +24860,22 @@ impl NativeJar {
                 if !parse_classes && !metadata_entry {
                     continue;
                 }
+                let crc32 = e.crc32();
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut e, &mut bytes)
                     .map_err(|e| NativeError::Zip(e.to_string()))?;
+                drop(e);
                 if bytes.len() <= MAX_RESOURCE_BYTES
                     && resource_total.saturating_add(bytes.len()) <= MAX_RESOURCE_TOTAL
                 {
                     if !metadata_entry {
                         resource_total = resource_total.saturating_add(bytes.len());
                     }
-                    resource_bytes.insert(name.clone(), bytes.clone());
+                    let deflated = deflated_entry(&mut zip, i, bytes.len());
+                    resource_bytes.insert(
+                        name.clone(),
+                        ResourceBytes::from_jar(JarBytes::from_entry(&bytes, deflated, crc32)),
+                    );
                 }
                 let text = || {
                     String::from_utf8(bytes.clone())
@@ -24756,10 +24899,13 @@ impl NativeJar {
                 if !parse_classes {
                     continue;
                 }
+                let crc32 = e.crc32();
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut e, &mut bytes)
                     .map_err(|e| NativeError::Zip(e.to_string()))?;
-                let (class, warnings) = ClassFile::parse_with_warnings(&bytes)?;
+                drop(e);
+                let deflated = deflated_entry(&mut zip, i, bytes.len());
+                let (class, warnings) = ClassFile::parse_jar_entry(&bytes, deflated, crc32)?;
                 for warning in warnings {
                     if class_annotation_warnings.len() >= MAX_CLASS_ANNOTATION_WARNINGS {
                         break;
@@ -24880,7 +25026,7 @@ impl NativeJar {
             let existing = self.classes.get(name).ok_or_else(|| {
                 NativeError::Metadata(format!("woven class {name} is not in this jar"))
             })?;
-            if existing.raw != *bytes {
+            if existing.raw.bytes() != bytes.as_slice() {
                 self.classes.insert(name.clone(), parse_named(name, bytes)?);
             }
         }
@@ -25331,7 +25477,7 @@ impl NativeJar {
             ))));
         }
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -25434,7 +25580,7 @@ impl NativeJar {
         mixin_config_gate(configs, config_sides, &plan.callback.owner, side)?;
         let (target, _) = self.load_time_target_callback(&plan.target, &plan.callback)?;
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -25448,7 +25594,7 @@ impl NativeJar {
         mixin_config_gate(configs, config_sides, &plan.callback.owner, side)?;
         let (target, _) = self.load_time_target_callback(&plan.target, &plan.callback)?;
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -25462,7 +25608,7 @@ impl NativeJar {
         mixin_config_gate(configs, config_sides, &plan.callback.owner, side)?;
         let (target, _) = self.load_time_target_callback(&plan.target, &plan.callback)?;
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -25762,8 +25908,8 @@ impl NativeJar {
             if let Some((name, descriptor)) = field.or(method) {
                 let member = MethodRef {
                     owner: class.name.clone(),
-                    name: name.clone(),
-                    descriptor: descriptor.clone(),
+                    name: name.to_string(),
+                    descriptor: descriptor.to_string(),
                 };
                 row(&member, &member, "@Mixin-member", true);
             }
@@ -25940,7 +26086,7 @@ impl NativeJar {
         for (name, marker) in &self.resources {
             host = host.with_resource(name, marker);
             if let Some(bytes) = self.resource_bytes.get(name) {
-                host = host.with_resource_bytes(name, bytes.clone());
+                host = host.with_shared_resource_bytes(name, bytes.clone());
             }
         }
         if !self.data_namespaces.is_empty() || self.data_namespaces_unknown {
@@ -29907,13 +30053,13 @@ impl<H: Host> Runtime<'_, H> {
                         let mut descriptors = entry.base_descriptors.clone();
                         if is_write {
                             args.push(value.cloned().unwrap_or(Value::Ref(None)));
-                            descriptors.push(field.descriptor.clone());
+                            descriptors.push(field.descriptor.to_string());
                         }
                         let expected = if redirect {
                             if is_write {
                                 "V".to_owned()
                             } else {
-                                field.descriptor.clone()
+                                field.descriptor.to_string()
                             }
                         } else {
                             "V".to_owned()
@@ -33034,8 +33180,8 @@ impl<H: Host> Runtime<'_, H> {
                         .map(|field| {
                             (
                                 class.clone(),
-                                field.name.clone(),
-                                field.descriptor.clone(),
+                                field.name.to_string(),
+                                field.descriptor.to_string(),
                                 field.access,
                             )
                         })
@@ -33097,8 +33243,8 @@ impl<H: Host> Runtime<'_, H> {
                         .map(|method| {
                             (
                                 class.clone(),
-                                method.name.clone(),
-                                method.descriptor.clone(),
+                                method.name.to_string(),
+                                method.descriptor.to_string(),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -33368,7 +33514,7 @@ impl<H: Host> Runtime<'_, H> {
                         file.fields
                             .iter()
                             .find(|field| field.name == name)
-                            .map(|field| (field.descriptor.clone(), field.access))
+                            .map(|field| (field.descriptor.to_string(), field.access))
                     })
                 });
             let (descriptor, access) =
@@ -33619,7 +33765,7 @@ impl<H: Host> Runtime<'_, H> {
                     .find(|candidate| {
                         candidate.name == name && arg_count(&candidate.descriptor) == 0
                     })
-                    .map(|candidate| candidate.descriptor.clone())
+                    .map(|candidate| candidate.descriptor.to_string())
             });
         }
         let mut descriptor = String::from("(");
@@ -33635,7 +33781,7 @@ impl<H: Host> Runtime<'_, H> {
                         .find(|candidate| {
                             candidate.name == name && candidate.descriptor.starts_with(&descriptor)
                         })
-                        .map(|candidate| candidate.descriptor.clone())
+                        .map(|candidate| candidate.descriptor.to_string())
                 })
                 .unwrap_or(descriptor),
         )
@@ -33787,7 +33933,7 @@ impl<H: Host> Runtime<'_, H> {
                     .iter()
                     .find(|field| field.name == name)?
                     .descriptor
-                    .clone(),
+                    .to_string(),
             };
             return Some(file.field_annotations(name, &descriptor));
         }
@@ -43674,7 +43820,7 @@ fn constant_value(pool: &[Cp], index: u16) -> Result<Value, NativeError> {
         // `Foo.class`, `int[].class`: the class's one `Class` object.
         Some(Cp::Class(_)) => Ok(host_class::class_value(&class_name(pool, index)?)),
         Some(Cp::String(i)) => match pool.get(*i as usize) {
-            Some(Cp::Utf8(s)) => Ok(Value::Ref(Some(s.clone()))),
+            Some(Cp::Utf8(s)) => Ok(Value::Ref(Some(s.to_string()))),
             x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
         },
         // Text Rust cannot hold: no value stands for it. The `ldc` sites count
@@ -43712,7 +43858,7 @@ fn constant_wide_value(pool: &[Cp], index: u16) -> Result<Value, NativeError> {
 fn class_name(pool: &[Cp], index: u16) -> Result<String, NativeError> {
     match pool.get(index as usize) {
         Some(Cp::Class(i)) => match pool.get(*i as usize) {
-            Some(Cp::Utf8(s)) => Ok(s.clone()),
+            Some(Cp::Utf8(s)) => Ok(s.to_string()),
             x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
         },
         x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
@@ -43726,9 +43872,16 @@ fn name_type(pool: &[Cp], index: u16) -> Result<(String, String), NativeError> {
         x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
     }
 }
-fn utf8(pool: &[Cp], index: u16) -> Result<String, NativeError> {
+/// [`utf8`] as the pool's shared [`PoolText`], without copying the text.
+fn pool_text(pool: &[Cp], index: u16) -> Result<PoolText, NativeError> {
     match pool.get(index as usize) {
         Some(Cp::Utf8(s)) => Ok(s.clone()),
+        x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
+    }
+}
+fn utf8(pool: &[Cp], index: u16) -> Result<String, NativeError> {
+    match pool.get(index as usize) {
+        Some(Cp::Utf8(s)) => Ok(s.to_string()),
         x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
     }
 }
@@ -44860,7 +45013,12 @@ fn required_from(
 
 fn read_pool(r: &mut Reader<'_>) -> Result<Vec<Cp>, NativeError> {
     let count = r.u2()? as usize;
-    let mut pool = vec![Cp::Empty];
+    // The class file states the slot count up front (`constant_pool_count`, with
+    // longs and doubles taking two slots each), so the vector is sized exactly
+    // once. Growing it by doubling left up to half of every pool as unused
+    // capacity, which a large modpack retains for every parsed class.
+    let mut pool = Vec::with_capacity(count.max(1));
+    pool.push(Cp::Empty);
     // `CONSTANT_Utf8` entries whose text is not what the bytes spell (a lone
     // surrogate, a malformed byte): `Cp::String` constants over them become
     // `Cp::LossyString` below (#447).
@@ -44875,7 +45033,7 @@ fn read_pool(r: &mut Reader<'_>) -> Result<Vec<Cp>, NativeError> {
                 if !decoded.exact {
                     inexact_utf8.push(pool.len() as u16);
                 }
-                Cp::Utf8(decoded.text)
+                Cp::Utf8(pool_text::intern(decoded.text))
             }
             3 => Cp::Integer(r.u4()? as i32),
             7 => Cp::Class(r.u2()?),
@@ -44960,8 +45118,8 @@ fn read_fields(r: &mut Reader<'_>, pool: &[Cp]) -> Result<Vec<Field>, NativeErro
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let access = r.u2()?;
-        let name = utf8(pool, r.u2()?)?;
-        let descriptor = utf8(pool, r.u2()?)?;
+        let name = pool_text(pool, r.u2()?)?;
+        let descriptor = pool_text(pool, r.u2()?)?;
         skip_attributes(r, pool)?;
         out.push(Field {
             name,
@@ -44998,17 +45156,21 @@ fn read_visible_annotations(
     }
 }
 
+/// The methods table. `raw` holds `base`, the class file `r` reads, so each
+/// method's bytecode becomes a shared range of it ([`Bytecode::range_of`]).
 fn read_methods(
     r: &mut Reader<'_>,
     pool: &[Cp],
+    raw: &Arc<JarBytes>,
+    base: &[u8],
 ) -> Result<(Vec<Method>, Vec<String>), NativeError> {
     let mut warnings = Vec::new();
     let n = r.u2()? as usize;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let access = r.u2()?;
-        let name = utf8(pool, r.u2()?)?;
-        let descriptor = utf8(pool, r.u2()?)?;
+        let name = pool_text(pool, r.u2()?)?;
+        let descriptor = pool_text(pool, r.u2()?)?;
         let attrs = r.u2()? as usize;
         let mut code = None;
         let mut max_stack = 0;
@@ -45024,7 +45186,7 @@ fn read_methods(
                 max_stack = c.u2()?;
                 max_locals = c.u2()?;
                 let len = c.u4()? as usize;
-                code = Some(c.bytes(len)?.to_owned());
+                code = Some(Bytecode::range_of(raw, base, c.bytes(len)?));
             } else if attr == "RuntimeVisibleAnnotations" {
                 annotations.extend(read_visible_annotations(
                     bytes,
@@ -45044,6 +45206,9 @@ fn read_methods(
             // needed for Mixin discovery; their bytes were already bounded by
             // the attribute length above.
         }
+        // Annotations are collected by `extend`, which can leave spare
+        // capacity; the method keeps them for the life of the class.
+        annotations.shrink_to_fit();
         out.push(Method {
             name,
             descriptor,
@@ -45131,6 +45296,10 @@ fn read_class_attributes(
             _ => {}
         }
     }
+    // Both lists are kept on the class for its whole life; drop the spare
+    // capacity `extend`/`reserve` may have left.
+    annotations.shrink_to_fit();
+    methods.shrink_to_fit();
     Ok((annotations, methods, warnings))
 }
 
@@ -45244,7 +45413,8 @@ fn read_annotation_at(
     let descriptor = utf8(pool, r.u2()?)?;
     let pair_count = r.u2()? as usize;
     let mut values = BTreeMap::new();
-    let mut order = Vec::new();
+    // At most `pair_count` names; a repeated element only makes it shorter.
+    let mut order = Vec::with_capacity(pair_count.min(MAX_ANNOTATION_PAIRS_RESERVED));
     for _ in 0..pair_count {
         let name = utf8(pool, r.u2()?)?;
         let value = read_annotation_value_at(r, pool, depth + 1)?;
@@ -45253,12 +45423,18 @@ fn read_annotation_at(
             order.push(name);
         }
     }
+    order.shrink_to_fit();
     Ok(Annotation {
         descriptor,
         values,
         order,
     })
 }
+
+/// Element names [`read_annotation_at`] reserves before reading them. The
+/// count comes from the jar, so a hostile `0xFFFF` must not reserve 64Ki
+/// strings for an attribute that then turns out to be truncated.
+const MAX_ANNOTATION_PAIRS_RESERVED: usize = 64;
 
 fn read_annotation_value(r: &mut Reader<'_>, pool: &[Cp]) -> Result<AnnotationValue, NativeError> {
     read_annotation_value_at(r, pool, 0)
@@ -45812,7 +45988,7 @@ fn overwrite_shape_reason(
             method.name
         )),
         [only] => {
-            target.descriptor = only.descriptor.clone();
+            target.descriptor = only.descriptor.to_string();
             if only.descriptor != method.descriptor {
                 Some(format!(
                     "@Overwrite callback {callback_label} does not match any target {target_owner}#{}; the only overload is {}",
@@ -45830,7 +46006,7 @@ fn overwrite_shape_reason(
                 .find(|candidate| candidate.descriptor == method.descriptor);
             match exact {
                 Some(exact) => {
-                    target.descriptor = exact.descriptor.clone();
+                    target.descriptor = exact.descriptor.to_string();
                     if exact.is_static() != method.is_static() {
                         mismatch(&exact.descriptor, exact.is_static())
                     } else {
@@ -46175,8 +46351,8 @@ fn anchor_plan(
         },
         callback: MethodRef {
             owner: mixin.to_owned(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         },
         at: anchor.anchor.clone(),
         site: anchor.target.clone(),
@@ -47694,7 +47870,7 @@ mod tests {
 
     #[test]
     fn load_time_weave_bridges_instance_callbacks_but_names_private_ones() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/T".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -47704,35 +47880,37 @@ mod tests {
                 name: "m".into(),
                 descriptor: "()V".into(),
                 access: 0x0009,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 0,
                 max_stack: 0,
                 annotations: Vec::new(),
                 exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
-        let callback = |owner: &str, access: u16| ClassFile {
-            name: owner.into(),
-            super_name: "java/lang/Object".into(),
-            pool: vec![Cp::Empty],
-            bootstrap_methods: Vec::new(),
-            fields: Vec::new(),
-            methods: vec![Method {
-                name: "cb".into(),
-                descriptor: "()V".into(),
-                access,
-                code: Some(vec![0xb1]),
-                max_locals: 1,
-                max_stack: 0,
+        });
+        let callback = |owner: &str, access: u16| {
+            ClassFile::from(ClassBody {
+                name: owner.into(),
+                super_name: "java/lang/Object".into(),
+                pool: vec![Cp::Empty],
+                bootstrap_methods: Vec::new(),
+                fields: Vec::new(),
+                methods: vec![Method {
+                    name: "cb".into(),
+                    descriptor: "()V".into(),
+                    access,
+                    code: Bytecode::some(vec![0xb1]),
+                    max_locals: 1,
+                    max_stack: 0,
+                    annotations: Vec::new(),
+                    exceptions: Vec::new(),
+                }],
                 annotations: Vec::new(),
-                exceptions: Vec::new(),
-            }],
-            annotations: Vec::new(),
-            raw: Vec::new(),
-            meta: ClassParsedMeta::default(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
+                meta: ClassParsedMeta::default(),
+            })
         };
         let jar = NativeJar::from_classes([
             target,
@@ -48580,15 +48758,17 @@ mandatory = true
         let mut jar = NativeJar::default();
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"id":"ordered","mixins":["zeta.mixins.json","alpha.mixins.json"]}"#.to_vec(),
+            br#"{"id":"ordered","mixins":["zeta.mixins.json","alpha.mixins.json"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes.insert(
             "zeta.mixins.json".into(),
-            br#"{"mixins":["demo.ZetaMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.ZetaMixin"]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "alpha.mixins.json".into(),
-            br#"{"mixins":["demo.AlphaMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.AlphaMixin"]}"#.to_vec().into(),
         );
         assert_eq!(
             jar.mixin_configs()
@@ -48608,11 +48788,13 @@ mandatory = true
             jar.resources
                 .insert(name.into(), format!("jar-resource/{name}"));
         }
-        jar.resource_bytes
-            .insert("fabric.mod.json".into(), br#"{"id":"undeclared"}"#.to_vec());
+        jar.resource_bytes.insert(
+            "fabric.mod.json".into(),
+            br#"{"id":"undeclared"}"#.to_vec().into(),
+        );
         jar.resource_bytes.insert(
             "root.mixins.json".into(),
-            br#"{"mixins":["demo.RootMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.RootMixin"]}"#.to_vec().into(),
         );
         assert!(
             jar.mixin_configs().is_empty(),
@@ -48628,7 +48810,7 @@ mandatory = true
             .insert("root.mixins.json".into(), "jar-resource/root".into());
         jar.resource_bytes.insert(
             "root.mixins.json".into(),
-            br#"{"mixins":["demo.RootMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.RootMixin"]}"#.to_vec().into(),
         );
         jar.resources.insert(
             "META-INF/neoforge.mods.toml".into(),
@@ -48645,15 +48827,16 @@ environment="client"
 [[mixins]]
 config="common.mixins.json"
 "#
-            .to_vec(),
+            .to_vec()
+            .into(),
         );
         jar.resource_bytes.insert(
             "nested/nested.mixins.json".into(),
-            br#"{"mixins":["demo.NestedMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.NestedMixin"]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "common.mixins.json".into(),
-            br#"{"mixins":["demo.CommonMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.CommonMixin"]}"#.to_vec().into(),
         );
 
         let configs = jar.mixin_configs();
@@ -48733,7 +48916,8 @@ modId="minecraft"
                 " extra.mixins.json\r\n",
             )
             .as_bytes()
-            .to_vec(),
+            .to_vec()
+            .into(),
         );
         for path in ["legacy.mixins.json", "extra.mixins.json"] {
             jar.resource_bytes.insert(
@@ -48742,7 +48926,8 @@ modId="minecraft"
                     r#"{{"mixins":["demo.{}"]}}"#,
                     path.trim_end_matches(".mixins.json")
                 )
-                .into_bytes(),
+                .into_bytes()
+                .into(),
             );
         }
         let paths = jar
@@ -48880,7 +49065,7 @@ modId="minecraft"
 
     #[test]
     fn unsupported_opcode_is_explicit() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Main".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -48890,7 +49075,7 @@ modId="minecraft"
                 name: "onInitialize".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xfe]),
+                code: Bytecode::some(vec![0xfe]),
                 max_locals: 0,
                 max_stack: 0,
 
@@ -48899,9 +49084,9 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         let e = jar
             .execute("demo/Main", None, "main", &mut NullHost)
@@ -48914,7 +49099,7 @@ modId="minecraft"
 
     #[test]
     fn arithmetic_and_conditional_branch_execute() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Math".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -48925,7 +49110,7 @@ modId="minecraft"
                     name: "sum".into(),
                     descriptor: "()I".into(),
                     access: 9,
-                    code: Some(vec![0x05, 0x06, 0x60, 0xac]),
+                    code: Bytecode::some(vec![0x05, 0x06, 0x60, 0xac]),
                     max_locals: 0,
                     max_stack: 0,
 
@@ -48936,7 +49121,7 @@ modId="minecraft"
                     name: "branch".into(),
                     descriptor: "()I".into(),
                     access: 9,
-                    code: Some(vec![0x03, 0x99, 0, 5, 0x04, 0xac, 0x08, 0xac]),
+                    code: Bytecode::some(vec![0x03, 0x99, 0, 5, 0x04, 0xac, 0x08, 0xac]),
                     max_locals: 0,
                     max_stack: 0,
 
@@ -48947,7 +49132,7 @@ modId="minecraft"
                     name: "narrow".into(),
                     descriptor: "()I".into(),
                     access: 9,
-                    code: Some(vec![0x02, 0x91, 0xac]),
+                    code: Bytecode::some(vec![0x02, 0x91, 0xac]),
                     max_locals: 0,
                     max_stack: 0,
 
@@ -48958,7 +49143,7 @@ modId="minecraft"
                     name: "same".into(),
                     descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)I".into(),
                     access: 9,
-                    code: Some(vec![0x2a, 0x2b, 0xa5, 0, 5, 0x03, 0xac, 0x04, 0xac]),
+                    code: Bytecode::some(vec![0x2a, 0x2b, 0xa5, 0, 5, 0x03, 0xac, 0x04, 0xac]),
                     max_locals: 2,
                     max_stack: 0,
 
@@ -48968,9 +49153,9 @@ modId="minecraft"
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         let mut host = NullHost;
         assert_eq!(
@@ -49050,14 +49235,14 @@ modId="minecraft"
             name: name.into(),
             descriptor: "()I".into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: 0,
             max_stack: 0,
 
             annotations: Vec::new(),
             exceptions: Vec::new(),
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Stack".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -49083,9 +49268,9 @@ modId="minecraft"
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         let expected = [
             ("pop2", 1),
@@ -49112,14 +49297,14 @@ modId="minecraft"
             name: name.into(),
             descriptor: "()I".into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: 0,
             max_stack: 0,
 
             annotations: Vec::new(),
             exceptions: Vec::new(),
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Bitwise".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -49136,9 +49321,9 @@ modId="minecraft"
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         let expected = [
             ("and", 3),
@@ -49161,7 +49346,7 @@ modId="minecraft"
 
     #[test]
     fn method_arguments_are_loaded_into_locals() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Args".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -49171,7 +49356,7 @@ modId="minecraft"
                 name: "identity".into(),
                 descriptor: "(I)I".into(),
                 access: 9,
-                code: Some(vec![0x15, 0x00, 0xac]),
+                code: Bytecode::some(vec![0x15, 0x00, 0xac]),
                 max_locals: 1,
                 max_stack: 0,
 
@@ -49180,9 +49365,9 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.invoke_method_with_args(
@@ -49204,14 +49389,14 @@ modId="minecraft"
             name: name.into(),
             descriptor: descriptor.into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: locals,
             max_stack: 4,
 
             annotations: Vec::new(),
             exceptions: Vec::new(),
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/LongMath".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty, Cp::Long(4_294_967_297)],
@@ -49281,9 +49466,9 @@ modId="minecraft"
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         let mut host = NullHost;
         let mut call = |name: &str, descriptor: &str, args: &[Value]| {
@@ -49362,7 +49547,7 @@ modId="minecraft"
 
     #[test]
     fn lookup_switch_branches_to_matching_case() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Switch".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -49372,7 +49557,7 @@ modId="minecraft"
                 name: "choose".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![
+                code: Bytecode::some(vec![
                     0x04, 0xab, 0, 0, // iconst_1; padding
                     0, 0, 0, 19, // default -> iconst_5
                     0, 0, 0, 1, // one pair
@@ -49388,9 +49573,9 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.invoke_method("demo.Switch", "choose", "()I", None, &mut NullHost)
@@ -49401,7 +49586,7 @@ modId="minecraft"
 
     #[test]
     fn invalid_branch_is_reported() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/BadBranch".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -49411,7 +49596,7 @@ modId="minecraft"
                 name: "run".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xa7, 0x7f, 0xff]),
+                code: Bytecode::some(vec![0xa7, 0x7f, 0xff]),
                 max_locals: 0,
                 max_stack: 0,
 
@@ -49420,9 +49605,9 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         let error = jar
             .invoke_method("demo.BadBranch", "run", "()V", None, &mut NullHost)
@@ -49448,7 +49633,7 @@ modId="minecraft"
 
     /// `static int f(int n) { return f(n); }`
     fn recurse_class() -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/Recurse".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -49469,7 +49654,7 @@ modId="minecraft"
                 name: "f".into(),
                 descriptor: "(I)I".into(),
                 access: 9,
-                code: Some(vec![0x1a, 0xb8, 0x00, 0x01, 0xac]),
+                code: Bytecode::some(vec![0x1a, 0xb8, 0x00, 0x01, 0xac]),
                 max_locals: 1,
                 max_stack: 1,
 
@@ -49478,14 +49663,14 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        }
+        })
     }
 
     /// `static int down(int n) { if (n == 0) return 0; return down(n - 1); }`
     fn countdown_class() -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/Countdown".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -49506,7 +49691,7 @@ modId="minecraft"
                 name: "down".into(),
                 descriptor: "(I)I".into(),
                 access: 9,
-                code: Some(vec![
+                code: Bytecode::some(vec![
                     0x1a, 0x99, 0x00, 0x05, 0x03, 0xac, 0x1a, 0x04, 0x64, 0xb8, 0x00, 0x01, 0xac,
                 ]),
                 max_locals: 1,
@@ -49517,9 +49702,9 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        }
+        })
     }
 
     /// Recurse without bound on a `stack`-byte thread; answers the depth the
@@ -49610,7 +49795,7 @@ modId="minecraft"
     #[test]
     fn a_jar_that_never_returns_stops_at_its_execution_budget() {
         // `static void spin() { while (true) {} }`
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Spin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -49620,7 +49805,7 @@ modId="minecraft"
                 name: "spin".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xa7, 0x00, 0x00]),
+                code: Bytecode::some(vec![0xa7, 0x00, 0x00]),
                 max_locals: 0,
                 max_stack: 0,
 
@@ -49629,9 +49814,9 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         let limit = std::time::Duration::from_millis(5);
         // `within` reads the clock: take `started` first, so the elapsed time it is compared
@@ -49673,7 +49858,7 @@ modId="minecraft"
     #[test]
     fn a_jar_that_never_returns_stops_at_its_instruction_budget() {
         // `static void spin() { while (true) {} }`
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Spin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -49683,7 +49868,7 @@ modId="minecraft"
                 name: "spin".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xa7, 0x00, 0x00]),
+                code: Bytecode::some(vec![0xa7, 0x00, 0x00]),
                 max_locals: 0,
                 max_stack: 0,
 
@@ -49692,9 +49877,9 @@ modId="minecraft"
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         let instruction_budget = 8;
         let wall_cap = std::time::Duration::from_secs(60);
@@ -49722,7 +49907,7 @@ modId="minecraft"
 
     #[test]
     fn neoforge_marker_is_discoverable_without_fml() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/NeoMod".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty, Cp::Utf8("Lnet/neoforged/fml/common/Mod;".into())],
@@ -49731,9 +49916,9 @@ modId="minecraft"
             methods: vec![],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.discover_entrypoint("neoforge").unwrap().class,
@@ -49745,7 +49930,7 @@ modId="minecraft"
 
     #[test]
     fn legacy_forge_metadata_and_mod_marker_are_discoverable() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/ForgeMod".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -49757,9 +49942,9 @@ modId="minecraft"
             methods: vec![],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.discover_entrypoint("neoforge").unwrap().class,
@@ -49829,7 +50014,7 @@ mandatory = true
         method: &str,
         access: u16,
     ) -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: name.into(),
             super_name: super_name.into(),
             pool: vec![
@@ -49852,7 +50037,7 @@ mandatory = true
                     name: method.into(),
                     descriptor: "()V".into(),
                     access,
-                    code: Some(vec![0x04, 0xb8, 0x00, 0x06, 0x57, 0xb1]),
+                    code: Bytecode::some(vec![0x04, 0xb8, 0x00, 0x06, 0x57, 0xb1]),
                     max_stack: 2,
                     max_locals: 1,
                     annotations: Vec::new(),
@@ -49860,9 +50045,9 @@ mandatory = true
                 },
             ],
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        }
+        })
     }
 
     fn entry_only_constructor() -> Method {
@@ -49870,7 +50055,7 @@ mandatory = true
             name: "<init>".into(),
             descriptor: "()V".into(),
             access: 1,
-            code: Some(vec![0xb1]),
+            code: Bytecode::some(vec![0xb1]),
             max_stack: 1,
             max_locals: 1,
             annotations: Vec::new(),
@@ -50023,7 +50208,7 @@ mandatory = true
                 ),
                 (
                     "demo/Main".to_owned(),
-                    ClassFile {
+                    ClassFile::from(ClassBody {
                         name: "demo/Main".into(),
                         super_name: "demo/Base".into(),
                         pool: vec![Cp::Empty],
@@ -50031,9 +50216,9 @@ mandatory = true
                         fields: Vec::new(),
                         methods: vec![entry_only_constructor()],
                         annotations: Vec::new(),
-                        raw: Vec::new(),
+                        raw: Arc::new(JarBytes::plain(Vec::new())),
                         meta: ClassParsedMeta::default(),
-                    },
+                    }),
                 ),
             ]),
             fabric_entrypoints: BTreeMap::from([(
@@ -50179,7 +50364,7 @@ mandatory = true
 
     #[test]
     fn neoforge_constructor_arguments_use_neutral_values() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/NeoMod".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty, Cp::Utf8("Lnet/neoforged/fml/common/Mod;".into())],
@@ -50190,7 +50375,7 @@ mandatory = true
                 descriptor: "(Lnet/neoforged/bus/api/IEventBus;Lnet/neoforged/fml/ModContainer;)V"
                     .into(),
                 access: 1,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 3,
                 max_stack: 0,
 
@@ -50199,9 +50384,9 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         let report = jar.execute("demo.NeoMod", None, "neoforge", &mut NullHost);
         assert!(report.is_ok(), "{report:?}");
@@ -50889,13 +51074,13 @@ mandatory = true
             name: name.into(),
             descriptor: descriptor.into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: locals,
             max_stack: 4,
             annotations: Vec::new(),
             exceptions: Vec::new(),
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/FloatMath".into(),
             super_name: "java/lang/Object".into(),
             // 1: float 1.25, 2: double 0.1, 3: double 0.2, 4: double NaN,
@@ -51024,9 +51209,9 @@ mandatory = true
                 method("duplicateDouble", "()D", 0, vec![0x0f, 0x5c, 0x63, 0xaf]),
             ],
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         let mut host = NullHost;
         let mut call = |name: &str, descriptor: &str, args: &[Value]| {
@@ -55136,7 +55321,7 @@ mandatory = true
 
     #[test]
     fn invokedynamic_preserves_captures_as_a_host_marker() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Lambda".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -55174,7 +55359,7 @@ mandatory = true
                 name: "make".into(),
                 descriptor: "(Ljava/lang/Object;)Ljava/lang/Object;".into(),
                 access: 9,
-                code: Some(vec![0x2a, 0xba, 0, 1, 0, 0, 0xb0]),
+                code: Bytecode::some(vec![0x2a, 0xba, 0, 1, 0, 0, 0xb0]),
                 max_locals: 1,
                 max_stack: 0,
 
@@ -55183,9 +55368,9 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         let value = jar
             .invoke_method_with_args(
@@ -55214,7 +55399,7 @@ mandatory = true
 
     #[test]
     fn invokedynamic_resolves_lambda_metafactory_implementation_handle() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Lambda".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -55258,9 +55443,9 @@ mandatory = true
             methods: Vec::new(),
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         assert_eq!(
             class.invoke_dynamic_target(1).unwrap(),
             Some(MethodRef {
@@ -55273,7 +55458,7 @@ mandatory = true
 
     #[test]
     fn instance_fields_round_trip_for_bounded_objects() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Fields".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -55294,7 +55479,7 @@ mandatory = true
                 name: "roundTrip".into(),
                 descriptor: "(Ljava/lang/Object;)I".into(),
                 access: 9,
-                code: Some(vec![0x2a, 0x08, 0xb5, 0, 1, 0x2a, 0xb4, 0, 1, 0xac]),
+                code: Bytecode::some(vec![0x2a, 0x08, 0xb5, 0, 1, 0x2a, 0xb4, 0, 1, 0xac]),
                 max_locals: 1,
                 max_stack: 0,
 
@@ -55303,9 +55488,9 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.invoke_method_with_args(
@@ -55410,7 +55595,7 @@ mandatory = true
 
     #[test]
     fn class_initializer_populates_jar_owned_static_fields() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Static".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -55432,7 +55617,7 @@ mandatory = true
                     name: "<clinit>".into(),
                     descriptor: "()V".into(),
                     access: 8,
-                    code: Some(vec![0x08, 0xb3, 0, 1, 0xb1]),
+                    code: Bytecode::some(vec![0x08, 0xb3, 0, 1, 0xb1]),
                     max_locals: 0,
                     max_stack: 0,
 
@@ -55443,7 +55628,7 @@ mandatory = true
                     name: "read".into(),
                     descriptor: "()I".into(),
                     access: 9,
-                    code: Some(vec![0xb2, 0, 1, 0xac]),
+                    code: Bytecode::some(vec![0xb2, 0, 1, 0xac]),
                     max_locals: 0,
                     max_stack: 0,
 
@@ -55453,9 +55638,9 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.invoke_method("demo.Static", "read", "()I", None, &mut NullHost)
@@ -55470,14 +55655,14 @@ mandatory = true
             name: name.into(),
             descriptor: "()I".into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: 0,
             max_stack: 0,
 
             annotations: Vec::new(),
             exceptions: Vec::new(),
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Arrays".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -55494,9 +55679,9 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.invoke_method("demo.Arrays", "read", "()I", None, &mut NullHost)
@@ -55519,7 +55704,7 @@ mandatory = true
             name: name.into(),
             descriptor: "()I".into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: 0,
             max_stack: 0,
 
@@ -55533,7 +55718,7 @@ mandatory = true
                 0x04, 0xbc, 0x08, 0x59, 0x03, 0x11, high, low, 0x54, 0x03, 0x33, 0xac,
             ]
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Bytes".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -55546,9 +55731,9 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([class]);
         for (name, java) in [("wide", 44), ("high", -56), ("low", 127)] {
             assert_eq!(
@@ -56112,7 +56297,7 @@ mandatory = true
 
     #[test]
     fn reflective_method_lookup_invokes_loaded_static_method() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Reflective".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -56123,7 +56308,7 @@ mandatory = true
                     name: "answer".into(),
                     descriptor: "()I".into(),
                     access: 9,
-                    code: Some(vec![0x10, 42, 0xac]),
+                    code: Bytecode::some(vec![0x10, 42, 0xac]),
                     max_locals: 0,
                     max_stack: 0,
 
@@ -56134,7 +56319,7 @@ mandatory = true
                     name: "answer".into(),
                     descriptor: "(I)I".into(),
                     access: 9,
-                    code: Some(vec![0x1a, 0xac]),
+                    code: Bytecode::some(vec![0x1a, 0xac]),
                     max_locals: 1,
                     max_stack: 0,
 
@@ -56144,9 +56329,9 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let classes = BTreeMap::from([(target.name.clone(), target)]);
         let mut host = NullHost;
         let mut runtime = Runtime {
@@ -56619,7 +56804,7 @@ mandatory = true
 
     #[test]
     fn functional_markers_execute_targets_in_the_loaded_jar() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -56629,7 +56814,7 @@ mandatory = true
                 name: "callback".into(),
                 descriptor: "(Ljava/lang/Object;)Ljava/lang/Object;".into(),
                 access: 9,
-                code: Some(vec![0x2a, 0xb0]),
+                code: Bytecode::some(vec![0x2a, 0xb0]),
                 max_locals: 1,
                 max_stack: 0,
 
@@ -56638,10 +56823,10 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
-        let caller = ClassFile {
+        });
+        let caller = ClassFile::from(ClassBody {
             name: "demo/Caller".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -56672,7 +56857,7 @@ mandatory = true
                     name: "call".into(),
                     descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;".into(),
                     access: 9,
-                    code: Some(vec![0x2a, 0x2b, 0xb9, 0, 1, 2, 0, 0xb0]),
+                    code: Bytecode::some(vec![0x2a, 0x2b, 0xb9, 0, 1, 2, 0, 0xb0]),
                     max_locals: 2,
                     max_stack: 0,
 
@@ -56683,7 +56868,7 @@ mandatory = true
                     name: "map".into(),
                     descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Optional;".into(),
                     access: 9,
-                    code: Some(vec![0x2a, 0x2b, 0xb9, 0, 7, 2, 0, 0xb0]),
+                    code: Bytecode::some(vec![0x2a, 0x2b, 0xb9, 0, 7, 2, 0, 0xb0]),
                     max_locals: 2,
                     max_stack: 0,
 
@@ -56693,9 +56878,9 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([caller, target]);
         let marker = crate::runtime::callback_marker::lambda_from_text(
             "demo/Caller#make",
@@ -56754,7 +56939,7 @@ mandatory = true
 
     #[test]
     fn dispatch_executes_supported_instance_callback_target() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -56764,7 +56949,7 @@ mandatory = true
                 name: "callback".into(),
                 descriptor: "(Ljava/lang/Object;)V".into(),
                 access: 1,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 2,
                 max_stack: 0,
 
@@ -56773,9 +56958,9 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([target]);
         let dispatch = EventDispatch {
             listener: HostInvocation {
@@ -59424,7 +59609,7 @@ mandatory = true
 
     #[test]
     fn executes_bounded_mixin_injection_at_head_before_target() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59434,7 +59619,7 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x08, 0xac]), // iconst_5; ireturn
+                code: Bytecode::some(vec![0x08, 0xac]), // iconst_5; ireturn
                 max_locals: 0,
                 max_stack: 0,
 
@@ -59443,10 +59628,10 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
-        let callback = ClassFile {
+        });
+        let callback = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59457,7 +59642,7 @@ mandatory = true
                 descriptor: "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"
                     .into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 1,
                 max_stack: 0,
 
@@ -59466,9 +59651,9 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([target, callback]);
         let plan = MixinInjectionPlan::inject_at_head(
             MethodRef {
@@ -59492,7 +59677,7 @@ mandatory = true
 
     #[test]
     fn executes_mixin_chain_callbacks_and_target_once() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59502,7 +59687,7 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x08, 0xac]),
+                code: Bytecode::some(vec![0x08, 0xac]),
                 max_locals: 0,
                 max_stack: 0,
 
@@ -59511,30 +59696,32 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
-        let callback = |name: &str| ClassFile {
-            name: format!("demo/{name}"),
-            super_name: "java/lang/Object".into(),
-            pool: vec![Cp::Empty],
-            bootstrap_methods: Vec::new(),
-            fields: Vec::new(),
-            methods: vec![Method {
-                name: "onTick".into(),
-                descriptor: "()V".into(),
-                access: 9,
-                code: Some(vec![0xb1]),
-                max_locals: 0,
-                max_stack: 0,
+        });
+        let callback = |name: &str| {
+            ClassFile::from(ClassBody {
+                name: format!("demo/{name}"),
+                super_name: "java/lang/Object".into(),
+                pool: vec![Cp::Empty],
+                bootstrap_methods: Vec::new(),
+                fields: Vec::new(),
+                methods: vec![Method {
+                    name: "onTick".into(),
+                    descriptor: "()V".into(),
+                    access: 9,
+                    code: Bytecode::some(vec![0xb1]),
+                    max_locals: 0,
+                    max_stack: 0,
+
+                    annotations: Vec::new(),
+                    exceptions: Vec::new(),
+                }],
 
                 annotations: Vec::new(),
-                exceptions: Vec::new(),
-            }],
-
-            annotations: Vec::new(),
-            raw: Vec::new(),
-            meta: ClassParsedMeta::default(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
+                meta: ClassParsedMeta::default(),
+            })
         };
         let jar = NativeJar::from_classes([target, callback("MixinA"), callback("MixinB")]);
         let target_ref = MethodRef {
@@ -59569,7 +59756,7 @@ mandatory = true
 
     #[test]
     fn executes_bounded_mixin_injection_at_return_after_target() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59579,7 +59766,7 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 0,
                 max_stack: 0,
 
@@ -59588,10 +59775,10 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
-        let callback = ClassFile {
+        });
+        let callback = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59602,7 +59789,7 @@ mandatory = true
                 descriptor: "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"
                     .into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 1,
                 max_stack: 0,
 
@@ -59611,9 +59798,9 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([target, callback]);
         let mut plan = MixinInjectionPlan::inject_at_head(
             MethodRef {
@@ -59641,7 +59828,7 @@ mandatory = true
 
     #[test]
     fn return_mixin_requires_a_returnable_for_non_void_targets() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59651,7 +59838,7 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x03, 0xac]),
+                code: Bytecode::some(vec![0x03, 0xac]),
                 max_locals: 0,
                 max_stack: 0,
 
@@ -59660,10 +59847,10 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
-        let callback = ClassFile {
+        });
+        let callback = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59673,7 +59860,7 @@ mandatory = true
                 name: "onTick".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 0,
                 max_stack: 0,
 
@@ -59682,9 +59869,9 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([target, callback]);
         let mut plan = MixinInjectionPlan::inject_at_head(
             MethodRef {
@@ -59712,7 +59899,7 @@ mandatory = true
 
     /// A non-void target returns 5; the callback's `setReturnValue` gets 3.
     fn return_override_fixture(override_result: bool) -> (NativeJar, MixinInjectionPlan) {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59722,23 +59909,23 @@ mandatory = true
                 name: "number".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x08, 0xac]), // iconst_5; ireturn
+                code: Bytecode::some(vec![0x08, 0xac]), // iconst_5; ireturn
                 max_locals: 0,
                 max_stack: 0,
                 annotations: Vec::new(),
                 exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let code = if override_result {
             // aload_0; iconst_3; invokevirtual setReturnValue(Object); return
             vec![0x2a, 0x06, 0xb6, 0x00, 0x06, 0xb1]
         } else {
             vec![0xb1]
         };
-        let callback = ClassFile {
+        let callback = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -59763,16 +59950,16 @@ mandatory = true
                     "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V"
                         .into(),
                 access: 9,
-                code: Some(code),
+                code: Bytecode::some(code),
                 max_locals: 1,
                 max_stack: 0,
                 annotations: Vec::new(),
                 exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([target, callback]);
         let mut plan = MixinInjectionPlan::inject_at_return(
             MethodRef {
@@ -59820,7 +60007,7 @@ mandatory = true
 
     #[test]
     fn return_injection_rejects_a_returnable_on_a_void_target() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59830,17 +60017,17 @@ mandatory = true
                 name: "run".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 0,
                 max_stack: 0,
                 annotations: Vec::new(),
                 exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
-        let callback = ClassFile {
+        });
+        let callback = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59852,16 +60039,16 @@ mandatory = true
                     "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V"
                         .into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 1,
                 max_stack: 0,
                 annotations: Vec::new(),
                 exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([target, callback]);
         let plan = MixinInjectionPlan::inject_at_return(
             MethodRef {
@@ -59959,7 +60146,7 @@ mandatory = true
 
     #[test]
     fn executes_bounded_single_hook_mixin_overwrite_replacement() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59969,7 +60156,7 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x08, 0xac]), // iconst_5; ireturn
+                code: Bytecode::some(vec![0x08, 0xac]), // iconst_5; ireturn
                 max_locals: 0,
                 max_stack: 0,
 
@@ -59978,10 +60165,10 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
-        let replacement = ClassFile {
+        });
+        let replacement = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -59991,7 +60178,7 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x10, 9, 0xac]), // bipush 9; ireturn
+                code: Bytecode::some(vec![0x10, 9, 0xac]), // bipush 9; ireturn
                 max_locals: 0,
                 max_stack: 0,
 
@@ -60000,9 +60187,9 @@ mandatory = true
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([target, replacement]);
         let mut plan = MixinInjectionPlan::inject_at_head(
             MethodRef {
@@ -60278,7 +60465,7 @@ mandatory = true
             name: name.into(),
             descriptor: descriptor.into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: 2,
             max_stack: 0,
             annotations,
@@ -60288,7 +60475,7 @@ mandatory = true
 
     fn target_class() -> ClassFile {
         let body = vec![0xb8, 0x00, 0x06, 0xb1]; // invokestatic demo/Probe.target; return
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: marker_pool("target"),
@@ -60299,9 +60486,9 @@ mandatory = true
                 test_method("run", "(I)V", body, Vec::new()),
             ],
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        }
+        })
     }
 
     /// A mixin whose callback calls `demo/Probe.<probe>()V`, which the test
@@ -60314,7 +60501,7 @@ mandatory = true
         callback: &str,
         probe: &str,
     ) -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: class.into(),
             super_name: "java/lang/Object".into(),
             pool: marker_pool(probe),
@@ -60331,9 +60518,9 @@ mandatory = true
                 order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        }
+        })
     }
 
     #[derive(Default)]
@@ -60393,10 +60580,12 @@ mandatory = true
         let mut jar = NativeJar::from_classes(classes);
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"id":"demo","version":"1","mixins":["demo.mixins.json"]}"#.to_vec(),
+            br#"{"id":"demo","version":"1","mixins":["demo.mixins.json"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes
-            .insert("demo.mixins.json".into(), config.as_bytes().to_vec());
+            .insert("demo.mixins.json".into(), config.as_bytes().to_vec().into());
         jar
     }
 
@@ -60591,7 +60780,7 @@ mandatory = true
         ]);
         jar.resource_bytes.insert(
             "demo.mixins.json".into(),
-            br#"{"mixins":["demo.ZuluMixin","demo.BravoMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.ZuluMixin","demo.BravoMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("demo.mixins.json".into(), "jar-resource/demo".into());
@@ -60624,11 +60813,13 @@ mandatory = true
         // class with no annotation priority must sort before the default 1000.
         jar.resource_bytes.insert(
             "a.mixins.json".into(),
-            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes.insert(
             "b.mixins.json".into(),
-            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("a.mixins.json".into(), "jar-resource/a".into());
@@ -60649,11 +60840,13 @@ mandatory = true
         let mut jar = NativeJar::from_classes([target_class(), zulu, bravo]);
         jar.resource_bytes.insert(
             "a.mixins.json".into(),
-            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes.insert(
             "b.mixins.json".into(),
-            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("a.mixins.json".into(), "jar-resource/a".into());
@@ -60671,15 +60864,15 @@ mandatory = true
         ]);
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"mixins":[{"config":"client.json","environment":"client"},{"config":"common.json"}]}"#.to_vec(),
+            br#"{"mixins":[{"config":"client.json","environment":"client"},{"config":"common.json"}]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "client.json".into(),
-            br#"{"priority":1,"mixins":["demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"priority":1,"mixins":["demo.ZuluMixin"]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "common.json".into(),
-            br#"{"mixins":["demo.BravoMixin","demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.BravoMixin","demo.ZuluMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("fabric.mod.json".into(), "fabric".into());
@@ -60731,7 +60924,7 @@ mandatory = true
 
     #[test]
     fn discovered_mixins_reject_non_void_callbacks() {
-        let mixin = ClassFile {
+        let mixin = ClassFile::from(ClassBody {
             name: "demo/ReturningMixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -60748,9 +60941,9 @@ mandatory = true
                 order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([target_class(), mixin]);
         let error = jar
             .execute_discovered_mixins(
@@ -60855,7 +61048,7 @@ mandatory = true
 
     /// A static callback that calls `CallbackInfo.cancel()`, injected at HEAD.
     fn cancel_head_mixin() -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/ZCancelMixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -60884,9 +61077,9 @@ mandatory = true
                 order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        }
+        })
     }
 
     #[test]
@@ -60990,7 +61183,7 @@ mandatory = true
 
     #[test]
     fn discovered_mixins_reject_a_head_callback_that_takes_a_returnable() {
-        let mixin = ClassFile {
+        let mixin = ClassFile::from(ClassBody {
             name: "demo/HeadReturnableMixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -61007,9 +61200,9 @@ mandatory = true
                 order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        };
+        });
         let jar = NativeJar::from_classes([target_class(), mixin]);
         let error = run_discovered(&jar, "run", &mut MarkerHost::default()).unwrap_err();
         assert!(
@@ -61052,7 +61245,7 @@ mandatory = true
     /// A target whose whole body is `return demo/Probe.value();`, so a
     /// cancelled invoke's replacement value is the woven method's result.
     fn invoke_target_class() -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: probe_pool("value", "()I"),
@@ -61065,9 +61258,9 @@ mandatory = true
                 Vec::new(),
             )],
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        }
+        })
     }
 
     /// Constant pool naming one `demo/Probe#name` call.
@@ -61088,7 +61281,7 @@ mandatory = true
 
     /// A static callback that calls `CallbackInfo.cancel()`.
     fn cancel_invoke_mixin() -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/InvokeMixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -61113,9 +61306,9 @@ mandatory = true
                 Vec::new(),
             )],
             annotations: Vec::new(),
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        }
+        })
     }
 
     fn invoke_plan(invoke_target: MethodRef, cancellable: bool) -> MixinInjectionPlan {
@@ -61362,7 +61555,7 @@ mandatory = true
     }
 
     fn invoke_mixin(class: &str, target: Option<&str>) -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: class.into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -61379,9 +61572,9 @@ mandatory = true
                 order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
-        }
+        })
     }
 
     #[test]
@@ -62193,7 +62386,7 @@ mandatory = true
         let mut classes = BTreeMap::new();
         classes.insert(
             "java/lang/Object".to_owned(),
-            ClassFile {
+            ClassFile::from(ClassBody {
                 name: "java/lang/Object".into(),
                 super_name: String::new(),
                 pool: Vec::new(),
@@ -62201,13 +62394,13 @@ mandatory = true
                 methods: Vec::new(),
                 fields: Vec::new(),
                 annotations: Vec::new(),
-                raw: Vec::new(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
                 meta: ClassParsedMeta::default(),
-            },
+            }),
         );
         classes.insert(
             "demo/Leaf".to_owned(),
-            ClassFile {
+            ClassFile::from(ClassBody {
                 name: "demo/Leaf".into(),
                 super_name: "java/lang/Object".into(),
                 pool: Vec::new(),
@@ -62215,9 +62408,9 @@ mandatory = true
                 methods: Vec::new(),
                 fields: Vec::new(),
                 annotations: Vec::new(),
-                raw: Vec::new(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
                 meta: ClassParsedMeta::default(),
-            },
+            }),
         );
         let linked = LinkedClassTable::default();
         assert!(!exception_is_subtype(

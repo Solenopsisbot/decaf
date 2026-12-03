@@ -978,7 +978,10 @@ mod tests {
             r#"{{"schemaVersion":1,"id":"{id}","version":"{version}","provides":[{aliases}]}}"#
         );
         NativeJar {
-            resource_bytes: BTreeMap::from([(String::from("fabric.mod.json"), json.into_bytes())]),
+            resource_bytes: BTreeMap::from([(
+                String::from("fabric.mod.json"),
+                json.into_bytes().into(),
+            )]),
             ..NativeJar::default()
         }
     }

@@ -686,7 +686,7 @@ impl<H: Host> Runtime<'_, H> {
                 file.methods
                     .iter()
                     .filter(|method| !method.is_static() && method.access & 0x0002 == 0)
-                    .map(|method| method.name.clone()),
+                    .map(|method| method.name.to_string()),
             );
             if file.super_name.is_empty() {
                 return None;
