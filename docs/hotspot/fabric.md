@@ -1,6 +1,6 @@
 # Fabric on HotSpot
 
-All 40/40 corpus jars produce the interpreter's ordered registration sequence on the H1/H3 base. Runes contributes 17 registrations, Architectury contributes one and the other 38 jars register nothing on either runtime. Verdicts agree for 21/40 jars and counted-call histograms for 14/40. 14 jars agree on all three measures.
+Ordered registrations match the interpreter for 40/40 corpus jars on the merged H1 and H3 follow-up runtime at `59adfeb24`. Runes contributes 17 registrations, Architectury contributes one and the other 38 jars register nothing on either runtime. Verdicts agree for 21/40 jars and counted-call histograms for 14/40. All three measures agree for 14/40.
 
 ## Loader contract
 
@@ -31,9 +31,9 @@ The H8 facts snapshot records loader counts before serializing, distinguishes th
 
 ## Per-jar comparison
 
-Each row summarizes three fresh processes per runtime on x86-64 agentbox standard-4 with Temurin 25.0.5+8 and the shared H3 Fabric surface. S runs `main,server`, C runs `main,client`. The client role applies to a client-only root or a root declaring client without main. Each root runs with its declared libraries. The three repetitions agreed on verdict, registration sequence and call multiplicities.
+Each row summarizes three fresh processes per runtime on x86-64 agentbox standard-4 with Temurin 25.0.5+8 and the shared H3 Fabric surface. S runs `main,server`, C runs `main,client`. The client role applies to a client-only root or a root declaring client without main. Each root runs with its declared libraries. All 120 HotSpot processes exited with status zero. The three repetitions agreed on verdict, registration sequence and call multiplicities.
 
-I/H gives interpreter and HotSpot values. Registration comparison uses ordered `(registry, id, typed)` triples. Calls include unknown host calls and bridge refusals. Excess sites count distinct keys whose multiplicity is greater on each runtime. An equals sign means full histogram equality. Nested identifies planned non-host nested entrypoints. An execute or discovery error with no verdict is a refusal. Six interpreter execute errors omit registration rows in the stock JSON. A reporting-only probe captured the host registrations on that path and its remaining fields matched the stock probe.
+I/H gives interpreter and HotSpot values. Registration comparison checks the registry, id, presence of a declaration and its exact type in order. Runes includes `custom:data_component`, block and item declarations. Architectury has one `custom:attachment`. Calls include unknown host calls and bridge refusals. Excess sites count distinct keys whose multiplicity is greater on each runtime. An equals sign means full histogram equality. Nested identifies planned non-host nested entrypoints. An execute or discovery error with no verdict is a refusal. Six interpreter execute errors omit registration rows in the stock JSON. A reporting-only probe captured the host registrations on that path and the exact declaration types for Runes and Architectury. The remaining fields matched the stock probe.
 
 | Jar (without .jar) | Side | Interpreter | HotSpot | Registrations I/H | Calls I/H | Excess sites I/H | Nested | Difference or refusal |
 |---|:---:|---|---|---:|---:|---:|:---:|---|
@@ -58,7 +58,7 @@ I/H gives interpreter and HotSpot values. Registration comparison uses ordered `
 | `combat-hitbox-1.0.11` | S | ran-hollow | refused | 0/0 | 1/0 | 1/0 | — | Requires cloth-config |
 | `e4mc-fabric-6.2.3-modern` | S | ran-hollow | refused | 0/0 | 13/1 | 2/1 | — | H2 FileSystem result |
 | `entity_model_features-3.3.15-26.3-fabric` | C | ran-hollow | refused | 0/0 | 27/0 | 18/0 | — | Requires entity_texture_features |
-| `entityculling-fabric-1.12.2-mc26.3` | C | ran-hollow | ran-partial | 0/0 | 5/0 | 2/0 | yes | H4 WorldVersion and client host context |
+| `entityculling-fabric-1.12.2-mc26.3` | C | ran-hollow | ran-partial | 0/0 | 5/0 | 2/0 | yes | H7 debug-screen accessor and H4 WorldVersion |
 | `fancymenu_fabric_3.11.0_MC_26.3` | S | ran-hollow | refused | 0/0 | 6/0 | 5/0 | — | Requires konkrete and melody |
 | `iris-fabric-1.11.7+mc26.3` | C | refused | refused | 0/0 | 0/0 | = | — | Requires sodium. Interpreter found no entrypoint |
 | `jei-26.3-fabric-31.14.0.72` | S | refused | ran-partial | 0/0 | 1/1 | 1/1 | yes | Nested ConfigFabric completes. H2 FileSystem result |
@@ -91,7 +91,7 @@ Jade's declared class tweaker widens `GameRules.registerInteger`. The shared H3 
 
 ## Reproduction
 
-The read-only `mixin-routing-corpus/fabric/` jars match all 40 SHA-256 digests in agentbox storage's `decaf-hotspot-spike/corpus.tgz`. Extract that archive and `decaf-hotspot-spike/libs.tgz` into `scratch/`. Extract `decaf-hotspot-shims/57c40b4f3/fabric.tgz` into `scratch/h3-fabric/`. The real game library `com.mojang:logging:1.7.12` must also be on the classpath.
+The read-only `mixin-routing-corpus/fabric/` jars match all 40 SHA-256 digests in agentbox storage's `decaf-hotspot-spike/corpus.tgz`. Extract that archive and `decaf-hotspot-spike/libs.tgz` into `scratch/`. Extract `decaf-hotspot-shims/70d9b323f/fabric.tgz` into `scratch/h3-fabric/`. The real game library `com.mojang:logging:1.7.12` must also be on the classpath.
 
 ```bash
 export PATH=/opt/jdk25/bin:/root/.cargo/bin:$PATH JAVA_HOME=/opt/jdk25
@@ -120,10 +120,14 @@ unshare -rn env -u RUST_MIN_STACK -u RUSTC_WRAPPER cargo test --locked --offline
 
 ### Native stack
 
-Release Runes passed **3/3 at `-Xss1m` and 3/3 at `-Xss512k`** with the shared H3 surface and H1 VM. Every run completed three entrypoints and reproduced all 17 interpreter registrations. The flags above were retained, with the stack option added to `DECAF_JVM_OPTS`. Earlier focused and spike-corpus runs also passed 3/3 at each size, including H1's full lowmem profile at 512 KiB. Diagnostic logging confirmed 1,024 KiB and 512 KiB on the attached launcher thread. The previous 1 MiB segfault was specific to the unoptimized build. H1 supplies the debug `-Xss4m` guard.
+Release Runes passed **3/3 at `-Xss1m` and 3/3 at `-Xss512k`** with the shared H3 surface and H1 VM. Every run completed three entrypoints and reproduced all 17 interpreter registrations. H3's follow-up starts the VM on a Rust worker with a 32 MiB native stack. These results exercise the Java stack options on that runtime. The H1 base before this worker change separately passed 3/3 at each size with the full H3 surface. Earlier focused and spike-corpus tests also passed at both sizes and with the full lowmem profile. Diagnostic repeats on the original launcher confirmed 1,024 KiB and 512 KiB on the attached launcher thread. The observed 1 MiB segfault occurred only in the unoptimized build. H1 supplies the debug `-Xss4m` guard.
 
 ## Integration and validation
 
-The shared launcher dispatches once to `src/loader/`. H1 supplies VM creation, attach/detach and bounded shutdown. The Java driver shares the mod class loader and exception formatter. The common transformer exposes its per-class and per-instruction hooks to the Fabric loader. The separate spike compatibility change lives in `tools/shimgen/SpikeShimGen.java` and `java/decaf/rt/MutableContainerShim.java`, with legacy field routing in `ModClassLoader.java`. H3's production generator lives under `tools/shimgen/`. The build script compiles the runtime subpackages and both generator entrypoints.
+Inside `crates/decaf-hotspot/`, `src/main.rs` dispatches once through `src/loader/mod.rs` to `src/loader/run.rs`. H1 supplies VM creation, attach/detach and bounded shutdown. `java/decaf/rt/Driver.java` shares the class loader and exception formatter. `java/decaf/rt/ModClassLoader.java` exposes its per-class and per-instruction hooks to the Fabric subclass. `src/bin/parity.rs` provides the H8 facts reporter and `Cargo.toml` declares the launcher binary explicitly. The separate spike compatibility change lives in `tools/shimgen/SpikeShimGen.java` and `java/decaf/rt/MutableContainerShim.java`, with legacy field routing in `ModClassLoader.java`. H3's production generator lives under `tools/shimgen/`. `scripts/build.sh` compiles the runtime subpackages and both generator entrypoints.
 
-Shared interpreter changes expose selected-archive bytes, host seeding without rediscovery, the selected bootstrap pass, dependency ids, vanilla hierarchy enumeration, tri-state load decisions and H8 facts. The corresponding files are `nested_jars.rs`, `lib.rs`, `bootstrap_mixins.rs`, `dependencies.rs`, `interface_mixins.rs`, `mixin_class_loading.rs` and `verdict.rs`, mirrored under `mod/src/runtime/`.
+Shared interpreter changes expose selected-archive bytes, host seeding without rediscovery, the selected bootstrap pass, dependency ids, vanilla hierarchy enumeration, tri-state load decisions and H8 facts. The corresponding files are `nested_jars.rs`, `lib.rs`, `bootstrap_mixins.rs`, `dependencies.rs`, `interface_mixins.rs`, `mixin_class_loading.rs` and `verdict.rs`, mirrored under `mod/src/runtime/` with `lib.rs` named `mod.rs` there. `crates/horizon-native-java/tests/fixture_interface_mixins.rs` checks the load lists against the interpreter's existing game hierarchy and plugin oracle. `tests/fabric_entrypoints.rs` and `tests/fabric_runes.rs` in the HotSpot crate exercise the JVM end to end.
+
+All 10 HotSpot checks passed with the external Runes fixture enabled, including its 17 ordered registrations, declaration types and four bootstrap load counts. A default test invocation reports the reason for ignoring that fixture. The generated pack test covers entrypoint caching, parent-first libraries, H6 stage refusals, cross-jar mixins, H8 load counts and archive cleanup. The native mixin fixture also passed its known game-subclass and uncertain-load cases.
+
+The interpreter library passed 764 tests with 6 ignored. Its CLI passed 11. All 424 integration binaries finished under `--no-fail-fast`, with 1,400 passed, zero failed and 12 ignored. Workspace and HotSpot formatting, mod formatting, both Clippy gates, vendor consistency and the fast interpreter/JVM build passed. The H3 Java/JNI shim fixture passed against the real interpreter. Python discovery ran 357 tests with four skipped. The dedicated real-mod suites ran 27 with one skipped.
