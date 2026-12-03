@@ -377,12 +377,12 @@ fn observed_holder(host: &StdHost, registry: &Value, id: &str) -> Option<Value> 
     ))
 }
 
-fn id_argument(registry: &str, value: &Value) -> Option<String> {
+fn id_argument<'v>(registry: &str, value: &'v Value) -> Option<std::borrow::Cow<'v, str>> {
     if let Some(id) = host_ids::identifier_key(value) {
-        return Some(id.to_owned());
+        return Some(std::borrow::Cow::Borrowed(id));
     }
     let (key_registry, id) = host_ids::resource_key_parts(value)?;
-    (key_registry == registry).then_some(id)
+    (key_registry == registry).then_some(std::borrow::Cow::Owned(id))
 }
 
 fn vanilla_value(registry: &str, id: &str) -> Option<Value> {
@@ -426,15 +426,15 @@ fn registry_call(
     receiver: &Value,
     args: &[Value],
 ) -> Option<Result<Value, NativeError>> {
-    let registry = crate::runtime::host_registry::registry_id(receiver)?.to_owned();
+    let registry = crate::runtime::host_registry::registry_id(receiver)?;
     match (r.name.as_str(), r.descriptor.as_str()) {
         ("get", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
         | ("get", "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;") => {
-            let Some(id) = args.first().and_then(|value| id_argument(&registry, value)) else {
+            let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
             let reference = observed_holder(host, receiver, &id).or_else(|| {
-                vanilla_value(&registry, &id).map(|value| vanilla(&registry, &id, value))
+                vanilla_value(registry, &id).map(|value| vanilla(registry, &id, value))
             });
             Some(reference.map_or_else(
                 || host.unknown_host_call(r),
@@ -443,13 +443,13 @@ fn registry_call(
         }
         ("getOptional", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
         | ("getOptional", "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;") => {
-            let Some(id) = args.first().and_then(|value| id_argument(&registry, value)) else {
+            let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
             let value = host
-                .observed_registry_entry(&registry, &id)
+                .observed_registry_entry(registry, &id)
                 .map(|entry| entry.value.clone())
-                .or_else(|| vanilla_value(&registry, &id));
+                .or_else(|| vanilla_value(registry, &id));
             Some(value.map_or_else(
                 || host.unknown_host_call(r),
                 |value| Ok(crate::runtime::host_optional::optional_wrap(value)),
@@ -466,7 +466,7 @@ fn registry_call(
                 .find(|entry| entry.registry == registry && entry.value == *value)
             {
                 return Some(Ok(holder(
-                    host_ids::registry_key_of(&registry),
+                    host_ids::registry_key_of(registry),
                     host_ids::identifier_of_text(&entry.id),
                     entry.value.clone(),
                     true,
@@ -478,14 +478,14 @@ fn registry_call(
         ("getValue", "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;")
         | ("getValue", "(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/Object;")
         | ("getValueOrThrow", "(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/Object;") => {
-            let Some(id) = args.first().and_then(|value| id_argument(&registry, value)) else {
+            let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
-            if let Some(entry) = host.observed_registry_entry(&registry, &id) {
+            if let Some(entry) = host.observed_registry_entry(registry, &id) {
                 return Some(Ok(entry.value.clone()));
             }
-            if matches!(registry.as_str(), "minecraft:block" | "minecraft:item") {
-                if let Some(value) = vanilla_value(&registry, &id) {
+            if matches!(registry, "minecraft:block" | "minecraft:item") {
+                if let Some(value) = vanilla_value(registry, &id) {
                     return Some(Ok(value));
                 }
                 return Some(host.unknown_host_call(r));
@@ -501,10 +501,10 @@ fn registry_call(
             let Some(value) = args.first() else {
                 return Some(host.unknown_host_call(r));
             };
-            if let Some(id) = vanilla_value_id(&registry, value) {
+            if let Some(id) = vanilla_value_id(registry, value) {
                 return Some(Ok(crate::runtime::host_optional::optional_wrap(
                     host_ids::resource_key(
-                        &host_ids::registry_key_of(&registry),
+                        &host_ids::registry_key_of(registry),
                         &host_ids::identifier_of_text(id),
                         Some(id.to_owned()),
                     ),
@@ -520,7 +520,7 @@ fn registry_call(
             };
             Some(Ok(crate::runtime::host_optional::optional_wrap(
                 host_ids::resource_key(
-                    &host_ids::registry_key_of(&registry),
+                    &host_ids::registry_key_of(registry),
                     &host_ids::identifier_of_text(&entry.id),
                     Some(entry.id.clone()),
                 ),
@@ -530,7 +530,7 @@ fn registry_call(
             let Some(value) = args.first() else {
                 return Some(host.unknown_host_call(r));
             };
-            if let Some(id) = vanilla_value_id(&registry, value) {
+            if let Some(id) = vanilla_value_id(registry, value) {
                 return Some(Ok(host_ids::identifier_of_text(id)));
             }
             if registry == "minecraft:block_entity_type"
@@ -551,20 +551,22 @@ fn registry_call(
         }
         ("containsKey", "(Lnet/minecraft/resources/Identifier;)Z")
         | ("containsKey", "(Lnet/minecraft/resources/ResourceKey;)Z") => {
-            let Some(id) = args.first().and_then(|value| id_argument(&registry, value)) else {
+            let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
-            if host.observed_registry_entry(&registry, &id).is_some() {
+            if host.observed_registry_entry(registry, &id).is_some() {
                 return Some(Ok(Value::Int(1)));
             }
-            if matches!(registry.as_str(), "minecraft:block" | "minecraft:item") {
-                if vanilla_value(&registry, &id).is_some() {
+            if matches!(registry, "minecraft:block" | "minecraft:item") {
+                if vanilla_value(registry, &id).is_some() {
                     return Some(Ok(Value::Int(1)));
                 }
                 return Some(host.unknown_host_call(r));
             }
+            // `handle(id).is_some()` without building the handle (#696's rule: an
+            // entity type outside the vanilla table is counted, never answered false).
             if registry == "minecraft:entity_type" {
-                if crate::runtime::vanilla_entity_types::handle(&id).is_some() {
+                if crate::runtime::vanilla_entity_types::ENTITY_TYPES.contains(&id.as_ref()) {
                     return Some(Ok(Value::Int(1)));
                 }
                 return Some(host.unknown_host_call(r));

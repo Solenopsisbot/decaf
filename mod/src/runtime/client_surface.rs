@@ -2073,28 +2073,24 @@ impl StdHost {
                 _ => return None,
             });
         }
-        let text = crate::runtime::game_object::text(receiver)?.clone();
-        if (text == format!("enum/{INPUT_TYPE}/KEYBOARD")
-            || text == format!("enum/{INPUT_TYPE}/MOUSE"))
-            && matches!(r.name.as_str(), "name" | "toString")
-            && r.descriptor == "()Ljava/lang/String;"
-        {
-            return Some(Ok(Value::Ref(Some(
-                if text.ends_with("/MOUSE") {
-                    "MOUSE"
-                } else {
-                    "KEYBOARD"
-                }
-                .into(),
-            ))));
-        }
-        if (text == format!("enum/{INPUT_TYPE}/KEYBOARD")
-            || text == format!("enum/{INPUT_TYPE}/MOUSE"))
-            && r.name == "getOrCreate"
-            && r.descriptor == "(I)Lcom/mojang/blaze3d/platform/InputConstants$Key;"
-        {
-            let code = int_arg(args, 0)?;
-            return Some(Ok(marker(input_key_marker(text.ends_with("/MOUSE"), code))));
+        let text = crate::runtime::game_object::text(receiver)?;
+        let enum_parts = text
+            .strip_prefix("enum/")
+            .and_then(|key| key.rsplit_once('/'));
+        if let Some((INPUT_TYPE, input @ ("KEYBOARD" | "MOUSE"))) = enum_parts {
+            if matches!(r.name.as_str(), "name" | "toString")
+                && r.descriptor == "()Ljava/lang/String;"
+            {
+                return Some(Ok(Value::Ref(Some(input.to_owned()))));
+            }
+            if r.name == "getOrCreate"
+                && r.descriptor == "(I)Lcom/mojang/blaze3d/platform/InputConstants$Key;"
+            {
+                return Some(Ok(marker(input_key_marker(
+                    input == "MOUSE",
+                    int_arg(args, 0)?,
+                ))));
+            }
         }
         // Every `client/…` and `key-category/…` object is a handle now (#156 P16d), so a `String`
         // spelling one is just that `String`: its own members answer, never the object's (#232's
@@ -2105,17 +2101,17 @@ impl StdHost {
             return None;
         }
         let refuse = || Err(NativeError::UnknownHostCall(r.clone()));
-        if let Some(value) = crate::runtime::client_frame::block_pos_call(&text, r) {
+        if let Some(value) = crate::runtime::client_frame::block_pos_call(text, r) {
             return Some(Ok(value));
         }
-        if let Some(value) = crate::runtime::client_frame::hit_call(&text, r) {
+        if let Some(value) = crate::runtime::client_frame::hit_call(text, r) {
             return Some(Ok(value));
         }
         // Constructors record their arguments against the new object.
         if r.name == "<init>" {
             if r.owner == KEY_MAPPING {
                 if let Some(init) = key_init(&r.descriptor, args, &self.client.categories) {
-                    self.client.key_inits.insert(text, init);
+                    self.client.key_inits.insert(text.clone(), init);
                 }
                 return Some(Ok(Value::Void));
             }
@@ -2123,7 +2119,7 @@ impl StdHost {
                 let (namespace, path) = identifier_parts(args.first()?);
                 self.client
                     .categories
-                    .insert(text, format!("{namespace}:{path}"));
+                    .insert(text.clone(), format!("{namespace}:{path}"));
                 return Some(Ok(Value::Void));
             }
             // `new ItemStack(Items.CHEST)` in a firing: a stack of the frame.
@@ -2131,7 +2127,7 @@ impl StdHost {
                 && let Some(frame) = self.client.frame.clone()
             {
                 return Some(
-                    self.client_make_stack(&frame, &text, args)
+                    self.client_make_stack(&frame, text, args)
                         .map(|()| Value::Void)
                         .ok_or_else(|| NativeError::UnknownHostCall(r.clone())),
                 );
@@ -2155,8 +2151,8 @@ impl StdHost {
         }
         // A stack the frame built answers as its slot marker does.
         if !text.starts_with("client/")
+            && let Some(slot) = self.client.made_aliases.get(text)
             && let Some(frame) = self.client.frame.clone()
-            && let Some(slot) = self.client.made_aliases.get(&text).cloned()
         {
             let object = match slot {
                 StackSlot::Made(n) => format!("{}made/{n}", items::STACK),
@@ -2166,7 +2162,11 @@ impl StdHost {
             return Some(answer.map_or_else(refuse, Ok));
         }
         // `GameType` predicates on the enum constant `getPlayerMode` hands out.
-        if let Some(mode) = text.strip_prefix(&format!("enum/{GAME_TYPE}/")) {
+        if let Some(mode) = text
+            .strip_prefix("enum/")
+            .and_then(|key| key.strip_prefix(GAME_TYPE))
+            .and_then(|key| key.strip_prefix('/'))
+        {
             let answer = match (r.name.as_str(), r.descriptor.as_str()) {
                 ("isSurvival", "()Z") => matches!(mode, "SURVIVAL" | "ADVENTURE"),
                 ("isCreative", "()Z") => mode == "CREATIVE",
@@ -2175,12 +2175,12 @@ impl StdHost {
             };
             return Some(Ok(flag(answer)));
         }
-        if self.client.key_inits.contains_key(&text)
+        if self.client.key_inits.contains_key(text)
             && crate::runtime::jar_object::object_class(receiver) == Some(KEY_MAPPING)
         {
-            return self.key_mapping_call(&text, r, args);
+            return self.key_mapping_call(text, r, args);
         }
-        if self.client.categories.contains_key(&text)
+        if self.client.categories.contains_key(text)
             && matches!(r.name.as_str(), "equals" | "hashCode")
         {
             return Some(self.unknown_host_call(r));
@@ -2224,10 +2224,10 @@ impl StdHost {
                 None => Err(self.refuse_client_call(r)),
             });
         }
-        if let Some(answer) = crate::runtime::level_sound::client_frame_call(self, &text, &frame, r, args) {
+        if let Some(answer) = crate::runtime::level_sound::client_frame_call(self, text, &frame, r, args) {
             return Some(answer);
         }
-        let answer = self.client_answer(&text, &frame, r, args);
+        let answer = self.client_answer(text, &frame, r, args);
         Some(match answer {
             Some(value) => Ok(value),
             None => Err(self.refuse_client_call(r)),
@@ -3502,11 +3502,11 @@ impl NativeJar {
         host: &mut StdHost,
         budget: &ExecutionBudget,
     ) -> Result<(), NativeError> {
-        let marks = host.call_log_marks();
+        let marks = host.call_log_mark();
         host.client.poses.clear();
         let args = vec![marker(GRAPHICS), marker(DELTA)];
         let result = self.invoke_listener_callback(&layer.callback, args, host, budget);
-        host.truncate_call_log(marks);
+        host.rewind_call_log(marks);
         result.map(|_| ())
     }
 
@@ -3539,9 +3539,9 @@ impl NativeJar {
                 "Minecraft.execute: the task is not a jar callback".into(),
             ));
         };
-        let marks = host.call_log_marks();
+        let marks = host.call_log_mark();
         let result = self.invoke_listener_callback(&callback, Vec::new(), host, budget);
-        host.truncate_call_log(marks);
+        host.rewind_call_log(marks);
         result.map(|_| ())
     }
 }

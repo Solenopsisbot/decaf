@@ -156,6 +156,7 @@ pub struct CallLogMark {
     calls: usize,
     invocations: usize,
     posted_events: usize,
+    last_method: Option<usize>,
 }
 
 impl StdHost {
@@ -170,6 +171,7 @@ impl StdHost {
             calls: self.calls.len(),
             invocations: self.invocations.len(),
             posted_events: self.posted_events.len(),
+            last_method: self.call_context.as_ref().and_then(|context| context.last),
         }
     }
 
@@ -177,6 +179,11 @@ impl StdHost {
     /// callbacks every tick; their calls are not registrations, and keeping
     /// them would grow the log (and the heap's roots) without bound.
     pub fn rewind_call_log(&mut self, mark: CallLogMark) {
+        if mark.calls <= self.calls.len()
+            && let Some(context) = &mut self.call_context
+        {
+            context.last = mark.last_method.filter(|_| mark.calls != 0);
+        }
         self.calls.truncate(mark.calls);
         self.invocations.truncate(mark.invocations);
         self.posted_events.truncate(mark.posted_events);
@@ -417,7 +424,7 @@ impl StdHost {
         // what any call left with the host lives in a table listed here (or
         // keyed by its object, `keyed_texts`). Rooting the whole log kept
         // every object a jar ever made alive (#197).
-        for invocation in self.invocations.iter() {
+        for invocation in self.invocations.run_values() {
             if !crate::runtime::events::read_back_call(&invocation.method) {
                 continue;
             }
@@ -448,7 +455,7 @@ impl StdHost {
             values.iter().for_each(|item| value(item, out));
         }
         self.posted_events
-            .iter()
+            .run_values()
             .for_each(|event| value(event, out));
         for registration in &self.payload_registrations {
             value(&registration.mod_id, out);
@@ -2847,11 +2854,11 @@ mod tests {
     #[test]
     fn a_rewound_call_log_drops_only_what_came_after_the_mark() {
         let mut host = StdHost::new();
-        host.posted_events.push(Value::Int(1));
+        host.posted_events.record_value(&Value::Int(1));
         let mark = host.call_log_mark();
-        host.posted_events.push(Value::Int(2));
+        host.posted_events.record_value(&Value::Int(2));
         host.rewind_call_log(mark);
-        assert_eq!(host.posted_events, [Value::Int(1)]);
+        assert_eq!(host.posted_events(), [Value::Int(1)]);
     }
 
     /// One live object between every two dead ones, whether or not the dead
@@ -3449,6 +3456,7 @@ mod tests {
             "component_defaults_declared",
             // Active depth of ephemeral call-log scopes (`rewind_call_log` at exit).
             "suppress_call_log_depth",
+            "call_context",
         ];
         let debug = format!("{:#?}", StdHost::new());
         let fields: BTreeSet<&str> = debug
