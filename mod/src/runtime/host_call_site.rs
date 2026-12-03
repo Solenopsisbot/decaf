@@ -119,6 +119,31 @@ impl<H: Host> Runtime<'_, H> {
 }
 
 impl StdHost {
+    /// Invoke a linked instance call from an embedded JVM. These concrete
+    /// registry, Forge bus and list models own their exact receiver shapes
+    /// without an active game, menu, placement or render context. Everything
+    /// else retains the regular host dispatch order.
+    pub fn invoke_linked_instance(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        if self.game_event.is_none()
+            && self.client.frame.is_none()
+            && self.menu_states.is_empty()
+            && self.placement_contexts.is_empty()
+            && self.render_objects.is_empty()
+            && let Some(answer) = self.common_instance_answer(r, receiver, args)
+        {
+            // The models above only read registry/list rows or append to the
+            // separate posted-events log, so none consumes this call ordinal.
+            self.record(r, Some(receiver), args);
+            return answer;
+        }
+        self.invoke_instance(r, receiver, args)
+    }
+
     /// Only a concrete list with its own storage can answer from this row.
     /// Views, detached sublists and invalidated collections keep their dispatch.
     fn plain_list_size(&self, list: &HostRef) -> Option<i32> {

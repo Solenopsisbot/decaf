@@ -14,8 +14,23 @@ pub(super) fn facts_json(
     bootstrap: Option<Value>,
     start: Instant,
 ) -> Value {
-    let registrations = verdict::registration_facts(&state.host);
-    let events = verdict::event_facts(&state.host, jar, server);
+    let counted: std::collections::BTreeMap<_, _> = state.unknown_calls().into_iter().collect();
+    let outside = super::bridge::outside_context_refusals();
+    let n = state.unknown_count() + state.refusals.len() + outside;
+    let label = verdict::verdict(ran, failures.len(), n);
+    let reason = if !failures.is_empty() {
+        Some(failures.join("\n"))
+    } else if ran == 0 {
+        Some("no entrypoint".into())
+    } else if n > 0 {
+        Some(format!("{n} counted calls"))
+    } else {
+        None
+    };
+    // The route-table bridge keeps the host in its backend.
+    let host = &state.backend.host;
+    let registrations = verdict::registration_facts(host);
+    let events = verdict::event_facts(host, jar, server);
     // The Fabric loader reports the interpreted bootstrap as its own phase. A
     // throwing bootstrap callback prevents entrypoints, which then never ran.
     let mut phases = Vec::new();

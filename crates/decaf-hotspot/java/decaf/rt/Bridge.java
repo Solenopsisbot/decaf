@@ -1,27 +1,61 @@
 package decaf.rt;
 
-import java.util.IdentityHashMap;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
-/**
- * The one door between shim classes and Decaf's Rust host.
- *
- * <p>Every generated shim method body boxes its arguments through {@link #arg}, calls
- * {@link #call} (a {@code native} bound with RegisterNatives to the Rust adapter, which
- * calls {@code StdHost}), and unboxes the answer. Objects keep their identity across the
- * boundary through one identity table here: Java hands out the ids, Rust keeps the value
- * each id stands for.
- */
+/** Entry points used by generated shim methods. Route IDs belong to the installed table. */
 public final class Bridge {
     private Bridge() {}
 
-    // ---- natives (crates/decaf-hotspot/src/bridge.rs) -------------------------------
+    /** Compatibility entry point for boxed signatures. */
+    public static native Object call(int route, Object receiver, Object[] args);
 
-    /** A shim method or constructor: {@code member} indexes the facts file's M/F lines. */
-    public static native Object call(int member, Object receiver, Object[] args);
+    /** Link an inherited library method once, and keep the resulting route ID. */
+    public static native int linkVirtual(String owner, String name, String desc);
 
-    /** A call to an interface method no facts line names (a library interface's $$Impl). */
-    public static native Object callNamed(String owner, String name, String desc, Object receiver,
-            Object[] args);
+    private static final ConcurrentHashMap<String, ConcurrentHashMap<String,
+            ConcurrentHashMap<String, Integer>>> NAMED = new ConcurrentHashMap<>();
+
+    /** Compatibility for shims generated before library-method IDs were linked in the stub. */
+    public static Object callNamed(String owner, String name, String desc, Object receiver,
+            Object[] args) {
+        var methods = NAMED.computeIfAbsent(owner, unused -> new ConcurrentHashMap<>());
+        var signatures = methods.computeIfAbsent(name, unused -> new ConcurrentHashMap<>());
+        Integer route = signatures.get(desc);
+        if (route == null) {
+            // Rust links idempotently. Do not hold a Java map lock while entering it.
+            route = linkVirtual(owner, name, desc);
+            signatures.putIfAbsent(desc, route);
+        }
+        return call(route, receiver, args);
+    }
+
+    // Lanes are described in docs/hotspot/bridge.md. The caller keeps every
+    // object whose handle it passes strongly reachable across the native.
+    public static native long invoke0(int route, long receiver);
+    public static native long invoke1(int route, long receiver, long a);
+    public static native long invoke2(int route, long receiver, long a, long b);
+    public static native long invoke3(int route, long receiver, long a, long b, long c);
+    public static native Object object0(int route, long receiver);
+    public static native Object object1(int route, long receiver, long a);
+    public static native Object object2(int route, long receiver, long a, long b);
+    public static native Object object3(int route, long receiver, long a, long b, long c);
+
+    /** Convenience entry point for a zero-argument scalar shim with no handle field. */
+    public static long invoke0(int route, Object receiver) {
+        try {
+            return invoke0(route, linkHandle(receiver));
+        } finally {
+            Reference.reachabilityFence(receiver);
+        }
+    }
 
     /** A shim static field read ({@code getstatic} rewritten to an accessor). */
     public static native Object getStatic(int member);
@@ -44,52 +78,202 @@ public final class Bridge {
 
     // ---- identity table ---------------------------------------------------------------------
 
-    private static final IdentityHashMap<Object, H> IDS = new IdentityHashMap<>();
-    private static Object[] objects = new Object[1024];
-    private static long next = 1;
+    private static final Object HANDLE_LOCK = new Object();
+    private static final ReferenceQueue<Object> COLLECTED = new ReferenceQueue<>();
+    private static final HashMap<Identity, Entry> IDS = new HashMap<>();
+    private static final ArrayList<Slot> OBJECTS = new ArrayList<>();
+    private static final ArrayDeque<Integer> FREE = new ArrayDeque<>();
+    private static final ThreadLocal<Lookup> LOOKUP = ThreadLocal.withInitial(Lookup::new);
+    private static final Thread REAPER;
+    private static volatile boolean closed;
 
-    /** The handle for {@code o}, minting one on first sight. */
-    static H handle(Object o) {
-        H h = IDS.get(o);
-        if (h != null) {
-            return h;
-        }
-        long id = next++;
-        if (id >= objects.length) {
-            objects = java.util.Arrays.copyOf(objects, objects.length * 2);
-        }
-        objects[(int) id] = o;
-        String enumName = (o instanceof Enum<?> e) ? e.name() : null;
-        String classLit = (o instanceof Class<?> c) ? c.getName().replace('.', '/') : null;
-        h = new H(id, o.getClass().getName().replace('.', '/'), enumName, Lambdas.keyOf(o), classLit);
-        IDS.put(o, h);
-        return h;
+    static {
+        OBJECTS.add(null); // Slot zero is reserved for null.
+        REAPER = Thread.ofPlatform().daemon().name("decaf-handle-reaper").unstarted(Bridge::reap);
+        REAPER.setContextClassLoader(Bridge.class.getClassLoader());
+        REAPER.start();
     }
 
-    /** Called by Rust for an object it allocated for a host value: returns its id. */
-    public static long adopt(Object o) {
-        return handle(o).id;
-    }
-
-    /** Called by Rust: the object an id names. */
-    public static Object object(long id) {
-        return objects[(int) id];
-    }
-
-    /** One argument as it crosses: Strings and boxes as themselves, everything else by id. */
-    public static Object arg(Object o) {
-        if (o == null || o instanceof String || o instanceof Number || o instanceof Boolean
-                || o instanceof Character) {
-            if (o instanceof Number && !(o instanceof Integer || o instanceof Long
-                    || o instanceof Float || o instanceof Double || o instanceof Short
-                    || o instanceof Byte)) {
-                return handle(o); // a jar's own Number subclass is an object, not a box
+    /** Called by Rust after closing native admission, while the owner is still attached. */
+    private static void shutdown() {
+        closed = true;
+        REAPER.interrupt();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        boolean interrupted = false;
+        try {
+            while (REAPER.isAlive()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) throw new IllegalStateException("bridge reaper did not stop");
+                try {
+                    REAPER.join(Duration.ofNanos(remaining));
+                } catch (InterruptedException ignored) {
+                    interrupted = true;
+                }
             }
-            return o;
+            synchronized (HANDLE_LOCK) {
+                IDS.clear();
+                OBJECTS.clear();
+                FREE.clear();
+            }
+            NAMED.clear();
+            LOOKUP.remove();
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
-        // An array crosses as a handle, as the interpreter hands one to the host: the host
-        // never reads a jar array's elements.
-        return handle(o);
+    }
+
+    private interface Identity {
+        Object get();
+
+        default boolean refersToSameObject(Object other) {
+            Object object = get();
+            return object != null && other instanceof Identity key && object == key.get();
+        }
+    }
+
+    private static final class Lookup implements Identity {
+        Object object;
+        Entry last;
+
+        public Object get() { return object; }
+        public int hashCode() { return System.identityHashCode(object); }
+        public boolean equals(Object other) { return refersToSameObject(other); }
+    }
+
+    private static final class Entry extends WeakReference<Object> implements Identity {
+        final int hash;
+        final H handle;
+        volatile boolean linked;
+
+        Entry(Object object, long id) {
+            super(object, COLLECTED);
+            hash = System.identityHashCode(object);
+            String enumName = object instanceof Enum<?> e ? e.name() : null;
+            String classLit = object instanceof Class<?> c ? c.getName().replace('.', '/') : null;
+            handle = new H(id, object.getClass().getName().replace('.', '/'), enumName,
+                    Lambdas.keyOf(object), classLit);
+        }
+
+        public int hashCode() { return hash; }
+        public boolean equals(Object other) { return this == other || refersToSameObject(other); }
+    }
+
+    private static final class Slot {
+        int generation;
+        Entry live;
+    }
+
+    private static Entry entry(Object object) {
+        Lookup key = LOOKUP.get();
+        Entry cached = key.last;
+        if (!closed && cached != null && cached.get() == object) return cached;
+        synchronized (HANDLE_LOCK) {
+            if (closed) throw new Refused("no active bridge context");
+            key.object = object;
+            Entry e;
+            try {
+                e = IDS.get(key);
+            } finally {
+                key.object = null;
+            }
+            if (e != null) {
+                key.last = e;
+                return e;
+            }
+
+            int index = FREE.isEmpty() ? OBJECTS.size() : FREE.removeFirst();
+            Slot slot;
+            if (index == OBJECTS.size()) {
+                slot = new Slot();
+                OBJECTS.add(slot);
+            } else {
+                slot = OBJECTS.get(index);
+                slot.generation++;
+            }
+            long id = ((long) slot.generation << 32) | index;
+            e = new Entry(object, id);
+            slot.live = e;
+            IDS.put(e, e);
+            key.last = e;
+            return e;
+        }
+    }
+
+    private static void reap() {
+        while (!closed) {
+            Entry e;
+            try {
+                e = (Entry) COLLECTED.remove();
+            } catch (InterruptedException ignored) {
+                continue;
+            }
+            synchronized (HANDLE_LOCK) {
+                IDS.remove(e);
+            }
+            // Native calls may themselves consult the identity table.
+            try {
+                release(e.handle.id);
+            } catch (Refused shutdown) {
+                // Native admission closes before Rust asks the reaper to stop.
+                return;
+            }
+            synchronized (HANDLE_LOCK) {
+                int index = (int) e.handle.id;
+                Slot slot = OBJECTS.get(index);
+                slot.live = null;
+                // A slot whose generation would wrap is retired permanently.
+                if (slot.generation != -1) FREE.addLast(index);
+            }
+        }
+    }
+
+    private static boolean isReaper() {
+        return Thread.currentThread() == REAPER;
+    }
+
+    private static native long bindHandle(H handle);
+    private static native void release(long id);
+
+    /** Link a reference lane. Callers must fence the original object after using the ID. */
+    public static long linkHandle(Object object) {
+        if (object == null) return 0;
+        Entry e = entry(object);
+        try {
+            if (!e.linked) {
+                bindHandle(e.handle);
+                e.linked = true;
+            }
+            return e.handle.id;
+        } finally {
+            Reference.reachabilityFence(object);
+        }
+    }
+
+    /** Rust is installing the value and owns the bridge lock until it is bound. */
+    static long adopt(Object object) {
+        Entry e = entry(object);
+        e.linked = true;
+        return e.handle.id;
+    }
+
+    /** Called by Rust. A collected or superseded handle has no Java referent. */
+    static Object object(long id) {
+        synchronized (HANDLE_LOCK) {
+            int slot = (int) id;
+            if (slot <= 0 || slot >= OBJECTS.size()) return null;
+            Entry e = OBJECTS.get(slot).live;
+            return e != null && e.handle.id == id ? e.get() : null;
+        }
+    }
+
+    /** Boxed shim compatibility path. Keep the original reference live in the JNI frame. */
+    public static Object arg(Object object) {
+        return object;
+    }
+
+    /** Get metadata while the JNI caller still holds the original object. */
+    static H metadata(Object object) {
+        return entry(object).handle;
     }
 
     // ---- answers back to primitives ----------------------------------------------------------

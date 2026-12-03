@@ -135,6 +135,7 @@ mod heap;
 mod hook_shapes;
 mod interface_mixins;
 pub use interface_mixins::MixinInterfacePlan;
+mod bootstrap_constants;
 mod host_array;
 mod host_attachment;
 mod host_brigadier;
@@ -400,8 +401,8 @@ pub use host_neoforge_loader::neoforge_mod_container;
 pub(crate) use host_optional::{
     empty_optional, empty_optional_for, is_optional, optional_double, optional_double_value,
     optional_int, optional_int_value, optional_long, optional_long_value, optional_payload,
-    optional_present, optional_wrap,
 };
+pub use host_optional::{optional_present, optional_wrap};
 pub(crate) use host_path::{path_text, path_value, unix_normal};
 pub use host_ref::{HostKind, HostRef};
 pub use java_nbt::{MAX_DEPTH as NBT_MAX_DEPTH, Nbt, NbtCompound};
@@ -9608,6 +9609,9 @@ impl Host for StdHost {
         if let Some(value) = self.menu_field(receiver, r) {
             return Ok(value);
         }
+        if let Some(value) = bootstrap_constants::field(receiver, r) {
+            return Ok(value);
+        }
         if crate::game_object::handle_key(receiver) == Some("client/inventory")
             && r.owner == "net/minecraft/world/entity/player/Inventory"
             && r.name == "player"
@@ -10735,6 +10739,9 @@ impl Host for StdHost {
             return Ok(value);
         }
         if let Some(value) = vanilla_values::static_field(r) {
+            return Ok(value);
+        }
+        if let Some(value) = bootstrap_constants::static_field(r) {
             return Ok(value);
         }
         if let Some(value) = voxel_shape::static_field(self, r) {
@@ -12871,6 +12878,9 @@ impl Host for StdHost {
             return value;
         }
         self.record(r, Some(receiver), args);
+        if let Some(value) = bootstrap_constants::virtual_call(receiver, r) {
+            return Ok(value);
+        }
         // Fabric's `SemanticVersion` handles (`fabric_version.rs`).
         match fabric_version::instance_call(r, receiver, args) {
             fabric_version::Call::Other => {}
@@ -17088,13 +17098,16 @@ impl Host for StdHost {
                 Ok(self.fresh_list(values))
             }
             ("net/fabricmc/loader/api/FabricLoader", "getGameDir", "()Ljava/nio/file/Path;") => {
-                Ok(path_value("/horizon/game"))
+                static DIR: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+                Ok(DIR.get_or_init(|| path_value("/horizon/game")).clone())
             }
             ("net/fabricmc/loader/api/FabricLoader", "getConfigDir", "()Ljava/nio/file/Path;") => {
-                Ok(path_value("/horizon/config"))
+                static DIR: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+                Ok(DIR.get_or_init(|| path_value("/horizon/config")).clone())
             }
             ("net/fabricmc/loader/api/FabricLoader", "getModsDir", "()Ljava/nio/file/Path;") => {
-                Ok(path_value("/horizon/mods"))
+                static DIR: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+                Ok(DIR.get_or_init(|| path_value("/horizon/mods")).clone())
             }
             (
                 "net/fabricmc/loader/api/FabricLoader",
