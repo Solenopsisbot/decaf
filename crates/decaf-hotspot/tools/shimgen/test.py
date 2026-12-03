@@ -59,6 +59,8 @@ def exercise(work, hotspot, interpreter=None):
                         ' if(!net.minecraft.resources.Identifier.isValidNamespace("runes")) throw new AssertionError();'
                         ' net.minecraft.shimtest.Surface.Middle alias = new Child();'
                         ' if(alias.inheritedNumber()!=0) throw new AssertionError();'
+                        ' new net.minecraft.shimtest.Surface.ExternalFailure("reason");'
+                        ' new net.minecraft.shimtest.Surface.Data("value");'
                         ' try { new net.minecraft.shimtest.Surface.ExternalThread(); }'
                         ' catch(RuntimeException ex) { if(!ex.getClass().getName().equals("decaf.rt.Refused")) throw ex; } }'
                         ' static final class Child extends net.minecraft.shimtest.Surface.Middle {} }')
@@ -82,6 +84,9 @@ def exercise(work, hotspot, interpreter=None):
             # must count the refusal because constructing a JDK Thread has side effects.
             member = 'net/minecraft/shimtest/Surface$Middle#inheritedNumber()I'
             assert dict(oracle['unknown_host_calls'])[member] == counts[member], (oracle, report)
+            for suffix in ['ExternalFailure', 'Data']:
+                key = f'net/minecraft/shimtest/Surface${suffix}#<init>(Ljava/lang/String;)V'
+                assert dict(oracle['unknown_host_calls']).get(key, 0) == counts.get(key, 0), (oracle, report)
             assert not any('isValidNamespace' in key for key, _ in oracle['unknown_host_calls']), oracle
     print('shimgen fixture passed' + (' including StdHost counted path' if hotspot else ''))
 

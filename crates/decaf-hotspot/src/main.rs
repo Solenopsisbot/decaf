@@ -198,18 +198,19 @@ fn extract_nested(jar: &Path, out: &Path, found: &mut Vec<String>) -> Result<(),
     Ok(())
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     // JNI, HotSpot and debug interpreter callbacks share this native stack.
-    std::thread::Builder::new()
+    let status = std::thread::Builder::new()
         .name("decaf-jvm".to_owned())
         .stack_size(32 * 1024 * 1024)
         .spawn(driver)
         .expect("start JVM worker")
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    std::process::ExitCode::from(status)
 }
 
-fn driver() {
+fn driver() -> u8 {
     let args = parse_args();
     use std::io::Write;
     let mut output: Box<dyn Write> = match args.report_file {
@@ -217,7 +218,7 @@ fn driver() {
             Ok(file) => Box::new(file),
             Err(e) => {
                 eprintln!("opening report {}: {e}", path.display());
-                std::process::exit(1);
+                return 1;
             }
         },
         None => Box::new(std::io::stdout()),
@@ -252,10 +253,10 @@ fn driver() {
                 unsafe { _exit(124) }
             }
             eprintln!("Decaf: {e}");
-            std::process::exit(1);
+            return 1;
         }
     }
-    std::process::exit(status);
+    status
 }
 
 fn bare(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
