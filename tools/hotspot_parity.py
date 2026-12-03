@@ -26,8 +26,23 @@ SPIKE = ROOT / "crates/decaf-hotspot"
 DEFAULT_OUTPUT = Path("scratch/results/parity.json")
 SHIMS = ROOT / "scratch/parity-shims"
 CLASSES = ("MATCH", "HOTSPOT_BETTER", "HOTSPOT_UNVERIFIED", "HOTSPOT_WORSE",
-           "DIVERGENT", "INTERPRETER_CENSUS_BUG", "PROCESS_FAILURE", "UNSTABLE")
+           "NOT_REACHED", "DIVERGENT", "INTERPRETER_CENSUS_BUG", "PROCESS_FAILURE", "UNSTABLE")
 PROGRESS = {"refused": 0, "partial": 1, "hollow": 2, "ran-clean": 2}
+
+PHASES = ("bootstrap_mixins", "entrypoints", "inject_event_subscribers",
+          "lifecycle.Construct", "lifecycle.CommonSetup", "lifecycle.SidedSetup",
+          "lifecycle.EnqueueImc", "lifecycle.ProcessImc", "lifecycle.LoadComplete",
+          "lifecycle.NetworkSetup", "content_defaults")
+STAGE_ORDER = ("load", "discover", "seed", *PHASES)
+SHIM_RELEASE = "70d9b323f"
+SHIM_ARCHIVES = {
+    "fabric": "75bd864810f6c9b445185368ab89860cc04ed54cc5fd087025fd2171fcd7be1e",
+    "neoforge": "580d9cd00b1f43c6c117185656a01aed0069539afb5a7efe560f891c80515bc1",
+    "servux": "7f40f4080a9c5d006e77f044a39561a6ddcce6118970d01bbb86543faf330957",
+}
+# Pack-specific networking modules verified for this exact Servux artifact.
+SERVUX = "192fbd8d87376c1602260fd094e738b3dcb211c3a81796b9fbd24e1104fd47a4"
+COLLECTIVE_NEOFORGE = "1f3411cf7d70b9b6769b5352f5db397eb3cd421995f2740b2de7097fae0b7afc"
 
 # Only a full JVM method descriptor unambiguously names a callable member.
 IDENT = r"[A-Za-z_$][\w$]*"
@@ -48,6 +63,15 @@ def split_counts(histogram, bridge):
     return paired, dict(diagnostics)
 
 
+def npe_message(message):
+    message = message.partition(" because ")[0]
+    # The H3 method-handle adapter reports a null receiver using the JVM
+    # reference kind and simple type names. Only the zero-argument form can
+    # map unambiguously to the interpreter's owner.method(parameter types).
+    handle = re.fullmatch(r"Cannot invoke ([\w.$]+\(\))[\w.$\[\]]+/(?:invokeInterface|invokeVirtual) with null receiver", message)
+    return f'Cannot invoke "{handle[1]}"' if handle else message
+
+
 def stop(stage, detail):
     # Preserve bytecode offsets / Java line numbers in detail. Only owner and
     # method are portable between the interpreter and a HotSpot stack trace.
@@ -62,11 +86,21 @@ def stop(stage, detail):
     prefix = re.match(r"(?:main|client|server|neoforge) ([\w.$]+): ", detail)
     entry = prefix[1] if prefix else None
     message = detail[error.end():].split(" (at ", 1)[0].strip(": ") if error else None
+    if error and error[1].replace("/", ".") == "java.lang.NullPointerException" and message:
+        message = npe_message(message)
     if message in ("null", ""):
         message = None
     # Keep nested causes as well as the top-level exception. Comparing only the
     # class/site would hide two missing methods or classes at the same site.
-    causes = re.findall(r"caused by ([^()]+?)(?= \(at |\)|$)", detail)
+    causes = []
+    for match in re.finditer(r"( <- caused by |; caused by )(.+?)(?= <- caused by |; caused by |$)", detail):
+        cause = match[2].partition(" (at ")[0]
+        if match[1].startswith(";") and " (at " not in match[2]:
+            cause = cause.removesuffix(")")
+        if cause.startswith(("java.lang.NullPointerException:", "java/lang/NullPointerException:")):
+            prefix, _, message_text = cause.partition(": ")
+            cause = prefix + ": " + npe_message(message_text)
+        causes.append(cause)
     if detail == "no entrypoint":
         return {"stage": "discover", "site": "NativeJar::discover_entrypoints_on",
                 "error_class": "NoEntrypoint", "detail": detail}
@@ -102,7 +136,56 @@ def output_delta(a, b):
     return None
 
 
-def diff(a, b):
+def subset_outputs(less, more):
+    regs = less["registrations"]
+    return (regs == more["registrations"][:len(regs)]
+            and all(n <= more["events"][group].get(key, 0) for group in ("events", "unsupported")
+                    for key, n in less["events"][group].items()))
+
+
+def not_reached(less, more):
+    if not subset_outputs(less, more):
+        return None
+    # Find the first checkpoint producing a row or multiplicity beyond the
+    # shorter trace. A later missing phase cannot explain an earlier delta.
+    first = next((p["stage"] for p in more["phases"] if not subset_outputs(p, less)), None)
+    other_stops = {f["stage"] for f in more["stops"]}
+    checkpoints = {p["stage"] for p in more["phases"]}
+    later_stops = [STAGE_ORDER.index(stage) for stage in other_stops if stage in STAGE_ORDER]
+    for failure in less["stops"]:
+        stage = failure["stage"]
+        if stage not in STAGE_ORDER or stage in other_stops:
+            continue
+        rank = STAGE_ORDER.index(stage)
+        if first in STAGE_ORDER and rank > STAGE_ORDER.index(first):
+            continue
+        if not other_stops or stage in checkpoints or any(other > rank for other in later_stops):
+            return {"stage": stage, "reason": "earlier stop", "stop": failure}
+    if first in less["missing_phases"]:
+        return {"stage": first, "reason": "missing phase"}
+    return None
+
+
+def residual_counts(a, b):
+    result = {}
+    left, right = Counter(a["counted_calls"] or {}), Counter(b["counted_calls"] or {})
+    if left != right:
+        result["counted_calls"] = {"decaf_excess": dict(left - right), "hotspot_excess": dict(right - left)}
+    if a["unpaired_counts"] or b["unpaired_counts"]:
+        result["unpaired_counts"] = {"decaf_diagnostics": a["unpaired_counts"],
+                                     "hotspot_diagnostics": b["unpaired_counts"]}
+    return result
+
+
+def diff(a, b, digest=None):
+    grade = classify(a, b, digest)
+    residual = residual_counts(a, b)
+    if residual:
+        grade["residual_counts"] = residual
+    return grade
+
+
+def classify(a, b, digest):
     def result(label, key, x, y):
         return {"class": label, "first_difference": {"fact": key, "decaf": x, "hotspot": y}}
 
@@ -115,20 +198,31 @@ def diff(a, b):
             failure["observed_output_difference"] = output_delta(a, b)
         return failure
     delta = output_delta(a, b)
+    # Verified multi-loader jar: the shared scanner selected this old Forge-only
+    # entry for both NeoForge runs. Require actual execution evidence on both.
+    wrong_entry = "com.natamus.collective.CollectiveForge"
+    if digest == COLLECTIVE_NEOFORGE and a["kind"].startswith("neoforge") and all(
+            any(f.get("entry") == wrong_entry for f in run["stops"]) for run in (a, b)):
+        return {"class": "INTERPRETER_CENSUS_BUG", "first_difference": delta,
+                "evidence": {"site": wrong_entry, "annotation": "net.minecraftforge.fml.common.Mod"}}
     if delta:
         # Attribute a subscriber-phase delta only when *every* concrete output
         # agreed beforehand and that phase produced the entire final difference.
         phases = {p["stage"]: p for p in a["phases"]}
         before, after = phases.get("entrypoints"), phases.get("inject_event_subscribers")
-        if (before and after and not a["stops"] and not b["stops"]
+        if (not a["kind"].startswith("neoforge") and before and after and not a["stops"] and not b["stops"]
                 and "inject_event_subscribers" in b["missing_phases"]
                 and not output_delta(before, b) and not output_delta(after, a)):
-            neoforge = a["kind"].startswith("neoforge")
-            return {"class": "HOTSPOT_WORSE" if neoforge else "INTERPRETER_CENSUS_BUG",
+            return {"class": "INTERPRETER_CENSUS_BUG",
                     "first_difference": delta,
                     "evidence": {"stage": "inject_event_subscribers",
                                  "site": "NativeJar::inject_event_subscribers",
-                                 "error_class": "PhaseNotImplemented" if neoforge else "UnexpectedLoaderPhase"}}
+                                 "error_class": "UnexpectedLoaderPhase"}}
+        for side, less, more in (("hotspot", b, a), ("decaf", a, b)):
+            evidence = not_reached(less, more)
+            if evidence:
+                return {"class": "NOT_REACHED", "first_difference": delta,
+                        "evidence": {"side": side, **evidence}}
         return {"class": "DIVERGENT", "first_difference": delta}
 
     for i, (left, right) in enumerate(itertools.zip_longest(a["stops"], b["stops"])):
@@ -136,6 +230,8 @@ def diff(a, b):
             label = ("HOTSPOT_WORSE" if PROGRESS[bv] < PROGRESS[av] else
                      "HOTSPOT_UNVERIFIED" if PROGRESS[bv] > PROGRESS[av] else "DIVERGENT")
             return result(label, f"stops[{i}]", left, right)
+    if av == bv == "refused" and a["stops"]:
+        return {"class": "MATCH", "first_difference": None, "matched": "refusal"}
     ac, bc = Counter(a["counted_calls"]), Counter(b["counted_calls"])
     if a["unpaired_counts"] or b["unpaired_counts"]:
         return result("HOTSPOT_UNVERIFIED", "unpaired_counts", a["unpaired_counts"], b["unpaired_counts"])
@@ -180,7 +276,9 @@ def normalize(report, runtime, kind):
         raise ValueError("missing event histograms")
     return {"schema_version": 2, "kind": kind, "verdict": label, "reason": reason, "stops": stops,
             "phases": phases,
-            "missing_phases": report.get("missing_phases", []), "counted_calls": calls,
+            "missing_phases": ([stage for stage in PHASES if stage not in {p["stage"] for p in phases}]
+                               if runtime == "decaf" else report.get("missing_phases", [])),
+            "counted_calls": calls,
             "unpaired_counts": diag, "registrations": report["registrations"], "events": events}
 
 
@@ -279,7 +377,14 @@ def summarize(samples):
     first = samples[0].copy()
     snapshots = [{k: v for k, v in sample.items() if k not in ("peak_rss_kib", "timings_ms")}
                  for sample in samples]
-    if any(s != snapshots[0] for s in snapshots[1:]):
+    def identity(snapshot):
+        if not snapshot["stops"]:
+            return snapshot
+        # Raw details repeat in reason and the phase failure strings. Preserve
+        # them for triage, but compare the same normalized stops on every axis.
+        return dict(snapshot, reason=None, stops=[stop_identity(s) for s in snapshot["stops"]],
+                    phases=[{k: v for k, v in p.items() if k != "failures"} for p in snapshot["phases"]])
+    if any(identity(s) != identity(snapshots[0]) for s in snapshots[1:]):
         first["sample_variants"] = snapshots
     first["peak_rss_kib"] = int(statistics.median(f["peak_rss_kib"] for f in samples))
     first["timings_ms"] = {"wall": statistics.median(f["timings_ms"]["wall"] for f in samples)}
@@ -288,7 +393,7 @@ def summarize(samples):
 
 def summarize_warm(samples):
     result = {"samples": samples}
-    for key in ("load_ms", "baseline_kib", "incremental_kib", "retained_kib"):
+    for key in ("load_ms", "native_allocated_delta_bytes", "heap_after_gc_delta_bytes", "metaspace_delta_bytes"):
         result[key] = statistics.median(s[key] for s in samples) if all(key in s for s in samples) else None
     return result
 
@@ -344,7 +449,7 @@ def warm_process(cmd, env, work, timeout):
 def warm_measurements(rows, root, args, tmp, libs):
     manifest = []
     for row in rows:
-        loader = "neoforge" if row["kind"].startswith("neoforge") else "fabric"
+        loader = row["shim_artifact"]
         manifest.append({"jar": row["jar"], "path": str(root / row["jar"]), "kind": row["kind"],
                          "facts": str(SHIMS / loader / "facts.txt"),
                          "shims": str(SHIMS / loader / "shims.jar")})
@@ -374,6 +479,41 @@ def warm_measurements(rows, root, args, tmp, libs):
                 break
 
 
+def root_causes(rows):
+    """Rank observed blockers. A jar contributes at most once per cause."""
+    groups = {}
+
+    def record(cause, owner):
+        groups.setdefault((cause, owner), set()).add(row["jar"])
+
+    for row in rows:
+        side = "H5b" if row["kind"].startswith("neoforge") else "H5a"
+        if row["class"] == "INTERPRETER_CENSUS_BUG":
+            evidence = row["evidence"]
+            record(evidence["site"], "Interpreter census")
+        if row["class"] == "NOT_REACHED" and row["evidence"]["reason"] == "missing phase":
+            owner = "Interpreter census" if row["evidence"]["side"] == "decaf" else side
+            record("Missing " + row["evidence"]["stage"], owner)
+        hs = row["hotspot"]
+        for text in (hs["unpaired_counts"] or {}):
+            if "no shim class" in text:
+                record(text.partition(":")[0] + " — no shim class", "H2")
+            elif "target is not a jar class or object" in text or "no game event fires" in text:
+                record(text, "H5b")
+        for failure in hs["stops"]:
+            if row["class"] in ("MATCH", "INTERPRETER_CENSUS_BUG"):
+                continue
+            error, msg = failure["error_class"], failure.get("message")
+            if error == "java.lang.NoClassDefFoundError" and msg:
+                record(f"Unavailable class {msg}", side)
+            elif error == "java.lang.NoSuchMethodError" and msg:
+                record(f"Missing member {msg}", "H3")
+            elif error == "java.lang.NullPointerException" and msg:
+                record(f"{msg} at {failure['site']}", side)
+    return [{"cause": cause, "owner": owner, "count": len(jars), "jars": sorted(jars)}
+            for (cause, owner), jars in sorted(groups.items(), key=lambda g: (-len(g[1]), g[0]))]
+
+
 def run(args):
     root = args.corpus.resolve()
     jars = sorted(root.rglob("*.jar"))
@@ -388,12 +528,14 @@ def run(args):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.output.parent.resolve()
     shim_artifacts = {side: {f: hashlib.sha256((SHIMS / side / f).read_bytes()).hexdigest()
-                            for f in ("shims.jar", "facts.txt")} for side in ("fabric", "neoforge")}
+                            for f in ("shims.jar", "facts.txt")} for side in SHIM_ARCHIVES}
     for jar in jars:
         rel = jar.relative_to(root)
         # The corpus directory wins for dual-loader jars.
         loader = {"fabric": "fabric", "neoforge": "neoforge", "oracle": "neoforge"}[rel.parts[0]]
-        cp = os.pathsep.join(map(str, [build / "classes", SHIMS / loader / "shims.jar", *libs]))
+        digest = hashlib.sha256(jar.read_bytes()).hexdigest()
+        artifact = "servux" if loader == "fabric" and digest == SERVUX else loader
+        cp = os.pathsep.join(map(str, [build / "classes", SHIMS / artifact / "shims.jar", *libs]))
         for kind in stages(jar, loader):
             cmd = [ROOT / "target/fast/horizon-native-java", "--parity-facts"]
             if kind == "main-client":
@@ -404,13 +546,13 @@ def run(args):
             if (first["verdict"], first["reason"]) != ("refused", "no entrypoint"):
                 break
         hcmd = [SPIKE / "target/release/decaf-hotspot", "run", "--facts-json", "--facts",
-                SHIMS / loader / "facts.txt", "--cp", cp, "--kind", kind, jar]
+                SHIMS / artifact / "facts.txt", "--cp", cp, "--kind", kind, jar]
         decaf = summarize([first] + [sample(cmd, "decaf", kind, args.timeout, tmp)
                                      for _ in range(args.runs - 1)])
         hotspot = summarize([sample(hcmd, "hotspot", kind, args.timeout, tmp)
                              for _ in range(args.runs)])
-        row = {"jar": str(rel), "sha256": hashlib.sha256(jar.read_bytes()).hexdigest(),
-               "kind": kind, "decaf": decaf, "hotspot": hotspot, **diff(decaf, hotspot)}
+        row = {"jar": str(rel), "sha256": digest, "shim_artifact": artifact,
+               "kind": kind, "decaf": decaf, "hotspot": hotspot, **diff(decaf, hotspot, digest)}
         print(row["class"], rel, flush=True)
         if row["class"] == "DIVERGENT":
             print("  " + json.dumps(row["first_difference"], ensure_ascii=False), flush=True)
@@ -418,11 +560,14 @@ def run(args):
     warm_measurements(results, root, args, tmp, libs)
     counts = Counter(r["class"] for r in results)
     data = {"schema_version": 2, "repetitions": args.runs,
-            "shim_sha256": shim_artifacts, "counts": {k: counts[k] for k in CLASSES}, "jars": results}
+            "root_causes": root_causes(results), "shim_release": SHIM_RELEASE, "shim_sha256": shim_artifacts,
+            "counts": {k: counts[k] for k in CLASSES}, "jars": results}
     with tempfile.NamedTemporaryFile("w", dir=args.output.parent, delete=False) as pending:
         json.dump(data, pending, indent=2, ensure_ascii=False)
         pending.write("\n")
     Path(pending.name).replace(args.output)
+    for cause in data["root_causes"][:5]:
+        print(f"{cause['count']} jars · {cause['owner']} · {cause['cause']}")
     print(json.dumps(data["counts"]))
 
 
@@ -436,30 +581,15 @@ env -u RUST_MIN_STACK cargo build --locked --profile fast -p horizon-native-java
 python3 tools/hotspot_parity.py --self-test
 corpus=$(mktemp -d scratch/parity-corpus.XXXXXX)
 trap 'rm -rf -- "$corpus"' EXIT
-# Published full 26.3 artifacts and checksums from docs/hotspot/shims.md.
-# The H2 and compatibility bridges have different native calling conventions.
-javap -classpath scratch/build/classes decaf.rt.Bridge > "$corpus/bridge-api"
-if grep -q 'native long invoke0(' "$corpus/bridge-api"; then
-  fabric_key=977250daa-h2/fabric
-  fabric_sha=f941fe299f14bd2a790540980c1e668f736f9516b3b662739c531af8a03fa652
-  neoforge_key=977250daa-h2/neoforge
-  neoforge_sha=e94fcb81e473f5b5a6c0751d4c73d1c8e1a6501fbd658c522f8cabe862053f0f
-else
-  fabric_key=57c40b4f3/fabric
-  fabric_sha=5b481d33d8e80c65c63444c6ade7582ae4a5fed70eee448e7f2bb91767dcf547
-  neoforge_key=977250daa-compatibility/neoforge
-  neoforge_sha=fbff01f039543bd9050b5fcaf489a0e52a1cc05aa7b65d76495d56c90096209f
-fi
-for group in fabric neoforge; do
-  key="${group}_key"
-  sha="${group}_sha"
-  archive="$corpus/$group.tgz"
-  curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot-shims/${!key}.tgz" -o "$archive"
-  echo "${!sha}  $archive" | sha256sum -c -
-  mkdir -p "scratch/parity-shims/$group"
-  tar xf "$archive" -C "scratch/parity-shims/$group"
-done
-for group in fabric neoforge oracle; do
+'''
+    for group, checksum in SHIM_ARCHIVES.items():
+        payload += f'''archive="$corpus/{group}.tgz"
+curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot-shims/{SHIM_RELEASE}/{group}.tgz" -o "$archive"
+echo "{checksum}  $archive" | sha256sum -c -
+mkdir -p "scratch/parity-shims/{group}"
+tar xf "$archive" -C "scratch/parity-shims/{group}"
+'''
+    payload += '''for group in fabric neoforge oracle; do
   curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/pack-memory/$group.tar" |
     tar xf - -C "$corpus"
 done
@@ -499,7 +629,7 @@ def self_test():
                 "entrypoints", "demo.Missing", "NativeError::MissingMethod")
         for program, expected in (("import time; time.sleep(2)", "timeout"),
                                   ("import os, signal; os.kill(os.getpid(), signal.SIGKILL)", "crash")):
-            facts = sample([sys.executable, "-c", program], "decaf", "main", 0.2, tmp)
+            facts = sample([sys.executable, "-c", program], "decaf", "main", 0.2 if expected == "timeout" else 5, tmp)
             assert facts["verdict"] == expected and facts["registrations"] is None
         published = {"schema_version": 2, "verdict": "hollow", "phases": [], "counted_calls": {},
                      "registrations": [], "events": {"events": {}, "unsupported": {}},
@@ -510,12 +640,12 @@ def self_test():
         assert (facts["verdict"], facts["stops"][0]["stage"], facts["verdict_before_shutdown"]) == (
             "timeout", "shutdown", "hollow")
         assert facts["unpaired_counts"] == {"bridge outside Decaf context": 2}
-        for end in ("import time; time.sleep(2)", "raise SystemExit(9)"):
+        for end in ("import time; time.sleep(8)", "raise SystemExit(9)"):
             cmd = [sys.executable, "-c", 'import json; print(json.dumps(dict(warm_start="bad.jar")), flush=True); ' + end]
-            samples, active, error = warm_process(cmd, os.environ, tmp, 0.2)
+            samples, active, error = warm_process(cmd, os.environ, tmp, 2)
             assert samples is None and active == "bad.jar" and error
-    usage = {"load_ms": 1, "baseline_kib": 40, "incremental_kib": 9, "retained_kib": -1}
-    assert summarize_warm([usage, dict(usage, retained_kib=-2), dict(usage, retained_kib=0)])["retained_kib"] == -1
+    usage = {"load_ms": 1, "heap_after_gc_delta_bytes": -1}
+    assert summarize_warm([usage, dict(usage, heap_after_gc_delta_bytes=-2), dict(usage, heap_after_gc_delta_bytes=0)])["heap_after_gc_delta_bytes"] == -1
     assert summarize_warm([usage, {"error": "bad archive"}])["load_ms"] is None
     left = {"kind": "main", "verdict": "hollow", "reason": "1 counted call", "stops": [],
             "phases": [], "missing_phases": [], "unpaired_counts": {},
@@ -545,15 +675,54 @@ def self_test():
     paired, other = split_counts({"a/B#f([I)V": 2, "Language#loadDefault": 1, "a/B#f()V [subscriber]": 1, "Bridge#refuse()V": 1,
                                   "decaf/rt/Bridge#refuse(Ljava/lang/String;)Ljava/lang/RuntimeException;": 1}, ["int answer null"])
     assert paired == {"a/B#f([I)V": 2} and sum(other.values()) == 5
+    ctor = {"net/minecraft/shimtest/Surface$ExternalThread#<init>()V": 1}
+    assert split_counts(ctor, []) == (ctor, {})
     assert grade(dict(left, unpaired_counts=other)) == "HOTSPOT_UNVERIFIED"
+    diagnostic = dict(left, unpaired_counts=other)
+    assert residual_counts(diagnostic, diagnostic)["unpaired_counts"]["hotspot_diagnostics"] == other
     after = dict(left, events={"events": {"tick": 2}, "unsupported": {}})
     after["phases"] = [dict(left, stage="entrypoints"), dict(after, stage="inject_event_subscribers")]
     missing = dict(left, missing_phases=["inject_event_subscribers"])
     assert diff(after, missing)["class"] == "INTERPRETER_CENSUS_BUG"
-    assert diff(dict(after, kind="neoforge"), missing)["class"] == "HOTSPOT_WORSE"
+    assert diff(dict(after, kind="neoforge"), missing)["class"] == "NOT_REACHED"
     assert diff(dict(after, registrations=[]), missing)["class"] == "DIVERGENT"
-    assert diff(after, dict(missing, stops=early["stops"]))["class"] == "DIVERGENT"
+    assert diff(after, dict(missing, stops=early["stops"]))["class"] == "NOT_REACHED"
     assert diff(after, dict(missing, missing_phases=[]))["class"] == "DIVERGENT"
+    assert diff(left, early)["class"] == "HOTSPOT_WORSE"  # No output delta.
+    more = dict(after, kind="neoforge", phases=[
+        dict(left, stage="entrypoints"), dict(after, stage="lifecycle.CommonSetup")])
+    for shorter in (early, dict(left, missing_phases=["lifecycle.CommonSetup"])):
+        assert diff(shorter, more)["evidence"]["side"] == "decaf"
+        assert diff(more, shorter)["evidence"]["side"] == "hotspot"
+    assert diff(early, dict(more, stops=[stop("lifecycle.CommonSetup", "main X: java.lang.AssertionError")]))["class"] == "NOT_REACHED"
+    assert diff(more, left)["class"] == "DIVERGENT"
+    assert diff(more, dict(left, missing_phases=["content_defaults"]))["class"] == "DIVERGENT"
+    late_stop = dict(early, stops=[stop("content_defaults", "main X: java.lang.AssertionError")])
+    assert diff(more, late_stop)["class"] == "DIVERGENT"  # Output already differed at CommonSetup.
+    npe = "main X: java.lang.NullPointerException: Cannot invoke f"
+    assert stop_identity(stop("entrypoints", npe)) == stop_identity(stop("entrypoints", npe + " because x is null"))
+    samples = [dict(early, reason=detail, stops=[stop("entrypoints", detail)],
+                    phases=[{"stage": "entrypoints", "failures": [detail]}])
+               for detail in (npe, npe + " because x is null")]
+    assert "sample_variants" not in summarize(samples)
+    handle = "Cannot invoke p.Registry.key()ResourceKey/invokeInterface with null receiver"
+    assert npe_message(handle) == 'Cannot invoke "p.Registry.key()"'
+    assert npe_message(handle.replace("key()", "key(T)")) != npe_message(handle)
+    assert diff(dict(early, counted_calls={}), early)["matched"] == "refusal"
+    forged = stop("entrypoints", "neoforge com.natamus.collective.CollectiveForge: java.lang.AssertionError")
+    wrong = dict(left, kind="neoforge", verdict="refused", stops=[forged])
+    bug = diff(wrong, dict(wrong, counted_calls={}), COLLECTIVE_NEOFORGE)
+    assert bug["class"] == "INTERPRETER_CENSUS_BUG"
+    assert bug["residual_counts"]["counted_calls"]["decaf_excess"] == left["counted_calls"]
+    assert diff(wrong, wrong)["class"] == "MATCH"  # No audited jar identity.
+    crossed = dict(early, events={"events": {"other": 1}, "unsupported": {}})
+    assert diff(crossed, more)["class"] == "DIVERGENT"  # Neither side is a subset.
+    run = normalize(dict(left, phases=[dict(left, stage="entrypoints", failures=[])]), "decaf", "main")
+    assert "entrypoints" not in run["missing_phases"] and "lifecycle.CommonSetup" in run["missing_phases"]
+    hs = dict(early, stops=[stop("entrypoints", "main X: java.lang.NoClassDefFoundError: T")] * 2)
+    rows = [{"class": "DIVERGENT", "kind": "main", "jar": jar, "hotspot": hs} for jar in ("b.jar", "a.jar")]
+    assert root_causes(rows) == [{"cause": "Unavailable class T", "owner": "H5a", "count": 2,
+                                  "jars": ["a.jar", "b.jar"]}]
     print("parity self-test passed")
 
 

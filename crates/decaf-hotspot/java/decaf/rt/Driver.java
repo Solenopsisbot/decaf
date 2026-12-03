@@ -119,7 +119,18 @@ public final class Driver {
     }
 
     static String one(Throwable t) {
-        StackTraceElement at = t.getStackTrace().length > 0 ? t.getStackTrace()[0] : null;
+        StackTraceElement at = null;
+        // H3 routes inherited invokes through a method handle. A null receiver
+        // fails before the target method runs, inside this transparent adapter.
+        boolean receiverFailure = t instanceof NullPointerException && t.getMessage() != null
+                && t.getMessage().endsWith(" with null receiver");
+        for (StackTraceElement frame : t.getStackTrace()) {
+            if (!"java.base".equals(frame.getModuleName())
+                    && !(receiverFailure && frame.getClassName().equals("decaf.rt.SymbolicCall"))) {
+                at = frame;
+                break;
+            }
+        }
         return t.getClass().getName() + ": " + t.getMessage() + (at == null ? "" : " (at " + at + ")");
     }
 

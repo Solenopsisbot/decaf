@@ -13,9 +13,9 @@ pub(super) fn facts_json(
     failures: &[String],
     start: Instant,
 ) -> Value {
-    let counted = verdict::counted_calls(&state.host).clone();
+    let counted: std::collections::BTreeMap<_, _> = state.unknown_calls().into_iter().collect();
     let outside = super::bridge::outside_context_refusals();
-    let n = state.host.unknown_host_call_count() + state.refusals.len() + outside;
+    let n = state.unknown_count() + state.refusals.len() + outside;
     let label = verdict::verdict(ran, failures.len(), n);
     let reason = if !failures.is_empty() {
         Some(failures.join("\n"))
@@ -99,10 +99,39 @@ pub(super) fn warm(args: &super::Args, mut env: Option<&mut JNIEnv>) -> Result<V
     Ok(json!(out.split_off(seen.len())))
 }
 
-fn java_gc(env: &mut JNIEnv) -> Result<(), String> {
-    env.call_static_method("java/lang/System", "gc", "()V", &[])
-        .map_err(|e| e.to_string())?;
-    Ok(())
+// Look up the optional glibc counter at runtime to preserve compatibility with
+// systems predating mallinfo2. Both samples surround a single native load.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn allocated_bytes() -> Option<i64> {
+    // SAFETY: malloc.h declares this symbol with precisely this C ABI.
+    unsafe {
+        let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"mallinfo2".as_ptr());
+        if symbol.is_null() {
+            return None;
+        }
+        let get: unsafe extern "C" fn() -> libc::mallinfo2 = std::mem::transmute(symbol);
+        let info = get();
+        Some((info.uordblks + info.hblkhd) as i64)
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn allocated_bytes() -> Option<i64> {
+    None
+}
+
+fn jvm_memory(env: &mut JNIEnv) -> Result<(i64, i64), String> {
+    let mut read = |method| {
+        env.call_static_method("decaf/rt/Driver", method, "()J", &[])
+            .and_then(|v| v.j())
+            .map_err(|e| e.to_string())
+    };
+    let heap = read("heapUsedAfterGc")?;
+    let metaspace = read("metaspaceUsed")?;
+    if metaspace < 0 {
+        return Err("Metaspace pool unavailable".into());
+    }
+    Ok((heap, metaspace))
 }
 
 fn warm_load(row: &Value, mut env: Option<&mut JNIEnv>) -> Result<Value, String> {
@@ -114,10 +143,12 @@ fn warm_load(row: &Value, mut env: Option<&mut JNIEnv>) -> Result<Value, String>
     } else {
         "SERVER"
     };
-    if let Some(e) = env.as_deref_mut() {
-        java_gc(e)?;
-    }
-    let baseline = super::rss().0 as i64;
+    let baseline = env.as_deref_mut().map(jvm_memory).transpose()?;
+    let allocated = if env.is_none() {
+        allocated_bytes()
+    } else {
+        None
+    };
     let start = Instant::now();
     let jar = NativeJar::from_path(path).map_err(|e| e.to_string())?;
     let entries = jar.discover_entrypoints_on(kind.trim_end_matches("-client"), side);
@@ -172,21 +203,23 @@ fn warm_load(row: &Value, mut env: Option<&mut JNIEnv>) -> Result<Value, String>
         JObject::null()
     };
     let elapsed = super::ms(start);
-    let loaded_kib = super::rss().0 as i64 - baseline;
     host.parity_gc_checkpoint();
-    if let Some(e) = env.as_deref_mut() {
-        java_gc(e)?;
+    let native_delta = allocated.and_then(|base| allocated_bytes().map(|end| end - base));
+    let mut sample =
+        json!({"jar":row["jar"],"entries":entries.len(),"errors":errors,"load_ms":elapsed});
+    if let Some(delta) = native_delta {
+        sample["native_allocated_delta_bytes"] = delta.into();
     }
-    let retained = super::rss().0 as i64 - baseline;
-    std::hint::black_box((&jar, &host));
     if let Some(e) = env {
+        let (heap, meta) = jvm_memory(e)?;
+        let (base_heap, base_meta) = baseline.expect("JVM baseline");
+        sample["heap_after_gc_delta_bytes"] = (heap - base_heap).into();
+        sample["metaspace_delta_bytes"] = (meta - base_meta).into();
         e.call_method(&loaded, "close", "()V", &[])
             .map_err(|_| super::java_error(e))?;
     }
-    Ok(
-        json!({"jar":row["jar"],"entries":entries.len(),"errors":errors,"load_ms":elapsed,
-              "baseline_kib":baseline,"incremental_kib":loaded_kib,"retained_kib":retained}),
-    )
+    std::hint::black_box((&jar, &host));
+    Ok(sample)
 }
 
 #[cfg(test)]
@@ -223,9 +256,8 @@ mod tests {
             assert!(pair[0]["error"].is_string());
             assert_eq!(pair[1]["entries"], 1);
             assert_eq!(pair[1]["errors"], json!(["missing demo.Missing"]));
-            for key in ["load_ms", "baseline_kib", "incremental_kib", "retained_kib"] {
-                assert!(pair[1][key].is_number(), "{key}");
-            }
+            assert!(pair[1]["load_ms"].is_number());
+            assert!(pair[1].get("metaspace_delta_bytes").is_none());
         }
     }
 }
