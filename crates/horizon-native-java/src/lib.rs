@@ -274,6 +274,7 @@ mod optionull;
 mod owned_class;
 mod pack_order;
 mod parked_threads;
+mod pure_jdk;
 mod reachable_taint;
 mod recipe_serializer;
 mod scanner_model;
@@ -40412,6 +40413,15 @@ impl<H: Host> Runtime<'_, H> {
             frame_id,
             at,
         );
+        // This call's counter baselines. They are taken before
+        // `mod_count_before`, which can itself count this very call: an
+        // opaque callee handed a `subList` (or a view over a drifted root)
+        // is counted there by `sync_sub_list_arguments` and answered from
+        // the token. A baseline taken after that count would hide it, so
+        // `finish_invoke_dispatch` would skip the reachable taint and leave
+        // the sub-list's parent exact after the callee cleared it (#603 F1).
+        let unknown_before = self.host.counted_unknown_calls();
+        let method_unknown_before = self.counted_boundary_calls(&r, op, receiver.as_ref());
         // A call that may move a host collection's `modCount`
         // (`mod_count.rs`), checked and noted around the dispatch.
         let mod_token = if anchor_replacement.is_none() {
@@ -40434,8 +40444,6 @@ impl<H: Host> Runtime<'_, H> {
         // the operands until the result is known so structural
         // multimap taint is applied exactly when the host counts.
         let taint_receiver = receiver.clone();
-        let unknown_before = self.host.counted_unknown_calls();
-        let method_unknown_before = self.counted_boundary_calls(&r, op, receiver.as_ref());
         let mut dispatched: Option<Value> = None;
         // From here a dispatched arm holds this call's operands, so a throw it
         // raises after the host counted (`List#sort` under a comparator that

@@ -25,3 +25,6 @@ unreachableCollection=1
 unrelatedBesideReachable=2:1
 pureCountedCall=1
 immutableContents=1
+builderNoChain=[x, changed]|
+bufferNoChain=[x, changed]|
+builderSizeOnly=12

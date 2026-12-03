@@ -173,6 +173,23 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) {
+        // A counted call cannot mutate what it cannot reach. Members on the
+        // shared pure-JDK allow-list (`pure_jdk.rs`) run no user code: a
+        // static `Math.clamp` over floats reaches nothing, so it must not walk
+        // every static (#603 F3). `Thread.setUncaughtExceptionHandler` only
+        // stores its handler in the thread (F4); record that edge, as a
+        // `putfield` would, so a later opaque call on the thread still reaches
+        // the handler's captures, and drop the static-graph cache because a
+        // reference write may have added an edge to it.
+        match self.pure_jdk_call(r, receiver, args) {
+            Some(crate::pure_jdk::PureJdkCall::ReachesNothing) => return,
+            Some(crate::pure_jdk::PureJdkCall::StoresField { key, value }) => {
+                self.fields.insert(key, value);
+                self.fields.remove(STATICS_SCANNED);
+                return;
+            }
+            None => {}
+        }
         // The collection read-only exemption is only proven for a known
         // host receiver and keys whose hash/equals cannot run user code.
         // A jar's opaque iterator(), or a Guava get with a jar key, can mutate

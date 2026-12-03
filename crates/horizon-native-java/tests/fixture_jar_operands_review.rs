@@ -205,22 +205,23 @@ fn string_join_prints_jar_char_sequences_through_their_to_string() {
 #[test]
 fn an_lru_map_counts_its_puts() {
     let (_, unknown) = run("lru");
-    for (member, expected) in [
-        (
-            "#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-            3,
-        ),
-        ("#size()I", 1),
-        ("#containsKey(Ljava/lang/Object;)Z", 1),
-    ] {
-        let actual: usize = unknown
-            .iter()
-            .filter(|(call, _)| call.ends_with(member))
-            .map(|(_, count)| count)
-            .sum();
-        assert_eq!(actual, expected, "{member}: {unknown:?}");
-    }
-    assert_eq!(unknown.iter().map(|(_, count)| count).sum::<usize>(), 5);
+    // Owners pinned: the override's own calls and the one `super.put` that
+    // reaches `LinkedHashMap`, so a count moving between them is noticed.
+    assert_eq!(
+        unknown,
+        calls(&[
+            ("demo/Probe$Lru#containsKey(Ljava/lang/Object;)Z", 1),
+            (
+                "demo/Probe$Lru#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                2
+            ),
+            ("demo/Probe$Lru#size()I", 1),
+            (
+                "java/util/LinkedHashMap#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                1
+            ),
+        ])
+    );
 }
 
 /// JDK 25: `[x]|x`: `toString` and `String.join` iterate the override.

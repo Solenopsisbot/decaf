@@ -6,6 +6,7 @@ const PROBE: &str = include_str!("fixtures/reachable_review/Probe.java");
 const MUTATOR: &str = include_str!("fixtures/reachable_review/Mutator.java");
 const METADATA: &str = include_str!("fixtures/reachable_review/ModMetadata.java");
 const ORACLE: &str = include_str!("fixtures/reachable_review/java25.txt");
+const VIEWS_ORACLE: &str = include_str!("fixtures/reachable_review/views.txt");
 #[test]
 fn escaped_and_derived_collections_count_every_later_read() {
     let fixture = javac_fixture::Fixture::build(
@@ -165,6 +166,126 @@ fn escaped_and_derived_collections_count_every_later_read() {
         "uncounted or failed reads: {failures:?}"
     );
 }
+/// #705 refuses the first use of a view a counted call returns, so the
+/// `*View` rows above stop at the producer. These rows keep the taint itself
+/// tested without touching a placeholder: the view exists before the opaque
+/// call (`early*`), or it is what the opaque call is handed and the backing
+/// collection is read after (`via*`). Each later read is pinned to its exact
+/// member and must count once, beside the one opaque `lib/Mutator` call.
+/// Two reads return a reference the row then uses (`getValue`, `next`), so
+/// #705 refuses at that very read, which still proves it counted.
+#[test]
+fn views_made_early_or_passed_in_count_the_backing_reads() {
+    let fixture = javac_fixture::Fixture::build(
+        "reachable-review-views",
+        &[
+            ("demo/Probe.java", PROBE),
+            ("lib/Mutator.java", MUTATOR),
+            (
+                "net/fabricmc/loader/api/metadata/ModMetadata.java",
+                METADATA,
+            ),
+        ],
+    );
+    const TREE_SIZE: &str = "java/util/TreeMap#size()I";
+    const LIST_SIZE: &str = "java/util/ArrayList#size()I";
+    const CONTAINS: &str = "java/util/List#contains(Ljava/lang/Object;)Z";
+    const ADD: &str = "lib/Mutator#add(Ljava/util/Map;)V";
+    const SET: &str = "lib/Mutator#clearAndSet(Ljava/util/List;)V";
+    const CLEAR: &str = "lib/Mutator#clearColl(Ljava/util/Collection;)V";
+    const CLEAR_MAP: &str = "lib/Mutator#clearMap(Ljava/util/Map;)V";
+    // (row, the later read, the opaque call, refused at that read)
+    let rows: &[(&str, &str, &str, bool)] = &[
+        ("earlyEntrySet", "java/util/Set#size()I", ADD, false),
+        ("earlyKeySet", "java/util/Set#size()I", ADD, false),
+        ("earlyValues", "java/util/Collection#size()I", ADD, false),
+        (
+            "earlyStream",
+            "java/util/stream/Stream#count()J",
+            ADD,
+            false,
+        ),
+        (
+            "earlyEntry",
+            "java/util/Map$Entry#getValue()Ljava/lang/Object;",
+            "lib/Mutator#put(Ljava/util/Map;)V",
+            true,
+        ),
+        ("earlyReversed", CONTAINS, SET, false),
+        ("earlySubList", CONTAINS, SET, false),
+        (
+            "earlyIterator",
+            "java/util/Iterator#next()Ljava/lang/Object;",
+            SET,
+            true,
+        ),
+        ("earlyUnmodMap", "java/util/Map#size()I", ADD, false),
+        ("earlySyncMap", "java/util/Map#size()I", ADD, false),
+        ("viaKeySet", TREE_SIZE, CLEAR, false),
+        ("viaValues", TREE_SIZE, CLEAR, false),
+        ("viaEntrySet", TREE_SIZE, CLEAR, false),
+        ("viaReversed", LIST_SIZE, CLEAR, false),
+        ("viaHeadMap", TREE_SIZE, CLEAR_MAP, false),
+        ("viaDescMap", TREE_SIZE, CLEAR_MAP, false),
+        ("viaSeqKeys", TREE_SIZE, CLEAR, false),
+        (
+            "viaIterator",
+            LIST_SIZE,
+            "lib/Mutator#drain(Ljava/util/Iterator;)V",
+            false,
+        ),
+        ("viaSyncList", LIST_SIZE, CLEAR, false),
+        ("viaCheckedList", LIST_SIZE, CLEAR, false),
+        // #603 F1: only the `subList` edge was missed, because the opaque call
+        // was counted inside `mod_count_before`, before the call's baseline.
+        ("viaSubList", LIST_SIZE, CLEAR, false),
+    ];
+    let oracle: std::collections::BTreeMap<&str, &str> = VIEWS_ORACLE
+        .lines()
+        .map(|line| line.split_once('=').unwrap())
+        .collect();
+    assert_eq!(oracle.len(), rows.len(), "one oracle line per row");
+    let mut failures = Vec::new();
+    for &(name, read, opaque, refused) in rows {
+        let java = oracle[name];
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let answer = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            name,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        let calls = host.unknown_host_calls();
+        let count = |member: &str| -> usize {
+            calls
+                .iter()
+                .filter(|(call, _)| call == member)
+                .map(|(_, n)| n)
+                .sum()
+        };
+        eprintln!("{name}: Java={java}, Decaf={answer:?}, calls={calls:?}");
+        let refused_here = matches!(&answer, Err(NativeError::UnknownValueUsed { call })
+            if format!("{}#{}{}", call.owner, call.name, call.descriptor) == read);
+        if count(opaque) != 1 || count(read) != 1 || refused != refused_here {
+            failures.push(format!(
+                "{name}: opaque={} read={} refused_here={refused_here}: {answer:?}",
+                count(opaque),
+                count(read)
+            ));
+        }
+        if !refused && answer.is_err() {
+            failures.push(format!("{name}: unexpected error {answer:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "uncounted backing reads:\n{}",
+        failures.join("\n")
+    );
+}
+
 #[test]
 fn saturation_cost_with_ten_thousand_retained_collections() {
     let mut host = StdHost::new();

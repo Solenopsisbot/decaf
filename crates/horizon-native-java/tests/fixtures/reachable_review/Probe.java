@@ -51,5 +51,31 @@ public class Probe {
  public static String opaqueResultView() { return ""+Mutator.collection().size(); }
  public static String opaqueResultText() { return Mutator.collection().toString(); }
  public static String opaqueResultString() { return String.valueOf(Mutator.collection()); }
+ // #603 review (`views.txt`). #705 refuses the first use of a view a counted
+ // call makes, so the rows above stop at the producer. Here every view is made
+ // BEFORE the opaque call (early*), or the view is what the opaque call gets
+ // (via*): either way the later read must count.
+ static TreeMap<String,String> tm() { var m=new TreeMap<String,String>(); m.put("k","v"); return m; }
+ public static String earlyEntrySet() { var m=tm(); var v=m.entrySet(); Mutator.add(m); return ""+v.size(); }
+ public static String earlyKeySet() { var m=tm(); var v=m.keySet(); Mutator.add(m); return ""+v.size(); }
+ public static String earlyValues() { var m=tm(); var v=m.values(); Mutator.add(m); return ""+v.size(); }
+ public static String earlyStream() { var m=tm(); var s=m.values().stream(); Mutator.add(m); return ""+s.count(); }
+ public static String earlyEntry() { var m=tm(); var e=m.entrySet().iterator().next(); Mutator.put(m); return ""+"changed".equals(e.getValue()); }
+ public static String earlyReversed() { var x=one(); var v=x.reversed(); Mutator.clearAndSet(x); return ""+v.contains("changed"); }
+ public static String earlySubList() { var x=one(); var v=x.subList(0,1); Mutator.clearAndSet(x); return ""+v.contains("changed"); }
+ public static String earlyIterator() { var x=one(); var it=x.iterator(); Mutator.clearAndSet(x); return ""+"changed".equals(it.next()); }
+ public static String earlyUnmodMap() { var m=tm(); var v=Collections.unmodifiableMap(m); Mutator.add(m); return ""+v.size(); }
+ public static String earlySyncMap() { var m=tm(); var v=Collections.synchronizedMap(m); Mutator.add(m); return ""+v.size(); }
+ public static String viaKeySet() { var m=tm(); Mutator.clearColl(m.keySet()); return ""+m.size(); }
+ public static String viaValues() { var m=tm(); Mutator.clearColl(m.values()); return ""+m.size(); }
+ public static String viaEntrySet() { var m=tm(); Mutator.clearColl(m.entrySet()); return ""+m.size(); }
+ public static String viaReversed() { var x=one(); Mutator.clearColl(x.reversed()); return ""+x.size(); }
+ public static String viaHeadMap() { var m=tm(); Mutator.clearMap(m.headMap("z")); return ""+m.size(); }
+ public static String viaDescMap() { var m=tm(); Mutator.clearMap(m.descendingMap()); return ""+m.size(); }
+ public static String viaSeqKeys() { var m=tm(); Mutator.clearColl(((SequencedMap<String,String>)m).sequencedKeySet()); return ""+m.size(); }
+ public static String viaIterator() { var x=one(); Mutator.drain(x.iterator()); return ""+x.size(); }
+ public static String viaSyncList() { var x=one(); Mutator.clearColl(Collections.synchronizedList(x)); return ""+x.size(); }
+ public static String viaCheckedList() { var x=one(); Mutator.clearColl(Collections.checkedList(x,String.class)); return ""+x.size(); }
+ public static String viaSubList() { var x=one(); Mutator.clearColl(x.subList(0,1)); return ""+x.size(); }
  public static void main(String[] names) throws Exception {for(String n:names) System.out.println(n+"="+Probe.class.getMethod(n).invoke(null));}
 }

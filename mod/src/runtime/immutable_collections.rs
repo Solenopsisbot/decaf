@@ -243,32 +243,16 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> bool {
-        let is_inert_operand = |value: &Value| {
-            !crate::runtime::jar_object::is_object(value)
-                && match value {
-                    Value::Void
-                    | Value::Int(_)
-                    | Value::Long(_)
-                    | Value::Float(_)
-                    | Value::Boxed(_)
-                    | Value::Ref(None) => true,
-                    Value::Ref(Some(text)) => {
-                        !self.is_live_stream(text)
-                            && !self.string_builders.contains_key(text)
-                            && !self.host.holds_collection(value)
-                            && !self.host.is_unmodifiable_collection(text)
-                            && self.host.view_copy_source(text).is_none()
-                            && self.host.reversed_view_source(text).is_none()
-                            && self.host.sub_list_link(text).is_none()
-                            && value_class::string_shape(text) == value_class::Shape::String
-                            && matches!(
-                                class_of_text(text).as_deref(),
-                                None | Some("java/lang/String")
-                            )
-                    }
-                    Value::Host(_) => false,
-                }
-        };
+        // A member of the shared pure-JDK allow-list (`pure_jdk.rs`) touches
+        // no identity collection: `Thread.setUncaughtExceptionHandler` only
+        // stores its handler in the thread.
+        if matches!(
+            self.pure_jdk_call(r, receiver, args),
+            Some(crate::runtime::pure_jdk::PureJdkCall::StoresField { .. })
+        ) {
+            return true;
+        }
+        let is_inert_operand = |value: &Value| self.pure_jdk_operand(value);
         if !(receiver.is_none_or(is_inert_operand) && args.iter().all(is_inert_operand)) {
             return false;
         }
@@ -297,36 +281,9 @@ impl<H: Host> Runtime<'_, H> {
             return false;
         }
         // Only `final` JDK value classes (no jar subclassing possible; excludes
-        // non-final value types such as `BigInteger` / `BigDecimal`).
-        matches!(
-            r.owner.as_str(),
-            "java/lang/Boolean"
-                | "java/lang/Byte"
-                | "java/lang/Short"
-                | "java/lang/Character"
-                | "java/lang/Integer"
-                | "java/lang/Long"
-                | "java/lang/Float"
-                | "java/lang/Double"
-                | "java/lang/Math"
-                | "java/lang/StrictMath"
-                | "java/lang/String"
-                | "java/math/MathContext"
-                | "java/math/RoundingMode"
-                | "java/time/Instant"
-                | "java/time/Duration"
-                | "java/time/LocalDate"
-                | "java/time/LocalTime"
-                | "java/time/LocalDateTime"
-                | "java/time/Period"
-                | "java/time/Year"
-                | "java/time/YearMonth"
-                | "java/time/MonthDay"
-                | "java/time/DayOfWeek"
-                | "java/time/Month"
-                | "java/time/ZoneOffset"
-                | "java/util/UUID"
-        )
+        // non-final value types such as `BigInteger` / `BigDecimal`), the same
+        // list the reachable taint exempts (`pure_jdk.rs`, which justifies each).
+        crate::runtime::pure_jdk::is_pure_value_class(&r.owner)
     }
 
     /// Fast O(1) gate for whether any collection in this runtime or host has

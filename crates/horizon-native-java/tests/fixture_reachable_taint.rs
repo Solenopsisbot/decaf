@@ -35,6 +35,9 @@ const COUNTED: &[&str] = &[
     "boundedReach",
     "repeatedViewReach",
     "unrelatedBesideReachable",
+    "builderNoChain",
+    "bufferNoChain",
+    "builderSizeOnly",
 ];
 
 #[test]
@@ -72,8 +75,9 @@ fn reachable_collections_count_and_unreachable_collections_stay_exact() {
         );
         let read = match method {
             "reflectiveArrayReach" => "ArrayList#get",
-            "builderAppendReach" => "StringBuilder#toString",
-            "bufferAppendReach" => "StringBuffer#toString",
+            "builderAppendReach" | "builderNoChain" => "java/lang/StringBuilder#toString()",
+            "bufferAppendReach" | "bufferNoChain" => "java/lang/StringBuffer#toString()",
+            "builderSizeOnly" => "java/lang/StringBuilder#length()I",
             "iteratorAfterReach" => "Iterator#hasNext",
             _ => "List#size",
         };

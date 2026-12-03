@@ -22,4 +22,9 @@ public class Mutator implements net.fabricmc.loader.api.metadata.ModMetadata {
  }
  public static void add(Map<String,String> m){m.put("a","added");}
  public static void clearAndSet(List<String> x){x.set(0,"changed");}
+ // #603 review rows (`views.txt`): a view reaches its backing collection.
+ public static void put(Map<String,String> m){m.put("k","changed");}
+ public static void clearColl(Collection<?> c){c.clear();}
+ public static void clearMap(Map<?,?> m){m.clear();}
+ public static void drain(Iterator<?> it){it.next();it.remove();}
 }

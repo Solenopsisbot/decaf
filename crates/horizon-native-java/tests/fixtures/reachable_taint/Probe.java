@@ -186,6 +186,33 @@ public final class Probe {
         Mutator.run(() -> target.size());
         return "" + target.size();
     }
+    // #603 review: #705 refuses a dereference of a counted `append` result,
+    // so the rows above stop before `toString`. These never use `append`'s
+    // result: the builder's own later reads must count once the tainted list
+    // is appended.
+    public static String builderNoChain() {
+        ArrayList<String> target = list();
+        Mutator.touch(new Object[] {target});
+        StringBuilder text = new StringBuilder();
+        text.append(target);
+        text.append('|');
+        return text.toString();
+    }
+    public static String bufferNoChain() {
+        ArrayList<String> target = list();
+        Mutator.touch(new Object[] {target});
+        StringBuffer text = new StringBuffer();
+        text.append(target);
+        text.append('|');
+        return text.toString();
+    }
+    public static String builderSizeOnly() {
+        ArrayList<String> target = list();
+        Mutator.touch(new Object[] {target});
+        StringBuilder text = new StringBuilder();
+        text.append(target);
+        return "" + text.length();
+    }
     public static void main(String[] args) throws Exception {
         for (String name : args) System.out.println(name + "=" +
             Probe.class.getMethod(name).invoke(null));
