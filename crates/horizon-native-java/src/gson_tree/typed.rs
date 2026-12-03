@@ -627,8 +627,8 @@ impl<H: Host> Runtime<'_, H> {
         for (name, descriptor, serialized) in constant_fields {
             let field = MethodRef {
                 owner: class.to_owned(),
-                name,
-                descriptor,
+                name: name.to_string(),
+                descriptor: descriptor.to_string(),
             };
             let Some(constant) = self
                 .static_fields

@@ -173,8 +173,8 @@ impl NativeJar {
                                     },
                                     callback: MethodRef {
                                         owner: class.name.clone(),
-                                        name: method.name.clone(),
-                                        descriptor: method.descriptor.clone(),
+                                        name: method.name.to_string(),
+                                        descriptor: method.descriptor.to_string(),
                                     },
                                     at: at.clone(),
                                     site: site.clone(),

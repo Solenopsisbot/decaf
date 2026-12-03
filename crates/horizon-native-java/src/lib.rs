@@ -36,7 +36,7 @@ use jar_bytes::JarBytes;
 mod pool_text;
 mod resource_bytes;
 pub use class_bytes::Bytecode;
-use pool_text::PoolText;
+pub use pool_text::PoolText;
 pub use resource_bytes::ResourceBytes;
 mod array_store;
 mod array_views;
@@ -21612,8 +21612,10 @@ fn array_index_out_of_bounds(index: i32, length: usize) -> NativeError {
 
 #[derive(Debug, Clone)]
 pub struct Method {
-    pub name: String,
-    pub descriptor: String,
+    /// The pool's own interned text ([`PoolText`]), so a method costs no
+    /// allocation for its name and descriptor.
+    pub name: PoolText,
+    pub descriptor: PoolText,
     pub access: u16,
     /// The `Code` attribute's bytecode: a range of the class file's own bytes
     /// for a parsed method (see [`class_bytes`]), so a class keeps one copy.
@@ -21650,8 +21652,9 @@ struct ExceptionHandler {
 
 #[derive(Debug, Clone)]
 pub struct Field {
-    pub name: String,
-    pub descriptor: String,
+    /// Interned pool text, as for [`Method`].
+    pub name: PoolText,
+    pub descriptor: PoolText,
     pub access: u16,
 }
 
@@ -23378,8 +23381,8 @@ fn resolve_mixin_accessor(class: &ClassFile, method: &Method) -> Option<MixinAcc
             },
             accessor: MethodRef {
                 owner: class.name.clone(),
-                name: method.name.clone(),
-                descriptor: method.descriptor.clone(),
+                name: method.name.to_string(),
+                descriptor: method.descriptor.to_string(),
             },
             kind,
             static_target: method.is_static(),
@@ -23389,17 +23392,18 @@ fn resolve_mixin_accessor(class: &ClassFile, method: &Method) -> Option<MixinAcc
         .annotations
         .iter()
         .find(|annotation| annotation.descriptor == MIXIN_INVOKER_DESCRIPTOR)?;
-    let name = annotation_element_string(invoker, "value").unwrap_or_else(|| method.name.clone());
+    let name =
+        annotation_element_string(invoker, "value").unwrap_or_else(|| method.name.to_string());
     Some(MixinAccessorPlan {
         target: MethodRef {
             owner: target_owner,
             name,
-            descriptor: method.descriptor.clone(),
+            descriptor: method.descriptor.to_string(),
         },
         accessor: MethodRef {
             owner: class.name.clone(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         },
         kind: MixinAccessorKind::Invoker,
         static_target: method.is_static(),
@@ -23524,8 +23528,8 @@ impl NativeJar {
             for method in &class.methods {
                 let callback = MethodRef {
                     owner: class.name.clone(),
-                    name: method.name.clone(),
-                    descriptor: method.descriptor.clone(),
+                    name: method.name.to_string(),
+                    descriptor: method.descriptor.to_string(),
                 };
                 for annotation in method
                     .annotations
@@ -23724,8 +23728,8 @@ impl NativeJar {
                                     },
                                     callback: MethodRef {
                                         owner: class.name.clone(),
-                                        name: method.name.clone(),
-                                        descriptor: method.descriptor.clone(),
+                                        name: method.name.to_string(),
+                                        descriptor: method.descriptor.to_string(),
                                     },
                                     at: anchor.anchor.clone(),
                                     cancellable,
@@ -23997,13 +24001,13 @@ impl NativeJar {
                 for owner in &targets {
                     let callback = MethodRef {
                         owner: class.name.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let mut target = MethodRef {
                         owner: owner.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let mut reason =
                         overwrite_shape_reason(self, method, &callback, owner, &mut target);
@@ -24110,8 +24114,8 @@ impl NativeJar {
                 {
                     let callback = MethodRef {
                         owner: class.name.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let method_specs = annotation
                         .values
@@ -24236,8 +24240,8 @@ impl NativeJar {
                 {
                     let callback = MethodRef {
                         owner: class.name.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let method_specs = annotation
                         .values
@@ -25414,7 +25418,7 @@ impl NativeJar {
             ))));
         }
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -25517,7 +25521,7 @@ impl NativeJar {
         mixin_config_gate(configs, config_sides, &plan.callback.owner, side)?;
         let (target, _) = self.load_time_target_callback(&plan.target, &plan.callback)?;
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -25531,7 +25535,7 @@ impl NativeJar {
         mixin_config_gate(configs, config_sides, &plan.callback.owner, side)?;
         let (target, _) = self.load_time_target_callback(&plan.target, &plan.callback)?;
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -25545,7 +25549,7 @@ impl NativeJar {
         mixin_config_gate(configs, config_sides, &plan.callback.owner, side)?;
         let (target, _) = self.load_time_target_callback(&plan.target, &plan.callback)?;
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -25845,8 +25849,8 @@ impl NativeJar {
             if let Some((name, descriptor)) = field.or(method) {
                 let member = MethodRef {
                     owner: class.name.clone(),
-                    name: name.clone(),
-                    descriptor: descriptor.clone(),
+                    name: name.to_string(),
+                    descriptor: descriptor.to_string(),
                 };
                 row(&member, &member, "@Mixin-member", true);
             }
@@ -29990,13 +29994,13 @@ impl<H: Host> Runtime<'_, H> {
                         let mut descriptors = entry.base_descriptors.clone();
                         if is_write {
                             args.push(value.cloned().unwrap_or(Value::Ref(None)));
-                            descriptors.push(field.descriptor.clone());
+                            descriptors.push(field.descriptor.to_string());
                         }
                         let expected = if redirect {
                             if is_write {
                                 "V".to_owned()
                             } else {
-                                field.descriptor.clone()
+                                field.descriptor.to_string()
                             }
                         } else {
                             "V".to_owned()
@@ -33117,8 +33121,8 @@ impl<H: Host> Runtime<'_, H> {
                         .map(|field| {
                             (
                                 class.clone(),
-                                field.name.clone(),
-                                field.descriptor.clone(),
+                                field.name.to_string(),
+                                field.descriptor.to_string(),
                                 field.access,
                             )
                         })
@@ -33180,8 +33184,8 @@ impl<H: Host> Runtime<'_, H> {
                         .map(|method| {
                             (
                                 class.clone(),
-                                method.name.clone(),
-                                method.descriptor.clone(),
+                                method.name.to_string(),
+                                method.descriptor.to_string(),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -33451,7 +33455,7 @@ impl<H: Host> Runtime<'_, H> {
                         file.fields
                             .iter()
                             .find(|field| field.name == name)
-                            .map(|field| (field.descriptor.clone(), field.access))
+                            .map(|field| (field.descriptor.to_string(), field.access))
                     })
                 });
             let (descriptor, access) =
@@ -33702,7 +33706,7 @@ impl<H: Host> Runtime<'_, H> {
                     .find(|candidate| {
                         candidate.name == name && arg_count(&candidate.descriptor) == 0
                     })
-                    .map(|candidate| candidate.descriptor.clone())
+                    .map(|candidate| candidate.descriptor.to_string())
             });
         }
         let mut descriptor = String::from("(");
@@ -33718,7 +33722,7 @@ impl<H: Host> Runtime<'_, H> {
                         .find(|candidate| {
                             candidate.name == name && candidate.descriptor.starts_with(&descriptor)
                         })
-                        .map(|candidate| candidate.descriptor.clone())
+                        .map(|candidate| candidate.descriptor.to_string())
                 })
                 .unwrap_or(descriptor),
         )
@@ -33870,7 +33874,7 @@ impl<H: Host> Runtime<'_, H> {
                     .iter()
                     .find(|field| field.name == name)?
                     .descriptor
-                    .clone(),
+                    .to_string(),
             };
             return Some(file.field_annotations(name, &descriptor));
         }
@@ -43728,6 +43732,13 @@ fn name_type(pool: &[Cp], index: u16) -> Result<(String, String), NativeError> {
         x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
     }
 }
+/// [`utf8`] as the pool's shared [`PoolText`], without copying the text.
+fn pool_text(pool: &[Cp], index: u16) -> Result<PoolText, NativeError> {
+    match pool.get(index as usize) {
+        Some(Cp::Utf8(s)) => Ok(s.clone()),
+        x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
+    }
+}
 fn utf8(pool: &[Cp], index: u16) -> Result<String, NativeError> {
     match pool.get(index as usize) {
         Some(Cp::Utf8(s)) => Ok(s.to_string()),
@@ -44967,8 +44978,8 @@ fn read_fields(r: &mut Reader<'_>, pool: &[Cp]) -> Result<Vec<Field>, NativeErro
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let access = r.u2()?;
-        let name = utf8(pool, r.u2()?)?;
-        let descriptor = utf8(pool, r.u2()?)?;
+        let name = pool_text(pool, r.u2()?)?;
+        let descriptor = pool_text(pool, r.u2()?)?;
         skip_attributes(r, pool)?;
         out.push(Field {
             name,
@@ -45018,8 +45029,8 @@ fn read_methods(
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let access = r.u2()?;
-        let name = utf8(pool, r.u2()?)?;
-        let descriptor = utf8(pool, r.u2()?)?;
+        let name = pool_text(pool, r.u2()?)?;
+        let descriptor = pool_text(pool, r.u2()?)?;
         let attrs = r.u2()? as usize;
         let mut code = None;
         let mut max_stack = 0;
@@ -45837,7 +45848,7 @@ fn overwrite_shape_reason(
             method.name
         )),
         [only] => {
-            target.descriptor = only.descriptor.clone();
+            target.descriptor = only.descriptor.to_string();
             if only.descriptor != method.descriptor {
                 Some(format!(
                     "@Overwrite callback {callback_label} does not match any target {target_owner}#{}; the only overload is {}",
@@ -45855,7 +45866,7 @@ fn overwrite_shape_reason(
                 .find(|candidate| candidate.descriptor == method.descriptor);
             match exact {
                 Some(exact) => {
-                    target.descriptor = exact.descriptor.clone();
+                    target.descriptor = exact.descriptor.to_string();
                     if exact.is_static() != method.is_static() {
                         mismatch(&exact.descriptor, exact.is_static())
                     } else {
@@ -46200,8 +46211,8 @@ fn anchor_plan(
         },
         callback: MethodRef {
             owner: mixin.to_owned(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         },
         at: anchor.anchor.clone(),
         site: anchor.target.clone(),

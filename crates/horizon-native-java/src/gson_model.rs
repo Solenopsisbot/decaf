@@ -1167,8 +1167,8 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 fields.push((
                     current.clone(),
-                    field.name.clone(),
-                    field.descriptor.clone(),
+                    field.name.to_string(),
+                    field.descriptor.to_string(),
                     field.access,
                 ));
             }

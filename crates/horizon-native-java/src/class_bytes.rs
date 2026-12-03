@@ -20,8 +20,10 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Bytecode {
     backing: Arc<JarBytes>,
-    start: usize,
-    end: usize,
+    /// The range of `backing` (a class file holds at most 4 GiB, and a `Code`
+    /// body at most 64 KiB, so `u32` offsets keep a method small).
+    start: u32,
+    end: u32,
 }
 
 impl Bytecode {
@@ -32,11 +34,15 @@ impl Bytecode {
     pub(crate) fn range_of(backing: &Arc<JarBytes>, base: &[u8], code: &[u8]) -> Self {
         let at = (code.as_ptr() as usize).checked_sub(base.as_ptr() as usize);
         match at {
-            Some(start) if start + code.len() <= base.len() && base.len() == backing.len() => {
+            Some(start)
+                if start + code.len() <= base.len()
+                    && base.len() == backing.len()
+                    && u32::try_from(start + code.len()).is_ok() =>
+            {
                 Self {
                     backing: Arc::clone(backing),
-                    start,
-                    end: start + code.len(),
+                    start: start as u32,
+                    end: (start + code.len()) as u32,
                 }
             }
             _ => Self::from(code),
@@ -59,7 +65,7 @@ impl Deref for Bytecode {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.backing.bytes()[self.start..self.end]
+        &self.backing.bytes()[self.start as usize..self.end as usize]
     }
 }
 
@@ -71,21 +77,19 @@ impl AsRef<[u8]> for Bytecode {
 
 impl From<Vec<u8>> for Bytecode {
     fn from(bytes: Vec<u8>) -> Self {
-        let end = bytes.len();
-        Self {
-            backing: Arc::new(JarBytes::plain(bytes)),
-            start: 0,
-            end,
-        }
+        Self::from(bytes.as_slice())
     }
 }
 
 impl From<&[u8]> for Bytecode {
+    /// Owned bytes; a synthetic method's code is far below 4 GiB, and longer
+    /// input is cut to what a `u32` range can address rather than wrapping.
     fn from(bytes: &[u8]) -> Self {
+        let end = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         Self {
-            backing: Arc::new(JarBytes::plain(bytes)),
+            backing: Arc::new(JarBytes::plain(&bytes[..end as usize])),
             start: 0,
-            end: bytes.len(),
+            end,
         }
     }
 }

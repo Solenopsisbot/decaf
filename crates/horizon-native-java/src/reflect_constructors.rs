@@ -34,7 +34,7 @@ impl<H: Host> Runtime<'_, H> {
             .methods
             .iter()
             .filter(|method| method.name == "<init>" && (!public_only || method.access & 1 != 0))
-            .map(|method| method.descriptor.clone())
+            .map(|method| method.descriptor.to_string())
             .collect();
         let constructors = descriptors
             .iter()

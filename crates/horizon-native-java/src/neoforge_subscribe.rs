@@ -272,8 +272,8 @@ impl<H: Host> Runtime<'_, H> {
         );
         let handler = MethodRef {
             owner: class.to_owned(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         };
         let listener = BusListener {
             bus: bus.clone(),
