@@ -51,7 +51,7 @@ class ProvisionTests(unittest.TestCase):
             marker.write_text(provision.installation_marker(image, "pin"))
             self.assertFalse(provision.validate(image, "pin", lib))
 
-    def test_concurrent_valid_publisher(self):
+    def test_concurrent_install_and_online_repair(self):
         import concurrent.futures
         import threading
         rendezvous = threading.Barrier(2)
@@ -68,7 +68,8 @@ class ProvisionTests(unittest.TestCase):
             (image / "lib/server/libjvm.so").touch()
             (image / "lib/modules").touch()
             (image / "release").write_text('JAVA_VERSION="25.0.5"\n')
-            rendezvous.wait(timeout=5)
+            if rendezvous is not None:
+                rendezvous.wait(timeout=5)
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(provision, "unpack", unpack), \
              patch.object(provision, "link", link), patch.object(provision.platform, "system", return_value="Linux"), \
@@ -77,13 +78,26 @@ class ProvisionTests(unittest.TestCase):
              concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             futures = [pool.submit(provision.provision, Path(tmp), False) for _ in range(2)]
             self.assertEqual(futures[0].result(), futures[1].result())
-            self.assertEqual(provision.provision(Path(tmp), True), futures[0].result())
+            image = futures[0].result()
+            self.assertEqual(provision.provision(Path(tmp), True), image)
+            (image / "lib/modules").write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "offline"):
+                provision.provision(Path(tmp), True)
+            with patch.object(provision, "unpack", side_effect=OSError("download failed")):
+                with self.assertRaisesRegex(OSError, "download failed"):
+                    provision.provision(Path(tmp), False)
+                self.assertEqual((image / "lib/modules").read_bytes(), b"corrupt")
+            rendezvous = None
+            self.assertEqual(provision.provision(Path(tmp), False), image)
+            self.assertEqual((image / "lib/modules").read_bytes(), b"")
+            self.assertEqual(provision.provision(Path(tmp), True), image)
 
     def test_valid_install_published_at_lookup(self):
         # Publish immediately before the existence check. A stale negative validation
         # followed by an independent exists() check used to reject this case.
         exists = Path.exists
         with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "decaf/runtimes").mkdir(parents=True)
             def publish(path):
                 if path.name.startswith("temurin-25.0.5+8-") and not exists(path):
                     path.mkdir(parents=True)

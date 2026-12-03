@@ -39,20 +39,75 @@ class CliTests(unittest.TestCase):
             jar.writestr("Shim.class", (self.work / "Shim.class").read_bytes())
         return archive
 
-    def cli(self, n=0, **env):
+    def args(self, n=0):
         cp = os.pathsep.join(map(str, [self.rt, self.work / "shim.jar"]))
-        return subprocess.run([os.environ["DECAF_HOTSPOT_BIN"], "copies", "--cp", cp,
-                               "--facts", self.work / "facts", "--n", str(n)],
+        return [os.environ["DECAF_HOTSPOT_BIN"], "copies", "--cp", cp,
+                "--facts", self.work / "facts", "--n", str(n)]
+
+    def cli(self, n=0, *extra, **env):
+        return subprocess.run([*self.args(n), *extra],
                               env={**os.environ, **env}, capture_output=True, text=True, timeout=60)
 
     def test_shutdown(self):
         self.shim(1)
-        hook = self.cli(1)
+        report = self.work / "hook.json"
+        hook = self.cli(1, "--report-file", report)
+        self.assertEqual(json.loads(report.read_text())["status"], "ok")
+        self.assertIn("stdout from shutdown hook", hook.stdout)
         self.assertEqual(hook.returncode, 0, hook.stderr)
         self.assertIn("hook refusal received", hook.stderr)
         stuck = self.cli(2)
         self.assertEqual(stuck.returncode, 124, stuck.stderr)
         self.assertEqual(json.loads(stuck.stdout)["status"], "ok")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX pipes")
+    def test_shutdown_with_unwritable_stderr(self):
+        self.shim(1)
+        for full in [True, False]:
+            with self.subTest(full=full):
+                read_fd, write_fd = os.pipe()
+                try:
+                    if full:
+                        os.set_blocking(write_fd, False)
+                        with self.assertRaises(BlockingIOError):
+                            while True:
+                                os.write(write_fd, b"x" * 4096)
+                        # The timeout diagnostic would fit in a partial page.
+                        with self.assertRaises(BlockingIOError):
+                            while True:
+                                os.write(write_fd, b"x")
+                        os.set_blocking(write_fd, True)
+                    else:
+                        os.close(read_fd)  # No reader: writes get EPIPE.
+                    result = subprocess.run(self.args(2), stdout=subprocess.PIPE,
+                                            stderr=write_fd, timeout=8)
+                    self.assertEqual(result.returncode, 124)
+                    self.assertEqual(json.loads(result.stdout)["status"], "ok")
+                finally:
+                    if full:
+                        os.close(read_fd)
+                    os.close(write_fd)
+
+        # Also exercise an absent fd 2 (EBADF), in addition to a closed pipe reader.
+        result = subprocess.run(self.args(2), preexec_fn=lambda: os.close(2),
+                                stdout=subprocess.PIPE, timeout=8)
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(json.loads(result.stdout)["status"], "ok")
+
+    def test_cached_refusal(self):
+        jar = self.shim(1)
+        env = dict(DECAF_ARCHIVE_MODE="cds", DECAF_ARCHIVE_DIR=str(self.work / "refused"))
+        with zipfile.ZipFile(jar, "a") as z:
+            z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nClass-Path: dep.jar\n\n")
+        first = self.cli(**env)
+        self.assertIn("without application archive: jar declares", first.stderr)
+        again = self.cli(**env)
+        self.assertIn("cached refusal", again.stderr)
+        self.assertEqual(json.loads(again.stdout)["classes_loaded"], 1)
+        self.shim(2)
+        changed = self.cli(**env)
+        self.assertIn("requesting cds archive", changed.stderr)
+        self.assertEqual(json.loads(changed.stdout)["classes_loaded"], 2)
 
     def test_failed_measurement(self):
         self.shim(1)
@@ -81,14 +136,14 @@ class CliTests(unittest.TestCase):
             old = jar.stat()
             first = self.cli(**env)
             self.assertEqual(json.loads(first.stdout)["classes_loaded"], 1, first.stderr)
-            old_dirs = {p for p in cache.iterdir() if p.is_dir()}
+            old_dirs = {p for p in cache.iterdir() if (p / "cache").is_file()}
             self.assertEqual(len(old_dirs), 1, first.stderr)
             self.shim(2)
             os.utime(jar, ns=(old.st_atime_ns, old.st_mtime_ns))
             self.assertEqual(jar.stat().st_size, old.st_size)
             second = self.cli(**env)
             self.assertEqual(json.loads(second.stdout)["classes_loaded"], 2, second.stderr)
-            new_dir, = {p for p in cache.iterdir() if p.is_dir()} - old_dirs
+            new_dir, = {p for p in cache.iterdir() if (p / "cache").is_file()} - old_dirs
             marker = new_dir / "sha256"
             correct = marker.read_bytes()
             marker.write_bytes(next(iter(old_dirs)).name.encode() + correct[64:])

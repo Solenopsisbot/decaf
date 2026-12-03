@@ -9,6 +9,7 @@ class Driver {
     static long[] loadCopies(String[] jars, String facts, int n) throws Exception {
         if (n == 1) {
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                System.out.println("stdout from shutdown hook");
                 try {
                     Bridge.getStatic(0);
                     throw new AssertionError("hook native returned a value");

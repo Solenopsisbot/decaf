@@ -10,7 +10,9 @@ results = Path(sys.argv[1])
 
 
 def read(name):
-    data = json.loads((results / name).read_text())
+    # Only read the dedicated --report-file. Java and shutdown hooks own stdout.
+    with (results / name).open() as report:
+        data = json.load(report)
     if data["status"] != "ok":
         raise ValueError(data)
     return data

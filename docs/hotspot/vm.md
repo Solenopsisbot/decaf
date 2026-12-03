@@ -37,8 +37,13 @@ numeric detach status. Automatic drop performs the same check and logs failures.
 Creation is process-wide. After JNI startup or destruction, another creation attempt requires
 a fresh process. The CLI drops all command-owned JNI references, prints and flushes its JSON
 report, then calls `DestroyJavaVM` on a worker. Both `Vm::destroy` and the CLI give HotSpot
-five seconds. A live non-daemon thread or a stuck shutdown hook triggers a diagnostic and
-hard process exit 124. Embedders can supply a deadline with `destroy_bounded`. The caller must
+five seconds. If a live non-daemon thread or stuck hook exceeds that deadline, the
+library returns `VmError::ShutdownTimeout` to the embedding host. The shutdown worker can
+still be running. Keep the JVM and callback code loaded for the rest of the process.
+The standalone CLI maps this error directly to `_exit(124)` without writing to stderr.
+Pass `--report-file PATH` to any CLI command for a flushed JSON report independent of
+Java stdout, including late output from shutdown hooks. The measurement scripts use this flag.
+Embedders can supply a deadline with `destroy_bounded`. The caller must
 release all JNI references, stop native workers and quiesce callbacks into host-owned data.
 
 **H2 native entry points.** Wrap the outer body of every registered `extern "system"` function
@@ -113,8 +118,14 @@ appends whitespace-separated options. Inherited tuning or properties in `JAVA_TO
 archiving. Archive controls and indirect flag files in those variables cause a configuration error.
 
 Set `DECAF_ARCHIVE_MODE` to `cds` or `aot` and `DECAF_ARCHIVE_DIR` to a host-owned directory.
-Each VM startup hashes the JDK release file, canonical JDK home, profile and effective flags,
-ordered classpath, canonical jar paths, jar timestamps and SHA-256 of **every** jar. A new
+The archive key binds the JDK release file, canonical JDK home, profile and effective flags,
+ordered classpath, canonical jar paths, timestamps and SHA-256 of every jar. On local Unix
+filesystems, digest records match device, inode, size, nanosecond mtime and nanosecond ctime.
+On Windows the equivalent fields are volume serial, file ID, size, last-write time and change
+time. If the filesystem cannot supply that identity, the selector hashes the bytes.
+A changed identity triggers a fresh hash, including when a replacement preserves size and
+mtime. The same check applies to archive bytes. Deterministic manifest Class-Path refusals
+are cached by the complete key. Transient I/O and training failures can retry. A new
 key trains into a private staging directory, verifies the inputs again, and publishes by
 rename under a per-key file lock. Reuse verifies the key and archive content digest. A damaged
 entry is rebuilt under the same lock. Install pack updates
@@ -140,6 +151,33 @@ crates/decaf-hotspot/target/release/decaf-hotspot bare --cp "$cp"
 ```
 
 ## Measurements
+
+### VM creation with cached file digests
+
+Linux x64 agentbox standard-4, Temurin 25.0.5+8, the 69-module linked image, release
+binary and lowmem profile. Each result is the median of three fresh processes after
+one warmup. JVM create time includes archive selection and JNI startup. The CDS cells
+verified that HotSpot loaded the static archive.
+
+| Classpath | Jar contents | No application archive | Warm CDS |
+| --- | ---: | ---: | ---: |
+| 19 jars (runtime, Fabric shims, 17 libraries) | 32.27 MiB | 58.95 ms | 18.06 ms |
+| 200 distinct jar files | 376.84 MiB | 58.55 ms | 24.32 ms |
+
+The larger classpath extends the 19 jars with independent file copies of the libraries.
+It measures lookup cost for 200 files. Initial hashing and archive training occur during
+warmup. The timed processes use a warm filesystem cache.
+
+```bash
+. crates/decaf-hotspot/scripts/build.sh
+rt=crates/decaf-hotspot/scripts/runtime
+"$rt/package-rt.sh" "$OUT/classes" "$OUT/rt.jar"
+export DECAF_JAVA_HOME=/path/to/linked/image
+export LD_LIBRARY_PATH="$DECAF_JAVA_HOME/lib/server"
+unshare -rn python3 "$rt/measure-create.py"
+```
+
+### Profile and tick-loop qualification before digest memoization
 
 Temurin 25.0.5+8, Linux x64, agentbox standard-4 (4 vCPUs, 12 GiB), release harness, same
 linked image throughout. Each cell is the median of three fresh processes. The baseline uses
@@ -207,7 +245,9 @@ exercise a corrupt archive in both auto modes; raise a JNI measurement exception
 bridge native from a shutdown hook; and retain a live non-daemon thread through the deadline.
 The Rust suite checks panic translation, explicit detachment, single-owner creation, archive
 inputs and compile-time rejection of safe VM handle escape. Provisioning tests cover tree
-and marker corruption, offline misses, invalid downloads and competing installers.
+and marker corruption, offline misses, invalid downloads, online repair and competing installers.
+A separate library test returns to the host with a live non-daemon Java worker. CLI regressions
+exercise full and closed stderr pipes, a closed stderr descriptor and shutdown-hook stdout.
 
 ## Provisioning machines without Java
 
@@ -229,7 +269,8 @@ contract in the mod's Rust host, avoiding a player-side Python dependency.
    binds the recipe, pinned build, file paths, modes, symlink targets and SHA-256 of every
    regular file. Offline reuse validates the complete tree and release version. The install
    directory and marker must be host-owned. Concurrent installations reuse the valid winner
-   of atomic publication.
+   of publication under a cross-process file lock. Online mode stages a verified replacement
+   before moving aside a corrupt installation. Offline mode only reuses a valid image.
    The archive and full JDK are discarded after linking.
 5. The helper prints the selected home and exits zero on success. On an unsupported target,
    offline cache miss, fetch, checksum, extraction or link failure it reports the reason and

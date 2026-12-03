@@ -10,13 +10,13 @@
 //!     [--crossings] [--tick-loop TICKS,CALLS,KIB,RETAIN,RING] JAR
 //! decaf-hotspot copies --facts F --cp CP --n N JAR...
 //! ```
-//! JVM options come from `DECAF_JVM_OPTS` (space separated). Each command prints one JSON
-//! object on stdout.
+//! JVM options come from `DECAF_JVM_OPTS` (space separated). Pass --report-file PATH for a dedicated JSON
+//! report. By default the CLI prints the report to stdout alongside Java output.
 
 mod bridge;
 mod facts;
 
-use decaf_hotspot::vm::{Vm, VmConfig};
+use decaf_hotspot::vm::{Vm, VmConfig, VmError};
 use horizon_native_java::{Host, MethodRef, NativeJar, StdHost, Value};
 use jni::objects::{JObject, JObjectArray, JValue};
 use jni::{JNIEnv, NativeMethod};
@@ -45,6 +45,7 @@ fn ms(t: Instant) -> f64 {
 
 struct Args {
     cmd: String,
+    report_file: Option<PathBuf>,
     facts: String,
     cp: String,
     kind: String,
@@ -59,6 +60,7 @@ fn parse_args() -> Args {
     let mut it = std::env::args().skip(1);
     let mut a = Args {
         cmd: it.next().unwrap_or_default(),
+        report_file: None,
         facts: String::new(),
         cp: String::new(),
         kind: "main".into(),
@@ -70,6 +72,7 @@ fn parse_args() -> Args {
     };
     while let Some(x) = it.next() {
         match x.as_str() {
+            "--report-file" => a.report_file = Some(it.next().unwrap_or_default().into()),
             "--facts" => a.facts = it.next().unwrap_or_default(),
             "--cp" => a.cp = it.next().unwrap_or_default(),
             "--kind" => a.kind = it.next().unwrap_or_default(),
@@ -187,6 +190,17 @@ fn extract_nested(jar: &Path, out: &Path, found: &mut Vec<String>) -> Result<(),
 
 fn main() {
     let args = parse_args();
+    use std::io::Write;
+    let mut output: Box<dyn Write> = match args.report_file {
+        Some(ref path) => match std::fs::File::create(path) {
+            Ok(file) => Box::new(file),
+            Err(e) => {
+                eprintln!("opening report {}: {e}", path.display());
+                std::process::exit(1);
+            }
+        },
+        None => Box::new(std::io::stdout()),
+    };
     let mut owner = None;
     let result = match args.cmd.as_str() {
         "bare" => bare(&args, &mut owner),
@@ -194,22 +208,28 @@ fn main() {
         "copies" => copies(&args, &mut owner),
         other => Err(format!("unknown command {other:?}")),
     };
-    let status = match result {
-        Ok(report) => {
-            println!("{report}");
-            0
-        }
-        Err(e) => {
-            println!("{}", json!({"status": "error", "error": e}));
-            1
-        }
+    let (report, mut status) = match result {
+        Ok(report) => (report, 0),
+        Err(e) => (json!({"status": "error", "error": e}), 1),
     };
+    if writeln!(output, "{report}")
+        .and_then(|_| output.flush())
+        .is_err()
+    {
+        status = 1;
+    }
+    drop(output);
     if let Some(vm) = owner {
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
         // SAFETY: command-owned JNI refs and workers have finished. Hooks enter the
         // guarded native boundary on Java-managed threads.
-        if let Err(e) = unsafe { vm.destroy_bounded(std::time::Duration::from_secs(5)) } {
+        if let Err(e) = unsafe { vm.destroy() } {
+            if matches!(e, VmError::ShutdownTimeout) {
+                // Even a single stderr write can block. The report is already flushed.
+                unsafe extern "C" {
+                    fn _exit(status: i32) -> !;
+                }
+                unsafe { _exit(124) }
+            }
             eprintln!("Decaf: {e}");
             std::process::exit(1);
         }

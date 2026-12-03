@@ -36,6 +36,10 @@ pub enum VmError {
     Unmanaged(String),
     #[error("starting JVM shutdown worker: {0}")]
     ShutdownWorker(#[source] std::io::Error),
+    #[error("HotSpot shutdown exceeded its deadline")]
+    ShutdownTimeout,
+    #[error("HotSpot shutdown worker disconnected")]
+    ShutdownDisconnected,
     #[error("destroying HotSpot: {0}")]
     Destroy(#[source] JniError),
 }
@@ -87,6 +91,9 @@ pub struct Vm(JavaVM);
 
 impl Vm {
     pub fn create(config: &VmConfig) -> Result<Self, VmError> {
+        if STARTED.load(Ordering::Acquire) {
+            return Err(VmError::AlreadyStarted);
+        }
         let path = config.java_home.join("release");
         let release =
             std::fs::read_to_string(&path).map_err(|source| VmError::Release { path, source })?;
@@ -154,6 +161,9 @@ impl Vm {
             class_path: config.class_path.clone(),
             options,
         };
+        if STARTED.swap(true, Ordering::AcqRel) {
+            return Err(VmError::AlreadyStarted);
+        }
         let managed = if implicit && env::var_os("DECAF_ARCHIVE_MODE").is_some() {
             eprintln!("Decaf: implicit JVM options present; starting without application archive");
             vec!["-Xshare:off".into()]
@@ -165,10 +175,9 @@ impl Vm {
         for opt in effective.options.iter().chain(&managed) {
             args = args.option(opt.as_str());
         }
-        let args = args.build()?;
-        if STARTED.swap(true, Ordering::AcqRel) {
-            return Err(VmError::AlreadyStarted);
-        }
+        let args = args.build().inspect_err(|_| {
+            STARTED.store(false, Ordering::Release);
+        })?;
         let dir = if cfg!(windows) {
             "bin/server"
         } else {
@@ -200,7 +209,7 @@ impl Vm {
             .map_err(VmError::Attach)
     }
 
-    /// Destroy the VM after reporting. On timeout hard-exit the process with status 124.
+    /// Destroy the VM after reporting. On timeout the worker retains the VM and continues shutdown.
     ///
     /// # Safety
     /// The caller must uphold the same contract as `destroy`.
@@ -215,18 +224,15 @@ impl Vm {
             .map_err(VmError::ShutdownWorker)?;
         match rx.recv_timeout(deadline) {
             Ok(result) => result,
-            Err(_) => {
-                eprintln!("Decaf: JVM shutdown did not finish; exiting with status 124");
-                unsafe extern "C" {
-                    fn _exit(status: i32) -> !;
-                }
-                // SAFETY: process termination with no atexit callbacks into HotSpot.
-                unsafe { _exit(124) }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(VmError::ShutdownTimeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(VmError::ShutdownDisconnected)
             }
         }
     }
 
-    /// Destroy this VM with the default five-second deadline. Timeout exits the process.
+    /// Destroy this VM with the default five-second deadline. Timeout leaves shutdown in progress.
+    /// Keep the JVM library, registered native code and callback dependencies loaded.
     ///
     /// # Safety
     /// Release all JNI state first, including global/weak references and independent
@@ -325,6 +331,11 @@ mod tests {
             owner
         });
         assert!(matches!(Vm::create(&config), Err(VmError::AlreadyStarted)));
+        // Even an invalid second config is rejected before inspecting any files.
+        assert!(matches!(
+            Vm::create(&bad_home),
+            Err(VmError::AlreadyStarted)
+        ));
         let barrier = Barrier::new(4);
         std::thread::scope(|s| {
             for _ in 0..4 {

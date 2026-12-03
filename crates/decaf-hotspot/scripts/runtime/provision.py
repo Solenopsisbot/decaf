@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Resolve a pinned linked VM under GAME_DATA/decaf/runtimes, or signal interpreter fallback."""
+from contextlib import contextmanager
 import argparse
 import hashlib
 import http.client
@@ -109,6 +110,21 @@ def validate(image, spec, vm_lib):
         return False
 
 
+@contextmanager
+def publication_lock(root):
+    # A permanent lock file serializes publishers through the two renames used for repair.
+    # The OS releases the lock when a publisher dies.
+    with (root / ".publish.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def provision(data, offline):
     target = platform.system(), platform.machine()
     if target not in ASSETS:
@@ -120,10 +136,8 @@ def provision(data, offline):
     vm_lib = {"Linux": "lib/server/libjvm.so", "Darwin": "lib/server/libjvm.dylib",
               "Windows": "bin/server/jvm.dll"}[target[0]]
 
-    if image.exists():
-        if validate(image, spec, vm_lib):
-            return image
-        raise ValueError(f"invalid runtime at {image}")
+    if image.exists() and validate(image, spec, vm_lib):
+        return image
     if offline:
         raise ValueError("offline and no completed pinned image is installed")
     root.mkdir(parents=True, exist_ok=True)
@@ -146,10 +160,18 @@ def provision(data, offline):
         (staged / MARKER).write_text(installation_marker(staged, spec))
         if not validate(staged, spec, vm_lib):
             raise ValueError("invalid linked image")
-        try:
-            staged.rename(image)
-        except OSError:
-            if not validate(image, spec, vm_lib):  # Another game process may have won publication.
+        with publication_lock(root):
+            if validate(image, spec, vm_lib):
+                return image
+            old = work / "invalid-image"
+            replaced = os.path.lexists(image)
+            if replaced:
+                image.rename(old)
+            try:
+                staged.rename(image)
+            except OSError:
+                if replaced:
+                    old.rename(image)
                 raise
     return image
 

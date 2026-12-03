@@ -15,17 +15,9 @@ for path in [f"{R}/all.jsonl"] + sorted(glob.glob(f"{R}/../measure2/all.jsonl"))
         if not l.strip():
             continue
         r = json.loads(l)
-        # HotSpot may print a verification note to stdout ahead of the report: the report is
-        # the last line.
-        if r.get("status") == "unparsable" and r.get("raw", "").strip():
-            try:
-                d = json.loads(r["raw"].strip().splitlines()[-1])
-                d.update(label=r["label"], config=r["config"], run=r["run"])
-                if d.get("cmd") == "copies":
-                    d["label"] = "copies_n%d" % d["n"]
-                r = d
-            except Exception:
-                pass
+        # Rows originate from --report-file. Surface a broken report with its run label.
+        if r.get("status") == "unparsable":
+            raise ValueError(f"{path}: invalid report for {r['label']}/{r['config']}/{r['run']}: {r['error']}")
         rows.append(r)
 by = defaultdict(list)
 for r in rows:

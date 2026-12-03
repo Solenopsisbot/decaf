@@ -7,13 +7,7 @@ use std::{
     process::Command,
 };
 
-fn digest(path: &Path) -> io::Result<[u8; 32]> {
-    let mut h = Sha256::new();
-    io::copy(&mut fs::File::open(path)?, &mut h)?;
-    Ok(h.finalize().into())
-}
-
-fn key(config: &VmConfig, mode: &str, jars: &[PathBuf]) -> io::Result<String> {
+fn key(config: &VmConfig, mode: &str, jars: &[PathBuf], digests: &Path) -> io::Result<String> {
     let mut hash = Sha256::new();
     let mut field = |b: &[u8]| {
         hash.update((b.len() as u64).to_be_bytes());
@@ -21,7 +15,9 @@ fn key(config: &VmConfig, mode: &str, jars: &[PathBuf]) -> io::Result<String> {
     };
     field(b"decaf-archive-v2");
     field(mode.as_bytes());
-    field(&digest(&config.java_home.join("release"))?);
+    field(&crate::file_digest::hash(fs::File::open(
+        config.java_home.join("release"),
+    )?)?);
     field(
         config
             .java_home
@@ -32,7 +28,7 @@ fn key(config: &VmConfig, mode: &str, jars: &[PathBuf]) -> io::Result<String> {
     field(config.class_path.as_bytes());
     for jar in jars {
         field(jar.canonicalize()?.as_os_str().as_encoded_bytes());
-        field(&digest(jar)?);
+        field(&crate::file_digest::cached(digests, jar)?);
         let mtime = fs::metadata(jar)?
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)
@@ -47,7 +43,7 @@ fn key(config: &VmConfig, mode: &str, jars: &[PathBuf]) -> io::Result<String> {
 
 // Check indirect inputs on a cache miss. A hit authenticates the manifest along
 // with all other bytes of the previously checked jars.
-fn check_manifests(jars: &[PathBuf]) -> io::Result<()> {
+fn has_indirect_classpath(jars: &[PathBuf]) -> io::Result<bool> {
     for jar in jars {
         // A jar manifest can extend the effective classpath beyond the supplied paths.
         // Such jars need a full manifest dependency walk; leave caching off for them.
@@ -65,17 +61,14 @@ fn check_manifests(jars: &[PathBuf]) -> io::Result<()> {
                 line.get(..11)
                     .is_some_and(|h| h.eq_ignore_ascii_case("Class-Path:"))
             }) {
-                return Err(io::Error::other(
-                    "jar declares an indirect manifest Class-Path",
-                ));
+                return Ok(true);
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn train(config: &VmConfig, mode: &str, jars: &[PathBuf], work: &Path) -> io::Result<()> {
-    check_manifests(jars)?;
     let archive = work.join("cache");
     let command = || {
         let mut java = Command::new(config.java_home.join("bin/java"));
@@ -123,9 +116,9 @@ fn train(config: &VmConfig, mode: &str, jars: &[PathBuf], work: &Path) -> io::Re
     Ok(())
 }
 
-fn manifest(id: &str, archive: &Path) -> io::Result<Vec<u8>> {
+fn manifest(id: &str, archive: &Path, digests: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = id.as_bytes().to_vec();
-    bytes.extend(digest(archive)?);
+    bytes.extend(crate::file_digest::cached(digests, archive)?);
     Ok(bytes)
 }
 
@@ -159,12 +152,19 @@ fn select(config: &VmConfig, mode: &str, root: &Path) -> io::Result<PathBuf> {
             "expected runtime jar, shim jar and explicit classpath jars",
         ));
     }
-    let id = key(config, mode, &jars)?;
-    fs::create_dir_all(root)?;
+    let digests = root.join("file-digests");
+    fs::create_dir_all(&digests)?;
+    let id = key(config, mode, &jars, &digests)?;
+    let refusal = root.join(format!("{id}.indirect-classpath"));
+    let refused = || io::Error::other("jar declares an indirect manifest Class-Path");
+    if refusal.is_file() {
+        return Err(io::Error::other(format!("cached refusal: {}", refused())));
+    }
     let dest = root.canonicalize()?.join(&id);
     let cache = dest.join("cache");
-    let valid =
-        || -> io::Result<bool> { Ok(fs::read(dest.join("sha256"))? == manifest(&id, &cache)?) };
+    let valid = || -> io::Result<bool> {
+        Ok(fs::read(dest.join("sha256"))? == manifest(&id, &cache, &digests)?)
+    };
     if valid().unwrap_or(false) {
         return Ok(cache);
     }
@@ -181,16 +181,22 @@ fn select(config: &VmConfig, mode: &str, root: &Path) -> io::Result<PathBuf> {
     if valid().unwrap_or(false) {
         return Ok(cache);
     }
+    if refusal.is_file() || has_indirect_classpath(&jars)? {
+        if key(config, mode, &jars, &digests)? == id {
+            fs::File::create(refusal)?;
+        }
+        return Err(refused());
+    }
     let stage = tempfile::tempdir_in(root)?;
     train(config, mode, &jars, stage.path())?;
-    if key(config, mode, &jars)? != id {
+    if key(config, mode, &jars, &digests)? != id {
         return Err(io::Error::other(
             "classpath changed during archive training",
         ));
     }
     fs::write(
         stage.path().join("sha256"),
-        manifest(&id, &stage.path().join("cache"))?,
+        manifest(&id, &stage.path().join("cache"), &digests)?,
     )?;
     if dest.exists() {
         eprintln!("Decaf: replacing archive with invalid key or checksum");
@@ -258,14 +264,15 @@ mod tests {
             fs::write(jar, empty).unwrap();
         }
         fs::write(home.path().join("release"), "one").unwrap();
-        let original = key(&cfg, "cds", &jars).unwrap();
-        assert_ne!(original, key(&cfg, "aot", &jars).unwrap());
+        let digests = home.path();
+        let original = key(&cfg, "cds", &jars, digests).unwrap();
+        assert_ne!(original, key(&cfg, "aot", &jars, digests).unwrap());
         let reversed = [jars[1].clone(), jars[0].clone()];
-        assert_ne!(original, key(&cfg, "cds", &reversed).unwrap());
+        assert_ne!(original, key(&cfg, "cds", &reversed, digests).unwrap());
         cfg.options.push("-Xss4m".into());
-        assert_ne!(original, key(&cfg, "cds", &jars).unwrap());
+        assert_ne!(original, key(&cfg, "cds", &jars, digests).unwrap());
         cfg.options.clear();
         fs::write(home.path().join("release"), "two").unwrap();
-        assert_ne!(original, key(&cfg, "cds", &jars).unwrap());
+        assert_ne!(original, key(&cfg, "cds", &jars, digests).unwrap());
     }
 }
