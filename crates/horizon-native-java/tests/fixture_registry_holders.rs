@@ -9,7 +9,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::StdHost;
+use horizon_native_java::{NativeError, StdHost, Value};
 use javac_fixture::Fixture;
 
 const PROBE: &str = include_str!("fixtures/registry_holders/demo/Probe.java");
@@ -78,56 +78,88 @@ fn holder_members_and_identity_match_real_java25() {
     }
 }
 
+/// Every unknown registry row counts its own lookup exactly once. Since #705 a
+/// counted reference is opaque: the `containsKey` rows answer the counted
+/// boolean placeholder, and the `Optional`/value rows refuse when the probe
+/// observes the opaque answer (`isPresent()`, `!= null`), naming that lookup.
+/// A later lookup of a known key stays exact and uncounted.
 #[test]
 fn unknown_registry_rows_are_counted_and_later_reads_remain_counted() {
     let fixture = fixture("registry-holders-counted");
     let mut host = fixture.jar.seed_host(StdHost::new());
+    // (probe, counted lookup, whether the probe refuses on the lookup's answer)
     let counted_rows = [
         (
             "unknownBlockContains",
             "net/minecraft/core/DefaultedRegistry#containsKey(Lnet/minecraft/resources/Identifier;)Z",
+            false,
         ),
         (
             "unknownItemGet",
             "net/minecraft/core/DefaultedRegistry#get(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+            true,
         ),
         (
             "unknownItemKeyGet",
             "net/minecraft/core/Registry#get(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;",
+            true,
         ),
         (
             "unknownItemKeyOptional",
             "net/minecraft/core/Registry#getOptional(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;",
+            true,
         ),
         (
             "unknownRegistryContains",
             "net/minecraft/core/Registry#containsKey(Lnet/minecraft/resources/Identifier;)Z",
+            false,
         ),
         (
             "unknownRegistryGet",
             "net/minecraft/core/Registry#getOptional(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+            true,
         ),
         (
             "unknownEntityContains",
             "net/minecraft/core/DefaultedRegistry#containsKey(Lnet/minecraft/resources/Identifier;)Z",
+            false,
         ),
         (
             "unknownEntityGet",
             "net/minecraft/core/DefaultedRegistry#getOptional(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+            true,
         ),
         (
             "unknownEntityValue",
             "net/minecraft/core/DefaultedRegistry#getValue(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;",
+            true,
         ),
     ];
-    for (method, call) in counted_rows {
+    for (method, call, refuses) in counted_rows {
         let call_before = host
             .unknown_host_calls()
             .iter()
             .find(|(name, _)| name == call)
             .map_or(0, |(_, count)| *count);
         let before = host.unknown_host_call_count();
-        let _ = fixture.text_on(&mut host, method);
+        let answer = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        match &answer {
+            Err(NativeError::UnknownValueUsed { call: used }) if refuses => assert_eq!(
+                format!("{}#{}{}", used.owner, used.name, used.descriptor),
+                call,
+                "{method}"
+            ),
+            // The counted boolean's neutral placeholder; not the JVM's answer.
+            Ok(Value::Ref(Some(_))) if !refuses => {}
+            other => panic!("{method}: unexpected {other:?}"),
+        }
         assert_eq!(host.unknown_host_call_count(), before + 1, "{method}");
         assert!(
             host.unknown_host_calls()
