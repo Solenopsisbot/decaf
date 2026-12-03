@@ -49,6 +49,7 @@ mod bootstrap_mixins;
 pub use bootstrap_mixins::{BootstrapUnit, run_bootstrap_injectors};
 mod boxed;
 pub mod brigadier;
+mod call_log;
 mod callback_marker;
 mod charset_decoder;
 mod checkcast;
@@ -484,7 +485,7 @@ impl Value {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MethodRef {
     pub owner: String,
     pub name: String,
@@ -4226,11 +4227,11 @@ pub struct StdHost {
     /// `None` keeps both questions unanswered instead of inventing a release.
     game_version: Option<String>,
     development_environment: bool,
-    calls: Vec<MethodRef>,
+    calls: call_log::Log<MethodRef>,
     /// A one-shot raw-bit conversion may consume only the immediately
     /// preceding seeded RandomSource draw; it is cleared by every other call.
     random_bit_scope: Option<MethodRef>,
-    invocations: Vec<HostInvocation>,
+    invocations: call_log::Log<HostInvocation>,
     posted_events: Vec<Value>,
     /// Text the jar wrote to `System.out`, kept for callers that show it (the game's mod). The
     /// interpreter's own `io_writers` sink lives for one invocation; this one outlives them.
@@ -4742,9 +4743,9 @@ impl StdHost {
             environment_type: "CLIENT".into(),
             game_version: None,
             development_environment: false,
-            calls: Vec::new(),
+            calls: Default::default(),
             random_bit_scope: None,
-            invocations: Vec::new(),
+            invocations: Default::default(),
             posted_events: Vec::new(),
             console_out: String::new(),
             io_paths: BTreeMap::new(),
@@ -6315,8 +6316,13 @@ impl StdHost {
         self.lazy_optionals.get(marker).cloned()
     }
 
+    /// Number of recorded calls, including repeated invocations.
+    pub fn recorded_call_count(&self) -> usize {
+        self.calls.len()
+    }
+
     pub fn calls(&self) -> &[MethodRef] {
-        &self.calls
+        self.calls.as_slice()
     }
 
     /// Register a vanilla-shaped `BlockPlaceContext` snapshot for a virtual
@@ -6637,7 +6643,7 @@ impl StdHost {
     }
 
     pub fn invocations(&self) -> &[HostInvocation] {
-        &self.invocations
+        self.invocations.as_slice()
     }
 
     /// Create the output collector used when a Fabric creative-tab callback fires.
@@ -7586,12 +7592,8 @@ impl StdHost {
         if self.suppress_call_log_depth > 0 && !crate::runtime::events::read_back_call(r) {
             return;
         }
-        self.calls.push(r.clone());
-        self.invocations.push(HostInvocation {
-            method: r.clone(),
-            receiver: receiver.cloned(),
-            args: args.to_vec(),
-        });
+        let method_hash = self.calls.record(r);
+        self.invocations.record(method_hash, r, receiver, args);
     }
 
     fn argument<'a>(
@@ -10213,7 +10215,9 @@ impl Host for StdHost {
         // `null`), except the initializer error that wraps the `<clinit>`
         // throw, whose cause this host never held: left unrecorded, counted.
         if !marker.starts_with("java/lang/ExceptionInInitializerError#") {
-            self.throwable_causes.insert(marker.to_owned(), None);
+            // The message row alone establishes that default; only an
+            // explicit cause needs another copy of the allocation key.
+            self.throwable_causes.remove(marker);
         }
         self.throwable_messages.insert(marker.to_owned(), message);
     }
@@ -12969,6 +12973,8 @@ impl Host for StdHost {
             // host never held (#257's review), so that one is counted.
             if (r.name.as_str(), r.descriptor.as_str()) == ("getCause", "()Ljava/lang/Throwable;")
                 && !self.throwable_causes.contains_key(&marker)
+                && (!self.throwable_messages.contains_key(&marker)
+                    || marker.starts_with("java/lang/ExceptionInInitializerError#"))
             {
                 return self.unknown_host_call(r);
             }
@@ -20090,7 +20096,7 @@ fn host_call_context(host: &StdHost, error: NativeError) -> NativeError {
     if host.suppress_call_log_depth > 0 {
         return NativeError::Metadata(message);
     }
-    let Some(call) = host.calls.last() else {
+    let Some(call) = host.calls.iter().next_back() else {
         return NativeError::Metadata(message);
     };
     NativeError::Metadata(format!(

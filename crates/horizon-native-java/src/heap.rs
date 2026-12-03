@@ -417,7 +417,7 @@ impl StdHost {
         // what any call left with the host lives in a table listed here (or
         // keyed by its object, `keyed_texts`). Rooting the whole log kept
         // every object a jar ever made alive (#197).
-        for invocation in &self.invocations {
+        for invocation in self.invocations.iter() {
             if !crate::events::read_back_call(&invocation.method) {
                 continue;
             }
@@ -869,7 +869,7 @@ fn heap_entries(heap: &JavaHeap, host: &StdHost) -> usize {
 }
 
 /// The tables [`heap_entries`] counts, by name.
-fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 19] {
+fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 22] {
     [
         ("fields", heap.fields.len()),
         ("arrays", heap.arrays.len()),
@@ -880,6 +880,9 @@ fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize);
         ("set_from_map_views", host.set_from_map_views.len()),
         ("random_sources", host.random_sources.len()),
         ("iterators", host.iterators.len()),
+        ("throwable_messages", host.throwable_messages.len()),
+        ("throwable_causes", host.throwable_causes.len()),
+        ("throwable_suppressed", host.throwable_suppressed.len()),
         ("component_states", host.component_states.len()),
         ("ranged_attributes", host.ranged_attributes.len()),
         ("voxel_shapes", host.voxel_shapes.len()),
@@ -2767,20 +2770,23 @@ mod tests {
     #[test]
     fn only_a_registration_in_the_call_log_keeps_its_objects() {
         let (mut host, mut heap) = graph("demo/Elsewhere");
-        host.invocations.push(logged(
-            "java/util/ArrayList",
-            "add",
-            "(Ljava/lang/Object;)Z",
-            vec![text("demo/Node#1")],
-        ));
-        host.invocations
-            .push(logged("java/lang/Object", "<init>", "()V", vec![]));
-        host.invocations.push(logged(
-            "net/neoforged/bus/api/IEventBus",
-            "register",
-            "(Ljava/lang/Object;)V",
-            vec![text("demo/Node#3")],
-        ));
+        for call in [
+            logged(
+                "java/util/ArrayList",
+                "add",
+                "(Ljava/lang/Object;)Z",
+                vec![text("demo/Node#1")],
+            ),
+            logged("java/lang/Object", "<init>", "()V", vec![]),
+            logged(
+                "net/neoforged/bus/api/IEventBus",
+                "register",
+                "(Ljava/lang/Object;)V",
+                vec![text("demo/Node#3")],
+            ),
+        ] {
+            host.record(&call.method, call.receiver.as_ref(), &call.args);
+        }
         collect(&mut heap, &mut host, &[]);
         assert_eq!(objects(&heap), ["demo/Node#3", "demo/Node#4"]);
     }
