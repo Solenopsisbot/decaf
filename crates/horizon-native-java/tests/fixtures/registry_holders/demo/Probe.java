@@ -1,17 +1,19 @@
 package demo;
 
-import java.util.Optional;
-import net.minecraft.core.DefaultedRegistry;
+import net.minecraft.core.Holder;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 
+@SuppressWarnings({"rawtypes", "unchecked"})
 public final class Probe {
     private static Identifier id(String value) { return Identifier.parse(value); }
 
     public static String rows() {
-        DefaultedRegistry<Object> blocks = BuiltInRegistries.BLOCK;
-        DefaultedRegistry<Object> items = BuiltInRegistries.ITEM;
-        DefaultedRegistry<Object> entities = BuiltInRegistries.ENTITY_TYPE;
+        Registry blocks = BuiltInRegistries.BLOCK;
+        Registry items = BuiltInRegistries.ITEM;
+        Registry entities = BuiltInRegistries.ENTITY_TYPE;
         Object stone = blocks.getValue(id("minecraft:stone"));
         Object diamond = items.getValue(id("minecraft:diamond"));
         return String.join("|",
@@ -28,6 +30,20 @@ public final class Probe {
             Boolean.toString(items.getResourceKey(diamond).isPresent()));
     }
 
+    public static String holders() {
+        Registry blocks = BuiltInRegistries.BLOCK;
+        Holder.Reference first = (Holder.Reference) blocks.get(id("minecraft:stone")).get();
+        Holder.Reference second = (Holder.Reference) blocks.get(id("minecraft:stone")).get();
+        ResourceKey key = ResourceKey.create(blocks.key(), id("minecraft:stone"));
+        Holder.Reference byKey = (Holder.Reference) blocks.get(key).get();
+        return first.getClass().getName() + "|" + first.isBound() + "|"
+            + (first == second) + "|" + first.equals(second) + "|" + (first == byKey)
+            + "|" + (first.value() == blocks.getValue(id("minecraft:stone")))
+            + "|" + first.is(id("minecraft:stone")) + "|" + first.is(id("minecraft:dirt"))
+            + "|" + first.is(key) + "|" + (first.key() == key) + "|" + first.key()
+            + "|" + (blocks.getOptional(key).get() == first.value());
+    }
+
     public static String unknownBlockContains() {
         return Boolean.toString(BuiltInRegistries.BLOCK.containsKey(id("minecraft:unknown_block")));
     }
@@ -36,12 +52,24 @@ public final class Probe {
         return Boolean.toString(BuiltInRegistries.ITEM.get(id("minecraft:unknown_item")).isPresent());
     }
 
-    public static String unknownBiomeContains() {
-        return Boolean.toString(BuiltInRegistries.BIOME.containsKey(id("minecraft:unknown_biome")));
+    public static String unknownItemKeyGet() {
+        Registry registry = BuiltInRegistries.ITEM;
+        ResourceKey key = ResourceKey.create(registry.key(), id("minecraft:unknown_item"));
+        return Boolean.toString(registry.get(key).isPresent());
     }
 
-    public static String unknownBiomeGet() {
-        return Boolean.toString(BuiltInRegistries.BIOME.getOptional(id("minecraft:unknown_biome")).isPresent());
+    public static String unknownItemKeyOptional() {
+        Registry registry = BuiltInRegistries.ITEM;
+        ResourceKey key = ResourceKey.create(registry.key(), id("minecraft:unknown_item"));
+        return Boolean.toString(registry.getOptional(key).isPresent());
+    }
+
+    public static String unknownRegistryContains() {
+        return Boolean.toString(BuiltInRegistries.MOB_EFFECT.containsKey(id("minecraft:unknown_biome")));
+    }
+
+    public static String unknownRegistryGet() {
+        return Boolean.toString(BuiltInRegistries.MOB_EFFECT.getOptional(id("minecraft:unknown_biome")).isPresent());
     }
 
     public static String unknownEntityContains() {

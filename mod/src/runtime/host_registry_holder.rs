@@ -429,29 +429,31 @@ fn registry_call(
     let registry = crate::runtime::host_registry::registry_id(receiver)?.to_owned();
     match (r.name.as_str(), r.descriptor.as_str()) {
         ("get", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
-        | ("getOptional", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
         | ("get", "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;") => {
             let Some(id) = args.first().and_then(|value| id_argument(&registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
-            if matches!(registry.as_str(), "minecraft:block" | "minecraft:item") {
-                if let Some(value) = vanilla_value(&registry, &id) {
-                    return Some(Ok(crate::runtime::host_optional::optional_wrap(value)));
-                }
-                if let Some(holder) = observed_holder(host, receiver, &id) {
-                    return Some(Ok(crate::runtime::host_optional::optional_wrap(holder)));
-                }
-                return Some(host.unknown_host_call(r));
-            }
-            if registry == "minecraft:entity_type"
-                && let Some(value) = crate::runtime::vanilla_entity_types::handle(&id)
-            {
-                return Some(Ok(crate::runtime::host_optional::optional_wrap(value)));
-            }
-            let Some(holder) = observed_holder(host, receiver, &id) else {
+            let reference = observed_holder(host, receiver, &id).or_else(|| {
+                vanilla_value(&registry, &id).map(|value| vanilla(&registry, &id, value))
+            });
+            Some(reference.map_or_else(
+                || host.unknown_host_call(r),
+                |reference| Ok(crate::runtime::host_optional::optional_wrap(reference)),
+            ))
+        }
+        ("getOptional", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
+        | ("getOptional", "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;") => {
+            let Some(id) = args.first().and_then(|value| id_argument(&registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
-            Some(Ok(crate::runtime::host_optional::optional_wrap(holder)))
+            let value = host
+                .observed_registry_entry(&registry, &id)
+                .map(|entry| entry.value.clone())
+                .or_else(|| vanilla_value(&registry, &id));
+            Some(value.map_or_else(
+                || host.unknown_host_call(r),
+                |value| Ok(crate::runtime::host_optional::optional_wrap(value)),
+            ))
         }
         ("wrapAsHolder", "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;") => {
             let Some(value) = args.first() else {
@@ -814,6 +816,16 @@ pub(crate) fn instance_call(
         return registry_call(host, r, receiver, args);
     }
     let parts = parts(receiver)?;
+    // Inherited Object members use this host kind's fixed class and identity
+    // methods in StdHost's common dispatch.
+    if matches!(
+        (r.name.as_str(), r.descriptor.as_str()),
+        ("getClass", "()Ljava/lang/Class;")
+            | ("equals", "(Ljava/lang/Object;)Z")
+            | ("hashCode", "()I")
+    ) {
+        return None;
+    }
     let answer = match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
         (HOLDER | OWNER, "key", "()Lnet/minecraft/resources/ResourceKey;") => Ok(entry_key(&parts)),
         (HOLDER | OWNER, "value", "()Ljava/lang/Object;") => {
