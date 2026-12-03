@@ -10961,7 +10961,7 @@ impl Host for StdHost {
     }
 
     fn invoke(&mut self, r: &MethodRef, args: &[Value]) -> Result<Value, NativeError> {
-        unknown_observation::check(self, r, None, args)?;
+        unknown_observation::check_host(self, r, None, args)?;
         if let Some(value) = block_use::static_call(self, r, args) {
             return value;
         }
@@ -12513,7 +12513,7 @@ impl Host for StdHost {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
-        unknown_observation::check(self, r, Some(receiver), args)?;
+        unknown_observation::check_host(self, r, Some(receiver), args)?;
         if !self.placement_contexts.is_empty()
             && let Some(value) = self.placement_context_call(r, receiver)
         {
@@ -31366,7 +31366,10 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<(), NativeError> {
-        if !unknown_observation::observes(r) || !self.host.has_unknown_values() {
+        if !(self.host.models_class(&r.owner) || jvm_dispatch::library_modelled(&r.owner))
+            || !unknown_observation::observes_values(r, receiver)
+            || !self.host.has_unknown_values()
+        {
             return Ok(());
         }
         for value in receiver.into_iter().chain(args) {

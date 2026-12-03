@@ -19,17 +19,30 @@ pub(crate) fn observes(r: &MethodRef) -> bool {
             | "requireNonNullElse"
             | "contains"
             | "containsAll"
+            | "add"
+            | "addAll"
+            | "frequency"
+            | "disjoint"
+            | "min"
+            | "max"
+            | "indexOfSubList"
+            | "lastIndexOfSubList"
+            | "elementsEqual"
             | "indexOf"
             | "lastIndexOf"
             | "remove"
+            | "removeFirstOccurrence"
+            | "removeLastOccurrence"
             | "removeAll"
             | "retainAll"
             | "containsKey"
             | "containsValue"
             | "getOrDefault"
             | "put"
+            | "putAll"
             | "putIfAbsent"
             | "replace"
+            | "replaceAll"
             | "compute"
             | "computeIfAbsent"
             | "computeIfPresent"
@@ -40,7 +53,58 @@ pub(crate) fn observes(r: &MethodRef) -> bool {
             | "sort"
             | "mismatch"
     ) || (r.name == "get" && (r.owner.contains("Map") || r.owner.contains("Table")))
-        || (r.name == "add" && r.owner.contains("Set"))
+        || (matches!(
+            r.name.as_str(),
+            "of" | "copyOf" | "ofEntries" | "newHashSet" | "newLinkedHashSet"
+        ) && crate::is_collection_owner(&r.owner))
+        || (r.name == "<init>"
+            && (crate::is_set_owner(&r.owner)
+                || crate::is_map_owner(&r.owner)
+                || (crate::is_queue_owner(&r.owner) && !crate::is_list_owner(&r.owner))))
+}
+
+/// List insertion stores elements unchanged. A Set reached through Collection
+/// still compares its elements; use the receiver's concrete class here.
+#[inline(never)]
+#[cold]
+pub(crate) fn observes_values(r: &MethodRef, receiver: Option<&Value>) -> bool {
+    observes(r)
+        && !(matches!(r.name.as_str(), "add" | "addAll")
+            && receiver
+                .and_then(|value| match value {
+                    Value::Host(h) => h.class(),
+                    _ => None,
+                })
+                .is_some_and(crate::is_list_owner))
+}
+
+#[inline(never)]
+#[cold]
+pub(crate) fn check_host<H: Host + ?Sized>(
+    host: &mut H,
+    r: &MethodRef,
+    receiver: Option<&Value>,
+    args: &[Value],
+) -> Result<(), NativeError> {
+    if let Some(receiver) = receiver {
+        crate::refuse_unknown_value(receiver)?;
+    }
+    let stores = (r.owner == "java/util/Collections"
+        && matches!(
+            r.name.as_str(),
+            "singletonList" | "singletonMap" | "nCopies"
+        ))
+        || (matches!(r.name.as_str(), "add" | "set")
+            && receiver
+                .and_then(|v| match v {
+                    Value::Host(h) => h.class(),
+                    _ => None,
+                })
+                .is_some_and(crate::is_list_owner));
+    if !stores && (host.models_class(&r.owner) || crate::jvm_dispatch::library_modelled(&r.owner)) {
+        crate::refuse_unknown_values(args)?;
+    }
+    check(host, r, receiver, args)
 }
 
 /// An embedder can forward a marker produced by a different host. Record
@@ -66,7 +130,9 @@ pub(crate) fn check<H: Host + ?Sized>(
     args: &[Value],
 ) -> Result<(), NativeError> {
     note(host, receiver, args);
-    if !observes(r) {
+    if !(host.models_class(&r.owner) || crate::jvm_dispatch::library_modelled(&r.owner))
+        || !observes_values(r, receiver)
+    {
         return Ok(());
     }
     for v in receiver.into_iter().chain(args) {

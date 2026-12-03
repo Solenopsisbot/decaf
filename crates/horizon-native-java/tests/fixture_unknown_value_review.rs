@@ -10,6 +10,10 @@ fn fixture() -> javac_fixture::Fixture {
                 include_str!("fixtures/unknown_value_review/Probe.java"),
             ),
             (
+                "demo/FactoryProbe.java",
+                include_str!("fixtures/unknown_value_review/FactoryProbe.java"),
+            ),
+            (
                 "unknown/Source.java",
                 include_str!("fixtures/unknown_value_review/Source.java"),
             ),
@@ -204,4 +208,115 @@ fn incoming_markers_remain_opaque_after_storage_and_reentry() {
         matches!(result, Err(NativeError::UnknownValueUsed { .. })),
         "{result:?}"
     );
+}
+
+#[test]
+fn bulk_map_copy_and_set_insertion_through_collection_observe_unknowns() {
+    use horizon_native_java::{Host, HostKind, HostRef, MethodRef};
+    let opaque = Value::Host(HostRef::new(
+        HostKind::UnknownValue,
+        r#"["unknown/Source","nullValue","()Ljava/lang/Object;"]"#,
+    ));
+    let mut host = StdHost::new();
+    let list = host
+        .invoke(
+            &MethodRef {
+                owner: "java/util/Collections".into(),
+                name: "singletonList".into(),
+                descriptor: "(Ljava/lang/Object;)Ljava/util/List;".into(),
+            },
+            std::slice::from_ref(&opaque),
+        )
+        .unwrap();
+    let set = Value::Host(HostRef::new(
+        HostKind::JarObject,
+        "java/util/HashSet#review",
+    ));
+    host.invoke_instance(
+        &MethodRef {
+            owner: "java/util/HashSet".into(),
+            name: "<init>".into(),
+            descriptor: "()V".into(),
+        },
+        &set,
+        &[],
+    )
+    .unwrap();
+    let added = host.invoke_instance(
+        &MethodRef {
+            owner: "java/util/Collection".into(),
+            name: "add".into(),
+            descriptor: "(Ljava/lang/Object;)Z".into(),
+        },
+        &set,
+        std::slice::from_ref(&opaque),
+    );
+    let source = host
+        .invoke(
+            &MethodRef {
+                owner: "java/util/Collections".into(),
+                name: "singletonMap".into(),
+                descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;".into(),
+            },
+            &[opaque, Value::Int(7)],
+        )
+        .unwrap();
+    let map = Value::Host(HostRef::new(
+        HostKind::JarObject,
+        "java/util/HashMap#review",
+    ));
+    host.invoke_instance(
+        &MethodRef {
+            owner: "java/util/HashMap".into(),
+            name: "<init>".into(),
+            descriptor: "()V".into(),
+        },
+        &map,
+        &[],
+    )
+    .unwrap();
+    let copied = host.invoke_instance(
+        &MethodRef {
+            owner: "java/util/Map".into(),
+            name: "putAll".into(),
+            descriptor: "(Ljava/util/Map;)V".into(),
+        },
+        &map,
+        &[source],
+    );
+    let constructed = host.invoke_instance(
+        &MethodRef {
+            owner: "java/util/HashSet".into(),
+            name: "<init>".into(),
+            descriptor: "(Ljava/util/Collection;)V".into(),
+        },
+        &set,
+        &[list],
+    );
+    assert!(
+        matches!(added, Err(NativeError::UnknownValueUsed { .. }))
+            && matches!(copied, Err(NativeError::UnknownValueUsed { .. }))
+            && matches!(constructed, Err(NativeError::UnknownValueUsed { .. })),
+        "Collection.add: {added:?}; Map.putAll: {copied:?}; HashSet constructor: {constructed:?}"
+    );
+}
+
+#[test]
+fn nullable_factory_elements_refuse_instead_of_skipping_java_exceptions() {
+    let f = fixture();
+    for method in ["copyNullable", "ofNullableArray"] {
+        let mut h = f.jar.seed_host(StdHost::new());
+        let result = f.jar.invoke_method(
+            "demo/FactoryProbe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut h,
+        );
+        assert!(
+            matches!(result, Err(NativeError::UnknownValueUsed { .. })),
+            "{method}: {result:?}"
+        );
+        assert_eq!(h.unknown_host_call_count(), 1);
+    }
 }
