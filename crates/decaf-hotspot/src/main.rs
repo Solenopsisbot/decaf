@@ -393,42 +393,40 @@ fn tick_bench(
             return Err(format!("event facade game time was {actual}, expected 1"));
         }
     }
-    let (listener_name, listener_source, invoker) = if let Some((owner, name)) =
-        substr.split_once('#')
-    {
-        let owner = env.new_string(owner).map_err(|e| e.to_string())?;
-        let name = env.new_string(name).map_err(|e| e.to_string())?;
-        let invoker = env.call_static_method(
+    let (listener_name, listener_source, invoker) =
+        if let Some((owner, name)) = substr.split_once('#') {
+            let owner = env.new_string(owner).map_err(|e| e.to_string())?;
+            let name = env.new_string(name).map_err(|e| e.to_string())?;
+            let invoker = env.call_static_method(
             "decaf/rt/Driver",
             "staticTickInvoker",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)Ljava/util/function/Consumer;",
             &[JValue::Object(&owner), JValue::Object(&name), JValue::Object(level.as_obj())],
         ).map_err(|_| java_error(env))?.l().map_err(|e| e.to_string())?;
-        (substr.to_owned(), "direct_mod_method", invoker)
-    } else {
-        let listener = bridge::with(|s| s.model_object(substr)).ok_or_else(|| {
-            // Name what did cross, so a caller can pick the listener it meant.
-            let crossed = bridge::with(|s| {
-                s.lambdas
-                    .iter()
-                    .map(|(key, id)| format!("{key} (pinned: {})", s.pinned_object(*id).is_some()))
-                    .take(40)
-                    .collect::<Vec<_>>()
-            });
-            format!("no pinned lambda crossed matching {substr}; crossed: {crossed:?}")
-        })?;
-        let invoker = env
-            .call_static_method(
-                "decaf/rt/Driver",
-                "invoker",
-                "(Ljava/lang/Object;)Ljava/util/function/Consumer;",
-                &[JValue::Object(listener.as_obj())],
-            )
-            .map_err(|_| java_error(env))?
-            .l()
-            .map_err(|e| e.to_string())?;
-        (substr.to_owned(), "registered_listener", invoker)
-    };
+            (substr.to_owned(), "direct_mod_method", invoker)
+        } else {
+            let listener = bridge::with(|s| s.model_object(substr)).ok_or_else(|| {
+                // Name what did cross, so a caller can pick the listener it meant.
+                let crossed = bridge::with(|s| {
+                    s.live_lambda_keys()
+                        .take(40)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                });
+                format!("no pinned lambda crossed matching {substr}; crossed: {crossed:?}")
+            })?;
+            let invoker = env
+                .call_static_method(
+                    "decaf/rt/Driver",
+                    "invoker",
+                    "(Ljava/lang/Object;)Ljava/util/function/Consumer;",
+                    &[JValue::Object(listener.as_obj())],
+                )
+                .map_err(|_| java_error(env))?
+                .l()
+                .map_err(|e| e.to_string())?;
+            (substr.to_owned(), "registered_listener", invoker)
+        };
     let (calls0, unknown0) = bridge::with(|s| {
         (
             s.backend.host_calls,

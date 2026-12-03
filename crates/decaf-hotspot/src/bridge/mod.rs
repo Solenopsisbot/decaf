@@ -21,7 +21,7 @@ mod routes;
 
 use crate::facts::Facts;
 use handles::Handles;
-use horizon_native_java::hotspot_api::{HostSession, Routes as ModelRoutes};
+use horizon_native_java::hotspot_api::{self, Failure, HostSession, Routes as ModelRoutes};
 use horizon_native_java::{
     Boxed, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, StdHost, Value,
     optional_present, optional_wrap,
@@ -71,15 +71,24 @@ pub struct State {
     handles: Handles,
     next_java_object: usize,
     enum_values: HashMap<(String, String), Value>,
-    /// Keys and handles of the lambdas that crossed into the host. A lambda a
-    /// model keeps is also pinned in `model_pins`.
-    pub lambdas: Vec<(String, i64)>,
+    /// How many lambdas have crossed into the host.
+    lambdas_crossed: usize,
+    /// The key of each crossed lambda whose handle is still live, by handle.
+    /// A released handle leaves the table, so it stays as large as the live
+    /// lambdas. A lambda a model keeps is also pinned in `model_pins`.
+    live_lambdas: HashMap<i64, String>,
+    /// The handler each `AttachmentType$Builder` keeps, by builder handle and
+    /// kind, so that a call which stores another one releases the previous.
+    attachment_handlers: HashMap<(i64, &'static str), i64>,
     /// Java objects a host model holds: a strong root and a host retain, until
     /// [`State::release_for_model`].
     model_pins: BTreeMap<i64, ModelPin>,
     /// Shim classes whose initializer has already run on the owning thread,
     /// outside any state borrow.
     initialized: HashSet<String>,
+    /// The JVM class that carries each shim class's values, found once. A
+    /// reference answer allocates from it on every call.
+    carriers: HashMap<String, Carrier>,
     /// Classes and method IDs of the hot upcalls, found once per session.
     upcalls: Vec<Option<Cached>>,
     pub refusals: Vec<String>,
@@ -89,6 +98,12 @@ pub struct State {
 struct ModelPin {
     value: Value,
     object: GlobalRef,
+}
+
+/// A shim class and the JVM's handle for the class that carries its values.
+struct Carrier {
+    class: String,
+    jclass: GlobalRef,
 }
 
 pub struct Backend {
@@ -277,6 +292,9 @@ pub fn log_refusal(text: String) {
     if ALREADY_COUNTED.replace(false) {
         return;
     }
+    // No thread check: a refusal raised on a thread the bridge did not admit
+    // (a JDK thread running mod code) is counted like any other. A closed
+    // session has nothing to count into.
     let _ = with_active_state(|state| {
         state.refusals.push(text);
         Ok(())
@@ -313,10 +331,18 @@ fn with_active_state<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result
 }
 
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    match access(|s| Ok(f(s))) {
+    match try_with(f) {
         Ok(value) => value,
-        Err(_) => panic!("bridge state is unavailable"),
+        Err(fail) => panic!("bridge state is unavailable: {fail:?}"),
     }
+}
+
+/// [`with`], saying why the state could not be borrowed. A native that a
+/// thread the bridge did not admit calls, such as a sandbox native reached
+/// from a JDK thread running mod code, reports that as a counted refusal
+/// ([`reject`]) instead of failing: a panic would be an uncounted error.
+pub fn try_with<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, Fail> {
+    access(|s| Ok(f(s)))
 }
 
 /// The host and its counters are reached as the state's own: `s.host` is the
@@ -381,9 +407,12 @@ impl State {
             handles: Handles::default(),
             next_java_object: JAVA_OBJECT_START,
             enum_values: HashMap::new(),
-            lambdas: Vec::new(),
+            lambdas_crossed: 0,
+            live_lambdas: HashMap::new(),
+            attachment_handlers: HashMap::new(),
             model_pins: BTreeMap::new(),
             initialized: HashSet::new(),
+            carriers: HashMap::new(),
             upcalls: Vec::new(),
             refusals: Vec::new(),
             constructor_counts: BTreeMap::new(),
@@ -458,6 +487,7 @@ impl State {
             return Ok(());
         }
         self.backend.host().retain(answer);
+        self.live_lambdas.remove(&receiver);
         if let Some(previous) = self.handles.insert(receiver, answer.clone(), false) {
             self.backend.host().release(&previous);
         }
@@ -550,10 +580,41 @@ impl State {
         self.backend.neoforge_jar = Some(jar);
     }
 
-    /// The pinned Java object of the first crossed lambda whose key contains `part`.
+    /// The pinned Java object of the first live crossed lambda whose key contains `part`.
     pub fn model_object(&self, part: &str) -> Option<GlobalRef> {
-        let id = self.lambdas.iter().find(|(key, _)| key.contains(part))?.1;
-        self.pinned_object(id)
+        let id = self
+            .live_lambdas
+            .iter()
+            .find(|(_, key)| key.contains(part))?
+            .0;
+        self.pinned_object(*id)
+    }
+
+    /// How many lambdas have crossed into the host so far.
+    pub fn lambdas_crossed(&self) -> usize {
+        self.lambdas_crossed
+    }
+
+    /// How many of them still have a live handle.
+    pub fn live_lambdas(&self) -> usize {
+        self.live_lambdas.len()
+    }
+
+    fn lambda_crossed(&mut self, key: &str, id: i64) {
+        self.lambdas_crossed += 1;
+        self.live_lambdas.insert(id, key.to_owned());
+    }
+
+    /// The keys of the live crossed lambdas, for a diagnostic.
+    pub fn live_lambda_keys(&self) -> impl Iterator<Item = &str> {
+        self.live_lambdas.values().map(String::as_str)
+    }
+
+    /// A handle's value is gone: nothing crossed through it is live any more.
+    fn handle_released(&mut self, id: i64) {
+        self.live_lambdas.remove(&id);
+        self.attachment_handlers
+            .retain(|(builder, _), _| *builder != id);
     }
 
     /// How many Java objects host models hold.
@@ -568,6 +629,7 @@ impl State {
         &mut self,
         env: &mut JNIEnv,
         route: &routes::Route,
+        receiver: i64,
         args: &[i64],
         answer: &Value,
     ) -> Result<(), Fail> {
@@ -578,11 +640,8 @@ impl State {
         match keeps {
             Keeps::None => {}
             Keeps::Argument(i) | Keeps::Accepted(i) => {
-                if let Some(&id) = args.get(i)
-                    && id != 0
-                    && self.handles.java_origin(id)
-                {
-                    self.retain_for_model(env, id)?;
+                if let Some(&id) = args.get(i) {
+                    self.pin_java_object(env, id)?;
                 }
             }
             Keeps::Release(i) => {
@@ -590,6 +649,27 @@ impl State {
                     self.release_for_model(id);
                 }
             }
+            Keeps::Replace { argument, role } => {
+                // The builder keeps one handler of this kind. The one it kept
+                // is given back now, and the new one is kept in its place.
+                let current = args.get(argument).copied().unwrap_or(0);
+                let previous = self
+                    .attachment_handlers
+                    .insert((receiver, role), current)
+                    .unwrap_or(0);
+                if previous != current && previous != 0 {
+                    self.release_for_model(previous);
+                }
+                self.pin_java_object(env, current)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep a Java-origin argument's object for a model that stored it.
+    fn pin_java_object(&mut self, env: &mut JNIEnv, id: i64) -> Result<(), Fail> {
+        if id != 0 && self.handles.java_origin(id) {
+            self.retain_for_model(env, id)?;
         }
         Ok(())
     }
@@ -662,11 +742,56 @@ impl State {
 
     /// Hand the state back so `class` can be initialized without a borrow.
     fn require_initialized(&mut self, class: &str) -> Result<(), Fail> {
-        if self.initialized.insert(class.to_owned()) {
-            Err(Fail::Initialize(class.to_owned()))
-        } else {
-            Ok(())
+        if self.initialized.contains(class) {
+            return Ok(());
         }
+        self.initialized.insert(class.to_owned());
+        Err(Fail::Initialize(class.to_owned()))
+    }
+
+    /// Find, once, the JVM class that carries `carrier`'s values, and see that
+    /// its initializer has run on this thread. A class not yet initialized
+    /// gives the state back ([`Fail::Initialize`]) so the caller lets it run.
+    fn require_carrier<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        carrier: &str,
+        value: &Value,
+        ty: &str,
+    ) -> Result<(), Fail> {
+        if !self.carriers.contains_key(carrier) {
+            let class = match self.facts.classes.get(carrier) {
+                Some(s) if !s.needs_adapter => carrier.to_owned(),
+                _ => format!("decaf/impl/{carrier}$$Impl"),
+            };
+            let jclass = match env.find_class(&class) {
+                Ok(jclass) => jclass,
+                Err(_) => {
+                    env.exception_clear()?;
+                    return Err(Fail::Refuse(format!(
+                        "{value:?} declared {ty}: no shim class"
+                    )));
+                }
+            };
+            let global = env.new_global_ref(&jclass)?;
+            env.delete_local_ref(jclass)?;
+            self.carriers.insert(
+                carrier.to_owned(),
+                Carrier {
+                    class,
+                    jclass: global,
+                },
+            );
+        }
+        let class = self
+            .carriers
+            .get(carrier)
+            .map_or(carrier, |carrier| carrier.class.as_str());
+        if self.initialized.contains(class) {
+            return Ok(());
+        }
+        self.initialized.insert(class.to_owned());
+        Err(Fail::Initialize(class.to_owned()))
     }
 
     /// The Java arrays among a call's arguments, read into runtime-owned arrays. A
@@ -918,7 +1043,7 @@ impl State {
         } else if let Some(name) = text(env, "classLit")? {
             Value::Host(HostRef::new(HostKind::Class, name))
         } else if let Some(lambda) = text(env, "lambda")? {
-            self.lambdas.push((lambda.clone(), id));
+            self.lambda_crossed(&lambda, id);
             horizon_native_java::callback_test_token(&lambda)
         } else if let (Some(name), true) = (
             text(env, "enumName")?,
@@ -952,6 +1077,11 @@ impl State {
     }
 
     fn remember(&mut self, id: i64, value: Value, java_origin: bool) {
+        // A handle that stood for another value stands for this one now, so
+        // whatever crossed through it before is no longer live.
+        if self.handles.get(id).is_some() {
+            self.live_lambdas.remove(&id);
+        }
         self.backend.host().retain(&value);
         if let Some(previous) = self.handles.insert(id, value, java_origin) {
             self.backend.host().release(&previous);
@@ -1120,24 +1250,15 @@ impl State {
                 "{value:?} is none of {declared}'s constants"
             )));
         }
-        let class = match self.facts.classes.get(carrier) {
-            Some(s) if !s.needs_adapter => carrier.to_owned(),
-            _ => format!("decaf/impl/{carrier}$$Impl"),
-        };
-        let jclass = match env.find_class(&class) {
-            Ok(c) => c,
-            Err(_) => {
-                env.exception_clear()?;
-                return Err(Fail::Refuse(format!(
-                    "{value:?} declared {declared}: no shim class"
-                )));
-            }
-        };
         // Allocating from the class may run its initializer.
-        self.require_initialized(&class)?;
-        let obj = env.alloc_object(&jclass)?;
+        self.require_carrier(env, carrier, &value, declared)?;
+        let class = &self.carriers[carrier];
+        let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
         if !env.is_instance_of(&obj, declared)? {
-            return Err(Fail::Refuse(format!("{class} does not implement {ty}")));
+            return Err(Fail::Refuse(format!(
+                "{} does not implement {ty}",
+                class.class
+            )));
         }
         self.adopt(env, &obj, value)?;
         Ok(obj)
@@ -1278,7 +1399,7 @@ impl State {
             let first = self.decode_value(env, &first, &route.params[0])?;
             let rest = env.get_object_array_element(args, 1)?;
             let answer = self.shape_union(env, &route, &first, rest)?;
-            return Ok(Produced::Value(answer, route.result.clone()));
+            return Ok(Produced::Value(answer, Arc::clone(&route.result)));
         }
         let args = match args {
             Some(args) => self.args(env, args, &route.params)?,
@@ -1293,17 +1414,25 @@ impl State {
         let answer = self
             .backend
             .dispatch(&route, receiver.as_ref(), &args, &arrays)?;
-        let receiver = receiver
-            .as_ref()
-            .and_then(|v| self.handles.id(v))
-            .unwrap_or(0);
-        self.install_constructor(&route, receiver, &answer)?;
-        let ids: Vec<i64> = args
-            .iter()
-            .map(|v| self.handles.id(v).unwrap_or(0))
-            .collect();
-        self.keep_model_arguments(env, &route, &ids, &answer)?;
-        Ok(Produced::Value(answer, route.result.clone()))
+        // Only a constructor and a route whose model keeps an argument need the
+        // operands' handle IDs. Finding them is a reverse-index lookup per
+        // operand, which every other call would pay for nothing.
+        let constructor = route.member.name == "<init>";
+        if constructor || route.keeps != Keeps::None {
+            let receiver = receiver
+                .as_ref()
+                .and_then(|v| self.handles.id(v))
+                .unwrap_or(0);
+            self.install_constructor(&route, receiver, &answer)?;
+            if route.keeps != Keeps::None {
+                let ids: Vec<i64> = args
+                    .iter()
+                    .map(|v| self.handles.id(v).unwrap_or(0))
+                    .collect();
+                self.keep_model_arguments(env, &route, receiver, &ids, &answer)?;
+            }
+        }
+        Ok(Produced::Value(answer, Arc::clone(&route.result)))
     }
 
     /// `InterModComms.getMessages(key[, predicate])`. The queue is the host's
@@ -1761,16 +1890,19 @@ impl Backend {
             .model_routes
             .get(model)
             .ok_or_else(|| Fail::Refuse("model route is not in the session's table".into()))?;
-        let mut call = args.to_vec();
-        {
-            let mut context = self.session().enter();
-            for (index, descriptor, elements) in arrays {
-                call[*index] = context
-                    .array(descriptor, elements.clone())
-                    .map_err(native_fail)?;
-            }
-            context.call(id, receiver, &call).map_err(native_fail)
+        let mut context = self.session().enter();
+        if arrays.is_empty() {
+            // The operands as they are: no copy of each value for a call that
+            // imports no array.
+            return context.call(id, receiver, args).map_err(native_fail);
         }
+        let mut call = args.to_vec();
+        for (index, descriptor, elements) in arrays {
+            call[*index] = context
+                .array(descriptor, elements.clone())
+                .map_err(native_fail)?;
+        }
+        context.call(id, receiver, &call).map_err(native_fail)
     }
 }
 fn null_receiver() -> Fail {
@@ -1806,10 +1938,13 @@ fn object_for_id<'l>(env: &mut JNIEnv<'l>, id: i64) -> Result<JObject<'l>, Fail>
         .l()?)
 }
 
+/// The model's split of an error (`hotspot_api::classify`): only a Java
+/// exception the model threw reaches the mod as one. Everything else, including
+/// a use of a counted placeholder (#705), is a refusal.
 fn native_fail(e: NativeError) -> Fail {
-    match e {
-        NativeError::UncaughtException { class, message, .. } => Fail::Throw { class, message },
-        other => Fail::Refuse(format!("host: {other}")),
+    match hotspot_api::classify(e) {
+        Failure::Throw { class, message } => Fail::Throw { class, message },
+        Failure::Refuse(other) => Fail::Refuse(format!("host: {other}")),
     }
 }
 
@@ -1854,7 +1989,8 @@ fn initialize_class(env: &mut JNIEnv, class: &str) -> Result<(), Fail> {
 /// encode as its declared type, or a read of the IMC queue that must finish
 /// with the state released.
 pub(crate) enum Produced<'l> {
-    Value(Value, String),
+    /// The answer and its declared type, shared with the route.
+    Value(Value, Arc<str>),
     Imc(ImcRead<'l>),
 }
 
@@ -2119,7 +2255,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
 
 #[cold]
 #[inline(never)]
-fn reject(env: &mut JNIEnv, fail: Fail) {
+pub(crate) fn reject(env: &mut JNIEnv, fail: Fail) {
     if let Some(message) = context_refusal(&fail) {
         let _ = env.throw_new("decaf/rt/Refused", message);
     } else if !env.exception_check().unwrap_or(true) {
@@ -2224,6 +2360,7 @@ extern "system" fn release(mut env: JNIEnv, class: JClass, id: jlong) {
             with_active_state(|s| {
                 if let Some(value) = s.handles.remove(id) {
                     s.backend.host().release(&value);
+                    s.handle_released(id);
                 }
                 Ok(())
             })

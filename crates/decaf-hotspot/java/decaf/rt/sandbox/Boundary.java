@@ -6,6 +6,8 @@ import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import decaf.rt.sandbox.Policy.Action;
+import java.lang.classfile.Attributes;
+import java.lang.classfile.ClassFile;
 import java.lang.invoke.CallSite;
 import java.lang.invoke.ConstantCallSite;
 import java.lang.invoke.MethodHandle;
@@ -362,7 +364,33 @@ public final class Boundary {
 
         private MemberDecision memberDecision(Member member) {
             Class<?> owner = member.getDeclaringClass();
-            return new MemberDecision(member, memberAction(member), shim(owner) || Policy.internal(internal(owner)));
+            boolean shim = shim(owner);
+            // A shim's constant field is the JVM's own answer: HotSpot reads it from the
+            // class's ConstantValue, exactly as the real class would. Any other member of a
+            // shim is answered by the host, which reflection would bypass.
+            boolean constant = shim && member instanceof Field field && isConstant(field);
+            return new MemberDecision(member, memberAction(member),
+                    (shim && !constant) || Policy.internal(internal(owner)));
+        }
+
+        /** Whether a static field of `type` carries a constant value, read from the class file. */
+        private static boolean isConstant(Field field) {
+            if (!Modifier.isStatic(field.getModifiers())) return false;
+            Class<?> owner = field.getDeclaringClass();
+            byte[] bytes;
+            try (var in = owner.getClassLoader().getResourceAsStream(owner.getName().replace('.', '/') + ".class")) {
+                if (in == null) return false;
+                bytes = in.readAllBytes();
+            } catch (java.io.IOException e) {
+                return false;
+            }
+            for (var candidate : ClassFile.of().parse(bytes).fields()) {
+                if (candidate.fieldName().stringValue().equals(field.getName())
+                        && candidate.fieldType().stringValue().equals(field.getType().descriptorString())) {
+                    return candidate.findAttribute(Attributes.constantValue()).isPresent();
+                }
+            }
+            return false;
         }
 
         private final class MemberRule {

@@ -251,9 +251,12 @@ public final class SymbolicCall {
 
         private boolean inherits(Class<?> clazz) {
             try {
-                // The method a virtual call on `clazz` selects, by its declaring class.
-                return clazz.getMethod(name, parameters).getDeclaringClass() == declaring;
-            } catch (NoSuchMethodException notPublic) {
+                // The method a virtual call on `clazz` selects, found the way linking
+                // finds the declaration: public or not. `getMethod` alone misses a
+                // protected method, and left an inherited `Entity.setSharedFlag`
+                // counted under its declaring class instead of the owner the mod named.
+                return declaring(clazz, name, parameters) == declaring;
+            } catch (NoSuchMethodException notDeclared) {
                 return false;
             }
         }

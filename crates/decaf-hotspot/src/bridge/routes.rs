@@ -23,7 +23,8 @@ pub(super) struct Route {
     pub(super) kind: RouteKind,
     pub(super) member: MethodRef,
     pub(super) params: Vec<String>,
-    pub(super) result: String,
+    /// The declared result type, shared with every answer that carries it.
+    pub(super) result: Arc<str>,
     pub(super) result_code: u8,
     pub(super) param_codes: Vec<u8>,
     pub(super) direct: Direct,
@@ -50,7 +51,7 @@ pub(super) struct Route {
 }
 
 /// What a route's model keeps of its arguments: listeners, consumers, deferred
-/// work, attachment serializers and IMC suppliers outlive their last Java
+/// work, attachment handlers and IMC suppliers outlive their last Java
 /// reference once they are registered. `unregister` gives the target back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Keeps {
@@ -60,7 +61,18 @@ pub(super) enum Keeps {
     /// keeps its supplier only when it answers `true`.
     Accepted(usize),
     Release(usize),
+    /// A builder keeps one handler of each `role`. The argument is pinned, and
+    /// the handler the same builder kept before this call is released: the
+    /// model no longer holds it.
+    Replace {
+        argument: usize,
+        role: &'static str,
+    },
 }
+
+/// The classes whose attachment builders keep a handler a mod passed in.
+const ATTACHMENT_TYPE: &str = "net/neoforged/neoforge/attachment/AttachmentType";
+const ATTACHMENT_BUILDER: &str = "net/neoforged/neoforge/attachment/AttachmentType$Builder";
 
 impl Keeps {
     fn new(kind: RouteKind, m: &MethodRef, params: &[String]) -> Self {
@@ -118,10 +130,47 @@ impl Keeps {
         {
             return Self::Accepted(last);
         }
-        // Attachment serializers run when a level saves.
-        if m.owner.contains("Attachment") && m.name != "<init>" && params.len() == 1 && reference(0)
+        // A NeoForge attachment type keeps its default supplier and, through
+        // the builder, the handlers a mod gives it. A holder's `getData`,
+        // `hasData` or `removeData` keeps nothing: its argument is the type.
+        // Fabric's `AttachmentRegistry` keeps only a codec's label, so it
+        // pins nothing either.
+        let function = |i: usize| {
+            params
+                .get(i)
+                .is_some_and(|p| p.starts_with("Ljava/util/function/"))
+        };
+        if kind == RouteKind::Static
+            && m.owner == ATTACHMENT_TYPE
+            && params.len() == 1
+            && function(0)
+            && matches!(m.name.as_str(), "builder" | "serializable")
         {
             return Self::Argument(0);
+        }
+        if kind == RouteKind::Virtual && m.owner == ATTACHMENT_BUILDER {
+            let is = |i: usize, ty: &str| params.get(i).is_some_and(|p| p == ty);
+            let handler = match (m.name.as_str(), params.len()) {
+                ("serialize", 2)
+                    if is(0, "Lcom/mojang/serialization/MapCodec;")
+                        && is(1, "Ljava/util/function/Predicate;") =>
+                {
+                    Some((1, "predicate"))
+                }
+                ("copyHandler", 1) => Some((0, "copyHandler")),
+                ("sync", 1) => Some((0, "sync")),
+                ("sync", 2)
+                    if is(0, "Ljava/util/function/BiPredicate;")
+                        && params[1].starts_with("Lnet/minecraft/network/codec/StreamCodec") =>
+                {
+                    Some((1, "sync"))
+                }
+                _ => None,
+            };
+            return handler.map_or(Self::None, |(argument, role)| Self::Replace {
+                argument,
+                role,
+            });
         }
         Self::None
     }
@@ -191,7 +240,7 @@ impl Route {
             result_code: result.as_bytes()[0],
             param_codes: params.iter().map(|p| p.as_bytes()[0]).collect(),
             params,
-            result,
+            result: result.into(),
         })
     }
 
@@ -552,6 +601,151 @@ mod tests {
                 "(Ljava/lang/Object;)V",
                 RouteKind::Static
             ),
+            Keeps::None
+        );
+    }
+
+    #[test]
+    fn attachment_calls_pin_only_what_a_model_stores() {
+        let keeps = |owner: &str, name: &str, descriptor: &str, kind| {
+            Route::new(RouteSpec {
+                kind,
+                member: MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            })
+            .unwrap()
+            .keeps
+        };
+        let virtual_ = RouteKind::Virtual;
+        let static_ = RouteKind::Static;
+        let holder = "net/neoforged/neoforge/attachment/IAttachmentHolder";
+        let r#type = "net/neoforged/neoforge/attachment/AttachmentType";
+        let builder = "net/neoforged/neoforge/attachment/AttachmentType$Builder";
+        let attachment_type = "Lnet/neoforged/neoforge/attachment/AttachmentType;";
+        // A holder's calls keep nothing: their argument is the type, not a callback.
+        for name in ["getData", "getExistingDataOrNull", "hasData", "removeData"] {
+            assert_eq!(
+                keeps(
+                    holder,
+                    name,
+                    &format!("({attachment_type})Ljava/lang/Object;"),
+                    virtual_
+                ),
+                Keeps::None,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            keeps(
+                holder,
+                "setData",
+                &format!("({attachment_type}Ljava/lang/Object;)Ljava/lang/Object;"),
+                virtual_
+            ),
+            Keeps::None
+        );
+        // Fabric's registry keeps a codec's label, not the serializer object.
+        let fabric = "net/fabricmc/fabric/api/attachment/v1/AttachmentRegistry";
+        assert_eq!(
+            keeps(
+                fabric,
+                "createPersistent",
+                "(Lnet/minecraft/resources/Identifier;Lnet/fabricmc/fabric/api/attachment/v1/IAttachmentSerializer;)Lnet/fabricmc/fabric/api/attachment/v1/AttachmentType;",
+                static_
+            ),
+            Keeps::None
+        );
+        assert_eq!(
+            keeps(
+                fabric,
+                "create",
+                "(Lnet/minecraft/resources/Identifier;Ljava/util/function/Consumer;)Lnet/fabricmc/fabric/api/attachment/v1/AttachmentType;",
+                static_
+            ),
+            Keeps::None
+        );
+        // NeoForge's builder family keeps the default supplier and its handlers.
+        for name in ["builder", "serializable"] {
+            for function in [
+                "Ljava/util/function/Supplier;",
+                "Ljava/util/function/Function;",
+            ] {
+                assert_eq!(
+                    keeps(r#type, name, &format!("({function})L{builder};"), static_),
+                    Keeps::Argument(0),
+                    "{name}{function}"
+                );
+            }
+        }
+        let builder_type = format!("L{builder};");
+        assert_eq!(
+            keeps(
+                builder,
+                "serialize",
+                &format!("(Lcom/mojang/serialization/MapCodec;){builder_type}"),
+                virtual_
+            ),
+            Keeps::None,
+            "a codec's key is stored, not the codec object"
+        );
+        let replace = |name: &str, descriptor: &str, argument, role| {
+            assert_eq!(
+                keeps(builder, name, descriptor, virtual_),
+                Keeps::Replace { argument, role },
+                "{name}{descriptor}"
+            );
+        };
+        replace(
+            "serialize",
+            &format!(
+                "(Lcom/mojang/serialization/MapCodec;Ljava/util/function/Predicate;){builder_type}"
+            ),
+            1,
+            "predicate",
+        );
+        replace(
+            "copyHandler",
+            &format!("(Lnet/neoforged/neoforge/attachment/IAttachmentCopyHandler;){builder_type}"),
+            0,
+            "copyHandler",
+        );
+        replace(
+            "sync",
+            &format!("(Lnet/neoforged/neoforge/attachment/AttachmentSyncHandler;){builder_type}"),
+            0,
+            "sync",
+        );
+        replace(
+            "sync",
+            &format!("(Lnet/minecraft/network/codec/StreamCodec;){builder_type}"),
+            0,
+            "sync",
+        );
+        replace(
+            "sync",
+            &format!(
+                "(Ljava/util/function/BiPredicate;Lnet/minecraft/network/codec/StreamCodec;){builder_type}"
+            ),
+            1,
+            "sync",
+        );
+        // A serializer object is kept by its class name only.
+        assert_eq!(
+            keeps(
+                builder,
+                "serialize",
+                &format!(
+                    "(Lnet/neoforged/neoforge/attachment/IAttachmentSerializer;){builder_type}"
+                ),
+                virtual_
+            ),
+            Keeps::None
+        );
+        assert_eq!(
+            keeps(builder, "build", &format!("(){attachment_type}"), virtual_),
             Keeps::None
         );
     }

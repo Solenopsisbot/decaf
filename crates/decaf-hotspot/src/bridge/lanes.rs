@@ -139,7 +139,7 @@ pub(super) fn invoke<const N: usize>(
         && let Some(route) = state.routes.get(id)
     {
         let route = Arc::clone(route);
-        state.keep_model_arguments(env, &route, &args, &answer)?;
+        state.keep_model_arguments(env, &route, recv, &args, &answer)?;
     }
     bits(result_code, answer)
 }
@@ -188,10 +188,10 @@ macro_rules! lane {
                     let arrays = s.lane_arrays(env, &route, args)?;
                     let answer = dispatch(&mut s.backend, &s.handles, &route, recv, args, &arrays)?;
                     s.install_constructor(&route, recv, &answer)?;
-                    s.keep_model_arguments(env, &route, &args, &answer)?;
+                    s.keep_model_arguments(env, &route, recv, &args, &answer)?;
                     answer
                 };
-                Ok(Produced::Value(answer, route.result.clone()))
+                Ok(Produced::Value(answer, Arc::clone(&route.result)))
             })
         }
     }

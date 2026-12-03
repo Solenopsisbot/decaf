@@ -2,13 +2,20 @@
 //! generation. Rust holds the Decaf value and no strong Java reference.
 
 use horizon_native_java::{HostKind, HostRef, Value};
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
+/// The reverse indexes are looked up on every reference a call crosses, so
+/// they hash with a multiply-rotate hasher (the one rustc uses) instead of
+/// SipHash. Their keys come from the host's models, not from an attacker.
+type Fast<K> = HashMap<K, i64, BuildHasherDefault<FxHasher>>;
 
 #[derive(Default)]
 pub(super) struct Handles {
     slots: Vec<Option<Slot>>,
-    hosts: HashMap<Identity, i64>,
-    text: HashMap<String, i64>,
+    hosts: Fast<Identity>,
+    text: Fast<String>,
 }
 
 struct Slot {
@@ -20,14 +27,21 @@ struct Slot {
     java_origin: bool,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+/// What makes two host values one Java object, as a reverse-index key.
 enum Identity {
     Key(HostRef),
     Origin(HostKind, u64),
 }
 
-impl From<&HostRef> for Identity {
-    fn from(handle: &HostRef) -> Self {
+/// [`Identity`] borrowed from a handle, so a lookup clones nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum View<'a> {
+    Key(&'a HostRef),
+    Origin(HostKind, u64),
+}
+
+impl<'a> View<'a> {
+    fn of(handle: &'a HostRef) -> Self {
         if !handle.canonical()
             && matches!(
                 handle.kind(),
@@ -38,8 +52,121 @@ impl From<&HostRef> for Identity {
         } else {
             // On other handles the semantic key may name a singleton or an
             // unknown alias. Materialization checks that identity is known.
-            Self::Key(handle.clone())
+            Self::Key(handle)
         }
+    }
+}
+
+impl From<&HostRef> for Identity {
+    fn from(handle: &HostRef) -> Self {
+        match View::of(handle) {
+            View::Key(handle) => Self::Key(handle.clone()),
+            View::Origin(kind, origin) => Self::Origin(kind, origin),
+        }
+    }
+}
+
+/// An owned key and a borrowed view hash and compare alike, so the map can be
+/// asked with a view (`HashMap::get` through [`Borrow`]).
+trait Lookup {
+    fn view(&self) -> View<'_>;
+}
+
+impl Lookup for Identity {
+    fn view(&self) -> View<'_> {
+        match self {
+            Self::Key(handle) => View::Key(handle),
+            Self::Origin(kind, origin) => View::Origin(*kind, *origin),
+        }
+    }
+}
+
+impl Lookup for View<'_> {
+    fn view(&self) -> View<'_> {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn Lookup + 'a> for Identity {
+    fn borrow(&self) -> &(dyn Lookup + 'a) {
+        self
+    }
+}
+
+impl Hash for dyn Lookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.view().hash(state);
+    }
+}
+
+impl PartialEq for dyn Lookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.view() == other.view()
+    }
+}
+
+impl Eq for dyn Lookup + '_ {}
+
+impl Hash for Identity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.view().hash(state);
+    }
+}
+
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        self.view() == other.view()
+    }
+}
+
+impl Eq for Identity {}
+
+/// rustc's FxHasher: a word at a time, rotate, xor, multiply.
+#[derive(Default, Clone, Copy)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.add(u64::from_le_bytes(*word));
+        }
+        if !rest.is_empty() {
+            let mut word = [0; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    fn write_isize(&mut self, i: isize) {
+        self.add(i as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 
@@ -59,7 +186,7 @@ impl Handles {
 
     pub(super) fn id(&self, value: &Value) -> Option<i64> {
         match value {
-            Value::Host(handle) => self.hosts.get(&handle.into()).copied(),
+            Value::Host(handle) => self.hosts.get(&View::of(handle) as &dyn Lookup).copied(),
             Value::Ref(Some(text)) => self.text.get(text).copied(),
             _ => None,
         }
@@ -97,9 +224,10 @@ impl Handles {
         let Slot { value, .. } = slot.take()?;
         match &value {
             Value::Host(handle) => {
-                let identity = Identity::from(handle);
-                if self.hosts.get(&identity) == Some(&id) {
-                    self.hosts.remove(&identity);
+                let identity = View::of(handle);
+                let identity = &identity as &dyn Lookup;
+                if self.hosts.get(identity) == Some(&id) {
+                    self.hosts.remove(identity);
                 }
             }
             Value::Ref(Some(text)) if self.text.get(text) == Some(&id) => {

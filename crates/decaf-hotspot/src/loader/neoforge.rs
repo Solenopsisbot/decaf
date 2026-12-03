@@ -154,7 +154,8 @@ pub fn run(
                     }),
                     "unsupported": listeners.unsupported,
                 }),
-                "lambdas_crossed": s.lambdas.len(),
+                "lambdas_crossed": s.lambdas_crossed(),
+                "lambdas_live": s.live_lambdas(),
                 "model_pins": s.model_pin_count(),
                 "timing": {
                     "seed_ms": seed_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,

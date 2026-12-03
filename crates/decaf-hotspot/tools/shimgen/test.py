@@ -70,12 +70,12 @@ def exercise(work, hotspot, interpreter=None):
         p = run(hotspot, 'run', '--facts', out / 'facts.txt', '--cp', cp, '--kind', 'main', mod,
                 capture_output=True, text=True)
         report = json.loads(p.stdout)
-        # H5a's entrypoint accounting fails the stage for a refusal the mod caught, so the
-        # one expected refusal (the Thread superclass constructor) is also the one failure.
-        assert len(report['bridge_refusals']) == 1, report
-        refusal = report['bridge_refusals'][0]
-        assert 'Surface$ExternalThread#<init>()V' in refusal, report
-        assert report['failed'] == ['main mod.Entry: ' + refusal], report
+        # The shim refuses the constructor whose superclass is a JDK class, counted. The
+        # loader fails a stage in which any bridge refusal was recorded, even one the
+        # mod caught, so the entrypoint's failure is that refusal and nothing else.
+        refusal = ('main mod.Entry: net/minecraft/shimtest/Surface$ExternalThread#<init>()V: '
+                   'external superclass constructor java/lang/Thread')
+        assert report['failed'] == [refusal] and report['bridge_refusals'] == [refusal.removeprefix('main mod.Entry: ')], report
         counts = dict(report['unknown_host_calls'])
         for key in ['Surface#absent(I)I', 'Surface$Middle#inheritedNumber()I', 'Surface$ExternalThread#<init>()V']:
             assert counts['net/minecraft/shimtest/' + key] == 1, report

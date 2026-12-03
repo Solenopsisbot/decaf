@@ -7,8 +7,10 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandleInfo;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.util.Arrays;
-import java.util.IdentityHashMap;
+import java.util.HashMap;
 import java.util.Map;
 
 /**
@@ -29,9 +31,75 @@ public final class Lambdas {
 
     /** Per lambda class (one per call site): the key's head and tail, and whether it captures. */
     private static final Map<Class<?>, Object[]> SITES = new java.util.concurrent.ConcurrentHashMap<>();
-    /** Keys already given to capturing lambda objects that crossed into the host. */
-    private static final Map<Object, String> FRESH = new IdentityHashMap<>();
+    /**
+     * Keys already given to capturing lambda objects that crossed into the host.
+     * The keys are weak: once the JVM collects a lambda, its key is dropped, so
+     * a mod that crosses a lambda per tick does not grow this table for ever.
+     */
+    private static final Map<Key, String> FRESH = new HashMap<>();
+    private static final ReferenceQueue<Object> COLLECTED = new ReferenceQueue<>();
     private static long evaluation;
+
+    /** A lambda object as a map key, compared by identity whether or not it is still reachable. */
+    private interface Key {
+        Object get();
+
+        default boolean is(Object other) {
+            Object referent = get();
+            return referent != null && other instanceof Key key && referent == key.get();
+        }
+    }
+
+    /** The key of an entry: weak, so it never keeps its lambda alive. */
+    private static final class WeakKey extends WeakReference<Object> implements Key {
+        private final int hash;
+
+        WeakKey(Object lambda) {
+            super(lambda, COLLECTED);
+            hash = System.identityHashCode(lambda);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return this == other || is(other);
+        }
+    }
+
+    /** A lookup's key: strong for the moment of the lookup, and never registered. */
+    private static final class StrongKey implements Key {
+        private final Object lambda;
+
+        StrongKey(Object lambda) {
+            this.lambda = lambda;
+        }
+
+        @Override
+        public Object get() {
+            return lambda;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(lambda);
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return is(other);
+        }
+    }
+
+    /** Drop the keys whose lambda the JVM has collected. */
+    private static void expunge() {
+        for (Object stale; (stale = COLLECTED.poll()) != null; ) {
+            FRESH.remove(stale);
+        }
+    }
     private static final MethodHandle NOTE;
 
     static {
@@ -44,13 +112,27 @@ public final class Lambdas {
         }
     }
 
+    /** How many crossed capturing lambdas still have a key, for a test that it stays bounded. */
+    static int freshKeys() {
+        synchronized (FRESH) {
+            expunge();
+            return FRESH.size();
+        }
+    }
+
     /** The interpreter-compatible key of a lambda object, or null. */
     static String keyOf(Object o) {
         Object[] site = SITES.get(o.getClass());
         if (site == null) return null;
         if (!(Boolean) site[2]) return (String) site[0] + site[1];
         synchronized (FRESH) {
-            return FRESH.computeIfAbsent(o, k -> site[0] + "~" + (++evaluation) + site[1]);
+            String key = FRESH.get(new StrongKey(o));
+            if (key == null) {
+                expunge();
+                key = site[0] + "~" + (++evaluation) + site[1];
+                FRESH.put(new WeakKey(o), key);
+            }
+            return key;
         }
     }
 

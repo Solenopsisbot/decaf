@@ -7,6 +7,7 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.CallSite;
 import java.lang.invoke.MethodType;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
@@ -101,6 +102,119 @@ public final class BridgeProbe {
         // A direct call keeps the declared route.
         check(plain.getX() == 7 && net.minecraft.core.Vec3i.lastRoute == 9, "direct call changed route");
         check(!SymbolicCall.parked(), "slot parked after a direct call");
+    }
+
+    /**
+     * A protected method inherited from a superclass, as a mod's
+     * {@code Entity.setSharedFlag} call is. The adapter is linked by hand over the
+     * declaration in {@link ProtectedStub} and the class the mod names, its inner
+     * {@code Middle}. The call must take the alias route, so it is counted under the
+     * owner the mod named; the stub records the route it was given.
+     */
+    static void checkProtectedInherited() throws Throwable {
+        Class<ProtectedStub.Middle> named = ProtectedStub.Middle.class;
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodType type = MethodType.methodType(int.class, named);
+        MethodHandle original = lookup.findVirtual(named, "getX", MethodType.methodType(int.class));
+        MethodHandle linked = SymbolicCall.bootstrap(lookup, "getX", type, original, "decaf/rt/ProtectedStub$Middle")
+                .dynamicInvoker().asType(type);
+        check("linked".equals(SymbolicCall.lastLink), "protected adapter fell back: " + SymbolicCall.lastLink);
+        ProtectedStub.Middle plain = new ProtectedStub.Middle();
+        ProtectedStub.lastRoute = -1;
+        check((int) linked.invokeExact(plain) == 0, "an unmodelled protected member answered");
+        check(ProtectedStub.lastRoute != ProtectedStub.ROUTE,
+                "protected inherited call kept its declared route: " + ProtectedStub.lastRoute);
+        // An override runs the mod's own code, and no alias is parked for it.
+        ProtectedStub.Middle overriding = new ProtectedStub.Overriding();
+        ProtectedStub.lastRoute = -1;
+        check((int) linked.invokeExact(overriding) == 99 && ProtectedStub.lastRoute == -1,
+                "a protected override did not run");
+        check(!SymbolicCall.parked(), "slot parked after a protected call");
+        // A direct call to the declaration, as an override's own super call reaches it.
+        ProtectedStub.lastRoute = -1;
+        check(new ProtectedStub().getX() == 0 && ProtectedStub.lastRoute == ProtectedStub.ROUTE,
+                "a protected direct call changed route");
+    }
+
+    /** How many identity entries and lambda keys the bridge's Java side still holds. */
+    static int identityEntries() {
+        return Bridge.identityEntries();
+    }
+
+    static int freshLambdaKeys() {
+        return Lambdas.freshKeys();
+    }
+
+    /** Lambdas the fixture holds on to, as a host model would hold a listener. */
+    private static Runnable[] held;
+
+    /**
+     * Cross {@code n} capturing lambdas from one call site, made the way the mod
+     * loader's rewrite makes them: the factory takes the captured value. The first
+     * {@code keep} are held until {@link #dropHeldLambdas()}; the rest are dropped
+     * as soon as they have crossed.
+     */
+    static void crossLambdas(int n, int keep) throws Throwable {
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodHandle target = lookup.findStatic(BridgeProbe.class, "touch",
+                MethodType.methodType(void.class, int[].class));
+        MethodType factory = MethodType.methodType(Runnable.class, int[].class);
+        CallSite site = (CallSite) Lambdas.metafactory(lookup, "run", factory,
+                MethodType.methodType(void.class), target, MethodType.methodType(void.class),
+                "", "decaf/rt/BridgeProbe#crossLambdas", 0, "meta");
+        MethodHandle make = site.dynamicInvoker();
+        held = new Runnable[keep];
+        for (int i = 0; i < n; i++) {
+            int[] box = {i};
+            Runnable lambda = (Runnable) make.invokeExact(box);
+            if (i < keep) held[i] = lambda;
+            long id = Bridge.linkHandle(lambda);
+            check(id != 0, "lambda did not cross");
+            Reference.reachabilityFence(lambda);
+        }
+    }
+
+    static void dropHeldLambdas() {
+        held = null;
+    }
+
+    static void touch(int[] box) {
+        box[0]++;
+    }
+
+    /** Wait for the reaper to bring the identity table back down to {@code entries}. */
+    static boolean awaitEntries(int entries) throws InterruptedException {
+        for (int i = 0; i < 500 && Bridge.identityEntries() > entries; i++) {
+            System.gc();
+            Thread.sleep(10);
+        }
+        return Bridge.identityEntries() <= entries;
+    }
+
+    /** A new object crossed into the bridge, as a mod's listener or handler is. */
+    static long freshObject() {
+        Object object = new Object();
+        long id = Bridge.linkHandle(object);
+        Reference.reachabilityFence(object);
+        return id;
+    }
+
+    /**
+     * The console's native, reached from a thread the bridge did not admit. The
+     * write refuses as every native does on such a thread; the bridge counts it.
+     */
+    static boolean consoleOnForeignThread() throws Exception {
+        try (var scope = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            return scope.submit(() -> {
+                java.io.PrintStream console = decaf.rt.sandbox.Boundary.console(false);
+                try {
+                    console.println("from a thread the bridge did not admit");
+                    return false;
+                } catch (decaf.rt.Refused expected) {
+                    return expected.getMessage().contains("no active bridge context on this thread");
+                }
+            }).get();
+        }
     }
 
     private static void check(boolean ok, String message) {

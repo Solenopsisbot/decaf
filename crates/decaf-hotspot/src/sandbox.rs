@@ -72,18 +72,33 @@ extern "system" fn log_refusal(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString
     });
 }
 
+/// Borrow the bridge state for a sandbox native. Mod code can reach one from a
+/// thread the bridge did not admit, such as a JDK thread that runs a callback.
+/// That thread gets the refusal every other native gives it, counted; failing
+/// there would be an uncounted `InternalError`.
+fn with_state<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) -> Option<R> {
+    match bridge::try_with(f) {
+        Ok(value) => Some(value),
+        Err(fail) => {
+            bridge::reject(env, fail);
+            None
+        }
+    }
+}
+
 extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
-    native::boundary(&mut env, 0, |_| bridge::with(|s| s.refusals.len() as i32))
+    native::boundary(&mut env, 0, |env| {
+        with_state(env, |s| s.refusals.len() as i32).unwrap_or(0)
+    })
 }
 
 extern "system" fn refusal_at(mut env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
     native::boundary(&mut env, std::ptr::null_mut(), |env| {
-        bridge::with(|s| {
-            s.refusals
-                .get(index as usize)
-                .and_then(|text| env.new_string(text).ok())
+        let text = with_state(env, |s| s.refusals.get(index as usize).cloned()).flatten();
+        text.map_or(std::ptr::null_mut(), |text| {
+            env.new_string(text)
+                .map_or(std::ptr::null_mut(), JString::into_raw)
         })
-        .map_or(std::ptr::null_mut(), JString::into_raw)
     })
 }
 
@@ -104,7 +119,9 @@ extern "system" fn write_console<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, text: J
     native::boundary(&mut env, (), |env| {
         if let Ok(text) = env.get_string(&text) {
             let text = String::from(text);
-            bridge::with(|s| s.host().write_console(&text));
+            // The refusal reaches the mod's write, as it would from any
+            // native on a thread the bridge did not admit.
+            let _ = with_state(env, |s| s.host().write_console(&text));
         }
     })
 }
@@ -120,7 +137,10 @@ extern "system" fn count<'l>(
         let Ok(call) = member(env, owner, name, desc) else {
             return 0;
         };
-        match bridge::with(|s| s.host().unknown_operand_call(&call)) {
+        let Some(answer) = with_state(env, |s| s.host().unknown_operand_call(&call)) else {
+            return 0;
+        };
+        match answer {
             Ok(Value::Host(handle)) if handle.kind() == HostKind::UnknownArray => 4,
             Ok(Value::Host(handle)) if handle.kind() == HostKind::Collection => {
                 match handle.class() {
@@ -161,7 +181,9 @@ extern "system" fn model<'l>(
                 env.delete_local_ref(arg)?;
                 values.push(Value::Ref(value));
             }
-            let answer = bridge::with(|s| answer(s.host(), &call, values));
+            let Some(answer) = with_state(env, |s| answer(s.host(), &call, values)) else {
+                return Ok(JObject::null());
+            };
             match answer {
                 Ok(answer) => to_java(env, &call, answer),
                 Err(e) => {

@@ -138,14 +138,32 @@ public final class Bridge {
         }
     }
 
+    /**
+     * A thread's probe key, and the last few entries it linked. A call usually
+     * crosses the same receiver and argument objects over and over; remembering
+     * one entry made every second crossing take the table's lock.
+     */
     private static final class Lookup implements Identity {
         Object object;
-        Entry last;
+        Entry[] recent = new Entry[RECENT];
+        int used;
 
         public Object get() { return object; }
         public int hashCode() { return System.identityHashCode(object); }
         public boolean equals(Object other) { return refersToSameObject(other); }
+
+        Entry remember(Entry entry) {
+            int at = 0;
+            while (at < used && recent[at] != entry) at++;
+            System.arraycopy(recent, 0, recent, 1, Math.min(at, RECENT - 1));
+            recent[0] = entry;
+            used = Math.min(used + 1, RECENT);
+            return entry;
+        }
     }
+
+    /** How many recently linked entries each thread keeps. */
+    private static final int RECENT = 4;
 
     private static final class Entry extends WeakReference<Object> implements Identity {
         final int hash;
@@ -172,8 +190,17 @@ public final class Bridge {
 
     private static Entry entry(Object object) {
         Lookup key = LOOKUP.get();
-        Entry cached = key.last;
-        if (!closed && cached != null && cached.get() == object) return cached;
+        if (!closed) {
+            for (int at = 0; at < key.used; at++) {
+                Entry cached = key.recent[at];
+                if (cached.get() == object) {
+                    // A hit that is not the most recent entry moves to the front.
+                    System.arraycopy(key.recent, 0, key.recent, 1, at);
+                    key.recent[0] = cached;
+                    return cached;
+                }
+            }
+        }
         synchronized (HANDLE_LOCK) {
             if (closed) throw new Refused("no active bridge context");
             key.object = object;
@@ -184,8 +211,7 @@ public final class Bridge {
                 key.object = null;
             }
             if (e != null) {
-                key.last = e;
-                return e;
+                return key.remember(e);
             }
 
             int index = FREE.isEmpty() ? OBJECTS.size() : FREE.removeFirst();
@@ -201,8 +227,7 @@ public final class Bridge {
             e = new Entry(object, id);
             slot.live = e;
             IDS.put(e, e);
-            key.last = e;
-            return e;
+            return key.remember(e);
         }
     }
 
@@ -236,6 +261,13 @@ public final class Bridge {
 
     private static boolean isReaper() {
         return Thread.currentThread() == REAPER;
+    }
+
+    /** How many objects the identity table still tracks, for a test that it stays bounded. */
+    static int identityEntries() {
+        synchronized (HANDLE_LOCK) {
+            return IDS.size();
+        }
     }
 
     private static native long bindHandle(H handle);

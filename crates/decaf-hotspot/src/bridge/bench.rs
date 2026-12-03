@@ -107,6 +107,15 @@ fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<(Installation, JLongArray<'
             "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
             RouteKind::Static,
         ),
+        // A protected declaration an inherited call aliases (`ProtectedStub`).
+        route("decaf/rt/ProtectedStub", "getX", "()I", virtual_),
+        // NeoForge's attachment builder keeps a handler, and replaces it on a later call.
+        route(
+            "net/neoforged/neoforge/attachment/AttachmentType$Builder",
+            "copyHandler",
+            "(Lnet/neoforged/neoforge/attachment/IAttachmentCopyHandler;)Lnet/neoforged/neoforge/attachment/AttachmentType$Builder;",
+            virtual_,
+        ),
     ];
     let mut facts = Facts::default();
     // Return the Identifier through a Java stub the fixture can instantiate.
@@ -370,10 +379,13 @@ mod tests {
     use super::*;
     /// Route 13 of the fixture table: `Component.literal`, a game model.
     const COMPONENT: i32 = 13;
+    /// Route 15 of the fixture table: an attachment builder's `copyHandler`.
+    const COPY_HANDLER: i32 = 15;
     use horizon_native_java::{optional_present, optional_wrap};
     use jni::objects::JObject;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::Arc;
     use std::sync::Barrier;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -711,6 +723,142 @@ mod tests {
                     // `unregister`, so it counts nothing.
                     assert_eq!(s.unknown_count(), 7, "{:?}", s.unknown_calls());
                 });
+                // A protected method inherited from a superclass takes the alias route
+                // too: it is counted under the owner the mod named, and once under its
+                // declaration for the direct call. The override counts nothing.
+                call(env, "checkProtectedInherited", "()V", &[]);
+                with(|s| {
+                    let counts = s.unknown_calls();
+                    assert_eq!(
+                        counts
+                            .iter()
+                            .filter(|(site, _)| site.starts_with("decaf/rt/ProtectedStub"))
+                            .map(|(site, count)| (site.as_str(), *count))
+                            .collect::<Vec<_>>(),
+                        [
+                            ("decaf/rt/ProtectedStub#getX()I", 1),
+                            ("decaf/rt/ProtectedStub$Middle#getX()I", 1),
+                        ],
+                        "{counts:?}"
+                    );
+                });
+                // NeoForge's attachment builder keeps one handler of each kind. A call
+                // that stores another handler releases the one it kept before.
+                let fresh = |env: &mut JNIEnv| -> i64 {
+                    env.call_static_method(PROBE, "freshObject", "()J", &[])
+                        .and_then(|value| value.j())
+                        .unwrap_or_else(|_| panic!("{}", crate::java_error(env)))
+                };
+                let handler_route = with(|s| Arc::clone(s.route(COPY_HANDLER).unwrap()));
+                let (builder, first, second) = (fresh(env), fresh(env), fresh(env));
+                let store = |env: &mut JNIEnv, handler: i64| {
+                    with(|s| {
+                        s.keep_model_arguments(
+                            env,
+                            &handler_route,
+                            builder,
+                            &[handler],
+                            &Value::Void,
+                        )
+                    })
+                    .unwrap();
+                };
+                store(env, first);
+                assert_eq!(with(|s| s.model_pin_count()), 1);
+                store(env, first);
+                assert_eq!(
+                    with(|s| s.model_pin_count()),
+                    1,
+                    "storing the same handler again pinned it twice"
+                );
+                store(env, second);
+                with(|s| {
+                    assert!(
+                        s.pinned_object(first).is_none(),
+                        "the replaced handler is still pinned"
+                    );
+                    assert!(
+                        s.pinned_object(second).is_some(),
+                        "the new handler is not pinned"
+                    );
+                    assert_eq!(s.model_pin_count(), 1);
+                });
+                store(env, first);
+                with(|s| {
+                    assert!(s.pinned_object(second).is_none());
+                    assert!(s.pinned_object(first).is_some());
+                    assert_eq!(s.model_pin_count(), 1);
+                });
+                // Lambdas a mod crosses are given back when the JVM collects them:
+                // neither side's table grows with the number crossed.
+                let crossed = with(|s| s.lambdas_crossed());
+                let entries = env
+                    .call_static_method(PROBE, "identityEntries", "()I", &[])
+                    .and_then(|value| value.i())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                call(
+                    env,
+                    "crossLambdas",
+                    "(II)V",
+                    &[JValue::Int(20_000), JValue::Int(100)],
+                );
+                with(|s| {
+                    assert_eq!(s.lambdas_crossed(), crossed + 20_000);
+                    // The hundred the fixture holds are live; the rest may have
+                    // been collected and released already.
+                    assert!(
+                        s.live_lambdas() >= 100,
+                        "{} crossed lambdas are live",
+                        s.live_lambdas()
+                    );
+                });
+                call(env, "dropHeldLambdas", "()V", &[]);
+                let released = env
+                    .call_static_method(PROBE, "awaitEntries", "(I)Z", &[JValue::Int(entries)])
+                    .and_then(|value| value.z())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                assert!(
+                    released,
+                    "the reaper did not release the collected lambdas' handles"
+                );
+                let keys = env
+                    .call_static_method(PROBE, "freshLambdaKeys", "()I", &[])
+                    .and_then(|value| value.i())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                with(|s| {
+                    assert!(
+                        s.live_lambdas() <= 64,
+                        "{} of the collected lambdas are still live",
+                        s.live_lambdas()
+                    );
+                    assert_eq!(s.lambdas_crossed(), crossed + 20_000);
+                });
+                assert!(
+                    keys <= 64,
+                    "{keys} keys of collected lambdas are still held"
+                );
+                // A sandbox native reached from a thread the bridge did not admit
+                // is a counted refusal, not an uncounted failure.
+                let (outside, refusals) =
+                    with(|s| (super::super::outside_context_refusals(), s.refusals.len()));
+                let refused = env
+                    .call_static_method(PROBE, "consoleOnForeignThread", "()Z", &[])
+                    .and_then(|value| value.z())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                assert!(
+                    refused,
+                    "the foreign thread's console write was not refused"
+                );
+                with(|s| {
+                    assert!(
+                        super::super::outside_context_refusals() > outside,
+                        "the foreign thread's native was not refused"
+                    );
+                    assert!(
+                        s.refusals.len() > refusals,
+                        "the foreign thread's refusal was not counted"
+                    );
+                });
 
                 let addresses = ffi_addresses();
                 let ffi_probe = env.new_long_array(addresses.len() as i32).unwrap();
@@ -753,7 +901,7 @@ mod tests {
                         Value::Host(HostRef::new(HostKind::JarObject, "probe/ShutdownRoot#1"));
                     let id = s.adopt(env, &root, value)?;
                     s.retain_for_model(env, id)?;
-                    s.lambdas.push(("shutdown fixture".into(), id));
+                    s.lambda_crossed("shutdown fixture", id);
                     s.model_object("shutdown fixture").ok_or(Fail::Jni)
                 })
                 .unwrap();
