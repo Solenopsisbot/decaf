@@ -427,17 +427,19 @@ impl<H: Host> Runtime<'_, H> {
         }
         if r.owner == SPEC
             && let Some(marker) = receiver.and_then(expect_ref)
-            && self.mcs_get(marker, S_BUILDER).is_some()
         {
-            let marker = marker.clone();
-            if r.name == "isLoaded" && r.descriptor == "()Z" && !self.mcs_spec_escaped(&marker) {
-                // `loadedConfig != null`, and nothing loaded this spec.
-                return Ok(Some(Value::Int(0)));
+            if r.name == "isLoaded"
+                && r.descriptor == "()Z"
+                && let Some(answer) = self.mcs_loaded_answer(marker)
+            {
+                return Ok(Some(answer));
             }
-            // Any other spec member may hand the spec its loaded config
-            // (`acceptConfig`) or otherwise act as the loader would.
-            self.mcs_set(&marker, S_ESCAPED, Value::Int(1));
-            return Ok(None);
+            if self.mcs_get(marker, S_BUILDER).is_some() {
+                // Any other spec member may hand the spec its loaded config
+                // (`acceptConfig`) or otherwise act as the loader would.
+                self.mcs_set(marker, S_ESCAPED, Value::Int(1));
+                return Ok(None);
+            }
         }
         // `ModContainer.registerConfig` over a spec this model built
         // (`mod_config_register.rs`): answered without marking the spec as
@@ -448,6 +450,12 @@ impl<H: Host> Runtime<'_, H> {
         }
         self.mcs_note_escape(r, receiver, args);
         Ok(None)
+    }
+
+    /// A spec built here and never handed to an unknown loader has no loaded config.
+    pub(super) fn mcs_loaded_answer(&self, marker: &str) -> Option<Value> {
+        (self.mcs_get(marker, S_BUILDER).is_some() && !self.mcs_spec_escaped(marker))
+            .then_some(Value::Int(0))
     }
 
     pub(super) fn mcs_spec_escaped(&self, spec: &str) -> bool {

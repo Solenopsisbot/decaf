@@ -169,6 +169,7 @@ mod host_services;
 mod host_type_token;
 mod host_url;
 mod host_watch;
+pub mod hotspot_api;
 mod http_client;
 mod immutable_collections;
 mod iteration_guard;
@@ -33628,24 +33629,12 @@ impl<H: Host> Runtime<'_, H> {
         if let Some(value) = self.content_builder_call(r, receiver, args)? {
             return Ok(Some(value));
         }
-        // `Shapes.or(VoxelShape, VoxelShape...)`: needs the runtime-owned varargs array.
         if r.owner == voxel_shape::SHAPES
             && r.name == "or"
-            && r.descriptor
-                == "(Lnet/minecraft/world/phys/shapes/VoxelShape;[Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;"
+            && r.descriptor == voxel_shape::OR_ARRAY_DESC
+            && let Some(value) = self.shape_union(r, args)?
         {
-            let first = args.first().unwrap_or(&Value::Ref(None));
-            let rest_arg = args.get(1).unwrap_or(&Value::Ref(None));
-            if *rest_arg == Value::Ref(None) {
-                return Err(NativeError::UncaughtException {
-                    class: "java/lang/NullPointerException".into(),
-                    message: None,
-                    frame: None,
-                });
-            }
-            if let Some(others) = self.owned_array(rest_arg).map(|v| v.into_owned()) {
-                return self.host.voxel_shape_or_array(r, first, &others).map(Some);
-            }
+            return Ok(Some(value));
         }
         if let Some(value) = block_use::invoke_runtime_helper(self, r, receiver, args)? {
             return Ok(Some(value));
@@ -38662,7 +38651,7 @@ impl<H: Host> Runtime<'_, H> {
         }
         stack_walk::enter(class, method);
         let result = self
-            .invoke_frame(class, method, desc, receiver, args, frame_id)
+            .invoke_frame(class, method, desc, receiver, args, frame_id, None)
             .and_then(|value| self.refuse_exhausted_allocations(class).map(|()| value));
         stack_walk::leave();
         self.check_shape_probes = prev_check_shape_probes;
@@ -41063,6 +41052,7 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<Value>,
         args: &[Value],
         frame_id: u64,
+        prepared: Option<&ClassFile>,
     ) -> Result<Value, NativeError> {
         // Kotlin stdlib facades and holder methods are registration/runtime
         // surfaces: the native interpreter records their exact bounded result
@@ -41099,7 +41089,7 @@ impl<H: Host> Runtime<'_, H> {
         // `&mut self` calls the instruction loop makes.
         let linked = Arc::clone(&self.linked);
         let site;
-        let file = if let Some(file) = self.classes.get(class) {
+        let file = if let Some(file) = prepared.or_else(|| self.classes.get(class)) {
             file
         } else {
             // A JDK body's call-site frame (`jdk_call.rs`).
