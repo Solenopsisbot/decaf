@@ -1,0 +1,8 @@
+jar	count	host_member_or_refusal
+NaturesCompass-26.3-3.3.1-neoforge.jar	1	net/neoforged/neoforge/server/permission/nodes/PermissionTypes#BOOLEANLnet/neoforged/neoforge/server/permission/nodes/PermissionType;
+carryon-neoforge-26.3-2.12.1.jar	1	net/neoforged/neoforge/common/ModConfigSpec$Builder#comment(Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;
+carryon-neoforge-26.3-2.12.1.jar	1	net/neoforged/neoforge/common/ModConfigSpec$Builder#push(Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;
+collective-26.3.0-8.88.jar	1	refusal: net/fabricmc/loader/api/FabricLoader#getGameDir()Ljava/nio/file/Path;: ambiguous host identity for HostRef { kind: Path, key: "/horizon/game" }
+runes-fabric-1.3.2+26.3.jar	1	net/fabricmc/fabric/api/recipe/v1/sync/RecipeSynchronization#synchronizeRecipeSerializer(Lnet/minecraft/world/item/crafting/RecipeSerializer;)V
+runes-fabric-1.3.2+26.3.jar	1	net/minecraft/world/item/crafting/RecipeSerializer#streamCodec()Lnet/minecraft/network/codec/StreamCodec;
+runes-fabric-1.3.2+26.3.jar	1	refusal: net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;: ambiguous host identity for HostRef { kind: Identifier, key: "runes:crafting" }

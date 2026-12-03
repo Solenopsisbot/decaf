@@ -1,0 +1,121 @@
+# Minecraft 26.3 HotSpot shims
+
+The generator builds a complete Fabric or NeoForge class surface from the version's distributor jars. A mod does not need to be in a training corpus. `shims.jar` contains generated code and declaration metadata. The companion `facts.txt` assigns numeric routes. Keep these two build artifacts together. The mod loader checks the route-table fingerprint against an index in the jar.
+
+## Rebuild
+
+Use JDK 25 and Python 3.11 or newer. Supply the installed game's library jars, the loader's dependencies, and their transitive libraries on the library classpath. A directory of real libraries works with the Java launcher wildcard. Source API jars belong among the positional inputs. Use the resulting shims and the real **library** jars on the runtime classpath.
+
+```sh
+t=crates/decaf-hotspot/tools/shimgen
+python3 "$t/build.py" scratch/full/fabric \
+  scratch/input/{client,server-game,fabric-loader,fabric-api}.jar \
+  --classpath 'scratch/deps/*'
+python3 "$t/build.py" scratch/full/neoforge \
+  scratch/input/{client-patched,minecraft-server-patched-*,neoforge-*-universal,loader-*,earlydisplay-*,bus-*,mergetool-*,JarJar*,at-parser*,accesstransformers*,srgutils*}.jar \
+  --classpath 'scratch/deps/*'
+```
+
+The source manifest in each output directory records SHA-256 for every source jar and expanded API module. The Fabric build used 0.161.0+26.3 with Loader 0.19.3. NeoForge used 26.3.0.101, FML 12.0.12, bus 8.0.5 and the mergetool 2.0.7 API. The NeoForge installer supplies the client patch in `data/client.lzma`. Apply it with its own installertools 4.0.17 `PROCESS_MINECRAFT_JAR --no-mod-manifest --input CLIENT --output PATCHED --apply-patches PATCH`. The installed patched server jar supplies dedicated-server classes. The shims then apply both access-transformer files declared in NeoForge's mod metadata with its own access-transformer engine. This changes 82 member access flags beyond those already changed by the binary patch. A pack can supply additional FML rules with one `--neoforge-rules MOD.jar` per owner. Run the patching step offline.
+
+The first jar defining a class wins. The published builds include the client declaration and dedicated-server additions. Comparing every field and method in overlapping classes found zero server-only members or modifier differences for shared members in either game distribution. To generate a dedicated-server-only surface, supply its game jar alone with the loader jars. The vanilla server bundler can also be supplied directly. The builder extracts the versioned game jar. It expands Fabric modules and NeoForge coremods, selects the Java 25 multi-release views and keeps MixinExtras on the library classpath.
+
+Fabric API declares class tweakers in its module metadata. The builder applies them with the reader and ASM visitor from the specified Loader before projecting declarations. These include interface injection and making `Ingredient` extendable. For a pack with additional Fabric class tweakers, pass one `--fabric-rules MOD.jar` per owning mod. Only its declared rules and those of its nested jars enter this operation. The two-argument Java generator command and the small text facts under the crate's `facts/` remain available to reproduce the historical spike.
+
+## Declarations, fields and routes
+
+The JDK class-file writer uses a new constant pool. It retains declaration flags and descriptors, generic signatures, record components, exceptions, annotation defaults, parameter, declaration and type-use annotations, nest and inner-class relationships and permitted subclasses. Each class is checked by independently re-encoding these declarations from its input and output with method bodies removed. Additional synthetic accessors and constructors are excluded from the comparison. Sources compiled for older Java versions receive version 69 headers so interface static accessors verify on the target VM. The generator stops on an original native that needs an explicit registration. The pinned inputs have no such methods.
+
+Route IDs are zero-based positions among **all** `M` and `F` rows, including abstract members and enum fields. The final `known` token records where the declaration came from. The selected host implementation decides if it can answer a particular receiver, argument list and host state.
+
+* With H2's lane ABI, stubs for zero through three arguments call the registered `Bridge.invoke0..3` or `Bridge.object0..3` native for their result type. The receiver of a static call has handle zero. Reference arguments use `linkHandle` and a reachability fence, integral arguments occupy a long, and float and double arguments retain their raw bits.
+* The spike bridge and wider signatures use the registered `Bridge.call(id, receiver, args)` native. Both paths send the actual route to Decaf, including calls it cannot model. `StdHost::unknown_host_call` owns counting, builder continuations, neutral values, empty collection and array placeholders, and strict-mode errors. Unsupported translations go through the bridge's refusal path.
+* ConstantValue attributes survive as Java constant fields. Enum constant names, declaration order, ordinals and constant-specific subclasses survive. The generated class initializer creates the enum objects. `values()` returns an independent array and `valueOf` uses the JDK enum implementation.
+* The JVM field exists with its real name, declaring class, type and modifiers. Mod bytecode reading dynamic fields calls a synthetic accessor that routes to `Bridge.getStatic` or `Bridge.getField`. Block and item fields therefore use Decaf's vanilla tables on demand. The loader resolves a field through its declaration, superinterfaces and superclass. A declaration on the mod subclass takes precedence. Final writes retain JVM enforcement. Writable fields without a write model use the counted bridge refusal.
+* The two list constructors from `mutable_container.rs` preserve the identity of the live Java list in `SimpleMutableContainer.items`. This lets BundleAPI use the protected final field through its subclass. Marker constructors implement the generated superclass chain. Entering an unmodelled external superclass constructor counts and refuses because its real initialization may depend on arguments and side effects.
+* The bridge allocates a concrete carrier when a host value has an abstract declared type. Sealed types and inaccessible abstract methods can preclude a legal carrier. Such a value requires a modeled concrete subtype or a counted refusal. For a library interface outside the route table, carrier methods use `Bridge.callNamed`.
+
+The full mod loader shares the compact class index by parent loader and builds field-resolution metadata on demand. The Rust bridge reads the complete route table when installing a host. The metaspace measurements cover JVM class loading and exclude that Rust allocation. Reflective reads and field handles need the H6 hooks. Applications need the Decaf loader and bridge to obtain lazy host fields and unknown-call semantics.
+
+## Verification
+
+```sh
+t=crates/decaf-hotspot/tools/shimgen
+python3 "$t/test.py" scratch/fixture --hotspot crates/decaf-hotspot/target/release/decaf-hotspot
+javac --release 25 -d scratch/verify-classes crates/decaf-hotspot/java/decaf/rt/*.java "$t"/*.java
+CP='scratch/verify-classes:scratch/deps/*'
+java -Xverify:all -Xmx1400m -cp "$CP" decaf.rt.Verify eager scratch/full/fabric
+java -Xverify:all -Xmx1400m -cp "$CP" decaf.rt.Verify lazy scratch/full/fabric net.minecraft.resources.Identifier
+java -Xverify:all -Xmx1400m -cp "$CP" decaf.rt.Verify enums scratch/full/fabric
+python3 "$t/corpus.py" "$CP" scratch/full/fabric scratch/corpus/*.jar
+```
+
+The fixture compiles its mod against a separate source API. It exercises an inherited instance field, a shadowing declaration, an inherited static field, a null receiver, a generic annotated method, an interface default, record metadata, enum order and a constant-specific subclass. It checks the raw H2 lanes with a recording transport. The optional Rust executable checks that an unknown integer method returns the interpreter's value and appears exactly once in the real host histogram.
+
+The eager probe links every class without initialization and resolves its declared fields, constructors and methods. The separate enum probe initializes every generated enum and checks every constant against the source fields. Each corpus row loads one mod with its nested jars, verifies its classes and resolves their declared signatures. A second pass looks up every constant-pool member reference naming a shim, including bytecode that never runs. That pass checks member existence. Access checks on dormant bytecode and entrypoint behavior require separate tests.
+
+## Corpus results
+
+The base-surface test used the 40 Fabric jars, 20 NeoForge jars and 10 NeoForge oracle jars in isolated mod loaders. It includes optional integration classes and both sides of dual-loader mods. The same member named by two jars contributes one unresolved reference to each jar.
+
+| Corpus | Mod and nested classes | Linked | Failed to link | Unresolved member references to shim owners |
+|---|---:|---:|---:|---:|
+| Fabric | 19,816 | 19,095 | 721 | 31 |
+| NeoForge | 9,911 | 9,324 | 587 | 14 |
+| NeoForge oracle | 2,901 | 2,740 | 161 | 0 |
+| **Total** | **32,628** | **31,159** | **1,469** | **45** |
+
+Nineteen jars passed both checks for every class. The 1,469 failures include 1,311 missing dependency classes, 154 incompatible class changes, three access errors and one verification error. Runes linked 41 of 47 classes with zero missing shim members. The six remaining classes implement absent JEI or REI APIs. Some mods reference alternate loader APIs, mixin additions such as `Fluid.arch$registryName`, or an earlier game API. With its own access widener, CustomPlayerModels reduced its 19 failing classes to four optional integrations. Applying Puzzles Lib's own access transformer raised it from 709 to 712 linked classes out of 712, including its recipe provider, with zero unresolved member references. The H2 and compatibility bridge builds produced identical per-jar link counts and missing member references for all 70 jars.
+
+The per-jar scoreboard and grouped errors give the exact names, including each missing member descriptor and a representative class for each JVM error. [Per-jar counts](../../crates/decaf-hotspot/facts/26.3-link.tsv) · [Errors and unresolved members](../../crates/decaf-hotspot/facts/26.3-link-errors.tsv)
+
+## Size and metaspace
+
+Fabric produced 14,139 API classes, 56,674 declared fields, 112,500 declared methods and 2,597 constants across 580 enums. NeoForge produced 13,677 API classes, 57,764 fields, 114,972 methods and 2,583 constants across 594 enums. Full declaration parity, eager verification and complete enum initialization passed for both loaders on the H2 and compatibility bridges.
+
+| Surface | Jar bytes | API plus carriers | Lazy incremental metaspace | Eager incremental metaspace |
+|---|---:|---:|---:|---:|
+| Fabric, H2 | 21,909,002 | 16,816 | 1.59 MiB | 86.47 MiB |
+| NeoForge, H2 | 20,991,820 | 15,855 | 1.57 MiB | 86.16 MiB |
+| Fabric, compatibility bridge | 19,690,059 | 16,816 | 1.59 MiB | 80.27 MiB |
+| NeoForge, compatibility bridge | 18,779,305 | 15,855 | 1.57 MiB | 79.89 MiB |
+
+Agentbox standard-4, Temurin 25.0.5+8, three fresh processes per mode. The table reports the median increase in the JVM Metaspace pool's used bytes over the pre-probe sample. Each lazy process requested only `Identifier` and resolved its declarations, defining five shim classes. Each eager process defined every class in its artifact. The index was enumerated before both samples. [All 24 measurements](../../crates/decaf-hotspot/facts/26.3-metaspace.tsv)
+
+## Runtime results and remaining members
+
+The H2 release probe used bridge commit `5df241ba8` and the spike entrypoint driver. H2 counts opaque results and throws `decaf.rt.Refused` when the reference cannot be represented exactly. These failures occur after successful JVM linkage.
+
+| Mod | H2 release result |
+|---|---|
+| Runes | Three registrations and two unknown calls. `Identifier.fromNamespaceAndPath` refused ambiguous host identity for the live value `runes:crafting`. |
+| Collective | `FabricLoader.getGameDir` refused ambiguous host identity for the path `/horizon/game` before registration. |
+| Nature’s Compass | `PermissionTypes.BOOLEAN` produced a counted opaque result before registration. |
+| Carry On | One attachment registration. The mod caught counted opaque results from `ModConfigSpec.Builder.push` and `comment`. |
+
+The two H2 identity cases need a host allocation identity that survives conversion to Java and back. For other unknown calls, the result depends on the receiver, arguments and active Decaf context. The complete per-artifact facts table lists the signatures and route IDs. The runtime reports below list the specific members exercised without an exact host model. [H2 histogram and refusals](../../crates/decaf-hotspot/facts/26.3-counted-h2.tsv)
+
+To list operations that always refuse on these bridge revisions, run `python3 crates/decaf-hotspot/tools/shimgen/limits.py OUTPUT_DIRECTORY`. This prints each route ID, owner, member, descriptor, operation and reason. Fabric has 6,450 instance writes, 180 static writes and 832 constructors with an external superclass. NeoForge has 6,206 instance writes, 239 static writes and 716 such constructors. Complete lists are in agentbox storage under `decaf-hotspot-shims/977250daa-h2/fabric-limits.tsv.gz` and `decaf-hotspot-shims/977250daa-h2/neoforge-limits.tsv.gz`.
+
+The four release entrypoint probes used the spike's original driver. Runes finished with 15 registrations including all three rune pouches, with seven counted calls and no bridge refusals. H5a then ran the same full artifact with nested BundleAPI initialization in three fresh release processes. All three matched the interpreter's ordered 17 registrations, including the typed pouches, with nine counted calls, zero bridge refusals and zero initializer failures. Collective counted the two unmapped `MapColor` fields. Carry On registered its attachment and counted six config calls. Nature's Compass counted 14 calls and stopped at a null config builder. An initial debug-build Runes run terminated with SIGSEGV without a JVM error report. The release reproduction completed. The cause of the debug process failure is unverified.
+
+Jade's own Fabric class tweaker widens `GameRules.registerInteger`. The shared Fabric artifact stopped at that access check after seven counts. With `--fabric-rules Jade-mc26.3-Fabric-26.3.5.jar`, H5a reproduced the interpreter's `ran-hollow`, zero registrations and eight identical member counts across three fresh processes, with zero refusals and zero failed entrypoints. Two optional JEI and ModMenu classes remained absent during standalone class linking. The pack-specific archive is `decaf-hotspot-shims/977250daa-compatibility/jade-fabric.tgz`.
+
+The histogram records every observed counted member, including its exact descriptor when supplied by the host. Runes' `ItemLore#CODEC` counts identify lore the host could not encode, and its shape and serializer calls cross state or arrays the spike bridge cannot represent exactly. The old bridge reaches config builder calls without a persistent runtime heap. H4 supplies that heap and handle binding for H2. Write-through for host fields depends on the bridge implementing H4's put opcodes. [Compatibility bridge histogram](../../crates/decaf-hotspot/facts/26.3-counted.tsv)
+
+## Build artifacts and integration
+
+Each archive contains `shims.jar`, `facts.txt` and `sources.json`. The H2 builds compiled the generator with the H2 Java bridge and ran against its native implementation. Use the matching artifact for the bridge on the runtime classpath. [Fabric inputs](../../crates/decaf-hotspot/facts/26.3-fabric-sources.json) · [NeoForge inputs](../../crates/decaf-hotspot/facts/26.3-neoforge-sources.json)
+
+| Bridge | Agentbox storage key | Archive SHA-256 |
+|---|---|---|
+| H2 | `decaf-hotspot-shims/977250daa-h2/fabric.tgz` | `f941fe299f14bd2a790540980c1e668f736f9516b3b662739c531af8a03fa652` |
+| H2 | `decaf-hotspot-shims/977250daa-h2/neoforge.tgz` | `e94fcb81e473f5b5a6c0751d4c73d1c8e1a6501fbd658c522f8cabe862053f0f` |
+| Compatibility | `decaf-hotspot-shims/57c40b4f3/fabric.tgz` | `5b481d33d8e80c65c63444c6ade7582ae4a5fed70eee448e7f2bb91767dcf547` |
+| Compatibility | `decaf-hotspot-shims/977250daa-compatibility/neoforge.tgz` | `fbff01f039543bd9050b5fcaf489a0e52a1cc05aa7b65d76495d56c90096209f` |
+
+The H3 hooks in the shared crate are `java/decaf/rt/ModClassLoader.java` and `ShimFields.java` for inherited-field resolution, `src/facts.rs` and `src/bridge.rs` for abstract carriers, and `scripts/build.sh` for the generator's new location. H2 merges cleanly. Combining H3 with the independent H6 branch requires resolving edits to `ModClassLoader.java` and `scripts/build.sh`. Apply the H6 sandbox transformation before the H3 field rewrite and compile both source sets.
+
+Crate formatting and the Java/JNI fixtures passed on H3 and on the H2 integration. The H3 crate's Rust test passed. Its Clippy run reported the nine inherited diagnostics in the spike's bridge and main files. The H2 integration passed Clippy with warnings denied and all three native tests. Both main-workspace fast binaries built. The Python real-mod suites ran 27 tests with one skip and zero failures.
+
+Full Python discovery ran 357 tests and found five failures in the vendor-copy tests, with four skips. The base branch's `mod/src/runtime/mod.rs` lacks the existing interpreter method `invoke_static_site_with_args`. It differs from `tools/vendor.py`'s expected copy by that method alone. A rerun limited formatting of large assertion diffs to collect all five failures. Regenerating the vendor copy in a disposable checkout and running the standard full command there produced 353 passes, four skips and zero failures. H3 does not change either interpreter file.
