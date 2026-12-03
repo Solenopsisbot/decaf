@@ -23380,20 +23380,7 @@ impl NativeJar {
             else {
                 continue;
             };
-            let mut targets: Vec<String> = Vec::new();
-            for key in ["targets", "value"] {
-                let Some(value) = mixin.values.get(key) else {
-                    continue;
-                };
-                for descriptor in annotation_strings(value) {
-                    let Some(owner) = annotation_class_owner(&descriptor) else {
-                        continue;
-                    };
-                    if !targets.contains(&owner) {
-                        targets.push(owner);
-                    }
-                }
-            }
+            let targets = mixin_target_owners(mixin);
             for method in &class.methods {
                 for inject in method
                     .annotations
@@ -23547,20 +23534,7 @@ impl NativeJar {
             else {
                 continue;
             };
-            let mut targets: Vec<String> = Vec::new();
-            for key in ["targets", "value"] {
-                let Some(value) = mixin.values.get(key) else {
-                    continue;
-                };
-                for descriptor in annotation_strings(value) {
-                    let Some(owner) = annotation_class_owner(&descriptor) else {
-                        continue;
-                    };
-                    if !targets.contains(&owner) {
-                        targets.push(owner);
-                    }
-                }
-            }
+            let targets = mixin_target_owners(mixin);
             for method in &class.methods {
                 for (annotation, redirect) in method.annotations.iter().filter_map(|annotation| {
                     match annotation.descriptor.as_str() {
@@ -45171,16 +45145,26 @@ fn mixin_plan_sort_key(
 
 /// Every target owner a `@Mixin` annotation names, in declaration order.
 ///
-/// Both `targets` (the literal descriptors) and `value` (the `Class<?>` array)
-/// are read, and a duplicate owner appears once.
+/// `value` (the `Class<?>` array of field descriptors such as
+/// `Lnet/minecraft/world/level/Level;`) is read before `targets` (the
+/// `String[]` array of internal names, dotted binary names, or descriptor
+/// strings), matching sponge-mixin's `MixinInfo.readTargets`, and a duplicate
+/// owner appears once.
 fn mixin_target_owners(mixin: &Annotation) -> Vec<String> {
     let mut targets = Vec::new();
-    for key in ["targets", "value"] {
-        let Some(value) = mixin.values.get(key) else {
-            continue;
-        };
+    if let Some(value) = mixin.values.get("value") {
         for descriptor in annotation_strings(value) {
             let Some(owner) = annotation_class_owner(&descriptor) else {
+                continue;
+            };
+            if !targets.contains(&owner) {
+                targets.push(owner);
+            }
+        }
+    }
+    if let Some(value) = mixin.values.get("targets") {
+        for raw in annotation_strings(value) {
+            let Some(owner) = mixin_target_string_owner(&raw) else {
                 continue;
             };
             if !targets.contains(&owner) {
@@ -46242,6 +46226,36 @@ fn invoke_name_key(site: &MethodRef) -> String {
 fn annotation_class_owner(descriptor: &str) -> Option<String> {
     let inner = descriptor.strip_prefix('L')?.strip_suffix(';')?;
     (!inner.is_empty()).then(|| inner.to_owned())
+}
+
+/// Normalise one `@Mixin(targets = ...)` string entry to an internal owner name
+/// (`net/minecraft/core/AxisCycle$2`).
+///
+/// Real sponge-mixin (`MixinInfo.DeclaredTarget` / `ClassInfo.forName`) accepts
+/// both binary names (`net.minecraft.core.AxisCycle$2`) and internal names
+/// (`net/minecraft/core/AxisCycle$2`), normalising `.` to `/` and preserving
+/// nested `$` separators. Field-descriptor strings (`Ldemo/Target;`), as used
+/// by Mixin refmaps and synthetic fixtures, unwrap to the same internal name.
+/// Non-empty strings that do not match a loaded class stay as target owners
+/// rather than being dropped, so downstream scanners emit the same diagnostic
+/// they emit for an unresolvable `@Mixin(value = ...)` target.
+fn mixin_target_string_owner(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with('[') {
+        return None;
+    }
+    let inner = match raw.strip_prefix('L').and_then(|s| s.strip_suffix(';')) {
+        Some(descriptor_inner) => {
+            if descriptor_inner.is_empty()
+                || descriptor_inner.starts_with('[')
+                || descriptor_inner.contains(';')
+            {
+                return None;
+            }
+            descriptor_inner
+        }
+        None => raw,
+    };
+    Some(inner.replace('.', "/"))
 }
 
 /// Split an `@Inject.method` value into its name and optional descriptor.
@@ -61698,6 +61712,53 @@ mandatory = true
         assert_eq!(
             runtime.class_reflection_annotations(&host_class::class_value("java/lang/Object")),
             Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn mixin_target_owners_resolves_value_and_string_targets() {
+        let mixin = Annotation {
+            descriptor: MIXIN_ANNOTATION_DESCRIPTOR.into(),
+            order: Vec::new(),
+            values: BTreeMap::from([
+                (
+                    "value".into(),
+                    string_array(&[
+                        "Lnet/minecraft/world/level/Level;",
+                        "I",
+                        "[Ljava/lang/String;",
+                    ]),
+                ),
+                (
+                    "targets".into(),
+                    string_array(&[
+                        "net/minecraft/core/AxisCycle$2",
+                        "net.minecraft.world.entity.raid.Raider$RaiderMoveThroughVillageGoal",
+                        "net.minecraft.world.level.Level",
+                        "Ldemo/Target;",
+                        "Ldemo.DottedDescriptor;",
+                        "SingleLetter",
+                        "L",
+                        "",
+                        "L;",
+                        "[Ljava/lang/String;",
+                        "L[I;",
+                        "Lfoo;bar;",
+                    ]),
+                ),
+            ]),
+        };
+        assert_eq!(
+            mixin_target_owners(&mixin),
+            vec![
+                "net/minecraft/world/level/Level",
+                "net/minecraft/core/AxisCycle$2",
+                "net/minecraft/world/entity/raid/Raider$RaiderMoveThroughVillageGoal",
+                "demo/Target",
+                "demo/DottedDescriptor",
+                "SingleLetter",
+                "L",
+            ]
         );
     }
 }
