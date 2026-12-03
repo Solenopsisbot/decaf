@@ -1,9 +1,16 @@
 package decaf.rt.fabric;
 
 import decaf.rt.ModClassLoader;
+import decaf.rt.sandbox.Rewrite;
 import decaf.rt.Refused;
 import java.io.IOException;
 import java.net.URL;
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.util.List;
+import java.util.Set;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -16,10 +23,13 @@ final class FabricClassLoader extends ModClassLoader {
             .flatMap(module -> module.getPackages().stream()).collect(Collectors.toUnmodifiableSet());
     private final Map<String, Integer> refused = new HashMap<>();
     private final AtomicIntegerArray counts;
+    private final int refusedLength;
 
-    FabricClassLoader(String[] jars, String facts, String[] refused) throws IOException {
+    FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted) throws IOException {
         super(jars, facts, FabricClassLoader.class.getClassLoader());
-        counts = new AtomicIntegerArray(refused.length);
+        refusedLength = refused.length;
+        counts = new AtomicIntegerArray(refused.length + counted.length);
+        for (int i = 0; i < counted.length; i++) this.refused.put(counted[i], refused.length + i);
         for (int i = 0; i < refused.length; i++) this.refused.put(refused[i], i);
     }
 
@@ -29,15 +39,52 @@ final class FabricClassLoader extends ModClassLoader {
         return result;
     }
 
-    // Keep the JDK and the bridge's API types in their defining loader. Fabric API
-    // *implementation* classes are mods too, and a selected nested jar can supply them.
+    // The host models Fabric API, including its implementation state.
     private static boolean parentFirst(String name) {
         int dot = name.lastIndexOf('.');
         return (dot >= 0 && PLATFORM_PACKAGES.contains(name.substring(0, dot)))
                 || name.startsWith("java.") || name.startsWith("decaf.")
                 || name.startsWith("net.minecraft.") || name.startsWith("com.mojang.")
                 || name.startsWith("net.fabricmc.api.") || name.startsWith("net.fabricmc.loader.")
-                || name.startsWith("net.fabricmc.fabric.api.");
+                || name.startsWith("net.fabricmc.fabric.")
+                || name.startsWith("com.google.gson.") || name.startsWith("com.google.common.")
+                || name.startsWith("com.google.thirdparty.") || name.startsWith("com.google.errorprone.")
+                || name.startsWith("com.electronwill.nightconfig.") || name.startsWith("org.slf4j.")
+                || name.startsWith("it.unimi.dsi.fastutil.") || name.startsWith("io.netty.")
+                || name.startsWith("org.apache.") || name.startsWith("org.joml.")
+                || name.startsWith("org.lwjgl.") || name.startsWith("org.objectweb.asm.");
+    }
+
+    private static boolean entrypointQuery(CodeElement element) {
+        return element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEINTERFACE
+                && call.owner().asInternalName().equals("net/fabricmc/loader/api/FabricLoader")
+                && call.name().equalsString("getEntrypoints")
+                && call.type().equalsString("(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
+    }
+
+    // Decaf's own entrypoint query joins the methods a weave rewrites: the JDK dispatches a
+    // proxy itself, so the query reaches the host's declarations instead.
+    @Override
+    protected Set<String> rewrittenMethods(ClassModel cm) {
+        Set<String> methods = super.rewrittenMethods(cm);
+        for (MethodModel mm : cm.methods()) {
+            if (mm.code().isPresent()
+                    && mm.code().get().elementStream().anyMatch(FabricClassLoader::entrypointQuery)) {
+                methods.add(methodKey(mm));
+            }
+        }
+        return methods;
+    }
+
+    @Override
+    protected void rewrite(CodeBuilder code, CodeElement element, String source, List<Integer> sites, int[] next,
+            Rewrite.Pass sandboxPass) {
+        if (entrypointQuery(element)) {
+            code.invokestatic(ClassDesc.of("decaf.rt.fabric.Entrypoints"), "getEntrypoints",
+                    MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;"));
+        } else {
+            super.rewrite(code, element, source, sites, next, sandboxPass);
+        }
     }
 
     // Classfile hierarchy queries must see the same bytes that loadClass defines.
@@ -55,7 +102,7 @@ final class FabricClassLoader extends ModClassLoader {
         Integer index = refused.get(name);
         if (index != null) {
             counts.incrementAndGet(index);
-            throw new Refused("Mixin transformation of " + name + " failed");
+            if (index < refusedLength) throw new Refused("Mixin transformation of " + name + " failed");
         }
         if (parentFirst(name)) return super.loadClass(name, resolve);
         synchronized (getClassLoadingLock(name)) {

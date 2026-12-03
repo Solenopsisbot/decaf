@@ -11,6 +11,7 @@ pub(super) fn facts_json(
     server: bool,
     ran: usize,
     failures: &[String],
+    bootstrap: Option<Value>,
     start: Instant,
 ) -> Value {
     let counted: std::collections::BTreeMap<_, _> = state.unknown_calls().into_iter().collect();
@@ -28,13 +29,20 @@ pub(super) fn facts_json(
     };
     let registrations = verdict::registration_facts(&state.host);
     let events = verdict::event_facts(&state.host, jar, server);
-    let phases = if ran == 0 && failures.is_empty() {
-        vec![]
-    } else {
-        vec![json!({"stage": "entrypoints", "failures": failures,
-                    "registrations": registrations, "events": events})]
-    };
-    let mut missing = vec!["bootstrap_mixins".into(), "inject_event_subscribers".into()];
+    // The Fabric loader reports the interpreted bootstrap as its own phase. A
+    // throwing bootstrap callback prevents entrypoints, which then never ran.
+    let mut phases = Vec::new();
+    let booted = bootstrap
+        .as_ref()
+        .is_none_or(|b| b["failures"] == json!([]));
+    if let Some(phase) = bootstrap {
+        phases.push(phase);
+    }
+    if booted && (ran > 0 || !failures.is_empty()) {
+        phases.push(json!({"stage": "entrypoints", "failures": failures,
+                           "registrations": registrations, "events": events}));
+    }
+    let mut missing = vec!["inject_event_subscribers".into()];
     for stage in horizon_native_java::neoforge_lifecycle::LoadingStage::ALL {
         missing.push(format!("lifecycle.{stage:?}"));
     }

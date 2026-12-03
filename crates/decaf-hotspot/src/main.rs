@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! decaf-hotspot bare
-//! decaf-hotspot run --facts F --cp CP --kind fabric|fabric-client|STAGES|neoforge [--bench-listener S]
+//! decaf-hotspot run --facts F --cp CP [--facts-json] --kind fabric|fabric-client|STAGES|neoforge [--bench-listener S]
 //!     [--crossings] [--tick-loop TICKS,CALLS,KIB,RETAIN,RING] JAR
 //! decaf-hotspot copies --facts F --cp CP --n N JAR...
 //! ```
@@ -15,9 +15,9 @@
 
 mod bridge;
 mod facts;
+mod loader;
 #[path = "bin/parity.rs"]
 mod parity;
-mod loader;
 mod sandbox;
 
 use decaf_hotspot::vm::{Vm, VmConfig, VmError};
@@ -53,9 +53,9 @@ struct Args {
     facts: String,
     cp: String,
     kind: String,
-    facts_json: bool,
     bench_listener: Option<String>,
     crossings: bool,
+    facts_json: bool,
     tick_loop: Option<Vec<i32>>,
     n: i32,
     jars: Vec<String>,
@@ -69,9 +69,9 @@ fn parse_args() -> Args {
         facts: String::new(),
         cp: String::new(),
         kind: "fabric".into(),
-        facts_json: false,
         bench_listener: None,
         crossings: false,
+        facts_json: false,
         tick_loop: None,
         n: 1,
         jars: Vec::new(),
@@ -97,26 +97,9 @@ fn parse_args() -> Args {
     a
 }
 
-/// Create the JVM in this process (JNI Invocation API) and bind `decaf.rt.Bridge`'s natives.
-fn create_vm(cp: &str) -> Result<(JavaVM, f64), String> {
-    let class_path = format!("-Djava.class.path={cp}");
-    let extra = std::env::var("DECAF_JVM_OPTS").unwrap_or_default();
-    let mut b = InitArgsBuilder::new()
-        .version(JNIVersion::V8)
-        .option(class_path.as_str());
-    // An unoptimized interpreter model on a JNI callback needs more than the JVM's
-    // default native stack. The explicit profile still takes precedence.
-    if cfg!(debug_assertions)
-        && !extra
-            .split_whitespace()
-            .any(|o| o.starts_with("-Xss") || o.starts_with("-XX:ThreadStackSize="))
-    {
-        b = b.option("-Xss4m");
-    }
-    for o in extra.split_whitespace() {
-        b = b.option(o);
-    }
-    let init = b.build().map_err(|e| format!("jvm args: {e}"))?;
+/// Keep the owner in the command dispatcher so every return path reaches shutdown.
+fn create_vm<'a>(owner: &'a mut Option<Vm>, cp: &str) -> Result<(&'a Vm, f64), String> {
+    let config = VmConfig::from_env(cp).map_err(|e| e.to_string())?;
     let t = Instant::now();
     let vm = owner.insert(Vm::create(&config).map_err(|e| e.to_string())?);
     Ok((vm, ms(t)))
@@ -209,7 +192,7 @@ fn extract_nested(jar: &Path, out: &Path, found: &mut Vec<String>) -> Result<(),
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        let name = entry.name().map_err(|e| e.to_string())?;
         if name.starts_with("META-INF/jars/") && name.ends_with(".jar") {
             std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
             let path = out.join(name.rsplit('/').next().unwrap_or("nested.jar"));
@@ -251,7 +234,7 @@ fn driver() -> u8 {
     let mut owner = None;
     let result = match args.cmd.as_str() {
         "bare" => bare(&args, &mut owner),
-        "run" => run(&args, &mut owner),
+        "run" => loader::run(&args, &mut owner),
         "copies" => copies(&args, &mut owner),
         other => Err(format!("unknown command {other:?}")),
     };
@@ -292,11 +275,6 @@ fn bare(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String
     // SAFETY: this driver retains no independent VM handles or environments.
     let mut env = unsafe { attachment.raw_env() };
     let t = Instant::now();
-    if args.facts_json {
-        let report = parity::warm(args, Some(&mut env))?;
-        attachment.detach().map_err(|e| e.to_string())?;
-        return Ok(report);
-    }
     env.find_class("java/util/ArrayList")
         .map_err(|e| e.to_string())?;
     let report = json!({
@@ -357,219 +335,6 @@ fn copies(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, Stri
     });
     drop(bridge_installation);
     attachment.detach().map_err(|e| e.to_string())?;
-    Ok(report)
-}
-
-fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
-    let t_all = Instant::now();
-    let rss_start = rss();
-    let path = PathBuf::from(args.jars.first().ok_or("no jar")?);
-    let server = !loader::fabric::stages(&args.kind).0;
-    let side = if server { "SERVER" } else { "CLIENT" };
-    let neoforge = matches!(args.kind.as_str(), "neoforge" | "neoforge-client");
-
-    if args.facts_json && args.kind == "decaf" {
-        return parity::warm(args, None);
-    }
-
-    // 1. Decaf's own reading of the jar: metadata, entrypoints, and the host seeded with
-    // the jar (resources, mod list), exactly as `horizon-native-java`'s probe does.
-    let t = Instant::now();
-    let (jar, host, mut fabric) = if neoforge {
-        let jar = NativeJar::from_path(&path).map_err(|e| format!("load: {e}"))?;
-        let host = jar
-            .try_seed_host(StdHost::new().with_environment_type(side))
-            .map_err(|e| format!("seed: {e}"))?;
-        (jar, host, None)
-    } else {
-        match loader::fabric::prepare(&args.jars, &args.kind) {
-            Ok((jar, host, plan)) => (jar, host, Some(plan)),
-            Err(error) => {
-                return Ok(json!({
-                    "status": "error", "runtime": "hotspot", "stage": "load", "error": error,
-                    "verdict": "refused", "entrypoints": [], "registrations": [],
-                    "unknown_host_call_count": 0, "unknown_host_calls": [], "bridge_refusals": [],
-                }));
-            }
-        }
-    };
-    let entrypoints = if let Some(plan) = &mut fabric {
-        std::mem::take(&mut plan.entries)
-    } else {
-        jar.discover_entrypoints_on("neoforge", side)
-            .into_iter()
-            .map(|e| ("neoforge".to_owned(), e))
-            .collect()
-    };
-    let seed_ms = ms(t);
-    let facts = facts::Facts::read(&args.facts)?;
-
-    // 2. The JVM, the natives, the mod class loader.
-    let rss_before_vm = rss();
-    let (vm, create_ms) = create_vm(owner, &args.cp)?;
-    let rss_after_vm = rss();
-    let mut attachment = vm.attach().map_err(|e| e.to_string())?;
-    // SAFETY: this driver retains no independent VM handles or environments.
-    let mut env = unsafe { attachment.raw_env() };
-    register(&mut env)?;
-    let bridge_installation = bridge::install(bridge::State::new(host, facts));
-
-    let t = Instant::now();
-    let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));
-    let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
-    if let Some(plan) = &fabric {
-        plan.open(&mut env, &jfacts)?;
-    } else {
-        let mut paths = vec![path.display().to_string()];
-        extract_nested(&path, &nested_dir, &mut paths)?;
-        let jjars = jstrings(&mut env, &paths)?;
-        env.call_static_method(
-            "decaf/rt/Driver",
-            "open",
-            "([Ljava/lang/String;Ljava/lang/String;)V",
-            &[JValue::Object(&jjars), JValue::Object(&jfacts)],
-        )
-        .map_err(|_| java_error(&mut env))?;
-    }
-
-    // 3. The entrypoints, in Decaf's order.
-    let mut ran = 0usize;
-    let mut failures = fabric
-        .as_mut()
-        .map(|p| std::mem::take(&mut p.bootstrap_failures))
-        .unwrap_or_default();
-    let booted = failures.is_empty();
-    for (index, (kind, entry)) in entrypoints.iter().enumerate().filter(|_| booted) {
-        if let Some(reason) = fabric
-            .as_ref()
-            .and_then(|plan| plan.entry_failures.get(&index))
-        {
-            failures.push(format!("{kind} {}: {reason}", entry.class));
-            continue;
-        }
-        if let Some(adapter) = &entry.adapter {
-            failures.push(format!("{}: adapter {adapter} not supported", entry.class));
-            continue;
-        }
-        let cls = env.new_string(&entry.class).map_err(|e| e.to_string())?;
-        let outcome = if neoforge {
-            neoforge_args(&mut env, &jar).and_then(|(bus, container, dist)| {
-                env.call_static_method(
-                    "decaf/rt/Driver",
-                    "neoforge",
-                    "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String;",
-                    &[JValue::Object(&cls), JValue::Object(&bus), JValue::Object(&container), JValue::Object(&dist)],
-                )
-                .map_err(|_| java_error(&mut env))
-            })
-        } else {
-            loader::fabric::invoke(&mut env, &cls, entry, kind)
-        };
-        match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
-            Ok(o) if o.is_null() => ran += 1,
-            Ok(o) => {
-                let text: String = env
-                    .get_string((&o).into())
-                    .map(Into::into)
-                    .unwrap_or_default();
-                failures.push(format!("{kind} {}: {text}", entry.class));
-            }
-            Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
-        }
-    }
-    let entry_ms = ms(t);
-    let rss_after_entry = rss();
-    if args.facts_json {
-        let report = bridge::with(|s| parity::facts_json(s, &jar, server, ran, &failures, t_all));
-        let _ = std::fs::remove_dir_all(&nested_dir);
-        drop(bridge_installation);
-        attachment.detach().map_err(|e| e.to_string())?;
-        return Ok(report);
-    }
-    let transformed = env
-        .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
-        .and_then(|l| l.l())
-        .and_then(|l| env.get_field(&l, "transformed", "I"))
-        .and_then(|v| v.i())
-        .map_err(|e| format!("{e}: {}", java_error(&mut env)))?;
-
-    if let Some(plan) = &fabric {
-        loader::fabric::record_refused_loads(&mut env, plan)?;
-    }
-
-    // 4. The report, in the probe's terms.
-    let mut report = bridge::with(|s| {
-        let outside = bridge::outside_context_refusals();
-        let counted = s.host.unknown_host_call_count() + s.refusals.len() + outside;
-        let unknown_calls = s.unknown_calls();
-        let listeners = s.host.game_listeners(&jar, server);
-        json!({
-            "status": "ok",
-            "runtime": "hotspot",
-            "kind": args.kind,
-            "entrypoints": entrypoints.iter().map(|(_, e)| &e.class).collect::<Vec<_>>(),
-            "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), counted),
-            "failed": failures,
-            "host_calls": s.host_calls,
-            "unknown_host_call_count": s.unknown_count(),
-            "unknown_host_calls": unknown_calls,
-            "bridge_refusals": s.refusals,
-            "outside_context_refusals": outside,
-            "registrations": s.host.registrations().iter()
-                .map(|e| json!({"registry": e.registry, "id": e.id, "typed": e.declaration.is_some()}))
-                .collect::<Vec<_>>(),
-            "listeners": s.host.listener_registrations().count(),
-            "game_listeners": json!({
-                "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
-                    *m.entry(l.event.name().to_owned()).or_default() += 1; m
-                }),
-                "unsupported": listeners.unsupported,
-            }),
-            "lambdas_crossed": s.lambdas.len(),
-            "timing": {
-                "seed_ms": seed_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,
-                "total_ms": ms(t_all), "classes_transformed": transformed,
-            },
-            "rss_kib": {
-                "start": rss_start.0, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,
-                "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
-            },
-        })
-    });
-    if let Some(plan) = &fabric {
-        report["mixin_configs"] = json!(plan.configs);
-        report["entrypoint_stages"] =
-            json!(entrypoints.iter().map(|(kind, _)| kind).collect::<Vec<_>>());
-    } else {
-        let _ = std::fs::remove_dir_all(&nested_dir);
-    }
-
-    if let Some(substr) = &args.bench_listener {
-        report["tick_bench"] = tick_bench(&mut env, substr, args.tick_loop.as_deref())
-            .unwrap_or_else(|e| json!({"error": e}));
-    }
-    if args.crossings {
-        report["crossings"] = crossings(&mut env).unwrap_or_else(|e| json!({"error": e}));
-    }
-    report["rss_kib"]["end"] = rss().0.into();
-    report["rss_kib"]["hwm_end"] = rss().1.into();
-    // `DECAF_JAVA_EXIT=1`: print, then leave through `System.exit`, so the JVM's own exit
-    // hooks run (an AOT training run writes its configuration there).
-    if std::env::var("DECAF_JAVA_EXIT").is_ok_and(|v| v == "1") {
-        println!("{report}");
-        use std::io::Write as _;
-        let _ = std::io::stdout().flush();
-        let _ = env.call_static_method("java/lang/System", "exit", "(I)V", &[JValue::Int(0)]);
-    }
-    // `DECAF_DESTROY_VM=1`: print, then `DestroyJavaVM`, the launcher's own way out.
-    if std::env::var("DECAF_DESTROY_VM").is_ok_and(|v| v == "1") {
-        println!("{report}");
-        use std::io::Write as _;
-        let _ = std::io::stdout().flush();
-        // SAFETY: nothing touches the VM after this; the process exits right after.
-        let _ = unsafe { vm.destroy() };
-        std::process::exit(0);
-    }
     Ok(report)
 }
 

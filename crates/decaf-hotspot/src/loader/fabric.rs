@@ -2,7 +2,7 @@
 //! archive is both a class path entry and an entrypoint provider.
 use horizon_native_java::{
     BootstrapUnit, Entrypoint, ExecutionBudget, Host, MethodRef, MixinSide, NativeJar, StdHost,
-    dependencies, run_bootstrap_injectors,
+    dependencies, run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
 use jni::objects::{JObject, JValue};
@@ -53,6 +53,10 @@ pub struct Plan {
     pub entries: Vec<(String, Entrypoint)>,
     pub configs: Vec<Value>,
     refused_classes: Vec<String>,
+    counted_classes: Vec<String>,
+    query_entries: Vec<String>,
+    pub slots: Vec<i32>,
+    pub nested_entrypoints: bool,
     pub bootstrap_failures: Vec<String>,
     pub entry_failures: BTreeMap<usize, String>,
     _archives: Archives,
@@ -62,14 +66,16 @@ impl Plan {
     pub fn open(&self, env: &mut JNIEnv, facts: &JObject) -> Result<(), String> {
         let jars = crate::jstrings(env, &self.paths)?;
         let refused = crate::jstrings(env, &self.refused_classes)?;
+        let counted = crate::jstrings(env, &self.counted_classes)?;
+        let declared = crate::jstrings(env, &self.query_entries)?;
         env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "open",
-            "([Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)V",
+            "([Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V",
             &[
                 JValue::Object(&jars),
                 JValue::Object(facts),
-                JValue::Object(&refused),
+                JValue::Object(&refused), JValue::Object(&counted), JValue::Object(&declared),
             ],
         )
         .map_err(|_| crate::java_error(env))?;
@@ -94,7 +100,11 @@ pub fn stages(kind: &str) -> (bool, Vec<&str>) {
     (client, kind.split(',').collect())
 }
 
-pub fn prepare(paths: &[String], kind: &str) -> Result<(NativeJar, StdHost, Plan), String> {
+pub fn prepare(
+    paths: &[String],
+    kind: &str,
+    game_classes: &[&str],
+) -> Result<(NativeJar, StdHost, Plan), String> {
     let (client, stages) = stages(kind);
     let side = if client { "CLIENT" } else { "SERVER" };
     let mut roots = Vec::new();
@@ -107,28 +117,18 @@ pub fn prepare(paths: &[String], kind: &str) -> Result<(NativeJar, StdHost, Plan
             roots.push((path.as_str(), jar));
         }
     }
-    let refs: Vec<_> = roots.iter().map(|(path, jar)| (*path, jar)).collect();
-    let (_, primary) = *refs.first().ok_or("no Fabric mod for this side")?;
+    let (root_paths, root_jars): (Vec<_>, Vec<_>) = roots.into_iter().unzip();
+    let primary = root_jars.first().ok_or("no Fabric mod for this side")?;
     let archives = Archives::new()?;
-    let mut urls = Vec::new();
-    let mut providers = Vec::new();
-    let mut shared = BTreeMap::new();
-    for &(path, root) in &refs {
-        urls.push(path.to_owned());
-        providers.push(Cow::Borrowed(root));
-        for (jar, bytes) in root.selected_nested_archives(side)? {
-            let Some(id) = &jar.fabric_id else { continue };
-            if let Some(existing) = shared.get(id)
-                && fs::read(existing).map_err(|e| format!("read selected {id}: {e}"))? == bytes
-            {
-                continue;
-            }
-            let file = archives.0.join(format!("{}.jar", urls.len()));
-            fs::write(&file, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-            urls.push(file.to_string_lossy().into_owned());
-            shared.insert(id.clone(), file);
-            providers.push(Cow::Owned(jar));
-        }
+    let mut urls: Vec<String> = root_paths.iter().map(|s| s.to_string()).collect();
+    let mut origins = urls.clone();
+    let mut providers: Vec<_> = root_jars.iter().map(Cow::Borrowed).collect();
+    for (jar, bytes, origin) in NativeJar::selected_fabric_archives(&root_jars, side)? {
+        let file = archives.0.join(format!("{}.jar", urls.len()));
+        fs::write(&file, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+        urls.push(file.to_string_lossy().into_owned());
+        origins.push(origin);
+        providers.push(Cow::Owned(jar));
     }
     let mut nodes = providers
         .iter()
@@ -158,21 +158,51 @@ pub fn prepare(paths: &[String], kind: &str) -> Result<(NativeJar, StdHost, Plan
             missing.join(", ")
         ));
     }
-    let mut host =
-        primary.try_seed_host(StdHost::with_counted_history().with_environment_type(side))?;
-    for &(path, jar) in refs.iter().skip(1) {
-        host.link_jar(path, jar).map_err(|e| e.to_string())?;
-    }
+    let links: Vec<_> = providers
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, jar)| (origins[i].as_str(), jar.as_ref(), i >= root_jars.len()))
+        .collect();
+    let mut host = primary.seed_selected_fabric(
+        StdHost::with_counted_history().with_environment_type(side),
+        &links,
+    )?;
     let mut refused_classes = BTreeSet::new();
+    let mut counted_classes = BTreeSet::new();
+    let mut query_entries = Vec::new();
+    let mut slots_by_stage = BTreeMap::new();
+    // FabricLoader.getEntrypoints exposes providers in mod-id order.
+    for (i, _) in &nodes {
+        let provider = &providers[*i];
+        for kind in provider.fabric_entrypoints.keys() {
+            for (ordinal, entry) in provider
+                .discover_entrypoints_on(kind, side)
+                .into_iter()
+                .enumerate()
+            {
+                slots_by_stage.insert(
+                    (*i, kind.as_str(), ordinal),
+                    (query_entries.len() / 4) as i32,
+                );
+                query_entries.extend([
+                    kind.clone(),
+                    entry.class,
+                    entry.method.unwrap_or_default(),
+                    entry.adapter.unwrap_or_default(),
+                ]);
+            }
+        }
+    }
     let mut configs = Vec::new();
     for &node in &graph.order {
         let url = nodes[node].0;
         let provider = &providers[url];
-        refused_classes.extend(
-            provider
-                .fabric_refused_classes(&mut host)
-                .map_err(|e| e.to_string())?,
-        );
+        let (refused, counted) = provider
+            .fabric_load_decisions(&mut host, game_classes)
+            .map_err(|e| e.to_string())?;
+        refused_classes.extend(refused);
+        counted_classes.extend(counted);
         let declared = provider.mixin_configs();
         if !declared.is_empty() {
             // Until H7 supplies transformed classes, loading an original target would
@@ -184,6 +214,15 @@ pub fn prepare(paths: &[String], kind: &str) -> Result<(NativeJar, StdHost, Plan
                 MixinSide::Server
             };
             let weave = provider.plan_load_time_weave(side);
+            for skipped in &weave.skipped {
+                if skipped.reason == horizon_native_java::MixinSkipReason::TargetOutsideJar
+                    && providers
+                        .iter()
+                        .any(|p| p.contains_class(&skipped.target.owner))
+                {
+                    counted_classes.insert(skipped.target.owner.replace('/', "."));
+                }
+            }
             refused_classes.extend(
                 weave
                     .classes
@@ -198,28 +237,38 @@ pub fn prepare(paths: &[String], kind: &str) -> Result<(NativeJar, StdHost, Plan
         }
     }
     let mut declarations = Vec::new();
+    let mut nested_entrypoints = false;
+    let mut slots = Vec::new();
     for stage in stages {
         for &node in &graph.order {
             let provider = &providers[nodes[node].0];
-            declarations.extend(
-                provider
-                    .discover_entrypoints_on(stage, side)
-                    .into_iter()
-                    .map(|entry| (provider, stage, entry)),
+            let entries = provider.discover_entrypoints_on(stage, side);
+            nested_entrypoints |= nodes[node].0 >= root_jars.len() && !entries.is_empty();
+            slots.extend(
+                (0..entries.len()).map(|ordinal| slots_by_stage[&(nodes[node].0, stage, ordinal)]),
             );
+            declarations.extend(entries.into_iter().map(|entry| (provider, stage, entry)));
         }
     }
     if declarations.is_empty() {
         return Err(format!("no {kind} entrypoint"));
     }
-    let bootstrap_failures = run_bootstrap_injectors(
+    let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {
             runner: primary,
             host: &mut host,
-            sources: refs.iter().map(|(_, jar)| *jar).collect(),
+            sources: providers.iter().map(|p| p.as_ref()).collect(),
         }],
         &ExecutionBudget::UNBOUNDED,
     );
+    // The interpreter owns these static values. Count a Java load that can
+    // initialize a second copy until bootstrap itself runs on the JVM.
+    for name in host.persistent_class_state_shared().1.iter() {
+        if providers.iter().any(|p| p.contains_class(name)) {
+            counted_classes.insert(name.replace('/', "."));
+        }
+    }
+    counted_classes.retain(|name| !refused_classes.contains(name));
     let mut entries = Vec::new();
     let mut entry_failures = BTreeMap::new();
     // Evaluate Decaf's config plugins and load decisions on the declaring jar, on the
@@ -234,13 +283,17 @@ pub fn prepare(paths: &[String], kind: &str) -> Result<(NativeJar, StdHost, Plan
         entries.push((stage.to_owned(), entry));
     }
     Ok((
-        roots.swap_remove(0).1,
+        root_jars.into_iter().next().unwrap(),
         host,
         Plan {
             paths: urls,
             entries,
             configs,
             refused_classes: refused_classes.into_iter().collect(),
+            counted_classes: counted_classes.into_iter().collect(),
+            query_entries,
+            slots,
+            nested_entrypoints,
             bootstrap_failures,
             entry_failures,
             _archives: archives,
@@ -251,18 +304,23 @@ pub fn prepare(paths: &[String], kind: &str) -> Result<(NativeJar, StdHost, Plan
 /// Class resolution can re-enter Java while the bridge has the host borrowed. Read the
 /// loader's counters once, outside any JNI callback.
 pub fn record_refused_loads(env: &mut JNIEnv, plan: &Plan) -> Result<(), String> {
-    if plan.refused_classes.is_empty() {
+    if plan.refused_classes.is_empty() && plan.counted_classes.is_empty() {
         return Ok(());
     }
     let array = env
         .call_static_method("decaf/rt/fabric/Entrypoints", "refusedCounts", "()[I", &[])
         .and_then(|v| v.l())
         .map_err(|_| crate::java_error(env))?;
-    let mut counts = vec![0; plan.refused_classes.len()];
+    let mut counts = vec![0; plan.refused_classes.len() + plan.counted_classes.len()];
     env.get_int_array_region(jni::objects::JIntArray::from(array), 0, &mut counts)
         .map_err(|e| e.to_string())?;
     crate::bridge::with(|s| {
-        for (class, count) in plan.refused_classes.iter().zip(counts) {
+        for (class, count) in plan
+            .refused_classes
+            .iter()
+            .chain(&plan.counted_classes)
+            .zip(counts)
+        {
             let call = MethodRef {
                 owner: class.replace('.', "/"),
                 name: "<load>".into(),
@@ -283,6 +341,7 @@ pub fn invoke<'l>(
     class: &JObject,
     entry: &Entrypoint,
     kind: &str,
+    slot: i32,
 ) -> Result<jni::objects::JValueOwned<'l>, String> {
     let method = match (entry.method.as_deref(), kind) {
         (Some(method), _) => method,
@@ -295,8 +354,12 @@ pub fn invoke<'l>(
     env.call_static_method(
         "decaf/rt/fabric/Entrypoints",
         "invoke",
-        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-        &[JValue::Object(class), JValue::Object(&method)],
+        "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+        &[
+            JValue::Object(class),
+            JValue::Object(&method),
+            JValue::Int(slot),
+        ],
     )
     .map_err(|_| crate::java_error(env))
 }
@@ -349,7 +412,7 @@ mod tests {
         let file = dir.0.join("root.jar");
         fs::write(&file, root).unwrap();
         let files = [file.to_string_lossy().into_owned()];
-        let (_, _, plan) = prepare(&files, "fabric").unwrap();
+        let (_, _, plan) = prepare(&files, "fabric", &[]).unwrap();
         assert_eq!(plan.paths.len(), 3);
         assert_eq!(fs::read(&plan.paths[1]).unwrap(), mid);
         assert_eq!(fs::read(&plan.paths[2]).unwrap(), leaf);
@@ -365,11 +428,58 @@ mod tests {
                 ("server", "x.Server", None)
             ]
         );
-        let (_, _, client_plan) = prepare(&files, "fabric-client").unwrap();
+        let (_, _, client_plan) = prepare(&files, "fabric-client", &[]).unwrap();
         assert_eq!(client_plan.paths.len(), 4);
         assert_eq!(client_plan.entries.last().unwrap().1.class, "x.Client");
-        let (_, _, custom) = prepare(&files, "custom-client").unwrap();
+        let (_, _, custom) = prepare(&files, "custom-client", &[]).unwrap();
         assert_eq!(custom.entries[0].1.method.as_deref(), Some("custom"));
+    }
+
+    #[test]
+    fn all_roots_share_the_newest_library_and_host_modules_have_no_entrypoint() {
+        let dir = Archives::new().unwrap();
+        let library = |id, version, class| {
+            archive(
+                json!({"id":id,"version":version,"entrypoints":{"main":[class]}}),
+                &[],
+            )
+        };
+        let selected = library("sharedlib", "2.0.0", "x.New");
+        let old = library("sharedlib", "1.0.0", "x.Old");
+        let mut roots = Vec::new();
+        for (id, bytes, version) in [("aaa", &old, "1"), ("bbb", &selected, "2")] {
+            let host_api = library("fabric-api-base", version, "host.MustNeverRun");
+            let root = archive(
+                json!({"id":id,"version":"1","depends":{"sharedlib":"*", "fabric-api-base":"*"},
+                "jars":[{"file":"lib.jar"},{"file":"api.jar"}],
+                "entrypoints":{"root-only":["x.Root::custom"]}}),
+                &[("lib.jar", bytes), ("api.jar", &host_api)],
+            );
+            let path = dir.0.join(format!("{id}.jar"));
+            fs::write(&path, root).unwrap();
+            roots.push(path.to_str().unwrap().to_owned());
+        }
+        for _ in 0..2 {
+            let (_, _, plan) = prepare(&roots, "main", &[]).unwrap();
+            assert_eq!(plan.paths.len(), 3);
+            assert_eq!(fs::read(&plan.paths[2]).unwrap(), selected);
+            assert_eq!(plan.entries.len(), 1);
+            assert_eq!(plan.entries[0].1.class, "x.New");
+            assert!(plan.nested_entrypoints);
+            assert!(
+                !prepare(&roots, "root-only", &[])
+                    .unwrap()
+                    .2
+                    .nested_entrypoints
+            );
+            roots.reverse();
+        }
+        assert_eq!(
+            prepare(&[roots[0].clone(), roots[0].clone()], "main", &[])
+                .err()
+                .unwrap(),
+            "duplicate mod aaa"
+        );
     }
 
     #[test]
@@ -384,7 +494,7 @@ mod tests {
         .unwrap();
         fs::write(&b, archive(json!({"id":"b","version":"1"}), &[])).unwrap();
         assert_eq!(
-            prepare(&[a.clone(), b], "fabric").err().unwrap(),
+            prepare(&[a.clone(), b], "fabric", &[]).err().unwrap(),
             "duplicate mod b"
         );
         fs::write(
@@ -392,6 +502,9 @@ mod tests {
             archive(json!({"id":"a","version":"1","depends":{"nope":"*"}}), &[]),
         )
         .unwrap();
-        assert_eq!(prepare(&[a], "fabric").err().unwrap(), "a requires nope");
+        assert_eq!(
+            prepare(&[a], "fabric", &[]).err().unwrap(),
+            "a requires nope"
+        );
     }
 }

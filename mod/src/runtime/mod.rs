@@ -46,7 +46,9 @@ pub use block_use::{
     PlayerContainer, SwingSource,
 };
 mod bootstrap_mixins;
-pub use bootstrap_mixins::{BootstrapUnit, run_bootstrap_injectors};
+pub use bootstrap_mixins::{
+    BootstrapUnit, run_bootstrap_injectors, run_selected_bootstrap_injectors,
+};
 mod boxed;
 pub mod brigadier;
 mod call_log;
@@ -25758,7 +25760,11 @@ impl NativeJar {
     /// `getModContainer` observe the jar being executed.  The host remains
     /// explicit and deterministic: dependency versions are represented by a
     /// stable `unknown` marker until the launcher supplies resolved versions.
-    pub fn seed_host(&self, mut host: StdHost) -> StdHost {
+    pub fn seed_host(&self, host: StdHost) -> StdHost {
+        self.seed_host_inner(host, true)
+    }
+
+    fn seed_host_inner(&self, mut host: StdHost, discover_nested: bool) -> StdHost {
         for (name, marker) in &self.resources {
             host = host.with_resource(name, marker);
             if let Some(bytes) = self.resource_bytes.get(name) {
@@ -25811,10 +25817,11 @@ impl NativeJar {
             };
             host.fabric_resolution_errors.push(message);
         }
-        let nested = nested_jars::link_nested_jars(&mut host, self);
-        for nested in nested {
-            if let Err(error) = nested.result {
-                host.fabric_resolution_errors.push(error);
+        if discover_nested {
+            for nested in nested_jars::link_nested_jars(&mut host, self) {
+                if let Err(error) = nested.result {
+                    host.fabric_resolution_errors.push(error);
+                }
             }
         }
         host = host.with_run_loader(self.run_loader());
@@ -25860,6 +25867,31 @@ impl NativeJar {
             .first()
             .cloned()
             .map_or(Ok(host), Err)
+    }
+
+    /// Seed the complete Fabric selection once, without independently re-resolving each root.
+    pub fn seed_selected_fabric(
+        &self,
+        host: StdHost,
+        others: &[(&str, &NativeJar, bool)],
+    ) -> Result<StdHost, String> {
+        let mut host = self.seed_host_inner(host, false);
+        if let Some(e) = host.fabric_resolution_errors.first() {
+            return Err(e.clone());
+        }
+        for &(path, jar, nested) in others {
+            if nested {
+                host.link_nested_jar(path, jar)
+            } else {
+                host.link_jar_with_nesting(path, jar, false)
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(host)
+    }
+
+    pub fn contains_class(&self, internal: &str) -> bool {
+        self.classes.contains_key(internal)
     }
 
     /// Seed a game host from the same prepared 26.3 resource root used by the

@@ -219,11 +219,11 @@ public class ModClassLoader extends URLClassLoader {
         });
     }
 
-    private static String methodKey(MethodModel method) {
+    protected static String methodKey(MethodModel method) {
         return method.methodName().stringValue() + method.methodType().stringValue();
     }
 
-    private Set<String> rewrittenMethods(ClassModel cm) {
+    protected Set<String> rewrittenMethods(ClassModel cm) {
         Set<String> methods = new HashSet<>();
         for (MethodModel mm : cm.methods()) {
             if (mm.code().isEmpty()) continue;
@@ -250,10 +250,6 @@ public class ModClassLoader extends URLClassLoader {
     boolean rewritesField(FieldInstruction fi) {
         if (fullFields != null) return fullFields.resolve(fi) != null;
         String owner = fi.owner().asInternalName();
-        if (fi.opcode() == Opcode.GETFIELD && MutableContainerShim.applies(owner)
-                && fi.name().stringValue().equals("items") && fi.typeSymbol().equals(MutableContainerShim.LIST)) {
-            return false;
-        }
         return shims.containsKey(owner) && !enumConstants.contains(owner + "." + fi.name().stringValue());
     }
 
@@ -289,7 +285,7 @@ public class ModClassLoader extends URLClassLoader {
             DirectMethodHandleDesc.Kind.STATIC, ClassDesc.ofInternalName("decaf/rt/Lambdas"), "metafactory",
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_Object.arrayType()));
 
-    void rewrite(CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next,
+    protected void rewrite(CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next,
             Rewrite.Pass sandboxPass) {
         // A refused constructor can make a local slot unreachable. Keep line numbers.
         if (coe instanceof java.lang.classfile.instruction.LocalVariable ||

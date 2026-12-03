@@ -6037,6 +6037,11 @@ public abstract class RejectedMixin {{
         "RequiredTarget.class, Player.class",
         true,
     );
+    let (deny, count) = undecided
+        .fabric_load_decisions(&mut StdHost::new().with_environment_type("SERVER"), &[])
+        .unwrap();
+    assert!(count.iter().any(|name| name == "demoprobe.RequiredTarget"));
+    assert!(!deny.iter().any(|name| name == "demoprobe.RequiredTarget"));
     let (outcome, calls) = entry(&undecided, "SERVER", "demoprobe.RequiredTarget");
     assert_eq!(outcome, Ok(()), "{calls:?}");
     assert!(loads(&calls, "demoprobe/RequiredTarget"), "{calls:?}");
@@ -6059,6 +6064,23 @@ public abstract class RejectedMixin {{
     // `Player` surely failed (no plugin): on the client, an entrypoint whose superclass the
     // table does not hold is counted and runs; one extending `Player` is refused.
     let player = build("uncertain-client-player", "Player.class", false);
+    let (deny, count) = player
+        .fabric_load_decisions(
+            &mut StdHost::new().with_environment_type("CLIENT"),
+            &["net/minecraft/client/gui/screens/Screen"],
+        )
+        .unwrap();
+    assert!(count.iter().any(|name| name == "demoprobe.ScreenEntry"));
+    assert!(
+        count
+            .iter()
+            .any(|name| name == "net.minecraft.client.gui.screens.Screen")
+    );
+    assert!(deny.iter().any(|name| name == "demoprobe.PlayerEntry"));
+    assert!(
+        deny.iter()
+            .any(|name| name == "net.minecraft.server.level.ServerPlayer")
+    );
     let (outcome, calls) = entry(&player, "CLIENT", "demoprobe.ScreenEntry");
     assert!(outcome.is_ok(), "{outcome:?}");
     assert!(loads(&calls, "demoprobe/ScreenEntry"), "{calls:?}");

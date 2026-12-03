@@ -5,11 +5,9 @@ use std::path::Path;
 use std::process::Command;
 
 #[test]
+#[ignore = "requires external Runes jar, runtime libraries and matching generated shims"]
 fn runes_registers_bundle_components_altar_stones_and_pouches_in_order() {
-    let Some(jar) = std::env::var_os("RUNES_JAR") else {
-        eprintln!("RUNES_JAR is unset; real Runes fixture skipped");
-        return;
-    };
+    let jar = std::env::var_os("RUNES_JAR").expect("RUNES_JAR");
     let cp = std::env::var_os("DECAF_FABRIC_CP").expect("RUNES_JAR requires DECAF_FABRIC_CP");
     let facts = std::env::var_os("DECAF_FABRIC_FACTS").unwrap_or_else(|| {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -46,11 +44,31 @@ fn runes_registers_bundle_components_altar_stones_and_pouches_in_order() {
         "{report}"
     );
     assert_eq!(report["failed"], json!([]), "{report}");
+    assert_eq!(report["nested_entrypoints"], true);
+    let calls = report["unknown_host_calls"].as_array().unwrap();
+    for class in [
+        "com/github/theredbrain/bundleapi/BundleAPI",
+        "com/github/theredbrain/bundleapi/component/type/CustomBundleContentsComponent",
+        "com/github/theredbrain/bundleapi/component/type/CustomBundleContentsComponent$Content",
+        "com/github/theredbrain/bundleapi/predicate/item/CustomBundleContentsPredicate",
+    ] {
+        assert!(
+            calls.contains(&json!([format!("{class}#<load>()V"), 1])),
+            "{report}"
+        );
+    }
     let rows: Vec<_> = report["registrations"]
         .as_array()
         .unwrap()
         .iter()
         .map(|row| {
+            let expected_type = match row["registry"].as_str() {
+                Some("minecraft:data_component_type") => Some("custom:data_component"),
+                Some("minecraft:block") => Some("block"),
+                Some("minecraft:item") => Some("item"),
+                _ => None,
+            };
+            assert_eq!(row["type"].as_str(), expected_type, "{row}");
             (
                 row["registry"].as_str().unwrap(),
                 row["id"].as_str().unwrap(),

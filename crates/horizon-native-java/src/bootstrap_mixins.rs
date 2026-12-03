@@ -210,7 +210,7 @@ struct Pending {
 
 /// The callbacks into game classes' static initializers of one unit's mods, each with its turn or
 /// `None` when its shape, its config plugin or its target keeps it from running exactly.
-fn unit_callbacks(index: usize, unit: &BootstrapUnit<'_>) -> Vec<Pending> {
+fn unit_callbacks(index: usize, unit: &BootstrapUnit<'_>, include_nested: bool) -> Vec<Pending> {
     let side = unit.host.mixin_side();
     let environment = unit.host.environment_type.as_str();
     // Each source's loaded mods: the jar, then the nested jars the loader selects. A resolution
@@ -225,6 +225,9 @@ fn unit_callbacks(index: usize, unit: &BootstrapUnit<'_>) -> Vec<Pending> {
                 .unwrap_or_else(|| format!("unit {index} jar {source_index} nested {nested}"))
         };
         borrowed.push((key(source, 0), source));
+        if !include_nested {
+            continue;
+        }
         let nested = nested_jars::select_checked_for_side(source, environment).unwrap_or_default();
         for (nested_index, candidate) in nested.into_iter().enumerate() {
             jars.push((key(&candidate.jar, nested_index + 1), candidate.jar));
@@ -302,6 +305,22 @@ pub fn run_bootstrap_injectors(
     units: &mut [BootstrapUnit<'_>],
     budget: &ExecutionBudget,
 ) -> Vec<String> {
+    run_bootstrap(units, budget, true)
+}
+
+/// Bootstrap a complete list of already selected Fabric providers.
+pub fn run_selected_bootstrap_injectors(
+    units: &mut [BootstrapUnit<'_>],
+    budget: &ExecutionBudget,
+) -> Vec<String> {
+    run_bootstrap(units, budget, false)
+}
+
+fn run_bootstrap(
+    units: &mut [BootstrapUnit<'_>],
+    budget: &ExecutionBudget,
+    include_nested: bool,
+) -> Vec<String> {
     let fresh: Vec<bool> = units
         .iter_mut()
         .map(|unit| !std::mem::replace(&mut unit.host.bootstrap_injectors_ran, true))
@@ -309,7 +328,7 @@ pub fn run_bootstrap_injectors(
     let mut pending: Vec<Pending> = Vec::new();
     for (index, unit) in units.iter().enumerate() {
         if fresh[index] {
-            pending.extend(unit_callbacks(index, unit));
+            pending.extend(unit_callbacks(index, unit, include_nested));
         }
     }
     // Two different mods' callbacks into one class: Mixin orders them across their configs.

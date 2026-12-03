@@ -1,14 +1,14 @@
 # Fabric on HotSpot
 
-Runes 1.3.2 registers all 17 interpreter rows in order on HotSpot, including both BundleAPI components and the three typed rune pouches. Across the 40 Fabric corpus jars, 39 ordered registration sequences, 20 verdicts and 14 counted-call histograms agree. Fourteen jars agree on all three. Architectury accounts for the missing registration with the spike shims. A second 40-jar run with H3’s full API shims matches every ordered registration sequence.
+All 40/40 corpus jars produce the interpreter's ordered registration sequence on the H1/H3 base. Runes contributes 17 registrations, Architectury contributes one and the other 38 jars register nothing on either runtime. Verdicts agree for 21/40 jars and counted-call histograms for 14/40. 14 jars agree on all three measures.
 
 ## Loader contract
 
-The launcher reads each root with Decaf's `NativeJar` and uses its checked, side-aware JiJ resolver to choose the original nested archives. Only declared candidates contribute Fabric mods. A nested candidate brings its own metadata, resources, service files and entrypoints. Archive indices distinguish unrelated jars with the same filename. Identical nested archives shared by roots are installed once. Different selected providers with an occupied id or alias produce the resolver's collision error.
+The launcher collects Fabric candidates across all top-level roots before selecting nested libraries. It walks declared `jars` recursively on the selected side, deduplicates identical archives and passes the complete candidate set and all roots to Decaf's version resolver. The newest compatible copy wins where Decaf can prove the choice. Its bounded resolver reports ambiguous version or alias constraints. Duplicate root ids or occupied aliases refuse the launch. The selected archives supply bytes, classes, resources, metadata and services to one host and one Java mod class loader.
 
-The loader passes the Fabric identity, version, `provides` and required ids of each selected mod to Decaf's dependency planner. It seeds one host with the primary root and links the remaining roots. Metadata queries, registered content, callbacks and bootstrap share that host. A missing required provider refuses the launch during resolution. A jar containing both loader documents supplies its Fabric identity once.
+Bundled ids in Decaf's `dependencies::HOST_PROVIDED_MODS` contribute no URLs, mixins or entrypoints. The host supplies their API and state. Other nested mods contribute entrypoints in the same dependency and stage order as top-level mods. This intentionally differs from the interpreter's single-root probe, which links nested classes and runs their bootstrap injectors but invokes only root declarations. H8's boolean `nested_entrypoints` marks a launch whose requested stages include a selected nested declaration, including a declaration that later fails.
 
-All selected mod URLs share one Java context class loader so a nested entrypoint and its parent see the same class identity, static state and resources. The parent defines the JDK, Decaf runtime and shared game and loader API types. Selected mod implementations and their class resources take precedence over copies in the parent. This matters for Fabric API implementation classes bundled inside Sodium. The launcher runs dependencies first, uses mod id to break ties and preserves declaration order within each provider and stage. It invokes a fresh receiver for each instance declaration and resolves inherited initializers. Static method references run directly.
+The context loader prefers the parent for JDK, Decaf, Minecraft, loader and Fabric API packages, including `net.fabricmc.fabric.impl`, and for game libraries such as Gson, Guava and SLF4J. Mod classes and their class resources share one identity throughout the selected set. Dependency order, mod-id tie-breaking and declaration order determine invocation. Each declaration owns a receiver. A typed lifecycle `FabricLoader.getEntrypoints` query and the later stage obtain the same object. Repeating a declaration creates a distinct slot. Explicit static methods need no receiver.
 
 | Requested kind | Stages on the selected side |
 |---|---|
@@ -19,99 +19,79 @@ All selected mod URLs share one Java context class loader so a nested entrypoint
 | A comma-separated list | Each named kind in the supplied order. Including `client` selects the client host |
 | A custom key | Decaf's explicit zero-argument, void `Class::method` contract |
 
-Fabric declarations may be strings or objects with a `value` and adapter. Decaf resolves the default and Kotlin adapter markers. Other adapters record a failed entry. A class-only custom declaration has no startup invocation contract and records a failure. Mod-driven typed entrypoint queries depend on the host and bridge representations of the requested objects.
+Entrypoints may be strings or objects with a `value` and an adapter. Decaf resolves its default and Kotlin adapter markers. Other adapters and class-only custom declarations produce stage failures. A matching lifecycle query uses the declared initializer interface. An unsupported typed query with matching declarations counts through the bridge.
 
-Before Java invocation, Decaf runs its bootstrap injectors once over the selected roots and nested jars. A throwing bootstrap prevents every entrypoint from running. For each declaration, Decaf evaluates config plugins and its entry-load decision. An uncertain entry load counts as `<load>`. The Java loader also counts attempts to load classes Decaf identifies as illegal, and refuses to execute original mod classes when Decaf's side-specific plan requires transformed bytecode. The JSON `mixin_configs` gives H7 each provider, config path and classpath index. H7 owns run-time weaving, transformations of shim targets and game-hook delivery after startup. H7 can resolve each path against the named classpath entry while the plan is alive. Decaf applies side and plugin selection when deciding their effects.
+### Mixins and load counts
+
+The launcher runs Decaf's bootstrap mixins once over the selected providers. A throwing callback prevents entrypoint stages. Until H7 runs bootstrap on HotSpot, Java can initialize a second copy of a class whose static state already exists in the interpreter. H5a permits the load and counts `Owner#<load>()V`. Runes exercises four such classes, including the owner of its registered BundleAPI component. The two heaps still hold distinct objects.
+
+Decaf's certain mixin load failures count and refuse. Uncertain loads count and continue. The guard includes known vanilla descendants of failed targets and the game shim surface so parent delegation cannot bypass a failed superclass. An own-jar target needing a selected weave refuses until H7 supplies its transformed bytes. For a mixin targeting another selected jar, Decaf's provider-local weave plan reports `TargetOutsideJar`. In the generated root-to-nested regression, the interpreter calls the target, skips the throwing mixin callback and records zero host calls. HotSpot permits the call with one explicit load count for the unwoven target. The same check looks across sibling roots and nested libraries. The report supplies H7 each config's provider, path and classpath index.
+
+The H8 facts snapshot records loader counts before serializing, distinguishes the interpreted bootstrap phase from entrypoints and includes `nested_entrypoints`. With H6 present, the stage checks the trusted sandbox refusal counter around each invocation. A mod that catches a sandbox exception still leaves a failed stage. H1 owns the VM attachment, native boundary and shutdown after the archive directory drops.
 
 ## Per-jar comparison
 
-Each cell compares three fresh launches on agentbox standard-4 with Temurin 25.0.5. S means `main,server` and C means `main,client`. The client run was selected for a client-only root or one with a client declaration and no main declaration. Each root was tested alone with its declared nested jars. All three repetitions agreed on every reported verdict, registration and call multiplicity.
+Each row summarizes three fresh processes per runtime on x86-64 agentbox standard-4 with Temurin 25.0.5+8 and the shared H3 Fabric surface. S runs `main,server`, C runs `main,client`. The client role applies to a client-only root or a root declaring client without main. Each root runs with its declared libraries. The three repetitions agreed on verdict, registration sequence and call multiplicities.
 
-Registration equality requires the complete ordered sequence of `(registry, id, typed)`. The one unequal row marks the one-based index of the first difference. Counts include host unknowns and individual bridge refusals. The last numeric column compares the full histogram of call names, descriptors and refusal reasons. An equals sign means every multiplicity agrees. A pair counts distinct sites where each runtime has more calls than the other. Verdicts use Decaf's own classifier. A discovery or execution error with no verdict is a refusal. A refusal before discovery has zero registrations. For the six interpreter execute errors the stock probe omits registrations, so a reporting-only probe also emitted `host.registrations()` on that error path. All other error fields agreed with the stock probe in every repeat.
+I/H gives interpreter and HotSpot values. Registration comparison uses ordered `(registry, id, typed)` triples. Calls include unknown host calls and bridge refusals. Excess sites count distinct keys whose multiplicity is greater on each runtime. An equals sign means full histogram equality. Nested identifies planned non-host nested entrypoints. An execute or discovery error with no verdict is a refusal. Six interpreter execute errors omit registration rows in the stock JSON. A reporting-only probe captured the host registrations on that path and its remaining fields matched the stock probe.
 
-| Jar (without the .jar suffix) | Side | Interpreter | HotSpot | Registrations I/H | Counted calls I/H | Excess sites I/H | First difference or refusal |
-|---|:---:|---|---|---:|---:|---:|---|
-| `AdvancementScreenshot+26.2-1.2.0` | C | ran-clean | ran-clean | 0/0 | 0/0 | = | — |
-| `BedrockSkins-26.3-2.2.0` | S | ran-hollow | ran-hollow | 0/0 | 5/4 | 1/0 | JDK answers HexFormat.of |
-| `CrashAssistant-fabric-26.2-26.3-1.11.14` | S | ran-hollow | ran-hollow | 0/0 | 4/4 | = | — |
-| `CustomPlayerModels-Fabric-26.3-0.6.27f` | S | ran-hollow | refused | 0/0 | 4/1 | 3/1 | H2 FileSystem result |
-| `ImmediatelyFast-Fabric-1.17.1+26.3` | C | refused | refused | 0/0 | 0/0 | = | No selected entrypoint |
-| `InventoryProfilesNext-fabric-26.3-2.3.8` | C | refused | refused | 0/0 | 1/0 | 1/0 | Requires fabric-language-kotlin and libipn |
-| `Jade-mc26.3-Fabric-26.3.5` | S | ran-hollow | refused | 0/0 | 8/6 | 2/0 | H3 static LogUtils.getLogger |
-| `NoChatRestrictions-Fabric-MC26.3-v1.4.0` | S | ran-clean | ran-clean | 0/0 | 0/0 | = | — |
-| `PatPat-1.3.2+26.3+fabric` | S | ran-partial | ran-partial | 0/0 | 12/2 | 10/2 | H2 FileSystem and Optional results |
-| `StringDupersReturn-1.0.0-Fabric-26.3` | S | ran-clean | ran-clean | 0/0 | 0/0 | = | — |
-| `appleskin-fabric-mc26.3-3.0.10` | S | ran-clean | ran-clean | 0/0 | 0/0 | = | — |
-| `architectury-fabric-22.1.7` | S | ran-hollow | refused | 1/0 (#1) | 1/0 | 1/0 | H3 IntegratedServer hierarchy and static LogUtils.getLogger |
-| `armor-stand-poses-fabric-26.3-1.4.0` | S | ran-hollow | ran-hollow | 0/0 | 6/1 | 5/0 | Codec builder calls differ (H3 / H4) |
-| `baguettelib-26.3-Fabric-2.0.8` | S | ran-hollow | ran-hollow | 0/0 | 2/2 | = | — |
-| `bannerpoint-fabric-1.2.0+26.3` | S | ran-hollow | refused | 0/0 | 1/0 | 1/0 | Requires fzzy_config |
-| `clientsort-fabric-3.104.1+26.3` | S | ran-clean | refused | 0/0 | 0/1 | 0/1 | H2 FileSystem result |
-| `cloth-config-fabric-26.3.161` | C | ran-clean | ran-clean | 0/0 | 0/0 | = | — |
-| `collective-26.3.0-8.88` | S | ran-hollow | ran-hollow | 0/0 | 6/3 | 3/0 | H6 URL.openConnection and H8 universal-jar probe |
-| `combat-hitbox-1.0.11` | S | ran-hollow | refused | 0/0 | 1/0 | 1/0 | Requires cloth-config |
-| `e4mc-fabric-6.2.3-modern` | S | ran-hollow | refused | 0/0 | 13/1 | 2/1 | H2 FileSystem result |
-| `entity_model_features-3.3.15-26.3-fabric` | C | ran-hollow | refused | 0/0 | 27/0 | 18/0 | Requires entity_texture_features |
-| `entityculling-fabric-1.12.2-mc26.3` | C | ran-hollow | ran-partial | 0/0 | 5/0 | 2/0 | H3 DebugScreenEntry interface and H4 WorldVersion |
-| `fancymenu_fabric_3.11.0_MC_26.3` | S | ran-hollow | refused | 0/0 | 6/0 | 5/0 | Requires konkrete and melody |
-| `iris-fabric-1.11.7+mc26.3` | C | refused | refused | 0/0 | 0/0 | = | Requires sodium. Interpreter found no entrypoint |
-| `jei-26.3-fabric-31.14.0.72` | S | refused | ran-partial | 0/0 | 1/1 | 1/1 | Nested ConfigFabric completes. H2 FileSystem result |
-| `konkrete_fabric_1.11.1_MC_26.3` | S | ran-hollow | ran-clean | 0/0 | 1/0 | 1/0 | JDK answers String.toUpperCase |
-| `lithium-fabric-0.26.4+mc26.3` | S | refused | refused | 0/0 | 4/0 | 3/0 | Resolver requires mixinextras |
-| `locator-heads-2.5.0` | S | ran-clean | refused | 0/0 | 0/1 | 0/1 | H2 FileSystem result |
-| `mcwifipnp-2.1.4-26.3-fabric` | S | ran-clean | ran-clean | 0/0 | 0/0 | = | — |
-| `midnightlib-fabric-1.10.0+26.3` | C | ran-hollow | refused | 0/0 | 4/0 | 4/0 | Requires fabric-resource-loader-v0 |
-| `modernregsyncfix-2.0.0` | S | ran-clean | ran-clean | 0/0 | 0/0 | = | — |
-| `moreculling-fabric-26.3-1.9.2` | C | ran-hollow | refused | 0/0 | 2/0 | 2/0 | Requires cloth-config |
-| `naturally_trimmed-3.6.1+26.3-fabric` | S | ran-hollow | refused | 0/0 | 5/1 | 4/1 | H2 FileSystem result |
-| `runes-fabric-1.3.2+26.3` | S | ran-clean | ran-hollow | 17/17 | 0/12 | 0/7 | H2 / H3 / H4. See Runes below |
-| `servux-fabric-26.3-0.12.3` | S | refused | refused | 0/0 | 1/1 | = | Same bootstrap failure in Servux version lookup |
-| `shogi-fabric-26.3-26.3.0.3` | S | ran-hollow | ran-hollow | 0/0 | 9/9 | = | — |
-| `sodium-extra-fabric-0.9.6+mc26.3` | C | ran-hollow | refused | 0/0 | 5/0 | 3/0 | Requires sodium |
-| `sodium-fabric-0.9.3+mc26.3` | C | refused | ran-partial | 0/0 | 77/77 | 1/1 | Nested entrypoints. H2 Optional and H3 DebugScreenEntry |
-| `swinginglanterns-fabric-26.3-2.1.1` | S | refused | refused | 0/0 | 1/1 | = | Both reach Blocks.COPPER_LANTERN |
-| `takeitout-1.2.1-26.3` | S | ran-clean | refused | 0/0 | 0/1 | 0/1 | H2 FileSystem result |
+| Jar (without .jar) | Side | Interpreter | HotSpot | Registrations I/H | Calls I/H | Excess sites I/H | Nested | Difference or refusal |
+|---|:---:|---|---|---:|---:|---:|:---:|---|
+| `AdvancementScreenshot+26.2-1.2.0` | C | ran-clean | ran-clean | 0/0 | 0/0 | = | — | — |
+| `BedrockSkins-26.3-2.2.0` | S | ran-hollow | ran-hollow | 0/0 | 5/4 | 1/0 | — | JDK answers HexFormat.of |
+| `CrashAssistant-fabric-26.2-26.3-1.11.14` | S | ran-hollow | ran-hollow | 0/0 | 4/4 | = | — | — |
+| `CustomPlayerModels-Fabric-26.3-0.6.27f` | S | ran-hollow | refused | 0/0 | 4/1 | 3/1 | — | H2 FileSystem result |
+| `ImmediatelyFast-Fabric-1.17.1+26.3` | C | refused | refused | 0/0 | 0/0 | = | — | No selected entrypoint |
+| `InventoryProfilesNext-fabric-26.3-2.3.8` | C | refused | refused | 0/0 | 1/0 | 1/0 | — | Requires fabric-language-kotlin and libipn |
+| `Jade-mc26.3-Fabric-26.3.5` | S | ran-hollow | refused | 0/0 | 8/7 | 1/0 | — | H3 shared surface omits the pack access rule |
+| `NoChatRestrictions-Fabric-MC26.3-v1.4.0` | S | ran-clean | ran-clean | 0/0 | 0/0 | = | — | — |
+| `PatPat-1.3.2+26.3+fabric` | S | ran-partial | ran-partial | 0/0 | 12/2 | 10/2 | — | H2 FileSystem and Optional results |
+| `StringDupersReturn-1.0.0-Fabric-26.3` | S | ran-clean | ran-clean | 0/0 | 0/0 | = | — | — |
+| `appleskin-fabric-mc26.3-3.0.10` | S | ran-clean | ran-clean | 0/0 | 0/0 | = | — | — |
+| `architectury-fabric-22.1.7` | S | ran-hollow | ran-clean | 1/1 | 1/0 | 1/0 | — | JDK dispatches InvocationHandler.invoke |
+| `armor-stand-poses-fabric-26.3-1.4.0` | S | ran-hollow | ran-hollow | 0/0 | 6/1 | 5/0 | — | H3/H4 codec builder calls |
+| `baguettelib-26.3-Fabric-2.0.8` | S | ran-hollow | ran-hollow | 0/0 | 2/2 | = | — | — |
+| `bannerpoint-fabric-1.2.0+26.3` | S | ran-hollow | refused | 0/0 | 1/0 | 1/0 | — | Requires fzzy_config |
+| `clientsort-fabric-3.104.1+26.3` | S | ran-clean | refused | 0/0 | 0/1 | 0/1 | — | H2 FileSystem result |
+| `cloth-config-fabric-26.3.161` | C | ran-clean | ran-clean | 0/0 | 0/0 | = | — | — |
+| `collective-26.3.0-8.88` | S | ran-hollow | ran-hollow | 0/0 | 6/3 | 3/0 | — | H6 URL.openConnection and H8 universal-jar probe |
+| `combat-hitbox-1.0.11` | S | ran-hollow | refused | 0/0 | 1/0 | 1/0 | — | Requires cloth-config |
+| `e4mc-fabric-6.2.3-modern` | S | ran-hollow | refused | 0/0 | 13/1 | 2/1 | — | H2 FileSystem result |
+| `entity_model_features-3.3.15-26.3-fabric` | C | ran-hollow | refused | 0/0 | 27/0 | 18/0 | — | Requires entity_texture_features |
+| `entityculling-fabric-1.12.2-mc26.3` | C | ran-hollow | ran-partial | 0/0 | 5/0 | 2/0 | yes | H4 WorldVersion and client host context |
+| `fancymenu_fabric_3.11.0_MC_26.3` | S | ran-hollow | refused | 0/0 | 6/0 | 5/0 | — | Requires konkrete and melody |
+| `iris-fabric-1.11.7+mc26.3` | C | refused | refused | 0/0 | 0/0 | = | — | Requires sodium. Interpreter found no entrypoint |
+| `jei-26.3-fabric-31.14.0.72` | S | refused | ran-partial | 0/0 | 1/1 | 1/1 | yes | Nested ConfigFabric completes. H2 FileSystem result |
+| `konkrete_fabric_1.11.1_MC_26.3` | S | ran-hollow | ran-clean | 0/0 | 1/0 | 1/0 | — | JDK answers String.toUpperCase |
+| `lithium-fabric-0.26.4+mc26.3` | S | refused | refused | 0/0 | 4/0 | 3/0 | — | Resolver requires mixinextras |
+| `locator-heads-2.5.0` | S | ran-clean | refused | 0/0 | 0/1 | 0/1 | — | H2 FileSystem result |
+| `mcwifipnp-2.1.4-26.3-fabric` | S | ran-clean | ran-clean | 0/0 | 0/0 | = | — | — |
+| `midnightlib-fabric-1.10.0+26.3` | C | ran-hollow | refused | 0/0 | 4/0 | 4/0 | — | Requires fabric-resource-loader-v0 |
+| `modernregsyncfix-2.0.0` | S | ran-clean | ran-clean | 0/0 | 0/0 | = | — | — |
+| `moreculling-fabric-26.3-1.9.2` | C | ran-hollow | refused | 0/0 | 2/0 | 2/0 | — | Requires cloth-config |
+| `naturally_trimmed-3.6.1+26.3-fabric` | S | ran-hollow | refused | 0/0 | 5/1 | 4/1 | — | H2 FileSystem result |
+| `runes-fabric-1.3.2+26.3` | S | ran-clean | ran-hollow | 17/17 | 0/13 | 0/10 | yes | Four bootstrap class loads and nine host calls |
+| `servux-fabric-26.3-0.12.3` | S | refused | refused | 0/0 | 1/1 | = | yes | Same throwing bootstrap lookup |
+| `shogi-fabric-26.3-26.3.0.3` | S | ran-hollow | ran-hollow | 0/0 | 9/9 | = | — | — |
+| `sodium-extra-fabric-0.9.6+mc26.3` | C | ran-hollow | refused | 0/0 | 5/0 | 3/0 | — | Requires sodium |
+| `sodium-fabric-0.9.3+mc26.3` | C | refused | refused | 0/0 | 77/76 | 2/1 | yes | Host owns lifecycle API. Renderer and root refusals below |
+| `swinginglanterns-fabric-26.3-2.1.1` | S | refused | refused | 0/0 | 1/1 | = | — | Both reach Blocks.COPPER_LANTERN |
+| `takeitout-1.2.1-26.3` | S | ran-clean | refused | 0/0 | 0/1 | 0/1 | — | H2 FileSystem result |
 
-### Runes
+### Runes, Architectury, Sodium and JEI
 
-Runes' two BundleAPI registrations occur while Decaf runs BundleAPI's mixin bootstrap callbacks on the shared host. The first is a typed data component, the second a data-component predicate. BundleAPI's own `main` entrypoint then runs before the two Runes declarations. HotSpot registers the sound, recipe type, serializer, menu, altar block and item, six stones and three pouches in interpreter order. The pouches exercise the 26.3 `SimpleMutableContainer(List)` and `GrowableContainerContents(List)` constructor chain and its inherited `items` field. The separate spike shim change retains the supplied Java list.
+- **Runes** registers both BundleAPI components during interpreted bootstrap. BundleAPI's nested main then runs before Runes' two declarations. The altar, stones and three typed pouches appear in interpreter order. HotSpot completes all stages and counts 13 calls across ten sites. Four are loads of `BundleAPI`, `CustomBundleContentsComponent`, its `Content` class and `CustomBundleContentsPredicate`. The remaining nine are one recipe synchronization, one persistent component builder, three lore codec reads, one recipe stream codec, two nested container-manipulator map reads and one shape union. H2 owns array marshalling, H3/H4 the codec and field projections, H4 the builder/recipe models and H7 the shared bootstrap identity. The interpreter reports zero calls.
+- **Architectury** completes both stages and registers the typed `fabric:attachment_type` named `architectury:item_entity_lifespan` on both runtimes. The interpreter counts one reflection proxy invocation. The JDK dispatches the proxy directly and HotSpot reports ran-clean.
+- **Sodium** refuses on both runtimes with zero registrations. Its bundled lifecycle module belongs to the host. Two non-host renderer entrypoints are selected, but their `net.fabricmc.fabric.impl` classes resolve to the H3 parent surface. H5a refuses these as entrypoints outside the selected mod loader. The root reaches H2's `Optional` conversion at `FabricLoader.getModContainer`. HotSpot counts 75 host calls and one bridge refusal. The interpreter counts 77, including `ModMetadata.getVersion` and `ChunkStatusTasks.lambda$full$0`.
+- **JEI** runs the non-host nested ConfigFabric initializer. Its root fails at H2's conversion of `Path.getFileSystem`, so HotSpot reports ran-partial. The interpreter runs the root alone, counts `Charset.newEncoder` and refuses after a config serialization failure. Both have zero registrations and one counted call, at different sites.
 
-With the shared corpus facts, HotSpot records 12 unknowns across seven sites. The interpreter records zero. The focused spike facts produce the same registrations and nine unknowns. Both HotSpot runs complete every entrypoint. The corpus-shim release command below took a median 476 ms through startup and entrypoint execution over three fresh Runes processes on standard-4. Throughput and interpreter wall-clock time were not measured.
+Ten single-root HotSpot launches refuse a missing dependency during folder-level resolution. The standalone interpreter can enter those jars. Lithium declares `mixinextras`, which Decaf's dependency planner does not supply. Several other differences arise from H2's modelled JDK objects, H4's host state, or direct JDK execution such as `HexFormat.of`. H6 owns side-effect accounting. H8 should preserve differences in failure stage, including the universal-jar probe's NeoForge subscriber pass on Collective.
 
-| HotSpot counted member | Corpus occurrences | Follow-up |
-|---|---:|---|
-| `RecipeSynchronization.synchronizeRecipeSerializer` | 1 | H4 Fabric API model and host argument |
-| `DataComponentType.Builder.persistent` | 1 | H4 codec/builder state |
-| `Item.hashCode` | 3 | H2/H3 receiver identity and dispatch, corpus shim only |
-| `ItemLore.CODEC` | 3 | H3/H4 static codec field |
-| `RecipeSerializer.streamCodec` | 1 | H4 serializer state |
-| `ContainerComponentManipulators.ALL_MANIPULATORS` | 2 | BundleAPI's nested initializer runs on HotSpot. The single-root interpreter probe invokes only the root's declarations |
-| `Shapes.or` | 1 | H2 array marshalling into H4's shape model |
-
-### Reading the remaining differences
-
-- Ten single-root HotSpot launches refuse a missing dependency during resolution. The standalone interpreter probe can enter those jars without folder-level dependency planning. Lithium illustrates a difference within Decaf itself. Its metadata model advertises MixinExtras, while the dependency planner omits the id from its list of host-provided requirements. H5a follows that planner.
-- H2 cannot marshal the modelled `FileSystem` returned by `Path.getFileSystem` into a JDK object. Several entrypoints stop there. It also refuses a modelled `Optional` at `FabricLoader.getModContainer`. H3 owns JVM linkage errors such as the missing `IntegratedServer extends MinecraftServer` edge, the instance/static mismatch on `LogUtils.getLogger` and the class/interface mismatch on `DebugScreenEntry`. In Architectury, the missing first row is the typed `fabric:attachment_type` registration `architectury:item_entity_lifespan`.
-- The JDK executes methods such as `HexFormat.of` and `String.toUpperCase` directly. H6 owns side-effect accounting where a difference involves files, threads or networking. H4 owns host-state-dependent answers reached after successful marshalling. H8 should retain the stage and failure reason even when verdicts match. For example, Iris reaches dependency resolution on HotSpot and entrypoint discovery in the interpreter. The standalone interpreter also runs NeoForge subscriber injection for some universal archives after Fabric entry. Collective's two subscriber-injection counts come from that probe behavior.
-- A matched histogram can describe a shared failure. Servux reaches the same throwing bootstrap callback on both runtimes. Swinging Lanterns reaches the same counted copper-lantern field before a null receiver stops initialization.
-
-### Cross-check with H3 full API shims
-
-With H3’s `57c40b4f3` Fabric surface, **40/40 ordered registration sequences match**. Architectury contributes one typed attachment, Runes contributes 17 registrations and the other 38 sequences are empty on both runtimes. Verdicts match on 20/40, counted-call histograms on 14/40, and all three measures on 14/40. Every measure was stable in three fresh launches. Three rows change compared with the spike-shim table.
-
-| Jar | H3 verdict | Registrations | Counted calls | Excess sites I/H3 |
-|---|---|---:|---:|---:|
-| Jade 26.3.5 | refused | 0 | 7 | 1/0 |
-| Architectury 22.1.7 | ran-clean | 1 | 0 | 1/0 |
-| Runes 1.3.2 | ran-hollow | 17 | 9 | 0/6 |
-
-This run paired the unmodified H3 `facts.txt` and `shims.jar` from `decaf-hotspot-shims/57c40b4f3/fabric.tgz` with H3's facts reader, bridge adapter selection and field resolver in a scratch build of this loader. The library class path included 26.3's `com.mojang:logging:1.7.12`. The same release commands, jar hashes, stages and JVM flags apply. H3's class hierarchy and the real logging library let Architectury complete both entrypoints. In Sodium all four bundled Fabric lifecycle/renderer entrypoints run, and the root's remaining failure is the H2 `Optional` conversion.
-
-Jade reaches `GameRules.registerInteger`. Its `jade.classtweaker` makes that exact private method accessible. The shared H3 artifact reflects vanilla access flags. H3 accepts repeatable `--fabric-rules MOD.jar` at surface generation time. A separate Jade run used its declared rule via `--fabric-rules Jade-mc26.3-Fabric-26.3.5.jar` and the resulting `decaf-hotspot-shims/977250daa-compatibility/jade-fabric.tgz`. All three launches matched the interpreter’s `ran-hollow` verdict, zero registrations and eight unknown calls with identical names, descriptors and multiplicities. Every entrypoint completed. Pack integration needs to pass each selected mod’s rule declarations to H3 when building the surface.
+Jade's declared class tweaker widens `GameRules.registerInteger`. The shared H3 surface retains vanilla access flags. A separate pack-specific run using H3's `--fabric-rules Jade-mc26.3-Fabric-26.3.5.jar` and matched jar/facts reproduced Jade's interpreter verdict, zero registrations and eight calls in all three processes. Pack generation must pass the selected rule declarations to H3. The table uses the same shared artifact for all 40 jars.
 
 ## Reproduction
 
-The batch used the read-only `mixin-routing-corpus/fabric/` jars. All 40 filenames and SHA-256 digests matched the copies in the agentbox storage archive `decaf-hotspot-spike/corpus.tgz`. The archive also contains `corpus/corpus-fabric.txt`. The real library class path came from `decaf-hotspot-spike/libs.tgz`. Build both runtimes in the standard-4 `decaf-dev` snapshot with JDK 25 on the path. Run game-side Java under `unshare -rn`.
+The read-only `mixin-routing-corpus/fabric/` jars match all 40 SHA-256 digests in agentbox storage's `decaf-hotspot-spike/corpus.tgz`. Extract that archive and `decaf-hotspot-spike/libs.tgz` into `scratch/`. Extract `decaf-hotspot-shims/57c40b4f3/fabric.tgz` into `scratch/h3-fabric/`. The real game library `com.mojang:logging:1.7.12` must also be on the classpath.
 
 ```bash
 export PATH=/opt/jdk25/bin:/root/.cargo/bin:$PATH JAVA_HOME=/opt/jdk25
@@ -119,54 +99,31 @@ export LD_LIBRARY_PATH=/opt/jdk25/lib/server
 spike=crates/decaf-hotspot
 env -u RUST_MIN_STACK cargo build --locked --profile fast -p horizon-native-java
 env -u RUST_MIN_STACK cargo build --locked --release --manifest-path "$spike/Cargo.toml"
-
-# Extract corpus.tgz and libs.tgz into scratch/ before this step.
 out="$PWD/scratch/fabric-repro"
 mkdir -p "$out/classes"
-find "$spike/java" -name '*.java' -print0 | xargs -0 javac --release 25 -d "$out/classes"
+find "$spike/java" -name '*.java' -print0 | xargs -0 javac --release 25 -d "$out/classes" "$spike"/tools/shimgen/*.java
 libs=$(ls "$PWD"/scratch/libs/*.jar | tr '\n' ':')
-facts="$PWD/scratch/corpus/corpus-fabric.txt"
-java -cp "$out/classes:$libs" decaf.rt.ShimGen "$facts" "$out/shims"
-jar cf "$out/shims.jar" -C "$out/shims" .
-export DECAF_FABRIC_CP="$out/classes:$out/shims.jar:$libs"
+export DECAF_FABRIC_CP="$out/classes:$PWD/scratch/h3-fabric/shims.jar:${libs}$PWD/scratch/h3-input/logging-1.7.12.jar"
+export DECAF_FABRIC_FACTS="$PWD/scratch/h3-fabric/facts.txt"
 export DECAF_JVM_OPTS='-XX:+UseSerialGC -Xmx640m'
-export DECAF_FABRIC_FACTS="$facts"
 export RUNES_JAR="$PWD/scratch/corpus/runes-fabric-1.3.2+26.3.jar"
 
-# Substitute the jar and side from the table. Run three times per runtime.
+# Substitute the jar and stage list from the table. Repeat three times.
 target/fast/horizon-native-java --json "$RUNES_JAR" main,server
 unshare -rn "$spike/target/release/decaf-hotspot" run --kind main,server \
-  --facts "$facts" --cp "$DECAF_FABRIC_CP" "$RUNES_JAR"
+  --facts "$DECAF_FABRIC_FACTS" --cp "$DECAF_FABRIC_CP" "$RUNES_JAR"
 
 env -u RUST_MIN_STACK cargo test --locked --manifest-path "$spike/Cargo.toml" --no-run
 unshare -rn env -u RUST_MIN_STACK -u RUSTC_WRAPPER cargo test --locked --offline \
-  --manifest-path "$spike/Cargo.toml" --test fabric_runes -- --nocapture
+  --manifest-path "$spike/Cargo.toml" --test fabric_runes -- --ignored --nocapture
 ```
 
-The Runes integration test checks all 17 triples and the three entrypoints. Its real fixture is opt-in via the variables above. The generated JiJ integration fixture runs in the normal HotSpot test suite and exercises shared state, instance construction, explicit methods, lifecycle order and a counted mixin load.
+### Native stack
 
-### Runes native stack check
+Release Runes passed **3/3 at `-Xss1m` and 3/3 at `-Xss512k`** with the shared H3 surface and H1 VM. Every run completed three entrypoints and reproduced all 17 interpreter registrations. The flags above were retained, with the stack option added to `DECAF_JVM_OPTS`. Earlier focused and spike-corpus runs also passed 3/3 at each size, including H1's full lowmem profile at 512 KiB. Diagnostic logging confirmed 1,024 KiB and 512 KiB on the attached launcher thread. The previous 1 MiB segfault was specific to the unoptimized build. H1 supplies the debug `-Xss4m` guard.
 
-Runes 1.3.2+26.3 passed at both requested stack sizes in the optimized release build. Each cell covers three fresh processes on x86-64 agentbox standard-4 with Temurin 25.0.5+8. A pass requires exit status zero, all three entrypoints completing, and all 17 interpreter registrations matching in order, id, registry and type.
+## Integration and validation
 
-| Release JVM options | Focused shims | Corpus shims | Effective launcher-thread stack |
-|---|---:|---:|---:|
-| `-Xss1m -XX:+UseSerialGC -Xmx640m` | 3/3 passed | 3/3 passed | 1,024 KiB |
-| `-Xss512k -XX:+UseSerialGC -Xmx640m` | 3/3 passed | 3/3 passed | 512 KiB |
-| H1's complete lowmem flag set at `97d14f8fa`, including `-Xss512k` | 3/3 passed | 3/3 passed | 512 KiB |
+The shared launcher dispatches once to `src/loader/`. H1 supplies VM creation, attach/detach and bounded shutdown. The Java driver shares the mod class loader and exception formatter. The common transformer exposes its per-class and per-instruction hooks to the Fabric loader. The separate spike compatibility change lives in `tools/shimgen/SpikeShimGen.java` and `java/decaf/rt/MutableContainerShim.java`, with legacy field routing in `ModClassLoader.java`. H3's production generator lives under `tools/shimgen/`. The build script compiles the runtime subpackages and both generator entrypoints.
 
-The commands used the release binary and Runes invocation above with `--kind fabric`, `RUST_MIN_STACK` unset and the JVM options supplied through `DECAF_JVM_OPTS`. The lowmem row used H1’s flags with the H5a launcher. Diagnostic repeats with `-Xlog:os+thread=debug` confirmed the stack HotSpot assigned to the initial attached thread at both sizes. Every launch reported `ran-hollow`, nine counted calls with focused shims or 12 with corpus shims, and zero bridge refusals.
-
-The previously observed 1 MiB segfault occurred in a debug build. The debug-only 4 MiB default remains in place, and an explicit JVM stack option takes precedence.
-
-## Integration files
-
-- Under `crates/decaf-hotspot`, `src/main.rs` dispatches Fabric requests, `src/loader/mod.rs` declares the loader module and `java/decaf/rt/Driver.java` shares the active class loader and failure formatter with NeoForge. `java/decaf/rt/ModClassLoader.java` supplies the common transformer base.
-- The separate spike-shim commit touches `java/decaf/rt/ShimGen.java`, `java/decaf/rt/ModClassLoader.java` and `java/decaf/rt/MutableContainerShim.java`. H3’s full generator has its own constructor and field projections. `scripts/build.sh` compiles the Java subpackages and `scripts/fetch_inputs.sh` reads the library bundle at its current storage key.
-- `crates/horizon-native-java/src/dependencies.rs` exposes Fabric-only dependency nodes, `nested_jars.rs` returns the selected archives with their bytes, and `mixin_class_loading.rs` exposes preflight load decisions. The generated copies are `mod/src/runtime/dependencies.rs`, `mod/src/runtime/nested_jars.rs` and `mod/src/runtime/mixin_class_loading.rs`. Vendoring also brings `mod/src/runtime/mod.rs` up to date with the base branch's existing static-site invocation hook.
-
-## Validation
-
-All five HotSpot tests passed in agentbox with the real Runes fixture enabled, using both the focused and corpus facts. The interpreter library passed 764 tests with six ignored. Its CLI passed 11 tests. All 424 integration binaries completed under `--no-fail-fast` with 1,400 passed, zero failed and 12 ignored. Existing interpreter test expectations were unchanged.
-
-Workspace and HotSpot formatting, mod formatting, vendor regeneration and consistency, workspace Clippy and the fast native/JVM build passed. The real-mod Python checks ran 27 tests with one skipped because the optional NeoForge server was absent. HotSpot Clippy reported three inherited diagnostics in `src/bridge.rs`, two receiver naming warnings and one collapsible conditional. The files changed by H5a had zero diagnostics.
+Shared interpreter changes expose selected-archive bytes, host seeding without rediscovery, the selected bootstrap pass, dependency ids, vanilla hierarchy enumeration, tri-state load decisions and H8 facts. The corresponding files are `nested_jars.rs`, `lib.rs`, `bootstrap_mixins.rs`, `dependencies.rs`, `interface_mixins.rs`, `mixin_class_loading.rs` and `verdict.rs`, mirrored under `mod/src/runtime/`.

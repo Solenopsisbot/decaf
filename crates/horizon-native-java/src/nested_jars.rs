@@ -143,7 +143,7 @@ fn declared_entries(jar: &NativeJar) -> Vec<(String, bool)> {
 /// the old unconditional gate dropped every nested class from client-only
 /// mods while probing the client role.
 fn candidates_for_side(jar: &NativeJar, side: &str) -> Vec<NestedCandidate> {
-    discover(jar, side, &mut |_| {})
+    discover(jar, side, None, &mut |_| {})
 }
 
 // The interpreter needs only parsed classes. A JVM loader also needs the exact selected
@@ -151,6 +151,7 @@ fn candidates_for_side(jar: &NativeJar, side: &str) -> Vec<NestedCandidate> {
 fn discover(
     jar: &NativeJar,
     side: &str,
+    pack_roots: Option<&[NativeJar]>,
     record_archive: &mut impl FnMut(&[u8]),
 ) -> Vec<NestedCandidate> {
     let mut out = Vec::new();
@@ -165,6 +166,7 @@ fn discover(
         ordinal: &mut usize,
         parent_chain: &[(String, Option<String>, usize)],
         side: &str,
+        pack_roots: Option<&[NativeJar]>,
         record_archive: &mut impl FnMut(&[u8]),
     ) {
         // ModDiscoverer.computeJarFile/computeJarStream returns a candidate
@@ -182,6 +184,9 @@ fn discover(
             if out.len() >= MAX_NESTED_JARS {
                 break;
             };
+            if pack_roots.is_some() && !fabric_entry {
+                continue;
+            }
             let Some(bytes) = jar.resource_bytes.get(&entry) else {
                 continue;
             };
@@ -218,6 +223,15 @@ fn discover(
             if nested.client_side_only && side != "CLIENT" {
                 continue;
             }
+            if let Some(roots) = pack_roots
+                && (nested
+                    .fabric_id
+                    .as_deref()
+                    .is_some_and(crate::dependencies::is_host_provided)
+                    || roots.iter().any(|r| r.fabric_id == nested.fabric_id))
+            {
+                continue;
+            }
             let jarjar = neoforge_declarations(jar);
             let (neoforge_coordinate, neoforge_artifact_version, neoforge_version_range) =
                 jarjar.get(&entry).cloned().unwrap_or_default();
@@ -252,6 +266,7 @@ fn discover(
                 ordinal,
                 &child_chain,
                 side,
+                pack_roots,
                 record_archive,
             );
         }
@@ -265,6 +280,7 @@ fn discover(
         &mut ordinal,
         &[],
         side,
+        pack_roots,
         record_archive,
     );
     out
@@ -1431,19 +1447,41 @@ pub(crate) fn select_checked_for_side(
 impl NativeJar {
     /// Parsed jar and original ZIP bytes for each nested archive selected on this physical
     /// side, in class-path order. ZIP names are never interpreted as filesystem paths.
-    pub fn selected_nested_archives(
-        &self,
+    pub fn selected_fabric_archives(
+        roots: &[Self],
         side: &str,
-    ) -> Result<Vec<(NativeJar, Vec<u8>)>, String> {
-        let mut archives = Vec::new();
-        let candidates = discover(self, side, &mut |bytes| archives.push(bytes.to_owned()));
-        Ok(select_candidates(self, candidates)?
+    ) -> Result<Vec<(NativeJar, Vec<u8>, String)>, String> {
+        let mut bytes = Vec::new();
+        let mut candidates = Vec::<NestedCandidate>::new();
+        let mut seen = std::collections::BTreeMap::<u64, usize>::new();
+        for root in roots {
+            let mut archives = Vec::new();
+            for mut candidate in
+                discover(root, side, Some(roots), &mut |b| archives.push(b.to_vec()))
+            {
+                if let Some(&i) = seen.get(&candidate.hash) {
+                    let existing = &mut candidates[i];
+                    existing.depth = existing.depth.min(candidate.depth);
+                    for parent in candidate.parent_chain {
+                        if !existing.parent_chain.contains(&parent) {
+                            existing.parent_chain.push(parent);
+                        }
+                    }
+                    continue;
+                }
+                bytes.push(std::mem::take(&mut archives[candidate.order]));
+                candidate.order = candidates.len();
+                seen.insert(candidate.hash, candidate.order);
+                candidates.push(candidate);
+            }
+        }
+        let mut winners = select_fabric_candidates_with_roots(candidates, roots)?;
+        winners.sort_by_key(|c| c.order);
+        Ok(winners
             .into_iter()
-            .map(|candidate| {
-                (
-                    candidate.jar,
-                    std::mem::take(&mut archives[candidate.order]),
-                )
+            .map(|c| {
+                let origin = format!("{}!{}", c.parent, c.entry);
+                (c.jar, std::mem::take(&mut bytes[c.order]), origin)
             })
             .collect())
     }

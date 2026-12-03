@@ -43,6 +43,45 @@ fn selected_libraries_and_entrypoint_receivers_share_one_vm() {
         .arg("-sourcepath")
         .arg(runtime.ancestors().nth(2).unwrap());
     javac.arg(runtime.join("fabric/Entrypoints.java"));
+    for (class, source) in [
+        (
+            "net/fabricmc/api/DedicatedServerModInitializer",
+            "package net.fabricmc.api; public interface DedicatedServerModInitializer { void onInitializeServer(); }",
+        ),
+        (
+            "net/fabricmc/loader/api/FabricLoader",
+            r#"package net.fabricmc.loader.api;
+         public interface FabricLoader {
+            static FabricLoader getInstance() { return new FabricLoader() {}; }
+            default <T> java.util.List<T> getEntrypoints(String kind, Class<T> type) {
+                throw new AssertionError("entrypoint query was not routed");
+            }
+         }"#,
+        ),
+        (
+            "com/google/gson/Shadow",
+            "package com.google.gson; public class Shadow {}",
+        ),
+        (
+            "net/fabricmc/fabric/impl/Shadow",
+            "package net.fabricmc.fabric.impl; public class Shadow {}",
+        ),
+        (
+            "decaf/rt/sandbox/Boundary",
+            r#"package decaf.rt.sandbox;
+          public class Boundary {
+            private static int refusals;
+            public static void mark() { refusals++; }
+            public static int refusalCount() { return refusals; }
+            public static String refusalAt(int i) { return i < refusals ? "fixture sandbox refusal" : null; }
+          }"#,
+        ),
+    ] {
+        let path = work.0.join(format!("{class}.java"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, source).unwrap();
+        javac.arg(path);
+    }
     let compiled = javac.output().unwrap();
     assert!(
         compiled.status.success(),
@@ -53,11 +92,21 @@ fn selected_libraries_and_entrypoint_receivers_share_one_vm() {
     fs::write(
         &source,
         r#"
+import net.fabricmc.api.DedicatedServerModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
 public class Stages {
+    static Object queried;
     static int step;
     public static class Library {
         private Library() { throw new AssertionError("static target constructed"); }
         private static void start() {
+            queried = FabricLoader.getInstance().getEntrypoints("server", DedicatedServerModInitializer.class).getFirst();
+            if (queried != FabricLoader.getInstance().getEntrypoints("server", DedicatedServerModInitializer.class).getFirst())
+                throw new AssertionError("second query constructed another receiver");
+            for (Class<?> parent : new Class<?>[]{com.google.gson.Shadow.class, net.fabricmc.fabric.impl.Shadow.class})
+                if (parent.getClassLoader() != FabricLoader.class.getClassLoader()
+                    || !"file".equals(parent.getResource("Shadow.class").getProtocol()))
+                    throw new AssertionError("mod shadowed host " + parent);
             if (++step != 1) throw new AssertionError();
             if (!"jar".equals(Library.class.getResource("/Stages$Library.class").getProtocol()))
                 throw new AssertionError("parent shadowed the selected class resource");
@@ -70,9 +119,10 @@ public class Stages {
         }
     }
     public static class Main extends Base {}
-    public static class Side {
-        public void onInitializeServer() { if (++step != 4) throw new AssertionError(); }
+    public static class Side implements DedicatedServerModInitializer {
+        public void onInitializeServer() { if (this != queried || ++step != 4) throw new AssertionError(); }
     }
+    public static void sandbox() { decaf.rt.sandbox.Boundary.mark(); }
     public static void custom() { if (++step != 5) throw new AssertionError(); }
 }"#,
     )
@@ -81,13 +131,14 @@ public class Stages {
         Command::new("javac")
             .arg("-d")
             .arg(&fixture)
+            .arg("-cp")
+            .arg(&classes)
             .arg(source)
             .status()
             .unwrap()
             .success()
     );
-    // The full H3 surface also declares Fabric implementation classes. A selected
-    // library's real initializer and its class resource must win over the parent's copy.
+    // A regular selected mod wins over its parent shadow. Game libraries and Fabric API use the parent.
     fs::copy(
         fixture.join("Stages$Library.class"),
         classes.join("Stages$Library.class"),
@@ -104,7 +155,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(demo.Target.class)
 public class TargetMixin {
     @Inject(method = "run()V", at = @At("HEAD"))
-    private static void before(CallbackInfo ci) {}
+    private static void before(CallbackInfo ci) { throw new IllegalStateException("woven callback"); }
 }"#,
     )
     .unwrap();
@@ -122,6 +173,23 @@ public class TargetMixin {
             .unwrap()
             .success()
     );
+    let cross = work.0.join("Cross.java");
+    fs::write(
+        &cross,
+        "public class Cross { public static void run() { demo.Target.run(); } }",
+    )
+    .unwrap();
+    assert!(
+        Command::new("javac")
+            .arg("-cp")
+            .arg(&fixture)
+            .arg("-d")
+            .arg(&fixture)
+            .arg(cross)
+            .status()
+            .unwrap()
+            .success()
+    );
     let file = |name| (name, fs::read(fixture.join(name)).unwrap());
     let lib = jar(
         json!({"id":"lib","version":"1","entrypoints":{"main":[{"value":"Stages$Library::start","adapter":"kotlin"}]}}),
@@ -134,10 +202,18 @@ public class TargetMixin {
     let root = jar(
         json!({"id":"root","version":"1","jars":[{"file":"inner/lib.jar"}],"depends":{"lib":"*"},
         "mixins":["hooks.json"], "entrypoints":{"main":["Stages$Main","Stages$Main"],
-        "server":["Stages$Side"],"check":["Stages::custom"],"guard":["demo.Target::run"]}}),
+        "server":["Stages$Side"],"check":["Stages::custom"],"guard":["demo.Target::run"],"blocked":["Stages::sandbox"]}}),
         vec![
             ("inner/lib.jar", middle),
             file("Stages.class"),
+            (
+                "com/google/gson/Shadow.class",
+                fs::read(classes.join("com/google/gson/Shadow.class")).unwrap(),
+            ),
+            (
+                "net/fabricmc/fabric/impl/Shadow.class",
+                fs::read(classes.join("net/fabricmc/fabric/impl/Shadow.class")).unwrap(),
+            ),
             file("Stages$Main.class"),
             file("Stages$Base.class"),
             file("Stages$Side.class"),
@@ -160,29 +236,118 @@ public class TargetMixin {
     );
     let facts = work.0.join("facts.txt");
     fs::write(&facts, "").unwrap();
-    let run = |stage| {
-        let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+    let tmp = work.0.join("tmp");
+    fs::create_dir(&tmp).unwrap();
+    let run = |jars: &[&Path], stage, census| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+        command
+            .env("TMPDIR", &tmp)
             .args(["run", "--kind", stage, "--cp"])
             .arg(&classes)
             .arg("--facts")
             .arg(&facts)
-            .arg(&path)
-            .output()
-            .unwrap();
+            .args(jars);
+        if census {
+            command.arg("--facts-json");
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !fs::read_dir(&tmp)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("decaf-fabric-"))
+        );
         serde_json::from_slice::<Value>(&out.stdout)
             .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
     };
-    let report = run("main,server,check");
+    let report = run(&[&path], "main,server,check", false);
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(
         report["entrypoint_stages"],
         json!(["main", "main", "main", "server", "check"])
     );
-    let guard = run("guard");
+    let guard = run(&[&path], "guard", false);
     assert_eq!(guard["verdict"], "refused", "{guard}");
     assert_eq!(
         guard["unknown_host_calls"],
         json!([["demo/Target#<load>()V", 1]]),
         "{guard}"
     );
+    assert_eq!(report["nested_entrypoints"], true);
+    let census = run(&[&path], "guard", true);
+    assert_eq!(census["nested_entrypoints"], false);
+    assert_eq!(
+        census["counted_calls"]["demo/Target#<load>()V"], 1,
+        "{census}"
+    );
+    let blocked = run(&[&path], "blocked", false);
+    assert_eq!(blocked["verdict"], "refused", "{blocked}");
+    assert!(
+        blocked["failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("fixture sandbox refusal")
+    );
+
+    // The declaring jar and its nested target share no class bytes. Decaf identifies
+    // the external weave explicitly. HotSpot permits the original class with a load count.
+    let target = jar(
+        json!({"id":"target","version":"1"}),
+        vec![file("demo/Target.class")],
+    );
+    let sibling = work.0.join("sibling.jar");
+    fs::write(&sibling, &target).unwrap();
+    let external = jar(
+        json!({"id":"external","version":"1","mixins":["hooks.json"],
+        "jars":[{"file":"target.jar"}],"entrypoints":{"check":["Cross::run"]}}),
+        vec![
+            ("target.jar", target),
+            file("Cross.class"),
+            file("hooks/TargetMixin.class"),
+            (
+                "hooks.json",
+                br#"{"package":"hooks","mixins":["TargetMixin"]}"#.to_vec(),
+            ),
+        ],
+    );
+    let external = {
+        let p = work.0.join("external.jar");
+        fs::write(&p, external).unwrap();
+        p
+    };
+    let runner = horizon_native_java::NativeJar::from_path(&external).unwrap();
+    assert!(
+        runner
+            .plan_load_time_weave(horizon_native_java::MixinSide::Server)
+            .skipped
+            .iter()
+            .any(|row| row.target.owner == "demo/Target"
+                && row.reason == horizon_native_java::MixinSkipReason::TargetOutsideJar)
+    );
+    let mut native_host = runner
+        .try_seed_host(horizon_native_java::StdHost::with_counted_history())
+        .unwrap();
+    let native = runner.execute("Cross", Some("run"), "main", &mut native_host);
+    assert!(native.is_ok(), "{native:?}");
+    assert!(
+        native_host.unknown_host_calls().is_empty(),
+        "{:?}",
+        native_host.unknown_host_calls()
+    );
+    for roots in [
+        &[external.as_path()][..],
+        &[external.as_path(), sibling.as_path()][..],
+    ] {
+        let census = run(roots, "check", true);
+        assert_eq!(census["verdict"], "hollow", "{census}");
+        assert_eq!(
+            census["counted_calls"]["demo/Target#<load>()V"], 1,
+            "{census}"
+        );
+    }
 }

@@ -275,7 +275,7 @@ fn neoforge_mod_ids(text: &str) -> Vec<String> {
 }
 
 /// Whether the host answers `id` itself ([`HOST_PROVIDED_MODS`]).
-fn is_host_provided(id: &str) -> bool {
+pub(crate) fn is_host_provided(id: &str) -> bool {
     HOST_PROVIDED_MODS
         .iter()
         .any(|host| host.eq_ignore_ascii_case(id))

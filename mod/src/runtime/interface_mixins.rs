@@ -596,6 +596,11 @@ fn vanilla_host_methods() -> &'static VanillaHostMethods {
     TABLE.get_or_init(|| VanillaHostMethods::parse(VANILLA_HOST_METHODS_TSV))
 }
 
+pub(crate) fn vanilla_class_names() -> impl Iterator<Item = &'static str> {
+    let table = vanilla_host_methods();
+    table.classes.keys().chain(table.interfaces.keys()).copied()
+}
+
 /// Game class or interface `class` and every supertype it loads with (its superclass
 /// chain and every superinterface, `java/lang/Object` left out), by
 /// `vanilla_host_methods.tsv`; `None` when the table lacks any edge of that closure, so

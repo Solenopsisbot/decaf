@@ -222,24 +222,45 @@ fn pool_operand(op: u8) -> Option<(bool, usize)> {
 impl NativeJar {
     /// Class loads a second JVM must not silently allow. Use the same selected mixin
     /// packages, accessor exemptions, supertype walk and bootstrap refusal as execution.
-    pub fn fabric_refused_classes(&self, host: &mut StdHost) -> Result<Vec<String>, NativeError> {
+    pub fn fabric_load_decisions(
+        &self,
+        host: &mut StdHost,
+        game_classes: &[&str],
+    ) -> Result<(Vec<String>, Vec<String>), NativeError> {
         let mut refused = Vec::new();
+        let mut unknown = Vec::new();
         self.with_persistent_runtime(host, &[], |runtime| {
             runtime.refuse_failed_game_mixin_target()?;
-            for name in self
+            let failed = &runtime.mixin_index.failed_required_targets;
+            let game = failed.keys().any(|target| !runtime.has_class(target));
+            let mut names: BTreeSet<&str> = self
                 .classes
                 .keys()
-                .chain(runtime.mixin_index.failed_required_targets.keys())
-            {
-                if runtime.in_refused_mixin_package(name)
-                    || runtime.class_load_failure(name, 0) == LoadFailure::Fails
-                {
+                .chain(failed.keys())
+                .map(String::as_str)
+                .collect();
+            if game {
+                // Shims include game classes outside the measured hierarchy. Decaf
+                // reports an uncertain load for these if a game target may have failed.
+                names.extend(game_classes.iter().copied());
+                for name in crate::runtime::interface_mixins::vanilla_class_names() {
+                    names.insert(name);
+                }
+            }
+            for name in names {
+                if runtime.in_refused_mixin_package(name) {
                     refused.push(name.replace('/', "."));
+                } else {
+                    match runtime.class_load_failure(name, 0) {
+                        LoadFailure::Fails => refused.push(name.replace('/', ".")),
+                        LoadFailure::Unknown => unknown.push(name.replace('/', ".")),
+                        LoadFailure::Loads => {}
+                    }
                 }
             }
             Ok(Value::Void)
         })?;
-        Ok(refused)
+        Ok((refused, unknown))
     }
 
     /// Fabric's pre-invocation checks for an entrypoint whose bytecode runs in a second JVM.
@@ -252,7 +273,14 @@ impl NativeJar {
     ) -> Result<(), NativeError> {
         self.prepare_config_plugins_for_entrypoint(kind, host);
         self.with_persistent_runtime(host, &[], |runtime| {
-            if let Some(reason) = runtime.entrypoint_load_failure(&class.replace('.', "/"))? {
+            let internal = class.replace('.', "/");
+            // The Java load guard counts an uncertain load at its point of use.
+            if !runtime.in_refused_mixin_package(&internal)
+                && runtime.class_load_failure(&internal, 0) == LoadFailure::Unknown
+            {
+                return Ok(Value::Void);
+            }
+            if let Some(reason) = runtime.entrypoint_load_failure(&internal)? {
                 return Err(NativeError::Metadata(reason));
             }
             Ok(Value::Void)
