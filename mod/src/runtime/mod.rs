@@ -18701,14 +18701,13 @@ fn exception_is_subtype(
         if current == catch {
             return true;
         }
-        let next = classes
-            .get(&current)
-            .or_else(|| linked.get(&current))
-            .map(|file| file.super_name.clone())
-            .or_else(|| jdk_exception_superclass(&current).map(str::to_owned));
+        let next = match classes.get(&current).or_else(|| linked.get(&current)) {
+            Some(file) => (!file.super_name.is_empty()).then(|| file.super_name.clone()),
+            None => jdk_exception_superclass(&current).map(str::to_owned),
+        };
         match next {
-            Some(next) => current = next,
-            None => return false,
+            Some(next) if next != current => current = next,
+            _ => return false,
         }
     }
     false
@@ -21518,7 +21517,19 @@ impl ClassFile {
         let this = r.u2()?;
         let super_index = r.u2()?;
         let name = class_name(&pool, this)?;
-        let super_name = class_name(&pool, super_index)?;
+        // JVMS §4.1: `super_class` is 0 only for `java/lang/Object`; every
+        // other class (and every interface) must name a constant-pool Class.
+        let super_name = if super_index == 0 {
+            if name == "java/lang/Object" && access & 0x0200 == 0 {
+                String::new()
+            } else {
+                return Err(NativeError::InvalidClass(
+                    "super_class may only be 0 for java/lang/Object",
+                ));
+            }
+        } else {
+            class_name(&pool, super_index)?
+        };
         let interface_count = r.u2()? as usize;
         let mut interfaces = Vec::with_capacity(interface_count);
         let mut interfaces_ok = true;
@@ -25673,7 +25684,7 @@ impl NativeJar {
             if file.method(method, desc).is_some() {
                 return Some(current);
             }
-            if file.super_name == "java/lang/Object" {
+            if file.super_name.is_empty() || file.super_name == "java/lang/Object" {
                 return None;
             }
             current = file.super_name.clone();
@@ -30954,6 +30965,9 @@ impl<H: Host> Runtime<'_, H> {
                 declaring = Some(current.clone());
                 break;
             }
+            if file.super_name.is_empty() || file.super_name == current {
+                break;
+            }
             current = file.super_name.clone();
         }
         if let Some(owner) = declaring {
@@ -33215,7 +33229,7 @@ impl<H: Host> Runtime<'_, H> {
             return Some(Some(annotation));
         }
         let mut superclass = file.super_name.clone();
-        while superclass != "java/lang/Object" {
+        while !superclass.is_empty() && superclass != "java/lang/Object" {
             let file = self.class(&superclass)?;
             if let Some(annotation) = visible(&file.annotations) {
                 return Some(
@@ -33250,7 +33264,7 @@ impl<H: Host> Runtime<'_, H> {
             .map(|annotation| annotation.descriptor.clone())
             .collect();
         let mut superclass = file.super_name.clone();
-        while superclass != "java/lang/Object" {
+        while !superclass.is_empty() && superclass != "java/lang/Object" {
             let file = self.class(&superclass)?;
             for annotation in file
                 .annotations
@@ -36818,6 +36832,14 @@ impl<H: Host> Runtime<'_, H> {
                 return Some((current, true));
             }
             chain.push(current.clone());
+            if file.super_name.is_empty() {
+                if let jvm_dispatch::DefaultSelection::Jar(owner) =
+                    self.maximally_specific_default(&chain, None, name, descriptor)
+                {
+                    return Some((owner, true));
+                }
+                return Some((current, false));
+            }
             current = file.super_name.clone();
         }
         None
@@ -61453,6 +61475,130 @@ mandatory = true
         assert!(
             bound > 0 && bound <= mapped,
             "the runtime cannot bind more than the table maps"
+        );
+    }
+
+    #[test]
+    fn loaded_object_class_superclass_readers_terminate_cleanly() {
+        let mut classes = BTreeMap::new();
+        classes.insert(
+            "java/lang/Object".to_owned(),
+            ClassFile {
+                name: "java/lang/Object".into(),
+                super_name: String::new(),
+                pool: Vec::new(),
+                bootstrap_methods: Vec::new(),
+                methods: Vec::new(),
+                fields: Vec::new(),
+                annotations: Vec::new(),
+                raw: Vec::new(),
+                meta: ClassParsedMeta::default(),
+            },
+        );
+        classes.insert(
+            "demo/Leaf".to_owned(),
+            ClassFile {
+                name: "demo/Leaf".into(),
+                super_name: "java/lang/Object".into(),
+                pool: Vec::new(),
+                bootstrap_methods: Vec::new(),
+                methods: Vec::new(),
+                fields: Vec::new(),
+                annotations: Vec::new(),
+                raw: Vec::new(),
+                meta: ClassParsedMeta::default(),
+            },
+        );
+        let linked = LinkedClassTable::default();
+        assert!(!exception_is_subtype(
+            &classes,
+            &linked,
+            "demo/Leaf",
+            "java/lang/RuntimeException"
+        ));
+        assert!(exception_is_subtype(
+            &classes,
+            &linked,
+            "demo/Leaf",
+            "java/lang/Object"
+        ));
+        assert!(!exception_is_subtype(&classes, &linked, "demo/Leaf", ""));
+
+        let mut host = StdHost::default();
+        let mut callbacks = CallbackInfos::new();
+        let mut runtime = Runtime {
+            classes: &classes,
+            mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
+            linked: Arc::default(),
+            host: &mut host,
+            calls: 0,
+            instructions: 0,
+            fields: BTreeMap::new(),
+            static_fields: Arc::default(),
+            initialized_classes: Arc::default(),
+            arrays: BTreeMap::new(),
+            next_array: 0,
+            next_object: 0,
+            streams: BTreeMap::new(),
+            next_stream: 0,
+            pipelines: Default::default(),
+            enum_constants: BTreeMap::new(),
+            string_builders: BTreeMap::new(),
+            counted_strings: std::collections::BTreeSet::new(),
+            identity_collections: immutable_collections::IdentityCollections::default(),
+            string_pool: reference_identity::StringPoolState::default(),
+            counted_text_objects: std::collections::BTreeSet::new(),
+            gson_writers: BTreeMap::new(),
+            string_builder_capacities: BTreeMap::new(),
+            string_readers: BTreeMap::new(),
+            reader_positions_unknown: BTreeSet::new(),
+            io_reader_errors: BTreeMap::new(),
+            scanners: BTreeMap::new(),
+            io_stream_paths: BTreeMap::new(),
+            io_channel_streams: BTreeSet::new(),
+            io_writers: BTreeMap::new(),
+            io_closed: BTreeSet::new(),
+            io_writer_bytes: BTreeMap::new(),
+            io_stream_positions: BTreeMap::new(),
+            io_writer_charsets: BTreeMap::new(),
+            io_writer_sinks: BTreeMap::new(),
+            io_file_bytes: BTreeMap::new(),
+            io_paths: BTreeMap::new(),
+            io_files: BTreeMap::new(),
+            io_dirs: BTreeSet::new(),
+            watch: watch_service::WatchState::default(),
+            annotations: BTreeMap::new(),
+            next_annotation: 0,
+            callback_infos: &mut callbacks,
+            invoke_hooks: None,
+            anchor_hooks: None,
+            modify_hooks: None,
+            pending_skipped_new: Vec::new(),
+            stream_plan: Default::default(),
+            store_verdict: Default::default(),
+            depth: 0,
+            next_frame_id: 0,
+            shape_extraction: None,
+            check_shape_probes: false,
+            heap_flags: 0,
+            budget: &ExecutionBudget::UNBOUNDED,
+        };
+        assert!(runtime.class_is_instance("demo/Leaf", "java/lang/Object"));
+        assert!(!runtime.class_is_instance("java/lang/Object", "demo/Leaf"));
+        assert!(runtime.surely_not_an_event("demo/Leaf"));
+        assert!(runtime.surely_not_an_event("java/lang/Object"));
+        assert_eq!(
+            runtime.member_owner_uncached("demo/Leaf", "missing", "()V"),
+            Some(("java/lang/Object".to_owned(), false))
+        );
+        let leaf = runtime.new_object("demo/Leaf");
+        assert_eq!(
+            runtime.stateless_jar_object(&leaf),
+            Some("java/lang/Object".to_owned())
+        );
+        assert_eq!(
+            runtime.class_reflection_annotations(&host_class::class_value("java/lang/Object")),
+            Some(Vec::new())
         );
     }
 }

@@ -1762,8 +1762,8 @@ impl<H: Host> Runtime<'_, H> {
         // A jar subclass: the first JDK class up its chain.
         for _ in 0..MAX_SUPERCLASS_WALK {
             match self.class(&class) {
-                Some(file) => class = file.super_name.clone(),
-                None => break,
+                Some(file) if !file.super_name.is_empty() => class = file.super_name.clone(),
+                _ => break,
             }
         }
         (class.starts_with("java/util/") && self.host.holds_collection(value)).then_some(class)

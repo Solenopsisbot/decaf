@@ -214,8 +214,11 @@ impl<H: Host> Runtime<'_, H> {
     fn chain_ends_at_object(&self, class: &str) -> bool {
         let mut current = class;
         for _ in 0..MAX_SUPERCLASS_WALK {
+            if current == "java/lang/Object" {
+                return true;
+            }
             let Some(file) = self.class(current) else {
-                return current == "java/lang/Object";
+                return false;
             };
             if file.super_name.is_empty() || file.super_name == current {
                 return false;

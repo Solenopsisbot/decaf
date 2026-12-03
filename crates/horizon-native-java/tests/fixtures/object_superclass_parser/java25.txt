@@ -1,0 +1,5 @@
+checkInstanceof=true|false|true|false
+checkCastAndArrayStore=true|CCE|ASE
+checkDefaultMethod=hello-default
+checkReflection=null|java.lang.Object|null|null|java.lang.Object|0|null|1|true
+checkExceptionMatch=demo.Probe$MyExc

@@ -2555,6 +2555,9 @@ pub(crate) fn resolve_method(
                 descriptor: descriptor.into(),
             });
         }
+        if file.super_name.is_empty() {
+            return None;
+        }
         current = file.super_name.clone();
     }
     None

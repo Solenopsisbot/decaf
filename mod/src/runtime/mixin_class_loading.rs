@@ -304,6 +304,7 @@ impl<H: Host> Runtime<'_, H> {
                     .map(|file| {
                         std::iter::once(file.super_name.clone())
                             .chain(file.interface_names())
+                            .filter(|parent| !parent.is_empty())
                             .find(|parent| {
                                 self.in_refused_mixin_package(parent)
                                     || self.class_load_failure(parent, 1) == LoadFailure::Fails
@@ -474,7 +475,10 @@ impl<H: Host> Runtime<'_, H> {
 
     /// Whether jar class `class`'s superclass chain includes `ancestor`.
     fn extends_jar_class(&self, class: &str, ancestor: &str) -> bool {
-        let mut current = self.class(class).map(|file| file.super_name.clone());
+        let mut current = self
+            .class(class)
+            .map(|file| file.super_name.clone())
+            .filter(|name| !name.is_empty());
         for _ in 0..MAX_SUPERCLASS_WALK {
             let Some(name) = current else {
                 return false;
@@ -482,7 +486,10 @@ impl<H: Host> Runtime<'_, H> {
             if name == ancestor {
                 return true;
             }
-            current = self.class(&name).map(|file| file.super_name.clone());
+            current = self
+                .class(&name)
+                .map(|file| file.super_name.clone())
+                .filter(|name| !name.is_empty());
         }
         false
     }
@@ -537,7 +544,10 @@ impl<H: Host> Runtime<'_, H> {
     /// An `InjectionPoint` subclass (superclass chain) or an `ITargetSelectorDynamic`
     /// implementation (any supertype), which Mixin lets a mixin package hold.
     fn is_mixin_library_subtype(&self, class: &str) -> bool {
-        let mut superclass = self.class(class).map(|file| file.super_name.clone());
+        let mut superclass = self
+            .class(class)
+            .map(|file| file.super_name.clone())
+            .filter(|name| !name.is_empty());
         for _ in 0..MAX_SUPERCLASS_WALK {
             let Some(name) = superclass else {
                 break;
@@ -545,7 +555,10 @@ impl<H: Host> Runtime<'_, H> {
             if name == INJECTION_POINT {
                 return true;
             }
-            superclass = self.class(&name).map(|file| file.super_name.clone());
+            superclass = self
+                .class(&name)
+                .map(|file| file.super_name.clone())
+                .filter(|name| !name.is_empty());
         }
         let mut pending = vec![class.to_owned()];
         let mut seen = BTreeSet::new();
@@ -557,7 +570,9 @@ impl<H: Host> Runtime<'_, H> {
                 continue;
             }
             if let Some(file) = self.class(&current) {
-                pending.push(file.super_name.clone());
+                if !file.super_name.is_empty() {
+                    pending.push(file.super_name.clone());
+                }
                 pending.extend(file.interface_names());
             }
         }

@@ -167,6 +167,11 @@ fn check_overrides<H: Host>(rt: &Runtime<'_, H>, class: &str) -> Result<(), Stri
                 return Err(format!("{current} overrides {name}, which lays slots out"));
             }
         }
+        if file.super_name.is_empty() {
+            return Err(format!(
+                "{class} is not an ItemCombinerMenu ({current} has no superclass)"
+            ));
+        }
         current = file.super_name.clone();
     }
     Err(format!("{class}'s superclass chain is too deep"))
@@ -443,6 +448,9 @@ fn declaring_jar_class<H: Host>(rt: &Runtime<'_, H>, r: &MethodRef) -> Option<St
         let file = rt.class(&current)?;
         if file.method(&r.name, &r.descriptor).is_some() {
             return Some(current);
+        }
+        if file.super_name.is_empty() {
+            return None;
         }
         current = file.super_name.clone();
     }
