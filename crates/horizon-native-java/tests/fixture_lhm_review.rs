@@ -2,7 +2,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::{StdHost, Value};
+use horizon_native_java::{HostKind, NativeError, StdHost, Value};
 use javac_fixture::Fixture;
 
 const PROBE: &str = include_str!("fixtures/lhm_review/Probe.java");
@@ -73,39 +73,67 @@ fn counted_eldest_callback_taints_reads_in_separate_invocations() {
             host.unknown_host_call_count() > 0,
             "{factory}: removeEldestEntry writes must count"
         );
-        for (method, suffix) in [
-            ("readMap", "Read"),
-            ("readSize", "Size"),
-            ("readEntries", "Entries"),
+        // Each later read counts exactly once. Since #705 the counted answers
+        // are opaque references: `toString()` comes back as the opaque value
+        // itself, `"size=" + size()` concatenates a counted int placeholder,
+        // and `entrySet().toString()` refuses when it observes the opaque set.
+        for (method, suffix, counted) in [
+            (
+                "readMap",
+                "Read",
+                "java/util/Map#toString()Ljava/lang/String;",
+            ),
+            ("readSize", "Size", "java/util/Map#size()I"),
+            (
+                "readEntries",
+                "Entries",
+                "java/util/Map#entrySet()Ljava/util/Set;",
+            ),
         ] {
             let row = format!("{prefix}{suffix}");
-            let before = host.unknown_host_call_count();
-            let value = fixture
-                .jar
-                .invoke_method_with_args(
-                    "demo/Probe",
-                    method,
-                    "(Ljava/util/Map;)Ljava/lang/String;",
-                    None,
-                    std::slice::from_ref(&map),
-                    &mut host,
-                )
-                .unwrap();
-            let actual = match value {
-                Value::Ref(Some(text)) => text,
-                other => format!("{other:?}"),
-            };
-            let after = host.unknown_host_call_count();
-            eprintln!(
-                "{factory}/{method}: Java25={} Decaf={actual} unknown_delta={}",
-                expected(&row),
-                after - before
+            let before = host.unknown_host_calls();
+            let before_count = host.unknown_host_call_count();
+            let value = fixture.jar.invoke_method_with_args(
+                "demo/Probe",
+                method,
+                "(Ljava/util/Map;)Ljava/lang/String;",
+                None,
+                std::slice::from_ref(&map),
+                &mut host,
             );
-            assert!(
-                after > before,
-                "{factory}/{method}: counted eviction must taint later reads, Java25={} Decaf={actual}, unknown_delta={}",
-                expected(&row),
-                after - before
+            eprintln!(
+                "{factory}/{method}: Java25={} Decaf={value:?}",
+                expected(&row)
+            );
+            match (method, &value) {
+                ("readMap", Ok(Value::Host(handle))) => {
+                    assert_eq!(handle.kind(), HostKind::UnknownValue, "{factory}/{method}")
+                }
+                ("readSize", Ok(Value::Ref(Some(_)))) => {}
+                ("readEntries", Err(NativeError::UnknownValueUsed { call })) => assert_eq!(
+                    format!("{}#{}{}", call.owner, call.name, call.descriptor),
+                    counted,
+                    "{factory}/{method}"
+                ),
+                _ => panic!("{factory}/{method}: unexpected {value:?}"),
+            }
+            // Exactly one more counted call, and it is this read's.
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before_count + 1,
+                "{factory}/{method}: counted eviction must taint later reads, Java25={}",
+                expected(&row)
+            );
+            let count_of = |calls: &[(String, usize)]| {
+                calls
+                    .iter()
+                    .find(|(call, _)| call == counted)
+                    .map_or(0, |(_, count)| *count)
+            };
+            assert_eq!(
+                count_of(&host.unknown_host_calls()),
+                count_of(&before) + 1,
+                "{factory}/{method}"
             );
         }
     }
