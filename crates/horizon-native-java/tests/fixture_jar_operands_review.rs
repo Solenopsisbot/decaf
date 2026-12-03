@@ -202,21 +202,30 @@ fn string_join_prints_jar_char_sequences_through_their_to_string() {
 
 /// JDK 25: `2|false`: `removeEldestEntry` evicts. Skipping that callback
 /// counts the put and taints every later observation of the map.
+///
+/// Exactly: the first `put` is counted as the JDK `LinkedHashMap.put` whose
+/// `afterNodeInsertion` would call `removeEldestEntry` back. From then on the
+/// map is tainted, so the two later puts, `size()` and `containsKey` each count
+/// once against the jar class. The answer text is the counted placeholder
+/// (`0|false`), not the JVM's, so it is deliberately not asserted.
 #[test]
 fn an_lru_map_counts_its_puts() {
     let (_, unknown) = run("lru");
-    for member in [
-        "#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        "#size()I",
-        "#containsKey(Ljava/lang/Object;)Z",
-    ] {
-        assert!(
-            unknown
-                .iter()
-                .any(|(call, count)| call.ends_with(member) && *count > 0),
-            "{member} must count: {unknown:?}"
-        );
-    }
+    assert_eq!(
+        unknown,
+        calls(&[
+            ("demo/Probe$Lru#containsKey(Ljava/lang/Object;)Z", 1),
+            (
+                "demo/Probe$Lru#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                2
+            ),
+            ("demo/Probe$Lru#size()I", 1),
+            (
+                "java/util/LinkedHashMap#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                1
+            ),
+        ])
+    );
 }
 
 /// JDK 25: `[x]|x`: `toString` and `String.join` iterate the override.
