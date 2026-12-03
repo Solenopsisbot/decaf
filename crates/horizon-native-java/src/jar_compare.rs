@@ -182,7 +182,7 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `Enum.compareTo` uses `getDeclaringClass`, so a constant-specific
     /// class body (`E$1`) still compares with ordinary constants of `E`.
-    fn enum_declaring_class(&self, class: &str) -> String {
+    pub(crate) fn enum_declaring_class(&self, class: &str) -> String {
         let mut current = class.to_owned();
         for _ in 0..8 {
             let Some(file) = self.class(&current) else {
