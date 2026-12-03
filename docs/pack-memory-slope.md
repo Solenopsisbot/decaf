@@ -1,5 +1,7 @@
 # Decaf pack memory and startup
 
+> These are the measurements at base `92765b4d4`, before the per-jar memory work. [`pack-memory.md`](pack-memory.md) has the results after it (3.43 MiB/slot).
+
 **One shared Decaf host added 9.07 MiB RSS and 94.1 ms per additional jar from 50 to 200 slots.** Of that growth, 7.60 MiB and 48.0 ms per jar were already present at the load-only checkpoint. The 200-slot process reached 2,154.9 MiB (2.10 GiB) after attempting 173 server entrypoints in 17.95 s. These are repeated real jars with shared class names. The 200-distinct-mod slope is **not measured**.
 
 ## Shared-host scaling
