@@ -46,6 +46,7 @@ mod bootstrap_mixins;
 pub use bootstrap_mixins::{BootstrapUnit, run_bootstrap_injectors};
 mod boxed;
 pub mod brigadier;
+mod call_log;
 mod callback_marker;
 mod charset_decoder;
 mod checkcast;
@@ -124,6 +125,7 @@ pub use interface_mixins::MixinInterfacePlan;
 mod host_array;
 mod host_attachment;
 mod host_brigadier;
+mod host_call_site;
 mod host_class;
 mod host_codec;
 mod host_collector;
@@ -481,7 +483,7 @@ impl Value {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MethodRef {
     pub owner: String,
     pub name: String,
@@ -4240,12 +4242,13 @@ pub struct StdHost {
     /// `None` keeps both questions unanswered instead of inventing a release.
     game_version: Option<String>,
     development_environment: bool,
-    calls: Vec<MethodRef>,
+    calls: call_log::Log<MethodRef>,
+    call_context: Option<call_log::MethodContext>,
     /// A one-shot raw-bit conversion may consume only the immediately
     /// preceding seeded RandomSource draw; it is cleared by every other call.
     random_bit_scope: Option<MethodRef>,
-    invocations: Vec<HostInvocation>,
-    posted_events: Vec<Value>,
+    invocations: call_log::Log<HostInvocation>,
+    posted_events: call_log::Log<Value>,
     /// Text the jar wrote to `System.out`, kept for callers that show it (the game's mod). The
     /// interpreter's own `io_writers` sink lives for one invocation; this one outlives them.
     console_out: String,
@@ -4756,10 +4759,11 @@ impl StdHost {
             environment_type: "CLIENT".into(),
             game_version: None,
             development_environment: false,
-            calls: Vec::new(),
+            calls: Default::default(),
+            call_context: None,
             random_bit_scope: None,
-            invocations: Vec::new(),
-            posted_events: Vec::new(),
+            invocations: Default::default(),
+            posted_events: Default::default(),
             console_out: String::new(),
             io_paths: BTreeMap::new(),
             io_files: BTreeMap::new(),
@@ -6046,15 +6050,21 @@ impl StdHost {
     }
 
     fn mutable_values(&self, receiver: &Value) -> Option<Vec<Value>> {
+        self.collection_contents(receiver)
+            .map(std::borrow::Cow::into_owned)
+    }
+
+    fn collection_contents(&self, receiver: &Value) -> Option<std::borrow::Cow<'_, [Value]>> {
+        use std::borrow::Cow;
         if let Some(values) = self.guava_tables.collection_values(receiver) {
-            return Some(values);
+            return Some(Cow::Owned(values));
         }
         // A typed SetFromMap handle reads its backing map's keys.
         if let Value::Host(handle) = receiver
             && handle.kind() == HostKind::Collection
             && let Some(values) = self.set_from_map_values(handle.key())
         {
-            return Some(values);
+            return Some(Cow::Owned(values));
         }
         // A `String` is no collection, whatever it spells (`jar_object.rs`).
         if jar_object::spells_key(receiver) {
@@ -6067,12 +6077,12 @@ impl StdHost {
             // indexed and size operations use the logical count directly.
             const MAX_MATERIALIZED_ELEMENTS: usize = 1_000_000;
             return (count <= MAX_MATERIALIZED_ELEMENTS)
-                .then(|| std::iter::repeat_n(value, count).collect());
+                .then(|| Cow::Owned(std::iter::repeat_n(value, count).collect()));
         }
         // A view (synchronized, unmodifiable, reversed) reads the collection it wraps, which
         // may be another view, as deep as a jar nests them: followed in a loop, never by
         // recursion (#250).
-        let mut marker = expect_ref(receiver)?.clone();
+        let mut marker = expect_ref(receiver)?.as_str();
         let mut reversed = false;
         // Each hop follows one row of the view tables, so their rows bound any chain: a chain
         // of any length a jar builds is read (#260 review); only a cycle, which no jar can
@@ -6082,27 +6092,35 @@ impl StdHost {
             + self.reversed_views.len()
             + 1;
         for _ in 0..hops_bound {
-            let target = self.synchronized_target(&marker).to_owned();
-            let next = if let Some(Some(source)) = self.unmodifiable_collections.get(&target) {
-                source.clone()
-            } else if let Some((base, _)) = self.reversed_views.get(&target) {
+            let target = self.synchronized_target(marker);
+            let next = if let Some(Some(source)) = self.unmodifiable_collections.get(target) {
+                source.as_str()
+            } else if let Some((base, _)) = self.reversed_views.get(target) {
                 reversed = !reversed;
-                base.clone()
+                base.as_str()
             } else {
                 // A collection is a handle with a row (#156 P14d2). SetFromMap
                 // is a live view over its backing map row.
-                let mut values = match self.set_from_map_values(&target) {
-                    Some(values) => values,
-                    None => self.mutable_collections.get(&target)?.clone(),
+                let mut values = match self.set_from_map_values(target) {
+                    Some(values) => Cow::Owned(values),
+                    None => Cow::Borrowed(self.mutable_collections.get(target)?.as_slice()),
                 };
                 if reversed {
-                    values.reverse();
+                    values.to_mut().reverse();
                 }
                 return Some(values);
             };
             marker = next;
         }
         None
+    }
+
+    fn checked_collection_contents(
+        &self,
+        receiver: &Value,
+    ) -> Result<std::borrow::Cow<'_, [Value]>, NativeError> {
+        self.collection_contents(receiver)
+            .ok_or_else(|| host_call_context(self, not_a_collection(receiver)))
     }
 
     /// The defaults object chained from a `Properties` receiver, if any.
@@ -6329,8 +6347,23 @@ impl StdHost {
         self.lazy_optionals.get(marker).cloned()
     }
 
+    /// A long-lived host that counts ordinary host calls and retains the event
+    /// registrations that the runtime reads back. `calls()` and `invocations()`
+    /// expose those registrations. Use `new()` for the complete operand trace.
+    pub fn with_counted_history() -> Self {
+        Self {
+            call_context: Some(call_log::MethodContext::default()),
+            ..Self::new()
+        }
+    }
+
+    /// Number of recorded calls, including repeated invocations.
+    pub fn recorded_call_count(&self) -> usize {
+        self.calls.len()
+    }
+
     pub fn calls(&self) -> &[MethodRef] {
-        &self.calls
+        self.calls.as_slice()
     }
 
     /// Register a vanilla-shaped `BlockPlaceContext` snapshot for a virtual
@@ -6651,7 +6684,7 @@ impl StdHost {
     }
 
     pub fn invocations(&self) -> &[HostInvocation] {
-        &self.invocations
+        self.invocations.as_slice()
     }
 
     /// Create the output collector used when a Fabric creative-tab callback fires.
@@ -7105,11 +7138,15 @@ impl StdHost {
     }
 
     /// Events posted through the bounded NeoForge event-bus contract, in
-    /// invocation order.  The native host does not model the full event
-    /// inheritance/cancellation graph; callers can inspect these values and
-    /// route them through an explicitly supported Horizon hook.
+    /// invocation order.
+    pub fn posted_event_count(&self) -> usize {
+        self.posted_events.len()
+    }
+
+    /// Posted event operands in invocation order, for adapters that route them
+    /// through a supported Horizon hook.
     pub fn posted_events(&self) -> &[Value] {
-        &self.posted_events
+        self.posted_events.as_slice()
     }
 
     pub fn registrations(&self) -> &[RegistryEntry] {
@@ -7590,9 +7627,9 @@ impl StdHost {
             .collect()
     }
 
-    fn post_event(&mut self, event: Value) -> bool {
-        let cancelled = event_is_cancelled(&event);
-        self.posted_events.push(event);
+    fn post_event(&mut self, event: &Value) -> bool {
+        let cancelled = event_is_cancelled(event);
+        self.posted_events.record_value(event);
         cancelled
     }
 
@@ -7600,12 +7637,16 @@ impl StdHost {
         if self.suppress_call_log_depth > 0 && !crate::events::read_back_call(r) {
             return;
         }
-        self.calls.push(r.clone());
-        self.invocations.push(HostInvocation {
-            method: r.clone(),
-            receiver: receiver.cloned(),
-            args: args.to_vec(),
-        });
+        if let Some(context) = &mut self.call_context {
+            context.note(r);
+            if !crate::events::read_back_call(r) {
+                self.calls.skip();
+                self.invocations.skip();
+                return;
+            }
+        }
+        let method_hash = self.calls.record(r);
+        self.invocations.record(method_hash, r, receiver, args);
     }
 
     fn argument<'a>(
@@ -12571,6 +12612,11 @@ impl Host for StdHost {
         if let Some(result) = self.random_instance(r, receiver, args) {
             return result;
         }
+        if matches!(r.name.as_str(), "containsKey" | "size" | "post")
+            && let Some(result) = self.common_instance_answer(r, receiver, args)
+        {
+            return result;
+        }
         if self.is_set_from_map(receiver) {
             if let Some(answer) = self.set_from_map_remove_if(r, receiver, args) {
                 return answer;
@@ -14910,7 +14956,7 @@ impl Host for StdHost {
                 if let Some((count, _)) = self.repeated_collection(receiver) {
                     return Ok(Value::Int(count as i32));
                 }
-                let values = host_collection_values(self, receiver)?;
+                let values = self.checked_collection_contents(receiver)?;
                 let size = if is_map_owner(owner) {
                     values.len() / 2
                 } else {
@@ -14919,7 +14965,7 @@ impl Host for StdHost {
                 Ok(Value::Int(size as i32))
             }
             (owner, "isEmpty", "()Z") if is_collection_owner(owner) => Ok(Value::Int(
-                host_collection_values(self, receiver)?.is_empty() as i32,
+                self.checked_collection_contents(receiver)?.is_empty() as i32,
             )),
             (owner, "contains", "(Ljava/lang/Object;)Z") if is_collection_owner(owner) => {
                 let argument = Self::argument(r, args, 0)?;
@@ -16900,7 +16946,7 @@ impl Host for StdHost {
                     && (descriptor.contains("Lnet/neoforged/bus/api/Event;")
                         || descriptor.contains("Lnet/minecraftforge/eventbus/api/Event;")) =>
             {
-                let event = Self::argument(r, args, 0)?.clone();
+                let event = Self::argument(r, args, 0)?;
                 Ok(Value::Int(self.post_event(event) as i32))
             }
             (
@@ -20055,11 +20101,11 @@ fn checked_list_insert(index: i32, length: usize) -> Result<usize, NativeError> 
 /// collection as a handle, and no text is one (#156 P14d2: the `list/…`,
 /// `set/…`, `map/…` literals are gone, so a `String` spelling one is a
 /// `String`).
-fn not_a_collection(value: &Value) -> Result<Vec<Value>, NativeError> {
-    Err(NativeError::Metadata(format!(
+fn not_a_collection(value: &Value) -> NativeError {
+    NativeError::Metadata(format!(
         "expected a native collection marker, got {}",
         describe_value(value)
-    )))
+    ))
 }
 
 /// Whether `value` is the host-made object of one of `classes`, `Collections`' empty
@@ -20080,17 +20126,15 @@ fn iterated_kind(marker: &str) -> Option<String> {
 }
 
 fn host_collection_values(host: &StdHost, value: &Value) -> Result<Vec<Value>, NativeError> {
-    host.mutable_values(value).map_or_else(
-        || not_a_collection(value).map_err(|error| host_call_context(host, error)),
-        Ok,
-    )
+    host.checked_collection_contents(value)
+        .map(std::borrow::Cow::into_owned)
 }
 
 /// The same read through the generic `Host` boundary, for interpreter helpers
 /// (`Stream`, Gson) that do not know the concrete host type.
 fn runtime_collection_values<H: Host>(host: &H, value: &Value) -> Result<Vec<Value>, NativeError> {
     host.mutable_collection_values(value)
-        .map_or_else(|| not_a_collection(value), Ok)
+        .ok_or_else(|| not_a_collection(value))
 }
 
 /// Name the host call a bad collection operand reached, so a null operand
@@ -20104,7 +20148,11 @@ fn host_call_context(host: &StdHost, error: NativeError) -> NativeError {
     if host.suppress_call_log_depth > 0 {
         return NativeError::Metadata(message);
     }
-    let Some(call) = host.calls.last() else {
+    let call = match &host.call_context {
+        Some(context) => context.method(),
+        None => host.calls.iter().next_back(),
+    };
+    let Some(call) = call else {
         return NativeError::Metadata(message);
     };
     NativeError::Metadata(format!(
@@ -20155,7 +20203,7 @@ impl CollectionShape {
         }
         let values = host
             .mutable_collection_values(value)
-            .map_or_else(|| not_a_collection(value), Ok)?;
+            .ok_or_else(|| not_a_collection(value))?;
         let class = marker.split_once('#').map(|(class, _)| class);
         let is_map = owner_is_map
             || class.is_some_and(|class| {
@@ -21467,7 +21515,7 @@ impl Field {
 /// allocating three `String`s per instruction.
 #[derive(Debug, Clone, Default)]
 struct PoolRefCache {
-    refs: std::sync::Arc<std::sync::OnceLock<Box<[Option<MethodRef>]>>>,
+    refs: std::sync::Arc<std::sync::OnceLock<Box<[Option<host_call_site::Member>]>>>,
 }
 
 /// Immutable header metadata parsed once from the class bytes during
@@ -21801,7 +21849,7 @@ impl ClassFile {
         None
     }
 
-    fn resolved_pool_refs(&self) -> &[Option<MethodRef>] {
+    fn resolved_pool_refs(&self) -> &[Option<host_call_site::Member>] {
         self.meta.pool_refs.refs.get_or_init(|| {
             let mut out = vec![None; self.pool.len()];
             for (index, entry) in self.pool.iter().enumerate() {
@@ -21814,18 +21862,23 @@ impl ClassFile {
                 if let (Ok(owner), Ok((name, descriptor))) =
                     (class_name(&self.pool, class), name_type(&self.pool, nt))
                 {
-                    out[index] = Some(MethodRef {
+                    out[index] = Some(host_call_site::Member::new(MethodRef {
                         owner,
                         name,
                         descriptor,
-                    });
+                    }));
                 }
             }
             out.into_boxed_slice()
         })
     }
 
+    #[cfg(test)]
     fn method_ref_cached(&self, index: u16) -> Result<&MethodRef, NativeError> {
+        Ok(&self.method_site(index)?.method)
+    }
+
+    fn method_site(&self, index: u16) -> Result<&host_call_site::Member, NativeError> {
         match self.pool.get(index as usize) {
             Some(Cp::MethodRef { .. } | Cp::InterfaceMethodRef { .. }) => {
                 if let Some(Some(resolved)) = self.resolved_pool_refs().get(index as usize) {
@@ -21843,7 +21896,7 @@ impl ClassFile {
         match self.pool.get(index as usize) {
             Some(Cp::FieldRef { .. }) => {
                 if let Some(Some(resolved)) = self.resolved_pool_refs().get(index as usize) {
-                    return Ok(resolved);
+                    return Ok(&resolved.method);
                 }
                 let _ = self.field_ref(index)?;
                 unreachable!("field_ref succeeded after resolved_pool_refs missed")
@@ -39675,7 +39728,8 @@ impl<H: Host> Runtime<'_, H> {
                 ));
             }
         }
-        let raw_r = file.method_ref_cached(i)?;
+        let site = file.method_site(i)?;
+        let raw_r = &site.method;
         // Mixin's rewrite of a merged method's static `@Shadow` call.
         let r: std::borrow::Cow<'_, MethodRef> = if op == 0xb8
             && let Some(rewritten) = self.rewritten_static_shadow_call(class, raw_r)
@@ -39684,7 +39738,10 @@ impl<H: Host> Runtime<'_, H> {
         } else {
             std::borrow::Cow::Borrowed(raw_r)
         };
-        let n = arg_count(&r.descriptor);
+        let (n, route) = match &r {
+            std::borrow::Cow::Borrowed(_) => (site.arguments, site.route),
+            std::borrow::Cow::Owned(rewritten) => (arg_count(&rewritten.descriptor), None),
+        };
         let mut args = if n == 0 {
             Vec::new()
         } else if stack.len() >= n {
@@ -39906,6 +39963,14 @@ impl<H: Host> Runtime<'_, H> {
                 // hook above replaced the call, so it never ran.
                 invoke_or_catch!(at, Err(null_checks::invoke_on_null(&r)))
             });
+        }
+        if dispatched.is_none()
+            && let Some(route) = route
+        {
+            dispatched = invoke_or_catch!(
+                at,
+                self.invoke_known_host_site(route, &r, op, receiver.as_ref(), &args)
+            );
         }
         if dispatched.is_none() {
             self.note_string_intern(&r, receiver.as_ref());

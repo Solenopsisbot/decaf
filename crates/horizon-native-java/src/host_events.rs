@@ -214,7 +214,19 @@ pub fn posted_event(name: &str, cancelled: bool) -> Value {
 /// Whether `value` is a posted stand-in event made cancelled. A jar's own event object is never
 /// cancelled here: the runtime does not track `setCanceled` on it.
 pub(crate) fn is_cancelled_event(value: &Value) -> bool {
-    values_of(value, HostKind::PostedEvent)
+    let Value::Host(event) = value else {
+        return false;
+    };
+    if event.kind() != HostKind::PostedEvent {
+        return false;
+    }
+    // Fresh posted events retain their operands. A handle reconstructed from
+    // just a key still takes the full validating decode.
+    if let Some(first) = event.held().first() {
+        return *first == Value::Int(1);
+    }
+    event
+        .values()
         .is_some_and(|values| values.first() == Some(&Value::Int(1)))
 }
 

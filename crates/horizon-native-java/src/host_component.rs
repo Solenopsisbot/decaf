@@ -122,10 +122,14 @@ pub type States = BTreeMap<String, ComponentState>;
 
 /// A new component of `json` (a fresh object, as every factory makes).
 pub(crate) fn component(json: &Json) -> Value {
+    with_canonical_json(&canonical(json))
+}
+
+fn with_canonical_json(json: &str) -> Value {
     let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
     Value::Host(HostRef::new(
         HostKind::Component,
-        format!("{MUTABLE}#{serial}:{}", canonical(json)),
+        format!("{MUTABLE}#{serial}:{json}"),
     ))
 }
 
@@ -166,18 +170,19 @@ fn key_json(key: &str) -> Option<Json> {
 
 /// `Component.literal(text)`.
 pub(crate) fn literal(text: &str) -> Value {
-    component(&Json::Object(Map::from_iter([(
-        "text".to_owned(),
-        Json::String(text.to_owned()),
-    )])))
+    text_component("text", text)
 }
 
 /// `Component.translatable(key)`.
 pub(crate) fn translatable(key: &str) -> Value {
-    component(&Json::Object(Map::from_iter([(
-        "translate".to_owned(),
-        Json::String(key.to_owned()),
-    )])))
+    text_component("translate", key)
+}
+
+fn text_component(field: &str, text: &str) -> Value {
+    // A single field is already in canonical order. Use the same JSON string
+    // escaping as the general component encoder.
+    let quoted = serde_json::to_string(text).expect("serializing a string");
+    with_canonical_json(&format!("{{\"{field}\":{quoted}}}"))
 }
 
 /// Whether `value` is a component handle.
