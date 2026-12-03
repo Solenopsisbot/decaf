@@ -44857,7 +44857,12 @@ fn required_from(
 
 fn read_pool(r: &mut Reader<'_>) -> Result<Vec<Cp>, NativeError> {
     let count = r.u2()? as usize;
-    let mut pool = vec![Cp::Empty];
+    // The class file states the slot count up front (`constant_pool_count`, with
+    // longs and doubles taking two slots each), so the vector is sized exactly
+    // once. Growing it by doubling left up to half of every pool as unused
+    // capacity, which a large modpack retains for every parsed class.
+    let mut pool = Vec::with_capacity(count.max(1));
+    pool.push(Cp::Empty);
     // `CONSTANT_Utf8` entries whose text is not what the bytes spell (a lone
     // surrogate, a malformed byte): `Cp::String` constants over them become
     // `Cp::LossyString` below (#447).
@@ -45041,6 +45046,9 @@ fn read_methods(
             // needed for Mixin discovery; their bytes were already bounded by
             // the attribute length above.
         }
+        // Annotations are collected by `extend`, which can leave spare
+        // capacity; the method keeps them for the life of the class.
+        annotations.shrink_to_fit();
         out.push(Method {
             name,
             descriptor,
@@ -45128,6 +45136,10 @@ fn read_class_attributes(
             _ => {}
         }
     }
+    // Both lists are kept on the class for its whole life; drop the spare
+    // capacity `extend`/`reserve` may have left.
+    annotations.shrink_to_fit();
+    methods.shrink_to_fit();
     Ok((annotations, methods, warnings))
 }
 
@@ -45241,7 +45253,8 @@ fn read_annotation_at(
     let descriptor = utf8(pool, r.u2()?)?;
     let pair_count = r.u2()? as usize;
     let mut values = BTreeMap::new();
-    let mut order = Vec::new();
+    // At most `pair_count` names; a repeated element only makes it shorter.
+    let mut order = Vec::with_capacity(pair_count.min(MAX_ANNOTATION_PAIRS_RESERVED));
     for _ in 0..pair_count {
         let name = utf8(pool, r.u2()?)?;
         let value = read_annotation_value_at(r, pool, depth + 1)?;
@@ -45250,12 +45263,18 @@ fn read_annotation_at(
             order.push(name);
         }
     }
+    order.shrink_to_fit();
     Ok(Annotation {
         descriptor,
         values,
         order,
     })
 }
+
+/// Element names [`read_annotation_at`] reserves before reading them. The
+/// count comes from the jar, so a hostile `0xFFFF` must not reserve 64Ki
+/// strings for an attribute that then turns out to be truncated.
+const MAX_ANNOTATION_PAIRS_RESERVED: usize = 64;
 
 fn read_annotation_value(r: &mut Reader<'_>, pool: &[Cp]) -> Result<AnnotationValue, NativeError> {
     read_annotation_value_at(r, pool, 0)
