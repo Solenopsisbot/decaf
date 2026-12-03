@@ -53,25 +53,51 @@ fn jdk_and_guava_calls_match_java25() {
 }
 
 #[test]
-#[ignore = "requires the real Guava jar in GUAVA_26_JAR or GUAVA_JAR"]
 fn unknown_jdk_enum_classes_are_counted() {
-    let guava = guava_jar();
-    let fixture = Fixture::build_with_lib_classpath(
+    // Keep the linked-library caller without requiring Guava for these two
+    // independent cases. Each factory and its subsequent read count once.
+    let fixture = Fixture::build_with_lib(
         "jdk-calls-outside-enum",
-        &[("demo/Probe.java", PROBE), ("lib/Calls.java", LIB)],
-        &guava,
+        &[
+            (
+                "demo/Probe.java",
+                include_str!("fixtures/jdk_calls/enum/demo/Probe.java"),
+            ),
+            (
+                "lib/Calls.java",
+                include_str!("fixtures/jdk_calls/enum/lib/Calls.java"),
+            ),
+        ],
+        &[],
     );
-    let mut host = fixture.jar.seed_host(horizon_native_java::StdHost::new());
-    host.link_jar("calls", fixture.lib.as_ref().unwrap())
-        .unwrap();
-    let guava_link = horizon_native_java::NativeJar::from_path(&guava).unwrap();
-    host.link_jar("guava", &guava_link).unwrap();
-    assert_eq!(fixture.text_on(&mut host, "enumOutsideClasses"), "[]|[]");
-    assert_eq!(
-        host.unknown_host_calls(),
-        vec![(
-            "java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;".into(),
-            2,
-        )]
-    );
+    for method in ["outsideString", "outsideState"] {
+        let mut host = fixture.jar.seed_host(horizon_native_java::StdHost::new());
+        host.link_jar("calls", fixture.lib.as_ref().unwrap())
+            .unwrap();
+        fixture
+            .jar
+            .invoke_method_with_args(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &[],
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.unknown_host_calls(),
+            vec![
+                (
+                    "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(),
+                    1
+                ),
+                (
+                    "java/util/EnumSet#allOf(Ljava/lang/Class;)Ljava/util/EnumSet;".into(),
+                    1
+                ),
+            ],
+            "{method}"
+        );
+    }
 }

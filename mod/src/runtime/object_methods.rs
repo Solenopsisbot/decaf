@@ -345,6 +345,7 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     pub(crate) fn java_hash(&mut self, value: &Value) -> Result<Option<i32>, NativeError> {
+        crate::runtime::unknown_observation::value(&*self.host, value)?;
         if self.has_any_uncertain_collection() && self.count_uncertain_hash(value)? {
             return Ok(None);
         }
@@ -568,6 +569,8 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `a.equals(b)` for a non-null `a`, as the JVM runs it.
     pub(crate) fn java_equals(&mut self, a: &Value, b: &Value) -> Result<bool, NativeError> {
+        crate::runtime::unknown_observation::value(&*self.host, a)?;
+        crate::runtime::unknown_observation::value(&*self.host, b)?;
         if self.has_any_uncertain_collection() && self.count_uncertain_equals(a, b)? {
             return Ok(false);
         }
@@ -982,6 +985,8 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `Objects.equals(a, b)`: `a == b || a != null && a.equals(b)`.
     pub(crate) fn objects_equals(&mut self, a: &Value, b: &Value) -> Result<bool, NativeError> {
+        crate::runtime::unknown_observation::value(&*self.host, a)?;
+        crate::runtime::unknown_observation::value(&*self.host, b)?;
         if matches!(a, Value::Host(h) if h.kind() == crate::runtime::host_ref::HostKind::ShapeProbe)
             || matches!(b, Value::Host(h) if h.kind() == crate::runtime::host_ref::HostKind::ShapeProbe)
         {
@@ -1386,11 +1391,12 @@ impl<H: Host> Runtime<'_, H> {
         // and a text answered (`callback_marker::CALLBACK_TEXT`), never the
         // `null` a jar would dereference where Java never fails.
         if handle.kind() == crate::runtime::host_ref::HostKind::Callback {
-            self.host.unknown_operand_call(&MethodRef {
+            let unknown = self.host.unknown_operand_call(&MethodRef {
                 owner: "java/lang/Object".into(),
                 name: "toString".into(),
                 descriptor: "()Ljava/lang/String;".into(),
             })?;
+            crate::runtime::refuse_unknown_value(&unknown)?;
             return Ok(Some(crate::runtime::callback_marker::CALLBACK_TEXT.into()));
         }
         if let Some(text) = self.host.registry_text(&Value::Host(handle.clone())) {
@@ -1762,8 +1768,8 @@ impl<H: Host> Runtime<'_, H> {
         // A jar subclass: the first JDK class up its chain.
         for _ in 0..MAX_SUPERCLASS_WALK {
             match self.class(&class) {
-                Some(file) => class = file.super_name.clone(),
-                None => break,
+                Some(file) if !file.super_name.is_empty() => class = file.super_name.clone(),
+                _ => break,
             }
         }
         (class.starts_with("java/util/") && self.host.holds_collection(value)).then_some(class)

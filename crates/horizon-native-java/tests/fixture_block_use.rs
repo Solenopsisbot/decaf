@@ -1550,21 +1550,27 @@ fn inherited_block_methods_follow_the_vanilla_declaring_class() {
         } else {
             fixture.jar.block_use_without_item(host, &ctx).unwrap()
         };
-        assert_eq!(
-            outcome.failure, None,
-            "{id}: {:?}",
-            outcome.unknown_host_calls
-        );
+        if with_item && matches!(id, "demo:furnace_probe" | "demo:crafting_probe") {
+            assert!(
+                outcome.failure.as_deref().is_some_and(|failure| failure
+                    .starts_with("unknown value from counted host call ")
+                    && failure.contains("#getMenuProvider")),
+                "{id}: {outcome:?}"
+            );
+        } else {
+            assert_eq!(
+                outcome.failure, None,
+                "{id}: {:?}",
+                outcome.unknown_host_calls
+            );
+        }
         outcome
     };
 
     // FurnaceBlock: `super.useItemOn` is BlockBehaviour's (answered); both getMenuProvider
     // calls reach BaseEntityBlock's (counted twice).
     let furnace_item = run(&mut host, "demo:furnace_probe", true);
-    assert_eq!(
-        furnace_item.result,
-        Some(InteractionResultValue::TryEmptyHandInteraction)
-    );
+    assert_eq!(furnace_item.result, None);
     assert_eq!(
         furnace_item.unknown_host_calls,
         BTreeMap::from([(ENTITY_PROVIDER.to_owned(), 2)])
@@ -1582,10 +1588,7 @@ fn inherited_block_methods_follow_the_vanilla_declaring_class() {
 
     // CraftingTableBlock declares useWithoutItem and getMenuProvider, not useItemOn.
     let crafting_item = run(&mut host, "demo:crafting_probe", true);
-    assert_eq!(
-        crafting_item.result,
-        Some(InteractionResultValue::TryEmptyHandInteraction)
-    );
+    assert_eq!(crafting_item.result, None);
     assert_eq!(
         crafting_item.unknown_host_calls,
         BTreeMap::from([(CRAFTING_PROVIDER.to_owned(), 2)])

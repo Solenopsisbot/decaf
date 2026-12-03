@@ -214,8 +214,11 @@ impl<H: Host> Runtime<'_, H> {
     fn chain_ends_at_object(&self, class: &str) -> bool {
         let mut current = class;
         for _ in 0..MAX_SUPERCLASS_WALK {
+            if current == "java/lang/Object" {
+                return true;
+            }
             let Some(file) = self.class(current) else {
-                return current == "java/lang/Object";
+                return false;
             };
             if file.super_name.is_empty() || file.super_name == current {
                 return false;
@@ -282,6 +285,12 @@ impl<H: Host> Runtime<'_, H> {
         let Some(component) = host_array::component_of(class) else {
             return Ok(());
         };
+        if crate::runtime::is_unknown_value(value) {
+            if component != "java/lang/Object" {
+                crate::runtime::refuse_unknown_value(value)?;
+            }
+            return Ok(());
+        }
         match self.store_fits(component, value) {
             Some(true) => Ok(()),
             Some(false) => match self.stored_class(value) {
@@ -302,6 +311,12 @@ impl<H: Host> Runtime<'_, H> {
         values: &[Value],
     ) -> Result<Option<usize>, NativeError> {
         for (index, value) in values.iter().enumerate() {
+            if crate::runtime::is_unknown_value(value) {
+                if component != "java/lang/Object" {
+                    crate::runtime::refuse_unknown_value(value)?;
+                }
+                continue;
+            }
             match self.store_fits(component, value) {
                 Some(true) => {}
                 Some(false) => return Ok(Some(index)),

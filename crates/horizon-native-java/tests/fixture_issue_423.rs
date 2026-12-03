@@ -77,19 +77,24 @@ fn counted_strings_never_become_marker_text() {
         let tag = format!("issue-423-{method}");
         let fixture = Fixture::build(&tag, &[("demo/Probe.java", PROBE)]);
         let mut host = fixture.jar.seed_host(StdHost::new());
-        let got = fixture
-            .jar
-            .invoke_method_with_args(
-                "demo/Probe",
-                method,
-                "()Ljava/lang/String;",
-                None,
-                &[],
-                &mut host,
-            )
-            .expect("probe runs");
+        let got = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
         assert!(
-            !matches!(&got, horizon_native_java::Value::Ref(Some(text)) if text.contains("java/lang/String#")),
+            got.is_ok()
+                || matches!(
+                    got,
+                    Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+                ),
+            "{got:?}"
+        );
+        assert!(
+            !matches!(&got, Ok(horizon_native_java::Value::Ref(Some(text))) if text.contains("java/lang/String#")),
             "{method} leaked marker: {got:?}"
         );
         assert!(

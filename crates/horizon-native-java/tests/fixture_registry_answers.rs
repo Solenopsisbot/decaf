@@ -218,7 +218,22 @@ fn expected(method: &str) -> &'static str {
 /// Run `method`: its text and the unknown calls it counted.
 fn run(fixture: &javac_fixture::Fixture, method: &str) -> (String, Vec<(String, usize)>) {
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = fixture.text_on(&mut host, method);
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    let text = match result {
+        Ok(horizon_native_java::Value::Ref(Some(text))) => text,
+        Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+            if matches!(method, "fromMine" | "vanillaIterates") =>
+        {
+            "refused".into()
+        }
+        other => panic!("{method}: {other:?}"),
+    };
     (text, host.unknown_host_calls())
 }
 
@@ -301,7 +316,7 @@ fn walking_a_vanilla_registry_is_counted() {
         .filter(|(call, _)| call.ends_with("#iterator()Ljava/util/Iterator;"))
         .map(|(_, count)| count)
         .sum();
-    assert_eq!(walks, 2, "{unknown:?}");
+    assert_eq!(walks, 1, "{unknown:?}");
 }
 
 /// A registry the jar built and registered holds only what the jar

@@ -60,6 +60,10 @@ public class Probe<T, E> {
     return at.getAnnotations().length + "" + at.isAnnotationPresent(TU.class) + "," + at;
   }
 
+  public static String annotatedPredicate() throws Exception {
+    return Boolean.toString(f("annotated").getAnnotatedType().isAnnotationPresent(TU.class));
+  }
+
   /** `List<@TU String>`: the argument's annotation (counted in Horizon); the type stays exact. */
   public static String annotatedArgument() throws Exception {
     AnnotatedParameterizedType ap = (AnnotatedParameterizedType) f("annArg").getAnnotatedType();

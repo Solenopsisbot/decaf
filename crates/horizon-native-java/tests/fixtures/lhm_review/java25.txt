@@ -1,0 +1,16 @@
+selfPutAll=CME|{b=2, c=3, a=1}
+unmodifiableSelfPutAll=CME|{b=2, c=3, a=1}
+synchronizedSelfPutAll=CME|{b=2, c=3, a=1}
+nestedSelfPutAll=CME|{b=2, c=3, a=1}
+independentCopyPutAll=ok|{a=1, b=2, c=3}
+singleSelfPutAll=ok|{a=1}
+insertionSelfPutAll=ok|{a=1, b=2, c=3}
+lruRead={a=1, c=3}
+lruSize=size=2
+lruEntries=[a=1, c=3]
+lruAbsentRead={a=1, c=3}
+lruAbsentSize=size=2
+lruAbsentEntries=[a=1, c=3]
+lruAllRead={b=2, c=3}
+lruAllSize=size=2
+lruAllEntries=[b=2, c=3]

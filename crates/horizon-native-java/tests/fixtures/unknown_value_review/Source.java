@@ -1,0 +1,1 @@
+package unknown; public final class Source { public static Object nullValue(){return null;} public static Object object(){return new Object();} public static void consume(Object x){} }

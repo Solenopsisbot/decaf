@@ -302,6 +302,9 @@ public class Probe {
         return out.toString();
     }
 
+    public static String countedNegativeCopy() { try { Arrays.copyOf(Object.class.getDeclaredFields(), -1); return "copied"; } catch (NegativeArraySizeException e) { return e.getClass().getName(); } }
+    public static String countedPaddedCopy() { Arrays.copyOf(Object.class.getDeclaredFields(), 2); return "copied"; }
+    public static String countedRangeCopy() { try { Arrays.copyOfRange(Object.class.getDeclaredFields(), 3, 1); return "copied"; } catch (IllegalArgumentException e) { return e.getClass().getName(); } }
     public static void main(String[] args) {
         System.out.print(args.length == 0 ? rows() : countedRows());
     }

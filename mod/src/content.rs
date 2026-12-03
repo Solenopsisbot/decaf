@@ -1283,14 +1283,37 @@ public final class Main {
             "R value hello",
             "R again 20",
             "R then sender deferred from-work",
-            "R left minecraft late",
+            "R left sender object",
         ] {
             assert!(
                 received.lines().any(|out| out == line),
                 "{line}: {received}"
             );
         }
-        assert!(state.jars.iter().all(|jar| jar.failures.is_empty()));
+        // Since #705 the `object` message's counted cross-jar `get()` is opaque, so the
+        // receiver's `instanceof String` refuses before printing it or reading the late
+        // `minecraft` message, and that refusal is the receiver's one failure (as in the
+        // runtime's own neoforge_imc_tests.rs, which truncates its oracle at the same line).
+        assert!(!received.contains("R object-is-string"), "{received}");
+        assert!(!received.contains("R left minecraft late"), "{received}");
+        assert!(
+            state.jars[0].failures.is_empty(),
+            "{:?}",
+            state.jars[0].failures
+        );
+        assert_eq!(
+            state.jars[1].failures.len(),
+            1,
+            "{:?}",
+            state.jars[1].failures
+        );
+        assert!(
+            state.jars[1].failures[0].contains(
+                "unknown value from counted host call java/util/function/Supplier#get()Ljava/lang/Object;"
+            ),
+            "{:?}",
+            state.jars[1].failures
+        );
     }
 
     /// A NeoForge jar's loading stages run in the content pass, after every jar's constructors:

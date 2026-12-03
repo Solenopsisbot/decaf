@@ -297,19 +297,21 @@ fn fixture(test: &str) -> javac_fixture::Fixture {
 /// text and the host's unknown calls.
 fn run(fixture: &javac_fixture::Fixture, method: &str) -> (String, Vec<(String, usize)>) {
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = match fixture
-        .jar
-        .invoke_method_with_args(
-            "demo/sub/Outside",
-            method,
-            "()Ljava/lang/String;",
-            None,
-            &[],
-            &mut host,
-        )
-        .unwrap_or_else(|error| panic!("{method} failed: {error}"))
-    {
-        Value::Ref(Some(text)) => text,
+    let text = match fixture.jar.invoke_method_with_args(
+        "demo/sub/Outside",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    ) {
+        Ok(Value::Ref(Some(text))) => text,
+        Ok(Value::Host(handle))
+            if method == "uncheckedGet"
+                && handle.kind() == horizon_native_java::HostKind::UnknownValue =>
+        {
+            "opaque".into()
+        }
         other => panic!("{method} did not return a string: {other:?}"),
     };
     (text, host.unknown_host_calls())

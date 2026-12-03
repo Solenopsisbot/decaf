@@ -269,6 +269,12 @@ impl<H: Host> Runtime<'_, H> {
         // Which call the function gets, if any.
         let call: Option<Vec<Value>> = match name {
             "computeIfAbsent" if old != Value::Ref(None) => {
+                self.touch_access_order(
+                    receiver,
+                    kind,
+                    &mut table,
+                    stored.as_ref().expect("present value has a stored node"),
+                )?;
                 self.host.store_hash_table(marker, table);
                 return Ok(Some(old));
             }
@@ -439,6 +445,7 @@ impl<H: Host> Runtime<'_, H> {
                             self.set_stored_value(receiver, &stored, value.clone())?;
                         }
                     }
+                    self.touch_access_order(receiver, kind, table, &stored)?;
                     return Ok(());
                 }
                 Some(_) if name == "computeIfAbsent" => return Ok(()),
@@ -494,6 +501,7 @@ impl<H: Host> Runtime<'_, H> {
         match stored {
             Some(stored) if *value != Value::Ref(None) => {
                 self.set_stored_value(receiver, &stored, value.clone())?;
+                self.touch_access_order(receiver, kind, table, &stored)?;
             }
             Some(_) if name == "computeIfAbsent" => {}
             Some(_) => {

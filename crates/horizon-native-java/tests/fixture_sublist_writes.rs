@@ -47,7 +47,7 @@ fn sublist_writes_match_java25() {
         );
         assert!(matches!(
             got,
-            Ok(Value::Ref(Some(ref result))) if result == "null|null|null|null"
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
         ));
         let expected_calls = match op {
             4 => vec![
@@ -55,7 +55,7 @@ fn sublist_writes_match_java25() {
                     "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(),
                     2,
                 ),
-                ("java/util/List#get(I)Ljava/lang/Object;".into(), 2),
+                ("java/util/List#get(I)Ljava/lang/Object;".into(), 1),
                 (
                     "java/util/List#replaceAll(Ljava/util/function/UnaryOperator;)V".into(),
                     1,
@@ -66,7 +66,7 @@ fn sublist_writes_match_java25() {
                     "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(),
                     2,
                 ),
-                ("java/util/List#get(I)Ljava/lang/Object;".into(), 2),
+                ("java/util/List#get(I)Ljava/lang/Object;".into(), 1),
                 ("java/util/List#sort(Ljava/util/Comparator;)V".into(), 1),
             ],
             7 => vec![
@@ -75,7 +75,7 @@ fn sublist_writes_match_java25() {
                     2,
                 ),
                 ("java/util/Collections#sort(Ljava/util/List;)V".into(), 1),
-                ("java/util/List#get(I)Ljava/lang/Object;".into(), 2),
+                ("java/util/List#get(I)Ljava/lang/Object;".into(), 1),
             ],
             8 => vec![
                 (
@@ -83,7 +83,7 @@ fn sublist_writes_match_java25() {
                     2,
                 ),
                 ("java/util/Collections#reverse(Ljava/util/List;)V".into(), 1),
-                ("java/util/List#get(I)Ljava/lang/Object;".into(), 2),
+                ("java/util/List#get(I)Ljava/lang/Object;".into(), 1),
             ],
             _ => unreachable!(),
         };

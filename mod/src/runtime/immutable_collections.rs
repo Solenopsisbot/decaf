@@ -968,6 +968,11 @@ impl<H: Host> Runtime<'_, H> {
                     self.mark_collection_uncertain(target);
                 }
             }
+            // EnumSet.copyOf must taint its new set too, not merely count the
+            // read of its uncertain source and leave an exact empty placeholder.
+            if r.owner == "java/util/EnumSet" && r.descriptor.ends_with(")Ljava/util/EnumSet;") {
+                return self.counted_enum_result(r).map(Some);
+            }
             return self.count_identity_call(r, &root).map(Some);
         }
         Ok(None)

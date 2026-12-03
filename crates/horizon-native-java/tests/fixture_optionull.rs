@@ -286,7 +286,20 @@ fn enclosing_class_of_a_class_the_runtime_does_not_hold_is_counted() {
     let fixture = fixture("enclosing-host");
     let mut host = fixture.jar.seed_host(StdHost::new());
     // `java.util.Map` on a JVM; the runtime has no class file to read.
-    fixture.text_on(&mut host, "hostClass");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "hostClass",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
     assert_eq!(
         host.unknown_host_calls(),
         vec![(

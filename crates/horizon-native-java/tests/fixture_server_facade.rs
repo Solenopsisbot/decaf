@@ -165,7 +165,7 @@ const STUBS: &[(&str, &str)] = &[
     (
         "com/mojang/serialization/Codec.java",
         "package com.mojang.serialization;\n\
-         public interface Codec<T> { static <T> Codec<T> unit(T value) { return null; } }",
+         public interface Codec<T> { Codec<Integer> INT = null; }",
     ),
     (
         "net/minecraft/util/datafix/DataFixTypes.java",
@@ -211,7 +211,7 @@ public final class FacadeMod {
   // storage keys by the type's id, so both reach one object.
   static SavedDataType<Visits> type() {
     return new SavedDataType<>(Identifier.fromNamespaceAndPath("facade_demo", "visits"),
-        Visits::new, com.mojang.serialization.Codec.unit(null), null);
+        Visits::new, (com.mojang.serialization.Codec<Visits>) (com.mojang.serialization.Codec<?>) com.mojang.serialization.Codec.INT, null);
   }
   public static int visits;
   public static int dirty;

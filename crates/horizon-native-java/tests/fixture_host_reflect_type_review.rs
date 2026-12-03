@@ -33,7 +33,25 @@ fn fixture() -> Fixture {
 
 fn run(fixture: &Fixture, method: &str) -> (String, Vec<String>) {
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = fixture.text_on(&mut host, method);
+    let text = if matches!(method, "annotatedField" | "annotatedArgument") {
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+            ),
+            "{result:?}"
+        );
+        "refused".to_owned()
+    } else {
+        fixture.text_on(&mut host, method)
+    };
     let counted = host
         .unknown_host_calls()
         .into_iter()
@@ -69,10 +87,8 @@ fn unread_type_use_annotations_are_counted() {
     for (method, calls) in [
         (
             "annotatedField",
-            &[
-                "java/lang/reflect/AnnotatedType#getAnnotations()[Ljava/lang/annotation/Annotation;",
-                "java/lang/reflect/AnnotatedType#isAnnotationPresent(Ljava/lang/Class;)Z",
-            ][..],
+            &["java/lang/reflect/AnnotatedType#getAnnotations()[Ljava/lang/annotation/Annotation;"]
+                [..],
         ),
         (
             "annotatedArgument",
@@ -88,4 +104,25 @@ fn unread_type_use_annotations_are_counted() {
             );
         }
     }
+}
+
+#[test]
+fn annotated_type_predicate_is_independently_counted() {
+    let fixture = fixture();
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        "annotatedPredicate",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![(
+            "java/lang/reflect/AnnotatedType#isAnnotationPresent(Ljava/lang/Class;)Z".into(),
+            1
+        )]
+    );
 }

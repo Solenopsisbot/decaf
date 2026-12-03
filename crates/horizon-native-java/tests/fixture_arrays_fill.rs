@@ -17,29 +17,42 @@ fn arrays_fill_matches_java25() {
         Ok(horizon_native_java::Value::Ref(Some(text))) => text,
         other => format!("{other:?}"),
     };
-    let expected = ORACLE
-        .lines()
-        .filter(|line| !line.starts_with("object-nonstr=") && !line.starts_with("char-surrogate="))
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    let actual = text
-        .lines()
-        .filter(|line| !line.starts_with("object-nonstr=") && !line.starts_with("char-surrogate="))
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    assert_eq!(actual, expected);
-    // The two rows left out above are counted, each once: an `Object[]` holding a plain
-    // `Object` (Java prints its identity hash) and a `char[]` holding a lone surrogate.
     assert_eq!(
-        host.unknown_host_calls(),
-        vec![
-            ("java/util/Arrays#toString([C)Ljava/lang/String;".into(), 1),
-            (
-                "java/util/Arrays#toString([Ljava/lang/Object;)Ljava/lang/String;".into(),
-                1
-            ),
-        ]
+        ORACLE.lines().count(),
+        15,
+        "oracle must capture the current 15-row probe"
     );
+    assert_eq!(text, ORACLE);
+    assert_eq!(
+        include_str!("fixtures/arrays-fill/java25-counted.txt"),
+        "object-nonstr=true\nchar-surrogate=true\n"
+    );
+    assert_eq!(host.unknown_host_call_count(), 0);
+    // Observe each opaque result separately so an unknown row cannot stand
+    // in for the known rows' combined StringBuilder result.
+    for (method, call) in [
+        (
+            "countedObject",
+            "java/util/Arrays#toString([Ljava/lang/Object;)Ljava/lang/String;",
+        ),
+        (
+            "countedChar",
+            "java/util/Arrays#toString([C)Ljava/lang/String;",
+        ),
+    ] {
+        let mut host = fixture.jar.seed_host(horizon_native_java::StdHost::new());
+        let result = fixture
+            .jar
+            .invoke_method(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            )
+            .unwrap();
+        assert!(matches!(result, horizon_native_java::Value::Host(handle)
+            if handle.kind() == horizon_native_java::HostKind::UnknownValue));
+        assert_eq!(host.unknown_host_calls(), vec![(call.into(), 1)]);
+    }
 }

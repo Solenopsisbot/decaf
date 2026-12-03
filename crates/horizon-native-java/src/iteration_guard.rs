@@ -46,6 +46,7 @@
 
 use super::*;
 use mod_count::{ModStamp, ModVerdict};
+use std::sync::Arc;
 
 /// A guarded iterator: what it walks, whose `modCount` it checks, and that
 /// count when the iterator was made.
@@ -58,7 +59,15 @@ pub struct IteratorGuard {
     /// iterators' `cursor < size` (`Some(false)`), or a node iterator.
     cursor: Option<bool>,
     expected: ModStamp,
-    structure: Vec<String>,
+    /// The host collection generation observed alongside `expected`. A
+    /// generation lets a tracked host skip the O(n) structure backstop on
+    /// every `next()`. The backstop still runs after a generation change so
+    /// non-structural writes (`Map.Entry.setValue`) keep their JDK semantics.
+    collection_generation: Option<u64>,
+    /// The key snapshot, shared by every step of the iterator (and traced by
+    /// the collector through `root_texts`). `Arc`, not `Rc`: the guard lives
+    /// in `StdHost`, which the mod crate needs to be `Send`.
+    structure: Arc<[String]>,
     /// `ArrayDeque`: no `modCount`.
     deque: bool,
     /// An `ArrayDeque` iterator whose layout is known: its `cursor` slot,
@@ -70,7 +79,7 @@ impl IteratorGuard {
     pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
         out.push(self.source.as_str());
         out.push(self.root.as_str());
-        for entry in &self.structure {
+        for entry in self.structure.iter() {
             out.push(entry.as_str());
         }
     }
@@ -173,6 +182,18 @@ impl<H: Host> Runtime<'_, H> {
         })
     }
 
+    /// Read a cursor's live list in place when it has a direct row. Host-made
+    /// views and compressed lists keep their ordinary materialisation rules.
+    fn cursor_elements(&self, source: &Value) -> Result<Cow<'_, [Value]>, NativeError> {
+        if let Value::Host(handle) = source
+            && handle.kind() == HostKind::JarObject
+            && let Some(values) = self.host.collection_slice(handle.key())
+        {
+            return Ok(Cow::Borrowed(values));
+        }
+        runtime_collection_values(self.host, source).map(Cow::Owned)
+    }
+
     /// Whether the size or the key set moved since `before`: a change
     /// only a structural modification makes.
     fn resized(
@@ -181,17 +202,16 @@ impl<H: Host> Runtime<'_, H> {
         how: FailFast,
         before: &[String],
     ) -> Result<bool, NativeError> {
-        let now = self.structure_of(source, how)?;
         Ok(match how {
             FailFast::MapKeys => {
-                let mut now = now;
+                let mut now = self.structure_of(source, how)?;
                 let mut before = before.to_vec();
                 now.sort();
                 before.sort();
                 now != before
             }
-            FailFast::SetElements => now != before,
-            _ => now.len() != before.len(),
+            FailFast::SetElements => self.structure_of(source, how)? != before,
+            _ => self.cursor_elements(source)?.len() != before.len(),
         })
     }
 
@@ -240,6 +260,7 @@ impl<H: Host> Runtime<'_, H> {
                 let root = self.mod_count_root(&source_marker);
                 let structure = self.structure_of(&source, how)?;
                 let expected = self.capture_mod_count(&source);
+                let collection_generation = self.host.collection_generation(&source_marker);
                 let deque = !self.has_mod_count(&source);
                 // `DeqIterator`: `cursor = head`, `remaining = size()`.
                 let deque_cursor = (how == FailFast::Deque)
@@ -264,7 +285,8 @@ impl<H: Host> Runtime<'_, H> {
                                 _ => None,
                             },
                             expected,
-                            structure,
+                            collection_generation,
+                            structure: structure.into(),
                             deque,
                             deque_cursor,
                         },
@@ -286,7 +308,7 @@ impl<H: Host> Runtime<'_, H> {
                     return Ok(None);
                 };
                 let source = crate::jar_object::stored_value(&guard.source);
-                let size = runtime_collection_values(self.host, &source)?.len();
+                let size = self.cursor_elements(&source)?.len();
                 let more = if not_equal {
                     cursor != size
                 } else {
@@ -298,16 +320,36 @@ impl<H: Host> Runtime<'_, H> {
                 self.deque_descending_iterator(receiver)
             }
             ("remove", "()V") => {
-                let Some(guard) = self.host.iterator_guard(&marker) else {
+                let Some(mut guard) = self.host.iterator_guard(&marker) else {
                     return Ok(None);
                 };
-                if guard.deque_cursor.is_none() {
+                if guard.deque_cursor.is_some() {
+                    return self.deque_remove(r, &marker, guard).map(Some);
+                }
+                let Some(can_remove) = self.host.host_iterator_can_remove(&marker) else {
+                    return Ok(None);
+                };
+                if !can_remove {
                     return Ok(None);
                 }
-                self.deque_remove(r, &marker, guard).map(Some)
+                match self.mod_stamp(&guard.root).verdict(guard.expected) {
+                    ModVerdict::Same => {}
+                    ModVerdict::Changed => return Err(concurrent_modification()),
+                    ModVerdict::Unknown => return self.host.unknown_operand_call(r).map(Some),
+                }
+                let answer = self.host.invoke_instance(r, receiver, args)?;
+                let source = crate::jar_object::stored_value(&guard.source);
+                let how = self
+                    .fail_fast_source(&source)
+                    .map_or(FailFast::MapKeys, |(_, how)| how);
+                guard.expected = self.capture_mod_count(&source);
+                guard.collection_generation = self.host.collection_generation(&guard.source);
+                guard.structure = self.structure_of(&source, how)?.into();
+                self.host.store_iterator_guard(&marker, guard);
+                Ok(Some(answer))
             }
             ("next", "()Ljava/lang/Object;") => {
-                let Some(guard) = self.host.iterator_guard(&marker) else {
+                let Some(mut guard) = self.host.iterator_guard(&marker) else {
                     return Ok(None);
                 };
                 if guard.deque_cursor.is_some() {
@@ -321,18 +363,28 @@ impl<H: Host> Runtime<'_, H> {
                         .fail_fast_source(&source)
                         .map_or(FailFast::MapKeys, |(_, how)| how),
                 };
-                match self.mod_verdict(
-                    &guard.root,
-                    guard.expected,
-                    &source,
-                    how,
-                    &guard.structure,
-                )? {
+                let mod_verdict = self.mod_stamp(&guard.root).verdict(guard.expected);
+                let generation = self.host.collection_generation(&guard.source);
+                let generation_unchanged =
+                    generation.is_some() && generation == guard.collection_generation;
+                let verdict = if mod_verdict == ModVerdict::Same && !generation_unchanged {
+                    let resized = self.resized(&source, how, &guard.structure)?;
+                    guard.collection_generation = generation;
+                    self.host.store_iterator_guard(&marker, guard.clone());
+                    if resized {
+                        ModVerdict::Changed
+                    } else {
+                        ModVerdict::Same
+                    }
+                } else {
+                    mod_verdict
+                };
+                match verdict {
                     // A cursor iterator reads the live array (`elementData[
                     // cursor]`): a `set` since the snapshot shows.
                     ModVerdict::Same if guard.cursor.is_some() => {
                         let cursor = self.host.iterator_cursor(&marker);
-                        let live = self.collection_elements(&source)?;
+                        let live = self.cursor_elements(&source)?;
                         // `Collections.CopiesList` inherits `AbstractList.Itr.next`.
                         // Its `get` uses `Objects.checkIndex`, so an empty list's
                         // exhausted iterator wraps that IOOBE as the cause of its
@@ -352,12 +404,9 @@ impl<H: Host> Runtime<'_, H> {
                                 frame: None,
                             });
                         }
+                        let element = cursor.and_then(|cursor| live.get(cursor).cloned());
                         let stepped = self.host.invoke_instance(r, receiver, args)?;
-                        Ok(Some(
-                            cursor
-                                .and_then(|cursor| live.get(cursor).cloned())
-                                .unwrap_or(stepped),
-                        ))
+                        Ok(Some(element.unwrap_or(stepped)))
                     }
                     ModVerdict::Same => Ok(None),
                     ModVerdict::Changed if !guard.deque => Err(concurrent_modification()),
@@ -774,6 +823,7 @@ impl<H: Host> Runtime<'_, H> {
         let root = self.mod_count_root(&source_marker);
         let structure = self.structure_of(&source, FailFast::Deque)?;
         let expected = self.capture_mod_count(&source);
+        let collection_generation = self.host.collection_generation(&source_marker);
         let deque = !self.has_mod_count(&source);
         let mut values = runtime_collection_values(self.host, &source)?;
         let size = values.len();
@@ -792,7 +842,8 @@ impl<H: Host> Runtime<'_, H> {
                     root,
                     cursor: None,
                     expected,
-                    structure,
+                    collection_generation,
+                    structure: structure.into(),
                     deque,
                     deque_cursor: Some(DequeCursor {
                         cursor: layout.prev_slot(layout.tail(size)),

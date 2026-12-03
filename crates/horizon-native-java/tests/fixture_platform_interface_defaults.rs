@@ -514,12 +514,28 @@ fn exact(test: &str, method: &str) -> String {
 fn counted(test: &str, method: &str, counted: &str) -> String {
     let fixture = fixture(test);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let _ = fixture.text_on(&mut host, method);
-    assert_eq!(
-        host.unknown_host_calls(),
-        vec![(counted.to_owned(), 1)],
-        "{method}"
-    );
+    let result = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap();
+    let mut expected = vec![(counted.to_owned(), 1)];
+    if matches!(&result, horizon_native_java::Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    {
+        expected.push((
+            "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(),
+            1,
+        ));
+        expected.sort();
+    } else {
+        assert!(matches!(result, horizon_native_java::Value::Ref(Some(_))));
+    }
+    assert_eq!(host.unknown_host_calls(), expected, "{method}");
     jdk_answers()[method].clone()
 }
 
@@ -706,4 +722,38 @@ fn an_abstract_method_without_any_default_counts() {
         ),
         "java.lang.AbstractMethodError: Receiver class demo.Probe$OnlyAbstract does not define or inherit an implementation of the resolved method 'abstract java.lang.String who()' of interface lib.PB."
     );
+}
+
+#[test]
+fn real_default_conflicts_remain_catchable_after_a_counted_reference() {
+    use horizon_native_java::{Host, MethodRef};
+    let fixture = fixture("pid-map-after-counted-reference");
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let _unused = host
+        .invoke(
+            &MethodRef {
+                owner: "unheld/Api".into(),
+                name: "unusedReference".into(),
+                descriptor: "()Ljava/lang/Object;".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    let before = host.unknown_host_call_count();
+    assert_eq!(before, 1);
+    let result = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "mapDefault",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        horizon_native_java::Value::Ref(Some(jdk_answers()["mapDefault"].clone()))
+    );
+    assert_eq!(host.unknown_host_call_count(), before);
 }

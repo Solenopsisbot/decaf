@@ -2896,7 +2896,13 @@ fn is_java_exception(rt: &Runtime<'_, impl Host>, class: &str) -> Option<bool> {
         let Some(file) = rt.class(&current) else {
             break;
         };
-        if file.super_name.is_empty() || file.super_name == current {
+        if file.super_name.is_empty() {
+            if current == "java/lang/Object" {
+                break;
+            }
+            return None;
+        }
+        if file.super_name == current {
             return None;
         }
         current = file.super_name.clone();

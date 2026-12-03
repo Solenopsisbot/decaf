@@ -205,7 +205,23 @@ fn jdk_objects_answer_from_java_25s_table() {
 fn a_jdk_class_outside_the_table_is_counted() {
     let fixture = fixture();
     let mut host = fixture.jar.seed_host(StdHost::new());
-    fixture.text_on(&mut host, "outsideTable");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "outsideTable",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            horizon_native_java::NativeError::UnknownValueUsed { .. }
+        ),
+        "{error:?}"
+    );
     let counted: Vec<String> = host
         .unknown_host_calls()
         .into_iter()

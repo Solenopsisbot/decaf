@@ -243,27 +243,29 @@ fn counted_case_mappings_are_never_answered() {
             "{method}: answered {:?} although it must stay counted",
             run.text
         );
-        let lone = LONE_SURROGATE.contains(method);
-        if lone {
+        assert!(
+            run.marker.is_none(),
+            "{method}: observation must refuse, got {:?}",
+            run.marker
+        );
+        if LONE_SURROGATE.contains(method) {
             assert!(
-                run.marker.is_some(),
-                "{method}: a counted String's case mapping must leave its counted marker, got {:?}",
+                matches!(run.error, Some(NativeError::UnknownValueUsed { .. })),
+                "{method}: {:?}",
                 run.error
             );
             assert!(
                 run.unknown
                     .iter()
-                    .any(|(key, _)| key == "java/lang/String#ldc()Ljava/lang/String;"),
-                "{method}: the lone-surrogate constant's load must be counted, got {:#?}",
-                run.unknown
+                    .any(|(key, _)| key == "java/lang/String#ldc()Ljava/lang/String;")
             );
-        } else {
-            assert!(
-                run.error.is_some(),
-                "{method}: returned {:?} instead of failing on the counted call's null",
-                run.marker
-            );
+            continue;
         }
+        assert!(
+            matches!(run.error, Some(NativeError::UnknownValueUsed { .. })),
+            "{method}: {:?}",
+            run.error
+        );
         assert!(
             !run.unknown.is_empty(),
             "{method}: no unknown host calls although it must stay counted"

@@ -403,6 +403,7 @@ public interface InfosAccessor {
 import demo.InfosAccessor;
 import java.util.Map;
 public final class Main {
+    public static String staticInvokerOnly() { InfosAccessor.callBootstrap(null); return "invoked"; }
     public static void main() {
         Map<Class<?>, Object> first = InfosAccessor.getByClass();
         Probe.check("map", first != null);
@@ -431,19 +432,26 @@ public final class Main {
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
     let mut host = StdHost::new();
-    jar.execute("demoprobe.Main", Some("main"), "main", &mut host)
-        .unwrap();
-    assert_eq!(
-        checks(&host),
-        BTreeMap::from([
-            ("invoker".to_owned(), true),
-            ("map".to_owned(), true),
-            ("same-map".to_owned(), true),
-        ])
+    let error = jar
+        .execute("demoprobe.Main", Some("main"), "main", &mut host)
+        .unwrap_err();
+    assert!(
+        matches!(error, horizon_native_java::NativeError::UnknownValueUsed { ref call }
+        if call.name == "BY_CLASS"),
+        "{error:?}"
     );
-    // The invoker reached the game target through the host, not the body.
-    assert!(host.invocations().iter().any(|invocation| {
-        invocation.method.owner == "net/minecraft/commands/synchronization/ArgumentTypeInfos"
-            && invocation.method.name == "bootstrap"
-    }));
+    assert!(checks(&host).is_empty());
+    assert_eq!(host.unknown_host_call_count(), 1);
+    let mut invoker_host = StdHost::new();
+    let result = jar
+        .invoke_method(
+            "demoprobe/Main",
+            "staticInvokerOnly",
+            "()Ljava/lang/String;",
+            None,
+            &mut invoker_host,
+        )
+        .unwrap();
+    assert_eq!(result, Value::Ref(Some("invoked".into())));
+    assert_eq!(invoker_host.unknown_host_calls(), vec![("net/minecraft/commands/synchronization/ArgumentTypeInfos#bootstrap(Ljava/lang/Object;)Ljava/lang/Object;".into(), 1)]);
 }

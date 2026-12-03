@@ -98,9 +98,16 @@ pub(crate) fn mob_effect_category(name: &str) -> Option<Value> {
     enum_ordinal(name).map(|_| Value::Host(HostRef::new(HostKind::MobEffectCategory, name)))
 }
 
+const MOB_EFFECT_CATEGORIES: &[&str] = &["BENEFICIAL", "HARMFUL", "NEUTRAL"];
+
+pub(crate) fn enum_constant_names(owner: &str) -> Option<&'static [&'static str]> {
+    (owner == MOB_EFFECT_CATEGORY).then_some(MOB_EFFECT_CATEGORIES)
+}
+
 pub(crate) fn mob_effect_category_values() -> Vec<Value> {
-    ["BENEFICIAL", "HARMFUL", "NEUTRAL"]
-        .into_iter()
+    MOB_EFFECT_CATEGORIES
+        .iter()
+        .copied()
         .map(|name| mob_effect_category(name).unwrap())
         .collect()
 }
