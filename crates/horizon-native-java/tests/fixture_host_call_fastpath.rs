@@ -1,15 +1,31 @@
 //! Release microbenchmark: run the ignored test with --release --ignored --nocapture.
 //! Each timed loop executes in jar bytecode on a seeded host in this process.
+//!
+//! `GuardProbe` puts each cached route (`host_call_site.rs`) next to a check the
+//! ordinary dispatch makes, so a route that skipped one shows here: iteration
+//! guards (#693), views, sub-lists and jar overrides (oracle captured by running
+//! `demo.GuardProbe.main` on Temurin 25.0.5+8), counted-call taint and #696's
+//! counted registry ids, and #705's counted placeholders at every routed site.
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::{Host, HostKind, HostRef, MethodRef, StdHost, Value, posted_event};
+use horizon_native_java::{
+    Host, HostKind, HostRef, MethodRef, NativeError, StdHost, Value, posted_event,
+};
 use javac_fixture::Fixture;
 use std::time::Instant;
 
 const PROBE: &str = include_str!("fixtures/host_call_fastpath/Probe.java");
 const SOURCES: &[(&str, &str)] = &[
     ("demo/Probe.java", PROBE),
+    (
+        "demo/GuardProbe.java",
+        include_str!("fixtures/host_call_fastpath/GuardProbe.java"),
+    ),
+    (
+        "unknown/Source.java",
+        include_str!("fixtures/host_call_fastpath/Source.java"),
+    ),
     (
         "net/minecraft/core/BlockPos.java",
         "package net.minecraft.core; public abstract class BlockPos { public abstract int getX(); }",
@@ -59,6 +75,261 @@ fn modeled_calls_match_results_and_record_counts() {
     assert_eq!(host.unknown_host_call_count(), 0);
     for seed in [StdHost::new, StdHost::with_counted_history] {
         run_cases(&fixture, seed, &[4], false);
+    }
+}
+
+const GUARD: &str = "demo/GuardProbe";
+const REGISTRY: &str = "Lnet/minecraft/core/Registry;";
+const IDENTIFIER: &str = "Lnet/minecraft/resources/Identifier;";
+
+/// Iteration guards, views, sub-lists and a jar override around the routed
+/// `List.size()`: every answer is Java's and nothing is counted.
+#[test]
+fn routed_size_keeps_guards_views_and_overrides() {
+    let fixture = Fixture::build("host-call-fastpath-guards", SOURCES);
+    for seed in [StdHost::new, StdHost::with_counted_history] {
+        let mut host = fixture.jar.seed_host(seed());
+        let answer = fixture
+            .jar
+            .invoke_method(GUARD, "run", "()Ljava/lang/String;", None, &mut host)
+            .unwrap();
+        assert_eq!(
+            answer,
+            Value::Ref(Some(
+                include_str!("fixtures/host_call_fastpath/guard_java25.txt")
+                    .trim_end()
+                    .into()
+            ))
+        );
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+    }
+}
+
+/// A list a counted call could have changed is uncertain: the `size()` that
+/// reads it afterwards is counted too, never answered from the stale row.
+#[test]
+fn routed_size_counts_a_tainted_list() {
+    let fixture = Fixture::build("host-call-fastpath-taint", SOURCES);
+    for seed in [StdHost::new, StdHost::with_counted_history] {
+        let mut host = fixture.jar.seed_host(seed());
+        let answer = fixture
+            .jar
+            .invoke_method(GUARD, "taintedSize", "()I", None, &mut host)
+            .unwrap();
+        // `Value::Int(0)` is the counted call's placeholder default, not Java's 2.
+        assert_eq!(answer, Value::Int(0));
+        let calls = host.unknown_host_calls();
+        assert_eq!(host.unknown_host_call_count(), 3, "{calls:?}");
+        for counted in [
+            "unknown/Source#object()Ljava/lang/Object;",
+            "java/util/List#add(Ljava/lang/Object;)Z",
+            "java/util/List#size()I",
+        ] {
+            assert!(
+                calls.iter().any(|(key, n)| key == counted && *n == 1),
+                "{counted} not counted once: {calls:?}"
+            );
+        }
+    }
+}
+
+/// #696: a registry id the host has no table for is counted on every call
+/// through the routed `Registry.containsKey`, never answered `false`.
+#[test]
+fn routed_registry_counts_unknown_ids() {
+    let fixture = Fixture::build("host-call-fastpath-registry", SOURCES);
+    for (registry, id) in [
+        ("2minecraft:entity_type", "minecraft:not_a_mob"),
+        ("2minecraft:entity_type", "othermod:wisp"),
+        ("2minecraft:block", "othermod:ore"),
+        ("2minecraft:item", "othermod:gem"),
+    ] {
+        for seed in [StdHost::new, StdHost::with_counted_history] {
+            let mut host = fixture.jar.seed_host(seed());
+            let answer = fixture
+                .jar
+                .invoke_method_with_args(
+                    GUARD,
+                    "unknownRegistryIds",
+                    &format!("(I{REGISTRY}{IDENTIFIER})I"),
+                    None,
+                    &[
+                        Value::Int(5),
+                        handle(HostKind::Registry, registry),
+                        handle(HostKind::Identifier, id),
+                    ],
+                    &mut host,
+                )
+                .unwrap();
+            assert_eq!(answer, Value::Int(0), "{registry} {id}");
+            assert_eq!(
+                host.unknown_host_calls(),
+                [(
+                    "net/minecraft/core/Registry#containsKey(Lnet/minecraft/resources/Identifier;)Z"
+                        .to_owned(),
+                    5
+                )],
+                "{registry} {id}"
+            );
+        }
+    }
+}
+
+/// #718: a cached route that is itself counted still taints what an opaque call
+/// reaches. The routed `Registry.containsKey` of an id outside the vanilla tables
+/// counts, so a host list held in a jar static is uncertain afterwards and its
+/// routed `size()` counts. With a vanilla id the same route answers, counts
+/// nothing and taints nothing.
+#[test]
+fn counted_routed_call_taints_what_it_reaches() {
+    let fixture = Fixture::build("host-call-fastpath-reach", SOURCES);
+    let descriptor = format!("({REGISTRY}{IDENTIFIER})Ljava/lang/String;");
+    let contains = "net/minecraft/core/Registry#containsKey(Lnet/minecraft/resources/Identifier;)Z";
+    for seed in [StdHost::new, StdHost::with_counted_history] {
+        // Answered: Java's own `2,true,2`, nothing counted.
+        let mut host = fixture.jar.seed_host(seed());
+        let answer = fixture
+            .jar
+            .invoke_method_with_args(
+                GUARD,
+                "sizeAfterRoutedRegistry",
+                &descriptor,
+                None,
+                &[
+                    handle(HostKind::Registry, "2minecraft:entity_type"),
+                    handle(HostKind::Identifier, "minecraft:pig"),
+                ],
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(answer, Value::Ref(Some("2,true,2".into())));
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+
+        // Counted: the size before is exact, the one after is counted
+        // (`0` is its placeholder default, not an answer).
+        let mut host = fixture.jar.seed_host(seed());
+        let answer = fixture
+            .jar
+            .invoke_method_with_args(
+                GUARD,
+                "sizeAfterRoutedRegistry",
+                &descriptor,
+                None,
+                &[
+                    handle(HostKind::Registry, "2minecraft:entity_type"),
+                    handle(HostKind::Identifier, "othermod:wisp"),
+                ],
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(answer, Value::Ref(Some("2,false,0".into())));
+        let mut calls = host.unknown_host_calls();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                ("java/util/List#size()I".to_owned(), 1),
+                (contains.to_owned(), 1)
+            ]
+        );
+    }
+}
+
+/// #705: a counted placeholder reaching any routed call site is refused (or,
+/// as an argument of a call whose answer is itself a placeholder, counted and
+/// refused at its first observation), never answered by a route.
+#[test]
+fn routed_sites_refuse_counted_placeholders() {
+    let fixture = Fixture::build("host-call-fastpath-placeholders", SOURCES);
+    let bus = Value::Ref(Some("net/minecraftforge/eventbus/api/IEventBus".into()));
+    let rows: [(&str, String, Vec<Value>, (&str, &str), usize); 7] = [
+        (
+            "placeholderList",
+            "()Ljava/lang/String;".into(),
+            vec![],
+            ("unknown/Source", "list"),
+            1,
+        ),
+        (
+            "placeholderRegistry",
+            format!("({IDENTIFIER})Ljava/lang/String;"),
+            vec![handle(HostKind::Identifier, "minecraft:pig")],
+            ("unknown/Source", "registry"),
+            1,
+        ),
+        (
+            "placeholderKey",
+            format!("({REGISTRY})Ljava/lang/String;"),
+            vec![handle(HostKind::Registry, "2minecraft:entity_type")],
+            ("unknown/Source", "key"),
+            1,
+        ),
+        (
+            "placeholderPos",
+            "()Ljava/lang/String;".into(),
+            vec![],
+            ("unknown/Source", "pos"),
+            1,
+        ),
+        (
+            "placeholderBus",
+            "(Lnet/minecraftforge/eventbus/api/Event;)Ljava/lang/String;".into(),
+            vec![posted_event("guard", false)],
+            ("unknown/Source", "bus"),
+            1,
+        ),
+        (
+            "placeholderEvent",
+            "(Lnet/minecraftforge/eventbus/api/IEventBus;)Ljava/lang/String;".into(),
+            vec![bus.clone()],
+            ("unknown/Source", "event"),
+            1,
+        ),
+        (
+            "placeholderText",
+            "()Ljava/lang/String;".into(),
+            vec![],
+            ("net/minecraft/network/chat/Component", "literal"),
+            2,
+        ),
+    ];
+    for (method, descriptor, args, (owner, name), counted) in rows {
+        for seed in [StdHost::new, StdHost::with_counted_history] {
+            let mut host = fixture.jar.seed_host(seed());
+            let posts = host.posted_event_count();
+            let error = fixture
+                .jar
+                .invoke_method_with_args(GUARD, method, &descriptor, None, &args, &mut host)
+                .expect_err(method);
+            match error {
+                NativeError::UnknownValueUsed { call } => {
+                    assert_eq!(
+                        (call.owner.as_str(), call.name.as_str()),
+                        (owner, name),
+                        "{method}"
+                    );
+                }
+                other => panic!("{method}: expected UnknownValueUsed, got {other:?}"),
+            }
+            assert_eq!(
+                host.unknown_host_call_count(),
+                counted,
+                "{method}: {:?}",
+                host.unknown_host_calls()
+            );
+            // Nothing reached the event log: the bus never saw a post.
+            assert_eq!(host.posted_event_count(), posts, "{method}");
+        }
     }
 }
 

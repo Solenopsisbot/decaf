@@ -352,6 +352,7 @@ impl<H: Host> Runtime<'_, H> {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        crate::runtime::refuse_unknown_value(receiver)?;
         let r = MethodRef {
             owner: owner.to_owned(),
             name: name.to_owned(),

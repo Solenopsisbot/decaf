@@ -532,20 +532,34 @@ fn gson_numeric_edge_cases_match_java25() {
         call("strict", "-0"),
         "D:-0.0:8000000000000000|-0|-0.0:8000000000000000|-0.0:80000000"
     );
-    assert_eq!(call("strict", "1e400"), "null|1e400|null|null");
-    assert_eq!(call("strict", "NaN"), "null|null|null|null");
-    assert_eq!(call("strict", "Infinity"), "null|null|null|null");
-    assert_eq!(call("strict", "-Infinity"), "null|null|null|null");
+    for json in ["1e400", "NaN", "Infinity", "-Infinity"] {
+        let mut host = StdHost::new();
+        let result = fixture.call_with_host(
+            "numeric",
+            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            &[
+                Value::Ref(Some("strict".into())),
+                Value::Ref(Some(json.into())),
+            ],
+            &mut host,
+        );
+        assert!(
+            matches!(result, Err(NativeError::UnknownValueUsed { .. })),
+            "{json}: {result:?}"
+        );
+        assert!(host.unknown_host_call_count() > 0);
+    }
 }
 
 #[test]
 fn unsupported_jar_class_from_reader_is_counted() {
     let fixture = Fixture::build("unsupported-jar-class");
     let mut host = StdHost::new();
-    let value = fixture
-        .call_with_host("armorConfig", "()Ljava/lang/String;", &[], &mut host)
-        .unwrap();
-    assert_eq!(value, Value::Ref(Some("null".into())));
+    let result = fixture.call_with_host("armorConfig", "()Ljava/lang/String;", &[], &mut host);
+    assert!(
+        matches!(result, Err(NativeError::UnknownValueUsed { .. })),
+        "{result:?}"
+    );
     assert!(
         host.unknown_host_calls()
             .iter()
@@ -557,10 +571,11 @@ fn unsupported_jar_class_from_reader_is_counted() {
 fn static_only_jar_class_from_reader_is_counted() {
     let fixture = Fixture::build("static-only-jar-class");
     let mut host = StdHost::new();
-    let value = fixture
-        .call_with_host("staticOnlyConfig", "()Ljava/lang/String;", &[], &mut host)
-        .unwrap();
-    assert_eq!(value, Value::Ref(Some("null".into())));
+    let result = fixture.call_with_host("staticOnlyConfig", "()Ljava/lang/String;", &[], &mut host);
+    assert!(
+        matches!(result, Err(NativeError::UnknownValueUsed { .. })),
+        "{result:?}"
+    );
     assert!(
         host.unknown_host_calls()
             .iter()

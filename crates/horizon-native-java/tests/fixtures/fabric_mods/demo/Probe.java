@@ -29,6 +29,10 @@ public final class Probe {
     }
 
     /** What the built-in containers know, in list order. */
+    public static String unseededVersion() {
+        FabricLoader.getInstance().getModContainer("minecraft").get().getMetadata().getVersion();
+        return "version-read";
+    }
     public static String builtins() {
         StringBuilder out = new StringBuilder();
         for (ModContainer container : FabricLoader.getInstance().getAllMods()) {

@@ -666,10 +666,44 @@ fn interface_plan_entries(
         .collect()
 }
 
+fn overwrite_plan_entry(plan: &MixinInjectionPlan, reason: Option<&str>) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "target": plan.target.owner,
+        "method": plan.target.name,
+        "descriptor": plan.target.descriptor,
+        "method_descriptor": plan.target.descriptor,
+        "mixin": plan.callback.owner,
+        "callback": format!("{}#{}", plan.callback.owner, plan.callback.name),
+        "callback_descriptor": plan.callback.descriptor,
+    });
+    if let Some(reason) = reason {
+        entry["reason"] = serde_json::Value::String(reason.to_owned());
+    }
+    entry
+}
+
+fn overwrite_plan_entries(plans: &[MixinInjectionPlan]) -> Vec<serde_json::Value> {
+    plans
+        .iter()
+        .map(|plan| overwrite_plan_entry(plan, None))
+        .collect()
+}
+
+fn unresolved_overwrite_plan_entries(
+    plans: &[(MixinInjectionPlan, String)],
+) -> Vec<serde_json::Value> {
+    plans
+        .iter()
+        .map(|(plan, reason)| overwrite_plan_entry(plan, Some(reason)))
+        .collect()
+}
+
 fn mixin_plans_json(jar: &NativeJar) -> serde_json::Value {
     let plans = jar.mixin_injection_plans();
     let interface_plans = jar.mixin_interface_plans();
     let unresolved = jar.unresolved_invoke_plans();
+    let overwrite_plans = jar.mixin_overwrite_plans();
+    let unresolved_overwrite_plans = jar.unresolved_overwrite_plans();
     let class_warnings = jar.class_annotation_warnings();
     let selectors = jar.mixin_plan_selectors();
     let configs = jar
@@ -696,6 +730,8 @@ fn mixin_plans_json(jar: &NativeJar) -> serde_json::Value {
         "unresolved": mixin_plan_entries(&unresolved, &selectors),
         "anchor_plans": anchor_plan_entries(&jar.mixin_anchor_plans(), &selectors),
         "unresolved_anchor_plans": anchor_plan_entries(&jar.unresolved_anchor_plans().into_iter().map(|(plan, _)| plan).collect::<Vec<_>>(), &selectors),
+        "overwrite_plans": overwrite_plan_entries(&overwrite_plans),
+        "unresolved_overwrite_plans": unresolved_overwrite_plan_entries(&unresolved_overwrite_plans),
         "modify_arg_plans": modify_arg_entries(&jar.mixin_modify_arg_plans(), &selectors),
         "unresolved_modify_arg_plans": modify_arg_entries(&jar.unresolved_modify_arg_plans().into_iter().map(|(plan, _)| plan).collect::<Vec<_>>(), &selectors),
         "modify_variable_plans": modify_variable_entries(&jar.mixin_modify_variable_plans(), &selectors),
@@ -1853,6 +1889,13 @@ mod tests {
         let report = mixin_plans_json(&jar);
         assert_eq!(report["status"], "ok");
         assert!(report["plans"].as_array().unwrap().is_empty());
+        assert!(report["overwrite_plans"].as_array().unwrap().is_empty());
+        assert!(
+            report["unresolved_overwrite_plans"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         let configs = report["configs"].as_array().unwrap();
         assert_eq!(configs.len(), 1, "unexpected configs: {configs:#?}");
         assert_eq!(configs[0]["path"], "demo.mixins.json");

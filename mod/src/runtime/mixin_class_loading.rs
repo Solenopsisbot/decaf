@@ -374,6 +374,7 @@ impl<H: Host> Runtime<'_, H> {
                     .map(|file| {
                         std::iter::once(file.super_name.clone())
                             .chain(file.interface_names())
+                            .filter(|parent| !parent.is_empty())
                             .find(|parent| {
                                 self.in_refused_mixin_package(parent)
                                     || self.class_load_failure(parent, 1) == LoadFailure::Fails
@@ -544,7 +545,10 @@ impl<H: Host> Runtime<'_, H> {
 
     /// Whether jar class `class`'s superclass chain includes `ancestor`.
     fn extends_jar_class(&self, class: &str, ancestor: &str) -> bool {
-        let mut current = self.class(class).map(|file| file.super_name.clone());
+        let mut current = self
+            .class(class)
+            .map(|file| file.super_name.clone())
+            .filter(|name| !name.is_empty());
         for _ in 0..MAX_SUPERCLASS_WALK {
             let Some(name) = current else {
                 return false;
@@ -552,7 +556,10 @@ impl<H: Host> Runtime<'_, H> {
             if name == ancestor {
                 return true;
             }
-            current = self.class(&name).map(|file| file.super_name.clone());
+            current = self
+                .class(&name)
+                .map(|file| file.super_name.clone())
+                .filter(|name| !name.is_empty());
         }
         false
     }
@@ -607,7 +614,10 @@ impl<H: Host> Runtime<'_, H> {
     /// An `InjectionPoint` subclass (superclass chain) or an `ITargetSelectorDynamic`
     /// implementation (any supertype), which Mixin lets a mixin package hold.
     fn is_mixin_library_subtype(&self, class: &str) -> bool {
-        let mut superclass = self.class(class).map(|file| file.super_name.clone());
+        let mut superclass = self
+            .class(class)
+            .map(|file| file.super_name.clone())
+            .filter(|name| !name.is_empty());
         for _ in 0..MAX_SUPERCLASS_WALK {
             let Some(name) = superclass else {
                 break;
@@ -615,7 +625,10 @@ impl<H: Host> Runtime<'_, H> {
             if name == INJECTION_POINT {
                 return true;
             }
-            superclass = self.class(&name).map(|file| file.super_name.clone());
+            superclass = self
+                .class(&name)
+                .map(|file| file.super_name.clone())
+                .filter(|name| !name.is_empty());
         }
         let mut pending = vec![class.to_owned()];
         let mut seen = BTreeSet::new();
@@ -627,7 +640,9 @@ impl<H: Host> Runtime<'_, H> {
                 continue;
             }
             if let Some(file) = self.class(&current) {
-                pending.push(file.super_name.clone());
+                if !file.super_name.is_empty() {
+                    pending.push(file.super_name.clone());
+                }
                 pending.extend(file.interface_names());
             }
         }
@@ -847,6 +862,204 @@ impl<H: Host> Runtime<'_, H> {
         }
         let internal = binary.replace('.', "/");
         self.count_unloadable_class_by_name(&internal)
+    }
+
+    /// Reflection materialises member descriptors through the same Knot
+    /// loader as an ordinary class reference.  HotSpot resolves a field's
+    /// type and a method or constructor's parameter, return, and declared
+    /// exception types while it creates the reflective object.  Keep that
+    /// load at the reflection boundary so a type in a Mixin package or a
+    /// failed required target is counted before a handle or array escapes.
+    #[inline(never)]
+    pub(crate) fn count_refused_reflective_member_load(
+        &mut self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        if r.owner != "java/lang/Class" {
+            return Ok(None);
+        }
+        let Some(class) = receiver
+            .and_then(crate::runtime::host_class::class_name)
+            .map(|class| class.replace('.', "/"))
+        else {
+            return Ok(None);
+        };
+        let unloadable = match (r.name.as_str(), r.descriptor.as_str()) {
+            ("getDeclaredFields" | "getFields", "()[Ljava/lang/reflect/Field;") => {
+                let fields = if r.name == "getDeclaredFields" {
+                    self.class(&class).map(|file| {
+                        file.fields
+                            .iter()
+                            .map(|field| field.descriptor.to_string())
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    self.public_field_list(&class).map(|fields| {
+                        fields
+                            .iter()
+                            .map(|(_, _, descriptor, _)| descriptor.clone())
+                            .collect::<Vec<_>>()
+                    })
+                };
+                fields.is_some_and(|fields| {
+                    fields
+                        .into_iter()
+                        .any(|descriptor| self.descriptor_load_fails(&descriptor))
+                })
+            }
+            ("getDeclaredField" | "getField", "(Ljava/lang/String;)Ljava/lang/reflect/Field;") => {
+                let Some(name) = args.first().and_then(|value| match value {
+                    Value::Ref(Some(name)) => Some(name.as_str()),
+                    _ => None,
+                }) else {
+                    return Ok(None);
+                };
+                match self.field_lookup(&class, name, r.name == "getDeclaredField") {
+                    crate::runtime::host_reflect::FieldLookup::Found(_, descriptor, _) => {
+                        self.descriptor_load_fails(&descriptor)
+                    }
+                    crate::runtime::host_reflect::FieldLookup::Absent
+                    | crate::runtime::host_reflect::FieldLookup::Unknown => false,
+                }
+            }
+            ("getDeclaredMethods" | "getMethods", "()[Ljava/lang/reflect/Method;") => {
+                let methods = if r.name == "getDeclaredMethods" {
+                    self.class(&class).map(|file| {
+                        file.methods
+                            .iter()
+                            .filter(|method| crate::runtime::host_reflect::is_member_method(method))
+                            .map(|method| {
+                                (
+                                    class.clone(),
+                                    method.name.to_string(),
+                                    method.descriptor.to_string(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    self.public_method_list(&class).map(|methods| {
+                        methods
+                            .iter()
+                            .map(|method| {
+                                (
+                                    method.class.clone(),
+                                    method.name.clone(),
+                                    method.descriptor.clone(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                };
+                methods.is_some_and(|methods| {
+                    methods.into_iter().any(|(declaring, name, descriptor)| {
+                        self.method_types_load_fail(&declaring, &name, &descriptor)
+                    })
+                })
+            }
+            ("getDeclaredMethod" | "getMethod", descriptor)
+                if descriptor.ends_with(")Ljava/lang/reflect/Method;") =>
+            {
+                let Some(name) = args.first().and_then(|value| match value {
+                    Value::Ref(Some(name)) => Some(name.as_str()),
+                    _ => None,
+                }) else {
+                    return Ok(None);
+                };
+                let parameters = self.parameter_types(args);
+                let Some(signature) = parameters
+                    .iter()
+                    .map(super::class_descriptor)
+                    .collect::<Option<String>>()
+                    .map(|signature| format!("({signature})"))
+                else {
+                    return Ok(None);
+                };
+                let found = if r.name == "getMethod" {
+                    self.method_lookup(&class, name, &signature)
+                } else {
+                    self.declared_method_lookup(&class, name, &signature)
+                };
+                match found {
+                    crate::runtime::host_reflect::MethodLookup::Found(declaring, descriptor) => {
+                        self.method_types_load_fail(&declaring, name, &descriptor)
+                    }
+                    crate::runtime::host_reflect::MethodLookup::Absent
+                    | crate::runtime::host_reflect::MethodLookup::Unknown => false,
+                }
+            }
+            (
+                "getDeclaredConstructors" | "getConstructors",
+                "()[Ljava/lang/reflect/Constructor;",
+            ) => {
+                let Some(file) = self.class(&class) else {
+                    return Ok(None);
+                };
+                let public_only = r.name == "getConstructors";
+                file.methods
+                    .iter()
+                    .filter(|method| {
+                        method.name == "<init>" && (!public_only || method.access & 1 != 0)
+                    })
+                    .any(|method| self.method_types_load_fail(&class, "<init>", &method.descriptor))
+            }
+            ("getDeclaredConstructor" | "getConstructor", descriptor)
+                if descriptor.ends_with(")Ljava/lang/reflect/Constructor;") =>
+            {
+                let parameters = args
+                    .first()
+                    .and_then(|value| self.array(value).ok())
+                    .map(std::borrow::Cow::into_owned)
+                    .unwrap_or_default();
+                let Some(file) = self.class(&class) else {
+                    return Ok(None);
+                };
+                let Some(signature) = parameters
+                    .iter()
+                    .map(super::class_descriptor)
+                    .collect::<Option<String>>()
+                    .map(|signature| format!("({signature})V"))
+                else {
+                    return Ok(None);
+                };
+                file.methods.iter().any(|method| {
+                    method.name == "<init>"
+                        && method.descriptor == signature
+                        && (r.name == "getDeclaredConstructor" || method.access & 1 != 0)
+                        && self.method_types_load_fail(&class, "<init>", &method.descriptor)
+                })
+            }
+            _ => false,
+        };
+        unloadable
+            .then(|| self.host.unknown_operand_call(r))
+            .transpose()
+    }
+
+    fn descriptor_load_fails(&self, descriptor: &str) -> bool {
+        descriptor_classes(descriptor)
+            .into_iter()
+            .any(|class| self.is_unloadable_by_name(&class))
+    }
+
+    fn method_types_load_fail(&self, class: &str, name: &str, descriptor: &str) -> bool {
+        if self.descriptor_load_fails(descriptor) {
+            return true;
+        }
+        self.class(class)
+            .and_then(|file| {
+                file.methods
+                    .iter()
+                    .find(|method| method.name == name && method.descriptor == descriptor)
+            })
+            .is_some_and(|method| {
+                method
+                    .exceptions
+                    .iter()
+                    .any(|class| self.is_unloadable_by_name(class))
+            })
     }
 
     /// A call on a game object whose class cannot exist: one of its declared types failed

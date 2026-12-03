@@ -13,6 +13,7 @@
 //! (#598).
 
 use super::*;
+use crate::hash_collections::TableKind;
 use crate::mod_count::ModVerdict;
 use crate::object_methods::Equality;
 
@@ -191,6 +192,19 @@ impl<H: Host> Runtime<'_, H> {
     /// Resolve a known enum constant's ordinal (either host-modelled or
     /// declared in a jar enum class).
     pub(crate) fn known_enum_ordinal(&mut self, value: &Value) -> Option<i32> {
+        if let Some(name) = crate::host_path::fml_path_name(value) {
+            return crate::enum_universes_263::fml_path_ordinal(name);
+        }
+        if let Value::Host(handle) = value
+            && let Some(values) = handle
+                .class()
+                .and_then(crate::host_jdk_constant::enum_values)
+        {
+            return values
+                .iter()
+                .position(|constant| constant == value)
+                .map(|index| index as i32);
+        }
         self.enum_ordinal_of(value).or_else(|| {
             expect_ref(value)
                 .cloned()
@@ -320,7 +334,13 @@ impl<H: Host> Runtime<'_, H> {
         }
         if !matches!(
             r.name.as_str(),
-            "put" | "compute" | "computeIfAbsent" | "computeIfPresent" | "merge" | "replaceAll"
+            "put"
+                | "putAll"
+                | "compute"
+                | "computeIfAbsent"
+                | "computeIfPresent"
+                | "merge"
+                | "replaceAll"
         ) {
             return Ok(None);
         }
@@ -335,6 +355,55 @@ impl<H: Host> Runtime<'_, H> {
         };
         if !is_map_owner(&class) {
             return Ok(None);
+        }
+        if class == "java/util/EnumMap" && r.name == "putAll" {
+            let Some(source) = args.first() else {
+                return self.count_and_taint_collection(r, map).map(Some);
+            };
+            if self.collection_uncertain(source)
+                || crate::jar_object::object_class(source)
+                    .is_some_and(|class| self.class(class).is_some())
+            {
+                return self.count_and_taint_collection(r, map).map(Some);
+            }
+            let Some(incoming) = self.host.mutable_collection_values(source) else {
+                return self.count_and_taint_collection(r, map).map(Some);
+            };
+            if incoming.len() % 2 != 0 {
+                return self.count_and_taint_collection(r, map).map(Some);
+            }
+            let mut entries = self.collection_elements(map)?;
+            for pair in incoming.as_chunks::<2>().0 {
+                if self.enum_map_knows_key(map, &pair[0])? != Some(true) {
+                    return self.count_and_taint_collection(r, map).map(Some);
+                }
+                if let Some(index) = entries
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .position(|entry| entry[0] == pair[0])
+                {
+                    entries[index * 2 + 1] = pair[1].clone();
+                } else {
+                    entries.extend_from_slice(pair);
+                }
+            }
+            if !self.sort_enum_map_entries(&mut entries) {
+                return self.count_and_taint_collection(r, map).map(Some);
+            }
+            self.host.replace_mutable_collection(map, entries);
+            return Ok(Some(Value::Void));
+        }
+        if class == "java/util/EnumMap"
+            && matches!(
+                r.name.as_str(),
+                "put" | "compute" | "computeIfAbsent" | "computeIfPresent" | "merge"
+            )
+            && let Some(key) = args.first()
+            && self.enum_map_knows_key(map, key)? == Some(false)
+            && (*key != Value::Ref(None) || self.host.unknown_call_count() != 0)
+        {
+            return self.count_and_taint_collection(r, map).map(Some);
         }
         // Keep `EnumMap` entries in enum ordinal order on `put`.
         if class == "java/util/EnumMap"
@@ -354,7 +423,9 @@ impl<H: Host> Runtime<'_, H> {
                 std::mem::replace(&mut entries[idx * 2 + 1], value.clone())
             } else {
                 entries.extend([key.clone(), value.clone()]);
-                self.sort_enum_map_entries(&mut entries);
+                if !self.sort_enum_map_entries(&mut entries) {
+                    return self.count_and_taint_collection(r, map).map(Some);
+                }
                 Value::Ref(None)
             };
             self.host.replace_mutable_collection(map, entries);
@@ -453,8 +524,8 @@ impl<H: Host> Runtime<'_, H> {
                     live[idx * 2 + 1] = val.clone();
                 } else {
                     live.extend([key.clone(), val.clone()]);
-                    if kind == OtherMapKind::EnumMap {
-                        self.sort_enum_map_entries(&mut live);
+                    if kind == OtherMapKind::EnumMap && !self.sort_enum_map_entries(&mut live) {
+                        return self.count_and_taint_collection(r, map).map(Some);
                     }
                 }
                 self.host.replace_mutable_collection(map, live);
@@ -544,8 +615,8 @@ impl<H: Host> Runtime<'_, H> {
             live[idx * 2 + 1] = new_val.clone();
         } else {
             live.extend([key.clone(), new_val.clone()]);
-            if kind == OtherMapKind::EnumMap {
-                self.sort_enum_map_entries(&mut live);
+            if kind == OtherMapKind::EnumMap && !self.sort_enum_map_entries(&mut live) {
+                return self.count_and_taint_collection(r, map).map(Some);
             }
         }
         self.host.replace_mutable_collection(map, live);
@@ -875,11 +946,31 @@ impl<H: Host> Runtime<'_, H> {
             }
         };
 
-        let snapshot: Vec<(Value, Value)> = self
-            .collection_elements(&map)?
-            .chunks(2)
-            .filter_map(|pair| Some((pair.first()?.clone(), pair.get(1)?.clone())))
-            .collect();
+        let entries = self.collection_elements(&map)?;
+        let snapshot: Vec<(Value, Value)> = if is_hash {
+            // `SetFromMap.removeIf` delegates to the backing map's key-set
+            // iterator. The host row may still reflect insertion order after
+            // a direct SetFromMap write, so derive the predicate order from
+            // the hash model that already lays out HashMap and LinkedHashMap.
+            let linked = class == "java/util/LinkedHashMap";
+            let table = self.take_table(source_marker, TableKind { map: true, linked });
+            let order = table.order();
+            self.host.store_hash_table(source_marker, table);
+            order
+                .into_iter()
+                .filter_map(|marker| {
+                    entries
+                        .chunks(2)
+                        .find(|pair| collection_item_marker(&pair[0]) == marker)
+                        .and_then(|pair| pair.get(1).cloned().map(|value| (pair[0].clone(), value)))
+                })
+                .collect()
+        } else {
+            entries
+                .chunks(2)
+                .filter_map(|pair| Some((pair.first()?.clone(), pair.get(1)?.clone())))
+                .collect()
+        };
         if snapshot.is_empty() {
             return Ok(Value::Int(0));
         }

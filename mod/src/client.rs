@@ -444,7 +444,7 @@ impl State {
     /// collector is seeded with the tab's current Sunrise parent/search stacks so `insertBefore`,
     /// `insertAfter`, and `prepend` see real vanilla and earlier-mod anchors; the interpreter owns
     /// Fabric's phase order, visibility and feature checks, and this adapter reconciles the
-    /// resulting lists back onto `event.edit`.
+    /// resulting lists back onto `event.output`.
     pub(crate) fn build_creative_tab(
         &mut self,
         host: &mut dyn mod_api::ClientHost,
@@ -455,7 +455,7 @@ impl State {
         }
         let tab = event.tab.to_owned();
         let permissions = event.permissions == mod_api::CreativeTabPermissions::Operator;
-        let Some(enabled_features) = runtime::creative_feature_mask(&event.features) else {
+        let Some(enabled_features) = runtime::creative_feature_mask(event.features) else {
             for loaded in &mut self.jars {
                 loaded
                     .host
@@ -465,9 +465,9 @@ impl State {
             return;
         };
         for loaded in &mut self.jars {
-            let (Ok(parent_entries), Ok(search_entries)) = (
-                event.edit.entries(host, mod_api::CreativeTabList::Parent),
-                event.edit.entries(host, mod_api::CreativeTabList::Search),
+            let (Some(parent_entries), Some(search_entries)) = (
+                creative_entries(&*event.output, mod_api::CreativeTabList::Parent),
+                creative_entries(&*event.output, mod_api::CreativeTabList::Search),
             ) else {
                 loaded.host.note_unknown_game_hook("creative tab entries");
                 loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
@@ -1433,7 +1433,7 @@ fn apply_creative_list(
     }
     for (idx, (_, orig)) in seeded.iter().enumerate() {
         if !kept_seed[idx]
-            && let Err(error) = event.edit.remove(host, orig, visibility)
+            && let Err(error) = event.output.remove(orig, visibility)
         {
             runtime_host.note_unknown_game_hook("creative tab edit");
             log::warn!(
@@ -1456,8 +1456,8 @@ fn apply_creative_list(
             None => mod_api::CreativeTabPlacement::First,
         };
         match event
-            .edit
-            .insert(host, placement.clone(), stack.clone(), visibility)
+            .output
+            .insert(placement.clone(), stack.clone(), visibility)
         {
             Ok(()) => prev = Some(stack),
             Err(mod_api::CreativeTabEditError::Duplicate(list)) => {
@@ -1466,7 +1466,7 @@ fn apply_creative_list(
                 // If that existing equivalent entry sits AFTER `prev`, move it here to preserve
                 // Fabric's first-occurrence order; if it sits BEFORE `prev`, keep the earlier
                 // occurrence in place.
-                if let Ok(current) = event.edit.entries(host, list) {
+                if let Some(current) = creative_entries(&*event.output, list) {
                     let prev_pos = prev.as_ref().and_then(|anchor| {
                         current
                             .iter()
@@ -1482,10 +1482,10 @@ fn apply_creative_list(
                     };
                     if sits_after_prev
                         && let Some(existing) = dup_pos.map(|d| current[d].clone())
-                        && event.edit.remove(host, &existing, visibility).is_ok()
+                        && event.output.remove(&existing, visibility).is_ok()
                         && event
-                            .edit
-                            .insert(host, placement, stack.clone(), visibility)
+                            .output
+                            .insert(placement, stack.clone(), visibility)
                             .is_ok()
                     {
                         prev = Some(stack);
@@ -1501,6 +1501,24 @@ fn apply_creative_list(
             }
         }
     }
+}
+
+/// One list of the tab's current contents as owned stacks (`CreativeTabOutput::entries` lends
+/// them one by one since sdk-814d486). `None` when an entry cannot be lent or has no owned form,
+/// so the caller counts the tab instead of building on a partial list.
+fn creative_entries(
+    output: &dyn mod_api::CreativeTabOutput,
+    list: mod_api::CreativeTabList,
+) -> Option<Vec<mod_api::ItemStack>> {
+    let mut stacks = Vec::new();
+    let mut complete = true;
+    output
+        .entries(list, &mut |entry| match entry.project() {
+            Some(stack) if complete => stacks.push(stack),
+            _ => complete = false,
+        })
+        .ok()?;
+    complete.then_some(stacks)
 }
 
 pub(crate) fn apply_creative_contents(

@@ -400,21 +400,22 @@ fn run(
     method: &str,
 ) -> (String, Vec<(String, usize)>) {
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = match fixture
-        .jar
-        .invoke_method_with_args(
-            class,
-            method,
-            "(Lnet/neoforged/fml/ModContainer;)Ljava/lang/String;",
-            None,
-            &[horizon_native_java::neoforge_mod_container(
-                CONTAINER, false,
-            )],
-            &mut host,
-        )
-        .unwrap_or_else(|error| panic!("{method} failed: {error}"))
-    {
-        Value::Ref(Some(text)) => text,
+    let text = match fixture.jar.invoke_method_with_args(
+        class,
+        method,
+        "(Lnet/neoforged/fml/ModContainer;)Ljava/lang/String;",
+        None,
+        &[horizon_native_java::neoforge_mod_container(
+            CONTAINER, false,
+        )],
+        &mut host,
+    ) {
+        Ok(Value::Ref(Some(text))) => text,
+        Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+            if class == "demo/Counted" =>
+        {
+            "refused".into()
+        }
         other => panic!("{method} did not return a string: {other:?}"),
     };
     (text, host.unknown_host_calls())
@@ -450,7 +451,7 @@ fn registrations_the_model_cannot_see_are_counted() {
     // trip and a `ModConfigEvent.Loading` post): the call, `get()` and
     // `isLoaded()` are counted and answer the neutral value.
     let (text, unknown) = run(&fixture, "demo/Counted", "startup");
-    assert_eq!(text, "null,false");
+    assert_eq!(text, "refused");
     let names: Vec<&str> = unknown.iter().map(|(name, _)| name.as_str()).collect();
     for counted in [
         two.as_str(),

@@ -9,6 +9,23 @@ use horizon_native_java::{MethodRef, StdHost, Value};
 use javac_fixture::Fixture;
 use std::sync::Arc;
 
+/// `Probe` and its oracle-only `unknown.Source`. Only `demo/` ships in the jar.
+fn probe_fixture(name: &str) -> Fixture {
+    Fixture::build(
+        name,
+        &[
+            (
+                "demo/Probe.java",
+                include_str!("fixtures/hotspot_routes/Probe.java"),
+            ),
+            (
+                "unknown/Source.java",
+                include_str!("fixtures/hotspot_routes/Source.java"),
+            ),
+        ],
+    )
+}
+
 #[test]
 fn level_reads_the_clock_supplied_for_each_firing() {
     let mut routes = Routes::default();
@@ -80,13 +97,7 @@ fn unrelated_tables_and_oversize_descriptors_refuse_at_the_boundary() {
 
 #[test]
 fn prepared_members_resolve_inherited_fields_and_virtual_overrides() {
-    let fixture = Fixture::build(
-        "hotspot_routes",
-        &[(
-            "demo/Probe.java",
-            include_str!("fixtures/hotspot_routes/Probe.java"),
-        )],
-    );
+    let fixture = probe_fixture("hotspot_routes");
     let mut routes = Routes::default();
     let mut bind = |access, name: &str, descriptor: &str| {
         routes
@@ -249,4 +260,92 @@ fn retained_builder_survives_ticks_and_reaped_builder_is_refused_after_collectio
         }
     }
     assert_eq!(session.finish().unwrap().retained_count(), 0);
+}
+
+/// #705 through the public API only. Jar code stores the result of a counted
+/// call (`unknown.Source.value()`, oracle-only) in its own array. The bridge can
+/// read that element and pass it back. Every route refuses it: as a receiver
+/// (field read, virtual call), as an argument jar code dereferences, and as a
+/// route's own result. Only the two `Source.value()` calls count. JDK 25 runs the
+/// real `Source` and prints the array length on line 4, which Decaf answers.
+#[test]
+fn counted_placeholders_reach_routes_only_to_be_refused() {
+    use horizon_native_java::NativeError;
+    use horizon_native_java::hotspot_api::{Failure, classify};
+    let fixture = probe_fixture("hotspot_routes_unknown");
+    let mut routes = Routes::default();
+    let mut bind = |access, owner: &str, name: &str, descriptor: &str| {
+        routes
+            .bind(
+                access,
+                MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            )
+            .unwrap()
+    };
+    let stash = bind(
+        Access::Static,
+        "demo/Probe",
+        "stash",
+        "()[Ljava/lang/Object;",
+    );
+    let fetch = bind(
+        Access::Static,
+        "demo/Probe",
+        "fetch",
+        "()Ljava/lang/Object;",
+    );
+    let describe = bind(
+        Access::Virtual,
+        "demo/Parent",
+        "describe",
+        "()Ljava/lang/String;",
+    );
+    let label = bind(
+        Access::GetField,
+        "demo/Probe",
+        "label",
+        "Ljava/lang/String;",
+    );
+    let inspect = bind(
+        Access::Static,
+        "demo/Probe",
+        "inspect",
+        "(Ldemo/Parent;)Ljava/lang/String;",
+    );
+    let expected: Vec<_> = include_str!("fixtures/hotspot_routes/java25.txt")
+        .lines()
+        .collect();
+    let refused = |result: Result<Value, NativeError>| match result {
+        Err(error) => match classify(error) {
+            Failure::Refuse(NativeError::UnknownValueUsed { call }) => {
+                call.owner == "unknown/Source" && call.name == "value"
+            }
+            _ => false,
+        },
+        Ok(_) => false,
+    };
+    let mut host = StdHost::new();
+    with_host_context(&fixture.jar, &mut host, &routes, |ctx| {
+        let array = ctx.call(stash, None, &[])?;
+        let elements = ctx.array_elements(&array).unwrap().into_owned();
+        assert_eq!(elements.len().to_string(), expected[3]);
+        assert_eq!(ctx.host().unknown_host_call_count(), 1);
+        let unknown = &elements[0];
+        assert!(refused(ctx.call(describe, Some(unknown), &[])));
+        assert!(refused(ctx.call(label, Some(unknown), &[])));
+        assert!(refused(ctx.call(
+            inspect,
+            None,
+            std::slice::from_ref(unknown)
+        )));
+        assert_eq!(ctx.host().unknown_host_call_count(), 1);
+        assert!(refused(ctx.call(fetch, None, &[])));
+        Ok(Value::Void)
+    })
+    .unwrap();
+    assert_eq!(host.unknown_host_call_count(), 2);
 }

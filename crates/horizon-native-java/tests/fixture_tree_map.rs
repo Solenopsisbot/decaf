@@ -575,7 +575,20 @@ fn navigable_views_are_counted() {
     )];
     for (method, expected) in cases {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        fixture.text_on(&mut host, method);
+        let error = fixture
+            .jar
+            .invoke_method(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            horizon_native_java::NativeError::UnknownValueUsed { .. }
+        ));
         let counted = host.unknown_host_calls();
         for (call, count) in *expected {
             assert!(

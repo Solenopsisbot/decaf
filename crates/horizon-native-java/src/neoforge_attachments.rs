@@ -147,6 +147,17 @@ pub enum StoreWriteKind {
     Set,
 }
 
+/// One bridged type as the game declares it ([`StdHost::attachment_store_types`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentStoreType {
+    /// The registered id (`ns:path`).
+    pub id: String,
+    /// `serialize(...)` was called: values have a saved form.
+    pub serializable: bool,
+    /// `copyOnDeath()` was called.
+    pub copy_on_death: bool,
+}
+
 /// What the bridge did, for the jar's report row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttachmentStats {
@@ -438,6 +449,21 @@ impl StdHost {
         self.neoforge_attachments
             .bridged()
             .map(|(_, id, _)| id.clone())
+            .collect()
+    }
+
+    /// The types [`Self::attachment_store_ids`] lists, with what the game must know to declare
+    /// each one: whether NeoForge saves it (`AttachmentType.Builder.serialize`) and copies it
+    /// on death (`copyOnDeath`). The mod declares one game attachment type per id from these
+    /// before any batch runs.
+    pub fn attachment_store_types(&self) -> Vec<AttachmentStoreType> {
+        self.neoforge_attachments
+            .bridged()
+            .map(|(_, id, spec)| AttachmentStoreType {
+                id: id.clone(),
+                serializable: spec.serializable(),
+                copy_on_death: spec.copy_on_death,
+            })
             .collect()
     }
 
@@ -1379,6 +1405,11 @@ impl NativeJar {
     ) -> Result<R, NativeError> {
         let (static_fields, initialized_classes) = host.persistent_class_state_shared();
         let mut callback_infos = crate::CallbackInfos::new();
+        let unknown_value_markers = {
+            let previous = host.emit_unknown_value_markers;
+            host.emit_unknown_value_markers = true;
+            previous
+        };
         let mut runtime = Runtime {
             classes: &self.classes,
             mixin_index: crate::interface_mixins::RuntimeMixinState::from_jar(self, host),
@@ -1436,6 +1467,7 @@ impl NativeJar {
             check_shape_probes: false,
             heap_flags: 0,
             budget,
+            unknown_value_markers: Some(unknown_value_markers),
         };
         let resident = runtime.adopt_resident_heap();
         let result = body(&mut runtime);

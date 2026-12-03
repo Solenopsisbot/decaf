@@ -628,14 +628,16 @@ def self_test():
         cli = ROOT / "target/fast/horizon-native-java"
         if cli.is_file():
             # Golden stdout from the legacy release CLI. This refused entrypoint
-            # acquired three extra fields before the census became opt-in.
+            # acquired three extra fields before the census became opt-in. H5b
+            # (9c6ecb628) deliberately added `registrations` to the error report,
+            # as the success report already had it; re-pinned in the main merge.
             jar = Path(tmp) / "mod.jar"
             with zipfile.ZipFile(jar, "w") as archive:
                 archive.writestr("fabric.mod.json", json.dumps(
                     {"id": "demo", "version": "1", "entrypoints": {"main": ["demo.Missing"]}}))
             env = parity_env("decaf", tmp)
             old = subprocess.run([cli, "--json", jar, "main"], env=env, capture_output=True)
-            expected = (br'{"status":"error","stage":"execute","error":"main demo.Missing: MissingMethod(\"class demo.Missing\")",'
+            expected = (br'{"status":"error","stage":"execute","registrations":[],"error":"main demo.Missing: MissingMethod(\"class demo.Missing\")",'
                         b'"unknown_host_call_count":0,"unknown_host_calls":[],"parked_threads":[]}\n')
             assert (old.returncode, old.stdout, old.stderr) == (1, expected, b"")
             opt_in = subprocess.check_output([cli, "--parity-facts", jar, "main"], env=env)

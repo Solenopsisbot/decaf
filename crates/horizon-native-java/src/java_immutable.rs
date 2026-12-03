@@ -470,6 +470,7 @@ pub(crate) fn supertypes(class: &str) -> &'static [&'static str] {
         crate::array_views::WINDOW_CLASS => SUB_LIST,
         "java/util/ImmutableCollections$ListN"
         | "java/util/ImmutableCollections$List12"
+        | "java/util/ImmutableCollections$SubList"
         | "java/util/Collections$UnmodifiableRandomAccessList"
         | "java/util/Collections$EmptyList"
         | "java/util/Collections$SingletonList" => LIST,

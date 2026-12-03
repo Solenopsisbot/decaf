@@ -885,7 +885,7 @@ fn heap_entries(heap: &JavaHeap, host: &StdHost) -> usize {
 }
 
 /// The tables [`heap_entries`] counts, by name.
-fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 19] {
+fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 22] {
     [
         ("fields", heap.fields.len()),
         ("arrays", heap.arrays.len()),
@@ -896,6 +896,9 @@ fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize);
         ("set_from_map_views", host.set_from_map_views.len()),
         ("random_sources", host.random_sources.len()),
         ("iterators", host.iterators.len()),
+        ("throwable_messages", host.throwable_messages.len()),
+        ("throwable_causes", host.throwable_causes.len()),
+        ("throwable_suppressed", host.throwable_suppressed.len()),
         ("component_states", host.component_states.len()),
         ("ranged_attributes", host.ranged_attributes.len()),
         ("voxel_shapes", host.voxel_shapes.len()),
@@ -3370,6 +3373,8 @@ mod tests {
             "level_sound",
         ];
         const HOLDS_NO_OBJECT: &[&str] = &[
+            // The collection-store generation already covered by saturation.
+            "saturated_generation",
             // A dimension name and a lend id (`level_random.rs`).
             "level_random_lend",
             // Stream names (`level_random.rs`).
@@ -3438,6 +3443,9 @@ mod tests {
             "unknown_host_calls",
             "nondeterministic",
             "strict_unknown_host_calls",
+            "emit_unknown_value_markers",
+            "last_unknown_reference_call",
+            "has_unknown_values",
             "next_lazy_optional",
             "next_fabric_event",
             "next_iterator",
@@ -3838,7 +3846,7 @@ mod tests {
             .insert(field("demo/Holder#1", "saved"), probe.clone());
         heap.arrays.insert(
             "[Ljava/lang/Object;#2".into(),
-            crate::array_data::ArrayData::Ref(vec![probe.clone()]),
+            crate::array_data::ArrayData::from(vec![probe.clone()]),
         );
         host.mutable_collections
             .insert("java/util/ArrayList#neutral3".into(), vec![probe]);

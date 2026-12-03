@@ -22,6 +22,17 @@ pub enum Access {
 }
 
 impl Access {
+    /// The invoke opcode the instruction path passes to its taint and counting
+    /// helpers. Only the invoke kinds can have a direct model.
+    fn invoke_opcode(self) -> u8 {
+        match self {
+            Self::Virtual => 0xb6,
+            Self::Special | Self::Constructor => 0xb7,
+            Self::Interface => 0xb9,
+            _ => 0xb8,
+        }
+    }
+
     fn site(self) -> jdk_call::Site {
         use jdk_call::Site;
         match self {
@@ -165,6 +176,12 @@ enum DirectModel {
 }
 
 impl DirectModel {
+    /// Whether the model can count. `Shapes.or` counts a shape it holds no
+    /// geometry for; the others only allocate, read a spec or build a codec.
+    fn may_count(self) -> bool {
+        matches!(self, Self::ShapeUnion)
+    }
+
     fn resolve(access: Access, m: &MethodRef) -> Option<Self> {
         match (
             access,
@@ -204,6 +221,35 @@ impl DirectModel {
             }
             _ => None,
         }
+    }
+}
+
+/// How a bridge reports a failed [`HostContext::call`] to Java.
+#[derive(Debug)]
+pub enum Failure {
+    /// A Java exception the model threw. The mod may catch it, exactly as it
+    /// could catch the one the real game throws.
+    Throw {
+        class: String,
+        message: Option<String>,
+    },
+    /// Decaf can't give the Java answer. The bridge raises `decaf.rt.Refused`,
+    /// which the mod must not observe as a modelled result. The error says why.
+    Refuse(NativeError),
+}
+
+/// Split a call's error into a Java exception and a refusal. Only
+/// [`NativeError::UncaughtException`] is a Java answer.
+///
+/// [`NativeError::UnknownValueUsed`] (#705) is always a refusal: a model read
+/// through, or the call returned, the placeholder of a counted call, so no Java
+/// answer exists. Throwing a Java exception for it instead would hand the mod a
+/// `catch` path the real game never takes.
+pub fn classify(error: NativeError) -> Failure {
+    match error {
+        NativeError::UncaughtException { class, message, .. } => Failure::Throw { class, message },
+        refused @ NativeError::UnknownValueUsed { .. } => Failure::Refuse(refused),
+        other => Failure::Refuse(other),
     }
 }
 
@@ -395,6 +441,12 @@ impl HostContext<'_, '_> {
         {
             return Err(NativeError::Metadata(format!("invalid operands for {m:?}")));
         }
+        // #705: every instruction that uses a receiver (`invoke*` including a
+        // constructor's `invokespecial`, `getfield`, `putfield`) refuses a counted
+        // placeholder before it dispatches. Do the same before either path runs.
+        if let Some(value) = receiver {
+            refuse_unknown_value(value)?;
+        }
         self.runtime.refuse_exhausted_allocations(&m.owner)?;
         // A released JNI handle may outlive the fields it named. Refuse before
         // a fluent model can recreate fields on an allocation the GC freed.
@@ -407,6 +459,10 @@ impl HostContext<'_, '_> {
         }
         let result = self.dispatch(route, receiver, args)?;
         self.runtime.refuse_exhausted_allocations(&m.owner)?;
+        // #705: a counted reference result is a placeholder that refuses every use.
+        // The bridge must not hand it to Java as a real object, so refuse it here.
+        // The call is already counted; the error names it.
+        refuse_unknown_value(&result)?;
         Ok(result)
     }
 
@@ -422,45 +478,115 @@ impl HostContext<'_, '_> {
         // initializers. The two operations that read through references apply
         // the same receiver/array-element uncertainty check as the instruction.
         // The factories neither inspect a collection nor invoke their callback.
+        //
+        // A direct model answers through the same post-dispatch steps the
+        // instruction takes (`finish_invoke_dispatch`, `taint_thrown_call`), so a
+        // model that counts (an unmodelled shape in `Shapes.or`) taints what the
+        // counted call could reach (#718) and marks its result (#705) exactly as
+        // the general route would. Every pattern below requires concrete model
+        // operands, so an unknown-value argument always takes the general route,
+        // which refuses it.
         if let Some(fast) = route.fast
             && rt.classes.is_empty()
             && rt.linked.is_empty()
         {
-            let answer = match (fast, receiver, args) {
-                (DirectModel::ContentBuilder, None, []) => {
-                    rt.content_builder_call(m, None, args)?
+            let op = route.access.invoke_opcode();
+            let unknown_before = rt.host.counted_unknown_calls();
+            // The per-method baseline builds a key, so only a model that can
+            // count pays for it.
+            let method_before = fast
+                .may_count()
+                .then(|| rt.counted_boundary_calls(m, op, receiver));
+            let answer = Self::direct(rt, fast, m, receiver, args);
+            let method_counted = |rt: &Runtime<'_, StdHost>| {
+                if rt.host.counted_unknown_calls() == unknown_before {
+                    return false;
                 }
-                (DirectModel::StringCodec, None, [Value::Int(_)]) => {
-                    stream_codec::static_call(m, args)
-                }
-                (DirectModel::EnumCodec, None, [Value::Host(h)])
-                    if h.kind() == HostKind::Callback =>
-                {
-                    rt.invoke_game_codec_factory(m)
-                }
-                (DirectModel::LoadedSpec, Some(v), [])
-                    if jar_object::object_class(v) == Some(m.owner.as_str())
-                        && rt.uncertain_identity_root(v, m).is_none() =>
-                {
-                    jar_object::object_key(v).and_then(|key| rt.mcs_loaded_answer(key))
-                }
-                (DirectModel::ShapeUnion, None, [Value::Host(shape), rest])
-                    if shape.kind() == HostKind::VoxelShape
-                        && rt.owned_array(rest).is_some_and(|values| {
-                            values.iter().all(|v| {
-                                matches!(v, Value::Host(h) if h.kind() == HostKind::VoxelShape)
-                                    && rt.uncertain_identity_root(v, m).is_none()
-                            })
-                        }) =>
-                {
-                    rt.shape_union(m, args)?
-                }
-                _ => None,
+                debug_assert!(method_before.is_some(), "{m:?} counted");
+                // A model that was not expected to count taints as the method's own count.
+                method_before
+                    .is_none_or(|before| rt.counted_boundary_calls(m, op, receiver) > before)
             };
-            if let Some(value) = answer {
-                return Ok(value);
+            match answer {
+                // Nothing counted: of the instruction's post-dispatch steps only the
+                // static-graph cache drop applies. No direct model returns an
+                // `Optional` or a log4j level array (`resolve` fixes the descriptors),
+                // and only a counted answer is marked or taints.
+                Ok(Some(value)) if rt.host.counted_unknown_calls() == unknown_before => {
+                    debug_assert!(empty_optional_for(&m.descriptor).is_none());
+                    rt.invalidate_static_graph_after_known_call(unknown_before, args);
+                    return Ok(value);
+                }
+                Ok(Some(value)) => {
+                    let counted = method_counted(rt);
+                    return rt.finish_invoke_dispatch(
+                        m,
+                        false,
+                        receiver,
+                        args,
+                        unknown_before,
+                        counted,
+                        // These owners are not collections: the instruction takes
+                        // no `modCount` token and no synchronized sub-list tag.
+                        None,
+                        0,
+                        value,
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let counted = method_counted(rt);
+                    rt.taint_thrown_call(m, false, counted, receiver, args, unknown_before);
+                    return Err(error);
+                }
             }
         }
+        Self::general(rt, route, receiver, args)
+    }
+
+    /// The model a [`DirectModel`] selects, or `None` to take the general route.
+    fn direct(
+        rt: &mut Runtime<'_, StdHost>,
+        fast: DirectModel,
+        m: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        Ok(match (fast, receiver, args) {
+            (DirectModel::ContentBuilder, None, []) => rt.content_builder_call(m, None, args)?,
+            (DirectModel::StringCodec, None, [Value::Int(_)]) => stream_codec::static_call(m, args),
+            (DirectModel::EnumCodec, None, [Value::Host(h)]) if h.kind() == HostKind::Callback => {
+                rt.invoke_game_codec_factory(m)
+            }
+            (DirectModel::LoadedSpec, Some(v), [])
+                if jar_object::object_class(v) == Some(m.owner.as_str())
+                    && rt.uncertain_identity_root(v, m).is_none() =>
+            {
+                jar_object::object_key(v).and_then(|key| rt.mcs_loaded_answer(key))
+            }
+            (DirectModel::ShapeUnion, None, [Value::Host(shape), rest])
+                if shape.kind() == HostKind::VoxelShape
+                    && rt.owned_array(rest).is_some_and(|values| {
+                        values.iter().all(|v| {
+                            matches!(v, Value::Host(h) if h.kind() == HostKind::VoxelShape)
+                                && rt.uncertain_identity_root(v, m).is_none()
+                        })
+                    }) =>
+            {
+                rt.shape_union(m, args)?
+            }
+            _ => None,
+        })
+    }
+
+    /// The interpreter's own instruction, run from the route's prepared call site.
+    fn general(
+        rt: &mut Runtime<'_, StdHost>,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let m = &route.method;
         let file = &route.site;
         let allocated;
         let receiver = if route.access == Access::Constructor && receiver.is_none() {
@@ -684,6 +810,12 @@ mod tests {
         assert_eq!(host.unknown_host_call_count(), 0);
     }
 
+    /// Re-measured for #705. Before it, the interpreter answered a missing
+    /// array-returning method with the counted neutral `[I` placeholder and the
+    /// route returned that value. On `main` the same interpreter call answers an
+    /// `UnknownValue` (still counted once), and the route refuses it rather than
+    /// hand the placeholder to Java. A primitive result keeps the counted
+    /// neutral answer on both paths.
     #[test]
     fn unknown_results_and_strict_error_use_the_hosts_policy() {
         let jar = NativeJar::default();
@@ -693,27 +825,183 @@ mod tests {
             name: "lookup".into(),
             descriptor: "()[I".into(),
         };
+        let scalar = MethodRef {
+            descriptor: "()I".into(),
+            ..missing.clone()
+        };
         let call = routes.bind(Access::Static, missing.clone()).unwrap();
+        let scalar_call = routes.bind(Access::Static, scalar.clone()).unwrap();
         let mut host = StdHost::new();
         let mut control = StdHost::new();
-        let expected = jar
-            .invoke_static_site_with_args(
-                &missing.owner,
-                &missing.name,
-                &missing.descriptor,
-                &[],
-                &mut control,
-            )
-            .unwrap();
-        let result =
-            with_host_context(&jar, &mut host, &routes, |ctx| ctx.call(call, None, &[])).unwrap();
-        assert_eq!(result, expected);
+        let invoke = |r: &MethodRef, host: &mut StdHost| {
+            jar.invoke_static_site_with_args(&r.owner, &r.name, &r.descriptor, &[], host)
+        };
+        let expected = invoke(&missing, &mut control).unwrap();
+        assert_eq!(unknown_value_call(&expected).as_ref(), Some(&missing));
+        let expected_scalar = invoke(&scalar, &mut control).unwrap();
+        let result = with_host_context(&jar, &mut host, &routes, |ctx| {
+            let refused = ctx.call(call, None, &[]);
+            assert!(
+                matches!(&refused, Err(NativeError::UnknownValueUsed { call }) if *call == missing),
+                "{refused:?}"
+            );
+            assert!(matches!(
+                classify(refused.unwrap_err()),
+                Failure::Refuse(NativeError::UnknownValueUsed { .. })
+            ));
+            ctx.call(scalar_call, None, &[])
+        })
+        .unwrap();
+        assert_eq!(result, expected_scalar);
+        assert_eq!(result, Value::Int(0));
         assert_eq!(host.unknown_host_calls(), control.unknown_host_calls());
-        assert_eq!(host.unknown_host_call_count(), 1);
+        assert_eq!(host.unknown_host_call_count(), 2);
         host.set_strict_unknown_host_calls(true);
         assert!(
             matches!(with_host_context(&jar, &mut host, &routes, |ctx| ctx.call(call, None, &[])), Err(NativeError::UnknownHostCall(r)) if r == missing)
         );
-        assert_eq!(host.unknown_host_call_count(), 2);
+        assert_eq!(host.unknown_host_call_count(), 3);
+    }
+
+    /// #705: every use of a counted placeholder is refused. A route's receiver is
+    /// refused before either path runs, as `invoke*`/`getfield` refuse it, with
+    /// nothing further counted and the error naming the producing call. An
+    /// argument reaches a host model only on the general route, which decides.
+    #[test]
+    fn unknown_value_operands_are_refused_on_direct_and_general_routes() {
+        let spec = "net/neoforged/neoforge/common/ModConfigSpec";
+        let shape = format!("L{};", voxel_shape::VOXEL_SHAPE);
+        let mut routes = Routes::default();
+        let fast = bind(&mut routes, Access::Virtual, spec, "isLoaded", "()Z");
+        let general = bind(&mut routes, Access::Virtual, spec, "isLoaded", "()Z");
+        routes.entries[general.index as usize].fast = None;
+        let field = bind(&mut routes, Access::GetField, spec, "loaded", "Z");
+        let init = bind(&mut routes, Access::Constructor, spec, "<init>", "()V");
+        let or_fast = bind(
+            &mut routes,
+            Access::Static,
+            voxel_shape::SHAPES,
+            "or",
+            voxel_shape::OR_ARRAY_DESC,
+        );
+        let or_general = bind(
+            &mut routes,
+            Access::Static,
+            voxel_shape::SHAPES,
+            "or",
+            voxel_shape::OR_ARRAY_DESC,
+        );
+        routes.entries[or_general.index as usize].fast = None;
+        let source = MethodRef {
+            owner: "example/Source".into(),
+            name: "spec".into(),
+            descriptor: format!("()L{spec};"),
+        };
+        let mut host = StdHost::new();
+        with_host_context(&NativeJar::default(), &mut host, &routes, |ctx| {
+            let unknown = ctx.runtime.host.unknown_host_call(&source)?;
+            assert_eq!(unknown_value_call(&unknown).as_ref(), Some(&source));
+            let counted = ctx.host().unknown_host_call_count();
+            let refused = |result: Result<Value, NativeError>| {
+                matches!(result, Err(NativeError::UnknownValueUsed { ref call }) if *call == source)
+            };
+            for route in [fast, general, field, init] {
+                assert!(refused(ctx.call(route, Some(&unknown), &[])), "{route:?}");
+            }
+            assert_eq!(ctx.host().unknown_host_call_count(), counted);
+            // `Shapes.or` with an unknown shape (first, or inside the array). The
+            // interpreter's own helper holds no geometry for it, so it counts
+            // `Shapes.or` and answers that call's unknown value instead of refusing
+            // the operand. Either way nothing is answered. The direct route must do
+            // exactly what the general route does: one count each, result refused.
+            let or_call = MethodRef {
+                owner: voxel_shape::SHAPES.into(),
+                name: "or".into(),
+                descriptor: voxel_shape::OR_ARRAY_DESC.into(),
+            };
+            let first = ctx.array(&format!("[{shape}"), vec![voxel_shape::block_shape()])?;
+            let inner = ctx.array(&format!("[{shape}"), vec![unknown.clone()])?;
+            for operands in [
+                [unknown.clone(), first],
+                [voxel_shape::block_shape(), inner],
+            ] {
+                for route in [or_fast, or_general] {
+                    let before = ctx.host().unknown_host_call_count();
+                    let result = ctx.call(route, None, &operands);
+                    assert!(
+                        matches!(&result, Err(NativeError::UnknownValueUsed { call }) if *call == or_call),
+                        "{route:?}: {result:?}"
+                    );
+                    assert_eq!(ctx.host().unknown_host_call_count(), before + 1);
+                }
+            }
+            assert_eq!(ctx.host().unknown_host_call_count(), counted + 4);
+            Ok(Value::Void)
+        })
+        .unwrap();
+    }
+
+    /// #718: a direct model that counts must taint what the counted call could
+    /// reach, exactly as the instruction does. `Shapes.or` over a shape with no
+    /// geometry counts, so a list held in a static becomes uncertain on both
+    /// routes, and both refuse the counted result (#705).
+    #[test]
+    fn counted_direct_model_taints_what_the_general_route_taints() {
+        let shape = format!("L{};", voxel_shape::VOXEL_SHAPE);
+        let or = MethodRef {
+            owner: voxel_shape::SHAPES.into(),
+            name: "or".into(),
+            descriptor: voxel_shape::OR_ARRAY_DESC.into(),
+        };
+        let observe = |direct: bool| {
+            let mut routes = Routes::default();
+            let new_list = bind(
+                &mut routes,
+                Access::Constructor,
+                "java/util/ArrayList",
+                "<init>",
+                "()V",
+            );
+            let union = routes.bind(Access::Static, or.clone()).unwrap();
+            if !direct {
+                routes.entries[union.index as usize].fast = None;
+            }
+            let mut host = StdHost::new();
+            let mut observed = None;
+            with_host_context(&NativeJar::default(), &mut host, &routes, |ctx| {
+                let list = ctx.call(new_list, None, &[])?;
+                let key = Runtime::<StdHost>::static_field_key(&MethodRef {
+                    owner: "example/Holder".into(),
+                    name: "list".into(),
+                    descriptor: "Ljava/util/List;".into(),
+                });
+                Arc::make_mut(&mut ctx.runtime.static_fields).insert(key, list.clone());
+                assert!(!ctx.runtime.collection_uncertain(&list));
+                let unmodelled = Value::Host(HostRef::new(HostKind::VoxelShape, "unmodelled"));
+                let rest = ctx.array(&format!("[{shape}"), vec![voxel_shape::block_shape()])?;
+                let frame = ctx.runtime.next_frame_id;
+                let result = ctx.call(union, None, &[unmodelled, rest]);
+                assert!(
+                    matches!(&result, Err(NativeError::UnknownValueUsed { call }) if *call == or),
+                    "{result:?}"
+                );
+                // The direct route still answers without running a frame.
+                assert_eq!(ctx.runtime.next_frame_id == frame, direct);
+                observed = Some((
+                    ctx.runtime.collection_uncertain(&list),
+                    ctx.host().unknown_host_calls(),
+                ));
+                Ok(Value::Void)
+            })
+            .unwrap();
+            observed.unwrap()
+        };
+        let general = observe(false);
+        assert!(general.0, "the instruction taints the static list");
+        assert_eq!(
+            general.1,
+            [(format!("{}#{}{}", or.owner, or.name, or.descriptor), 1)]
+        );
+        assert_eq!(observe(true), general);
     }
 }

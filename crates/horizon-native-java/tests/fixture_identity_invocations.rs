@@ -177,20 +177,29 @@ fn adversarial_identity_review() {
     ];
     for (method, expected) in cases {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        let value = fixture
-            .jar
-            .invoke_method_with_args(
-                "demo/Probe",
-                method,
-                "()Ljava/lang/String;",
-                None,
-                &[],
-                &mut host,
-            )
-            .unwrap();
+        let value = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
         let actual = match value {
-            Value::Ref(Some(s)) => s,
-            Value::Ref(None) if must_count.contains(&method) => "null".to_owned(),
+            Ok(Value::Ref(Some(s))) => s,
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+                if !exact.contains(&method) =>
+            {
+                assert!(host.unknown_host_call_count() > 0, "{method}");
+                continue;
+            }
+            Ok(Value::Host(ref handle))
+                if !exact.contains(&method)
+                    && handle.kind() == horizon_native_java::HostKind::UnknownValue =>
+            {
+                assert!(host.unknown_host_call_count() > 0, "{method}");
+                continue;
+            }
             other => panic!("{method}: {other:?}"),
         };
         let counted = host.unknown_host_call_count();
@@ -772,7 +781,7 @@ public abstract class IdentityMixin {
     // `@ModifyArg` swaps `m.get(a)` to `m.get(b)` (JDK 25: `2`): must drop static provenance
     // and count `IdentityHashMap#get` rather than answering `1` from pre-modifier `a`.
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let report = fixture
+    let error = fixture
         .jar
         .execute_discovered_mixins(
             &MethodRef {
@@ -784,10 +793,13 @@ public abstract class IdentityMixin {
             &[],
             &mut host,
         )
-        .unwrap();
+        .unwrap_err();
     assert!(
-        !report.callback_results.is_empty(),
-        "expected @ModifyArg to run: {report:?}"
+        matches!(
+            error,
+            horizon_native_java::NativeError::UnknownValueUsed { .. }
+        ),
+        "{error:?}"
     );
     let calls = host.unknown_host_calls();
     assert!(
@@ -799,7 +811,7 @@ public abstract class IdentityMixin {
     // `@ModifyVariable(LOAD)` swaps `aload_3` (`k = a`) to `b` (JDK 25: `2`): must drop static
     // provenance and count `IdentityHashMap#get`.
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let report = fixture
+    let error = fixture
         .jar
         .execute_discovered_mixins(
             &MethodRef {
@@ -811,10 +823,13 @@ public abstract class IdentityMixin {
             &[],
             &mut host,
         )
-        .unwrap();
+        .unwrap_err();
     assert!(
-        !report.callback_results.is_empty(),
-        "expected @ModifyVariable(LOAD) to run: {report:?}"
+        matches!(
+            error,
+            horizon_native_java::NativeError::UnknownValueUsed { .. }
+        ),
+        "{error:?}"
     );
     let calls = host.unknown_host_calls();
     assert!(

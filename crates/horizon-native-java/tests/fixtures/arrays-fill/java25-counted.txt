@@ -1,0 +1,2 @@
+object-nonstr=true
+char-surrogate=true

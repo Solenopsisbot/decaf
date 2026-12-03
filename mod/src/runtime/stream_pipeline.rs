@@ -2298,8 +2298,7 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         self.check_array_store(array, &value)?;
         let key = crate::runtime::host_array::array_key(array).ok_or_else(npe)?;
         let stored = self
-            .arrays
-            .get_mut(key)
+            .array_data_mut(key)
             .is_some_and(|data| data.store(index, value));
         if !stored {
             return Err(illegal_state(Some(

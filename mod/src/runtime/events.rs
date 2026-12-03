@@ -2538,6 +2538,9 @@ pub(crate) fn resolve_method(
                 descriptor: descriptor.into(),
             });
         }
+        if file.super_name.is_empty() {
+            return None;
+        }
         current = file.super_name.clone();
     }
     None
@@ -2892,8 +2895,8 @@ fn subscribe_methods(
         };
         let target = MethodRef {
             owner: class.to_owned(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         };
         out.listeners.push(GameListener {
             event,

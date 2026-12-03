@@ -11,7 +11,7 @@ mod javac_fixture;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use horizon_native_java::{ExecutionBudget, NativeJar, StdHost, Value, content};
+use horizon_native_java::{ExecutionBudget, NativeError, NativeJar, StdHost, Value, content};
 use serde_json::json;
 
 /// Minimal Minecraft 26.3 stubs compiled onto the classpath and NOT packaged into the fixture
@@ -550,13 +550,15 @@ public final class Probe implements ModInitializer {
     // 4. Unmodelled BlockGetter read -> counted and no shape.
     let world_block = registration_value(&host, "fixture:world_reading");
     let unknown_before = host.unknown_host_call_count();
-    let world_reading = fixture.jar.block_shapes(&mut host, &world_block).unwrap();
+    let error = fixture
+        .jar
+        .block_shapes(&mut host, &world_block)
+        .unwrap_err();
+    assert!(matches!(error, NativeError::UnknownValueUsed { .. }));
     assert!(
         host.unknown_host_call_count() > unknown_before,
         "BlockGetter.getBlockState must be counted"
     );
-    assert!(world_reading.overridden);
-    assert!(world_reading.states.is_none());
 
     // 5. Unmodelled CollisionContext read -> counted and no shape.
     let ctx_block = registration_value(&host, "fixture:context_reading");
@@ -1601,16 +1603,22 @@ public final class Probe implements ModInitializer {
     for id in refused_ids {
         let blk = registration_value(&host, id);
         let before = host.unknown_host_call_count();
-        let res = fixture.jar.block_shapes(&mut host, &blk).unwrap();
+        let res = fixture.jar.block_shapes(&mut host, &blk);
         assert!(
             host.unknown_host_call_count() > before,
             "{id}: probe observation must increment unknown_host_call_count"
         );
-        assert!(
-            res.states.is_none(),
-            "{id}: shape must not resolve when probe was inspected"
-        );
-        assert_eq!(res.to_content_export(), (None, None), "{id}");
+        match res {
+            Ok(res) => {
+                assert!(
+                    res.states.is_none(),
+                    "{id}: inspected probe must not resolve"
+                );
+                assert_eq!(res.to_content_export(), (None, None), "{id}");
+            }
+            Err(NativeError::UnknownValueUsed { .. }) => {}
+            Err(error) => panic!("{id}: {error:?}"),
+        }
     }
 
     // Forwarding probes through `super.getCollisionShape` incurs 0 counted calls and exports cleanly.
@@ -2123,7 +2131,7 @@ public final class Probe implements ModInitializer {
             .into_iter()
             .find_map(|(name, count)| (name == expected_call).then_some(count))
             .unwrap_or(0);
-        let res = fixture.jar.block_shapes(&mut host, &blk).unwrap();
+        let res = fixture.jar.block_shapes(&mut host, &blk);
         let after_count = host
             .unknown_host_calls()
             .into_iter()
@@ -2138,8 +2146,14 @@ public final class Probe implements ModInitializer {
             "{id}: expected choke-point unknown call {expected_call} to increment (got calls: {:?})",
             host.unknown_host_calls()
         );
-        assert!(res.states.is_none(), "{id}: shape must not resolve");
-        assert_eq!(res.to_content_export(), (None, None), "{id}");
+        match res {
+            Ok(res) => {
+                assert!(res.states.is_none(), "{id}: shape must not resolve");
+                assert_eq!(res.to_content_export(), (None, None), "{id}");
+            }
+            Err(NativeError::UnknownValueUsed { .. }) => {}
+            Err(error) => panic!("{id}: {error:?}"),
+        }
     }
 
     fixture

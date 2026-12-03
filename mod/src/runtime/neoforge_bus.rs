@@ -446,6 +446,9 @@ impl<H: Host> Runtime<'_, H> {
             return Some(facts);
         }
         let file = self.class(class)?;
+        if file.super_name.is_empty() {
+            return None;
+        }
         let parent = self.event_facts(&file.super_name)?;
         let access = crate::runtime::jdk_model::class_access_flags(file)?;
         Some(EventFacts {
@@ -505,7 +508,9 @@ impl<H: Host> Runtime<'_, H> {
         let (bounds, superclass, interfaces) = match parsed {
             Some((bounds, superclass, interfaces)) => (bounds, superclass, interfaces),
             None => {
-                if file.interface_names().iter().any(|name| name == CONSUMER) {
+                if file.interface_names().iter().any(|name| name == CONSUMER)
+                    || file.super_name.is_empty()
+                {
                     return None;
                 }
                 return self.resolve_consumer_class(&file.super_name, BTreeMap::new(), depth + 1);
@@ -568,6 +573,9 @@ impl<H: Host> Runtime<'_, H> {
             if file.method(&method.name, &method.descriptor).is_some() {
                 return Some(at);
             }
+            if file.super_name.is_empty() {
+                return None;
+            }
             at = file.super_name.clone();
         }
         None
@@ -600,6 +608,9 @@ impl<H: Host> Runtime<'_, H> {
                             descriptor: descriptor.into(),
                         },
                     });
+                }
+                if file.super_name.is_empty() {
+                    break;
                 }
                 at = file.super_name.clone();
             }

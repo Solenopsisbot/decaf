@@ -18,7 +18,7 @@
 //! stands in must not show a runtime key.
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
-use horizon_native_java::StdHost;
+use horizon_native_java::{HostKind, NativeError, StdHost, Value};
 use javac_fixture::Fixture;
 
 const PROBE: &str = include_str!("fixtures/host_marker_strings/demo/Probe.java");
@@ -29,46 +29,99 @@ const ORACLE: &str = include_str!("fixtures/host_marker_strings/java25.txt");
 /// the case mapping is never answered (the row prints `null` where the oracle has the text).
 const CASE_COUNTED_ROWS: [&str; 3] = ["methods2", "methods3", "methods5"];
 
+/// Optional text that still resembles an internal marker is explicitly counted.
+const OPTIONAL_COUNTED_ROWS: [&str; 4] = ["optional0", "optional1", "optional2", "optional5"];
+
 #[test]
 fn marker_spelled_strings_print_as_java25() {
     let fixture = Fixture::build("host-marker-strings", &[("demo/Probe.java", PROBE)]);
-    let mut host = fixture.jar.seed_host(StdHost::new());
-    let rows = fixture.text_on(&mut host, "strings");
-    // Both at once, so a failure shows which calls were counted beside the wrong rows.
-    let unknown = format!("{:?}", host.unknown_host_calls());
-    let expected = r#"[("java/lang/Object#toString()Ljava/lang/String;", 4), ("java/lang/String#toUpperCase()Ljava/lang/String;", 3)]"#;
-    // Every row is the oracle byte for byte, except the counted case mappings: their middle
-    // field (`length|toUpperCase|substring`) is not answered.
-    let oracle: String = ORACLE
-        .lines()
-        .map(|line| {
-            let (label, value) = line.split_once('=').expect("oracle row");
-            if !CASE_COUNTED_ROWS.contains(&label) {
-                return format!("{line}\n");
-            }
-            let mut fields = value.split('|');
-            let length = fields.next().expect("length");
-            let _upper = fields.next().expect("toUpperCase");
-            let head = fields.next().expect("substring");
-            format!("{label}={length}|null|{head}\n")
-        })
-        .collect();
-    assert_eq!(
-        (rows.as_str(), unknown.as_str()),
-        (oracle.as_str(), expected)
-    );
+    for line in ORACLE.lines() {
+        let (label, java) = line.split_once('=').unwrap();
+        let (kind, index) = label.split_at(label.len() - 1);
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let result = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            "stringRow",
+            "(ILjava/lang/String;)Ljava/lang/String;",
+            None,
+            &[
+                Value::Int(index.parse().unwrap()),
+                Value::Ref(Some(kind.into())),
+            ],
+            &mut host,
+        );
+        if CASE_COUNTED_ROWS.contains(&label) {
+            assert!(
+                matches!(result, Err(NativeError::UnknownValueUsed { .. })),
+                "{label}: {result:?}"
+            );
+            assert!(host.unknown_host_call_count() > 0);
+        } else if OPTIONAL_COUNTED_ROWS.contains(&label) {
+            assert!(
+                matches!(result, Ok(Value::Host(ref handle)) if handle.kind() == HostKind::UnknownValue)
+                    || matches!(result, Err(NativeError::UnknownValueUsed { .. }))
+                    || matches!(result, Ok(Value::Ref(Some(ref text))) if text == java),
+                "{label}: {result:?}"
+            );
+            assert!(host.unknown_host_call_count() > 0);
+        } else {
+            assert_eq!(
+                result.unwrap_or_else(|error| panic!("{label}: {error:?}")),
+                Value::Ref(Some(java.into())),
+                "{label}"
+            );
+            assert_eq!(host.unknown_host_call_count(), 0, "{label}");
+        }
+    }
 }
 
 #[test]
 fn collections_holding_a_lambda_count_their_text_and_leak_no_key() {
     let fixture = Fixture::build("host-marker-lambdas", &[("demo/Probe.java", PROBE)]);
-    let mut host = fixture.jar.seed_host(StdHost::new());
-    let printed = fixture.text_on(&mut host, "collections");
-    assert_eq!(
-        host.unknown_host_calls(),
-        vec![("java/lang/Object#toString()Ljava/lang/String;".into(), 4)]
+    for index in 0..4 {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let result = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            "collection",
+            "(I)Ljava/lang/String;",
+            None,
+            &[Value::Int(index)],
+            &mut host,
+        );
+        assert!(
+            matches!(result, Ok(Value::Host(ref handle)) if handle.kind() == HostKind::UnknownValue)
+                || matches!(result, Err(NativeError::UnknownValueUsed { .. })),
+            "case {index}: {result:?}"
+        );
+        assert!(host.unknown_host_call_count() > 0);
+    }
+}
+
+#[test]
+fn optional_plain_strings_remain_exact_with_zero_unknown_calls() {
+    let fixture = Fixture::build(
+        "optional-exact-marker-strings",
+        &[("demo/Probe.java", PROBE)],
     );
-    for key in ["hcb:", "hobj:", "@indy"] {
-        assert!(!printed.contains(key), "{key} leaked into {printed:?}");
+    for index in [3, 4] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let result = fixture
+            .jar
+            .invoke_method_with_args(
+                "demo/Probe",
+                "stringRow",
+                "(ILjava/lang/String;)Ljava/lang/String;",
+                None,
+                &[Value::Int(index), Value::Ref(Some("optional".into()))],
+                &mut host,
+            )
+            .unwrap();
+        let label = format!("optional{index}=");
+        let expected = ORACLE
+            .lines()
+            .find_map(|row| row.strip_prefix(&label))
+            .unwrap();
+        assert_eq!(result, Value::Ref(Some(expected.into())));
+        assert_eq!(host.unknown_host_call_count(), 0);
     }
 }

@@ -1485,6 +1485,34 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.is_host_collection_uncertain(marker)
     }
 
+    fn mark_host_collection_uncertain(&mut self, marker: &str) {
+        self.inner.mark_host_collection_uncertain(marker)
+    }
+
+    fn mark_all_host_collections_uncertain(&mut self) {
+        self.inner.mark_all_host_collections_uncertain()
+    }
+
+    fn reachability_epoch(&self) -> u64 {
+        self.inner.reachability_epoch()
+    }
+
+    fn reachable_host_edges(
+        &self,
+        value: &Value,
+        contents: bool,
+        visit: &mut dyn FnMut(&Value) -> bool,
+    ) -> bool {
+        self.inner.reachable_host_edges(value, contents, visit)
+    }
+    fn collection_contents_fixed(&self, marker: &str) -> bool {
+        self.inner.collection_contents_fixed(marker)
+    }
+
+    fn counted_unknown_method_calls(&self, r: &MethodRef) -> usize {
+        self.inner.counted_unknown_method_calls(r)
+    }
+
     fn sub_list_class(&self, value: &Value) -> Option<Option<String>> {
         self.inner.sub_list_class(value)
     }
@@ -1547,6 +1575,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
 
     fn host_iterator_next(&mut self, marker: &str) -> Result<Value, NativeError> {
         self.inner.host_iterator_next(marker)
+    }
+
+    fn host_iterator_can_remove(&self, marker: &str) -> Option<bool> {
+        self.inner.host_iterator_can_remove(marker)
     }
 
     fn set_host_iterator_cursor(&mut self, marker: &str, cursor: usize) {
@@ -2190,6 +2222,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.counted_unknown_calls()
     }
 
+    fn counted_reference_call_since(&self, before: usize) -> Option<MethodRef> {
+        self.inner.counted_reference_call_since(before)
+    }
+
     fn supports_recipe_sync(&self) -> bool {
         self.inner.supports_recipe_sync()
     }
@@ -2254,13 +2290,13 @@ impl<H: Host> Host for GameHookHost<'_, H> {
                             .shadow_renames
                             .get(&shadow_key)
                             .cloned()
-                            .unwrap_or_else(|| method.name.clone()),
-                        descriptor: method.descriptor.clone(),
+                            .unwrap_or_else(|| method.name.to_string()),
+                        descriptor: method.descriptor.to_string(),
                     })),
                     None => Some(JarCallRedirect::Ambiguous(MethodRef {
                         owner: class.to_owned(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     })),
                 };
             }
@@ -2289,15 +2325,15 @@ impl<H: Host> Host for GameHookHost<'_, H> {
             {
                 return Some(JarCallRedirect::Jar(MethodRef {
                     owner: mixin.clone(),
-                    name: method.name.clone(),
-                    descriptor: method.descriptor.clone(),
+                    name: method.name.to_string(),
+                    descriptor: method.descriptor.to_string(),
                 }));
             }
         }
         Some(JarCallRedirect::Host(MethodRef {
             owner: class.to_owned(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         }))
     }
 
@@ -2317,6 +2353,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
                     .get(mixin)
                     .is_some_and(|interfaces| interfaces.iter().any(|i| i == wanted))
         })
+    }
+
+    fn replace_unknown_value_markers(&mut self, enabled: bool) -> Option<bool> {
+        self.inner.replace_unknown_value_markers(enabled)
     }
 }
 
@@ -2468,6 +2508,7 @@ impl NativeJar {
             };
             let linked = wrapped.linked_class_table().cloned().unwrap_or_default();
             let mut callback_infos = CallbackInfos::new();
+            let unknown_value_markers = wrapped.replace_unknown_value_markers(true);
             let mut runtime = Runtime {
                 classes: &self.classes,
                 mixin_index: crate::runtime::interface_mixins::RuntimeMixinState::from_jar_side_host(
@@ -2527,6 +2568,7 @@ impl NativeJar {
                 check_shape_probes: false,
                 heap_flags: 0,
                 budget,
+                unknown_value_markers,
             };
             // `game_hook_callback_values` answers whether the callback is an
             // instance method: only those receive the game object as `this`.
@@ -2889,6 +2931,8 @@ mod tests {
             max_stack: 0,
             max_locals: 0,
             annotations: Vec::new(),
+
+            exceptions: Vec::new(),
         };
 
         assert_eq!(

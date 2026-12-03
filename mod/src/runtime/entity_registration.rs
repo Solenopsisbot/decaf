@@ -148,6 +148,11 @@ fn arg_string(v: &Value) -> Option<String> {
         .map(str::to_owned)
         .or_else(|| expect_ref(v).cloned())
 }
+/// Names supplied by the model, checked against the independent enum audit.
+pub(crate) fn enum_constant_names(owner: &str) -> Option<&'static [&'static str]> {
+    (owner == MOB_CATEGORY).then_some(CATEGORIES.as_slice())
+}
+
 /// `MobCategory.values()`: its constants, in ordinal order, made on first use.
 pub(crate) fn enum_values(
     state: &mut State,

@@ -2528,6 +2528,12 @@ public final class CountedCodecCallbacks {
   public static final RecipeSerializer<BadBuilderRecipe> SERIALIZER =
       new RecipeSerializer<>(MAP_CODEC, null);
   public static String UNIT_SUMMARY;
+  public static DataResult<String> UNIT_RESULT;
+  public static String UNIT_TEXT, CODEC_TEXT;
+  public static String observeFactory() { VALUE_CODEC.fieldOf("wrapped"); return "wrapped"; }
+  public static String observeResult() { return Boolean.toString(UNIT_RESULT == null); }
+  public static String observeUnitText() { return Boolean.toString(UNIT_TEXT == null); }
+  public static String observeCodecText() { return Boolean.toString(CODEC_TEXT == null); }
 
   public static final class BadBuilderRecipe implements Recipe<AlloyInput> {
     public final int tier;
@@ -2544,7 +2550,7 @@ public final class CountedCodecCallbacks {
     Registry.register(BuiltInRegistries.RECIPE_SERIALIZER, id, SERIALIZER);
 
     // Chaining on the refused VALUE_CODEC must stay counted (opaque).
-    VALUE_CODEC.fieldOf("wrapped");
+    // The counted codec is stored unchanged; observeFactory probes its receiver later.
 
     // MapCodec.unit(Supplier) whose supplier invokes an unmodelled call and still returns "ok":
     // both decode() and toString() (on MapCodec and its .codec()) must be counted.
@@ -2555,7 +2561,8 @@ public final class CountedCodecCallbacks {
     DataResult<String> dr = badUnit.decode(null, null);
     String s1 = badUnit.toString();
     String s2 = badUnit.codec().toString();
-    UNIT_SUMMARY = (MAP_CODEC != null) + "|" + (VALUE_CODEC != null) + "|" + (dr == null) + "|" + (s1 == null) + "|" + (s2 == null);
+    UNIT_RESULT = dr; UNIT_TEXT = s1; CODEC_TEXT = s2;
+    UNIT_SUMMARY = "prepared";
 
     UseItemCallback.EVENT.register((player, level, hand) -> {
       RecipeManager mgr = ((ServerLevel) level).recipeAccess();
@@ -2599,21 +2606,13 @@ public final class CountedCodecCallbacks {
         Some(&1),
         "expected RecordCodecBuilder.create to be counted, got {unknowns:?}"
     );
-    // Refused VALUE_CODEC is opaque -> fieldOf is counted too.
-    assert_eq!(
-        unknowns.get(
-            "com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;"
-        ),
-        Some(&1),
-        "expected fieldOf on refused opaque Codec to be counted, got {unknowns:?}"
-    );
-    // Refused MAP_CODEC is unusable for recipe decode -> decodeRecipe + byKey counted!
-    assert_eq!(
-        unknowns
-            .get("net/minecraft/world/item/crafting/RecipeManager#decodeRecipe(demo:bad_builder)V"),
-        Some(&1),
-        "expected decodeRecipe for refused MapCodec to be counted, got {unknowns:?}"
-    );
+    assert!(!unknowns.contains_key("com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;"));
+    // The opaque codec makes construction counted, so no exact serializer
+    // decoder is installed. The later byKey read still counts.
+    assert_eq!(unknowns.get("net/minecraft/world/item/crafting/RecipeSerializer#<init>(Lcom/mojang/serialization/MapCodec;Lnet/minecraft/network/codec/StreamCodec;)V"), Some(&1));
+    assert!(!unknowns.contains_key(
+        "net/minecraft/world/item/crafting/RecipeManager#decodeRecipe(demo:bad_builder)V"
+    ));
     assert_eq!(
         unknowns.get(
             "net/minecraft/world/item/crafting/RecipeManager#byKey(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;"
@@ -2650,8 +2649,30 @@ public final class CountedCodecCallbacks {
     let statics = host.persistent_class_state().0;
     assert_eq!(
         statics.get("demo/CountedCodecCallbacks#UNIT_SUMMARYLjava/lang/String;"),
-        Some(&horizon_native_java::Value::Ref(Some(
-            "true|true|true|true|true".into()
-        )))
+        Some(&horizon_native_java::Value::Ref(Some("prepared".into())))
     );
+    for method in [
+        "observeFactory",
+        "observeResult",
+        "observeUnitText",
+        "observeCodecText",
+    ] {
+        let error = fixture
+            .jar
+            .invoke_method(
+                "demo/CountedCodecCallbacks",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                horizon_native_java::NativeError::UnknownValueUsed { .. }
+            ),
+            "{method}: {error:?}"
+        );
+    }
 }

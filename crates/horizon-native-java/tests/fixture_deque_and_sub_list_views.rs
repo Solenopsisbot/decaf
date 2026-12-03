@@ -9,7 +9,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::StdHost;
+use horizon_native_java::{NativeError, StdHost};
 use javac_fixture::Fixture;
 
 const PROBE: &str = r##"package demo;
@@ -226,30 +226,57 @@ fn sub_list_members_check_where_jdk_25_does() {
     );
 }
 
-/// `ArrayDeque.addLast` and `List.hashCode` are counted by the host.
+/// `ArrayDeque.addLast` and `List.hashCode` are counted by the host. A counted
+/// `addLast` leaves the deque uncertain, so the text read after it counts
+/// too and #705 refuses that counted reference. `List.hashCode` answers an
+/// `int`, which the probe turns into text without another counted reference.
 #[test]
 fn members_the_host_counts_on_a_deque_or_view() {
     let fixture = fixture("members-the-host-counts-on-a-deque-or-vi");
-    let cases: &[(&str, &[(&str, usize)])] = &[
+    let add_last = "java/util/ArrayDeque#addLast(Ljava/lang/Object;)V";
+    let value_of = "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;";
+    let hash_code = "java/util/List#hashCode()I";
+    let has_next = "java/util/Iterator#hasNext()Z";
+    let cases: &[(&str, Vec<(String, usize)>)] = &[
         (
             "forEachAddLastRoomy",
-            &[("java/util/ArrayDeque#addLast(Ljava/lang/Object;)V", 1)],
+            vec![(value_of.into(), 1), (add_last.into(), 1)],
         ),
         (
             "loopAddLastSmall",
-            &[("java/util/ArrayDeque#addLast(Ljava/lang/Object;)V", 1)],
+            vec![
+                (value_of.into(), 1),
+                (add_last.into(), 1),
+                (has_next.into(), 1),
+            ],
         ),
-        ("staleHashCode", &[("java/util/List#hashCode()I", 1)]),
     ];
     for (method, expected) in cases {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        fixture.text_on(&mut host, method);
-        let counted = host.unknown_host_calls();
-        for (call, count) in *expected {
-            assert!(
-                counted.iter().any(|(c, n)| c == call && n == count),
-                "{method}: {counted:?}"
-            );
-        }
+        let error = fixture
+            .jar
+            .invoke_method(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, NativeError::UnknownValueUsed { call }
+                if call.owner == "java/lang/String" && call.name == "valueOf"
+                    && call.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;"),
+            "{method}: {error:?}"
+        );
+        let mut counted = host.unknown_host_calls();
+        counted.sort();
+        let mut expected = expected.clone();
+        expected.sort();
+        assert_eq!(counted, expected, "{method}");
     }
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let text = fixture.text_on(&mut host, "staleHashCode");
+    assert_eq!(text, "CME");
+    assert_eq!(host.unknown_host_calls(), vec![(hash_code.into(), 1)]);
 }

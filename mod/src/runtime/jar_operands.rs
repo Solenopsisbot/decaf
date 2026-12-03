@@ -479,7 +479,7 @@ impl<H: Host> Runtime<'_, H> {
                 .then_some(current);
             };
             if file.super_name.is_empty() {
-                return None;
+                return (current == "java/lang/Object").then_some(current);
             }
             current = file.super_name.clone();
         }
@@ -521,8 +521,18 @@ impl<H: Host> Runtime<'_, H> {
         {
             if matches!(
                 r.name.as_str(),
-                "compute" | "computeIfAbsent" | "computeIfPresent" | "merge" | "replaceAll"
+                "put"
+                    | "putAll"
+                    | "putIfAbsent"
+                    | "compute"
+                    | "computeIfAbsent"
+                    | "computeIfPresent"
+                    | "merge"
+                    | "replaceAll"
             ) {
+                // A skipped mutation callback (including removeEldestEntry)
+                // can change the collection beyond the host's row. Persist
+                // uncertainty so reads in later invocations count too.
                 return self
                     .count_and_taint_collection(&counted, receiver)
                     .map(Some);
@@ -676,7 +686,7 @@ impl<H: Host> Runtime<'_, H> {
                 file.methods
                     .iter()
                     .filter(|method| !method.is_static() && method.access & 0x0002 == 0)
-                    .map(|method| method.name.clone()),
+                    .map(|method| method.name.to_string()),
             );
             if file.super_name.is_empty() {
                 return None;

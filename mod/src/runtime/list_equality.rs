@@ -98,6 +98,14 @@ fn null_pointer() -> NativeError {
     }
 }
 
+fn concurrent_modification() -> NativeError {
+    NativeError::UncaughtException {
+        class: "java/util/ConcurrentModificationException".into(),
+        message: None,
+        frame: None,
+    }
+}
+
 impl<H: Host> Runtime<'_, H> {
     /// The rules of the JDK list class `value` is, or `None` for a value that
     /// is not a host list (or a list class this module does not know).
@@ -133,11 +141,12 @@ impl<H: Host> Runtime<'_, H> {
             "java/util/LinkedList"
             | "java/util/Vector"
             | "java/util/Stack"
+            | "java/util/AbstractList$SubList"
+            | "java/util/AbstractList$RandomAccessSubList"
             | "java/util/ReverseOrderListView$Rand"
             | "java/util/ReverseOrderListView$SubList"
             | "java/util/ArrayList$SubList"
-            | crate::runtime::array_views::CLASS
-            | crate::runtime::array_views::WINDOW_CLASS => ABSTRACT_LIST,
+            | crate::runtime::array_views::CLASS => ABSTRACT_LIST,
             "java/util/concurrent/CopyOnWriteArrayList" => COPY_ON_WRITE,
             // The unmodifiable lists that own their elements, each the class
             // Java makes (`java_immutable.rs`). Only `List.of`/`List.copyOf`
@@ -194,6 +203,120 @@ impl<H: Host> Runtime<'_, H> {
         // already goes through it, so only the rules need the source.
         let source = self.host.unmodifiable_view_source(marker)?;
         Some(crate::runtime::jar_object::stored_value(&source))
+    }
+
+    /// Whether a list's hash loop checks the collection's structural counter
+    /// before each `next()` or after the complete range. The root of a
+    /// sub-list supplies the counter, since the JDK iterator and
+    /// `ArrayList.hashCodeRange` both observe the backing list's `modCount`.
+    fn list_hash_mod_count(&self, value: &Value) -> bool {
+        let Some(marker) = expect_ref(value) else {
+            return false;
+        };
+        let root = self.mod_count_root(marker);
+        self.has_mod_count(&crate::runtime::jar_object::stored_value(&root))
+    }
+
+    /// The host list's `hashCode` body, including the JDK 25 checks that can
+    /// observe a structural mutation made by an element's own `hashCode`.
+    /// `None` means the outer operation must be counted because an element or
+    /// a modification check is unknown.
+    fn list_hash_code(&mut self, receiver: &Value) -> Result<Option<i32>, NativeError> {
+        // `ArrayList.SubList` synchronises its copied range before running its
+        // root's `hashCodeRange`; this also preserves the existing stale-view
+        // handling in `mod_count.rs`.
+        if !self.sync_sub_list_hash(receiver)? {
+            return Ok(None);
+        }
+
+        let class = self.host_collection_class(receiver).unwrap_or_default();
+        let marker = expect_ref(receiver).cloned().unwrap_or_default();
+        let root = self.mod_count_root(&marker);
+        let root_class = self
+            .host_collection_class(&crate::runtime::jar_object::stored_value(&root))
+            .unwrap_or_default();
+        let is_sub_list = root != marker;
+        let array_range = root_class == "java/util/ArrayList"
+            || matches!(
+                class.as_str(),
+                "java/util/ArrayList" | "java/util/ArrayList$SubList"
+            ) && !is_sub_list;
+        let iterator = matches!(
+            root_class.as_str(),
+            "java/util/LinkedList" | "java/util/Vector" | "java/util/Stack"
+        ) || matches!(
+            class.as_str(),
+            "java/util/AbstractList$SubList"
+                | "java/util/AbstractList$RandomAccessSubList"
+                | "java/util/Arrays$ArrayList"
+        ) && !is_sub_list;
+        let checks = self.list_hash_mod_count(receiver);
+        let expected = checks.then(|| self.capture_mod_count(receiver));
+
+        // `Collections.CopiesList.hashCode` hashes its one stored element
+        // once, then evaluates the repeated affine transform. This is also
+        // the representation used for large `nCopies` rows.
+        if let Some((count, value)) = self.host.repeated_collection(receiver) {
+            let Some(element_hash) = self.java_hash(&value)? else {
+                return Ok(None);
+            };
+            return Ok(Some(repeated_hash(count, element_hash)));
+        }
+
+        let elements = self.collection_elements(receiver)?;
+        if class == "java/util/Collections$CopiesList" {
+            let Some(value) = elements.first() else {
+                return Ok(Some(1));
+            };
+            let Some(element_hash) = self.java_hash(value)? else {
+                return Ok(None);
+            };
+            return Ok(Some(repeated_hash(elements.len(), element_hash)));
+        }
+        let mut hash = 1_i32;
+        for (index, element) in elements.iter().enumerate() {
+            if iterator && let Some(expected) = expected {
+                match self.capture_mod_count(receiver).verdict(expected) {
+                    mod_count::ModVerdict::Same => {}
+                    mod_count::ModVerdict::Changed => return Err(concurrent_modification()),
+                    mod_count::ModVerdict::Unknown => return Ok(None),
+                }
+            }
+            let Some(element_hash) = self.java_hash(element)? else {
+                return Ok(None);
+            };
+            hash = hash.wrapping_mul(31).wrapping_add(element_hash);
+
+            // `hasNext()` is not itself fail-fast, but it decides whether the
+            // iterator will call `next()` again. A structural mutation that
+            // grows the live root after the original last element therefore
+            // causes one more `next()` and its check. LinkedList uses `<` in
+            // `hasNext`; AbstractList and Vector use `!=`.
+            if iterator {
+                let current_size = self.collection_elements(receiver)?.len();
+                let processed = index + 1;
+                let has_next = if class == "java/util/LinkedList" {
+                    processed < current_size
+                } else {
+                    processed != current_size
+                };
+                if has_next && let Some(expected) = expected {
+                    match self.capture_mod_count(receiver).verdict(expected) {
+                        mod_count::ModVerdict::Same => {}
+                        mod_count::ModVerdict::Changed => return Err(concurrent_modification()),
+                        mod_count::ModVerdict::Unknown => return Ok(None),
+                    }
+                }
+            }
+        }
+        if array_range && let Some(expected) = expected {
+            match self.capture_mod_count(receiver).verdict(expected) {
+                mod_count::ModVerdict::Same => {}
+                mod_count::ModVerdict::Changed => return Err(concurrent_modification()),
+                mod_count::ModVerdict::Unknown => return Ok(None),
+            }
+        }
+        Ok(Some(hash))
     }
 
     /// Whether the host's marker comparison can differ from Java for
@@ -763,13 +886,7 @@ impl<H: Host> Runtime<'_, H> {
         let immutable = list.view || list.unmodifiable;
         match (r.name.as_str(), r.descriptor.as_str(), args) {
             ("hashCode", "()I", []) => {
-                if let Some((count, value)) = self.host.repeated_collection(receiver) {
-                    let Some(element_hash) = self.java_hash(&value)? else {
-                        return self.host.unknown_operand_call(r).map(Some);
-                    };
-                    return Ok(Some(Value::Int(repeated_hash(count, element_hash))));
-                }
-                let Some(hash) = self.java_hash(receiver)? else {
+                let Some(hash) = self.list_hash_code(receiver)? else {
                     return self.host.unknown_operand_call(r).map(Some);
                 };
                 Ok(Some(Value::Int(hash)))

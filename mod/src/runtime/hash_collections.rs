@@ -38,7 +38,7 @@
 //!   `Object.hashCode` is counted (whether `equals` runs depends on the
 //!   identity hashes);
 //! - a bin that would become a red-black tree, and a `LinkedHashMap` in
-//!   access order, make the order unknown too.
+//!   access order is tracked through the linked list and its access touches.
 
 use super::*;
 use hash_table::HashTable;
@@ -164,8 +164,8 @@ impl<H: Host> Runtime<'_, H> {
             crate::runtime::jar_object::object_key(value)?;
             for _ in 0..MAX_SUPERCLASS_WALK {
                 match self.class(&class) {
-                    Some(file) => class = file.super_name.clone(),
-                    None => break,
+                    Some(file) if !file.super_name.is_empty() => class = file.super_name.clone(),
+                    _ => break,
                 }
             }
             kind = table_kind_of(&class);
@@ -385,6 +385,12 @@ impl<H: Host> Runtime<'_, H> {
                 None
             };
             table.insert(entry, hash)?;
+        }
+        if table.linked {
+            // The host row is the live linked list. This also recovers the
+            // order after a backing-map operation that bypassed this table
+            // mirror, such as a SetFromMap write.
+            table.linked_order = keys.clone();
         }
         if table.order_unknown() {
             self.host
@@ -1170,6 +1176,15 @@ impl<H: Host> Runtime<'_, H> {
                             list[position + 1] = value;
                         }
                         self.keep_synced(&marker, table, true);
+                        self.touch_access_order(
+                            receiver,
+                            TableKind {
+                                map: true,
+                                linked: table.linked,
+                            },
+                            table,
+                            stored,
+                        )?;
                         return Ok(Some(old));
                     }
                 }
@@ -1205,6 +1220,15 @@ impl<H: Host> Runtime<'_, H> {
                     entries[index * 2 + 1] = value;
                     self.host.replace_mutable_collection(receiver, entries);
                 }
+                self.touch_access_order(
+                    receiver,
+                    TableKind {
+                        map: true,
+                        linked: table.linked,
+                    },
+                    table,
+                    &stored,
+                )?;
                 Ok(Some(old))
             }
             Lookup::Absent => {
@@ -1265,6 +1289,59 @@ impl<H: Host> Runtime<'_, H> {
         }
         let hash = self.java_hash(key)?;
         self.table_lookup_read(table, key, hash)
+    }
+
+    /// Apply `LinkedHashMap.afterNodeAccess` to an existing node. JDK 25
+    /// moves a non-tail node to the linked-list tail and increments
+    /// `modCount`; touching the tail is a no-op. The hash bins remain in
+    /// lookup order, while the host row mirrors the linked list for views and
+    /// iterators.
+    pub(crate) fn touch_access_order(
+        &mut self,
+        receiver: &Value,
+        kind: TableKind,
+        table: &mut HashTable,
+        stored: &Value,
+    ) -> Result<bool, NativeError> {
+        if !table.linked || !table.access_order {
+            return Ok(false);
+        }
+        let item = collection_item_marker(stored);
+        let Some(position) = table.linked_order.iter().position(|marker| marker == &item) else {
+            return Ok(false);
+        };
+        if position + 1 == table.linked_order.len() {
+            return Ok(false);
+        }
+        table.linked_order.remove(position);
+        table.linked_order.push(item.clone());
+
+        let step = if kind.map { 2 } else { 1 };
+        let mut entries = self.collection_elements(receiver)?;
+        let Some(index) = entries
+            .chunks(step)
+            .position(|chunk| collection_item_marker(&chunk[0]) == item)
+        else {
+            return Ok(false);
+        };
+        let moved: Vec<Value> = entries.drain(index * step..index * step + step).collect();
+        entries.extend(moved);
+        self.host.replace_mutable_collection(receiver, entries);
+
+        // A linked-list move is structural for LinkedHashMap's fail-fast
+        // checks even though the hash-bin membership is unchanged.
+        table.version = table.version.saturating_add(1);
+        table.synced =
+            expect_ref(receiver).and_then(|marker| self.host.collection_generation(marker));
+        table.positions = None;
+        if let Some(marker) = expect_ref(receiver).cloned() {
+            self.index_positions(&marker, kind, table);
+        }
+        if let Some(marker) = expect_ref(receiver) {
+            self.bump_mod_count(marker, false);
+            self.refresh_map_views(marker);
+        }
+        Ok(true)
     }
 
     /// `removeNode(hash(key), ...)`: the hash runs even on an empty map.
@@ -1355,7 +1432,33 @@ impl<H: Host> Runtime<'_, H> {
     ) -> Result<(), NativeError> {
         let entries = self.collection_elements(source)?;
         table.presize(entries.len() / 2)?;
+        // `putMapEntries` walks source.entrySet() through a fail-fast
+        // iterator. A wrapper may delegate that iterator to this same map.
+        // Keep its stamp so an access-order put of the first entry makes
+        // the next next() throw, preserving the move already performed.
+        let source_stamp = self.capture_mod_count(source);
+        let aliases_receiver = expect_ref(receiver).is_some_and(|marker| {
+            expect_ref(source)
+                .is_some_and(|source| self.mod_count_root(source) == self.mod_count_root(marker))
+        });
         for pair in entries.chunks(2) {
+            if aliases_receiver {
+                match self.capture_mod_count(source).verdict(source_stamp) {
+                    ModVerdict::Same => {}
+                    ModVerdict::Changed => return Err(concurrent_modification()),
+                    ModVerdict::Unknown => {
+                        self.count_and_taint_collection(
+                            &MethodRef {
+                                owner: "java/util/HashMap".into(),
+                                name: "putAll".into(),
+                                descriptor: "(Ljava/util/Map;)V".into(),
+                            },
+                            receiver,
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
             let [key, value] = pair else { continue };
             if self
                 .put_value(receiver, table, key, value.clone(), false)?
@@ -1432,7 +1535,11 @@ impl<H: Host> Runtime<'_, H> {
         match (kind.map, r.name.as_str(), &*args) {
             (true, "get", [key]) if desc == "(Ljava/lang/Object;)Ljava/lang/Object;" => {
                 match self.get_node(table, key)? {
-                    Lookup::Found(stored) => Ok(Some(self.value_of(receiver, table, &stored)?)),
+                    Lookup::Found(stored) => {
+                        let value = self.value_of(receiver, table, &stored)?;
+                        self.touch_access_order(receiver, kind, table, &stored)?;
+                        Ok(Some(value))
+                    }
                     Lookup::Absent => Ok(Some(Value::Ref(None))),
                     Lookup::Unknown => self.count_and_continue(r),
                 }
@@ -1440,7 +1547,11 @@ impl<H: Host> Runtime<'_, H> {
             (true, "getOrDefault", [key, default]) => {
                 let default = default.clone();
                 match self.get_node(table, key)? {
-                    Lookup::Found(stored) => Ok(Some(self.value_of(receiver, table, &stored)?)),
+                    Lookup::Found(stored) => {
+                        let value = self.value_of(receiver, table, &stored)?;
+                        self.touch_access_order(receiver, kind, table, &stored)?;
+                        Ok(Some(value))
+                    }
                     Lookup::Absent => Ok(Some(default)),
                     Lookup::Unknown => self.count_and_continue(r),
                 }
@@ -1497,6 +1608,7 @@ impl<H: Host> Runtime<'_, H> {
                     Lookup::Unknown => self.count_and_continue(r),
                     Lookup::Found(stored) => {
                         let old = self.set_stored_value(receiver, &stored, value)?;
+                        self.touch_access_order(receiver, kind, table, &stored)?;
                         Ok(Some(old))
                     }
                 }
@@ -1515,6 +1627,7 @@ impl<H: Host> Runtime<'_, H> {
                                 && self.java_equals(&current, &expected)?);
                         if matches {
                             self.set_stored_value(receiver, &stored, value)?;
+                            self.touch_access_order(receiver, kind, table, &stored)?;
                         }
                         Ok(boolean(matches))
                     }
@@ -1795,11 +1908,66 @@ impl<H: Host> Runtime<'_, H> {
         kind: TableKind,
         callback: &Value,
     ) -> Result<Value, NativeError> {
-        let entries = self.collection_elements(receiver)?;
         let marker = expect_ref(receiver).cloned().unwrap_or_default();
         let before = (self.mod_stamp(&marker), self.key_signature(receiver, kind)?);
         let step = if kind.map { 2 } else { 1 };
         let mut counted = false;
+
+        // LinkedHashMap's forEach follows the live linked list. An access-order
+        // callback can therefore move a later node behind the current node,
+        // and that node is still visited before the final modCount check.
+        let access_order = self
+            .host
+            .take_hash_table(&marker)
+            .map(|table| {
+                let access_order = table.access_order;
+                self.host.store_hash_table(&marker, table);
+                access_order
+            })
+            .unwrap_or(false);
+        if access_order && kind.map {
+            let mut current: Option<Value> = None;
+            loop {
+                let live = self.collection_elements(receiver)?;
+                let keys: Vec<Value> = live
+                    .chunks(2)
+                    .filter_map(|pair| pair.first().cloned())
+                    .collect();
+                let next = match &current {
+                    None => keys.first().cloned(),
+                    Some(key) => keys
+                        .iter()
+                        .position(|candidate| candidate == key)
+                        .and_then(|index| keys.get(index + 1).cloned()),
+                };
+                let Some(key) = next else { break };
+                let entries = self.collection_elements(receiver)?;
+                let value = Self::stored_value(&entries, &key);
+                self.run_functional(
+                    (
+                        "java/util/function/BiConsumer",
+                        "accept",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                    ),
+                    callback,
+                    &[key.clone(), value],
+                )?;
+                if self.key_signature(receiver, kind)? != before.1 {
+                    self.host.unknown_operand_call(r)?;
+                    counted = true;
+                    break;
+                }
+                current = Some(key);
+            }
+            return match self.hash_verdict(receiver, &marker, kind, (before.0, &before.1)) {
+                Ok(ModVerdict::Same) if !counted => Ok(Value::Void),
+                Ok(ModVerdict::Changed) if !counted => Err(concurrent_modification()),
+                Ok(_) => Ok(Value::Void),
+                Err(error) => Err(error),
+            };
+        }
+
+        let entries = self.collection_elements(receiver)?;
         for chunk in entries.chunks(step) {
             if kind.map {
                 let [key, value] = chunk else { continue };

@@ -385,6 +385,41 @@ fn id_argument<'v>(registry: &str, value: &'v Value) -> Option<std::borrow::Cow<
     (key_registry == registry).then_some(std::borrow::Cow::Owned(id))
 }
 
+fn vanilla_value(registry: &str, id: &str) -> Option<Value> {
+    let known = match registry {
+        "minecraft:block" => crate::runtime::vanilla_blocks::is_vanilla_id(id),
+        "minecraft:item" => crate::runtime::vanilla_items::is_vanilla_item_id(id),
+        _ => false,
+    };
+    if known {
+        return Some(crate::runtime::game_object::server_value(format!(
+            "game/{registry_family}/{id}",
+            registry_family = match registry {
+                "minecraft:block" => "block",
+                "minecraft:item" => "item",
+                _ => unreachable!("known vanilla registry family"),
+            }
+        )));
+    }
+    if registry == "minecraft:entity_type" {
+        return crate::runtime::vanilla_entity_types::handle(id);
+    }
+    None
+}
+
+fn vanilla_value_id<'a>(registry: &str, value: &'a Value) -> Option<&'a str> {
+    let marker = crate::runtime::game_object::handle_key(value)?;
+    let prefix = match registry {
+        "minecraft:block" => "game/block/",
+        "minecraft:item" => "game/item/",
+        "minecraft:entity_type" => "game/entity_type/",
+        _ => return None,
+    };
+    let id = marker.strip_prefix(prefix)?;
+    vanilla_value(registry, id).as_ref()?;
+    Some(id)
+}
+
 fn registry_call(
     host: &mut StdHost,
     r: &MethodRef,
@@ -394,23 +429,31 @@ fn registry_call(
     let registry = crate::runtime::host_registry::registry_id(receiver)?;
     match (r.name.as_str(), r.descriptor.as_str()) {
         ("get", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
-        | ("getOptional", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
         | ("get", "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;") => {
             let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
-            if registry == "minecraft:entity_type" {
-                if let Some(value) = crate::runtime::vanilla_entity_types::handle(&id) {
-                    return Some(Ok(crate::runtime::host_optional::optional_wrap(value)));
-                }
-                if id.starts_with("minecraft:") {
-                    return Some(Ok(crate::runtime::host_optional::empty_optional()));
-                }
-            }
-            let Some(holder) = observed_holder(host, receiver, &id) else {
+            let reference = observed_holder(host, receiver, &id).or_else(|| {
+                vanilla_value(registry, &id).map(|value| vanilla(registry, &id, value))
+            });
+            Some(reference.map_or_else(
+                || host.unknown_host_call(r),
+                |reference| Ok(crate::runtime::host_optional::optional_wrap(reference)),
+            ))
+        }
+        ("getOptional", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
+        | ("getOptional", "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;") => {
+            let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
-            Some(Ok(crate::runtime::host_optional::optional_wrap(holder)))
+            let value = host
+                .observed_registry_entry(registry, &id)
+                .map(|entry| entry.value.clone())
+                .or_else(|| vanilla_value(registry, &id));
+            Some(value.map_or_else(
+                || host.unknown_host_call(r),
+                |value| Ok(crate::runtime::host_optional::optional_wrap(value)),
+            ))
         }
         ("wrapAsHolder", "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;") => {
             let Some(value) = args.first() else {
@@ -441,14 +484,16 @@ fn registry_call(
             if let Some(entry) = host.observed_registry_entry(registry, &id) {
                 return Some(Ok(entry.value.clone()));
             }
-            if registry == "minecraft:entity_type" {
-                if let Some(value) = crate::runtime::vanilla_entity_types::handle(&id) {
+            if matches!(registry, "minecraft:block" | "minecraft:item") {
+                if let Some(value) = vanilla_value(registry, &id) {
                     return Some(Ok(value));
                 }
-                if id.starts_with("minecraft:") {
-                    return Some(Ok(crate::runtime::vanilla_entity_types::handle("minecraft:pig")
-                        .unwrap_or(Value::Ref(None))));
-                }
+                return Some(host.unknown_host_call(r));
+            }
+            if registry == "minecraft:entity_type"
+                && let Some(value) = crate::runtime::vanilla_entity_types::handle(&id)
+            {
+                return Some(Ok(value));
             }
             Some(host.unknown_host_call(r))
         }
@@ -456,6 +501,15 @@ fn registry_call(
             let Some(value) = args.first() else {
                 return Some(host.unknown_host_call(r));
             };
+            if let Some(id) = vanilla_value_id(registry, value) {
+                return Some(Ok(crate::runtime::host_optional::optional_wrap(
+                    host_ids::resource_key(
+                        &host_ids::registry_key_of(registry),
+                        &host_ids::identifier_of_text(id),
+                        Some(id.to_owned()),
+                    ),
+                )));
+            }
             let Some(entry) = host
                 .registrations()
                 .iter()
@@ -476,6 +530,9 @@ fn registry_call(
             let Some(value) = args.first() else {
                 return Some(host.unknown_host_call(r));
             };
+            if let Some(id) = vanilla_value_id(registry, value) {
+                return Some(Ok(host_ids::identifier_of_text(id)));
+            }
             if registry == "minecraft:block_entity_type"
                 && let Some(id) = crate::runtime::game_object::text(value)
                 && let Some(id) = id.strip_prefix("client/block-entity-type/")
@@ -500,12 +557,21 @@ fn registry_call(
             if host.observed_registry_entry(registry, &id).is_some() {
                 return Some(Ok(Value::Int(1)));
             }
-            if registry == "minecraft:entity_type" {
-                return Some(Ok(Value::Int(i32::from(
-                    crate::runtime::vanilla_entity_types::ENTITY_TYPES.contains(&id.as_ref()),
-                ))));
+            if matches!(registry, "minecraft:block" | "minecraft:item") {
+                if vanilla_value(registry, &id).is_some() {
+                    return Some(Ok(Value::Int(1)));
+                }
+                return Some(host.unknown_host_call(r));
             }
-            Some(Ok(Value::Int(0)))
+            // `handle(id).is_some()` without building the handle (#696's rule: an
+            // entity type outside the vanilla table is counted, never answered false).
+            if registry == "minecraft:entity_type" {
+                if crate::runtime::vanilla_entity_types::ENTITY_TYPES.contains(&id.as_ref()) {
+                    return Some(Ok(Value::Int(1)));
+                }
+                return Some(host.unknown_host_call(r));
+            }
+            Some(host.unknown_host_call(r))
         }
         _ => None,
     }
@@ -752,6 +818,16 @@ pub(crate) fn instance_call(
         return registry_call(host, r, receiver, args);
     }
     let parts = parts(receiver)?;
+    // Inherited Object members use this host kind's fixed class and identity
+    // methods in StdHost's common dispatch.
+    if matches!(
+        (r.name.as_str(), r.descriptor.as_str()),
+        ("getClass", "()Ljava/lang/Class;")
+            | ("equals", "(Ljava/lang/Object;)Z")
+            | ("hashCode", "()I")
+    ) {
+        return None;
+    }
     let answer = match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
         (HOLDER | OWNER, "key", "()Lnet/minecraft/resources/ResourceKey;") => Ok(entry_key(&parts)),
         (HOLDER | OWNER, "value", "()Ljava/lang/Object;") => {

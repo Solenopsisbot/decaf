@@ -81,6 +81,7 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<Option<String>, NativeError> {
+        refuse_unknown_value(value)?;
         if self.is_counted_string(value)
             || self
                 .uncertain_reachable(value, &object_to_string())
@@ -90,6 +91,7 @@ impl<H: Host> Runtime<'_, H> {
         }
         if matches!(value, Value::Ref(Some(_))) || crate::jar_object::is_object(value) {
             if let Some(result) = self.runtime_value_of(value, class, method)? {
+                refuse_unknown_value(&result)?;
                 if self.is_counted_string(&result) {
                     return Ok(None);
                 }
@@ -197,7 +199,8 @@ impl<H: Host> Runtime<'_, H> {
             descriptor: TO_STRING.into(),
         };
         if let Some(counted) = self.concrete_subclass_callback(&typed, value) {
-            self.host.unknown_operand_call(&counted)?;
+            let unknown = self.host.unknown_operand_call(&counted)?;
+            refuse_unknown_value(&unknown)?;
         }
         // `Object.toString()` (an identity hash), an enum constant this run
         // has no name for, or a platform superclass's method: the host answers
@@ -259,10 +262,10 @@ impl<H: Host> Runtime<'_, H> {
         // A stream's `toString` is its stage class and identity hash: counted,
         // and its marker never printed (`stream_pipeline::STREAM_TEXT`).
         if self.is_live_stream(marker) {
-            self.host.unknown_operand_call(&object_to_string())?;
-            return Ok(Some(Value::Ref(Some(
-                crate::stream_pipeline::STREAM_TEXT.into(),
-            ))));
+            return self
+                .host
+                .unknown_operand_call(&object_to_string())
+                .map(Some);
         }
         // A host collection holding objects only the runtime can print (#670).
         if let Some(text) = self.collection_to_string(value, false, class, method)? {
@@ -320,17 +323,17 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<String, NativeError> {
+        refuse_unknown_value(value)?;
         if self
             .uncertain_reachable(value, &object_to_string())
             .is_some()
         {
-            self.host.unknown_operand_call(&object_to_string())?;
+            let unknown = self.host.unknown_operand_call(&object_to_string())?;
+            refuse_unknown_value(&unknown)?;
             return Ok("null".into());
         }
-        if self
-            .sync_sub_list_read(&object_to_string(), value)?
-            .is_some()
-        {
+        if let Some(result) = self.sync_sub_list_read(&object_to_string(), value)? {
+            refuse_unknown_value(&result)?;
             return Ok("null".into());
         }
         if let Value::Host(handle) = value
@@ -339,12 +342,16 @@ impl<H: Host> Runtime<'_, H> {
             if let Some(text) = self.host_ref_text(handle, class, method)? {
                 return Ok(text);
             }
-            self.host.unknown_operand_call(&object_to_string())?;
+            let unknown = self.host.unknown_operand_call(&object_to_string())?;
+            refuse_unknown_value(&unknown)?;
         }
         if matches!(value, Value::Ref(Some(_))) || crate::jar_object::is_object(value) {
             match self.runtime_value_of(value, class, method)? {
                 Some(Value::Ref(Some(text))) => return Ok(text),
-                Some(_) => return Ok("null".into()),
+                Some(result) => {
+                    refuse_unknown_value(&result)?;
+                    return Ok("null".into());
+                }
                 None => {}
             }
             if let Some(text) = self.host.modelled_to_string_checked(value)? {
@@ -355,7 +362,8 @@ impl<H: Host> Runtime<'_, H> {
             // as its key without a count.
             if !matches!(value, Value::Ref(Some(text)) if crate::value_class::is_plain_string(text))
             {
-                self.host.unknown_operand_call(&object_to_string())?;
+                let unknown = self.host.unknown_operand_call(&object_to_string())?;
+                refuse_unknown_value(&unknown)?;
             }
         }
         java_value_text(&mut *self.host, value, desc)

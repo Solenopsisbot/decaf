@@ -1,6 +1,6 @@
 //! The static codec shape used by loot-function subclasses: `commonFields(i).and(i.group(...))`.
-//! The fixture is compiled with tiny vanilla/DFU stubs and checks that a bounded refusal remains
-//! counted and non-null instead of becoming an impossible NPE at `Products.P1.and`.
+//! The fixture is compiled with tiny vanilla/DFU stubs and checks that observing the counted
+//! codec refuses before it can become an impossible Java exception or null decision.
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 use horizon_native_java::StdHost;
@@ -84,10 +84,10 @@ public final class SpellShape extends LootItemConditionalFunction {
 ];
 
 #[test]
-fn static_common_fields_and_group_stay_non_null_when_counted() {
+fn static_common_fields_and_group_refuse_counted_result_observation() {
     let fixture = Fixture::build("spell-loot-common-fields", SOURCES);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let _value = fixture
+    let error = fixture
         .jar
         .invoke_method(
             "demo/SpellShape",
@@ -96,13 +96,17 @@ fn static_common_fields_and_group_stay_non_null_when_counted() {
             None,
             &mut host,
         )
-        .expect("the static codec lambda must not throw");
+        .expect_err("a counted codec cannot drive the null decision");
+    assert!(
+        matches!(error, horizon_native_java::NativeError::UnknownValueUsed { ref call } if call.name == "mapCodec"),
+        "{error:?}"
+    );
     assert_eq!(
         host.unknown_host_calls(),
         &[ (
             "com/mojang/serialization/codecs/RecordCodecBuilder#mapCodec(Ljava/util/function/Function;)Lcom/mojang/serialization/MapCodec;".into(),
             1,
         ) ],
-        "the stubbed mapCodec call is the only unknown operation; construction must complete without an invented exception"
+        "the stubbed mapCodec call is the only unknown operation; observing it is a native refusal"
     );
 }

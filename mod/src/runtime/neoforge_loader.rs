@@ -537,10 +537,10 @@ impl StdHost {
     /// NeoForge jars' `[[mods]]`, the game (when its version was seeded) and
     /// `neoforge`.
     pub(crate) fn neoforge_mod_infos(&mut self, r: &MethodRef) -> Value {
-        *self
-            .unknown_host_calls
-            .entry(format!("{}#{}{}", r.owner, r.name, r.descriptor))
-            .or_default() += 1;
+        self.record_counted_host_call(r);
+        if self.emit_unknown_value_markers {
+            return crate::runtime::unknown_value(r);
+        }
         let mut ids = self
             .mods
             .keys()
@@ -619,8 +619,8 @@ const MODS_TOML: &str = "META-INF/neoforge.mods.toml";
 /// A jar's mod file list: `neoforge.mods.toml`, or an older NeoForge's or
 /// Forge's `mods.toml`.
 pub(crate) fn mods_toml(
-    resources: &std::collections::BTreeMap<String, Vec<u8>>,
-) -> Option<&Vec<u8>> {
+    resources: &std::collections::BTreeMap<String, crate::runtime::ResourceBytes>,
+) -> Option<&crate::runtime::ResourceBytes> {
     resources
         .get(MODS_TOML)
         .or_else(|| resources.get("META-INF/mods.toml"))
@@ -628,7 +628,7 @@ pub(crate) fn mods_toml(
 
 /// Whether `toml` (a `neoforge.mods.toml`) declares mod `id` under
 /// `modLoader="javafml"`: FML then builds an `FMLModContainer` for it.
-fn is_javafml(toml: Option<&Vec<u8>>, id: &str) -> bool {
+fn is_javafml(toml: Option<&crate::runtime::ResourceBytes>, id: &str) -> bool {
     toml.is_some_and(|bytes| javafml_mod_ids(&String::from_utf8_lossy(bytes)).contains(&id))
 }
 

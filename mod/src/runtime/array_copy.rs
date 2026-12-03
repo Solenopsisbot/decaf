@@ -161,7 +161,7 @@ impl<H: Host> Runtime<'_, H> {
             .array_data(src)?
             .bytes()
             .map(|bytes| bytes[src_pos..src_pos + length].to_vec())
-            && let Some(target) = self.arrays.get_mut(dst_key)
+            && let Some(target) = self.array_data_mut(dst_key)
             && target.copy_bytes(dst_pos, &bytes, 0, length).is_some()
         {
             return Ok(Some(Value::Void));
@@ -173,6 +173,9 @@ impl<H: Host> Runtime<'_, H> {
         let mut misfit = None;
         if checked {
             for (index, value) in slice.iter().enumerate() {
+                // A counted element cannot decide the destination type check.
+                // Do not return a counted no-op with an exact stale destination.
+                refuse_unknown_value(value)?;
                 match self.store_fits(&dst_component, value) {
                     Some(true) => {}
                     Some(false) => {
@@ -196,7 +199,7 @@ impl<H: Host> Runtime<'_, H> {
             }
             None => None,
         };
-        let Some(target) = self.arrays.get_mut(dst_key) else {
+        let Some(target) = self.array_data_mut(dst_key) else {
             return self.host.unknown_operand_call(r).map(Some);
         };
         for (offset, value) in slice.into_iter().enumerate() {

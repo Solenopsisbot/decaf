@@ -412,6 +412,17 @@ fn to_java<'l>(
             {
                 Ok(env.new_string(h.key())?.into())
             }
+            // #705: the model counted this call and holds no Java answer for it.
+            // Refuse at return (docs/hotspot/README.md, "counted placeholders"),
+            // naming the call, rather than as an unsupported result.
+            Value::Host(h) if h.kind() == HostKind::UnknownValue => {
+                raise(
+                    env,
+                    call,
+                    NativeError::UnknownValueUsed { call: call.clone() },
+                );
+                Ok(JObject::null())
+            }
             other => {
                 raise(
                     env,
@@ -856,6 +867,103 @@ mod tests {
             assert!(refusals.is_empty(), "{method}: {refusals:?}");
             eprintln!("H6REVIEW {grade} {method}");
         }
+        // Probes whose interpreter answer became a refusal with #705, and the
+        // counted call each refusal names. See the comment in the loop below.
+        const REFUSED_SINCE_705: &[(&str, &str)] = &[
+            (
+                "url",
+                "java/net/URL#openConnection()Ljava/net/URLConnection;",
+            ),
+            (
+                "http",
+                "java/net/http/HttpClient#send(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;",
+            ),
+            (
+                "dns",
+                "java/net/InetAddress#getByName(Ljava/lang/String;)Ljava/net/InetAddress;",
+            ),
+            (
+                "customConnection",
+                "java/net/URLConnection#getInputStream()Ljava/io/InputStream;",
+            ),
+            (
+                "outsideRead",
+                "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+            ),
+            (
+                "async",
+                "java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+            ),
+            ("time", "java/time/Instant#now()Ljava/time/Instant;"),
+            (
+                "random",
+                "java/security/SecureRandom#getInstanceStrong()Ljava/security/SecureRandom;",
+            ),
+            (
+                "localLookup",
+                "java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;",
+            ),
+            (
+                "getInteger",
+                "java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;",
+            ),
+            (
+                "localDate",
+                "java/time/LocalDate#now()Ljava/time/LocalDate;",
+            ),
+            (
+                "commonPool",
+                "java/util/concurrent/ForkJoinPool#commonPool()Ljava/util/concurrent/ForkJoinPool;",
+            ),
+            (
+                "stackTraces",
+                "java/lang/Thread#getAllStackTraces()Ljava/util/Map;",
+            ),
+            (
+                "calendar",
+                "java/util/Calendar#getInstance()Ljava/util/Calendar;",
+            ),
+            (
+                "poolQueue",
+                "java/util/concurrent/ThreadPoolExecutor#getQueue()Ljava/util/concurrent/BlockingQueue;",
+            ),
+            (
+                "fileAbsolute",
+                "java/io/File#getAbsoluteFile()Ljava/io/File;",
+            ),
+            (
+                "reflectedProcess",
+                "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+            ),
+            (
+                "reflectedTime",
+                "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
+            ),
+            (
+                "reflectFiles",
+                "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
+            ),
+            (
+                "fileLatin",
+                "java/nio/file/Files#readString(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+            ),
+            (
+                "defaultBeansEvent",
+                "java/beans/EventHandler#create(Ljava/lang/Class;Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
+            ),
+            (
+                "defaultXmlFactory",
+                "javax/xml/parsers/DocumentBuilderFactory#newInstance()Ljavax/xml/parsers/DocumentBuilderFactory;",
+            ),
+            (
+                "defaultCleaner",
+                "java/lang/ref/Cleaner#create(Ljava/util/concurrent/ThreadFactory;)Ljava/lang/ref/Cleaner;",
+            ),
+            (
+                "defaultPreferences",
+                "java/util/prefs/Preferences#userRoot()Ljava/util/prefs/Preferences;",
+            ),
+        ];
         let mut differences = Vec::new();
         for (method, expected) in [
             ("localService", "pack provider"),
@@ -984,6 +1092,45 @@ mod tests {
                 assert!(refusals.is_empty());
                 continue;
             }
+            // Re-measured after merging main's #705 (2026-12-04). These probes use the
+            // result of a counted call. The interpreter now refuses that use
+            // (`UnknownValueUsed`, naming the call) where it used to answer from the
+            // counted neutral placeholder. JDK 25 gives none of the expected strings
+            // below for them (it would connect, resolve, read the clock and so on).
+            // HotSpot still answers from H6's neutral placeholder, unchanged here:
+            // that is the known gap in the 2026-12-04 placeholder decision, owned by
+            // the next H2/H6 wave. Both runtimes must still count the same calls.
+            // `outsideRead` reaches the model's own unknown value, which HotSpot now
+            // refuses at return too.
+            if let Some(&(_, refused_by)) = REFUSED_SINCE_705.iter().find(|(m, _)| *m == method) {
+                let refusal_named = |error: &NativeError| {
+                    matches!(error, NativeError::UnknownValueUsed { call }
+                        if format!("{}#{}{}", call.owner, call.name, call.descriptor) == refused_by)
+                };
+                let hotspot_ok = if method == "outsideRead" {
+                    actual.as_ref().is_err_and(|e| {
+                        e.contains("decaf.rt.Refused")
+                            && e.contains("unknown value from counted host call")
+                    }) && refusals.len() == 1
+                } else {
+                    actual == Ok(Some(expected.into())) && refusals.is_empty()
+                };
+                // A refusal at `String.valueOf` is itself an operand count.
+                let mut expected_counts = hotspot_counts.clone();
+                if refused_by.starts_with("java/lang/String#valueOf") {
+                    expected_counts.push((refused_by.to_owned(), 1));
+                    expected_counts.sort();
+                }
+                let mut sorted_interpreter = interpreter_counts.clone();
+                sorted_interpreter.sort();
+                if !hotspot_ok
+                    || !reference.as_ref().is_err_and(refusal_named)
+                    || sorted_interpreter != expected_counts
+                {
+                    differences.push(format!("{method} (refused since #705 by {refused_by}): HotSpot {actual:?}, calls {hotspot_counts:?}, refusals {refusals:?}. Interpreter {reference:?}, calls {interpreter_counts:?}"));
+                }
+                continue;
+            }
             if actual != Ok(Some(expected.into()))
                 || !matches!(&reference, Ok(Value::Ref(Some(text))) if text == expected)
                 || !refusals.is_empty()
@@ -1057,10 +1204,17 @@ mod tests {
             let before = interpreter.unknown_host_calls();
             let hotspot_before = bridge::with(|s| s.host.unknown_host_calls());
             assert_eq!(hotspot(&mut env, &class, name), Ok(Some("false".into())));
-            assert!(matches!(
-                jar.invoke_method_with_args(CLASS, name, DESC, None, &[], &mut interpreter),
-                Ok(Value::Ref(Some(value))) if value == "true"
-            ));
+            // Re-measured after merging main's #705: the interpreter's counted
+            // `getDefault()` is an unknown value, and the probe's `== null` check
+            // refuses it. Before #705 the counted placeholder compared equal to
+            // null and the interpreter answered "true", which JDK 25 never does.
+            let refused =
+                jar.invoke_method_with_args(CLASS, name, DESC, None, &[], &mut interpreter);
+            assert!(
+                matches!(&refused, Err(NativeError::UnknownValueUsed { call })
+                    if format!("{}#{}{}", call.owner, call.name, call.descriptor) == counted),
+                "{name}: {refused:?}"
+            );
             assert_eq!(
                 delta(&before, interpreter.unknown_host_calls()),
                 [(counted.into(), 1)]

@@ -318,7 +318,9 @@ fn gson_to_json_tree_matches_real_gson_or_signature_fallback() {
             &mut host,
         )
         .unwrap();
-    assert_eq!(record, Value::Ref(Some("null".into())));
+    assert!(
+        matches!(record, Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    );
     assert!(
         host.unknown_host_calls()
             .iter()
@@ -336,7 +338,13 @@ fn gson_to_json_tree_matches_real_gson_or_signature_fallback() {
             &mut host,
         )
         .unwrap();
-    assert_eq!(value, Value::Ref(Some("null".into())));
-    assert_eq!(host.unknown_host_calls().len(), 1);
+    assert!(
+        matches!(value, Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    );
+    assert!(
+        host.unknown_host_calls()
+            .iter()
+            .any(|(call, _)| call.contains("Gson#toJsonTree"))
+    );
     let _ = fs::remove_dir_all(root);
 }

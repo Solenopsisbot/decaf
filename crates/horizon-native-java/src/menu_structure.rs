@@ -167,6 +167,11 @@ fn check_overrides<H: Host>(rt: &Runtime<'_, H>, class: &str) -> Result<(), Stri
                 return Err(format!("{current} overrides {name}, which lays slots out"));
             }
         }
+        if file.super_name.is_empty() {
+            return Err(format!(
+                "{class} is not an ItemCombinerMenu ({current} has no superclass)"
+            ));
+        }
         current = file.super_name.clone();
     }
     Err(format!("{class}'s superclass chain is too deep"))
@@ -444,6 +449,9 @@ fn declaring_jar_class<H: Host>(rt: &Runtime<'_, H>, r: &MethodRef) -> Option<St
         if file.method(&r.name, &r.descriptor).is_some() {
             return Some(current);
         }
+        if file.super_name.is_empty() {
+            return None;
+        }
         current = file.super_name.clone();
     }
     Some(current)
@@ -465,7 +473,7 @@ fn method_code<'a, H: Host>(
         .ok_or_else(|| format!("{class} is not a jar class"))?;
     let code = file
         .method(name, descriptor)
-        .and_then(|method| method.code.clone())
+        .and_then(|method| method.code.as_deref().map(<[u8]>::to_vec))
         .ok_or_else(|| format!("{class}.{name}{descriptor} has no code"))?;
     let handlers = file
         .exception_handlers(name, descriptor)

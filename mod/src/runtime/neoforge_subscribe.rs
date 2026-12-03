@@ -43,9 +43,7 @@ use crate::runtime::events::ListenerCallback;
 use crate::runtime::neoforge_bus::{
     BusKind, BusListener, bus_kind, bus_value, class_text, illegal_argument,
 };
-use crate::runtime::{
-    AnnotationValue, ClassFile, Host, Method, MethodRef, NativeError, Reader, Runtime, Value, utf8,
-};
+use crate::runtime::{AnnotationValue, Host, Method, MethodRef, NativeError, Runtime, Value};
 
 const SUBSCRIBE_EVENT: &str = "Lnet/neoforged/bus/api/SubscribeEvent;";
 const ACC_INTERFACE: u16 = 0x0200;
@@ -177,7 +175,9 @@ impl<H: Host> Runtime<'_, H> {
             )));
         }
         let (superclass, interfaces) = (file.super_name.clone(), file.interface_names());
-        self.check_supertypes(registered, &superclass, depth + 1)?;
+        if !superclass.is_empty() {
+            self.check_supertypes(registered, &superclass, depth + 1)?;
+        }
         for interface in interfaces {
             self.check_supertypes(registered, &interface, depth + 1)?;
         }
@@ -272,8 +272,8 @@ impl<H: Host> Runtime<'_, H> {
         );
         let handler = MethodRef {
             owner: class.to_owned(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         };
         let listener = BusListener {
             bus: bus.clone(),
@@ -305,6 +305,7 @@ impl<H: Host> Runtime<'_, H> {
         let mut at = class.to_owned();
         for _ in 0..32 {
             match self.class(&at) {
+                Some(file) if file.super_name.is_empty() => return at == "java/lang/Object",
                 Some(file) => at = file.super_name.clone(),
                 None => {
                     return [
@@ -372,58 +373,4 @@ fn simple_name(class: &str) -> &str {
         Some((_, inner)) => inner.trim_start_matches(|c: char| c.is_ascii_digit()),
         None => name,
     }
-}
-
-/// The classes one method's `Exceptions` attribute names, read back from the class bytes.
-pub(crate) fn method_exceptions(
-    file: &ClassFile,
-    name: &str,
-    descriptor: &str,
-) -> Option<Vec<String>> {
-    let mut r = file.reader_after_pool()?;
-    let pool = &file.pool;
-    r.skip(6).ok()?;
-    let interfaces = r.u2().ok()? as usize;
-    r.skip(interfaces * 2).ok()?;
-    let fields = r.u2().ok()?;
-    for _ in 0..fields {
-        r.skip(6).ok()?;
-        skip_attributes(&mut r)?;
-    }
-    let methods = r.u2().ok()?;
-    for _ in 0..methods {
-        r.skip(2).ok()?;
-        let this_name = utf8(pool, r.u2().ok()?).ok()?;
-        let this_descriptor = utf8(pool, r.u2().ok()?).ok()?;
-        if this_name != name || this_descriptor != descriptor {
-            skip_attributes(&mut r)?;
-            continue;
-        }
-        let count = r.u2().ok()?;
-        let mut thrown = Vec::new();
-        for _ in 0..count {
-            let attribute = utf8(pool, r.u2().ok()?).ok()?;
-            let length = r.u4().ok()? as usize;
-            if attribute != "Exceptions" {
-                r.skip(length).ok()?;
-                continue;
-            }
-            let classes = r.u2().ok()?;
-            for _ in 0..classes {
-                thrown.push(crate::runtime::class_name(pool, r.u2().ok()?).ok()?);
-            }
-        }
-        return Some(thrown);
-    }
-    None
-}
-
-fn skip_attributes(r: &mut Reader<'_>) -> Option<()> {
-    let count = r.u2().ok()?;
-    for _ in 0..count {
-        r.skip(2).ok()?;
-        let length = r.u4().ok()? as usize;
-        r.skip(length).ok()?;
-    }
-    Some(())
 }

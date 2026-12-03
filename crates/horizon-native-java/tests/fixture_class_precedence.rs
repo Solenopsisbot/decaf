@@ -16,7 +16,7 @@
 #[path = "support/scratch.rs"]
 mod scratch;
 
-use horizon_native_java::{NativeJar, RunLoader, StdHost, Value};
+use horizon_native_java::{NativeError, NativeJar, RunLoader, StdHost, Value};
 use std::{
     fs,
     io::Write,
@@ -218,20 +218,20 @@ fn run(jar: &NativeJar, links: &[&NativeJar], method: &str) -> (String, Vec<(Str
     for (index, link) in links.iter().enumerate() {
         host.link_jar(format!("link-{index}"), link).unwrap();
     }
-    let text = match jar
-        .invoke_method_with_args(
-            "demo/Probe",
-            method,
-            "()Ljava/lang/String;",
-            None,
-            &[],
-            &mut host,
-        )
-        .unwrap_or_else(|error| panic!("{method} failed: {error}"))
-    {
-        Value::Ref(Some(text)) => text,
-        // The host model's neutral answer for a call it counts.
-        Value::Ref(None) => "null".to_owned(),
+    let result = jar.invoke_method_with_args(
+        "demo/Probe",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    );
+    let text = match result {
+        Ok(Value::Ref(Some(text))) => text,
+        Err(NativeError::UnknownValueUsed { .. }) => "refused".to_owned(),
+        Ok(Value::Host(handle)) if handle.kind() == horizon_native_java::HostKind::UnknownValue => {
+            "opaque".to_owned()
+        }
         other => panic!("{method} did not return a string: {other:?}"),
     };
     (text, host.unknown_host_calls())
@@ -276,14 +276,14 @@ fn a_neoforge_run_keeps_the_host_model_over_a_jars_copy() {
     assert_eq!(probe.run_loader(), RunLoader::NeoForge);
     let port = classes.jar("port", PORT_META, &["net"]);
     let (text, unknown) = run(&probe, &[&port], "track");
-    assert_ne!(text, "jar-copy:1");
+    assert_eq!(text, "refused");
     assert!(
         unknown.iter().any(|(call, _)| call
             == "net/neoforged/fml/config/ConfigTracker#registerConfig(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
         "{unknown:?}"
     );
     let (text, _) = run(&probe, &[&port], "build");
-    assert_ne!(text, "root>init/general");
+    assert_eq!(text, "opaque");
 }
 
 #[test]
@@ -291,7 +291,7 @@ fn a_fabric_run_without_a_copy_keeps_the_host_model() {
     let classes = Classes::compile("fabric-none");
     let probe = classes.jar("probe", FABRIC_META, &["demo"]);
     let (text, unknown) = run(&probe, &[], "track");
-    assert_ne!(text, "jar-copy:1");
+    assert_eq!(text, "refused");
     assert!(
         unknown.iter().any(|(call, _)| call
             == "net/neoforged/fml/config/ConfigTracker#registerConfig(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),

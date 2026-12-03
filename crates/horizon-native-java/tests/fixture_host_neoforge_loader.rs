@@ -131,7 +131,43 @@ fn run(test: &str, method: &str) -> (String, Vec<(String, usize)>) {
         .with_mod("dep", "unknown");
     let mut host = fixture.jar.seed_host(seed);
     host.link_jar("lib", &neoforge_jar(LIB_TOML)).unwrap();
-    let text = fixture.text_on(&mut host, method);
+    let text = if matches!(method, "mods" | "dependencyFile") {
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+            ),
+            "{result:?}"
+        );
+        "refused".to_owned()
+    } else if method == "forged" {
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        match result {
+            Ok(horizon_native_java::Value::Ref(Some(text))) => text,
+            Ok(horizon_native_java::Value::Host(handle))
+                if handle.kind() == horizon_native_java::HostKind::UnknownValue =>
+            {
+                "opaque".into()
+            }
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => "refused".into(),
+            other => panic!("{other:?}"),
+        }
+    } else {
+        fixture.text_on(&mut host, method)
+    };
     (text, host.unknown_host_calls())
 }
 
@@ -166,7 +202,7 @@ fn the_loaders_objects_answer_as_java_25() {
 /// jar's two, `other`, `minecraft`, `neoforge`), and holds the container's
 /// own `IModInfo`.
 #[test]
-fn get_mods_is_counted_and_never_short() {
+fn get_mods_is_counted_and_its_contents_cannot_be_observed() {
     let (text, unknown) = run("mods", "mods");
     assert!(
         unknown
@@ -174,17 +210,7 @@ fn get_mods_is_counted_and_never_short() {
             .any(|(call, _)| call == "net/neoforged/fml/ModList#getMods()Ljava/util/List;"),
         "{unknown:?}"
     );
-    let (java_ids, java_holds) = expected("mods").split_once('|').unwrap();
-    let (ids, holds) = text.split_once('|').unwrap();
-    assert_eq!(holds, java_holds, "{text}");
-    for id in java_ids.trim_matches(['[', ']']).split(", ") {
-        assert!(
-            ids.trim_matches(['[', ']'])
-                .split(", ")
-                .any(|listed| listed == id),
-            "{id} missing from {text}"
-        );
-    }
+    assert_eq!(text, "refused");
 }
 
 /// `getModFileById` of a mod the host only assumes present (a dependency

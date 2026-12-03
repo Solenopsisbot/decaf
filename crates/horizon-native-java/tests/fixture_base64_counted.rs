@@ -121,7 +121,14 @@ fn an_objects_text_and_class_are_counted_not_guessed() {
         "encoder_cast",
     ] {
         let (answer, counted) = run(name);
-        assert!(answer.is_ok(), "{name}: {answer:?}");
+        if matches!(name, "encoder_text" | "decoder_text") {
+            assert!(
+                matches!(&answer, Err(error) if error.starts_with("UnknownValueUsed")),
+                "{name}: {answer:?}"
+            );
+        } else {
+            assert!(answer.is_ok(), "{name}: {answer:?}");
+        }
         assert!(
             !counted.is_empty(),
             "{name}: the object's text, class or type must not be invented"

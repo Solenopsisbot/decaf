@@ -99,9 +99,20 @@ properties, so no mod or environment can select another configuration file or cl
 
 `Locale.getDefault()` and `TimeZone.getDefault()` pass, and so do the JDK operations that use them
 implicitly, such as `String.format` and `DateFormat`. The player's real locale and timezone are the
-true answer, where the interpreter counts these calls and answers a placeholder. This is a
+true answer, where the interpreter counts these calls and (since #705) refuses any use of the unknown value it
+returns, such as the probe's `== null` check. This is a
 deliberate HotSpot-better difference. `Locale.setDefault` and `TimeZone.setDefault` count. Nothing
 in production pins either value; the parity harness pins them only to compare the two runtimes.
+
+## Counted placeholders after #705 (main merge, 2026-12-04)
+
+On `main` the interpreter answers a counted reference call with an unknown value and refuses any use of it. The sandbox
+still hands Java the neutral answer it computes for a counted gated call (`null`, an empty collection or array). In
+`mod_boundary_matches_interpreter_and_blocks_privileged_calls`, 24 probes now differ: HotSpot gives the same answer as
+before, and the interpreter refuses, naming the counted call. Both count the same calls. `REFUSED_SINCE_705` in the
+test lists the 24 probes. JDK 25 gives none of those answers; they are the gap the 2026-12-04 placeholder decision in
+`README.md` leaves for the next H2/H6 wave. A model answer that is itself an unknown value (`outsideRead`, which reads
+a file outside the game directory) is refused at return with `UnknownValueUsed`.
 
 ## Rewrite cache
 

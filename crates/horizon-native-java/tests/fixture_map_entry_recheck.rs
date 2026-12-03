@@ -334,7 +334,21 @@ fn expected(method: &str) -> &'static str {
 
 fn run(fixture: &javac_fixture::Fixture, method: &str) -> (String, Vec<(String, usize)>) {
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = fixture.text_on(&mut host, method);
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    let text = match result {
+        Ok(horizon_native_java::Value::Ref(Some(text))) => text,
+        Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => {
+            assert!(host.unknown_host_call_count() > 0, "{method}");
+            "refused".into()
+        }
+        other => panic!("{method}: {other:?}"),
+    };
     (text, host.unknown_host_calls())
 }
 

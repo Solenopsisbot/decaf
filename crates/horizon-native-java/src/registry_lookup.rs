@@ -17,10 +17,13 @@ pub(crate) fn instance_call(
     let Some(registry) = crate::host_registry::registry_id(receiver) else {
         return Some(host.unknown_host_call(r));
     };
+    if registry != "minecraft:root" {
+        return None;
+    }
     let Some(id) = args.first().and_then(crate::host_ids::named_id) else {
         return Some(host.unknown_host_call(r));
     };
-    if registry != "minecraft:root" || !crate::vanilla_registries::is_built_in(&id) {
+    if !crate::vanilla_registries::is_built_in(&id) {
         return Some(host.unknown_host_call(r));
     }
     Some(Ok(crate::host_optional::optional_wrap(
