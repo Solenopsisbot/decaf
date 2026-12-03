@@ -24,6 +24,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SPIKE = ROOT / "crates/decaf-hotspot"
 DEFAULT_OUTPUT = Path("scratch/results/parity.json")
+SHIMS = ROOT / "scratch/parity-shims"
 CLASSES = ("MATCH", "HOTSPOT_BETTER", "HOTSPOT_UNVERIFIED", "HOTSPOT_WORSE",
            "DIVERGENT", "INTERPRETER_CENSUS_BUG", "PROCESS_FAILURE", "UNSTABLE")
 PROGRESS = {"refused": 0, "partial": 1, "hollow": 2, "ran-clean": 2}
@@ -71,6 +72,10 @@ def stop(stage, detail):
                 "error_class": "NoEntrypoint", "detail": detail}
     locations = {"load": "NativeJar::from_path", "seed": "NativeJar::try_seed_host"}
     error_class = error[1].replace("/", ".") if error else "OpaqueRefusal"
+    native = re.search(r"(?:^|: )([A-Z]\w+)(?=\(| \{)", detail)
+    if not error and native:
+        error_class = "NativeError::" + native[1]
+        message = detail[native.end():]
     return {"stage": stage, "site": site or entry or locations.get(stage), "entry": entry,
             "error_class": error_class,
             "message": message, "causes": causes, "detail": detail}
@@ -324,8 +329,8 @@ def warm_measurements(rows, root, args, tmp, libs):
     for row in rows:
         loader = "neoforge" if row["kind"].startswith("neoforge") else "fabric"
         manifest.append({"jar": row["jar"], "path": str(root / row["jar"]), "kind": row["kind"],
-                         "facts": str(SPIKE / f"facts/{loader}.txt"),
-                         "shims": str(ROOT / f"scratch/build/shims-{loader}.jar")})
+                         "facts": str(SHIMS / loader / "facts.txt"),
+                         "shims": str(SHIMS / loader / "shims.jar")})
     cp = os.pathsep.join(map(str, [ROOT / "scratch/build/classes", *libs]))
     with tempfile.TemporaryDirectory(dir=tmp) as work:
         path = Path(work) / "manifest.json"
@@ -365,11 +370,13 @@ def run(args):
         raise ValueError("missing runtime libraries in scratch/libs")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.output.parent.resolve()
+    shim_artifacts = {side: {f: hashlib.sha256((SHIMS / side / f).read_bytes()).hexdigest()
+                            for f in ("shims.jar", "facts.txt")} for side in ("fabric", "neoforge")}
     for jar in jars:
         rel = jar.relative_to(root)
         # The corpus directory wins for dual-loader jars.
         loader = {"fabric": "fabric", "neoforge": "neoforge", "oracle": "neoforge"}[rel.parts[0]]
-        cp = os.pathsep.join(map(str, [build / "classes", build / f"shims-{loader}.jar", *libs]))
+        cp = os.pathsep.join(map(str, [build / "classes", SHIMS / loader / "shims.jar", *libs]))
         for kind in stages(jar, loader):
             cmd = [ROOT / "target/fast/horizon-native-java", "--parity-facts"]
             if kind == "main-client":
@@ -380,7 +387,7 @@ def run(args):
             if (first["verdict"], first["reason"]) != ("refused", "no entrypoint"):
                 break
         hcmd = [SPIKE / "target/release/decaf-hotspot", "run", "--facts-json", "--facts",
-                SPIKE / f"facts/{loader}.txt", "--cp", cp, "--kind", kind, jar]
+                SHIMS / loader / "facts.txt", "--cp", cp, "--kind", kind, jar]
         decaf = summarize([first] + [sample(cmd, "decaf", kind, args.timeout, tmp)
                                      for _ in range(args.runs - 1)])
         hotspot = summarize([sample(hcmd, "hotspot", kind, args.timeout, tmp)
@@ -394,7 +401,7 @@ def run(args):
     warm_measurements(results, root, args, tmp, libs)
     counts = Counter(r["class"] for r in results)
     data = {"schema_version": 2, "repetitions": args.runs,
-            "counts": {k: counts[k] for k in CLASSES}, "jars": results}
+            "shim_sha256": shim_artifacts, "counts": {k: counts[k] for k in CLASSES}, "jars": results}
     with tempfile.NamedTemporaryFile("w", dir=args.output.parent, delete=False) as pending:
         json.dump(data, pending, indent=2, ensure_ascii=False)
         pending.write("\n")
@@ -409,8 +416,32 @@ set -eo pipefail
 . crates/decaf-hotspot/scripts/build.sh
 set -e
 env -u RUST_MIN_STACK cargo build --locked --profile fast -p horizon-native-java
+python3 tools/hotspot_parity.py --self-test
 corpus=$(mktemp -d scratch/parity-corpus.XXXXXX)
 trap 'rm -rf -- "$corpus"' EXIT
+# Published full 26.3 artifacts and checksums from docs/hotspot/shims.md.
+# The H2 and compatibility bridges have different native calling conventions.
+javap -classpath scratch/build/classes decaf.rt.Bridge > "$corpus/bridge-api"
+if grep -q 'native long invoke0(' "$corpus/bridge-api"; then
+  fabric_key=977250daa-h2/fabric
+  fabric_sha=f941fe299f14bd2a790540980c1e668f736f9516b3b662739c531af8a03fa652
+  neoforge_key=977250daa-h2/neoforge
+  neoforge_sha=e94fcb81e473f5b5a6c0751d4c73d1c8e1a6501fbd658c522f8cabe862053f0f
+else
+  fabric_key=57c40b4f3/fabric
+  fabric_sha=5b481d33d8e80c65c63444c6ade7582ae4a5fed70eee448e7f2bb91767dcf547
+  neoforge_key=977250daa-compatibility/neoforge
+  neoforge_sha=fbff01f039543bd9050b5fcaf489a0e52a1cc05aa7b65d76495d56c90096209f
+fi
+for group in fabric neoforge; do
+  key="${group}_key"
+  sha="${group}_sha"
+  archive="$corpus/$group.tgz"
+  curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot-shims/${!key}.tgz" -o "$archive"
+  echo "${!sha}  $archive" | sha256sum -c -
+  mkdir -p "scratch/parity-shims/$group"
+  tar xf "$archive" -C "scratch/parity-shims/$group"
+done
 for group in fabric neoforge oracle; do
   curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/pack-memory/$group.tar" |
     tar xf - -C "$corpus"
@@ -433,6 +464,22 @@ export DECAF_JVM_OPTS="-XX:+UseSerialGC -XX:+UseCompactObjectHeaders -Xmx640m"
 
 def self_test():
     with tempfile.TemporaryDirectory() as tmp:
+        cli = ROOT / "target/fast/horizon-native-java"
+        if cli.is_file():
+            # Golden stdout from the legacy release CLI. This refused entrypoint
+            # acquired three extra fields before the census became opt-in.
+            jar = Path(tmp) / "mod.jar"
+            with zipfile.ZipFile(jar, "w") as archive:
+                archive.writestr("fabric.mod.json", json.dumps(
+                    {"id": "demo", "version": "1", "entrypoints": {"main": ["demo.Missing"]}}))
+            old = subprocess.run([cli, "--json", jar, "main"], capture_output=True)
+            expected = (br'{"status":"error","stage":"execute","error":"main demo.Missing: MissingMethod(\"class demo.Missing\")",'
+                        b'"unknown_host_call_count":0,"unknown_host_calls":[],"parked_threads":[]}\n')
+            assert (old.returncode, old.stdout, old.stderr) == (1, expected, b"")
+            opt_in = subprocess.check_output([cli, "--parity-facts", jar, "main"])
+            failure = normalize(json.loads(opt_in), "decaf", "main")["stops"][0]
+            assert (failure["stage"], failure["site"], failure["error_class"]) == (
+                "entrypoints", "demo.Missing", "NativeError::MissingMethod")
         for program, expected in (("import time; time.sleep(2)", "timeout"),
                                   ("import os, signal; os.kill(os.getpid(), signal.SIGKILL)", "crash")):
             facts = sample([sys.executable, "-c", program], "decaf", "main", 0.2, tmp)
