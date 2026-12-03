@@ -9,7 +9,9 @@ final class Audited {
             "ByteArrayOutputStream", "StringReader", "StringWriter", "BufferedReader", "BufferedWriter",
             "BufferedInputStream", "BufferedOutputStream", "InputStreamReader", "OutputStreamWriter",
             "DataInputStream", "DataOutputStream", "PrintStream", "PrintWriter", "Closeable",
-            "FilterInputStream", "FilterOutputStream", "FilterReader", "FilterWriter");
+            "FilterInputStream", "FilterOutputStream", "FilterReader", "FilterWriter", "DataInput", "DataOutput");
+    private static final Set<String> HEAP_BUFFERS = Set.of("Buffer", "ByteBuffer", "CharBuffer", "ShortBuffer",
+            "IntBuffer", "LongBuffer", "FloatBuffer", "DoubleBuffer", "ByteOrder");
 
     private Audited() {}
 
@@ -32,8 +34,7 @@ final class Audited {
         }
         if (owner.startsWith("java/nio/")) {
             // Heap buffers only. Direct buffers and mapping APIs are outside this family.
-            return (owner.equals("java/nio/ByteBuffer") || owner.equals("java/nio/Buffer"))
-                    && !name.equals("allocateDirect");
+            return HEAP_BUFFERS.contains(owner.substring(9)) && !name.equals("allocateDirect");
         }
         return purePackage(owner);
     }

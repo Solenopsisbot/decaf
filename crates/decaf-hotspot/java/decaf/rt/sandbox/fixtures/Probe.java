@@ -559,7 +559,60 @@ public final class Probe {
         throw new IllegalStateException("line marker");
     }
 
-    private static final class HotExecutor implements java.util.concurrent.Executor {
+    private enum Flag { FIRST, OTHER }
+
+    private static int classify(Object value) {
+        return switch (value) {
+            case Flag.FIRST -> 1;
+            case Flag ignored -> 2;
+            default -> 0;
+        };
+    }
+
+    @SuppressWarnings("removal")
+    public static String pureRoundFour() throws Exception {
+        var image = new java.awt.image.BufferedImage(2, 2, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        var raster = image.getRaster();
+        var point = new java.awt.geom.Point2D.Double(3, 4);
+        var buffer = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+        buffer.put(42);
+        var bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutput output = new java.io.DataOutputStream(bytes);
+        output.writeInt(42);
+        java.io.DataInput input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray()));
+        int privileged = java.security.AccessController.doPrivileged((java.security.PrivilegedAction<Integer>) () -> 42);
+        boolean parked = !new Thread().isAlive();
+        boolean holds;
+        synchronized (bytes) { holds = Thread.holdsLock(bytes); }
+        var seeded = new java.util.SplittableRandom(42);
+        new java.util.concurrent.ScheduledThreadPoolExecutor(1);
+        return Boolean.toString(new java.awt.Color(1, 2, 3).getBlue() == 3 && raster.getDataBuffer().getSize() == 4
+                && point.distance(0, 0) == 5 && buffer.get(0) == 42 && input.readInt() == 42 && privileged == 42
+                && parked && holds && seeded.nextInt() == new java.util.SplittableRandom(42).nextInt()
+                && new java.util.Date(42).getTime() == 42 && classify(Flag.FIRST) == 1 && classify(Flag.OTHER) == 2);
+    }
+
+    private static class ParkedScheduler extends java.util.concurrent.ScheduledThreadPoolExecutor {
+        ParkedScheduler() { super(1); }
+    }
+
+    public static String parkedScheduler() {
+        java.util.concurrent.ScheduledExecutorService pool = new ParkedScheduler();
+        Runnable task = () -> { throw new AssertionError("must stay parked"); };
+        return Boolean.toString(pool.schedule(task, 0, TimeUnit.SECONDS) == null);
+    }
+
+    public static String jul() {
+        var logger = java.util.logging.Logger.getLogger("decaf.h6.logger");
+        java.util.logging.LogManager.getLogManager().reset();
+        logger.warning("h6-jul-capture");
+        new IllegalStateException("h6-stack-capture").printStackTrace();
+        var record = new java.util.logging.LogRecord(java.util.logging.Level.WARNING, "hidden time");
+        return Boolean.toString(record.getInstant() == null &&
+                new java.util.logging.SimpleFormatter().format(record) == null);
+    }
+
+    private static class HotExecutor implements java.util.concurrent.Executor {
         int value;
         HotExecutor(int value) { this.value = value; }
         @Override public void execute(Runnable ignored) { value = Integer.rotateLeft(value ^ 12345, 5) + 33; }
@@ -576,6 +629,42 @@ public final class Probe {
         java.util.concurrent.Executor executor = local;
         executor.execute(() -> {});
         return local.value;
+    }
+
+    public static int hotExecutorMega(int seed) {
+        HotExecutor local = switch (seed & 7) {
+            case 0 -> new HotExecutor(seed) {};
+            case 1 -> new HotExecutor(seed) {};
+            case 2 -> new HotExecutor(seed) {};
+            case 3 -> new HotExecutor(seed) {};
+            case 4 -> new HotExecutor(seed) {};
+            case 5 -> new HotExecutor(seed) {};
+            case 6 -> new HotExecutor(seed) {};
+            default -> new HotExecutor(seed) {};
+        };
+        java.util.concurrent.Executor executor = local;
+        executor.execute(() -> {});
+        return local.value;
+    }
+
+    public static final Integer REFLECT_VALUE = 12345;
+    private static final java.lang.reflect.Field HOT_FIELD;
+    private static final java.lang.reflect.Method HOT_METHOD;
+    static {
+        try {
+            HOT_FIELD = Probe.class.getField("REFLECT_VALUE");
+            HOT_METHOD = Probe.class.getMethod("hot", int.class);
+        } catch (ReflectiveOperationException error) {
+            throw new ExceptionInInitializerError(error);
+        }
+    }
+
+    public static int hotField(int seed) throws Exception {
+        return Integer.rotateLeft(seed ^ (Integer) HOT_FIELD.get(null), 5) + 33;
+    }
+
+    public static int hotMethod(int seed) throws Exception {
+        return (Integer) HOT_METHOD.invoke(null, seed);
     }
 
     public static int hot(int seed) {

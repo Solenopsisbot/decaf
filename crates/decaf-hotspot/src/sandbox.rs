@@ -34,6 +34,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: refusal_count as *mut c_void,
             },
             NativeMethod {
+                name: "logRefusal".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: log_refusal as *mut c_void,
+            },
+            NativeMethod {
                 name: "refusalAt".into(),
                 sig: "(I)Ljava/lang/String;".into(),
                 fn_ptr: refusal_at as *mut c_void,
@@ -57,6 +62,14 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
         ],
     )
     .map_err(|e| format!("RegisterNatives (sandbox): {e}"))
+}
+
+extern "system" fn log_refusal(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString<'_>) {
+    native::boundary(&mut env, (), |env| {
+        if let Ok(text) = env.get_string(&what) {
+            bridge::log_refusal(text.into());
+        }
+    });
 }
 
 extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
@@ -162,7 +175,6 @@ extern "system" fn model<'l>(
             Err(e) => {
                 if !env.exception_check().unwrap_or(true) {
                     let message = e.to_string();
-                    bridge::with(|s| s.refusals.push(message.clone()));
                     let _ = env.throw_new("decaf/rt/Refused", message);
                 }
                 std::ptr::null_mut()
@@ -433,7 +445,6 @@ fn raise(env: &mut JNIEnv<'_>, call: &MethodRef, error: NativeError) {
         let _ = env.exception_clear();
     }
     let message = format!("{}#{}{}: {error}", call.owner, call.name, call.descriptor);
-    bridge::with(|s| s.refusals.push(message.clone()));
     let _ = env.throw_new("decaf/rt/Refused", message);
 }
 
@@ -501,6 +512,51 @@ mod tests {
         let cache_probe = rt.join("sandbox/fixtures/CacheProbe.java");
         compile.push(cache_probe.to_str().unwrap());
         tool("javac", &compile);
+        let policy_overlay = scratch.0.join("policy-overlay");
+        let mutated_policy = scratch.0.join("Policy.java");
+        let policy = std::fs::read_to_string(rt.join("sandbox/Policy.java")).unwrap();
+        let changed = policy.replace("\"currentTimeMillis\", ", "").replace(
+            "case \"exit\", \"setProperty\"",
+            "case \"currentTimeMillis\", \"exit\", \"setProperty\"",
+        );
+        assert_ne!(policy, changed);
+        std::fs::write(&mutated_policy, changed).unwrap();
+        tool(
+            "javac",
+            &[
+                "--release",
+                "25",
+                "-cp",
+                classes.to_str().unwrap(),
+                "-d",
+                policy_overlay.to_str().unwrap(),
+                mutated_policy.to_str().unwrap(),
+            ],
+        );
+        let alternate_path = std::env::join_paths([&policy_overlay, &classes]).unwrap();
+        let setting = format!(
+            "-Ddecaf.rewrite.cache={}",
+            scratch.0.join("policy-cache").display()
+        );
+        for (class_path, hits, action) in [
+            (classes.as_os_str(), "0", "3"),
+            (classes.as_os_str(), "1", "3"),
+            (alternate_path.as_os_str(), "0", "1"),
+            (alternate_path.as_os_str(), "1", "1"),
+        ] {
+            tool(
+                "java",
+                &[
+                    &setting,
+                    "-cp",
+                    class_path.to_str().unwrap(),
+                    "decaf.rt.CacheProbe",
+                    scratch.0.to_str().unwrap(),
+                    hits,
+                    action,
+                ],
+            );
+        }
         tool(
             "javac",
             &[
@@ -583,8 +639,11 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Mod logging and stack traces reach the console sink, never the host's stderr.
+            assert!(!stderr.contains("h6-jul-capture"), "{stderr}");
             if std::env::var_os("DECAF_H6_REVIEW").is_some() {
-                eprint!("{}", String::from_utf8_lossy(&output.stderr));
+                eprint!("{stderr}");
             }
             return;
         }
@@ -749,7 +808,9 @@ mod tests {
                 )
             });
             let exact_answer = match method {
-                "reentrantLock" | "semaphore" | "printStackTrace" => Some("true"),
+                "reentrantLock" | "semaphore" | "printStackTrace" | "identityHash" => Some("true"),
+                "threadInterruptedFlag" => Some("false"),
+                "messageDigest" => Some("20"),
                 "rwLock" => Some("ok"),
                 "bitSet" | "atomicUpdate" => Some("2"),
                 "streamSupport" => Some("3"),
@@ -774,15 +835,6 @@ mod tests {
                     "{method}: {baseline:?}"
                 );
                 "HotSpot-better"
-            } else if method == "julLogger" {
-                assert!(matches!(&baseline, Ok(Value::Ref(Some(name))) if name == "decaf.h6"));
-                assert!(interpreter_counts.is_empty());
-                assert_eq!(actual, Err("java.lang.NullPointerException".into()));
-                assert_eq!(
-                    hotspot_counts,
-                    [("java/util/logging/Logger#getLogger(Ljava/lang/String;)Ljava/util/logging/Logger;".into(), 1)]
-                );
-                "gated"
             } else {
                 let equal = match (&actual, &baseline) {
                     (Ok(value), Ok(Value::Ref(reference))) => value == reference,
@@ -861,8 +913,6 @@ mod tests {
             ("threadName", "b"),
             ("threadInterrupted", "false"),
             ("date", "0"),
-            ("locale", "true"),
-            ("zone", "true"),
             ("calendar", "true"),
             ("unseeded", "0"),
             ("charset", "UTF-8"),
@@ -923,6 +973,17 @@ mod tests {
                     s.refusals[refused..].to_vec(),
                 )
             });
+            if method == "date" {
+                assert_eq!(actual, Ok(Some("0".into())));
+                assert_eq!(hotspot_counts, [("java/util/Date#<init>()V".into(), 1)]);
+                assert!(matches!(reference, Ok(Value::Ref(Some(value))) if value == "0"));
+                assert_eq!(
+                    interpreter_counts,
+                    [("java/util/Date#getTime()J".into(), 1)]
+                );
+                assert!(refusals.is_empty());
+                continue;
+            }
             if actual != Ok(Some(expected.into()))
                 || !matches!(&reference, Ok(Value::Ref(Some(text))) if text == expected)
                 || !refusals.is_empty()
@@ -986,6 +1047,69 @@ mod tests {
             bridge::with(|s| s.host.take_stdout()),
             interpreter.take_stdout()
         );
+        for (name, counted) in [
+            ("locale", "java/util/Locale#getDefault()Ljava/util/Locale;"),
+            (
+                "zone",
+                "java/util/TimeZone#getDefault()Ljava/util/TimeZone;",
+            ),
+        ] {
+            let before = interpreter.unknown_host_calls();
+            let hotspot_before = bridge::with(|s| s.host.unknown_host_calls());
+            assert_eq!(hotspot(&mut env, &class, name), Ok(Some("false".into())));
+            assert!(matches!(
+                jar.invoke_method_with_args(CLASS, name, DESC, None, &[], &mut interpreter),
+                Ok(Value::Ref(Some(value))) if value == "true"
+            ));
+            assert_eq!(
+                delta(&before, interpreter.unknown_host_calls()),
+                [(counted.into(), 1)]
+            );
+            assert_eq!(
+                hotspot_before,
+                bridge::with(|s| s.host.unknown_host_calls())
+            );
+        }
+        let before = bridge::with(|s| s.host.unknown_host_calls());
+        assert_eq!(
+            hotspot(&mut env, &class, "pureRoundFour"),
+            Ok(Some("true".into()))
+        );
+        assert_eq!(before, bridge::with(|s| s.host.unknown_host_calls()));
+        assert_eq!(
+            hotspot(&mut env, &class, "parkedScheduler"),
+            Ok(Some("true".into()))
+        );
+        assert_eq!(
+            delta(&before, bridge::with(|s| s.host.unknown_host_calls())),
+            [("java/util/concurrent/ScheduledExecutorService#schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;".into(), 1)]
+        );
+        let before = bridge::with(|s| s.host.unknown_host_calls());
+        assert_eq!(hotspot(&mut env, &class, "jul"), Ok(Some("true".into())));
+        let console = bridge::with(|s| s.host.take_stdout());
+        assert!(console.contains("WARNING: h6-jul-capture"), "{console:?}");
+        assert!(
+            console.contains("IllegalStateException: h6-stack-capture"),
+            "{console:?}"
+        );
+        assert_eq!(
+            delta(&before, bridge::with(|s| s.host.unknown_host_calls())),
+            [
+                ("java/util/logging/LogManager#reset()V".into(), 1),
+                ("java/util/logging/LogRecord#getInstant()Ljava/time/Instant;".into(), 1),
+                ("java/util/logging/SimpleFormatter#format(Ljava/util/logging/LogRecord;)Ljava/lang/String;".into(), 1),
+            ]
+        );
+        let before = bridge::with(|s| s.refusals.len());
+        let failure = env.call_static_method(
+            "sandboxprobe/TrustedShim",
+            "caughtDirectRefusal",
+            "()V",
+            &[],
+        );
+        assert!(failure.is_err());
+        assert!(crate::java_error(&mut env).contains("sandbox refusal: H5 loader refusal"));
+        assert_eq!(bridge::with(|s| s.refusals.len()), before + 1);
         let actual = hotspot(&mut env, &class, "handles").unwrap_err();
         assert!(
             actual.contains(

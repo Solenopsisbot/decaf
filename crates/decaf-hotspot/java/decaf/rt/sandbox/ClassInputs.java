@@ -1,6 +1,7 @@
 package decaf.rt.sandbox;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.URL;
 import java.security.MessageDigest;
@@ -13,18 +14,19 @@ import java.util.function.Function;
 
 /** Records class resources read for classification, shim resolution and frame computation. */
 public final class ClassInputs {
-    private static final ConcurrentHashMap<String, String> JDK_HASHES = new ConcurrentHashMap<>();
+    static final String PLATFORM = "platform";
     private final Function<String, URL> resource;
-    private final Function<String, URL> local;
     private final ConcurrentHashMap<String, String> hashes = new ConcurrentHashMap<>();
     private final ThreadLocal<Set<String>> recording = new ThreadLocal<>();
+    private RewriteCache cache;
 
-    public ClassInputs(Function<String, URL> resource, Function<String, URL> local) {
+    public ClassInputs(Function<String, URL> resource) {
         this.resource = resource;
-        this.local = local;
     }
 
     public boolean tracking() { return recording.get() != null; }
+
+    void localJars(RewriteCache cache) { this.cache = cache; }
 
     public Set<String> begin() {
         Set<String> previous = recording.get();
@@ -57,9 +59,9 @@ public final class ClassInputs {
         depend(owner);
         URL url = resource.apply(owner + ".class");
         if (url == null) return null;
-        try (var in = url.openStream()) {
+        try (var in = open(url)) {
             byte[] bytes = in.readAllBytes();
-            if (tracking()) hashes.putIfAbsent(owner, digest(bytes));
+            if (tracking()) hashes.putIfAbsent(owner, fingerprint(url, bytes));
             return bytes;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -68,31 +70,50 @@ public final class ClassInputs {
 
     String hash(String key) {
         return hashes.computeIfAbsent(key, name -> {
-            boolean own = name.startsWith("@");
-            boolean platform = name.startsWith("^");
-            String owner = own || platform ? name.substring(1) : name;
-            String path = owner + ".class";
-            URL url = platform ? ClassLoader.getPlatformClassLoader().getResource(path)
-                    : (own ? local : resource).apply(path);
+            if (name.startsWith("^")) return PLATFORM;
+            if (name.startsWith("@")) return "local";
+            // Answer from memory first: a class of a local jar, or of the JDK build named in the version.
+            // Each lookup would otherwise ask every loader and the jimage reader before JIT work.
+            String local = cache == null ? null : cache.localFingerprint(name);
+            if (local != null) return "mod:" + local;
+            if (Policy.jdk(name)) return PLATFORM;
+            URL url = resource.apply(name + ".class");
             if (url == null) return "-";
-            if (url.getProtocol().equals("jrt")) {
-                return JDK_HASHES.computeIfAbsent(url.toExternalForm(), unused -> hashResource(url));
-            }
-            return hashResource(url);
+            return fingerprint(url, null);
         });
     }
 
+    private String fingerprint(URL url, byte[] bytes) {
+        if (url.getProtocol().equals("jrt")) return PLATFORM;
+        String local = cache == null ? null : cache.localFingerprint(url);
+        if (local != null) return "mod:" + local;
+        String parent = RewriteCache.parentFingerprint(url);
+        if (parent != null) return parent;
+        return bytes == null ? hashResource(url) : digest(bytes);
+    }
+
     private static String hashResource(URL url) {
-        try (var in = url.openStream()) {
+        try (var in = open(url)) {
             return digest(in.readAllBytes());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
+    /** The JDK's shared jar cache can serve bytes of a replaced jar. Class bytes are never cached. */
+    public static InputStream open(URL url) throws IOException {
+        var connection = url.openConnection();
+        connection.setUseCaches(false);
+        return connection.getInputStream();
+    }
+
     public static String digest(byte[] bytes) {
+        return HexFormat.of().formatHex(sha256().digest(bytes));
+    }
+
+    static MessageDigest sha256() {
         try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
             throw new AssertionError(e);
         }

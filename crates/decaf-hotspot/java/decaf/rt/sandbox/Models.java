@@ -60,6 +60,10 @@ final class Models {
     private Models() {}
 
     static Object invoke(ClassLoader loader, String owner, String name, String desc, Object[] args) throws ClassNotFoundException {
+        if (name.equals("printStackTrace")) {
+            ((Throwable) args[0]).printStackTrace(Boundary.console(true));
+            return null;
+        }
         if (owner.equals("java/lang/Class") && name.equals("forName")) {
             if (!(args[0] instanceof String binaryName)) return Boundary.counted(owner, name, desc, Class.class);
             ClassLoader requested = args.length == 1 ? loader : (ClassLoader) args[2];

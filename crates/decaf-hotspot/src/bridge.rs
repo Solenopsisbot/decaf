@@ -635,13 +635,11 @@ fn raise(env: &mut JNIEnv, fail: Fail, what: impl FnOnce() -> String) -> jobject
             if env.throw_new(class.as_str(), &msg).is_err() {
                 let _ = env.exception_clear();
                 let text = format!("{class}: {msg}");
-                with(|s| s.refusals.push(text.clone()));
                 let _ = env.throw_new("decaf/rt/Refused", &text);
             }
         }
         Fail::Refuse(reason) => {
             let text = format!("{}: {reason}", what());
-            with(|s| s.refusals.push(text.clone()));
             let _ = env.throw_new("decaf/rt/Refused", &text);
         }
     }
@@ -769,7 +767,6 @@ pub extern "system" fn refuse<'l>(
 }
 
 fn refusal_exception(env: &mut JNIEnv, text: String) -> jobject {
-    with(|s| s.refusals.push(text.clone()));
     let Ok(msg) = env.new_string(text) else {
         return std::ptr::null_mut();
     };
@@ -780,6 +777,15 @@ fn refusal_exception(env: &mut JNIEnv, text: String) -> jobject {
     )
     .map(JObject::into_raw)
     .unwrap_or(std::ptr::null_mut())
+}
+
+/// An exception constructed in Java can also originate outside a bridge installation.
+pub fn log_refusal(text: String) {
+    STATE.with(|state| {
+        if let Some(state) = state.borrow_mut().as_mut() {
+            state.refusals.push(text);
+        }
+    });
 }
 
 pub extern "system" fn alias(

@@ -24,6 +24,8 @@ final class Policy {
     private Policy() {}
 
     static Action direct(String owner, String name, String type) {
+        if (name.equals("printStackTrace") && type.equals("()V") && jdk(owner) &&
+                !internal(owner) && Audited.throwable(owner)) return Action.MODEL;
         if (name.equals("<init>") && jdk(owner) && !internal(owner) && Audited.throwable(owner)) return Action.PASS;
         return switch (owner) {
             case "java/lang/System" -> switch (name) {
@@ -33,7 +35,7 @@ final class Policy {
                         "console", "in", "out", "err" -> Action.REFUSE;
                 case "exit", "setProperty", "clearProperty", "setProperties", "gc",
                         "runFinalization" -> Action.COUNT;
-                case "arraycopy" -> Action.PASS;
+                case "arraycopy", "identityHashCode" -> Action.PASS;
                 default -> Action.COUNT;
             };
             case "java/lang/Boolean", "java/lang/Integer", "java/lang/Long" -> switch (name) {
@@ -55,7 +57,8 @@ final class Policy {
                         "setContextClassLoader", "setDefaultUncaughtExceptionHandler" -> Action.COUNT;
                 case "setName" -> Action.MODEL;
                 case "<init>", "currentThread", "getName", "getId", "threadId", "setDaemon",
-                        "isDaemon", "getContextClassLoader", "getStackTrace", "run" -> Action.PASS;
+                        "isDaemon", "getContextClassLoader", "getStackTrace", "run", "isInterrupted", "isAlive",
+                        "holdsLock" -> Action.PASS;
                 default -> Action.COUNT;
             };
             case "java/lang/ThreadGroup", "java/util/Timer" -> Action.REFUSE;
@@ -69,9 +72,11 @@ final class Policy {
                     ? Action.MODEL : Action.PASS;
             case "java/util/concurrent/ForkJoinPool", "java/util/concurrent/ForkJoinTask",
                     "java/util/concurrent/SubmissionPublisher",
-                    "java/util/concurrent/ScheduledThreadPoolExecutor", "java/util/concurrent/ExecutorCompletionService",
+                    "java/util/concurrent/ExecutorCompletionService",
                     "java/util/concurrent/StructuredTaskScope", "java/util/concurrent/locks/LockSupport" ->
                     name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            case "java/util/concurrent/ScheduledThreadPoolExecutor" ->
+                    name.equals("<init>") ? Action.PASS : Action.COUNT;
             case "java/util/concurrent/ThreadPoolExecutor" -> switch (name) {
                 case "<init>", "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.PASS;
                 default -> Action.COUNT;
@@ -180,14 +185,18 @@ final class Policy {
                     name.equals("nextInt") && type.equals("(II)I") ? Action.COUNT : Action.MODEL;
                 default -> Action.COUNT;
             };
-            case "java/util/Date" -> name.equals("<init>") ?
-                    (type.equals("()V") ? Action.INIT : type.equals("(J)V") ? Action.PASS : Action.REFUSE) : Action.COUNT;
+            case "java/util/Date" -> switch (name) {
+                case "<init>" -> type.equals("()V") ? Action.INIT : type.equals("(J)V") ? Action.PASS : Action.REFUSE;
+                case "getTime", "getYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes",
+                        "getSeconds", "getTimezoneOffset" -> Action.PASS;
+                default -> Action.COUNT;
+            };
             case "java/text/NumberFormat" -> name.equals("getIntegerInstance") ?
                     Action.MODEL : other(owner, name, type);
             case "java/util/Calendar", "java/util/GregorianCalendar" ->
                     name.equals("<init>") ? Action.REFUSE : name.equals("getInstance") ? Action.COUNT : Action.PASS;
             case "java/util/Locale", "java/util/TimeZone" ->
-                    name.equals("getDefault") || name.equals("setDefault") ? Action.COUNT : Action.PASS;
+                    name.equals("setDefault") ? Action.COUNT : Action.PASS;
             case "java/util/concurrent/ConcurrentHashMap" ->
                     type.startsWith("(J") && (name.startsWith("forEach") || name.startsWith("search")
                             || name.startsWith("reduce")) ? Action.COUNT : Action.PASS;
@@ -204,8 +213,29 @@ final class Policy {
                     name.equals("loadFromXML") ? Action.COUNT : Action.PASS;
             case "java/util/stream/StreamSupport" -> Action.MODEL;
             case "java/util/stream/Gatherers" -> name.equals("mapConcurrent") ? Action.COUNT : Action.PASS;
-            case "java/awt/image/BufferedImage" -> name.equals("<init>") && type.equals("(III)V")
-                    ? Action.PASS : name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            case "java/awt/image/BufferedImage" -> name.equals("getGraphics") || name.equals("createGraphics")
+                    ? Action.COUNT : Action.PASS;
+            case "java/util/SplittableRandom" -> name.equals("<init>") && !type.equals("(J)V")
+                    ? Action.REFUSE : Action.PASS;
+            case "java/security/MessageDigest" -> Action.PASS;
+            case "java/security/AccessController" -> name.startsWith("doPrivileged") ? Action.PASS : Action.COUNT;
+            case "java/util/logging/FileHandler", "java/util/logging/SocketHandler" -> Action.REFUSE;
+            case "java/util/logging/Logger" -> name.equals("setResourceBundle") ||
+                    name.equals("getLogger") && type.startsWith("(Ljava/lang/String;Ljava/lang/String;")
+                    || name.equals("getAnonymousLogger") && type.startsWith("(Ljava/lang/String;")
+                    ? Action.COUNT : Action.PASS;
+            case "java/util/logging/Level", "java/util/logging/Handler", "java/util/logging/StreamHandler",
+                    "java/util/logging/Filter" -> Action.PASS;
+            case "java/util/logging/LogManager" -> switch (name) {
+                case "<init>" -> Action.REFUSE;
+                case "readConfiguration", "updateConfiguration", "reset" -> Action.COUNT;
+                default -> Action.PASS;
+            };
+            case "java/util/logging/LogRecord" -> switch (name) {
+                case "getMillis", "getInstant", "getSequenceNumber", "getThreadID", "getLongThreadID" -> Action.COUNT;
+                default -> Action.PASS;
+            };
+            case "java/util/logging/SimpleFormatter" -> name.equals("format") ? Action.COUNT : Action.PASS;
             case "java/util/UUID" -> name.equals("randomUUID") ? Action.MODEL : other(owner, name, type);
             case "java/lang/Math", "java/lang/StrictMath" -> name.equals("random") ? Action.COUNT : Action.PASS;
             default -> other(owner, name, type);
@@ -247,12 +277,16 @@ final class Policy {
                 || owner.startsWith("java/time/Clock$")) {
             return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
         }
+        if (owner.equals("java/awt/Color") || owner.startsWith("java/awt/geom/")
+                || owner.startsWith("java/awt/image/DataBuffer") ||
+                owner.equals("java/awt/image/Raster") || owner.equals("java/awt/image/WritableRaster")
+                || owner.startsWith("java/io/") && Audited.throwable(owner)) return Action.PASS;
         if (owner.startsWith("java/net/http/HttpClient$") || owner.startsWith("java/net/http/HttpResponse")
                 || owner.endsWith("Exception") && owner.startsWith("java/net/")) return Action.PASS;
         if (owner.startsWith("java/net/") || owner.startsWith("javax/net/") ||
                 owner.startsWith("java/nio/channels/") || owner.startsWith("java/nio/file/") ||
                 owner.startsWith("sun/nio/") || owner.startsWith("java/security/SecureRandom") ||
-                owner.startsWith("java/util/random/") || owner.equals("java/util/SplittableRandom") ||
+                owner.startsWith("java/util/random/") ||
                 owner.equals("java/util/concurrent/ThreadLocalRandom") ||
                 owner.startsWith("java/lang/Thread$Builder")) {
             return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
@@ -304,7 +338,7 @@ final class Policy {
                         "java/util/TimeZone", "java/util/UUID", "java/util/Formatter",
                         "java/util/Properties", "java/util/SplittableRandom", "java/util/Scanner",
                         "java/util/ServiceLoader", "java/util/ResourceBundle",
-                        "java/text/NumberFormat").contains(owner));
+                        "java/text/NumberFormat").contains(owner) || Audited.throwable(owner));
     }
 
     static boolean jdk(String owner) {

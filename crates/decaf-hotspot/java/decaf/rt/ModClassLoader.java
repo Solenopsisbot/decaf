@@ -3,6 +3,7 @@ package decaf.rt;
 import static java.lang.constant.ConstantDescs.*;
 
 import decaf.rt.sandbox.ClassInputs;
+import decaf.rt.sandbox.Boundary;
 import decaf.rt.sandbox.Rewrite;
 import decaf.rt.sandbox.RewriteCache;
 
@@ -61,13 +62,13 @@ import java.util.ServiceLoader;
  * Everything else is HotSpot's own: verification, linking, the JDK, invokedynamic string
  * concatenation, records, switch-on-strings.
  */
-public final class ModClassLoader extends URLClassLoader {
+public class ModClassLoader extends URLClassLoader {
     /** Shim classes: internal name to {interface?}. */
     private final Map<String, Boolean> shims;
     /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
     private final Set<String> enumConstants = new HashSet<>();
     private final ShimFields fullFields;
-    private final ClassInputs inputs = new ClassInputs(this::getResource, this::findResource);
+    private final ClassInputs inputs = new ClassInputs(this::getResource);
     private final Rewrite sandbox = new Rewrite(inputs);
     private final RewriteCache rewriteCache;
     private final ClassLoader serviceResources = new ClassLoader(null) {
@@ -91,7 +92,8 @@ public final class ModClassLoader extends URLClassLoader {
 
     public ModClassLoader(String[] jars, String facts, ClassLoader parent) throws IOException {
         super(urls(jars), parent);
-        rewriteCache = new RewriteCache(inputs, Path.of(facts));
+        Boundary.initializeLogging();
+        rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass());
         try (var rows = Files.newBufferedReader(Path.of(facts))) {
             String first = rows.readLine();
             if (first != null && first.startsWith("# decaf-shims 1 ")) {
@@ -122,21 +124,30 @@ public final class ModClassLoader extends URLClassLoader {
         URL url = findResource(path);
         if (url == null) throw new ClassNotFoundException(name);
         byte[] bytes;
-        try (InputStream in = url.openStream()) {
+        try (InputStream in = ClassInputs.open(url)) {
             bytes = in.readAllBytes();
         } catch (IOException e) {
             throw new ClassNotFoundException(name, e);
         }
         long t0 = System.nanoTime();
-        bytes = transform(bytes);
+        bytes = transform(bytes, RewriteCache.key(url, null));
         transformNanos += System.nanoTime() - t0;
         return defineClass(name, bytes, 0, bytes.length);
     }
 
     byte[] transform(byte[] bytes) {
-        if (!rewriteCache.enabled()) return rewriteClass(bytes);
-        String key = rewriteCache.key(bytes);
-        byte[] cached = rewriteCache.lookup(key, bytes);
+        return transform(bytes, RewriteCache.key(null, bytes));
+    }
+
+    /** A class read from {@code resource}, a {@code jar:} URL, as the loader's own lookup does. */
+    byte[] transform(byte[] bytes, URL resource) {
+        return transform(bytes, RewriteCache.key(resource, bytes));
+    }
+
+    private byte[] transform(byte[] bytes, String key) {
+        var cache = rewriteCache.forClass(key);
+        if (cache == null) return rewriteClass(bytes);
+        byte[] cached = cache.lookup(key, bytes);
         if (cached != null) {
             cacheHits++;
             return cached;
@@ -151,8 +162,13 @@ public final class ModClassLoader extends URLClassLoader {
         }
         // Cache even a pass-through decision. Otherwise warm startup must classify
         // all of the ordinary classes again.
-        rewriteCache.store(key, dependencies, bytes, rewritten);
+        cache.store(key, dependencies, bytes, rewritten);
         return rewritten;
+    }
+
+    @Override public void close() throws IOException {
+        rewriteCache.flush();
+        super.close();
     }
 
     private byte[] rewriteClass(byte[] bytes) {

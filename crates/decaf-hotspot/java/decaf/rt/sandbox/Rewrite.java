@@ -204,6 +204,7 @@ public final class Rewrite {
         code.lconst_0();
         code.invokespecial(type, "<init>", MethodTypeDesc.of(CD_void, CD_long));
         if (random) code.invokestatic(BOUNDARY, "unseeded", MethodTypeDesc.of(CD_void, type));
+        else code.invokestatic(BOUNDARY, "unseededDate", MethodTypeDesc.of(CD_void));
     }
 
     private static void refuse(CodeBuilder code, String key) {
@@ -375,10 +376,43 @@ public final class Rewrite {
             return i.bootstrapArgs().stream().anyMatch(a -> a instanceof DynamicConstantDesc<?> ||
                     a instanceof DirectMethodHandleDesc h && h.kind() != DirectMethodHandleDesc.Kind.GETTER);
         }
+        if (owner.equals("Ljava/lang/runtime/SwitchBootstraps;") && name.equals("typeSwitch")) {
+            return i.bootstrapArgs().stream().anyMatch(arg -> unsafeConstant(arg) && !enumLabel(arg));
+        }
         return !(owner.equals("Ljava/lang/invoke/StringConcatFactory;") &&
                 (name.equals("makeConcat") || name.equals("makeConcatWithConstants")) ||
                 owner.equals("Ljava/lang/runtime/SwitchBootstraps;") &&
                 (name.equals("typeSwitch") || name.equals("enumSwitch"))) ||
                 i.bootstrapArgs().stream().anyMatch(Rewrite::unsafeConstant);
+    }
+
+    private static boolean enumLabel(ConstantDesc label) {
+        if (!(label instanceof DynamicConstantDesc<?> enumDesc) ||
+                !constantInvocation(enumDesc, "Ljava/lang/Enum$EnumDesc;")) return false;
+        var args = enumDesc.bootstrapArgs();
+        return args.length == 3 && args[2] instanceof String &&
+                staticHandle(args[0], "Ljava/lang/Enum$EnumDesc;", "of",
+                        "(Ljava/lang/constant/ClassDesc;Ljava/lang/String;)Ljava/lang/Enum$EnumDesc;") &&
+                args[1] instanceof DynamicConstantDesc<?> classDesc &&
+                constantInvocation(classDesc, "Ljava/lang/constant/ClassDesc;") &&
+                classDesc.bootstrapArgs().length == 2 &&
+                staticHandle(classDesc.bootstrapArgs()[0], "Ljava/lang/constant/ClassDesc;", "of",
+                        "(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;") &&
+                classDesc.bootstrapArgs()[1] instanceof String;
+    }
+
+    private static boolean constantInvocation(DynamicConstantDesc<?> constant, String type) {
+        return constant.constantName().equals("invoke") && constant.constantType().descriptorString().equals(type) &&
+                staticHandle(constant.bootstrapMethod(), "Ljava/lang/invoke/ConstantBootstraps;", "invoke",
+                        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;" +
+                        "Ljava/lang/invoke/MethodHandle;[Ljava/lang/Object;)Ljava/lang/Object;");
+    }
+
+    private static boolean staticHandle(ConstantDesc constant, String owner, String name, String descriptor) {
+        return constant instanceof DirectMethodHandleDesc handle &&
+                (handle.kind() == DirectMethodHandleDesc.Kind.STATIC ||
+                        handle.kind() == DirectMethodHandleDesc.Kind.INTERFACE_STATIC) &&
+                handle.owner().descriptorString().equals(owner) && handle.methodName().equals(name) &&
+                handle.lookupDescriptor().equals(descriptor);
     }
 }

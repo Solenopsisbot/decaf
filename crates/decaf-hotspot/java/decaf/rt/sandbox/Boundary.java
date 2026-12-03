@@ -21,6 +21,7 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -29,6 +30,8 @@ import java.util.concurrent.ThreadPoolExecutor;
 public final class Boundary {
     private static final MethodHandle DISPATCH;
     private static final MethodHandle EXACT_RECEIVER;
+    private static final MethodHandle RECEIVER_TARGET;
+    private static final MethodHandle REFLECTION_PASSES;
 
     static {
         try {
@@ -36,6 +39,10 @@ public final class Boundary {
             DISPATCH = lookup.findVirtual(Site.class, "invoke", MethodType.methodType(Object.class, Object[].class));
             EXACT_RECEIVER = lookup.findStatic(Boundary.class, "sameReceiverClass",
                     MethodType.methodType(boolean.class, Class.class, Object.class));
+            RECEIVER_TARGET = lookup.findVirtual(Site.class, "receiverTarget",
+                    MethodType.methodType(MethodHandle.class, Object.class));
+            REFLECTION_PASSES = lookup.findVirtual(Site.class, "reflectionPasses",
+                    MethodType.methodType(boolean.class, Member.class, Object.class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -69,6 +76,43 @@ public final class Boundary {
     }
     public static native int refusalCount();
     public static native String refusalAt(int index);
+    public static native void logRefusal(String message);
+
+    /** Wrap a trusted loader's call into one mod entrypoint or event listener. */
+    public static void stageGuard(Runnable action) {
+        int before = refusalCount();
+        action.run();
+        String reason = refusalAt(before);
+        if (reason != null) throw new IllegalStateException("sandbox refusal: " + reason);
+    }
+
+    private static boolean loggingReady;
+
+    /** Install a root handler before loading a mod. JVM startup rejects user logging configuration. */
+    public static synchronized void initializeLogging() throws java.io.IOException {
+        if (loggingReady) return;
+        var manager = java.util.logging.LogManager.getLogManager();
+        manager.readConfiguration(new java.io.ByteArrayInputStream(new byte[0]));
+        var root = java.util.logging.Logger.getLogger("");
+        // The JDK's own start-up puts a handler on the host's stderr. Keep none of it.
+        for (var existing : root.getHandlers()) root.removeHandler(existing);
+        var handler = new java.util.logging.ConsoleHandler() {
+            @Override protected void setOutputStream(OutputStream ignored) {
+                super.setOutputStream(console(true));
+            }
+        };
+        handler.setFormatter(new java.util.logging.Formatter() {
+            @Override public String format(java.util.logging.LogRecord record) {
+                var text = new java.io.StringWriter();
+                var out = new java.io.PrintWriter(text);
+                out.println(record.getLevel().getName() + ": " + formatMessage(record));
+                if (record.getThrown() != null) record.getThrown().printStackTrace(out);
+                return text.toString();
+            }
+        });
+        root.addHandler(handler);
+        loggingReady = true;
+    }
 
     public static Object castExecutor(Object value) {
         if (!(value instanceof InlineExecutor executor)) return value;
@@ -82,6 +126,10 @@ public final class Boundary {
 
     public static void unseeded(java.util.Random random) {
         Models.unseeded(random);
+    }
+
+    public static void unseededDate() {
+        count("java/util/Date", "<init>", "()V");
     }
 
     static native Object model(String owner, String name, String desc, String[] args);
@@ -112,28 +160,34 @@ public final class Boundary {
         final String owner, name, desc;
         final Action plan;
         final boolean isStatic, isVirtual;
-        final MethodHandle original;
+        final MethodHandle original, originalArray, slow;
         final Class<?> result;
         final MethodType type, memberType;
         final CallSite callSite;
-        private final ClassValue<java.util.Optional<MethodHandle>> overrides = new ClassValue<>() {
-            @Override protected java.util.Optional<MethodHandle> computeValue(Class<?> receiver) {
+        private final ClassValue<MethodHandle> targets = new ClassValue<>() {
+            @Override protected MethodHandle computeValue(Class<?> receiver) {
                 if (Policy.jdk(internal(receiver)) || Policy.internal(internal(receiver))) {
-                    return java.util.Optional.empty();
+                    return slow;
                 }
                 Method method = selected(receiver, name, desc);
                 if (method == null || Policy.jdk(internal(method.getDeclaringClass())) ||
-                        Policy.internal(internal(method.getDeclaringClass()))) return java.util.Optional.empty();
+                        Policy.internal(internal(method.getDeclaringClass()))) return slow;
                 try {
                     MethodHandle target = original != null ? original :
                             lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity();
                     install(receiver, target);
-                    return java.util.Optional.of(target);
+                    return target.asType(type);
                 } catch (ReflectiveOperationException inaccessible) {
-                    return java.util.Optional.empty();
+                    return slow;
                 }
             }
         };
+        private final ClassValue<ConcurrentHashMap<Member, MemberRule>> memberRules = new ClassValue<>() {
+            @Override protected ConcurrentHashMap<Member, MemberRule> computeValue(Class<?> owner) {
+                return new ConcurrentHashMap<>();
+            }
+        };
+        private volatile MemberRule lastMember;
         private int guards;
 
         Site(MethodHandles.Lookup lookup, String owner, String name, String desc, Action plan,
@@ -144,13 +198,31 @@ public final class Boundary {
             this.desc = desc;
             this.plan = plan;
             this.original = original;
+            originalArray = original == null ? null : original.asSpreader(Object[].class, type.parameterCount())
+                    .asType(MethodType.methodType(Object.class, Object[].class));
             this.type = type;
             this.memberType = memberType;
             isStatic = kind == 1;
-            isVirtual = kind == 0;
+            isVirtual = kind == 0 && !Modifier.isFinal(type.parameterType(0).getModifiers());
             result = type.returnType();
-            MethodHandle fallback = DISPATCH.bindTo(this).asCollector(Object[].class, type.parameterCount()).asType(type);
-            callSite = isVirtual ? new java.lang.invoke.MutableCallSite(fallback) : new ConstantCallSite(fallback);
+            slow = DISPATCH.bindTo(this).asCollector(Object[].class, type.parameterCount()).asType(type);
+            if (isVirtual) {
+                MethodHandle selector = RECEIVER_TARGET.bindTo(this)
+                        .asType(MethodType.methodType(MethodHandle.class, type.parameterType(0)));
+                callSite = new java.lang.invoke.MutableCallSite(
+                        MethodHandles.foldArguments(MethodHandles.exactInvoker(type), selector));
+            } else if (plan == Action.GUARD && (owner.equals("java/lang/reflect/Field") && name.equals("get") ||
+                    owner.equals("java/lang/reflect/Method") && name.equals("invoke"))) {
+                MethodHandle test = REFLECTION_PASSES.bindTo(this)
+                        .asType(MethodType.methodType(boolean.class, type.parameterType(0), Object.class));
+                callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
+            } else {
+                callSite = new ConstantCallSite(slow);
+            }
+        }
+
+        private MethodHandle receiverTarget(Object receiver) {
+            return targets.get(receiver.getClass());
         }
 
         private synchronized void install(Class<?> receiver, MethodHandle target) {
@@ -164,10 +236,6 @@ public final class Boundary {
 
         Object invoke(Object[] args) throws Throwable {
             if (!isStatic) Objects.requireNonNull(args[0]);
-            if (isVirtual) {
-                MethodHandle target = overrides.get(args[0].getClass()).orElse(null);
-                if (target != null) return target.invokeWithArguments(args);
-            }
             return switch (plan) {
                 case COUNT -> counted(owner, name, desc, result);
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
@@ -183,15 +251,9 @@ public final class Boundary {
                 if (name.equals("setAccessible") || name.equals("trySetAccessible")) {
                     if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) requireLocal(member.getDeclaringClass());
                 } else {
-                    Member target = member;
-                    if (member instanceof Method method && !Modifier.isStatic(method.getModifiers()) &&
-                            args[1] != null && method.getDeclaringClass().isInstance(args[1])) {
-                        Method override = selected(args[1].getClass(), method.getName(), descriptor(method));
-                        if (override != null) target = override;
-                    }
-                    if (shim(member.getDeclaringClass()) || shim(target.getDeclaringClass()) ||
-                            Policy.internal(internal(target.getDeclaringClass()))) throw Bridge.refuse(memberKey(target));
-                    if (memberAction(target) != Action.PASS) return counted(owner, name, desc, result);
+                    var decision = reflectionRule(member).decision(args.length > 1 ? args[1] : null);
+                    if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
+                    if (decision.action != Action.PASS) return counted(owner, name, desc, result);
                 }
             } else if (isStatic && owner.startsWith("java/lang/reflect/") && name.equals("setAccessible")) {
                 if (Boolean.TRUE.equals(args[1])) {
@@ -233,11 +295,57 @@ public final class Boundary {
                     // JDK construction validates the parameters but creates no workers.
                     // Work through the Executor interface uses the interpreter's inline rule.
                     args[0] = InlineExecutor.forPool((ThreadPoolExecutor) receiver);
-                } else if (!Models.isLocalModel(receiver) && receiver.getClass().getClassLoader() != lookup.lookupClass().getClassLoader()) {
+                } else if (!Models.isLocalModel(receiver)) {
                     return counted(owner, name, desc, result);
                 }
             }
-            return original.invokeWithArguments(args);
+            return (Object) originalArray.invokeExact(args);
+        }
+
+        private boolean reflectionPasses(Member member, Object receiver) {
+            if (member == null) return false;
+            var decision = reflectionRule(member).decision(receiver);
+            return !decision.denied && decision.action == Action.PASS;
+        }
+
+        private MemberRule reflectionRule(Member member) {
+            MemberRule last = lastMember;
+            if (last != null && last.direct.member == member) return last;
+            var rule = memberRules.get(member.getDeclaringClass()).computeIfAbsent(member, MemberRule::new);
+            lastMember = rule;
+            return rule;
+        }
+
+        private record MemberDecision(Member member, Action action, boolean denied) {}
+
+        private MemberDecision memberDecision(Member member) {
+            Class<?> owner = member.getDeclaringClass();
+            return new MemberDecision(member, memberAction(member), shim(owner) || Policy.internal(internal(owner)));
+        }
+
+        private final class MemberRule {
+            final MemberDecision direct;
+            private final Class<?> owner;
+            private final boolean virtual;
+            private final ClassValue<MemberDecision> receivers = new ClassValue<>() {
+                @Override protected MemberDecision computeValue(Class<?> receiver) {
+                    var override = selected(receiver, direct.member.getName(), descriptor(direct.member));
+                    return override == null ? direct : memberDecision(override);
+                }
+            };
+
+            MemberRule(Member member) {
+                direct = memberDecision(member);
+                owner = member.getDeclaringClass();
+                virtual = member instanceof Method && !Modifier.isStatic(member.getModifiers()) &&
+                        !Modifier.isPrivate(member.getModifiers()) && !Modifier.isFinal(member.getModifiers());
+            }
+
+            MemberDecision decision(Object receiver) {
+                if (direct.denied || !virtual || receiver == null ||
+                        receiver.getClass() == owner || !owner.isInstance(receiver)) return direct;
+                return receivers.get(receiver.getClass());
+            }
         }
 
         private boolean shim(Class<?> type) {

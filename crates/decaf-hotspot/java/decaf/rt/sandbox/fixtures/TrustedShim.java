@@ -1,6 +1,14 @@
 package sandboxprobe;
 
 public final class TrustedShim {
+    public static void caughtDirectRefusal() {
+        decaf.rt.sandbox.Boundary.stageGuard(() -> {
+            try {
+                throw new decaf.rt.Refused("H5 loader refusal");
+            } catch (decaf.rt.Refused ignored) {}
+        });
+    }
+
     public static String readOnAnotherThread(Class<?> probe) throws Exception {
         var read = probe.getMethod("readProperty");
         var result = new java.util.concurrent.FutureTask<>(() -> (String) read.invoke(null));
