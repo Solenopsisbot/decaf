@@ -21447,6 +21447,10 @@ pub struct Method {
     pub max_stack: u16,
     pub max_locals: u16,
     pub annotations: Vec<Annotation>,
+    /// Classes named by the method's `Exceptions` attribute. Reflection
+    /// resolves these alongside the descriptor when it materialises a
+    /// `Method` or `Constructor` handle.
+    pub exceptions: Vec<String>,
 }
 impl Method {
     pub fn is_static(&self) -> bool {
@@ -32301,6 +32305,9 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
+        if let Some(counted) = self.count_refused_reflective_member_load(r, receiver, args)? {
+            return Ok(Some(counted));
+        }
         if let Some(value) = self.invoke_enum_value_of(r, args)? {
             return Ok(Some(value));
         }
@@ -44455,6 +44462,7 @@ fn read_methods(
         let mut max_stack = 0;
         let mut max_locals = 0;
         let mut annotations = Vec::new();
+        let mut exceptions = Vec::new();
         for _ in 0..attrs {
             let attr = utf8(pool, r.u2()?)?;
             let len = r.u4()? as usize;
@@ -44472,6 +44480,13 @@ fn read_methods(
                     &format!("method {name}{descriptor}"),
                     &mut warnings,
                 )?);
+            } else if attr == "Exceptions" {
+                let mut body = Reader::new(bytes);
+                let count = body.u2()? as usize;
+                exceptions.reserve(count);
+                for _ in 0..count {
+                    exceptions.push(class_name(pool, body.u2()?)?);
+                }
             }
             // RuntimeInvisibleAnnotations and parameter annotations are not
             // needed for Mixin discovery; their bytes were already bounded by
@@ -44485,6 +44500,7 @@ fn read_methods(
             max_stack,
             max_locals,
             annotations,
+            exceptions,
         });
     }
     Ok((out, warnings))
@@ -47100,6 +47116,7 @@ mod tests {
                 max_locals: 0,
                 max_stack: 0,
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
             raw: Vec::new(),
@@ -47119,6 +47136,7 @@ mod tests {
                 max_locals: 1,
                 max_stack: 0,
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
             raw: Vec::new(),
@@ -48282,6 +48300,7 @@ modId="minecraft"
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -48316,6 +48335,7 @@ modId="minecraft"
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "branch".into(),
@@ -48326,6 +48346,7 @@ modId="minecraft"
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "narrow".into(),
@@ -48336,6 +48357,7 @@ modId="minecraft"
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "same".into(),
@@ -48346,6 +48368,7 @@ modId="minecraft"
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
             ],
 
@@ -48437,6 +48460,7 @@ modId="minecraft"
             max_stack: 0,
 
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
         let class = ClassFile {
             name: "demo/Stack".into(),
@@ -48498,6 +48522,7 @@ modId="minecraft"
             max_stack: 0,
 
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
         let class = ClassFile {
             name: "demo/Bitwise".into(),
@@ -48556,6 +48581,7 @@ modId="minecraft"
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -48588,6 +48614,7 @@ modId="minecraft"
             max_stack: 4,
 
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
         let class = ClassFile {
             name: "demo/LongMath".into(),
@@ -48762,6 +48789,7 @@ modId="minecraft"
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -48793,6 +48821,7 @@ modId="minecraft"
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -48850,6 +48879,7 @@ modId="minecraft"
                 max_stack: 1,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -48888,6 +48918,7 @@ modId="minecraft"
                 max_stack: 1,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -48999,6 +49030,7 @@ modId="minecraft"
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -49061,6 +49093,7 @@ modId="minecraft"
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -49228,6 +49261,7 @@ mandatory = true
                     max_stack: 2,
                     max_locals: 1,
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
             ],
             annotations: Vec::new(),
@@ -49245,6 +49279,7 @@ mandatory = true
             max_stack: 1,
             max_locals: 1,
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         }
     }
 
@@ -49565,6 +49600,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -50262,6 +50298,7 @@ mandatory = true
             max_locals: locals,
             max_stack: 4,
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
         let class = ClassFile {
             name: "demo/FloatMath".into(),
@@ -54518,6 +54555,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -54637,6 +54675,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -54773,6 +54812,7 @@ mandatory = true
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "read".into(),
@@ -54783,6 +54823,7 @@ mandatory = true
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
             ],
 
@@ -54809,6 +54850,7 @@ mandatory = true
             max_stack: 0,
 
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
         let class = ClassFile {
             name: "demo/Arrays".into(),
@@ -54857,6 +54899,7 @@ mandatory = true
             max_stack: 0,
 
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
         // `new byte[1]`, `a[0] = <sipush value>` with no `i2b`, then `return a[0]`.
         let store_load = |value: i16| {
@@ -55458,6 +55501,7 @@ mandatory = true
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "answer".into(),
@@ -55468,6 +55512,7 @@ mandatory = true
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
             ],
 
@@ -55960,6 +56005,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -56002,6 +56048,7 @@ mandatory = true
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "map".into(),
@@ -56012,6 +56059,7 @@ mandatory = true
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
             ],
 
@@ -56092,6 +56140,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -58762,6 +58811,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -58784,6 +58834,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -58828,6 +58879,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -58849,6 +58901,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -58903,6 +58956,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -58925,6 +58979,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -58973,6 +59028,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -58994,6 +59050,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -59041,6 +59098,7 @@ mandatory = true
                 max_locals: 0,
                 max_stack: 0,
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
             raw: Vec::new(),
@@ -59081,6 +59139,7 @@ mandatory = true
                 max_locals: 1,
                 max_stack: 0,
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
             raw: Vec::new(),
@@ -59147,6 +59206,7 @@ mandatory = true
                 max_locals: 0,
                 max_stack: 0,
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
             raw: Vec::new(),
@@ -59168,6 +59228,7 @@ mandatory = true
                 max_locals: 1,
                 max_stack: 0,
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
             raw: Vec::new(),
@@ -59285,6 +59346,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -59306,6 +59368,7 @@ mandatory = true
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
@@ -59591,6 +59654,7 @@ mandatory = true
             max_locals: 2,
             max_stack: 0,
             annotations,
+            exceptions: Vec::new(),
         }
     }
 
