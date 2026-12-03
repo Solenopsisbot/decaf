@@ -12,6 +12,7 @@ import java.lang.classfile.Opcode;
 import java.lang.classfile.TypeKind;
 import java.lang.classfile.instruction.ConstantInstruction.LoadConstantInstruction;
 import java.lang.classfile.instruction.FieldInstruction;
+import java.lang.classfile.instruction.TypeCheckInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
@@ -40,8 +41,11 @@ public final class Rewrite {
                     CD_String, CD_String, CD_String, CD_int, CD_int));
 
     private final ClassLoader loader;
-    private final ConcurrentHashMap<String, List<String>> parents = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, List<String>> directParents = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Shape> shapes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Member, String> declarations = new ConcurrentHashMap<>();
+
+    private record Shape(String superclass, List<String> interfaces, Set<String> methods) {}
+    private record Member(String owner, String name, String descriptor) {}
 
     public Rewrite(ClassLoader loader) {
         this.loader = loader;
@@ -57,6 +61,7 @@ public final class Rewrite {
         return switch (element) {
             case InvokeInstruction i -> site(i).action != Action.PASS;
             case FieldInstruction f -> consoleField(f) || deniedField(f);
+            case TypeCheckInstruction t -> executorCast(t);
             case LoadConstantInstruction c -> unsafeConstant(c.constantValue());
             case InvokeDynamicInstruction i -> deniedBootstrap(i) || lambdaSite(i) != null;
             default -> false;
@@ -106,6 +111,13 @@ public final class Rewrite {
             for (Forwarder f : forwarders) {
                 builder.withMethodBody(f.name, f.type,
                         access | ClassFile.ACC_STATIC | ClassFile.ACC_SYNTHETIC, code -> {
+                    if (f.site.action == Action.INIT) {
+                        ClassDesc type = f.type.returnType();
+                        code.new_(type).dup();
+                        initialize(code, f.site, type);
+                        code.areturn();
+                        return;
+                    }
                     if (f.site.name.equals("<init>")) {
                         refuse(code, f.site.key());
                         return;
@@ -125,15 +137,22 @@ public final class Rewrite {
             case InvokeInstruction i -> {
                 Site site = site(i);
                 if (site.action == Action.PASS) return false;
-                if (site.name.equals("<init>") || i.opcode() == Opcode.INVOKESPECIAL && site.action == Action.GUARD) {
+                if (site.action == Action.INIT) {
+                    initialize(code, site, i.owner().asSymbol());
+                } else if (site.name.equals("<init>")) {
                     // An uninitialized receiver may stay on the stack until athrow, but
                     // must never cross a method boundary as an argument.
                     refuse(code, site.key());
                 } else {
                     MethodTypeDesc type = i.typeSymbol();
-                    if (!site.isStatic) type = type.insertParameterTypes(0, i.owner().asSymbol());
+                    if (site.kind != 1) type = type.insertParameterTypes(0, i.owner().asSymbol());
                     link(code, site, type);
                 }
+                return true;
+            }
+            case TypeCheckInstruction t when executorCast(t) -> {
+                code.invokestatic(BOUNDARY, "castExecutor", MethodTypeDesc.of(CD_Object, CD_Object));
+                code.with(t);
                 return true;
             }
             case FieldInstruction f when consoleField(f) -> {
@@ -159,7 +178,7 @@ public final class Rewrite {
         }
     }
 
-    private record Site(String owner, String name, String descriptor, Action action, boolean isStatic) {
+    private record Site(String owner, String name, String descriptor, Action action, int kind) {
         String key() { return owner + "#" + name + descriptor; }
     }
 
@@ -167,18 +186,30 @@ public final class Rewrite {
 
     private static void link(CodeBuilder code, Site site, MethodTypeDesc type) {
         code.invokedynamic(DynamicCallSiteDesc.of(LINK, "sandbox", type, site.owner, site.name,
-                site.descriptor, site.action.ordinal(), site.isStatic ? 1 : 0));
+                site.descriptor, site.action.ordinal(), site.kind));
+    }
+
+    private static void initialize(CodeBuilder code, Site site, ClassDesc type) {
+        boolean random = site.owner.equals("java/util/Random");
+        if (random) code.dup();
+        code.lconst_0();
+        code.invokespecial(type, "<init>", MethodTypeDesc.of(CD_void, CD_long));
+        if (random) code.invokestatic(BOUNDARY, "unseeded", MethodTypeDesc.of(CD_void, type));
     }
 
     private static void refuse(CodeBuilder code, String key) {
         code.ldc(key);
-        code.invokestatic(BRIDGE, "refuse", MethodTypeDesc.of(ClassDesc.of("java.lang.RuntimeException"), CD_String));
+        code.invokestatic(BRIDGE, "refuse", MethodTypeDesc.of(ClassDesc.of("decaf.rt.Refused"), CD_String));
         code.athrow();
     }
 
     private Site site(InvokeInstruction i) {
         return site(i.owner().asInternalName(), i.name().stringValue(), i.type().stringValue(),
-                i.opcode() == Opcode.INVOKESTATIC);
+                switch (i.opcode()) {
+                    case INVOKESTATIC -> 1;
+                    case INVOKESPECIAL -> 2;
+                    default -> 0;
+                });
     }
 
     private Site lambdaSite(InvokeDynamicInstruction i) {
@@ -186,48 +217,57 @@ public final class Rewrite {
                 !(i.bootstrapArgs().get(1) instanceof DirectMethodHandleDesc h)) return null;
         Site site = site(h.owner().descriptorString().substring(1, h.owner().descriptorString().length() - 1),
                 h.methodName(), h.lookupDescriptor(),
-                h.kind() == DirectMethodHandleDesc.Kind.STATIC || h.kind() == DirectMethodHandleDesc.Kind.INTERFACE_STATIC);
+                switch (h.kind()) {
+                    case STATIC, INTERFACE_STATIC -> 1;
+                    case SPECIAL, INTERFACE_SPECIAL, CONSTRUCTOR -> 2;
+                    default -> 0;
+                });
         return site.action == Action.PASS ? null : site;
     }
 
-    private Site site(String owner, String name, String descriptor, boolean isStatic) {
+    private Site site(String owner, String name, String descriptor, int kind) {
         Action action = Policy.direct(owner, name, descriptor);
-        if (action == Action.PASS && !name.equals("<init>") && !owner.startsWith("[") &&
-                !owner.startsWith("java/") && !owner.startsWith("javax/")) {
-            for (String parent : parents.computeIfAbsent(owner, this::ancestors)) {
-                action = Policy.direct(parent, name, descriptor);
-                if (action != Action.PASS) return new Site(parent, name, descriptor, action, isStatic);
+        if (action == Action.PASS && !name.equals("<init>") && !owner.startsWith("[") && !Policy.jdk(owner)) {
+            Member member = new Member(owner, name, descriptor);
+            String declared = declarations.computeIfAbsent(member, m ->
+                    declaration(m.owner, m.name + m.descriptor, new HashSet<>()));
+            if (!declared.isEmpty()) {
+                Action inherited = Policy.direct(declared, name, descriptor);
+                if (inherited != Action.PASS) return new Site(declared, name, descriptor, inherited, kind);
             }
         }
-        return new Site(owner, name, descriptor, action, isStatic);
+        return new Site(owner, name, descriptor, action, kind);
     }
 
-    private List<String> ancestors(String owner) {
-        Set<String> seen = new HashSet<>();
-        List<String> queue = new ArrayList<>();
-        queue.add(owner);
-        seen.add(owner);
-        for (int i = 0; i < queue.size(); i++) {
-            String type = queue.get(i);
-            if (type.equals("java/lang/Object")) continue;
-            for (String parent : directParents.computeIfAbsent(type, this::readParents)) {
-                if (seen.add(parent)) queue.add(parent);
-            }
+    private String declaration(String owner, String member, Set<String> seen) {
+        if (owner == null || !seen.add(owner)) return "";
+        Shape shape = shapes.computeIfAbsent(owner, this::readShape);
+        if (shape.methods.contains(member)) return owner;
+        String parent = declaration(shape.superclass, member, seen);
+        if (!parent.isEmpty()) return parent;
+        for (String iface : shape.interfaces) {
+            parent = declaration(iface, member, seen);
+            if (!parent.isEmpty()) return parent;
         }
-        return List.copyOf(queue.subList(1, queue.size()));
+        return "";
     }
 
-    private List<String> readParents(String type) {
+    private Shape readShape(String type) {
         try (var in = loader.getResourceAsStream(type + ".class")) {
-            if (in == null) return List.of();
+            if (in == null) return new Shape(null, List.of(), Set.of());
             ClassModel model = ClassFile.of().parse(in.readAllBytes());
-            List<String> result = new ArrayList<>();
-            model.superclass().ifPresent(c -> result.add(c.asInternalName()));
-            model.interfaces().forEach(c -> result.add(c.asInternalName()));
-            return List.copyOf(result);
+            List<String> interfaces = model.interfaces().stream().map(c -> c.asInternalName()).toList();
+            Set<String> methods = new HashSet<>();
+            model.methods().forEach(m -> methods.add(m.methodName().stringValue() + m.methodType().stringValue()));
+            return new Shape(model.superclass().map(c -> c.asInternalName()).orElse(null), interfaces, methods);
         } catch (IOException e) {
             throw new IllegalArgumentException("Cannot inspect class hierarchy for " + type, e);
         }
+    }
+
+    private static boolean executorCast(TypeCheckInstruction t) {
+        return t.opcode() == Opcode.CHECKCAST &&
+                t.type().asInternalName().equals("java/util/concurrent/ThreadPoolExecutor");
     }
 
     private static boolean consoleField(FieldInstruction f) {

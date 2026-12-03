@@ -18,14 +18,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadFactory;
@@ -46,7 +40,7 @@ public final class Boundary {
 
     private Boundary() {}
 
-    static native void count(String owner, String name, String desc);
+    static native int count(String owner, String name, String desc);
     private static native void writeConsole(String text);
 
     private static byte[] vfsClass() throws java.io.IOException {
@@ -70,34 +64,64 @@ public final class Boundary {
     public static PrintStream console(boolean error) {
         return CONSOLES.get()[error ? 1 : 0];
     }
+    public static native int refusalCount();
+    public static native String refusalAt(int index);
+
+    public static Object castExecutor(Object value) {
+        if (!(value instanceof InlineExecutor executor)) return value;
+        count("java/util/concurrent/ThreadPoolExecutor", "<checkcast>",
+                "(Ljava/lang/Object;)Ljava/util/concurrent/ThreadPoolExecutor;");
+        var pool = new ThreadPoolExecutor(0, 1, 0, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>());
+        InlineExecutor.linkPool(pool, executor);
+        return pool;
+    }
+
+    public static void unseeded(java.util.Random random) {
+        Models.unseeded(random);
+    }
+
     static native Object model(String owner, String name, String desc, String[] args);
 
     public static CallSite link(MethodHandles.Lookup caller, String ignored, MethodType type,
-            String owner, String name, String desc, int action, int isStatic) throws ReflectiveOperationException {
+            String owner, String name, String desc, int action, int kind) throws ReflectiveOperationException {
         Action plan = Action.values()[action];
+        MethodType memberType = MethodType.fromMethodDescriptorString(desc, caller.lookupClass().getClassLoader());
+        Class<?> declaring = Class.forName(owner.replace('/', '.'), false, caller.lookupClass().getClassLoader());
         MethodHandle original = null;
         if (plan == Action.GUARD) {
-            Class<?> declaring = isStatic == 0 ? type.parameterType(0)
-                    : Class.forName(owner.replace('/', '.'), false, caller.lookupClass().getClassLoader());
-            MethodType memberType = MethodType.fromMethodDescriptorString(desc, declaring.getClassLoader());
-            original = isStatic == 0 ? caller.findVirtual(declaring, name, memberType)
-                    : caller.findStatic(declaring, name, memberType);
-            original = original.asFixedArity();
+            original = (switch (kind) {
+                case 1 -> caller.findStatic(declaring, name, memberType);
+                case 2 -> caller.findSpecial(declaring, name, memberType, caller.lookupClass());
+                default -> caller.findVirtual(type.parameterType(0), name, memberType);
+            }).asFixedArity();
         }
-        Site site = new Site(caller.lookupClass(), owner, name, desc, plan, isStatic != 0, original, type.returnType());
+        Site site = new Site(caller, owner, name, desc, plan, kind == 1, original, type.returnType(),
+                type, memberType, kind == 0 ? declaring : null);
         return new ConstantCallSite(DISPATCH.bindTo(site).asCollector(Object[].class, type.parameterCount()).asType(type));
     }
 
-    private record Site(Class<?> caller, String owner, String name, String desc, Action plan,
-            boolean isStatic, MethodHandle original, Class<?> result) {
+    private record Site(MethodHandles.Lookup lookup, String owner, String name, String desc, Action plan,
+            boolean isStatic, MethodHandle original, Class<?> result, MethodType type,
+            MethodType memberType, Class<?> virtualOwner) {
         Object invoke(Object[] args) throws Throwable {
             if (!isStatic) Objects.requireNonNull(args[0]);
+            if (virtualOwner != null && args[0].getClass() != virtualOwner &&
+                    !Policy.jdk(internal(args[0].getClass())) && !Policy.internal(internal(args[0].getClass()))) {
+                Method method = selected(args[0].getClass(), name, desc);
+                if (method != null && !Policy.jdk(internal(method.getDeclaringClass()))
+                        && !Policy.internal(internal(method.getDeclaringClass()))) {
+                    MethodHandle target = original != null ? original :
+                            lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity();
+                    return target.invokeWithArguments(args);
+                }
+            }
             return switch (plan) {
                 case COUNT -> counted(owner, name, desc, result);
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
-                case MODEL -> Models.invoke(owner, name, desc, args);
+                case MODEL -> Models.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args);
                 case GUARD -> guarded(args);
-                case PASS -> throw new AssertionError("unclassified sandbox site");
+                case PASS, INIT -> throw new AssertionError("unclassified sandbox site");
             };
         }
 
@@ -107,17 +131,15 @@ public final class Boundary {
                 if (name.equals("setAccessible") || name.equals("trySetAccessible")) {
                     if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) requireLocal(member.getDeclaringClass());
                 } else {
-                    Action target = memberAction(member);
-                    // Decaf resolves the reflection member but counts Method.invoke for
-                    // this JDK call. Never resolve a real process entry point.
-                    if (member.getDeclaringClass() == Runtime.class && member.getName().equals("exec")) {
-                        return counted(owner, name, desc, result);
+                    Member target = member;
+                    if (member instanceof Method method && !Modifier.isStatic(method.getModifiers()) &&
+                            args[1] != null && method.getDeclaringClass().isInstance(args[1])) {
+                        Method override = selected(args[1].getClass(), method.getName(), descriptor(method));
+                        if (override != null) target = override;
                     }
-                    if (target != Action.PASS || shim(member.getDeclaringClass())) throw Bridge.refuse(memberKey(member));
-                    if (member instanceof Method method && !Modifier.isStatic(method.getModifiers()) && args[1] != null
-                            && action(args[1].getClass(), method.getName(), descriptor(method)) != Action.PASS) {
-                        throw Bridge.refuse(memberKey(member));
-                    }
+                    if (shim(member.getDeclaringClass()) || shim(target.getDeclaringClass()) ||
+                            Policy.internal(internal(target.getDeclaringClass()))) throw Bridge.refuse(memberKey(target));
+                    if (memberAction(target) != Action.PASS) return counted(owner, name, desc, result);
                 }
             } else if (isStatic && owner.startsWith("java/lang/reflect/") && name.equals("setAccessible")) {
                 if (Boolean.TRUE.equals(args[1])) {
@@ -138,8 +160,10 @@ public final class Boundary {
                     for (Object arg : args) {
                         if (arg instanceof MethodType mt) type = mt.toMethodDescriptorString();
                     }
-                    if (name.equals("findVirtual") && target == Runtime.class && member.equals("exec")) {
-                        throw new NoSuchMethodException("no such method: java.lang.Runtime.exec");
+                    if ((name.equals("findVirtual") || name.equals("findStatic")) &&
+                            !shim(target) && !Policy.internal(internal(target)) &&
+                            action(target, member, type) != Action.PASS) {
+                        throw new NoSuchMethodException("no such method: " + target.getName() + "." + member);
                     }
                     if (action(target, member, type) != Action.PASS || shim(target)) {
                         throw Bridge.refuse(internal(target) + "#" + member + type);
@@ -157,7 +181,7 @@ public final class Boundary {
                     // JDK construction validates the parameters but creates no workers.
                     // Work through the Executor interface uses the interpreter's inline rule.
                     args[0] = InlineExecutor.forPool((ThreadPoolExecutor) receiver);
-                } else if (!Models.isLocalModel(receiver) && receiver.getClass().getClassLoader() != caller.getClassLoader()) {
+                } else if (!Models.isLocalModel(receiver) && receiver.getClass().getClassLoader() != lookup.lookupClass().getClassLoader()) {
                     return counted(owner, name, desc, result);
                 }
             }
@@ -165,11 +189,11 @@ public final class Boundary {
         }
 
         private boolean shim(Class<?> type) {
-            return caller.getClassLoader() instanceof ModClassLoader loader && loader.isShim(internal(type));
+            return lookup.lookupClass().getClassLoader() instanceof ModClassLoader loader && loader.isShim(internal(type));
         }
 
         private void requireLocal(Class<?> target) {
-            if (target.getClassLoader() != caller.getClassLoader() ||
+            if (target.getClassLoader() != lookup.lookupClass().getClassLoader() ||
                     Policy.direct(internal(target), "", "") != Action.PASS) {
                 throw Bridge.refuse(owner + "#" + name + desc);
             }
@@ -178,7 +202,10 @@ public final class Boundary {
 
     private static Action memberAction(Member m) {
         String name = m instanceof Constructor<?> ? "<init>" : m.getName();
-        return action(m.getDeclaringClass(), name, descriptor(m));
+        Class<?> owner = m.getDeclaringClass();
+        if (m instanceof Field && !Policy.internal(internal(owner)) &&
+                !(owner == System.class && Set.of("in", "out", "err").contains(name))) return Action.PASS;
+        return Policy.direct(internal(owner), name, descriptor(m));
     }
 
     private static String memberKey(Member m) {
@@ -195,15 +222,32 @@ public final class Boundary {
         };
     }
 
-    private static Action action(Class<?> owner, String member, String descriptor) {
-        if (owner == null) return Action.PASS;
-        Action a = Policy.direct(internal(owner), member, descriptor);
-        if (a != Action.PASS || member.equals("<init>")) return a;
-        for (Class<?> iface : owner.getInterfaces()) {
-            a = action(iface, member, descriptor);
-            if (a != Action.PASS) return a;
+    private static Method selected(Class<?> owner, String name, String desc) {
+        for (Class<?> type = owner; type != null; type = type.getSuperclass()) {
+            for (Method method : type.getDeclaredMethods()) {
+                if (!Modifier.isPrivate(method.getModifiers()) && !Modifier.isStatic(method.getModifiers()) &&
+                        method.getName().equals(name) && descriptor(method).equals(desc)) return method;
+            }
         }
-        return action(owner.getSuperclass(), member, descriptor);
+        for (Method method : owner.getMethods()) {
+            if (!Modifier.isStatic(method.getModifiers()) && method.getName().equals(name) &&
+                    descriptor(method).equals(desc)) return method;
+        }
+        return null;
+    }
+
+    private static Action action(Class<?> owner, String member, String descriptor) {
+        Action direct = Policy.direct(internal(owner), member, descriptor);
+        if (direct != Action.PASS || member.equals("<init>") || !descriptor.startsWith("(")) return direct;
+        for (Class<?> type = owner; type != null; type = type.getSuperclass()) {
+            for (Method method : type.getDeclaredMethods()) {
+                if (method.getName().equals(member) && descriptor(method).equals(descriptor)) {
+                    return memberAction(method);
+                }
+            }
+        }
+        Method inherited = selected(owner, member, descriptor);
+        return inherited == null ? direct : memberAction(inherited);
     }
 
     private static String internal(Class<?> type) {
@@ -211,13 +255,38 @@ public final class Boundary {
     }
 
     static Object counted(String owner, String name, String desc, Class<?> result) {
-        count(owner, name, desc);
-        if (result.isArray()) return Array.newInstance(result.getComponentType(), 0);
-        if (result == List.class || result == Iterable.class || result == java.util.Collection.class
-                || result == ArrayList.class) return new ArrayList<>();
-        if (result == Set.class || result == HashSet.class) return new HashSet<>();
-        if (result == Map.class || result == HashMap.class) return new HashMap<>();
-        if (result == Queue.class || result == java.util.Deque.class) return new ArrayDeque<>();
+        int shape = count(owner, name, desc);
+        if (shape == 4 && result.isArray()) return Array.newInstance(result.getComponentType(), 0);
+        if (shape == 1) {
+            if (result.isAssignableFrom(ArrayList.class)) return new ArrayList<>();
+            if (result.isAssignableFrom(java.util.LinkedList.class)) return new java.util.LinkedList<>();
+            if (result.isAssignableFrom(java.util.concurrent.LinkedBlockingDeque.class))
+                return new java.util.concurrent.LinkedBlockingDeque<>();
+            if (result == java.util.concurrent.CopyOnWriteArrayList.class)
+                return new java.util.concurrent.CopyOnWriteArrayList<>();
+            if (result == java.util.Stack.class) return new java.util.Stack<>();
+            if (result == java.util.Vector.class) return new java.util.Vector<>();
+        }
+        if (shape == 2) {
+            if (result.isAssignableFrom(java.util.LinkedHashSet.class)) return new java.util.LinkedHashSet<>();
+            if (result.isAssignableFrom(java.util.TreeSet.class)) return new java.util.TreeSet<>();
+            if (result == java.util.concurrent.CopyOnWriteArraySet.class)
+                return new java.util.concurrent.CopyOnWriteArraySet<>();
+            if (result == java.util.concurrent.ConcurrentSkipListSet.class)
+                return new java.util.concurrent.ConcurrentSkipListSet<>();
+        }
+        if (shape == 3) {
+            if (result.isAssignableFrom(java.util.LinkedHashMap.class)) return new java.util.LinkedHashMap<>();
+            if (result.isAssignableFrom(java.util.TreeMap.class)) return new java.util.TreeMap<>();
+            if (result.isAssignableFrom(java.util.concurrent.ConcurrentHashMap.class))
+                return new java.util.concurrent.ConcurrentHashMap<>();
+            if (result == java.util.concurrent.ConcurrentSkipListMap.class)
+                return new java.util.concurrent.ConcurrentSkipListMap<>();
+            if (result == java.util.Properties.class) return new java.util.Properties();
+            if (result == java.util.Hashtable.class) return new java.util.Hashtable<>();
+            if (result == java.util.WeakHashMap.class) return new java.util.WeakHashMap<>();
+            if (result == java.util.IdentityHashMap.class) return new java.util.IdentityHashMap<>();
+        }
         if (result == boolean.class) return false;
         if (result == char.class) return (char) 0;
         if (result == byte.class) return (byte) 0;

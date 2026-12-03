@@ -32,18 +32,26 @@ public final class Bench {
 
         try (var loader = new ModClassLoader(new String[] {args[2]}, facts, Bench.class.getClassLoader())) {
             var probe = loader.loadClass("sandboxprobe.Probe");
-            var hot = MethodHandles.publicLookup().findStatic(probe, "hot", MethodType.methodType(int.class, int.class));
-            for (int round = 0; round < 5; round++) {
-                int seed = 31415926;
-                long start = System.nanoTime();
-                for (int i = 0; i < 12_000_000; i++) {
-                    seed = (int) hot.invokeExact(seed & Integer.MAX_VALUE);
-                }
-                result = seed;
-                if (round == 4) {
-                    System.out.printf(java.util.Locale.ROOT, "classes=%d transformed=%d ms/mod=%.3f hot_ns=%.3f result=%d%n",
-                            classes.size(), transformed, elapsed / 5e6, (System.nanoTime() - start) / 12e6, result);
-                }
+            System.out.printf(java.util.Locale.ROOT, "classes=%d transformed=%d ms/mod=%.3f",
+                    classes.size(), transformed, elapsed / 5e6);
+            measure(probe, "hot");
+            measure(probe, "hotExecutor");
+            System.out.println();
+        }
+    }
+
+    private static void measure(Class<?> probe, String method) throws Throwable {
+        var hot = MethodHandles.publicLookup().findStatic(probe, method, MethodType.methodType(int.class, int.class));
+        for (int round = 0; round < 5; round++) {
+            int seed = 31415926;
+            long start = System.nanoTime();
+            for (int i = 0; i < 12_000_000; i++) {
+                seed = (int) hot.invokeExact(seed & Integer.MAX_VALUE);
+            }
+            result = seed;
+            if (round == 4) {
+                System.out.printf(java.util.Locale.ROOT, " %s_ns=%.3f result=%d", method,
+                        (System.nanoTime() - start) / 12e6, result);
             }
         }
     }

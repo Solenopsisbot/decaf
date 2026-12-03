@@ -5,7 +5,7 @@ package decaf.rt;
  * whose declared type has no shim). Every throw is counted on the Rust side
  * ({@code bridge_refusals}) and feeds the verdict, like a counted host call: never a guess.
  */
-public final class Refused extends RuntimeException {
+public final class Refused extends Error {
     public Refused(String what) {
         super(what);
     }

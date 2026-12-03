@@ -118,7 +118,8 @@ public final class ModClassLoader extends URLClassLoader {
         ClassFile plain = ClassFile.of();
         ClassModel cm = plain.parse(bytes);
         sandbox.validate(cm);
-        if (!needsTransform(cm)) return bytes;
+        Set<String> methods = rewrittenMethods(cm);
+        if (methods.isEmpty()) return bytes;
         transformed++;
         String cls = cm.thisClass().asInternalName();
         // Stack maps are regenerated; the hierarchy comes from this loader's resources (the
@@ -127,15 +128,12 @@ public final class ModClassLoader extends URLClassLoader {
         ClassHierarchyResolver resolver = ClassHierarchyResolver.ofResourceParsing(this)
                 .orElse(ClassHierarchyResolver.defaultResolver())
                 .orElse(desc -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object));
-        // A refused constructor removes the original stack edge. Local-variable
-        // entries following that edge can name a slot the verifier no longer sees.
-        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver),
-                ClassFile.DebugElementsOption.DROP_DEBUG);
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
         Rewrite.Pass sandboxPass = sandbox.forClass(cm);
         return cf.transformClass(cm, new ClassTransform() {
             @Override
             public void accept(ClassBuilder clb, ClassElement ce) {
-                if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                if (ce instanceof MethodModel mm && methods.contains(methodKey(mm))) {
                     String source = cls + "#" + mm.methodName().stringValue();
                     List<Integer> sites = indySites(mm.code().get());
                     int[] next = {0};
@@ -158,17 +156,24 @@ public final class ModClassLoader extends URLClassLoader {
         });
     }
 
-    boolean needsTransform(ClassModel cm) {
+    private static String methodKey(MethodModel method) {
+        return method.methodName().stringValue() + method.methodType().stringValue();
+    }
+
+    private Set<String> rewrittenMethods(ClassModel cm) {
+        Set<String> methods = new HashSet<>();
         for (MethodModel mm : cm.methods()) {
             if (mm.code().isEmpty()) continue;
             for (CodeElement e : mm.code().get()) {
-                if (e instanceof InvokeInstruction call && fullFields != null && fullFields.routedOwner(call) != null) return true;
-                if (e instanceof FieldInstruction fi && rewritesField(fi)) return true;
-                if (e instanceof InvokeDynamicInstruction idi && isLambda(idi)) return true;
-                if (sandbox.needs(e)) return true;
+                if (e instanceof InvokeInstruction call && fullFields != null && fullFields.routedOwner(call) != null ||
+                        e instanceof FieldInstruction fi && rewritesField(fi) ||
+                        e instanceof InvokeDynamicInstruction idi && isLambda(idi) || sandbox.needs(e)) {
+                    methods.add(methodKey(mm));
+                    break;
+                }
             }
         }
-        return false;
+        return methods;
     }
 
     public boolean isShim(String name) {
@@ -215,6 +220,9 @@ public final class ModClassLoader extends URLClassLoader {
 
     void rewrite(CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next,
             Rewrite.Pass sandboxPass) {
+        // A refused constructor can make a local slot unreachable. Keep line numbers.
+        if (coe instanceof java.lang.classfile.instruction.LocalVariable ||
+                coe instanceof java.lang.classfile.instruction.LocalVariableType) return;
         if (sandbox.rewrite(cob, coe)) {
             if (coe instanceof InvokeDynamicInstruction) next[0]++;
             return;

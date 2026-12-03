@@ -28,13 +28,23 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
         "decaf/rt/sandbox/Boundary",
         &[
             NativeMethod {
+                name: "refusalCount".into(),
+                sig: "()I".into(),
+                fn_ptr: refusal_count as *mut c_void,
+            },
+            NativeMethod {
+                name: "refusalAt".into(),
+                sig: "(I)Ljava/lang/String;".into(),
+                fn_ptr: refusal_at as *mut c_void,
+            },
+            NativeMethod {
                 name: "writeConsole".into(),
                 sig: "(Ljava/lang/String;)V".into(),
                 fn_ptr: write_console as *mut c_void,
             },
             NativeMethod {
                 name: "count".into(),
-                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
                 fn_ptr: count as *mut c_void,
             },
             NativeMethod {
@@ -46,6 +56,19 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
         ],
     )
     .map_err(|e| format!("RegisterNatives (sandbox): {e}"))
+}
+
+extern "system" fn refusal_count(_: JNIEnv<'_>, _: JClass<'_>) -> i32 {
+    bridge::with(|s| s.refusals.len() as i32)
+}
+
+extern "system" fn refusal_at(env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
+    bridge::with(|s| {
+        s.refusals
+            .get(index as usize)
+            .and_then(|text| env.new_string(text).ok())
+    })
+    .map_or(std::ptr::null_mut(), JString::into_raw)
 }
 
 fn member(
@@ -74,11 +97,23 @@ extern "system" fn count<'l>(
     owner: JString<'l>,
     name: JString<'l>,
     desc: JString<'l>,
-) {
-    if let Ok(call) = member(&mut env, owner, name, desc)
-        && let Err(e) = bridge::with(|s| s.host.unknown_operand_call(&call))
-    {
-        raise(&mut env, &call, e);
+) -> i32 {
+    let Ok(call) = member(&mut env, owner, name, desc) else {
+        return 0;
+    };
+    match bridge::with(|s| s.host.unknown_operand_call(&call)) {
+        Ok(Value::Host(handle)) if handle.kind() == HostKind::UnknownArray => 4,
+        Ok(Value::Host(handle)) if handle.kind() == HostKind::Collection => match handle.class() {
+            Some("java/util/ArrayList") => 1,
+            Some("java/util/LinkedHashSet") => 2,
+            Some("java/util/LinkedHashMap") => 3,
+            _ => 0,
+        },
+        Ok(_) => 0,
+        Err(e) => {
+            raise(&mut env, &call, e);
+            0
+        }
     }
 }
 
@@ -116,7 +151,9 @@ extern "system" fn model<'l>(
         Ok(o) => o.into_raw(),
         Err(e) => {
             if !env.exception_check().unwrap_or(true) {
-                let _ = env.throw_new("decaf/rt/Refused", e.to_string());
+                let message = e.to_string();
+                bridge::with(|s| s.refusals.push(message.clone()));
+                let _ = env.throw_new("decaf/rt/Refused", message);
             }
             std::ptr::null_mut()
         }
@@ -142,7 +179,9 @@ fn answer(host: &mut StdHost, call: &MethodRef, args: Vec<Value>) -> Result<Answ
                 .ok_or_else(|| NativeError::UnknownHostCall(call.clone()))?;
             return Ok(Answer::Entries(entries));
         }
-        ("java/lang/System" | "java/lang/Boolean", _, _) => host.invoke(call, &args)?,
+        ("java/lang/System" | "java/lang/Boolean" | "java/util/UUID", _, _) => {
+            host.invoke(call, &args)?
+        }
         ("java/lang/Runtime", _, _) => {
             host.invoke_instance(call, &Value::Ref(Some("runtime/bootstrap".into())), &args)?
         }
@@ -207,7 +246,7 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
         "java/nio/file/Path" => invoke_path(&call.name, &call.descriptor, host)?,
         _ => {
             if let Some(value) = vfs_helper(host, call, &path, &args)? {
-                return Ok(Answer::Value(value));
+                return file_answer(host, call, value);
             }
             args[0] = path;
             // The native file sites in this branch take lexical paths and empty option arrays.
@@ -231,7 +270,17 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
             )?
         }
     };
-    Ok(Answer::Value(ret))
+    file_answer(host, call, ret)
+}
+
+fn file_answer(host: &StdHost, call: &MethodRef, value: Value) -> Result<Answer, NativeError> {
+    if matches!(call.name.as_str(), "readAllLines" | "list") && value != Value::Ref(None) {
+        return host
+            .mutable_collection_values(&value)
+            .map(Answer::Entries)
+            .ok_or_else(|| NativeError::UnknownHostCall(call.clone()));
+    }
+    Ok(Answer::Value(value))
 }
 
 fn vfs_helper(
@@ -241,7 +290,16 @@ fn vfs_helper(
     args: &[Value],
 ) -> Result<Option<Value>, NativeError> {
     let (name, descriptor) = match call.name.as_str() {
+        "list" => ("list", "(Ljava/nio/file/Path;)Ljava/util/List;"),
         "readAllBytes" => ("readBytes", "(Ljava/nio/file/Path;)Ljava/lang/String;"),
+        "write"
+            if call
+                .descriptor
+                .starts_with("(Ljava/nio/file/Path;Ljava/lang/Iterable;")
+                && !call.descriptor.contains("Ljava/nio/charset/Charset;") =>
+        {
+            ("writeLines", "(Ljava/nio/file/Path;I)Ljava/nio/file/Path;")
+        }
         "writeString" | "write" => {
             let name =
                 if call.name == "write" && call.descriptor.starts_with("(Ljava/nio/file/Path;[B") {
@@ -260,14 +318,18 @@ fn vfs_helper(
         }
         _ => return Ok(None),
     };
-    let operands = if name == "readBytes" {
+    let operands = if matches!(name, "readBytes" | "list") {
         vec![path.clone()]
     } else {
         let flags = match args.get(2) {
             Some(Value::Ref(Some(text))) => text.parse().unwrap_or_default(),
             _ => 0,
         };
-        vec![path.clone(), args[1].clone(), Value::Int(flags)]
+        if name == "writeLines" {
+            vec![path.clone(), Value::Int(flags)]
+        } else {
+            vec![path.clone(), args[1].clone(), Value::Int(flags)]
+        }
     };
     VFS.get()
         .expect("VFS helper installed with sandbox natives")
@@ -322,7 +384,9 @@ fn to_java<'l>(
                     &[JValue::Long(i)],
                 )?
                 .l(),
-            Value::Host(h) if matches!(h.kind(), HostKind::Path | HostKind::Url) => {
+            Value::Host(h)
+                if matches!(h.kind(), HostKind::Path | HostKind::Url | HostKind::Uuid) =>
+            {
                 Ok(env.new_string(h.key())?.into())
             }
             other => {
@@ -414,6 +478,8 @@ mod tests {
         compile.extend(files.iter().map(|p| p.to_str().unwrap()));
         let shim = rt.join("sandbox/fixtures/TrustedShim.java");
         compile.push(shim.to_str().unwrap());
+        let policy_probe = rt.join("sandbox/fixtures/PolicyProbe.java");
+        compile.push(policy_probe.to_str().unwrap());
         tool("javac", &compile);
         tool(
             "javac",
@@ -484,6 +550,9 @@ mod tests {
         let (vm, _) = crate::create_vm(classes.to_str().unwrap()).unwrap();
         let mut env = vm.attach_current_thread_permanently().unwrap();
         crate::register(&mut env).unwrap();
+        env.call_static_method("decaf/rt/sandbox/PolicyProbe", "check", "()V", &[])
+            .map_err(|_| crate::java_error(&mut env))
+            .unwrap();
         bridge::install(bridge::State::new(seeded(&jar), Facts::default()));
 
         let jars = crate::jstrings(&mut env, &[path.to_str().unwrap().to_owned()]).unwrap();
@@ -554,6 +623,59 @@ mod tests {
             ("methodRef", "continued"),
             ("lambda", "continued"),
             ("localLookup", "unexpected"),
+            ("recursiveTaskHelper", "7"),
+            ("fileSubclassOwn", "t"),
+            ("connectionOverride", "9"),
+            ("executorSuper", "1"),
+            ("factoryOwn", "worker0"),
+            ("virtualExecutorOverride", "1"),
+            ("poolSubclassOwn", "42"),
+            ("randomSubclassOwn", "3"),
+            ("threadJoin", "joined"),
+            ("yieldSpin", "ok"),
+            ("notifyAllLocal", "ok"),
+            ("propertySetter", "null"),
+            ("getInteger", "null"),
+            ("getBoolean", "false"),
+            ("ambientProperties", "/horizon/game|Linux|1"),
+            ("mathRandom", "0.0"),
+            ("localDate", "true"),
+            ("commonPool", "true"),
+            ("stackTraces", "0"),
+            ("fileSize", "0"),
+            ("threadName", "b"),
+            ("threadInterrupted", "false"),
+            ("date", "0"),
+            ("locale", "true"),
+            ("zone", "true"),
+            ("calendar", "true"),
+            ("unseeded", "0"),
+            ("charset", "UTF-8"),
+            ("uuid", "36"),
+            ("parallelStream", "false"),
+            ("parallelFlag", "true"),
+            ("parallelTerminal", "6"),
+            ("poolQueue", "false"),
+            ("poolCast", "0"),
+            ("fileAbsolute", "true"),
+            ("fileLines", "[x, y]"),
+            ("fileReader", "line"),
+            ("fileWriter", "z"),
+            ("directoryList", "false"),
+            ("reflectedProcess", "true"),
+            ("reflectedTime", "null"),
+            ("reflectionOnMod", "t"),
+            ("reflectFiles", "null"),
+            ("reflectThread", "continued"),
+            ("fileLatin", "null"),
+            ("fileWriteLines", ""),
+            ("fileExistsNoFollow", "true"),
+            ("defaultBeansEvent", "true"),
+            ("defaultXmlFactory", "true"),
+            ("defaultImageWrite", "false"),
+            ("defaultCleaner", "true"),
+            ("defaultParallelMap", "counted"),
+            ("defaultPreferences", "true"),
         ] {
             let before = interpreter.unknown_host_calls();
             let (counted, refused) =
@@ -642,6 +764,79 @@ mod tests {
             jar.invoke_method_with_args(CLASS, "handles", DESC, None, &[], &mut interpreter),
             Err(NativeError::UncaughtException { class, .. }) if class == "java/lang/NoSuchMethodException"
         ));
+        for (method, member) in [
+            ("refuseBeansConstructor", "java/beans/Expression#<init>"),
+            ("refuseFileHandler", "java/util/logging/FileHandler#<init>"),
+            ("refuseFormatter", "java/util/Formatter#<init>"),
+            ("refuseRecording", "jdk/jfr/Recording#<init>"),
+        ] {
+            let before = bridge::with(|s| s.refusals.len());
+            assert!(hotspot(&mut env, &class, method).is_err_and(|e| e.contains(member)));
+            assert_eq!(bridge::with(|s| s.refusals.len()), before + 1);
+            assert!(
+                jar.invoke_method_with_args(CLASS, method, DESC, None, &[], &mut interpreter)
+                    .is_ok()
+            );
+        }
+
+        assert!(
+            hotspot(&mut env, &class, "directFileReader")
+                .is_err_and(|e| e.contains("java/io/FileReader#<init>"))
+        );
+        assert_eq!(
+            jar.invoke_method_with_args(
+                CLASS,
+                "directFileReader",
+                DESC,
+                None,
+                &[],
+                &mut interpreter
+            )
+            .unwrap(),
+            Value::Ref(Some("k".into())),
+        );
+
+        for (method, failure) in [
+            ("caughtNativeStage", Some("java/lang/System#loadLibrary")),
+            ("caughtHaltStage", Some("java/lang/Runtime#halt")),
+            ("caughtExecStage", Some("java/lang/Runtime#exec")),
+            ("ordinaryStage", None),
+            ("lineStage", Some("Probe.java:")),
+        ] {
+            let cls = env.new_string(CLASS.replace('/', ".")).unwrap();
+            let entry = env.new_string(method).unwrap();
+            let out = env
+                .call_static_method(
+                    "decaf/rt/Driver",
+                    "fabric",
+                    "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&cls), JValue::Object(&entry)],
+                )
+                .unwrap()
+                .l()
+                .unwrap();
+            match failure {
+                Some(text) => {
+                    assert!(!out.is_null(), "{method}");
+                    let out: String = env.get_string(&JString::from(out)).unwrap().into();
+                    assert!(out.contains(text), "{method}: {out}");
+                }
+                None => assert!(out.is_null(), "{method}"),
+            }
+        }
+
+        let shared = env
+            .call_static_method(
+                "sandboxprobe/TrustedShim",
+                "readOnAnotherThread",
+                "(Ljava/lang/Class;)Ljava/lang/String;",
+                &[JValue::Object(class.as_ref())],
+            )
+            .unwrap()
+            .l()
+            .unwrap();
+        let shared: String = env.get_string(&JString::from(shared)).unwrap().into();
+        assert_eq!(shared, "changed");
         assert!(!Path::new("config/decaf-hotspot-sandbox-probe.txt").exists());
         assert!(differences.is_empty(), "{}", differences.join("\n"));
     }

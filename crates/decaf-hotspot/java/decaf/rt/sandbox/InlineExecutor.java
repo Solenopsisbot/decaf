@@ -21,6 +21,10 @@ class InlineExecutor extends AbstractExecutorService {
     private static final ThreadLocal<Map<ThreadPoolExecutor, InlineExecutor>> CONSTRUCTED =
             ThreadLocal.withInitial(WeakHashMap::new);
 
+    static void linkPool(ThreadPoolExecutor pool, InlineExecutor executor) {
+        CONSTRUCTED.get().put(pool, executor);
+    }
+
     static InlineExecutor forPool(ThreadPoolExecutor pool) {
         return CONSTRUCTED.get().computeIfAbsent(pool, unused -> new InlineExecutor());
     }

@@ -4,14 +4,14 @@ import java.util.Set;
 
 /** Classifies the symbolic member before HotSpot resolves or invokes it. */
 final class Policy {
-    enum Action { PASS, COUNT, REFUSE, MODEL, GUARD }
+    enum Action { PASS, COUNT, REFUSE, MODEL, GUARD, INIT }
 
     private static final Set<String> FILE_MODEL = Set.of("exists", "isFile", "isDirectory",
             "length", "mkdir", "mkdirs", "createNewFile", "delete", "getAbsolutePath",
-            "getCanonicalPath", "getAbsoluteFile", "getCanonicalFile");
+            "getCanonicalPath");
     private static final Set<String> NIO_MODEL = Set.of("exists", "notExists", "isReadable",
             "isDirectory", "isRegularFile", "isSymbolicLink", "isExecutable", "readString",
-            "readAllBytes", "writeString", "write", "createFile", "createDirectory", "createDirectories",
+            "readAllBytes", "readAllLines", "newBufferedReader", "newBufferedWriter", "list", "writeString", "write", "createFile", "createDirectory", "createDirectories",
             "delete", "deleteIfExists");
     private static final Set<String> PATH_LEXICAL = Set.of("of", "equals", "hashCode", "toString",
             "normalize", "getFileName", "getParent", "getRoot", "getName", "getNameCount",
@@ -32,7 +32,8 @@ final class Policy {
                         "console", "in", "out", "err" -> Action.REFUSE;
                 case "exit", "setProperty", "clearProperty", "setProperties", "gc",
                         "runFinalization" -> Action.COUNT;
-                default -> Action.PASS;
+                case "arraycopy" -> Action.PASS;
+                default -> Action.COUNT;
             };
             case "java/lang/Boolean", "java/lang/Integer", "java/lang/Long" -> switch (name) {
                 case "getBoolean" -> Action.MODEL;
@@ -49,12 +50,16 @@ final class Policy {
             case "java/lang/Process", "java/lang/ProcessHandle", "java/lang/ProcessBuilder$Redirect" -> Action.COUNT;
             case "java/lang/IO" -> Action.REFUSE;
             case "java/lang/Thread" -> switch (name) {
-                case "start", "sleep", "join", "yield", "onSpinWait", "interrupt", "setPriority", "setName",
+                case "start", "sleep", "join", "yield", "onSpinWait", "interrupt", "interrupted", "setPriority", "activeCount",
                         "setContextClassLoader", "setDefaultUncaughtExceptionHandler" -> Action.COUNT;
-                case "startVirtualThread", "ofVirtual", "ofPlatform", "getAllStackTraces" -> Action.COUNT;
-                default -> Action.PASS;
+                case "setName" -> Action.MODEL;
+                case "<init>", "currentThread", "getName", "getId", "threadId", "setDaemon",
+                        "isDaemon", "getContextClassLoader", "run" -> Action.PASS;
+                default -> Action.COUNT;
             };
             case "java/lang/ThreadGroup", "java/util/Timer" -> Action.REFUSE;
+            case "java/util/concurrent/RecursiveTask", "java/util/concurrent/RecursiveAction" ->
+                    name.equals("<init>") ? Action.PASS : Action.COUNT;
             case "java/util/concurrent/TimeUnit" -> switch (name) {
                 case "sleep", "timedWait", "timedJoin" -> Action.COUNT;
                 default -> Action.PASS;
@@ -133,8 +138,19 @@ final class Policy {
             case "java/lang/Class" -> switch (name) {
                 case "getResource", "getResourceAsStream" -> Action.MODEL;
                 case "newInstance" -> Action.GUARD;
-                default -> Action.PASS;
+                case "forName" -> Action.MODEL;
+                case "getName", "getSimpleName", "getCanonicalName", "getPackageName", "getClassLoader",
+                        "getSuperclass", "getInterfaces", "getDeclaringClass", "getEnclosingClass", "getComponentType",
+                        "isInstance", "isAssignableFrom", "isInterface", "isArray", "isPrimitive", "isEnum",
+                        "isRecord", "isAnnotation", "cast", "asSubclass", "getAnnotations",
+                        "getDeclaredAnnotations", "getAnnotation", "getDeclaredAnnotation", "isAnnotationPresent",
+                        "getMethods", "getMethod", "getDeclaredMethods", "getDeclaredMethod", "getFields", "getField",
+                        "getDeclaredFields", "getDeclaredField", "getConstructor", "getConstructors",
+                        "getDeclaredConstructor", "getDeclaredConstructors", "getEnumConstants",
+                        "desiredAssertionStatus", "descriptorString", "toString" -> Action.PASS;
+                default -> Action.COUNT;
             };
+            case "java/nio/charset/Charset" -> name.equals("defaultCharset") ? Action.MODEL : other(owner, name, type);
             case "java/lang/reflect/Method", "java/lang/reflect/Constructor", "java/lang/reflect/Field",
                     "java/lang/reflect/AccessibleObject", "java/lang/reflect/Executable" ->
                     reflectiveOperation(name) ? Action.GUARD : Action.PASS;
@@ -152,10 +168,16 @@ final class Policy {
                     "java/lang/constant/DynamicConstantDesc", "java/lang/constant/DirectMethodHandleDesc",
                     "java/lang/constant/MethodHandleDesc" -> Action.REFUSE;
             case "java/util/Random" -> switch (name) {
-                case "<init>", "setSeed", "nextBoolean", "nextInt", "nextLong", "nextDouble", "nextFloat" ->
-                    name.equals("nextInt") && type.equals("(II)I") ? Action.COUNT : Action.PASS;
-                default -> name.startsWith("next") || name.endsWith("s") ? Action.COUNT : Action.PASS;
+                case "<init>" -> type.equals("()V") ? Action.INIT : Action.PASS;
+                case "setSeed", "nextBoolean", "nextInt", "nextLong", "nextDouble", "nextFloat" ->
+                    name.equals("nextInt") && type.equals("(II)I") ? Action.COUNT : Action.MODEL;
+                default -> Action.COUNT;
             };
+            case "java/util/Date" -> name.equals("<init>") ?
+                    (type.equals("()V") ? Action.INIT : type.equals("(J)V") ? Action.PASS : Action.REFUSE) : Action.COUNT;
+            case "java/text/NumberFormat" -> name.equals("getIntegerInstance") ?
+                    Action.MODEL : other(owner, name, type);
+            case "java/util/UUID" -> name.equals("randomUUID") ? Action.MODEL : other(owner, name, type);
             case "java/lang/Math", "java/lang/StrictMath" -> name.equals("random") ? Action.COUNT : Action.PASS;
             default -> other(owner, name, type);
         };
@@ -197,9 +219,12 @@ final class Policy {
         if (owner.startsWith("java/time/") && (name.equals("now") ||
                 owner.equals("java/time/Clock") && (name.startsWith("system") || name.startsWith("tick")) ||
                 owner.equals("java/time/ZoneId") && name.equals("systemDefault"))) return Action.COUNT;
-        if (owner.equals("java/util/Arrays") && name.startsWith("parallel") ||
-                owner.startsWith("java/util/stream/") && (name.equals("parallel") || name.equals("parallelStream")) ||
-                owner.startsWith("java/util/") && name.equals("parallelStream")) return Action.COUNT;
+        if (owner.equals("java/util/Arrays") && name.startsWith("parallel")) return Action.COUNT;
+        if (owner.startsWith("java/util/stream/") && (name.equals("parallel") ||
+                name.equals("concat") && Set.of("java/util/stream/Stream", "java/util/stream/IntStream",
+                        "java/util/stream/LongStream", "java/util/stream/DoubleStream").contains(owner))) {
+            return Action.MODEL;
+        }
         if (owner.startsWith("java/util/zip/ZipFile") || owner.startsWith("java/util/jar/JarFile") ||
                 owner.startsWith("java/io/FileInputStream") || owner.startsWith("java/io/FileOutputStream") ||
                 owner.startsWith("java/io/FileReader") || owner.startsWith("java/io/FileWriter") ||
@@ -210,6 +235,19 @@ final class Policy {
                         type.startsWith("(Ljava/io/File;"))) {
             return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
         }
-        return Action.PASS;
+        if (name.equals("parallelStream") && type.equals("()Ljava/util/stream/Stream;") &&
+                owner.startsWith("java/util/")) return Action.MODEL;
+        if (!jdk(owner) || Audited.passes(owner, name, type)) return Action.PASS;
+        return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+    }
+
+    static boolean jdk(String owner) {
+        return owner.startsWith("java/") || owner.startsWith("javax/") || owner.startsWith("jdk/")
+                || owner.startsWith("sun/") || owner.startsWith("com/sun/")
+                || owner.startsWith("org/xml/sax/") || owner.startsWith("org/w3c/dom/");
+    }
+
+    static boolean internal(String owner) {
+        return owner.startsWith("decaf/rt/") || owner.startsWith("jdk/internal/") || owner.startsWith("sun/misc/");
     }
 }

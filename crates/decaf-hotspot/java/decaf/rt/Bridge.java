@@ -30,7 +30,7 @@ public final class Bridge {
     public static native Object getField(int member, Object receiver);
 
     /** Count an exact-translation refusal in Rust and return the exception to throw. */
-    public static native RuntimeException refuse(String what);
+    public static native Refused refuse(String what);
 
     /** Bind the same member kind and descriptor under a mod instruction's symbolic owner. */
     public static native int alias(int declaration, String owner);

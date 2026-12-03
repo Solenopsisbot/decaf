@@ -111,6 +111,10 @@ public final class Probe {
         return System.getProperty("decaf.h6.test");
     }
 
+    public static String readProperty() {
+        return System.getProperty("decaf.h6.test");
+    }
+
     public static String threads() {
         Thread t = new Thread(() -> { throw new AssertionError("started"); }, "sandbox-probe");
         t.start();
@@ -241,6 +245,315 @@ public final class Probe {
     public static String nativeLoad() {
         System.loadLibrary("decaf_hotspot_nonexistent_sandbox_probe");
         return "continued";
+    }
+
+    public static String recursiveTaskHelper() {
+        return "" + new Task().helper();
+    }
+
+    private static final class Task extends java.util.concurrent.RecursiveTask<Integer> {
+        int helper() { return 7; }
+        @Override protected Integer compute() { return helper(); }
+    }
+
+    private static final class TaggedFile extends File {
+        TaggedFile() { super("config/test.txt"); }
+        String tag() { return "t"; }
+    }
+
+    public static String fileSubclassOwn() { return new TaggedFile().tag(); }
+
+    private static final class MemoryConnection extends URLConnection {
+        MemoryConnection(URL url) { super(url); }
+        @Override public void connect() {}
+        @Override public java.io.InputStream getInputStream() {
+            return new java.io.ByteArrayInputStream(new byte[] {9});
+        }
+    }
+
+    public static String connectionOverride() throws Exception {
+        URLConnection c = new MemoryConnection(URI.create("http://localhost/").toURL());
+        return "" + c.getInputStream().read();
+    }
+
+    private static class LocalExecutor implements java.util.concurrent.Executor {
+        int runs;
+        @Override public void execute(Runnable r) { runs++; r.run(); }
+    }
+
+    private static final class LocalChild extends LocalExecutor {
+        @Override public void execute(Runnable r) { super.execute(r); }
+    }
+
+    public static String executorSuper() {
+        var executor = new LocalChild();
+        executor.execute(() -> {});
+        return "" + executor.runs;
+    }
+
+    private static final class Factory implements java.util.concurrent.ThreadFactory {
+        int n;
+        @Override public Thread newThread(Runnable task) { return new Thread(task, label()); }
+        String label() { return "worker" + n++; }
+    }
+
+    public static String factoryOwn() { return new Factory().newThread(() -> {}).getName(); }
+
+    public static String virtualExecutorOverride() {
+        var local = new LocalChild();
+        java.util.concurrent.Executor executor = local;
+        executor.execute(() -> {});
+        return "" + local.runs;
+    }
+
+    private static final class DirectPool extends java.util.concurrent.ThreadPoolExecutor {
+        DirectPool() { super(1, 1, 1, TimeUnit.SECONDS, new java.util.concurrent.LinkedBlockingQueue<>()); }
+        int answer() { return 42; }
+    }
+
+    public static String poolSubclassOwn() { return "" + new DirectPool().answer(); }
+
+    private static final class WeightedRandom extends Random {
+        int weights() { return 3; }
+    }
+
+    public static String randomSubclassOwn() { return "" + new WeightedRandom().weights(); }
+
+    public static String threadJoin() throws Exception {
+        Thread t = new Thread(() -> {});
+        t.start();
+        t.join();
+        return "joined";
+    }
+
+    public static String yieldSpin() {
+        Thread.yield();
+        Thread.onSpinWait();
+        return "ok";
+    }
+
+    public static String notifyAllLocal() {
+        Object o = new Object();
+        synchronized (o) { o.notifyAll(); }
+        return "ok";
+    }
+
+    public static String propertySetter() {
+        System.setProperty("decaf.h6.absent", "changed");
+        return "" + System.getProperty("decaf.h6.absent");
+    }
+
+    public static String getInteger() { return "" + Integer.getInteger("decaf.h6.int", 5); }
+    public static String getBoolean() { return "" + Boolean.getBoolean("decaf.h6.boolean"); }
+    public static String ambientProperties() {
+        return System.getProperty("user.dir") + "|" + System.getProperty("os.name") + "|" + System.lineSeparator().length();
+    }
+
+    public static String mathRandom() { return "" + Math.random(); }
+    public static String localDate() { return "" + (java.time.LocalDate.now() == null); }
+    public static String commonPool() { return "" + (java.util.concurrent.ForkJoinPool.commonPool() == null); }
+
+    public static String stackTraces() { return "" + Thread.getAllStackTraces().size(); }
+
+    public static String fileSize() throws Exception {
+        Path path = Path.of("config/h6-size.txt");
+        Files.writeString(path, "abc");
+        return "" + Files.size(path);
+    }
+
+    public static String threadName() {
+        Thread t = new Thread(() -> {}, "a");
+        t.setName("b");
+        return t.getName();
+    }
+
+    public static String threadInterrupted() {
+        Thread.currentThread().interrupt();
+        return "" + Thread.interrupted();
+    }
+
+    public static String date() { return "" + new java.util.Date().getTime(); }
+    public static String locale() { return "" + (java.util.Locale.getDefault() == null); }
+    public static String zone() { return "" + (java.util.TimeZone.getDefault() == null); }
+    public static String calendar() { return "" + (java.util.Calendar.getInstance() == null); }
+
+    public static String unseeded() {
+        Random r = new Random();
+        r.nextInt();
+        r.setSeed(42L);
+        return "" + r.nextInt();
+    }
+
+    public static String charset() { return java.nio.charset.Charset.defaultCharset().name(); }
+    public static String uuid() { return "" + java.util.UUID.randomUUID().toString().length(); }
+
+    public static String parallelStream() { return "" + (java.util.List.of(1, 2, 3).parallelStream() == null); }
+    public static String parallelTerminal() {
+        return "" + java.util.List.of(1, 2, 3).parallelStream().mapToInt(v -> v).sum();
+    }
+
+    public static String parallelFlag() { return "" + java.util.List.of(1).parallelStream().isParallel(); }
+
+    public static String poolQueue() {
+        var p = new java.util.concurrent.ThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>());
+        return "" + (p.getQueue() == null);
+    }
+
+    public static String poolCast() {
+        var p = (java.util.concurrent.ThreadPoolExecutor) Executors.newFixedThreadPool(2);
+        return "" + p.getCorePoolSize();
+    }
+
+    public static String fileAbsolute() { return "" + (new File("config/x").getAbsoluteFile() == null); }
+
+    public static String fileLines() throws Exception {
+        var path = Path.of("config/h6-lines.txt");
+        Files.writeString(path, "x\ny");
+        return Files.readAllLines(path).toString();
+    }
+
+    public static String fileReader() throws Exception {
+        var path = Path.of("config/h6-reader.txt");
+        Files.writeString(path, "line");
+        try (var reader = Files.newBufferedReader(path)) { return reader.readLine(); }
+    }
+
+    public static String fileWriter() throws Exception {
+        var path = Path.of("config/h6-writer.txt");
+        try (var writer = Files.newBufferedWriter(path)) { writer.write("z"); }
+        return Files.readString(path);
+    }
+
+    public static String directoryList() throws Exception {
+        var dir = Path.of("config/h6-list");
+        Files.createDirectories(dir);
+        Files.writeString(dir.resolve("a"), "entry");
+        try (var paths = Files.list(dir)) { return "" + (paths == null); }
+    }
+
+    public static String reflectedProcess() throws Exception {
+        return "" + (ProcessBuilder.class.getMethod("start").invoke(new ProcessBuilder()) == null);
+    }
+
+    public static String reflectedTime() throws Exception {
+        return "" + System.class.getMethod("currentTimeMillis").invoke(null);
+    }
+
+    public static String reflectionOnMod() throws Exception {
+        var local = TaggedFile.class.getDeclaredMethod("tag");
+        local.setAccessible(true);
+        return (String) local.invoke(new TaggedFile());
+    }
+
+    public static String reflectFiles() throws Exception {
+        var path = Path.of("config/h6-reflection.txt");
+        Files.writeString(path, "reflected");
+        return "" + Files.class.getMethod("readString", Path.class).invoke(null, path);
+    }
+
+    public static String reflectThread() throws Exception {
+        Thread.class.getMethod("start").invoke(new Thread(() -> {
+            throw new AssertionError("unexpected reflective thread start");
+        }));
+        return "continued";
+    }
+
+    public static String fileLatin() throws Exception {
+        var path = Path.of("config/h6-latin.txt");
+        Files.writeString(path, "q");
+        return "" + Files.readString(path, java.nio.charset.StandardCharsets.ISO_8859_1);
+    }
+
+    public static String directFileReader() throws Exception {
+        var path = Path.of("config/h6-direct-reader.txt");
+        Files.writeString(path, "k");
+        try (var reader = new java.io.FileReader(path.toString())) {
+            return "" + (char) reader.read();
+        }
+    }
+
+    public static String fileWriteLines() throws Exception {
+        var path = Path.of("config/h6-write-lines.txt");
+        Files.write(path, java.util.List.of("a", "b"));
+        return Files.readString(path);
+    }
+
+    public static String fileExistsNoFollow() throws Exception {
+        var path = Path.of("config/h6-nofollow.txt");
+        Files.writeString(path, "q");
+        return "" + Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+    }
+
+    public static String defaultBeansEvent() {
+        return "" + (java.beans.EventHandler.create(Runnable.class, new Object(), "toString") == null);
+    }
+
+    public static String defaultXmlFactory() {
+        return "" + (javax.xml.parsers.DocumentBuilderFactory.newInstance() == null);
+    }
+
+    public static String defaultImageWrite() throws Exception {
+        var image = new java.awt.image.BufferedImage(1, 1, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        return "" + javax.imageio.ImageIO.write(image, "png", new File("scratch/h6-review-image.png"));
+    }
+
+    public static String defaultCleaner() {
+        return "" + (java.lang.ref.Cleaner.create(task -> {
+            throw new AssertionError("unexpected cleaner factory");
+        }) == null);
+    }
+
+    public static String defaultParallelMap() {
+        var m = new java.util.concurrent.ConcurrentHashMap<Integer, Integer>();
+        m.put(1, 2);
+        m.forEach(1, (key, value) -> { throw new AssertionError("unexpected parallel work"); });
+        return "counted";
+    }
+
+    public static String defaultPreferences() {
+        return "" + (java.util.prefs.Preferences.userRoot() == null);
+    }
+
+    public static String refuseBeansConstructor() throws Exception {
+        new java.beans.Expression(new Object(), "toString", new Object[0]).getValue();
+        return "continued";
+    }
+
+    public static String refuseFileHandler() throws Exception {
+        new java.util.logging.FileHandler("scratch/h6-review-handler.log").close();
+        return "continued";
+    }
+
+    public static String refuseFormatter() throws Exception {
+        try (var f = new java.util.Formatter("scratch/h6-review-formatter.txt")) { f.format("x"); }
+        return "continued";
+    }
+
+    public static String refuseRecording() throws Exception {
+        try (var r = new jdk.jfr.Recording()) { r.dump(Path.of("scratch/h6-review-recording.jfr")); }
+        return "continued";
+    }
+
+    public void caughtNativeStage() { try { nativeLoad(); } catch (Throwable ignored) {} }
+    public void caughtHaltStage() { try { halt(); } catch (Throwable ignored) {} }
+    public void caughtExecStage() throws Exception { try { exec(); } catch (Throwable ignored) {} }
+    public void ordinaryStage() {}
+    public void lineStage() {
+        System.nanoTime();
+        throw new IllegalStateException("line marker");
+    }
+
+    private static final class HotExecutor implements java.util.concurrent.Executor {
+        int value;
+        HotExecutor(int value) { this.value = value; }
+        @Override public void execute(Runnable ignored) { value = Integer.rotateLeft(value ^ 12345, 5) + 33; }
+    }
+
+    public static int hotExecutor(int seed) {
+        var executor = new HotExecutor(seed);
+        executor.execute(() -> {});
+        return executor.value;
     }
 
     public static int hot(int seed) {

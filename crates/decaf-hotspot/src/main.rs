@@ -133,7 +133,7 @@ fn register(env: &mut JNIEnv) -> Result<(), String> {
         ),
         n(
             "refuse",
-            "(Ljava/lang/String;)Ljava/lang/RuntimeException;",
+            "(Ljava/lang/String;)Ldecaf/rt/Refused;",
             bridge::refuse as *mut c_void,
         ),
         n(
