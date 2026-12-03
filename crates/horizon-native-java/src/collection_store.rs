@@ -47,6 +47,10 @@ impl std::ops::Deref for CollectionStore {
 }
 
 impl CollectionStore {
+    pub(crate) fn mutation_epoch(&self) -> u64 {
+        self.next
+    }
+
     fn bump(&mut self, marker: &str) -> u64 {
         self.next += 1;
         let next = self.next;

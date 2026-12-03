@@ -1123,6 +1123,21 @@ public abstract class CollMixin {
 /// oracle (elysium `~/ava/results/rv246/oracle-java25.txt`).
 #[test]
 fn hook_tier_casts_hash_tables_and_text_answer_as_java_or_count() {
+    // This case observes static collections across firings. Ship the reporter
+    // so it executes a modeled logger call rather than an opaque call that
+    // could legitimately mutate those statics between observations.
+    let marks = |host: &StdHost| {
+        host.invocations()
+            .iter()
+            .filter(|call| {
+                call.method.owner == "java/util/logging/Logger" && call.method.name == "info"
+            })
+            .filter_map(|call| match call.args.first() {
+                Some(Value::Ref(Some(text))) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
     let mut sources: BTreeMap<&str, String> = CASES_GAME
         .iter()
         .map(|(path, body)| (*path, (*body).to_owned()))
@@ -1131,6 +1146,10 @@ fn hook_tier_casts_hash_tables_and_text_answer_as_java_or_count() {
     sources.insert("demo/ItemCastMixin.java", ITEM_CAST_MIXIN.into());
     sources.insert("demo/DieMixin.java", DIE_MIXIN.into());
     sources.insert("demo/CollMixin.java", COLL_MIXIN.into());
+    sources.insert(
+        "demoprobe/HookSink.java",
+        "package demoprobe; public final class HookSink { public static void mark(String point) { java.util.logging.Logger.getLogger(\"fixture\").info(point); } }".into(),
+    );
     // Every game class is compile-only: the game holds it, not the jar.
     let game_classes: Vec<String> = CASES_GAME
         .iter()
@@ -1139,6 +1158,7 @@ fn hook_tier_casts_hash_tables_and_text_answer_as_java_or_count() {
     let compile_only: Vec<&str> = COMPILE_ONLY
         .iter()
         .copied()
+        .filter(|class| *class != "demoprobe/HookSink.class")
         .chain(game_classes.iter().map(String::as_str))
         .collect();
     let fixture = Fixture::build_with(

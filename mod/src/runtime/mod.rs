@@ -3329,6 +3329,20 @@ pub trait Host {
     /// Conservatively mark every host collection when a bounded reachability
     /// walk cannot prove that the remaining graph is unreachable.
     fn mark_all_host_collections_uncertain(&mut self) {}
+    fn reachability_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Visit stored links without materializing collection views. Return true
+    /// as soon as the visitor requests a stop.
+    fn reachable_host_edges(
+        &self,
+        value: &Value,
+        contents: bool,
+        visit: &mut dyn FnMut(&Value) -> bool,
+    ) -> bool {
+        contents && self.collection_any(value, visit) == Some(true)
+    }
 
     /// A collection whose own contents cannot change (its elements may still
     /// hold mutable objects). Views with a mutable backing source are false.
@@ -4454,6 +4468,7 @@ pub struct StdHost {
     /// Collections tainted by a counted host fallback (`#598`), checked on
     /// every subsequent host or runtime read.
     uncertain_collections: BTreeSet<String>,
+    saturated_generation: Option<u64>,
     /// `subList` copies and where they sit in their parents.
     sub_lists: BTreeMap<String, mod_count::SubListLink>,
     /// `listIterator()`s over host lists (`host_list_iterator.rs`).
@@ -4849,6 +4864,7 @@ impl StdHost {
             iterator_guards: BTreeMap::new(),
             mod_stamps: BTreeMap::new(),
             uncertain_collections: BTreeSet::new(),
+            saturated_generation: None,
             sub_lists: BTreeMap::new(),
             list_iterators: BTreeMap::new(),
             deque_layouts: BTreeMap::new(),
@@ -9796,6 +9812,10 @@ impl Host for StdHost {
     }
 
     fn mark_all_host_collections_uncertain(&mut self) {
+        let generation = self.mutable_collections.mutation_epoch();
+        if self.saturated_generation == Some(generation) {
+            return;
+        }
         let markers = self
             .mutable_collections
             .keys()
@@ -9806,6 +9826,44 @@ impl Host for StdHost {
         for marker in markers {
             StdHost::mark_host_collection_uncertain(self, &marker);
         }
+        self.saturated_generation = Some(generation);
+    }
+
+    fn reachability_epoch(&self) -> u64 {
+        self.mutable_collections.mutation_epoch()
+    }
+
+    fn reachable_host_edges(
+        &self,
+        value: &Value,
+        contents: bool,
+        visit: &mut dyn FnMut(&Value) -> bool,
+    ) -> bool {
+        if self.guava_tables.reachable_edges(value, visit) {
+            return true;
+        }
+        let Some(marker) = jar_object::object_key(value) else {
+            return false;
+        };
+        if self.references.get(marker).is_some_and(&mut *visit) {
+            return true;
+        }
+        // All cached owner->collection links, including Properties.defaults.
+        for ((owner, _), target) in self
+            .cached_collections
+            .range((marker.to_owned(), String::new())..)
+        {
+            if owner != marker {
+                break;
+            }
+            if visit(&jar_object::stored(target)) {
+                return true;
+            }
+        }
+        if contents && let Some(values) = self.mutable_collections.get(marker) {
+            return values.iter().any(visit);
+        }
+        false
     }
 
     fn collection_contents_fixed(&self, marker: &str) -> bool {
@@ -17178,6 +17236,13 @@ impl Host for StdHost {
                 // a call of its own and is counted there. `super()` into
                 // `Object.<init>` and friends is the common case.
                 if r.name == "<init>" {
+                    if matches!(
+                        r.owner.as_str(),
+                        "java/util/concurrent/atomic/AtomicReference"
+                            | "java/util/concurrent/atomic/AtomicReferenceArray"
+                    ) {
+                        return self.unknown_host_call(r);
+                    }
                     return Ok(Value::Void);
                 }
                 // Any other unmodelled instance call is an unknown host call,
@@ -29947,8 +30012,11 @@ impl<H: Host> Runtime<'_, H> {
                         };
                         if value != Value::Ref(None) {
                             if plan.static_target {
-                                Arc::make_mut(&mut self.static_fields)
-                                    .insert(Self::static_field_key(&target), value.clone());
+                                {
+                                    self.fields.remove(reachable_taint::STATICS_SCANNED);
+                                    Arc::make_mut(&mut self.static_fields)
+                                }
+                                .insert(Self::static_field_key(&target), value.clone());
                             } else if let Some(key) =
                                 receiver.and_then(|receiver| instance_field_key(receiver, &target))
                             {
@@ -29971,8 +30039,11 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = args.first().cloned().unwrap_or(Value::Void);
                 if plan.static_target {
-                    Arc::make_mut(&mut self.static_fields)
-                        .insert(Self::static_field_key(&target), value);
+                    {
+                        self.fields.remove(reachable_taint::STATICS_SCANNED);
+                        Arc::make_mut(&mut self.static_fields)
+                    }
+                    .insert(Self::static_field_key(&target), value);
                 } else if let Some(key) =
                     receiver.and_then(|receiver| instance_field_key(receiver, &target))
                 {
@@ -30183,7 +30254,11 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(());
         }
         if !through_shadow || self.has_class(&target.owner) {
-            Arc::make_mut(&mut self.static_fields).insert(Self::static_field_key(&target), value);
+            {
+                self.fields.remove(reachable_taint::STATICS_SCANNED);
+                Arc::make_mut(&mut self.static_fields)
+            }
+            .insert(Self::static_field_key(&target), value);
         } else if self.host.defers_game_field_write_check() {
             return Err(NativeError::Metadata(format!(
                 "game hook callback writes the game's static field {}#{} through @Shadow, which the host does not apply",
@@ -30233,6 +30308,7 @@ impl<H: Host> Runtime<'_, H> {
         r: &MethodRef,
         value: Value,
     ) -> Result<(), NativeError> {
+        self.fields.remove(reachable_taint::STATICS_SCANNED);
         if *receiver == Value::Ref(None) {
             return Err(null_checks::assign_field_on_null(r));
         }
@@ -30428,6 +30504,13 @@ impl<H: Host> Runtime<'_, H> {
             });
         let before = self.host.counted_unknown_calls();
         let answer = self.invoke_callback_body(marker, args);
+        if self.host.counted_unknown_calls() == before
+            && args
+                .iter()
+                .any(|v| matches!(v, Value::Host(_) | Value::Ref(Some(_))))
+        {
+            self.fields.remove(reachable_taint::STATICS_SCANNED);
+        }
         if let Some(target) = external
             && self.host.counted_unknown_calls() > before
         {
@@ -33025,7 +33108,11 @@ impl<H: Host> Runtime<'_, H> {
                     let value = coerce_argument(&descriptor, &value).unwrap_or(value);
                     let value = declared_value(&descriptor, value);
                     if access & 8 != 0 {
-                        Arc::make_mut(&mut self.static_fields).insert(key, value);
+                        {
+                            self.fields.remove(reachable_taint::STATICS_SCANNED);
+                            Arc::make_mut(&mut self.static_fields)
+                        }
+                        .insert(key, value);
                     } else {
                         self.fields.insert(key, value);
                     }
@@ -40806,6 +40893,7 @@ impl<H: Host> Runtime<'_, H> {
                     // `aastore` checks the value against the component
                     // (`array_store.rs`).
                     if op == 0x53 {
+                        self.fields.remove(reachable_taint::STATICS_SCANNED);
                         invoke_or_catch!(at, self.check_array_store(&array, &value));
                     }
                     let data = self.arrays.get_mut(marker).ok_or_else(|| {
@@ -42479,6 +42567,13 @@ impl<H: Host> Runtime<'_, H> {
                             taint_receiver.as_ref(),
                             &args,
                         );
+                    }
+                    if self.host.counted_unknown_calls() == unknown_before
+                        && args
+                            .iter()
+                            .any(|v| matches!(v, Value::Host(_) | Value::Ref(Some(_))))
+                    {
+                        self.fields.remove(reachable_taint::STATICS_SCANNED);
                     }
                     let value = self.materialize_host_value(value);
                     // No JDK or library API answers a `null` Optional: a host

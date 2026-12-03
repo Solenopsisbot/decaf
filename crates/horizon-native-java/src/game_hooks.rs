@@ -1493,6 +1493,18 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.mark_all_host_collections_uncertain()
     }
 
+    fn reachability_epoch(&self) -> u64 {
+        self.inner.reachability_epoch()
+    }
+
+    fn reachable_host_edges(
+        &self,
+        value: &Value,
+        contents: bool,
+        visit: &mut dyn FnMut(&Value) -> bool,
+    ) -> bool {
+        self.inner.reachable_host_edges(value, contents, visit)
+    }
     fn collection_contents_fixed(&self, marker: &str) -> bool {
         self.inner.collection_contents_fixed(marker)
     }

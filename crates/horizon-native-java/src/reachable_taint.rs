@@ -6,6 +6,7 @@ use super::*;
 // A static field-like sentinel survives resident-heap collection. It uses the
 // same uncertainty flag and read gates as individually tainted collections.
 pub(crate) const ALL_UNCERTAIN: &str = "<counted-reachability-bound>";
+pub(crate) const STATICS_SCANNED: &str = "<counted-static-graph-scanned>";
 const MAX_EDGES: usize = 4096;
 
 #[derive(Default)]
@@ -23,6 +24,13 @@ impl Walk {
             return true;
         }
         self.edges += 1;
+        // Charge every edge to keep wide graphs bounded, but do not clone
+        // primitive leaves or potentially very large plain String values.
+        match value {
+            Value::Host(_) => {}
+            Value::Ref(Some(text)) if !value_class::is_plain_string(text) => {}
+            _ => return false,
+        }
         self.pending.push(value.clone());
         false
     }
@@ -91,9 +99,41 @@ impl<H: Host> Runtime<'_, H> {
                 }) && (self.host_collection_class(value).is_some()
                     || guava_multimap::source_for_value(self, value).is_some())
             });
+        // A host-created vanilla placement context's hand getter only reads
+        // its own field. Its value is not modeled, but it cannot run a jar
+        // override or mutate jar statics. Never extend this to jar receivers.
+        let context_hand_read = r.name == "getHand"
+            && r.descriptor.starts_with("()L")
+            && args.is_empty()
+            && matches!(
+                r.owner.as_str(),
+                "net/minecraft/world/item/context/UseOnContext"
+                    | "net/minecraft/world/item/context/BlockPlaceContext"
+                    | "net/minecraft/world/item/context/DirectionalPlaceContext"
+            )
+            && matches!(receiver, Some(Value::Host(handle))
+                if handle.kind() == HostKind::GameTransient
+                    && handle.key().starts_with(PLACEMENT_CONTEXT_PREFIX));
+        // Loader-owned metadata reads immutable document fields. Missing
+        // metadata is counted for its value, not for possible user callbacks.
+        let metadata_read = r.owner == "net/fabricmc/loader/api/metadata/ModMetadata"
+            && args.is_empty()
+            && matches!(
+                r.name.as_str(),
+                "getProvides"
+                    | "getAuthors"
+                    | "getContributors"
+                    | "getLicense"
+                    | "getDependencies"
+                    | "getVersion"
+            )
+            && matches!(receiver, Some(Value::Host(handle))
+                if handle.kind() == HostKind::FabricModMetadata);
         // These operations cannot invoke user code or change their operands.
         // Every other opaque call is treated as a possible mutation.
         if known_read_only
+            || context_hand_read
+            || metadata_read
             || matches!(
                 (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),
                 (
@@ -108,6 +148,14 @@ impl<H: Host> Runtime<'_, H> {
         let mut walk = Walk::default();
         walk.extend(receiver);
         walk.extend(args);
+        // Cache the escape graph until a reference write can add an edge.
+        // Once tainted, its collections stay uncertain on subsequent calls.
+        let graph_epoch = self.host.reachability_epoch() as i64;
+        if self.fields.get(STATICS_SCANNED) != Some(&Value::Long(graph_epoch)) {
+            walk.extend(self.static_fields.values());
+            self.fields
+                .insert(STATICS_SCANNED.into(), Value::Long(graph_epoch));
+        }
         while !walk.exhausted {
             let Some(value) = walk.pending.pop() else {
                 return;
@@ -213,8 +261,12 @@ impl<H: Host> Runtime<'_, H> {
                     }
                 } else {
                     self.host
-                        .collection_any(&value, &mut |child| walk.push(child));
+                        .reachable_host_edges(&value, true, &mut |child| walk.push(child));
                 }
+            }
+            if has_backing || self.host.repeated_collection(&value).is_some() {
+                self.host
+                    .reachable_host_edges(&value, false, &mut |child| walk.push(child));
             }
             walk.extend(self.host.collection_comparator(marker).as_ref());
             if let Some((key, val)) = self.host.map_entry_parts(&value) {
@@ -230,6 +282,7 @@ impl<H: Host> Runtime<'_, H> {
             // Instance fields, including inherited fields, are stored under the
             // allocation key. The same prefix covers model backing fields (e.g.
             // Guava multimap sources), without guessing their Java class layout.
+            walk.extend(self.fields.get(&format!("thread-local|{marker}")));
             let prefix = format!("{marker}|");
             for (_, child) in self
                 .fields

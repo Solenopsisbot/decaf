@@ -732,6 +732,39 @@ impl Store {
         }
     }
 
+    /// Raw reachability edges: no view_values allocation before the walk cap.
+    pub(crate) fn reachable_edges(
+        &self,
+        value: &Value,
+        visit: &mut dyn FnMut(&Value) -> bool,
+    ) -> bool {
+        let Some(key) = table_key(value) else {
+            return false;
+        };
+        match self.states.get(key) {
+            Some(State::View { table, key, .. }) => {
+                visit(&Value::Host(HostRef::new(
+                    HostKind::GuavaTable,
+                    table.clone(),
+                ))) || key.as_ref().is_some_and(visit)
+            }
+            Some(State::Table { rows, .. }) => {
+                for row in rows {
+                    if visit(&row.key) {
+                        return true;
+                    }
+                    for (key, value) in &row.cells {
+                        if visit(key) || visit(value) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn collection_values(&self, value: &Value) -> Option<Vec<Value>> {
         let key = table_key(value)?;
         self.view_values(key)
@@ -1038,5 +1071,37 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(None);
         };
         store.invoke_table(r, receiver, args)
+    }
+}
+
+#[cfg(test)]
+mod reachability_tests {
+    use super::*;
+    use crate::runtime::{Host, StdHost};
+
+    #[test]
+    fn table_edges_stop_before_materializing_a_large_view() {
+        let mut host = StdHost::new();
+        let rows = (0..10_000)
+            .map(|n| Row {
+                key: Value::Int(n),
+                cells: vec![(Value::Int(0), Value::Int(1))],
+            })
+            .collect();
+        host.guava_tables.states.insert(
+            "table".into(),
+            State::Table {
+                rows,
+                immutable: false,
+                mod_count: 0,
+            },
+        );
+        let table = Value::Host(HostRef::new(HostKind::GuavaTable, "table"));
+        let mut seen = 0;
+        assert!(host.reachable_host_edges(&table, true, &mut |_| {
+            seen += 1;
+            seen == 3
+        }));
+        assert_eq!(seen, 3);
     }
 }

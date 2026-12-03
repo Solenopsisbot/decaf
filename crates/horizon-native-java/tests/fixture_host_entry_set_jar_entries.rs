@@ -81,11 +81,12 @@ fn counted(name: &str, times: usize) -> Vec<(String, usize)> {
 }
 
 /// JDK 25: `gk gk gv gk gk gv => true,false`. The first opaque entry access
-/// taints the backing map; obtaining the next entry view must count too.
+/// taints the backing map; obtaining the next entry view and reading that
+/// view must both count. An exact empty placeholder would hide the second read.
 #[test]
 fn a_hash_map_entry_set_contains_a_jar_entry_is_counted() {
     let (_, unknown) = run("hashMapEntrySetContainsJarEntry");
-    let mut expected = counted("contains", 1);
+    let mut expected = counted("contains", 2);
     expected.insert(0, ("java/util/HashMap#entrySet()Ljava/util/Set;".into(), 1));
     assert_eq!(unknown, expected);
 }

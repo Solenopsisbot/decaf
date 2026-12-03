@@ -1643,6 +1643,49 @@ impl<H: Host> Runtime<'_, H> {
             self.mark_collection_uncertain(changed);
             return Ok(iterator);
         }
+        if matches!(
+            return_desc(&r.descriptor),
+            "Ljava/util/stream/Stream;"
+                | "Ljava/util/stream/IntStream;"
+                | "Ljava/util/stream/LongStream;"
+                | "Ljava/util/stream/DoubleStream;"
+                | "Ljava/util/stream/BaseStream;"
+        ) {
+            // Keep a live source without reading a snapshot of uncertain
+            // contents. Every stage/terminal follows this origin and counts.
+            let stream = self.new_stream(&r.owner, &r.name, Vec::new());
+            self.record_stream_kind(&stream, return_desc(&r.descriptor));
+            if let Some(marker) = expect_ref(&stream)
+                && let Some(entry) = self.streams.get_mut(marker)
+            {
+                entry.origin = Some(changed.clone());
+            }
+            self.mark_collection_uncertain(changed);
+            return Ok(stream);
+        }
+        // Every counted collection-valued result is an uncertain projection,
+        // including factories introduced by SequencedCollection/Map. Retain
+        // the source rather than exposing a fresh exact empty placeholder.
+        if self.host_collection_kind(&neutral).is_some() || self.host.holds_collection(&neutral) {
+            if let (Some(view), Some(source)) = (expect_ref(&neutral), expect_ref(changed)) {
+                self.host.note_view_copy(view, source);
+                self.host.note_view_kind(view, &r.name);
+                self.host.mark_host_collection_uncertain(view);
+            }
+            self.mark_collection_uncertain(&neutral);
+        }
+        if r.name == "next"
+            && return_desc(&r.descriptor) == "Ljava/lang/Object;"
+            && (self.host_collection_kind(changed) == Some(object_methods::CollectionKind::Map)
+                || expect_ref(changed)
+                    .and_then(|key| self.host.view_copy_kind(key))
+                    .as_deref()
+                    == Some("entrySet"))
+        {
+            let entry = self.new_object("java/util/Map$Entry");
+            self.mark_collection_uncertain(&entry);
+            return Ok(entry);
+        }
         Ok(neutral)
     }
 

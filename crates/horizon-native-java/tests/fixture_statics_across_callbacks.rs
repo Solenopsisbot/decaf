@@ -73,15 +73,16 @@ fn target(name: &str) -> MethodRef {
     }
 }
 
-/// What `log/Probe.mark` was handed, in order.
+/// What the shipped trace reporter logged, in order.
 fn marks(host: &StdHost) -> Vec<String> {
     host.invocations()
         .iter()
         .filter(|invocation| {
-            invocation.method.owner == "log/Probe" && invocation.method.name == "mark"
+            invocation.method.owner == "java/util/logging/Logger"
+                && invocation.method.name == "info"
         })
         .filter_map(|invocation| match invocation.args.first() {
-            Some(Value::Ref(Some(text))) => Some(text.clone()),
+            Some(Value::Ref(Some(text))) => text.strip_prefix("mark=").map(str::to_owned),
             _ => None,
         })
         .collect()
@@ -91,7 +92,31 @@ fn marks(host: &StdHost) -> Vec<String> {
 /// entrypoint, the first target again, then a later plain call: one run.
 #[test]
 fn statics_carry_across_callbacks_entrypoints_and_calls_as_jdk_25_does() {
-    let fixture = Fixture::build("statics-across-callbacks", SOURCES);
+    // Keep the reporter in the jar: an omitted reporter is opaque and could
+    // mutate the very statics this test observes between callbacks.
+    let sources: Vec<_> = SOURCES
+        .iter()
+        .map(|(name, body)| {
+            if *name == "log/Probe.java" {
+                (
+                    "demo/Trace.java",
+                    body.replace("package log;", "package demo;")
+                        .replace("class Probe", "class Trace")
+                        .replace(
+                            "System.out.println",
+                            "java.util.logging.Logger.getLogger(\"fixture\").info",
+                        ),
+                )
+            } else {
+                (*name, body.replace("log.Probe", "demo.Trace"))
+            }
+        })
+        .collect();
+    let sources: Vec<_> = sources
+        .iter()
+        .map(|(name, body)| (*name, body.as_str()))
+        .collect();
+    let fixture = Fixture::build("statics-across-callbacks", &sources);
     let jar = &fixture.jar;
     let mut host = jar.seed_host(StdHost::new());
     jar.execute_discovered_mixins(&target("twice"), None, &[], &mut host)
@@ -129,13 +154,8 @@ fn statics_carry_across_callbacks_entrypoints_and_calls_as_jdk_25_does() {
         ]
     );
     assert_eq!(read, Value::Ref(Some("12:[a1, a12]:2".into())));
-    // Only the marks themselves reach the host unanswered (`log/Probe` is a
-    // stub outside the jar, there to be observed).
-    let unknown: Vec<_> = host
-        .unknown_host_calls()
-        .into_iter()
-        .filter(|(call, _)| !call.starts_with("log/Probe#"))
-        .collect();
+    // The reporter runs modeled logging; every operation remains exact.
+    let unknown = host.unknown_host_calls();
     assert_eq!(unknown, []);
 }
 
