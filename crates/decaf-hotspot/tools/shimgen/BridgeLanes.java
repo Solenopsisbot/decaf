@@ -1,0 +1,77 @@
+package decaf.rt;
+
+import static java.lang.constant.ConstantDescs.*;
+import static decaf.rt.SpikeShimGen.BRIDGE;
+
+import java.lang.classfile.CodeBuilder;
+import java.lang.classfile.TypeKind;
+import java.lang.constant.*;
+import java.util.Arrays;
+
+/** H2's id/long native ABI. The spike bridge remains usable until both halves are installed. */
+final class BridgeLanes {
+    private static final boolean AVAILABLE = available();
+    private static final MethodTypeDesc HANDLE = MethodTypeDesc.of(CD_long, CD_Object);
+    private static final ClassDesc REFERENCE = ClassDesc.of("java.lang.ref.Reference");
+
+    private static boolean available() {
+        try {
+            Bridge.class.getMethod("linkHandle", Object.class);
+            for (int n = 0; n <= 3; n++) {
+                Class<?>[] params = new Class<?>[n + 2];
+                Arrays.fill(params, long.class);
+                params[0] = int.class;
+                if (Bridge.class.getMethod("invoke" + n, params).getReturnType() != long.class
+                        || Bridge.class.getMethod("object" + n, params).getReturnType() != Object.class)
+                    return false;
+            }
+            return true;
+        } catch (NoSuchMethodException e) { return false; }
+    }
+
+    static boolean emit(CodeBuilder c, int id, boolean instance, MethodTypeDesc mt) {
+        int n = mt.parameterCount();
+        if (!AVAILABLE || n > 3) return false;
+        c.loadConstant(id);
+        if (instance) c.aload(0).invokestatic(BRIDGE, "linkHandle", HANDLE);
+        else c.lconst_0();
+        int slot = instance ? 1 : 0;
+        for (ClassDesc p : mt.parameterList()) {
+            var kind = TypeKind.from(p);
+            c.loadLocal(kind, slot);
+            if (!p.isPrimitive()) c.invokestatic(BRIDGE, "linkHandle", HANDLE);
+            else switch (p.descriptorString()) {
+                case "J" -> {}
+                case "F" -> c.invokestatic(CD_Float, "floatToRawIntBits", MethodTypeDesc.of(CD_int, CD_float)).i2l();
+                case "D" -> c.invokestatic(CD_Double, "doubleToRawLongBits", MethodTypeDesc.of(CD_long, CD_double));
+                default -> c.i2l();
+            }
+            slot += kind.slotSize();
+        }
+        ClassDesc ret = mt.returnType();
+        ClassDesc[] params = new ClassDesc[n + 2];
+        Arrays.fill(params, CD_long);
+        params[0] = CD_int;
+        c.invokestatic(BRIDGE, (ret.isPrimitive() ? "invoke" : "object") + n,
+                MethodTypeDesc.of(ret.isPrimitive() ? CD_long : CD_Object, params));
+        if (instance) fence(c, 0);
+        slot = instance ? 1 : 0;
+        for (ClassDesc p : mt.parameterList()) {
+            if (!p.isPrimitive()) fence(c, slot);
+            slot += TypeKind.from(p).slotSize();
+        }
+        if (!ret.isPrimitive()) c.checkcast(ret).areturn();
+        else switch (ret.descriptorString()) {
+            case "V" -> c.pop2().return_();
+            case "J" -> c.lreturn();
+            case "F" -> c.l2i().invokestatic(CD_Float, "intBitsToFloat", MethodTypeDesc.of(CD_float, CD_int)).freturn();
+            case "D" -> c.invokestatic(CD_Double, "longBitsToDouble", MethodTypeDesc.of(CD_double, CD_long)).dreturn();
+            default -> c.l2i().ireturn();
+        }
+        return true;
+    }
+
+    private static void fence(CodeBuilder c, int slot) {
+        c.aload(slot).invokestatic(REFERENCE, "reachabilityFence", MethodTypeDesc.of(CD_void, CD_Object));
+    }
+}

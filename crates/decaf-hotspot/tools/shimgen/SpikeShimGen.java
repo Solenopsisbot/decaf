@@ -38,9 +38,9 @@ import java.util.Set;
  * interface. Library and JDK interfaces that appear as a shim member's declared type get one
  * too, dispatching their abstract methods by name ({@link Bridge#callNamed}).
  *
- * <p>Usage: {@code java decaf.rt.ShimGen facts.txt outDir}
+ * <p>Usage: {@code java decaf.rt.SpikeShimGen facts.txt outDir}
  */
-public final class ShimGen {
+final class SpikeShimGen {
     record Cls(int flags, String name, String sup, List<String> ifaces, boolean known) {
         boolean isInterface() {
             return (flags & ACC_INTERFACE) != 0;
@@ -82,12 +82,12 @@ public final class ShimGen {
     final Set<String> declaredTypes = new LinkedHashSet<>();
     final Path out;
 
-    ShimGen(Path out) {
+    SpikeShimGen(Path out) {
         this.out = out;
     }
 
     public static void main(String[] args) throws IOException {
-        ShimGen gen = new ShimGen(Path.of(args[1]));
+        SpikeShimGen gen = new SpikeShimGen(Path.of(args[1]));
         gen.read(Path.of(args[0]));
         int n = gen.generate();
         System.out.println("shimgen: " + n + " classes, " + gen.classes.size() + " shims");
@@ -128,7 +128,7 @@ public final class ShimGen {
             if (classes.containsKey(t)) continue;
             Class<?> k;
             try {
-                k = Class.forName(t.replace('/', '.'), false, ShimGen.class.getClassLoader());
+                k = Class.forName(t.replace('/', '.'), false, SpikeShimGen.class.getClassLoader());
             } catch (ClassNotFoundException | LinkageError e) {
                 continue;
             }
@@ -307,6 +307,7 @@ public final class ShimGen {
             cb.withSuperclass(CD_Object);
             cb.withInterfaceSymbols(c.ifaces.stream().map(ClassDesc::ofInternalName).toList());
             for (Mem m : members.getOrDefault(c.name, List.of())) {
+                if (m.kind == 'M' && JDK_FINAL.contains(m.name + m.desc)) continue;
                 if (m.kind == 'F') {
                     fieldAccessors(cb, c, m);
                 } else if (m.name.equals("<clinit>") || m.name.equals("<init>")) {
@@ -356,7 +357,7 @@ public final class ShimGen {
             // Library superinterfaces' abstract methods (Registry extends Keyable).
             for (String lib : libSuperInterfaces(c, new HashSet<>())) {
                 try {
-                    Class<?> k = Class.forName(lib.replace('/', '.'), false, ShimGen.class.getClassLoader());
+                    Class<?> k = Class.forName(lib.replace('/', '.'), false, SpikeShimGen.class.getClassLoader());
                     namedMethods(cb, k, seen);
                 } catch (ClassNotFoundException | LinkageError e) {
                     // absent library: nothing to implement

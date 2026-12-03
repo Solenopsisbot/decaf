@@ -1,0 +1,51 @@
+package decaf.rt;
+
+import java.util.*;
+
+/** Test recording transport. Check exact route, arguments and counter without loading JNI. */
+public class Bridge {
+    static final List<String> rows = new ArrayList<>();
+    static int unknown;
+    public static Object arg(Object o) { return o; }
+    public static int unI(Object o) { return (int)o; }
+    public static Object call(int id, Object receiver, Object[] args) {
+        String[] row = rows.get(id).split(" ");
+        if (row[3].equals("<init>") && receiver != null) return null;
+        if (row[2].equals("net/minecraft/shimtest/Surface") && row[3].equals("absent") && row[4].equals("(I)I")
+                && receiver == null && Arrays.equals(args, new Object[]{826})) { unknown++; return 43; }
+        throw new AssertionError(rows.get(id));
+    }
+    public static Object getField(int id, Object receiver) {
+        if (rows.get(id).contains(" net/minecraft/shimtest/Surface field I ") && receiver != null) return 29;
+        throw new AssertionError(rows.get(id));
+    }
+    public static Object getStatic(int id) {
+        if (rows.get(id).contains(" net/minecraft/shimtest/Surface dynamic I ")) return 31;
+        throw new AssertionError(rows.get(id));
+    }
+
+    public static long linkHandle(Object o) { return o == null ? 0 : 61; }
+    public static long invoke0(int id, long recv) {
+        if (rows.get(id).contains(" <init> ") && recv == 61) return 0;
+        throw new AssertionError(id);
+    }
+    public static long invoke1(int id, long recv, long a) {
+        if (rows.get(id).contains(" net/minecraft/shimtest/Surface absent (I)I ") && recv == 0 && a == 826) {
+            unknown++; return 43;
+        }
+        throw new AssertionError(id);
+    }
+    public static long invoke2(int id, long recv, long a, long b) { throw new AssertionError(id); }
+    public static long invoke3(int id, long recv, long a, long b, long d) {
+        if (id != 27 || recv != 0 || a != Float.floatToRawIntBits(-0.0f)
+                || b != Double.doubleToRawLongBits(-7.25) || d != 61) throw new AssertionError(id);
+        return Double.doubleToRawLongBits(-13.5);
+    }
+    public static Object object0(int id, long recv) { throw new AssertionError(id); }
+    public static Object object1(int id, long recv, long a) { throw new AssertionError(id); }
+    public static Object object2(int id, long recv, long a, long b) {
+        if (id != 29 || recv != 0 || a != -9 || b != 0) throw new AssertionError(id);
+        return "real reference";
+    }
+    public static Object object3(int id, long recv, long a, long b, long d) { throw new AssertionError(id); }
+}

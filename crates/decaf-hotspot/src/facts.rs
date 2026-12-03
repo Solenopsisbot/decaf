@@ -1,6 +1,4 @@
-//! The facts file both halves read (`tools/api_facts.py`): shim classes, and the members
-//! the mods reference, numbered in file order. `ShimGen.java` bakes those numbers into the
-//! shim bodies; this side turns a number back into the `MethodRef` Decaf's host expects.
+//! Route IDs are positions among the M/F rows emitted with a particular shim jar.
 
 use std::collections::HashMap;
 
@@ -17,7 +15,7 @@ pub struct Member {
 /// One shim class.
 #[derive(Debug, Clone, Default)]
 pub struct Shim {
-    pub interface: bool,
+    pub needs_adapter: bool,
     pub is_enum: bool,
     /// Enum constants in declaration order (real fields of the generated enum).
     pub constants: Vec<String>,
@@ -31,6 +29,7 @@ pub struct Facts {
 
 const ACC_STATIC: u32 = 0x0008;
 const ACC_INTERFACE: u32 = 0x0200;
+const ACC_ABSTRACT: u32 = 0x0400;
 const ACC_ENUM: u32 = 0x4000;
 
 fn flags(text: &str) -> u32 {
@@ -41,6 +40,7 @@ impl Facts {
     pub fn read(path: &str) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
         let mut facts = Facts::default();
+        let full_surface = text.starts_with("# decaf-shims 1 ");
         for line in text.lines() {
             let p: Vec<&str> = line.split(' ').collect();
             match p.first().copied() {
@@ -49,7 +49,8 @@ impl Facts {
                     facts.classes.insert(
                         p[2].to_owned(),
                         Shim {
-                            interface: f & ACC_INTERFACE != 0,
+                            needs_adapter: f & ACC_INTERFACE != 0
+                                || (full_surface && f & ACC_ABSTRACT != 0),
                             is_enum: f & ACC_ENUM != 0 && p[3] == "java/lang/Enum",
                             constants: Vec::new(),
                         },
