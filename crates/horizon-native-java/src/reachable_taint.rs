@@ -124,6 +124,31 @@ impl<H: Host> Runtime<'_, H> {
         }))
     }
 
+    /// JDK 25 SetFromMap's constructor only calls isEmpty() and keySet().
+    /// These concrete JDK maps cannot dispatch either call to user code.
+    /// Its unsupported result stays counted; a jar subclass or delegate does
+    /// not qualify, even if it inherits a modeled map implementation.
+    #[inline(never)]
+    fn counted_factory_cannot_mutate(&self, r: &MethodRef, args: &[Value]) -> bool {
+        r.owner == "java/util/Collections"
+            && r.name == "newSetFromMap"
+            && r.descriptor == "(Ljava/util/Map;)Ljava/util/Set;"
+            && args
+                .first()
+                .and_then(jar_object::object_class)
+                .is_some_and(|class| {
+                    matches!(
+                        class,
+                        "java/util/HashMap"
+                            | "java/util/LinkedHashMap"
+                            | "java/util/IdentityHashMap"
+                            | "java/util/TreeMap"
+                            | "java/util/WeakHashMap"
+                            | "java/util/concurrent/ConcurrentHashMap"
+                    )
+                })
+    }
+
     #[inline(never)]
     pub(crate) fn taint_counted_reachable(
         &mut self,
@@ -183,7 +208,8 @@ impl<H: Host> Runtime<'_, H> {
                 if handle.kind() == HostKind::FabricModMetadata);
         // These operations cannot invoke user code or change their operands.
         // Every other opaque call is treated as a possible mutation.
-        if known_read_only
+        if self.counted_factory_cannot_mutate(r, args)
+            || known_read_only
             || context_hand_read
             || metadata_read
             || matches!(
@@ -342,6 +368,12 @@ impl<H: Host> Runtime<'_, H> {
             // Instance fields, including inherited fields, are stored under the
             // allocation key. The same prefix covers model backing fields (e.g.
             // Guava multimap sources), without guessing their Java class layout.
+            if let Some(key) = kotlin_stdlib::lazy_state_key(&value) {
+                walk.extend(self.fields.get(&key));
+                if let Some((_, initializer)) = kotlin_stdlib::lazy_parts(&value) {
+                    walk.push(&initializer);
+                }
+            }
             walk.extend(self.fields.get(&format!("thread-local|{marker}")));
             let prefix = format!("{marker}|");
             for (_, child) in self

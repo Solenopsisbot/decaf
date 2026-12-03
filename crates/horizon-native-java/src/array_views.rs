@@ -260,12 +260,19 @@ impl StdHost {
 }
 
 impl<H: crate::Host> crate::Runtime<'_, H> {
+    /// Mutable access to a reference array invalidates the static graph
+    /// before any store. This also covers partial writes followed by a throw.
+    #[inline(never)]
+    pub(crate) fn array_data_mut(&mut self, key: &str) -> Option<&mut ArrayData> {
+        crate::array_data::for_write(&mut self.arrays, &mut self.fields, key)
+    }
+
     /// Bring every array a view or window was written through up to date
     /// ([`StdHost::changed_array_views`]); one comparison while none was.
     pub(crate) fn pull_array_views(&mut self) {
         for (array, offset, values) in self.host.changed_array_views() {
             // A view is only ever of a reference array (`Arrays.asList(T...)`).
-            if let Some(slots) = self.arrays.get_mut(&array).and_then(ArrayData::refs_mut)
+            if let Some(slots) = self.array_data_mut(&array).and_then(ArrayData::refs_mut)
                 && let Some(part) = slots.get_mut(offset..offset + values.len())
             {
                 part.clone_from_slice(&values);
@@ -402,8 +409,7 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
                 let array = crate::host_array::handle(key.clone());
                 self.check_array_store(&array, value)?;
                 let old = self
-                    .arrays
-                    .get_mut(&key)
+                    .array_data_mut(&key)
                     .and_then(|array| array.refs_mut()?.get_mut(at))
                     .map(|element| std::mem::replace(element, value.clone()));
                 self.push_array_views(&key);

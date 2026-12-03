@@ -524,6 +524,30 @@ impl<H: Host> Runtime<'_, H> {
         self.uncertain_reachable_depth(value, r, 0, &mut visited)
     }
 
+    /// HashMap.containsKey only compares keys. A value's opaque nested
+    /// collection cannot affect that search, but unknown map contents or a
+    /// key's user-defined equality still can. Restrict this to concrete JDK
+    /// maps, whose containsKey cannot be a jar override inspecting values.
+    #[inline(never)]
+    fn uncertain_receiver_elements(&self, receiver: &Value, r: &MethodRef) -> Option<Value> {
+        if r.name == "containsKey"
+            && r.descriptor == "(Ljava/lang/Object;)Z"
+            && matches!(
+                crate::runtime::jar_object::object_class(receiver),
+                Some("java/util/HashMap" | "java/util/LinkedHashMap")
+            )
+            && let Ok(entries) = crate::runtime::runtime_collection_values(self.host, receiver)
+        {
+            return self.uncertain_identity_root(receiver, r).or_else(|| {
+                entries
+                    .iter()
+                    .step_by(2)
+                    .find_map(|key| self.uncertain_reachable(key, r))
+            });
+        }
+        self.uncertain_reachable(receiver, r)
+    }
+
     fn uncertain_reachable_depth(
         &self,
         value: &Value,
@@ -859,7 +883,7 @@ impl<H: Host> Runtime<'_, H> {
             if reads_receiver_elements
                 && !self_equals
                 && !self.identity_only_member(r, op, Some(receiver))
-                && let Some(root) = self.uncertain_reachable(receiver, r)
+                && let Some(root) = self.uncertain_receiver_elements(receiver, r)
             {
                 if matches!(
                     r.name.as_str(),

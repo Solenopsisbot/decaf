@@ -31897,7 +31897,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let mut values = self.array(&array)?.into_owned();
                 let sorted = self.sort_in_place(&mut values, &comparator);
-                if let Some(data) = self.arrays.get_mut(&key) {
+                if let Some(data) = self.array_data_mut(&key) {
                     for (index, value) in values.into_iter().enumerate() {
                         if !data.store(index, value) {
                             return Ok(None);
@@ -32035,7 +32035,7 @@ impl<H: Host> Runtime<'_, H> {
                 {
                     self.check_array_store(array, &value)?;
                 }
-                if let Some(data) = self.arrays.get_mut(key) {
+                if let Some(data) = self.array_data_mut(key) {
                     if from == 0 && to == len {
                         if !data.fill(value) {
                             return Ok(None);
@@ -32257,8 +32257,7 @@ impl<H: Host> Runtime<'_, H> {
                     _ => value,
                 };
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -32283,8 +32282,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = Value::Int(expect_int(r, StdHost::argument(r, args, 2)?)?);
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -32310,8 +32308,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = Value::Int(expect_int(r, StdHost::argument(r, args, 2)?)? & 1);
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -32340,8 +32337,7 @@ impl<H: Host> Runtime<'_, H> {
                     _ => return Err(argument_type_mismatch()),
                 };
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -32363,8 +32359,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = Value::Int(expect_int(r, StdHost::argument(r, args, 2)?)?);
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -32393,8 +32388,7 @@ impl<H: Host> Runtime<'_, H> {
                     _ => return Err(argument_type_mismatch()),
                 };
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -35673,7 +35667,11 @@ impl<H: Host> Runtime<'_, H> {
                                 }
                             } else {
                                 let count = length.min(remaining);
-                                if let Some(data) = self.arrays.get_mut(array) {
+                                if let Some(data) = crate::array_data::for_write(
+                                    &mut self.arrays,
+                                    &mut self.fields,
+                                    array,
+                                ) {
                                     for (index, byte) in
                                         file_bytes[*position..*position + count].iter().enumerate()
                                     {
@@ -35784,7 +35782,7 @@ impl<H: Host> Runtime<'_, H> {
                             bytes.len()
                         };
                         let count = length.min(bytes.len());
-                        if let Some(data) = self.arrays.get_mut(&array) {
+                        if let Some(data) = self.array_data_mut(&array) {
                             for index in 0..count {
                                 data.store(
                                     offset + index,
@@ -40910,7 +40908,7 @@ impl<H: Host> Runtime<'_, H> {
                         self.fields.remove(reachable_taint::STATICS_SCANNED);
                         invoke_or_catch!(at, self.check_array_store(&array, &value));
                     }
-                    let data = self.arrays.get_mut(marker).ok_or_else(|| {
+                    let data = self.array_data_mut(marker).ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?;
                     // In bounds (checked above); `bastore` keeps the low 8 bits

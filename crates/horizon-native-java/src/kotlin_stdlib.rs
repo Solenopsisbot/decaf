@@ -306,7 +306,7 @@ fn lazy_key(mode: &str, serial: u64, initializer: &Value) -> Value {
     ))
 }
 
-fn lazy_parts(value: &Value) -> Option<(String, Value)> {
+pub(crate) fn lazy_parts(value: &Value) -> Option<(String, Value)> {
     let Value::Host(handle) = value else {
         return None;
     };
@@ -322,7 +322,7 @@ fn lazy_parts(value: &Value) -> Option<(String, Value)> {
     }
 }
 
-fn lazy_state_key(value: &Value) -> Option<String> {
+pub(crate) fn lazy_state_key(value: &Value) -> Option<String> {
     let Value::Host(handle) = value else {
         return None;
     };
@@ -519,6 +519,9 @@ pub(crate) fn invoke<H: crate::Host>(
         if let Some(key) = lazy_state_key(&value) {
             runtime
                 .fields
+                .remove(crate::reachable_taint::STATICS_SCANNED);
+            runtime
+                .fields
                 .insert(key, args.first().cloned().unwrap_or(Value::Ref(None)));
         }
         Some(Ok(value))
@@ -646,6 +649,9 @@ pub(crate) fn instance<H: crate::Host>(
                         };
                         return Some(match initialized {
                             Ok(value) => {
+                                runtime
+                                    .fields
+                                    .remove(crate::reachable_taint::STATICS_SCANNED);
                                 runtime.fields.insert(key, value.clone());
                                 Ok(value)
                             }
