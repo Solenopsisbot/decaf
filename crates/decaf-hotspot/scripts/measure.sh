@@ -1,7 +1,7 @@
 # All measurements for docs/spikes/decaf-on-hotspot.md, on agentbox standard-4.
 # Every line of scratch/results/measure/all.jsonl is one process: {"label", "config", "run", ...report}.
 . crates/decaf-hotspot/scripts/build.sh
-curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot/corpus.tgz" | tar xz -C scratch
+curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot-spike/corpus.tgz" | tar xz -C scratch
 R=scratch/results/measure; rm -rf $R; mkdir -p $R/gc $R/aot
 ALL=$R/all.jsonl
 FF=$SPIKE/facts/fabric.txt; NF=$SPIKE/facts/neoforge.txt
@@ -43,16 +43,7 @@ for c in $ORDER; do for j in runes collective naturescompass carryon; do for i i
   DECAF_JVM_OPTS="${CONF[$c]}" $BIN run $(jar_args $j) > $R/t.json 2>$R/$j.$c.err; emit $j $c $i $R/t.json >> $ALL
 done; done; done
 
-echo "== AOT cache (two-step: record, create with the launcher, then use)"
-for j in runes collective naturescompass; do
-  side=$([ $j = naturescompass ] && echo neoforge || echo fabric); CPV=$([ $side = neoforge ] && echo $CP_NEOFORGE || echo $CP_FABRIC)
-  DECAF_JAVA_EXIT=1 DECAF_JVM_OPTS="$TUNED -XX:AOTMode=record -XX:AOTConfiguration=$R/aot/$j.conf" $BIN run $(jar_args $j) > $R/aot/$j.record.json 2>$R/aot/$j.record.err
-  java $TUNED -XX:AOTMode=create -XX:AOTConfiguration=$R/aot/$j.conf -XX:AOTCache=$R/aot/$j.aot -cp $CPV > $R/aot/$j.create.log 2>&1
-  ls -la $R/aot/$j.aot 2>&1 | tail -1
-  for i in 1 2 3; do
-    DECAF_JVM_OPTS="$TUNED -XX:AOTCache=$R/aot/$j.aot" $BIN run $(jar_args $j) > $R/t.json 2>$R/aot/$j.use.err; emit $j tuned_aot $i $R/t.json >> $ALL
-  done
-done
+# Application archives use the keyed replay harness: measure2.sh --vm-profiles.
 
 echo "== many mods: N loaders, every class of the jar loaded + linked"
 CORPUS=$(ls scratch/corpus/*.jar)

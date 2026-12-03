@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from image import link
 from zipfile import ZipFile
 
 
@@ -68,9 +69,7 @@ def main():
         print("jdeps system modules:", ", ".join(sorted(targets & system)), flush=True)
         print("Unresolved external references:", "yes" if "not found" in targets else "no", flush=True)
         staged = Path(work) / "image"
-        subprocess.run([bin_dir / "jlink", "--add-modules", ",".join(roots), "--strip-debug",
-                        "--compress=zip-9", "--no-header-files", "--no-man-pages",
-                        "--output", staged], check=True)
+        link(bin_dir.parent, staged, roots)
         staged.rename(args.output)
     subprocess.run([args.output.resolve() / "bin/java", "--list-modules"], check=True)
     size = sum(p.stat().st_size for p in args.output.rglob("*") if p.is_file() and not p.is_symlink())

@@ -20,23 +20,21 @@ carryon=(run --facts "$SPIKE/facts/neoforge.txt" --cp "${cp/shims-fabric.jar/shi
 unshare -rn "$BIN" "${carryon[@]}" >"$results/neoforge.json"
 for profile in lowmem throughput; do
   export DECAF_JVM_PROFILE=$profile
+  export DECAF_ARCHIVE_DIR="$results/cache"
   for mode in cds aot; do
-    "$rt/archive.sh" "$mode" "$profile" "$cp" "$results/$profile.$mode" >"$results/$profile.$mode.train" 2>&1 || {
+    "$rt/archive.sh" "$mode" "$profile" "$cp" "$DECAF_ARCHIVE_DIR" >"$results/$profile.$mode.train" 2>&1 || {
       tail -30 "$results/$profile.$mode.train" >&2; exit 1;
     }
   done
   for i in 1 2 3; do
     for mode in default cds aot; do
-      case $mode in
-        default) opts="";;
-        cds) opts="-Xshare:on -XX:SharedArchiveFile=$results/$profile.cds";;
-        aot) opts="-XX:AOTMode=on -XX:AOTCache=$results/$profile.aot";;
-      esac
+      unset DECAF_ARCHIVE_MODE
+      if [[ $mode != default ]]; then export DECAF_ARCHIVE_MODE=$mode; fi
       prefix="$results/$profile.$mode.$i"
-      DECAF_JVM_OPTS="$opts" unshare -rn "$BIN" bare --cp "$cp" >"$prefix.bare.json"
-      DECAF_JVM_OPTS="$opts" unshare -rn "$BIN" "${collective[@]}" >"$prefix.run.json"
+      unshare -rn "$BIN" bare --cp "$cp" >"$prefix.bare.json"
+      unshare -rn "$BIN" "${collective[@]}" >"$prefix.run.json"
       if [[ $i = 1 && $mode != default ]]; then
-        DECAF_JVM_OPTS="$opts -Xlog:class+load=info,aot=info:file=$prefix.load" \
+        DECAF_JVM_OPTS="-Xlog:class+load=info,aot=info:file=$prefix.load" \
           unshare -rn "$BIN" "${collective[@]}" >"$prefix.verify.json"
         if [[ $mode = aot ]]; then grep -q 'Using AOT-linked classes: true' "$prefix.load"; fi
         for cls in 'decaf\.rt\.Driver' 'net\.minecraft\.'; do
@@ -46,6 +44,7 @@ for profile in lowmem throughput; do
         done
       fi
     done
+    unset DECAF_ARCHIVE_MODE
     prefix="$results/$profile.tick.$i"
     DECAF_JVM_OPTS="-Xlog:gc:file=$prefix.gc:timemillis,level,tags" \
       unshare -rn "$BIN" "${collective[@]}" --bench-listener 'lambda$onInitialize$4' \

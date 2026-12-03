@@ -59,20 +59,5 @@ for g in serial g1 zgc; do
     emit gc $g $i $R/t.json >> $ALL
   done
 done
-echo "== AOT cache, second attempt (the first, record + System.exit in a JNI VM, wrote a 0-byte configuration)"
-for j in runes collective; do
-  # A: JDK 25's one-step AOTCacheOutput, leaving through System.exit.
-  DECAF_JAVA_EXIT=1 DECAF_JVM_OPTS="$TUNED -XX:AOTCacheOutput=$R/aot/$j.a.aot" $BIN run $(jar_args $j) > $R/aot/$j.a.json 2>$R/aot/$j.a.err
-  # B: two-step record, leaving through DestroyJavaVM, then create with the launcher.
-  DECAF_DESTROY_VM=1 DECAF_JVM_OPTS="$TUNED -XX:AOTMode=record -XX:AOTConfiguration=$R/aot/$j.b.conf" $BIN run $(jar_args $j) > $R/aot/$j.b.json 2>$R/aot/$j.b.err
-  java $TUNED -XX:AOTMode=create -XX:AOTConfiguration=$R/aot/$j.b.conf -XX:AOTCache=$R/aot/$j.b.aot -cp $CP_FABRIC > $R/aot/$j.b.create.log 2>&1
-  ls -la $R/aot/ | grep "$j\." 
-  for v in a b; do
-    [ -s $R/aot/$j.$v.aot ] || continue
-    for i in 1 2 3; do
-      DECAF_JVM_OPTS="$TUNED -XX:AOTCache=$R/aot/$j.$v.aot" $BIN run $(jar_args $j) > $R/t.json 2>$R/aot/$j.$v.use.err; emit $j tuned_aot_$v $i $R/t.json >> $ALL
-    done
-    DECAF_JVM_OPTS="$TUNED -XX:AOTCache=$R/aot/$j.$v.aot" $BIN bare --cp $CP_FABRIC > $R/t.json 2>/dev/null; emit bare tuned_aot_$v 1 $R/t.json >> $ALL
-  done
-done
+# Application archives use the keyed replay harness: measure2.sh --vm-profiles.
 wc -l $ALL

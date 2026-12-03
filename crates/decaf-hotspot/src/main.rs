@@ -194,18 +194,27 @@ fn main() {
         "copies" => copies(&args, &mut owner),
         other => Err(format!("unknown command {other:?}")),
     };
-    let shutdown = owner.map_or(Ok(()), |vm| {
-        // SAFETY: the command returned, dropping its bridge state, attachment and JNI
-        // references. This driver starts no native workers and registers no daemon natives.
-        unsafe { vm.destroy() }.map_err(|e| e.to_string())
-    });
-    match result.and_then(|report| shutdown.map(|()| report)) {
-        Ok(report) => println!("{report}"),
+    let status = match result {
+        Ok(report) => {
+            println!("{report}");
+            0
+        }
         Err(e) => {
             println!("{}", json!({"status": "error", "error": e}));
+            1
+        }
+    };
+    if let Some(vm) = owner {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        // SAFETY: command-owned JNI refs and workers have finished. Hooks enter the
+        // guarded native boundary on Java-managed threads.
+        if let Err(e) = unsafe { vm.destroy_bounded(std::time::Duration::from_secs(5)) } {
+            eprintln!("Decaf: {e}");
             std::process::exit(1);
         }
     }
+    std::process::exit(status);
 }
 
 fn bare(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
@@ -213,23 +222,27 @@ fn bare(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String
     let (vm, create_ms) = create_vm(owner, &args.cp)?;
     let after = rss();
     let mut attachment = vm.attach().map_err(|e| e.to_string())?;
-    let mut env = attachment.env();
+    // SAFETY: this driver retains no independent VM handles or environments.
+    let mut env = unsafe { attachment.raw_env() };
     let t = Instant::now();
     env.find_class("java/util/ArrayList")
         .map_err(|e| e.to_string())?;
-    Ok(json!({
+    let report = json!({
         "status": "ok", "cmd": "bare", "jvm_create_ms": create_ms, "first_find_class_ms": ms(t),
         "rss_before_kib": before.0, "rss_after_create_kib": after.0, "hwm_kib": rss().1,
-    }))
+    });
+    attachment.detach().map_err(|e| e.to_string())?;
+    Ok(report)
 }
 
 fn copies(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
     let (vm, create_ms) = create_vm(owner, &args.cp)?;
     let mut attachment = vm.attach().map_err(|e| e.to_string())?;
-    let mut env = attachment.env();
+    // SAFETY: this driver retains no independent VM handles or environments.
+    let mut env = unsafe { attachment.raw_env() };
     register(&mut env)?;
     let facts = facts::Facts::read(&args.facts)?;
-    let _bridge = bridge::install(bridge::State::new(
+    let bridge_installation = bridge::install(bridge::State::new(
         StdHost::new().with_environment_type("SERVER"),
         facts,
     ));
@@ -259,17 +272,20 @@ fn copies(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, Stri
     let metaspace = env
         .call_static_method("decaf/rt/Driver", "metaspaceUsed", "()J", &[])
         .and_then(|v| v.j())
-        .unwrap_or(-1);
+        .map_err(|e| format!("{e}: {}", java_error(&mut env)))?;
     let heap = env
         .call_static_method("decaf/rt/Driver", "heapUsedAfterGc", "()J", &[])
         .and_then(|v| v.j())
-        .unwrap_or(-1);
-    Ok(json!({
+        .map_err(|e| format!("{e}: {}", java_error(&mut env)))?;
+    let report = json!({
         "status": "ok", "cmd": "copies", "n": args.n, "jvm_create_ms": create_ms,
         "classes_loaded": counts[0], "classes_failed": counts[1], "class_bytes": counts[2],
         "load_link_ms": load_ms, "rss_before_kib": rss0.0, "rss_after_kib": rss1.0, "hwm_kib": rss1.1,
         "metaspace_used_bytes": metaspace, "heap_used_after_gc_bytes": heap,
-    }))
+    });
+    drop(bridge_installation);
+    attachment.detach().map_err(|e| e.to_string())?;
+    Ok(report)
 }
 
 fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
@@ -296,9 +312,10 @@ fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String>
     let (vm, create_ms) = create_vm(owner, &args.cp)?;
     let rss_after_vm = rss();
     let mut attachment = vm.attach().map_err(|e| e.to_string())?;
-    let mut env = attachment.env();
+    // SAFETY: this driver retains no independent VM handles or environments.
+    let mut env = unsafe { attachment.raw_env() };
     register(&mut env)?;
-    let _bridge = bridge::install(bridge::State::new(host, facts));
+    let bridge_installation = bridge::install(bridge::State::new(host, facts));
 
     let t = Instant::now();
     let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));
@@ -370,11 +387,12 @@ fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String>
         .and_then(|l| l.l())
         .and_then(|l| env.get_field(&l, "transformed", "I"))
         .and_then(|v| v.i())
-        .unwrap_or(-1);
+        .map_err(|e| format!("{e}: {}", java_error(&mut env)))?;
 
     // 4. The report, in the probe's terms.
     let mut report = bridge::with(|s| {
-        let counted = s.host.unknown_host_call_count() + s.refusals.len();
+        let outside = bridge::outside_context_refusals();
+        let counted = s.host.unknown_host_call_count() + s.refusals.len() + outside;
         let listeners = s.host.game_listeners(&jar, server);
         json!({
             "status": "ok",
@@ -387,6 +405,7 @@ fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String>
             "unknown_host_call_count": s.host.unknown_host_call_count(),
             "unknown_host_calls": s.host.unknown_host_calls(),
             "bridge_refusals": s.refusals,
+            "outside_context_refusals": outside,
             "registrations": s.host.registrations().iter()
                 .map(|e| json!({"registry": e.registry, "id": e.id, "typed": e.declaration.is_some()}))
                 .collect::<Vec<_>>(),
@@ -419,14 +438,8 @@ fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String>
     }
     report["rss_kib"]["end"] = rss().0.into();
     report["rss_kib"]["hwm_end"] = rss().1.into();
-    // `DECAF_JAVA_EXIT=1`: print, then leave through `System.exit`, so the JVM's own exit
-    // hooks run (an AOT training run writes its configuration there).
-    if std::env::var("DECAF_JAVA_EXIT").is_ok_and(|v| v == "1") {
-        println!("{report}");
-        use std::io::Write as _;
-        let _ = std::io::stdout().flush();
-        let _ = env.call_static_method("java/lang/System", "exit", "(I)V", &[JValue::Int(0)]);
-    }
+    drop(bridge_installation);
+    attachment.detach().map_err(|e| e.to_string())?;
     Ok(report)
 }
 
@@ -574,7 +587,7 @@ fn tick_bench(
     from_rust.sort_by(f64::total_cmp);
 
     // One full shim call (two String arguments in, an Identifier value out) per get().
-    let shim_ns = shim_call_ns(env).unwrap_or(-1.0);
+    let shim_ns = shim_call_ns(env)?;
 
     let mut out = json!({
         "listener": listener.0,

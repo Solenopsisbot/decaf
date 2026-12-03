@@ -30,6 +30,12 @@ pub enum VmError {
     AlreadyAttached,
     #[error("attaching to HotSpot: {0}")]
     Attach(#[source] JniError),
+    #[error("JNI thread did not detach")]
+    Detach,
+    #[error("unsupported implicit or unmanaged JVM option: {0}")]
+    Unmanaged(String),
+    #[error("starting JVM shutdown worker: {0}")]
+    ShutdownWorker(#[source] std::io::Error),
     #[error("destroying HotSpot: {0}")]
     Destroy(#[source] JniError),
 }
@@ -95,9 +101,68 @@ impl Vm {
                 version: version.into(),
             });
         }
+        let mut implicit = false;
+        for key in ["_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"] {
+            if let Some(value) = env::var_os(key).filter(|v| !v.is_empty()) {
+                implicit = true;
+                // HotSpot interprets quoted words here, outside the invocation arguments.
+                // Reject indirect flag files and archive controls that it could apply
+                // after our own options. Preserve unrelated inherited tuning/properties.
+                let flags = value.to_string_lossy().replace(['"', '\''], "");
+                if flags.split_whitespace().any(|f| {
+                    f.starts_with("-XX:AOT")
+                        || f.starts_with("-XX:SharedArchiveFile")
+                        || f.starts_with("-XX:Flags=")
+                        || f.starts_with("-XX:VMOptionsFile=")
+                        || f.starts_with("-Xshare:")
+                        || f == "-XX:+RequireSharedSpaces"
+                }) {
+                    return Err(VmError::Unmanaged(key.into()));
+                }
+            }
+        }
+        let mut options = config.options.clone();
+        let raw_archive = |opt: &str| {
+            opt.starts_with("-XX:AOTCache=")
+                || opt.starts_with("-XX:SharedArchiveFile=")
+                || opt.starts_with("-XX:AOTMode=")
+                || opt == "-Xshare:on"
+                || opt == "-XX:+RequireSharedSpaces"
+        };
+        if options.iter().any(|s| raw_archive(s)) {
+            eprintln!(
+                "Decaf: ignoring unkeyed archive options; starting without application archive"
+            );
+            options.retain(|s| !raw_archive(s));
+            options.push("-Xshare:off".into());
+        }
+        for opt in &options {
+            if opt.starts_with("-XX:AOT")
+                || opt == "-Xshare:dump"
+                || opt.starts_with("-XX:Flags=")
+                || opt.starts_with("-XX:VMOptionsFile=")
+                || opt.starts_with("-Djava.class.path=")
+            {
+                return Err(VmError::Unmanaged(opt.clone()));
+            }
+        }
+        if cfg!(debug_assertions) {
+            options.push("-Xss4m".into());
+        }
+        let effective = VmConfig {
+            java_home: config.java_home.clone(),
+            class_path: config.class_path.clone(),
+            options,
+        };
+        let managed = if implicit && env::var_os("DECAF_ARCHIVE_MODE").is_some() {
+            eprintln!("Decaf: implicit JVM options present; starting without application archive");
+            vec!["-Xshare:off".into()]
+        } else {
+            crate::archive::managed_options(&effective)
+        };
         let cp = format!("-Djava.class.path={}", config.class_path);
         let mut args = InitArgsBuilder::new().version(JNIVersion::V8).option(&*cp);
-        for opt in &config.options {
+        for opt in effective.options.iter().chain(&managed) {
             args = args.option(opt.as_str());
         }
         let args = args.build()?;
@@ -128,11 +193,40 @@ impl Vm {
         }
         self.0
             .attach_current_thread()
-            .map(ThreadAttachment)
+            .map(|guard| ThreadAttachment {
+                guard: Some(guard),
+                vm: &self.0,
+            })
             .map_err(VmError::Attach)
     }
 
-    /// Wait for non-daemon Java threads and destroy this VM. HotSpot cannot restart.
+    /// Destroy the VM after reporting. On timeout hard-exit the process with status 124.
+    ///
+    /// # Safety
+    /// The caller must uphold the same contract as `destroy`.
+    pub unsafe fn destroy_bounded(self, deadline: std::time::Duration) -> Result<(), VmError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("decaf-vm-shutdown".into())
+            .spawn(move || {
+                // SAFETY: exclusive ownership and caller's shutdown contract.
+                let _ = tx.send(unsafe { self.0.destroy() }.map_err(VmError::Destroy));
+            })
+            .map_err(VmError::ShutdownWorker)?;
+        match rx.recv_timeout(deadline) {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("Decaf: JVM shutdown did not finish; exiting with status 124");
+                unsafe extern "C" {
+                    fn _exit(status: i32) -> !;
+                }
+                // SAFETY: process termination with no atexit callbacks into HotSpot.
+                unsafe { _exit(124) }
+            }
+        }
+    }
+
+    /// Destroy this VM with the default five-second deadline. Timeout exits the process.
     ///
     /// # Safety
     /// Release all JNI state first, including global/weak references and independent
@@ -140,19 +234,61 @@ impl Vm {
     /// all native workers (including daemons). Call from outside a Java stack frame.
     pub unsafe fn destroy(self) -> Result<(), VmError> {
         // SAFETY: the caller upholds JavaVM::destroy's shutdown contract.
-        unsafe { self.0.destroy() }.map_err(VmError::Destroy)
+        unsafe { self.destroy_bounded(std::time::Duration::from_secs(5)) }
     }
 }
 
 /// Detaches on drop. Neither the attachment nor its environment can move across threads.
-pub struct ThreadAttachment<'vm>(AttachGuard<'vm>);
+pub struct ThreadAttachment<'vm> {
+    guard: Option<AttachGuard<'vm>>,
+    vm: &'vm JavaVM,
+}
 
 impl ThreadAttachment<'_> {
-    /// Borrow the *attachment*, rather than the longer-lived VM, for all local refs.
-    pub fn env(&mut self) -> JNIEnv<'_> {
-        // SAFETY: this guard is the sole attachment, outlives the reborrow and is
-        // exclusively borrowed until the environment and its local refs go out of use.
-        unsafe { JNIEnv::from_raw(self.0.get_raw()).expect("attached JNI environment") }
+    pub fn find_class(&mut self, name: &str) -> jni::errors::Result<jni::objects::JClass<'_>> {
+        // SAFETY: this operation only returns a local ref tied to this guard.
+        unsafe { self.raw_env() }.find_class(name)
+    }
+
+    /// # Safety
+    /// Keep independent JavaVM handles, derived environments and their local references
+    /// within this attachment. Never detach or destroy the VM through a derived handle.
+    ///
+    /// ```compile_fail
+    /// use decaf_hotspot::vm::ThreadAttachment;
+    /// fn escape(guard: &mut ThreadAttachment<'_>) -> jni::JavaVM {
+    ///     guard.raw_env().get_java_vm().unwrap()
+    /// }
+    /// ```
+    pub unsafe fn raw_env(&mut self) -> JNIEnv<'_> {
+        // SAFETY: guard is exclusively borrowed, caller upholds the escape contract.
+        unsafe {
+            JNIEnv::from_raw(self.guard.as_ref().unwrap().get_raw()).expect("attached environment")
+        }
+    }
+
+    fn release(&mut self) -> Result<(), VmError> {
+        if let Some(guard) = self.guard.take() {
+            drop(guard);
+            // jni-rs discards DetachCurrentThread's return code. Verify via JNI GetEnv.
+            match self.vm.get_env() {
+                Err(JniError::JniCall(ThreadDetached)) => (),
+                _ => return Err(VmError::Detach),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn detach(mut self) -> Result<(), VmError> {
+        self.release()
+    }
+}
+
+impl Drop for ThreadAttachment<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.release() {
+            eprintln!("Decaf: {e}");
+        }
     }
 }
 
@@ -197,20 +333,31 @@ mod tests {
                     barrier.wait();
                     let mut guard = guard.unwrap();
                     assert!(matches!(vm.attach(), Err(VmError::AlreadyAttached)));
-                    guard.env().find_class("java/lang/String").unwrap();
-                    drop(guard);
+                    guard.find_class("java/lang/String").unwrap();
+                    guard.detach().unwrap();
                     assert!(matches!(
                         vm.0.get_env(),
                         Err(JniError::JniCall(ThreadDetached))
                     ));
-                    vm.attach()
-                        .unwrap()
-                        .env()
-                        .find_class("java/lang/Object")
-                        .unwrap();
+                    vm.attach().unwrap().find_class("java/lang/Object").unwrap();
                 });
             }
         });
+        {
+            let mut guard = vm.attach().unwrap();
+            // SAFETY: fixture retains no JavaVM, environment or references past the guard.
+            let mut env = unsafe { guard.raw_env() };
+            assert_eq!(
+                crate::native::boundary(&mut env, 0, |_| panic!("native fixture")),
+                0
+            );
+            let thrown = env.exception_occurred().unwrap();
+            env.exception_clear().unwrap();
+            assert!(
+                env.is_instance_of(thrown, "java/lang/InternalError")
+                    .unwrap()
+            );
+        }
         // SAFETY: all four workers have joined; no JNI resources escape them.
         unsafe { vm.destroy() }.unwrap();
         assert!(matches!(Vm::create(&config), Err(VmError::AlreadyStarted)));

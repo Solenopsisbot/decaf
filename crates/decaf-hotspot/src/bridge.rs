@@ -626,6 +626,30 @@ fn member_text(member: jint) -> String {
     })
 }
 
+static OUTSIDE_CONTEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn outside_context_refusals() -> usize {
+    OUTSIDE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn dispatch<'l>(env: &mut JNIEnv<'l>, f: impl FnOnce(&mut JNIEnv<'l>) -> jobject) -> jobject {
+    decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
+        if !STATE
+            .try_with(|s| s.try_borrow().is_ok_and(|s| s.is_some()))
+            .unwrap_or(false)
+        {
+            OUTSIDE_CONTEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("Decaf: refused native outside its owning bridge context");
+            let _ = env.throw_new(
+                "decaf/rt/Refused",
+                "no active bridge context on this thread",
+            );
+            return std::ptr::null_mut();
+        }
+        f(env)
+    })
+}
+
 pub extern "system" fn call<'l>(
     mut env: JNIEnv<'l>,
     _c: JClass<'l>,
@@ -633,10 +657,12 @@ pub extern "system" fn call<'l>(
     recv: JObject<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
-    match with(|s| s.call(&mut env, member as usize, &recv, &args)) {
-        Ok(o) => o.into_raw(),
-        Err(f) => raise(&mut env, f, || member_text(member)),
-    }
+    dispatch(&mut env, |env| {
+        match with(|s| s.call(env, member as usize, &recv, &args)) {
+            Ok(o) => o.into_raw(),
+            Err(f) => raise(env, f, || member_text(member)),
+        }
+    })
 }
 
 pub extern "system" fn call_named<'l>(
@@ -648,21 +674,23 @@ pub extern "system" fn call_named<'l>(
     recv: JObject<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
-    let r = (|| -> Result<MethodRef, jni::errors::Error> {
-        Ok(MethodRef {
-            owner: env.get_string(&owner)?.into(),
-            name: env.get_string(&name)?.into(),
-            descriptor: env.get_string(&desc)?.into(),
-        })
-    })();
-    let Ok(r) = r else {
-        return std::ptr::null_mut();
-    };
-    let text = format!("{}#{}{}", r.owner, r.name, r.descriptor);
-    match with(|s| s.call_named(&mut env, r, &recv, &args)) {
-        Ok(o) => o.into_raw(),
-        Err(f) => raise(&mut env, f, || text),
-    }
+    dispatch(&mut env, |env| {
+        let r = (|| -> Result<MethodRef, jni::errors::Error> {
+            Ok(MethodRef {
+                owner: env.get_string(&owner)?.into(),
+                name: env.get_string(&name)?.into(),
+                descriptor: env.get_string(&desc)?.into(),
+            })
+        })();
+        let Ok(r) = r else {
+            return std::ptr::null_mut();
+        };
+        let text = format!("{}#{}{}", r.owner, r.name, r.descriptor);
+        match with(|s| s.call_named(env, r, &recv, &args)) {
+            Ok(o) => o.into_raw(),
+            Err(f) => raise(env, f, || text),
+        }
+    })
 }
 
 pub extern "system" fn get_static<'l>(
@@ -670,10 +698,12 @@ pub extern "system" fn get_static<'l>(
     _c: JClass<'l>,
     member: jint,
 ) -> jobject {
-    match with(|s| s.get_static(&mut env, member as usize)) {
-        Ok(o) => o.into_raw(),
-        Err(f) => raise(&mut env, f, || member_text(member)),
-    }
+    dispatch(&mut env, |env| {
+        match with(|s| s.get_static(env, member as usize)) {
+            Ok(o) => o.into_raw(),
+            Err(f) => raise(env, f, || member_text(member)),
+        }
+    })
 }
 
 pub extern "system" fn get_field<'l>(
@@ -682,10 +712,12 @@ pub extern "system" fn get_field<'l>(
     member: jint,
     recv: JObject<'l>,
 ) -> jobject {
-    match with(|s| s.get_field(&mut env, member as usize, &recv)) {
-        Ok(o) => o.into_raw(),
-        Err(f) => raise(&mut env, f, || member_text(member)),
-    }
+    dispatch(&mut env, |env| {
+        match with(|s| s.get_field(env, member as usize, &recv)) {
+            Ok(o) => o.into_raw(),
+            Err(f) => raise(env, f, || member_text(member)),
+        }
+    })
 }
 
 /// `Bridge.refuse(what)`: count, and hand back the exception for Java to throw.
@@ -694,21 +726,25 @@ pub extern "system" fn refuse<'l>(
     _c: JClass<'l>,
     what: JString<'l>,
 ) -> jobject {
-    let text: String = env.get_string(&what).map(Into::into).unwrap_or_default();
-    with(|s| s.refusals.push(text.clone()));
-    let msg = env.new_string(&text).unwrap_or_default();
-    env.new_object(
-        "decaf/rt/Refused",
-        "(Ljava/lang/String;)V",
-        &[JValue::Object(&msg)],
-    )
-    .map(JObject::into_raw)
-    .unwrap_or(std::ptr::null_mut())
+    dispatch(&mut env, |env| {
+        let text: String = env.get_string(&what).map(Into::into).unwrap_or_default();
+        with(|s| s.refusals.push(text.clone()));
+        let msg = env.new_string(&text).unwrap_or_default();
+        env.new_object(
+            "decaf/rt/Refused",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&msg)],
+        )
+        .map(JObject::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// The crossing benchmarks' natives: nothing, and a little arithmetic on a long.
-pub extern "system" fn nop<'l>(_env: JNIEnv<'l>, _c: JClass<'l>) {}
+pub extern "system" fn nop<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>) {
+    decaf_hotspot::native::boundary(&mut env, (), |_| ())
+}
 
-pub extern "system" fn hot<'l>(_env: JNIEnv<'l>, _c: JClass<'l>, x: jlong) -> jlong {
-    x.wrapping_mul(31).wrapping_add(7)
+pub extern "system" fn hot<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, x: jlong) -> jlong {
+    decaf_hotspot::native::boundary(&mut env, 0, |_| x.wrapping_mul(31).wrapping_add(7))
 }
