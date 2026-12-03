@@ -64,3 +64,24 @@ memory and startup at 200 mods, H10 wiring into `mod/` behind a `hotspot` featur
 
 `src/main.rs` and `java/decaf/rt/Driver.java` (the spike driver) are shared. H5a and H5b may split them into
 `src/loader/`; everyone else adds modules and the smallest call sites.
+
+## Decision: counted placeholders on HotSpot (2026-12-04)
+
+Interpreter on `main` (#705): a counted call returns a non-null `UnknownValue`. A mod may store it, pass it to jar code
+and return it. Any use is refused: a null check, `==`, `instanceof`, `checkcast`, a call on it, field access,
+`synchronized`, `throw`, array use, passing it to a host call, `toString`/`hashCode`/`equals`.
+
+HotSpot (next wave, H2):
+- **Interface or abstract declared types.** Hand the mod a **non-null Java placeholder that refuses on every use**:
+  a generated class that implements the declared type and refuses every method, including `toString`, `hashCode`
+  and `equals`.
+- **Concrete shim classes.** Allocate the shim class without running its constructor and bind it to an unknown-value
+  handle, so every native refuses it as a receiver or argument.
+- **String, boxes, arrays and final JDK classes.** Keep refusing at return.
+- **Known gaps.** The JVM can't intercept null checks, `==`, `instanceof`, `checkcast` or `synchronized`. Those answer
+  silently, but the call is already counted, so the verdict is never clean. Later, a load-time rewrite should refuse
+  `instanceof`/`checkcast` on shim types.
+- **Never** answer a placeholder's methods from the model's empty collection or opaque codec. That's a guess.
+
+Today's bridge refuses at return. That's honest, but stricter than the interpreter: it lowers Runes, BedrockSkins,
+Jade, armor-stand-poses and shogi.
