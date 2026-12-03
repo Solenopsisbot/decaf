@@ -135,6 +135,15 @@ impl JarBytes {
         }
     }
 
+    /// The bytes if they are already at hand (held plain, or inflated by an
+    /// earlier read), without inflating.
+    pub(crate) fn peek(&self) -> Option<&[u8]> {
+        match &self.0 {
+            Repr::Plain(bytes) => Some(bytes),
+            Repr::Deflated { inflated, .. } => inflated.get().map(|bytes| &**bytes),
+        }
+    }
+
     /// The length, without inflating.
     pub(crate) fn len(&self) -> usize {
         match &self.0 {

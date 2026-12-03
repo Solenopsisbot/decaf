@@ -39,6 +39,16 @@ impl Bytecode {
                     && base.len() == backing.len()
                     && u32::try_from(start + code.len()).is_ok() =>
             {
+                // The range must read back exactly `code`. Checked without
+                // inflating (that would keep an inflated copy in debug builds
+                // only): bytes still deflated were checked whole against the
+                // entry when `JarBytes::from_entry` kept them.
+                debug_assert!(
+                    backing
+                        .peek()
+                        .is_none_or(|held| held.get(start..start + code.len()) == Some(code)),
+                    "a code range of its backing reads the method's code"
+                );
                 Self {
                     backing: Arc::clone(backing),
                     start: start as u32,
