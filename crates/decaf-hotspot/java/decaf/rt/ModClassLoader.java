@@ -250,6 +250,10 @@ public class ModClassLoader extends URLClassLoader {
     boolean rewritesField(FieldInstruction fi) {
         if (fullFields != null) return fullFields.resolve(fi) != null;
         String owner = fi.owner().asInternalName();
+        if (fi.opcode() == Opcode.GETFIELD && MutableContainerShim.applies(owner)
+                && fi.name().stringValue().equals("items") && fi.typeSymbol().equals(MutableContainerShim.LIST)) {
+            return false;
+        }
         return shims.containsKey(owner) && !enumConstants.contains(owner + "." + fi.name().stringValue());
     }
 

@@ -163,6 +163,7 @@ final class SpikeShimGen {
             cb.withSuperclass(ClassDesc.ofInternalName(c.sup));
             cb.withInterfaceSymbols(c.ifaces.stream().map(ClassDesc::ofInternalName).toList());
             markerCtor(cb, c);
+            MutableContainerShim.declare(cb, c.name);
             Set<String> declared = new HashSet<>();
             List<String> constants = c.isEnum() ? enumConstants.getOrDefault(c.name, List.of()) : List.of();
             for (Mem m : members.getOrDefault(c.name, List.of())) {
@@ -177,7 +178,8 @@ final class SpikeShimGen {
                 if (c.isEnum() && (sig.equals("values()[L" + c.name + ";")
                         || sig.equals("valueOf(Ljava/lang/String;)L" + c.name + ";"))) continue;
                 if (m.name.equals("<init>")) {
-                    if (c.isEnum()) continue;
+                    if (c.isEnum() || (MutableContainerShim.applies(c.name)
+                            && m.desc.equals(MutableContainerShim.CTOR.descriptorString()))) continue;
                     shimCtor(cb, c, m);
                 } else {
                     method(cb, m, m.isStatic() ? ACC_PUBLIC | ACC_STATIC : ACC_PUBLIC, false);
