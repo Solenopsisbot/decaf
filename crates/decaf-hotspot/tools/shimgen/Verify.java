@@ -102,6 +102,8 @@ public final class Verify {
                 long after = metaspace();
                 System.out.printf("MEM\t%s\t%d\t%d\t%d\t%d\t%d%n",
                         args[0], Files.size(shim), all.size(), loader.defined, before, after);
+                if (args[0].equals("eager") && loader.defined != all.size())
+                    throw new AssertionError("eager verifier did not define the complete shim jar");
                 if (failed != 0) System.exit(1);
             }
         }

@@ -32,6 +32,8 @@ final class BridgeLanes {
     static boolean emit(CodeBuilder c, int id, boolean instance, MethodTypeDesc mt) {
         int n = mt.parameterCount();
         if (!AVAILABLE || n > 3) return false;
+        boolean hasReferences = instance || mt.parameterList().stream().anyMatch(p -> !p.isPrimitive());
+        var start = hasReferences ? c.newBoundLabel() : null;
         c.loadConstant(id);
         if (instance) c.aload(0).invokestatic(BRIDGE, "linkHandle", HANDLE);
         else c.lconst_0();
@@ -54,12 +56,8 @@ final class BridgeLanes {
         params[0] = CD_int;
         c.invokestatic(BRIDGE, (ret.isPrimitive() ? "invoke" : "object") + n,
                 MethodTypeDesc.of(ret.isPrimitive() ? CD_long : CD_Object, params));
-        if (instance) fence(c, 0);
-        slot = instance ? 1 : 0;
-        for (ClassDesc p : mt.parameterList()) {
-            if (!p.isPrimitive()) fence(c, slot);
-            slot += TypeKind.from(p).slotSize();
-        }
+        var end = hasReferences ? c.newBoundLabel() : null;
+        if (hasReferences) fenceArguments(c, instance, mt);
         if (!ret.isPrimitive()) c.checkcast(ret).areturn();
         else switch (ret.descriptorString()) {
             case "V" -> c.pop2().return_();
@@ -68,7 +66,22 @@ final class BridgeLanes {
             case "D" -> c.invokestatic(CD_Double, "longBitsToDouble", MethodTypeDesc.of(CD_double, CD_long)).dreturn();
             default -> c.l2i().ireturn();
         }
+        if (hasReferences) {
+            var handler = c.newBoundLabel();
+            c.exceptionCatchAll(start, end, handler);
+            fenceArguments(c, instance, mt);
+            c.athrow();
+        }
         return true;
+    }
+
+    private static void fenceArguments(CodeBuilder c, boolean instance, MethodTypeDesc mt) {
+        if (instance) fence(c, 0);
+        int slot = instance ? 1 : 0;
+        for (ClassDesc p : mt.parameterList()) {
+            if (!p.isPrimitive()) fence(c, slot);
+            slot += TypeKind.from(p).slotSize();
+        }
     }
 
     private static void fence(CodeBuilder c, int slot) {

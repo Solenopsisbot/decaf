@@ -124,4 +124,5 @@ def main():
           f"{sum(len(v['methods']) + len(v['fields']) for v in ext.values())} members, {len(extended)} extended")
 
 
-main()
+if __name__ == "__main__":
+    main()
