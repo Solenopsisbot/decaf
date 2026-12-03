@@ -58,7 +58,8 @@ pub struct IteratorGuard {
     /// iterators' `cursor < size` (`Some(false)`), or a node iterator.
     cursor: Option<bool>,
     expected: ModStamp,
-    structure: Vec<String>,
+    // Every step reads the same snapshot, including its references traced by the collector.
+    structure: Arc<[String]>,
     /// `ArrayDeque`: no `modCount`.
     deque: bool,
     /// An `ArrayDeque` iterator whose layout is known: its `cursor` slot,
@@ -70,7 +71,7 @@ impl IteratorGuard {
     pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
         out.push(self.source.as_str());
         out.push(self.root.as_str());
-        for entry in &self.structure {
+        for entry in self.structure.iter() {
             out.push(entry.as_str());
         }
     }
@@ -173,6 +174,18 @@ impl<H: Host> Runtime<'_, H> {
         })
     }
 
+    /// Read a cursor's live list in place when it has a direct row. Host-made
+    /// views and compressed lists keep their ordinary materialisation rules.
+    fn cursor_elements(&self, source: &Value) -> Result<Cow<'_, [Value]>, NativeError> {
+        if let Value::Host(handle) = source
+            && handle.kind() == HostKind::JarObject
+            && let Some(values) = self.host.collection_slice(handle.key())
+        {
+            return Ok(Cow::Borrowed(values));
+        }
+        runtime_collection_values(self.host, source).map(Cow::Owned)
+    }
+
     /// Whether the size or the key set moved since `before`: a change
     /// only a structural modification makes.
     fn resized(
@@ -181,17 +194,16 @@ impl<H: Host> Runtime<'_, H> {
         how: FailFast,
         before: &[String],
     ) -> Result<bool, NativeError> {
-        let now = self.structure_of(source, how)?;
         Ok(match how {
             FailFast::MapKeys => {
-                let mut now = now;
+                let mut now = self.structure_of(source, how)?;
                 let mut before = before.to_vec();
                 now.sort();
                 before.sort();
                 now != before
             }
-            FailFast::SetElements => now != before,
-            _ => now.len() != before.len(),
+            FailFast::SetElements => self.structure_of(source, how)? != before,
+            _ => self.cursor_elements(source)?.len() != before.len(),
         })
     }
 
@@ -264,7 +276,7 @@ impl<H: Host> Runtime<'_, H> {
                                 _ => None,
                             },
                             expected,
-                            structure,
+                            structure: structure.into(),
                             deque,
                             deque_cursor,
                         },
@@ -286,7 +298,7 @@ impl<H: Host> Runtime<'_, H> {
                     return Ok(None);
                 };
                 let source = crate::jar_object::stored_value(&guard.source);
-                let size = runtime_collection_values(self.host, &source)?.len();
+                let size = self.cursor_elements(&source)?.len();
                 let more = if not_equal {
                     cursor != size
                 } else {
@@ -332,7 +344,7 @@ impl<H: Host> Runtime<'_, H> {
                     // cursor]`): a `set` since the snapshot shows.
                     ModVerdict::Same if guard.cursor.is_some() => {
                         let cursor = self.host.iterator_cursor(&marker);
-                        let live = self.collection_elements(&source)?;
+                        let live = self.cursor_elements(&source)?;
                         // `Collections.CopiesList` inherits `AbstractList.Itr.next`.
                         // Its `get` uses `Objects.checkIndex`, so an empty list's
                         // exhausted iterator wraps that IOOBE as the cause of its
@@ -352,12 +364,9 @@ impl<H: Host> Runtime<'_, H> {
                                 frame: None,
                             });
                         }
+                        let element = cursor.and_then(|cursor| live.get(cursor).cloned());
                         let stepped = self.host.invoke_instance(r, receiver, args)?;
-                        Ok(Some(
-                            cursor
-                                .and_then(|cursor| live.get(cursor).cloned())
-                                .unwrap_or(stepped),
-                        ))
+                        Ok(Some(element.unwrap_or(stepped)))
                     }
                     ModVerdict::Same => Ok(None),
                     ModVerdict::Changed if !guard.deque => Err(concurrent_modification()),
@@ -792,7 +801,7 @@ impl<H: Host> Runtime<'_, H> {
                     root,
                     cursor: None,
                     expected,
-                    structure,
+                    structure: structure.into(),
                     deque,
                     deque_cursor: Some(DequeCursor {
                         cursor: layout.prev_slot(layout.tail(size)),
