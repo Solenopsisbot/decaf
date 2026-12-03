@@ -1233,8 +1233,8 @@ pub fn creative_tab_listeners(
 
 /// Collect and phase-sort creative-tab listeners for `target`, following Fabric's
 /// `ArrayBackedEvent.update()` / `NodeSorting.sort` (`fabric-api-base` 2.0.6 offsets 0..662).
-fn sorted_creative_tab_listeners(
-    invocations: &[HostInvocation],
+fn sorted_creative_tab_listeners<'a>(
+    invocations: impl Iterator<Item = &'a HostInvocation>,
     jar: &NativeJar,
     target: &CreativeTabEventTarget,
 ) -> Vec<(usize, ListenerCallback)> {
@@ -1248,7 +1248,7 @@ fn sorted_creative_tab_listeners(
     };
     let mut entries: Vec<(usize, String, ListenerCallback)> = Vec::new();
     let mut orderings: Vec<(String, String)> = Vec::new();
-    for (invocation_index, invocation) in invocations.iter().enumerate() {
+    for (invocation_index, invocation) in invocations.enumerate() {
         if invocation.method.owner != FABRIC_EVENT {
             continue;
         }
@@ -1368,7 +1368,7 @@ impl NativeJar {
         // callback (`CreativeModeTabMixin.getStacks` offsets 119..145; `ArrayBackedEvent.invoker()`
         // captures its `handlers[]` array before invocation).
         let per_tab = sorted_creative_tab_listeners(
-            host.invocations(),
+            host.invocations.iter(),
             self,
             &CreativeTabEventTarget::Tab(event_key.clone()),
         );
@@ -1395,8 +1395,11 @@ impl NativeJar {
         // Snapshot `MODIFY_OUTPUT_ALL` AFTER the per-tab loop: `CreativeModeTabMixin.getStacks`
         // reads `MODIFY_OUTPUT_ALL.invoker()` at offsets 146..162, so an all-tabs listener
         // registered by a per-tab callback runs in this same firing.
-        let all_tabs =
-            sorted_creative_tab_listeners(host.invocations(), self, &CreativeTabEventTarget::All);
+        let all_tabs = sorted_creative_tab_listeners(
+            host.invocations.iter(),
+            self,
+            &CreativeTabEventTarget::All,
+        );
         for (invocation_index, callback) in all_tabs {
             host.mark_creative_tab_registration_fired(invocation_index);
             if let Err(error) = self.invoke_listener_callback(

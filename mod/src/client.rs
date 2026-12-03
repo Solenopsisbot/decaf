@@ -1714,7 +1714,7 @@ fn run_prepared(
         let stage_name = stage.name().to_owned();
         let counts = loaded.row.stages.entry(stage_name.clone()).or_default();
         counts.attempted += 1;
-        let before_calls = loaded.host.calls().len();
+        let before_calls = loaded.host.recorded_call_count();
         let budget = ExecutionBudget::within(JAR_BUDGET);
         let (jar, host) = (&loaded.jar, &mut loaded.host);
         let stage_failures = caught(&format!("{} {}", loaded.row.id, stage.name()), || {
@@ -1727,7 +1727,10 @@ fn run_prepared(
         )
         .unwrap_or_else(|panic| vec![format!("{} deferred work panicked: {panic}", stage.name())]);
         let stage_failed = !stage_failures.is_empty() || !deferred_failures.is_empty();
-        let calls = loaded.host.calls().len().saturating_sub(before_calls);
+        let calls = loaded
+            .host
+            .recorded_call_count()
+            .saturating_sub(before_calls);
         let counts = loaded.row.stages.get_mut(&stage_name).expect("stage count");
         counts.calls += calls;
         if stage_failed {
