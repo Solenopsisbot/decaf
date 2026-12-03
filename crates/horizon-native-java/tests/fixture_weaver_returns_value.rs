@@ -289,7 +289,7 @@ fn woven_code(woven: &[u8], name: &str, descriptor: &str) -> (Vec<u8>, u16, u16)
     assert_eq!(class.write().unwrap(), woven, "woven class round-trips");
     let method = class.method(name, descriptor).unwrap();
     (
-        method.code.clone().unwrap(),
+        method.code.as_deref().unwrap().to_vec(),
         method.max_stack,
         method.max_locals,
     )
