@@ -110,7 +110,10 @@ def diff(a, b):
         return result("UNSTABLE", "sample_variants", a.get("sample_variants"), b.get("sample_variants"))
     av, bv = a["verdict"], b["verdict"]
     if av in ("timeout", "crash") or bv in ("timeout", "crash"):
-        return result("PROCESS_FAILURE", "stops", a["stops"], b["stops"])
+        failure = result("PROCESS_FAILURE", "stops", a["stops"], b["stops"])
+        if a["events"] is not None and b["events"] is not None:
+            failure["observed_output_difference"] = output_delta(a, b)
+        return failure
     delta = output_delta(a, b)
     if delta:
         # Attribute a subscriber-phase delta only when *every* concrete output
@@ -168,6 +171,8 @@ def normalize(report, runtime, kind):
     if label not in PROGRESS:
         raise ValueError(f"unknown verdict {label}")
     calls, diag = split_counts(report["counted_calls"], report.get("bridge_diagnostics", []))
+    if outside := report.get("outside_context_refusals", 0):
+        diag["bridge outside Decaf context"] = outside
     if reason is None and label == "hollow":
         reason = f"{sum(calls.values()) + sum(diag.values())} counted calls"
     events = report.get("game_listeners", report.get("events"))
@@ -214,6 +219,10 @@ def measure(stdout, timeout, cmd):
 def sample(cmd, runtime, kind, timeout, tmp):
     with tempfile.TemporaryDirectory(dir=tmp) as work:
         stdout = Path(work) / "stdout"
+        report_path = stdout
+        if runtime == "hotspot":
+            report_path = Path(work) / "facts.json"
+            cmd = [*cmd, "--report-file", report_path]
         env = {k: os.environ[k] for k in ("JAVA_HOME", "PATH", "LD_LIBRARY_PATH", "DECAF_JVM_OPTS")
                if k in os.environ}
         env.update(TMPDIR=work, HOME=work, LANG="C.UTF-8")
@@ -221,23 +230,31 @@ def sample(cmd, runtime, kind, timeout, tmp):
             [sys.executable, __file__, "--measure", stdout, str(timeout), "unshare", "-rn", "--", *cmd],
             cwd=work, env=env, capture_output=True, text=True, check=True)
         usage = json.loads(measured.stdout)
-        # Mods may log on stdout. The driver's final JSON record is authoritative.
-        lines = stdout.read_bytes().splitlines()
         code = usage["exit"]
         if usage["stderr_tail"].startswith("unshare:"):
             raise RuntimeError(usage["stderr_tail"])
-        if code in (0, 1) and lines:
-            try:
-                report = json.loads(lines[-1])
-            except ValueError:
-                report = None
-        else:
+        # H1 flushes a dedicated file before bounded shutdown. Guest logs and
+        # shutdown hooks can write to stdout after that checkpoint.
+        lines = report_path.read_bytes().splitlines() if report_path.exists() else []
+        try:
+            report = json.loads(lines[-1]) if lines else None
+        except ValueError:
             report = None
-        if not isinstance(report, dict) or (code and report.get("status") != "error"):
-            facts = process_outcome(code, usage["stderr_tail"] or "process exited without facts", kind,
-                                    usage["timed_out"])
-        else:
+        timed_out = usage["timed_out"]
+        detail = usage["stderr_tail"] or "process exited without facts"
+        if isinstance(report, dict) and (code == 0 or (code == 1 and report.get("status") == "error")):
             facts = normalize(report, runtime, kind)
+        elif isinstance(report, dict) and runtime == "hotspot":
+            facts = normalize(report, runtime, kind)
+            facts["verdict_before_shutdown"] = facts["verdict"]
+            deadline = timed_out or code == 124
+            facts["verdict"] = "timeout" if deadline else "crash"
+            facts["reason"] = usage["stderr_tail"] or f"VM shutdown exited with status {code}"
+            facts["stops"].append({"stage": "shutdown", "site": "Vm::destroy",
+                                   "error_class": "ShutdownTimeout" if deadline else f"exit({code})",
+                                   "detail": facts["reason"]})
+        else:
+            facts = process_outcome(code, detail, kind, timed_out)
         facts["timings_ms"] = {"wall": round(1000 * usage["wall_s"], 2)}
         facts["peak_rss_kib"] = usage["peak_rss_kib"]
         return facts
@@ -484,6 +501,15 @@ def self_test():
                                   ("import os, signal; os.kill(os.getpid(), signal.SIGKILL)", "crash")):
             facts = sample([sys.executable, "-c", program], "decaf", "main", 0.2, tmp)
             assert facts["verdict"] == expected and facts["registrations"] is None
+        published = {"schema_version": 2, "verdict": "hollow", "phases": [], "counted_calls": {},
+                     "registrations": [], "events": {"events": {}, "unsupported": {}},
+                     "outside_context_refusals": 2}
+        program = ("import pathlib,sys; pathlib.Path(sys.argv[-1]).write_text("
+                   + repr(json.dumps(published)) + "); print('shutdown hook'); raise SystemExit(124)")
+        facts = sample([sys.executable, "-c", program], "hotspot", "main", 2, tmp)
+        assert (facts["verdict"], facts["stops"][0]["stage"], facts["verdict_before_shutdown"]) == (
+            "timeout", "shutdown", "hollow")
+        assert facts["unpaired_counts"] == {"bridge outside Decaf context": 2}
         for end in ("import time; time.sleep(2)", "raise SystemExit(9)"):
             cmd = [sys.executable, "-c", 'import json; print(json.dumps(dict(warm_start="bad.jar")), flush=True); ' + end]
             samples, active, error = warm_process(cmd, os.environ, tmp, 0.2)

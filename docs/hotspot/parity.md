@@ -2,7 +2,7 @@
 
 ## Scoreboard for 3 December 2026
 
-Integration base `4de3a6656`. All 70 jars ran on agentbox standard-4 (4 vCPU, 12 GiB), Temurin 25.0.5+8 with Serial GC, compact object headers and a 640 MiB maximum Java heap.
+Integration base `0f8e33584`. All 70 jars ran on agentbox standard-4 (4 vCPU, 12 GiB), Temurin 25.0.5+8 with Serial GC, compact object headers and a 640 MiB maximum Java heap.
 
 | Grade | Fabric | NeoForge | NeoForge oracle | Total |
 |---|---|---|---|---|
@@ -58,16 +58,16 @@ A different explicit stop can identify a linkage or loader gap. An observed regi
 
 ### Cold and marginal measurements
 
-Each cold figure includes process startup through exit, including the census phases that the runtime implements. Each warm worker preconditions one jar per loader family, then makes three passes in the same process. Every load parses the archive, discovers entrypoints, seeds fresh mod state and resolves selected entrypoint classes without initialization. HotSpot uses a fresh shim parent and mod class loader per sample. The interpreter resolves entries in the parsed class table. Warm figures cover loading through resolution and exclude mod constructors and lifecycle handlers.
+Each cold figure includes process startup through exit, the census phases that the runtime implements and H1’s bounded JVM shutdown. Each warm worker preconditions one jar per loader family, then makes three passes in the same process. Every load parses the archive, discovers entrypoints, seeds fresh mod state and resolves selected entrypoint classes without initialization. HotSpot uses a fresh shim parent and mod class loader per sample. The interpreter resolves entries in the parsed class table. Warm figures cover loading through resolution and exclude mod constructors and lifecycle handlers.
 
 The warm baseline is the process RSS before loading. Incremental RSS is measured just after resolution. Retained RSS is sampled with this jar and host still live after the interpreter heap collector and, on HotSpot, a serial full-GC checkpoint. State and class loaders are then released. These signed RSS differences include allocator reuse and page reclamation. Each table value is the median across the 70 per-jar medians of three.
 
 | Metric | Interpreter | HotSpot |
 |---|---|---|
-| Cold wall, ms | 37.12 | 359.07 |
-| Cold peak RSS, MiB | 24.70 | 128.65 |
-| Warm load through resolution, ms | 12.80 | 25.24 |
-| Warm baseline RSS, MiB | 135.62 | 227.24 |
+| Cold wall, ms | 37.22 | 368.59 |
+| Cold peak RSS, MiB | 24.62 | 128.87 |
+| Warm load through resolution, ms | 13.88 | 27.58 |
+| Warm baseline RSS, MiB | 138.74 | 230.65 |
 | Warm incremental RSS, KiB | 0.00 | 8.00 |
 | Warm retained RSS after GC, KiB | 0.00 | 8.00 |
 
@@ -78,76 +78,76 @@ Entrypoint resolution reported errors for 0 interpreter and 0 HotSpot jars. Thes
 
 | Jar | Grade | Verdict, interpreter / HotSpot | Cold wall, ms | Warm load, ms |
 |---|---|---|---|---|
-| `fabric/AdvancementScreenshot+26.2-1.2.0.jar` | MATCH | ran-clean / ran-clean | 7.7 / 295.4 | 0.3 / 10.1 |
-| `fabric/BedrockSkins-26.3-2.2.0.jar` | HOTSPOT_UNVERIFIED | hollow / hollow | 77.1 / 477.2 | 45.1 / 65.4 |
-| `fabric/CrashAssistant-fabric-26.2-26.3-1.11.14.jar` | HOTSPOT_UNVERIFIED | hollow / ran-clean | 72.1 / 390.6 | 40.7 / 53.8 |
-| `fabric/CustomPlayerModels-Fabric-26.3-0.6.27f.jar` | DIVERGENT | hollow / refused | 112.2 / 530.0 | 59.1 / 85.2 |
-| `fabric/ImmediatelyFast-Fabric-1.17.1+26.3.jar` | MATCH | refused / refused | 7.7 / 237.1 | 2.3 / 10.4 |
-| `fabric/InventoryProfilesNext-fabric-26.3-2.3.8.jar` | DIVERGENT | refused / refused | 61.0 / 318.4 | 32.4 / 54.4 |
-| `fabric/Jade-mc26.3-Fabric-26.3.5.jar` | HOTSPOT_WORSE | hollow / refused | 48.1 / 548.0 | 24.0 / 49.1 |
-| `fabric/NoChatRestrictions-Fabric-MC26.3-v1.4.0.jar` | MATCH | ran-clean / ran-clean | 8.2 / 332.9 | 0.5 / 9.9 |
-| `fabric/PatPat-1.3.2+26.3+fabric.jar` | DIVERGENT | refused / refused | 36.6 / 352.9 | 14.4 / 24.8 |
-| `fabric/StringDupersReturn-1.0.0-Fabric-26.3.jar` | MATCH | ran-clean / ran-clean | 8.1 / 264.6 | 0.5 / 8.8 |
-| `fabric/appleskin-fabric-mc26.3-3.0.10.jar` | MATCH | ran-clean / ran-clean | 16.1 / 367.8 | 4.2 / 14.1 |
-| `fabric/architectury-fabric-22.1.7.jar` | MATCH | ran-clean / ran-clean | 37.8 / 476.4 | 14.3 / 28.1 |
-| `fabric/armor-stand-poses-fabric-26.3-1.4.0.jar` | HOTSPOT_UNVERIFIED | hollow / hollow | 13.7 / 378.5 | 1.3 / 9.3 |
-| `fabric/baguettelib-26.3-Fabric-2.0.8.jar` | HOTSPOT_UNVERIFIED | hollow / ran-clean | 13.7 / 356.5 | 2.5 / 10.8 |
-| `fabric/bannerpoint-fabric-1.2.0+26.3.jar` | HOTSPOT_WORSE | hollow / refused | 13.2 / 308.7 | 2.2 / 10.6 |
-| `fabric/clientsort-fabric-3.104.1+26.3.jar` | HOTSPOT_WORSE | ran-clean / refused | 27.0 / 548.9 | 9.1 / 20.4 |
-| `fabric/cloth-config-fabric-26.3.161.jar` | MATCH | ran-clean / ran-clean | 54.4 / 460.6 | 29.0 / 42.3 |
-| `fabric/collective-26.3.0-8.88.jar` | INTERPRETER_CENSUS_BUG | hollow / hollow | 150.1 / 632.8 | 39.0 / 55.0 |
-| `fabric/combat-hitbox-1.0.11.jar` | MATCH | hollow / hollow | 7.9 / 299.5 | 0.6 / 9.7 |
-| `fabric/e4mc-fabric-6.2.3-modern.jar` | DIVERGENT | hollow / refused | 159.5 / 454.2 | 21.9 / 40.9 |
-| `fabric/entity_model_features-3.3.15-26.3-fabric.jar` | HOTSPOT_WORSE | hollow / refused | 37.6 / 312.1 | 13.7 / 26.2 |
-| `fabric/entityculling-fabric-1.12.2-mc26.3.jar` | HOTSPOT_WORSE | hollow / refused | 175.7 / 611.0 | 73.4 / 116.0 |
-| `fabric/fancymenu_fabric_3.11.0_MC_26.3.jar` | DIVERGENT | hollow / refused | 461.3 / 759.0 | 248.4 / 280.2 |
-| `fabric/iris-fabric-1.11.7+mc26.3.jar` | MATCH | refused / refused | 66.4 / 359.0 | 94.6 / 124.2 |
-| `fabric/jei-26.3-fabric-31.14.0.72.jar` | DIVERGENT | refused / refused | 123.0 / 549.8 | 67.8 / 91.8 |
-| `fabric/konkrete_fabric_1.11.1_MC_26.3.jar` | HOTSPOT_UNVERIFIED | hollow / ran-clean | 137.2 / 446.2 | 44.0 / 68.3 |
-| `fabric/lithium-fabric-0.26.4+mc26.3.jar` | DIVERGENT | refused / refused | 118.7 / 325.1 | 22.0 / 36.6 |
-| `fabric/locator-heads-2.5.0.jar` | HOTSPOT_WORSE | ran-clean / refused | 9.2 / 322.5 | 1.1 / 8.9 |
-| `fabric/mcwifipnp-2.1.4-26.3-fabric.jar` | MATCH | ran-clean / ran-clean | 9.8 / 305.4 | 2.3 / 12.5 |
-| `fabric/midnightlib-fabric-1.10.0+26.3.jar` | MATCH | ran-clean / ran-clean | 12.2 / 377.3 | 1.6 / 12.5 |
-| `fabric/modernregsyncfix-2.0.0.jar` | MATCH | ran-clean / ran-clean | 7.0 / 279.5 | 0.4 / 7.9 |
-| `fabric/moreculling-fabric-26.3-1.9.2.jar` | HOTSPOT_WORSE | hollow / refused | 25.9 / 297.1 | 7.8 / 18.9 |
-| `fabric/naturally_trimmed-3.6.1+26.3-fabric.jar` | DIVERGENT | hollow / refused | 22.6 / 339.2 | 3.4 / 12.6 |
-| `fabric/runes-fabric-1.3.2+26.3.jar` | DIVERGENT | ran-clean / hollow | 27.3 / 526.3 | 5.4 / 16.8 |
-| `fabric/servux-fabric-26.3-0.12.3.jar` | DIVERGENT | refused / refused | 62.2 / 377.2 | 29.7 / 41.8 |
-| `fabric/shogi-fabric-26.3-26.3.0.3.jar` | MATCH | hollow / hollow | 38.2 / 499.9 | 11.9 / 25.6 |
-| `fabric/sodium-extra-fabric-0.9.6+mc26.3.jar` | HOTSPOT_WORSE | hollow / refused | 31.2 / 336.8 | 8.5 / 19.2 |
-| `fabric/sodium-fabric-0.9.3+mc26.3.jar` | DIVERGENT | refused / refused | 180.5 / 381.5 | 60.4 / 83.0 |
-| `fabric/swinginglanterns-fabric-26.3-2.1.1.jar` | DIVERGENT | refused / refused | 52.8 / 387.1 | 26.7 / 41.5 |
-| `fabric/takeitout-1.2.1-26.3.jar` | DIVERGENT | ran-clean / refused | 21.6 / 405.2 | 4.5 / 22.0 |
-| `neoforge/BadOptimizations-2.4.1-26.3-forge.jar` | MATCH | ran-clean / ran-clean | 10.4 / 298.0 | 1.5 / 9.1 |
-| `neoforge/BetterF3-20.0.0-NeoForge-26.3.jar` | MATCH | ran-clean / ran-clean | 19.4 / 359.0 | 7.3 / 16.4 |
-| `neoforge/Bookshelf-neoforge-MC26.3-26.3.0.4.jar` | DIVERGENT | partial / refused | 33.9 / 460.2 | 7.4 / 18.5 |
-| `neoforge/ImmediatelyFast-NeoForge-1.17.1+26.3.jar` | HOTSPOT_WORSE | ran-clean / ran-clean | 15.0 / 285.3 | 2.3 / 12.9 |
-| `neoforge/InventoryProfilesNext-neoforge-26.3-2.3.8.jar` | HOTSPOT_UNVERIFIED | hollow / ran-clean | 62.3 / 354.1 | 35.7 / 51.1 |
-| `neoforge/Jade-mc26.3-NeoForge-26.3.5.jar` | HOTSPOT_UNVERIFIED | partial / hollow | 55.7 / 447.9 | 23.6 / 46.8 |
-| `neoforge/NoChatReports-NEOFORGE-26.3-v2.21.0.jar` | HOTSPOT_WORSE | hollow / refused | 16.8 / 421.8 | 4.5 / 16.0 |
-| `neoforge/chat_heads-1.3.2-neoforge-26.3.jar` | MATCH | ran-clean / ran-clean | 12.2 / 277.8 | 2.5 / 10.9 |
-| `neoforge/collective-26.3.0-8.82.jar` | DIVERGENT | partial / partial | 153.2 / 613.8 | 34.7 / 54.0 |
-| `neoforge/e4mc-neoforge-6.2.3.jar` | DIVERGENT | hollow / refused | 148.5 / 477.2 | 21.1 / 40.4 |
-| `neoforge/entity_model_features-3.3.12-26.3-neoforge.jar` | MATCH | ran-clean / ran-clean | 30.4 / 312.9 | 14.9 / 27.2 |
-| `neoforge/fancymenu_neoforge_3.9.14_MC_26.3.jar` | DIVERGENT | ran-clean / hollow | 291.6 / 711.2 | 165.3 / 186.9 |
-| `neoforge/lithium-neoforge-0.26.3+mc26.3.jar` | HOTSPOT_UNVERIFIED | hollow / hollow | 110.5 / 318.5 | 20.6 / 38.0 |
-| `neoforge/lithostitched-2.0.6-neoforge-26.3.jar` | DIVERGENT | refused / refused | 50.4 / 316.0 | 22.7 / 39.2 |
-| `neoforge/moreculling-neoforge-26.3-1.9.1.jar` | DIVERGENT | partial / refused | 27.1 / 305.6 | 6.9 / 18.7 |
-| `neoforge/skinlayers3d-neoforge-1.11.4-mc26.3.jar` | MATCH | ran-clean / ran-clean | 140.7 / 359.1 | 56.6 / 73.6 |
-| `neoforge/sodium-extra-neoforge-0.9.5+mc26.3.jar` | HOTSPOT_UNVERIFIED | hollow / hollow | 30.2 / 320.1 | 8.3 / 18.7 |
-| `neoforge/sound-physics-remastered-neoforge-1.5.2+26.3.jar` | MATCH | ran-clean / ran-clean | 72.1 / 319.8 | 4.1 / 15.0 |
-| `neoforge/xaerominimap-neoforge-26.3-26.6.2.jar` | DIVERGENT | hollow / refused | 344.3 / 378.9 | 56.5 / 80.8 |
-| `neoforge/xaeroworldmap-neoforge-26.3-1.47.2.jar` | DIVERGENT | hollow / refused | 178.5 / 372.1 | 41.2 / 64.1 |
-| `oracle/BiomesOPlenty-neoforge-26.3-26.3.0.0.7.jar` | DIVERGENT | refused / refused | 178.7 / 570.4 | 125.5 / 161.7 |
-| `oracle/GlitchCore-neoforge-26.3-26.3.0.0.5.jar` | MATCH | refused / refused | 14.4 / 350.1 | 3.0 / 11.5 |
-| `oracle/NaturesCompass-26.3-3.3.1-neoforge.jar` | DIVERGENT | hollow / refused | 16.2 / 436.4 | 3.4 / 15.1 |
-| `oracle/TerraBlender-neoforge-26.3-26.3.0.0.9.jar` | DIVERGENT | refused / refused | 15.6 / 321.4 | 3.8 / 13.7 |
-| `oracle/balm-neoforge-26.3-26.3.0.3.jar` | DIVERGENT | refused / refused | 63.3 / 622.7 | 31.9 / 47.6 |
-| `oracle/curios-neoforge-17.0.0+26.3.jar` | DIVERGENT | hollow / refused | 32.3 / 391.8 | 11.0 / 24.5 |
-| `oracle/puzzleslib-v26.3.17-mc26.3.x+neoforge.jar` | DIVERGENT | refused / refused | 56.4 / 348.2 | 27.3 / 41.8 |
-| `oracle/shogi-neoforge-26.3-26.3.0.3.jar` | DIVERGENT | hollow / refused | 36.5 / 310.0 | 11.2 / 21.8 |
-| `oracle/visualworkbench-v26.3.0-mc26.3.x+neoforge.jar` | DIVERGENT | refused / refused | 9.2 / 298.1 | 1.5 / 9.7 |
-| `oracle/waystones-neoforge-26.3-26.3.0.2.jar` | HOTSPOT_WORSE | hollow / refused | 45.8 / 298.4 | 28.2 / 39.8 |
+| `fabric/AdvancementScreenshot+26.2-1.2.0.jar` | MATCH | ran-clean / ran-clean | 8.2 / 310.6 | 0.3 / 11.9 |
+| `fabric/BedrockSkins-26.3-2.2.0.jar` | HOTSPOT_UNVERIFIED | hollow / hollow | 80.7 / 525.7 | 47.7 / 81.8 |
+| `fabric/CrashAssistant-fabric-26.2-26.3-1.11.14.jar` | HOTSPOT_UNVERIFIED | hollow / ran-clean | 73.2 / 403.9 | 44.0 / 58.8 |
+| `fabric/CustomPlayerModels-Fabric-26.3-0.6.27f.jar` | DIVERGENT | hollow / refused | 111.1 / 528.5 | 65.5 / 93.1 |
+| `fabric/ImmediatelyFast-Fabric-1.17.1+26.3.jar` | MATCH | refused / refused | 7.5 / 225.0 | 2.5 / 10.9 |
+| `fabric/InventoryProfilesNext-fabric-26.3-2.3.8.jar` | DIVERGENT | refused / refused | 61.1 / 340.6 | 39.0 / 51.7 |
+| `fabric/Jade-mc26.3-Fabric-26.3.5.jar` | HOTSPOT_WORSE | hollow / refused | 46.9 / 575.0 | 27.2 / 48.5 |
+| `fabric/NoChatRestrictions-Fabric-MC26.3-v1.4.0.jar` | MATCH | ran-clean / ran-clean | 7.3 / 342.3 | 0.6 / 9.6 |
+| `fabric/PatPat-1.3.2+26.3+fabric.jar` | DIVERGENT | refused / refused | 38.3 / 361.0 | 15.7 / 28.2 |
+| `fabric/StringDupersReturn-1.0.0-Fabric-26.3.jar` | MATCH | ran-clean / ran-clean | 8.6 / 260.9 | 0.6 / 10.3 |
+| `fabric/appleskin-fabric-mc26.3-3.0.10.jar` | MATCH | ran-clean / ran-clean | 14.6 / 325.5 | 5.4 / 15.0 |
+| `fabric/architectury-fabric-22.1.7.jar` | MATCH | ran-clean / ran-clean | 35.9 / 468.7 | 16.5 / 28.8 |
+| `fabric/armor-stand-poses-fabric-26.3-1.4.0.jar` | HOTSPOT_UNVERIFIED | hollow / hollow | 13.0 / 368.6 | 1.3 / 10.8 |
+| `fabric/baguettelib-26.3-Fabric-2.0.8.jar` | HOTSPOT_UNVERIFIED | hollow / ran-clean | 13.8 / 330.7 | 2.9 / 11.1 |
+| `fabric/bannerpoint-fabric-1.2.0+26.3.jar` | HOTSPOT_WORSE | hollow / refused | 12.9 / 315.4 | 2.2 / 11.0 |
+| `fabric/clientsort-fabric-3.104.1+26.3.jar` | HOTSPOT_WORSE | ran-clean / refused | 27.4 / 553.8 | 8.7 / 23.0 |
+| `fabric/cloth-config-fabric-26.3.161.jar` | MATCH | ran-clean / ran-clean | 50.2 / 457.0 | 31.0 / 47.7 |
+| `fabric/collective-26.3.0-8.88.jar` | INTERPRETER_CENSUS_BUG | hollow / hollow | 153.1 / 681.4 | 41.7 / 70.2 |
+| `fabric/combat-hitbox-1.0.11.jar` | MATCH | hollow / hollow | 7.1 / 282.1 | 0.8 / 9.9 |
+| `fabric/e4mc-fabric-6.2.3-modern.jar` | DIVERGENT | hollow / refused | 158.3 / 498.3 | 27.4 / 40.6 |
+| `fabric/entity_model_features-3.3.15-26.3-fabric.jar` | HOTSPOT_WORSE | hollow / refused | 37.5 / 335.4 | 15.1 / 30.2 |
+| `fabric/entityculling-fabric-1.12.2-mc26.3.jar` | HOTSPOT_WORSE | hollow / refused | 198.3 / 678.6 | 85.9 / 120.7 |
+| `fabric/fancymenu_fabric_3.11.0_MC_26.3.jar` | DIVERGENT | hollow / refused | 475.6 / 786.7 | 292.4 / 293.8 |
+| `fabric/iris-fabric-1.11.7+mc26.3.jar` | MATCH | refused / refused | 69.9 / 383.6 | 105.1 / 130.5 |
+| `fabric/jei-26.3-fabric-31.14.0.72.jar` | DIVERGENT | refused / refused | 125.6 / 552.5 | 71.2 / 94.3 |
+| `fabric/konkrete_fabric_1.11.1_MC_26.3.jar` | HOTSPOT_UNVERIFIED | hollow / ran-clean | 143.1 / 459.0 | 50.5 / 72.1 |
+| `fabric/lithium-fabric-0.26.4+mc26.3.jar` | DIVERGENT | refused / refused | 127.5 / 314.4 | 23.5 / 41.8 |
+| `fabric/locator-heads-2.5.0.jar` | HOTSPOT_WORSE | ran-clean / refused | 9.9 / 335.8 | 1.4 / 8.9 |
+| `fabric/mcwifipnp-2.1.4-26.3-fabric.jar` | MATCH | ran-clean / ran-clean | 10.9 / 322.7 | 2.6 / 12.6 |
+| `fabric/midnightlib-fabric-1.10.0+26.3.jar` | MATCH | ran-clean / ran-clean | 13.7 / 378.2 | 1.8 / 13.1 |
+| `fabric/modernregsyncfix-2.0.0.jar` | MATCH | ran-clean / ran-clean | 7.6 / 275.7 | 0.5 / 9.0 |
+| `fabric/moreculling-fabric-26.3-1.9.2.jar` | HOTSPOT_WORSE | hollow / refused | 25.3 / 310.0 | 8.1 / 19.3 |
+| `fabric/naturally_trimmed-3.6.1+26.3-fabric.jar` | DIVERGENT | hollow / refused | 22.6 / 345.6 | 3.2 / 13.1 |
+| `fabric/runes-fabric-1.3.2+26.3.jar` | DIVERGENT | ran-clean / hollow | 26.8 / 525.5 | 5.7 / 17.8 |
+| `fabric/servux-fabric-26.3-0.12.3.jar` | DIVERGENT | refused / refused | 65.7 / 399.2 | 31.4 / 52.3 |
+| `fabric/shogi-fabric-26.3-26.3.0.3.jar` | MATCH | hollow / hollow | 37.0 / 523.7 | 12.3 / 30.4 |
+| `fabric/sodium-extra-fabric-0.9.6+mc26.3.jar` | HOTSPOT_WORSE | hollow / refused | 34.9 / 343.9 | 8.4 / 21.3 |
+| `fabric/sodium-fabric-0.9.3+mc26.3.jar` | DIVERGENT | refused / refused | 184.3 / 380.8 | 67.9 / 93.6 |
+| `fabric/swinginglanterns-fabric-26.3-2.1.1.jar` | DIVERGENT | refused / refused | 54.5 / 375.4 | 29.7 / 46.0 |
+| `fabric/takeitout-1.2.1-26.3.jar` | DIVERGENT | ran-clean / refused | 18.7 / 412.1 | 5.0 / 24.7 |
+| `neoforge/BadOptimizations-2.4.1-26.3-forge.jar` | MATCH | ran-clean / ran-clean | 8.9 / 289.9 | 1.5 / 9.4 |
+| `neoforge/BetterF3-20.0.0-NeoForge-26.3.jar` | MATCH | ran-clean / ran-clean | 18.4 / 368.7 | 7.1 / 16.9 |
+| `neoforge/Bookshelf-neoforge-MC26.3-26.3.0.4.jar` | DIVERGENT | partial / refused | 32.5 / 430.1 | 8.3 / 20.5 |
+| `neoforge/ImmediatelyFast-NeoForge-1.17.1+26.3.jar` | HOTSPOT_WORSE | ran-clean / ran-clean | 13.4 / 310.1 | 2.5 / 12.0 |
+| `neoforge/InventoryProfilesNext-neoforge-26.3-2.3.8.jar` | HOTSPOT_UNVERIFIED | hollow / ran-clean | 67.3 / 356.9 | 37.8 / 53.0 |
+| `neoforge/Jade-mc26.3-NeoForge-26.3.5.jar` | HOTSPOT_UNVERIFIED | partial / hollow | 52.1 / 421.1 | 28.3 / 52.4 |
+| `neoforge/NoChatReports-NEOFORGE-26.3-v2.21.0.jar` | HOTSPOT_WORSE | hollow / refused | 19.2 / 408.6 | 4.9 / 15.8 |
+| `neoforge/chat_heads-1.3.2-neoforge-26.3.jar` | MATCH | ran-clean / ran-clean | 11.9 / 277.9 | 2.7 / 10.9 |
+| `neoforge/collective-26.3.0-8.82.jar` | DIVERGENT | partial / partial | 150.8 / 624.2 | 39.3 / 60.7 |
+| `neoforge/e4mc-neoforge-6.2.3.jar` | DIVERGENT | hollow / refused | 143.0 / 454.6 | 20.7 / 38.8 |
+| `neoforge/entity_model_features-3.3.12-26.3-neoforge.jar` | MATCH | ran-clean / ran-clean | 30.4 / 288.0 | 14.9 / 27.0 |
+| `neoforge/fancymenu_neoforge_3.9.14_MC_26.3.jar` | DIVERGENT | ran-clean / hollow | 278.5 / 702.3 | 190.2 / 212.9 |
+| `neoforge/lithium-neoforge-0.26.3+mc26.3.jar` | HOTSPOT_UNVERIFIED | hollow / hollow | 122.1 / 339.1 | 24.5 / 40.4 |
+| `neoforge/lithostitched-2.0.6-neoforge-26.3.jar` | DIVERGENT | refused / refused | 54.7 / 347.2 | 25.9 / 40.6 |
+| `neoforge/moreculling-neoforge-26.3-1.9.1.jar` | DIVERGENT | partial / refused | 28.2 / 308.7 | 7.3 / 23.2 |
+| `neoforge/skinlayers3d-neoforge-1.11.4-mc26.3.jar` | MATCH | ran-clean / ran-clean | 134.0 / 368.6 | 62.3 / 78.6 |
+| `neoforge/sodium-extra-neoforge-0.9.5+mc26.3.jar` | HOTSPOT_UNVERIFIED | hollow / hollow | 33.5 / 333.0 | 8.5 / 19.4 |
+| `neoforge/sound-physics-remastered-neoforge-1.5.2+26.3.jar` | MATCH | ran-clean / ran-clean | 79.0 / 324.2 | 4.4 / 16.4 |
+| `neoforge/xaerominimap-neoforge-26.3-26.6.2.jar` | DIVERGENT | hollow / refused | 348.6 / 408.0 | 64.7 / 85.5 |
+| `neoforge/xaeroworldmap-neoforge-26.3-1.47.2.jar` | DIVERGENT | hollow / refused | 199.8 / 378.5 | 44.6 / 71.0 |
+| `oracle/BiomesOPlenty-neoforge-26.3-26.3.0.0.7.jar` | DIVERGENT | refused / refused | 180.6 / 593.7 | 142.5 / 176.3 |
+| `oracle/GlitchCore-neoforge-26.3-26.3.0.0.5.jar` | MATCH | refused / refused | 14.4 / 362.6 | 3.4 / 11.6 |
+| `oracle/NaturesCompass-26.3-3.3.1-neoforge.jar` | DIVERGENT | hollow / refused | 15.8 / 447.5 | 3.7 / 15.4 |
+| `oracle/TerraBlender-neoforge-26.3-26.3.0.0.9.jar` | DIVERGENT | refused / refused | 14.8 / 321.9 | 3.7 / 14.5 |
+| `oracle/balm-neoforge-26.3-26.3.0.3.jar` | DIVERGENT | refused / refused | 68.5 / 637.2 | 34.4 / 51.7 |
+| `oracle/curios-neoforge-17.0.0+26.3.jar` | DIVERGENT | hollow / refused | 33.7 / 404.6 | 12.1 / 25.9 |
+| `oracle/puzzleslib-v26.3.17-mc26.3.x+neoforge.jar` | DIVERGENT | refused / refused | 55.8 / 367.1 | 34.2 / 42.0 |
+| `oracle/shogi-neoforge-26.3-26.3.0.3.jar` | DIVERGENT | hollow / refused | 37.6 / 356.4 | 12.9 / 23.5 |
+| `oracle/visualworkbench-v26.3.0-mc26.3.x+neoforge.jar` | DIVERGENT | refused / refused | 8.6 / 312.6 | 1.7 / 11.1 |
+| `oracle/waystones-neoforge-26.3-26.3.0.2.jar` | HOTSPOT_WORSE | hollow / refused | 46.1 / 312.6 | 31.2 / 45.7 |
 
 </details>
 
@@ -166,14 +166,14 @@ Both runners receive the same jar, entrypoint kind and physical side. Fabric tri
 ## Output contract and grading
 
 ```sh
-decaf-hotspot run --facts-json --facts "$facts" --cp "$classpath" --kind "$kind" "$jar"
+decaf-hotspot run --facts-json --report-file facts.json --facts "$facts" --cp "$classpath" --kind "$kind" "$jar"
 horizon-native-java --parity-facts "$jar" "$kind"
 python3 tools/hotspot_parity.py --self-test
 ```
 
-The HotSpot driver's last stdout line is a JSON object. Contract version 2 supplies the verdict and reason, ordered registration rows (`registry`, `id`, declaration `type`), full host count histogram, raw bridge diagnostics, event histograms (`events` and `unsupported`), phase checkpoints, missing phases and process metrics. The interpreter adapter uses the opt-in census. Across 85 selected runs and discovery probes on the 70 jars, ordinary `--json` produced byte-identical stdout and stderr and the same exit status as the pre-parity CLI source.
+The HotSpot driver writes one JSON object to the report file before bounded JVM shutdown. Omitting the file sends that object to stdout, where guest code can also log. Contract version 2 supplies the verdict and reason, ordered registration rows (`registry`, `id`, declaration `type`), full host count histogram, raw bridge diagnostics, event histograms (`events` and `unsupported`), phase checkpoints, missing phases and process metrics. The interpreter adapter uses the opt-in census. Across 85 selected runs and discovery probes on the 70 jars, ordinary `--json` produced byte-identical stdout and stderr and the same exit status as the pre-parity CLI source.
 
-The normalized JSON records each failure in order, with stage, site, exception class and original detail. Java frames retain the original line or bytecode offset in the detail. For comparisons the adapter uses the common owner and method, entrypoint, exception, message and causes. Opaque errors retain their diagnostic text. A discovery refusal, a process crash and a deadline have distinct stop records. A warm worker identifies the active jar before loading it. After a fatal warm sample the harness records the error and starts a preconditioned worker for the remaining jars. An interrupted cold process has unknown output fields (`null`). Across repetitions the grader compares the full non-metric records, retaining every variant in an unstable row.
+The normalized JSON records each failure in order, with stage, site, exception class and original detail. Java frames retain the original line or bytecode offset in the detail. For comparisons the adapter uses the common owner and method, entrypoint, exception, message and causes. Opaque errors retain their diagnostic text. A discovery refusal, a process crash and a deadline have distinct stop records. A warm worker identifies the active jar before loading it. After a fatal warm sample the harness records the error and starts a preconditioned worker for the remaining jars. An interruption before publication leaves unknown output fields (`null`). A shutdown failure after publication preserves the observed output, the prior verdict and a structured shutdown stop. Across repetitions the grader compares the full non-metric records, retaining every variant in an unstable row.
 
 | Grade | Evidence |
 |---|---|
@@ -187,7 +187,7 @@ The normalized JSON records each failure in order, with stage, site, exception c
 
 Only unambiguous `owner#name(args)return` JVM method descriptors enter the paired histogram. Unqualified legacy keys such as `Language#loadDefault`, decorated subscriber messages, field diagnostics and generic `Bridge#refuse` observations stay in `unpaired_counts`. A disappearing count has no bearing on a concrete output difference.
 
-The interpreter takes snapshots after mixin bootstrap, entrypoint execution, FML subscriber injection and each NeoForge lifecycle stage with its deferred work. The HotSpot spike covers entrypoints and lists the omitted phases. To attribute a subscriber difference the grader requires identical registrations and events through the entrypoints, successful execution, an explicit missing phase, and a post-injection snapshot equal to the final census.
+The interpreter takes snapshots after mixin bootstrap, entrypoint execution, FML subscriber injection and each NeoForge lifecycle stage with its deferred work. The HotSpot spike takes its fact snapshot at the end of entrypoint execution and lists the omitted phases. H1’s out-of-context bridge refusals up to that snapshot contribute a non-pairing count. To attribute a subscriber difference the grader requires identical registrations and events through the entrypoints, successful execution, an explicit missing phase, and a post-injection snapshot equal to the final census.
 
 ### Fabric Collective reproduction
 

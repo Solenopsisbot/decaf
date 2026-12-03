@@ -14,7 +14,8 @@ pub(super) fn facts_json(
     start: Instant,
 ) -> Value {
     let counted = verdict::counted_calls(&state.host).clone();
-    let n = state.host.unknown_host_call_count() + state.refusals.len();
+    let outside = super::bridge::outside_context_refusals();
+    let n = state.host.unknown_host_call_count() + state.refusals.len() + outside;
     let label = verdict::verdict(ran, failures.len(), n);
     let reason = if !failures.is_empty() {
         Some(failures.join("\n"))
@@ -40,7 +41,7 @@ pub(super) fn facts_json(
     missing.push("content_defaults".into());
     json!({
         "schema_version": 2, "phases": phases,
-        "bridge_diagnostics": state.refusals,
+        "bridge_diagnostics": state.refusals, "outside_context_refusals": outside,
         "missing_phases": missing,
         "verdict": match label { "ran-hollow" => "hollow", "ran-partial" => "partial", other => other },
         "reason": reason,
