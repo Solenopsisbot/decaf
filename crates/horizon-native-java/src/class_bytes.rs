@@ -6,6 +6,7 @@
 //! bytecode is a range of that one backing instead of a second copy, and
 //! cloning a class or a method shares the backing instead of copying it.
 
+use crate::jar_bytes::JarBytes;
 use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -18,24 +19,26 @@ use std::sync::Arc;
 /// content, and prints exactly like the `Vec<u8>` it replaces.
 #[derive(Clone)]
 pub struct Bytecode {
-    backing: Arc<[u8]>,
+    backing: Arc<JarBytes>,
     start: usize,
     end: usize,
 }
 
 impl Bytecode {
-    /// `code` as a range of `backing`, sharing it, when `code` lies inside
-    /// `backing`'s allocation; otherwise an owned copy. Parsing always passes a
-    /// sub-slice of the backing, so the copy is only a safety net.
-    pub(crate) fn range_of(backing: &Arc<[u8]>, code: &[u8]) -> Self {
-        let base = backing.as_ptr() as usize;
-        let at = code.as_ptr() as usize;
-        match at.checked_sub(base) {
-            Some(start) if start + code.len() <= backing.len() => Self {
-                backing: Arc::clone(backing),
-                start,
-                end: start + code.len(),
-            },
+    /// `code`, a sub-slice of `base`, as the same range of `backing`, which
+    /// holds `base`'s bytes (possibly still deflated, see [`JarBytes`]).
+    /// Parsing always passes a sub-slice of the bytes it parses; anything
+    /// else is copied.
+    pub(crate) fn range_of(backing: &Arc<JarBytes>, base: &[u8], code: &[u8]) -> Self {
+        let at = (code.as_ptr() as usize).checked_sub(base.as_ptr() as usize);
+        match at {
+            Some(start) if start + code.len() <= base.len() && base.len() == backing.len() => {
+                Self {
+                    backing: Arc::clone(backing),
+                    start,
+                    end: start + code.len(),
+                }
+            }
             _ => Self::from(code),
         }
     }
@@ -56,7 +59,7 @@ impl Deref for Bytecode {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.backing[self.start..self.end]
+        &self.backing.bytes()[self.start..self.end]
     }
 }
 
@@ -70,7 +73,7 @@ impl From<Vec<u8>> for Bytecode {
     fn from(bytes: Vec<u8>) -> Self {
         let end = bytes.len();
         Self {
-            backing: Arc::from(bytes),
+            backing: Arc::new(JarBytes::plain(bytes)),
             start: 0,
             end,
         }
@@ -80,7 +83,7 @@ impl From<Vec<u8>> for Bytecode {
 impl From<&[u8]> for Bytecode {
     fn from(bytes: &[u8]) -> Self {
         Self {
-            backing: Arc::from(bytes),
+            backing: Arc::new(JarBytes::plain(bytes)),
             start: 0,
             end: bytes.len(),
         }
@@ -121,18 +124,20 @@ mod tests {
 
     #[test]
     fn a_parsed_range_shares_the_backing_and_reads_its_bytes() {
-        let backing: Arc<[u8]> = Arc::from(&[1u8, 2, 3, 4, 5][..]);
-        let code = Bytecode::range_of(&backing, &backing[1..4]);
+        let base = [1u8, 2, 3, 4, 5];
+        let backing = Arc::new(JarBytes::plain(&base[..]));
+        let code = Bytecode::range_of(&backing, &base, &base[1..4]);
         assert_eq!(code.as_slice(), &[2, 3, 4]);
         assert!(Arc::ptr_eq(&code.backing, &backing));
         assert_eq!(format!("{code:?}"), format!("{:?}", vec![2u8, 3, 4]));
     }
 
     #[test]
-    fn a_slice_outside_the_backing_is_copied() {
-        let backing: Arc<[u8]> = Arc::from(&[1u8, 2, 3][..]);
+    fn a_slice_outside_the_parsed_bytes_is_copied() {
+        let base = [1u8, 2, 3];
+        let backing = Arc::new(JarBytes::plain(&base[..]));
         let other = [9u8, 8];
-        let code = Bytecode::range_of(&backing, &other);
+        let code = Bytecode::range_of(&backing, &base, &other);
         assert_eq!(code.as_slice(), &[9, 8]);
         assert!(!Arc::ptr_eq(&code.backing, &backing));
         assert_eq!(code, Bytecode::from(vec![9, 8]));
