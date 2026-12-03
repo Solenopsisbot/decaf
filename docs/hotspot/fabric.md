@@ -107,7 +107,7 @@ With H3’s `57c40b4f3` Fabric surface, **40/40 ordered registration sequences m
 
 This run paired the unmodified H3 `facts.txt` and `shims.jar` from `decaf-hotspot-shims/57c40b4f3/fabric.tgz` with H3's facts reader, bridge adapter selection and field resolver in a scratch build of this loader. The library class path included 26.3's `com.mojang:logging:1.7.12`. The same release commands, jar hashes, stages and JVM flags apply. H3's class hierarchy and the real logging library let Architectury complete both entrypoints. In Sodium all four bundled Fabric lifecycle/renderer entrypoints run, and the root's remaining failure is the H2 `Optional` conversion.
 
-Jade reaches `GameRules.registerInteger`. Its `jade.classtweaker` makes that exact private method accessible. The shared H3 artifact reflects vanilla access flags. H3 accepts repeatable `--fabric-rules MOD.jar` at surface generation time. Building a pack-specific surface with those declarations was outside this shared-artifact run.
+Jade reaches `GameRules.registerInteger`. Its `jade.classtweaker` makes that exact private method accessible. The shared H3 artifact reflects vanilla access flags. H3 accepts repeatable `--fabric-rules MOD.jar` at surface generation time. A separate Jade run used its declared rule via `--fabric-rules Jade-mc26.3-Fabric-26.3.5.jar` and the resulting `decaf-hotspot-shims/977250daa-compatibility/jade-fabric.tgz`. All three launches matched the interpreter’s `ran-hollow` verdict, zero registrations and eight unknown calls with identical names, descriptors and multiplicities. Every entrypoint completed. Pack integration needs to pass each selected mod’s rule declarations to H3 when building the surface.
 
 ## Reproduction
 
@@ -150,3 +150,9 @@ The Runes integration test checks all 17 triples and the three entrypoints. Its 
 - Under `crates/decaf-hotspot`, `src/main.rs` dispatches Fabric requests, `src/loader/mod.rs` declares the loader module and `java/decaf/rt/Driver.java` shares the active class loader and failure formatter with NeoForge. `java/decaf/rt/ModClassLoader.java` supplies the common transformer base.
 - The separate spike-shim commit touches `java/decaf/rt/ShimGen.java`, `java/decaf/rt/ModClassLoader.java` and `java/decaf/rt/MutableContainerShim.java`. H3’s full generator has its own constructor and field projections. `scripts/build.sh` compiles the Java subpackages and `scripts/fetch_inputs.sh` reads the library bundle at its current storage key.
 - `crates/horizon-native-java/src/dependencies.rs` exposes Fabric-only dependency nodes, `nested_jars.rs` returns the selected archives with their bytes, and `mixin_class_loading.rs` exposes preflight load decisions. The generated copies are `mod/src/runtime/dependencies.rs`, `mod/src/runtime/nested_jars.rs` and `mod/src/runtime/mixin_class_loading.rs`. Vendoring also brings `mod/src/runtime/mod.rs` up to date with the base branch's existing static-site invocation hook.
+
+## Validation
+
+All five HotSpot tests passed in agentbox with the real Runes fixture enabled, using both the focused and corpus facts. The interpreter library passed 764 tests with six ignored. Its CLI passed 11 tests. All 424 integration binaries completed under `--no-fail-fast` with 1,400 passed, zero failed and 12 ignored. Existing interpreter test expectations were unchanged.
+
+Workspace and HotSpot formatting, mod formatting, vendor regeneration and consistency, workspace Clippy and the fast native/JVM build passed. The real-mod Python checks ran 27 tests with one skipped because the optional NeoForge server was absent. HotSpot Clippy reported three inherited diagnostics in `src/bridge.rs`, two receiver naming warnings and one collapsible conditional. The files changed by H5a had zero diagnostics.
