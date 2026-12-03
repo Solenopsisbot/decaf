@@ -469,6 +469,28 @@ fn is_unknown_value(value: &Value) -> bool {
     matches!(value, Value::Host(handle) if handle.kind() == HostKind::UnknownValue)
 }
 
+/// `refuse_unknown_value(&value)?` for `Runtime::invoke_frame`'s instruction arms: the same
+/// refusal, as a `bool` test whose `Err` is built out of line straight into the frame's
+/// return slot. Every `?` leaves its own `Result`/residual temporaries in the instruction
+/// loop's frame, which each nested jar frame reserves in full (a debug build keeps every
+/// arm's temporaries apart): #705's dozen operand refusals written with `?` grew that frame
+/// by ~4.5 KiB.
+macro_rules! refuse_unknown_operand {
+    ($value:expr) => {
+        if is_unknown_value(&$value) {
+            return unknown_operand_refusal(&$value);
+        }
+    };
+}
+
+/// `invoke_frame`'s answer for an operand `is_unknown_value` holds for: the error
+/// `refuse_unknown_value` gives (`unknown_value_call` reads every such value).
+#[inline(never)]
+#[cold]
+fn unknown_operand_refusal(value: &Value) -> Result<Value, NativeError> {
+    Err(refuse_unknown_value(value).expect_err("an unknown value is refused"))
+}
+
 #[inline(never)]
 #[cold]
 fn unknown_value(r: &MethodRef) -> Value {
@@ -2079,11 +2101,45 @@ struct PendingJarInvoke {
     unknown_before: usize,
 }
 
+/// A call to a callback (a lambda, method reference or composite of them) behind a
+/// `java.util.function` interface or a library's own functional interface, decided by
+/// `invoke_method_instruction` and run by `invoke_pending_callback` once that large
+/// dispatcher has returned.
+///
+/// The callback runs a jar body, so before this was deferred every callback hop kept the
+/// dispatcher's whole frame (~170 KiB in a debug build) live beneath the nested jar frame:
+/// `fixture_callbacks_review`'s `andThen`/`compose` chains then overflowed the 2 MiB test
+/// thread. It carries everything the dispatcher's post-call steps
+/// (`finish_invoke_dispatch`) need, so the answer goes through the same steps it did inline.
+struct PendingCallbackInvoke {
+    /// The resolved interface method: boxes the callback's answer and is the host's call
+    /// when the runtime cannot run the callback.
+    method: MethodRef,
+    /// The symbolic call site, for the post-call taint and answer steps.
+    call_site: MethodRef,
+    receiver: Value,
+    args: Vec<Value>,
+    taint_receiver: Option<Value>,
+    unknown_before: usize,
+    jar_body: bool,
+    mod_token: Option<mod_count::ModToken>,
+    sync_sub_list_tag: u8,
+}
+
+/// A call `invoke_method_instruction` decided on but left to its caller, so the nested
+/// jar frame it starts does not sit on top of the dispatcher's frame.
+enum PendingInvoke {
+    Jar(PendingJarInvoke),
+    // Boxed: `InvokeFrameStep` is returned through every `invoke*` instruction, and an
+    // unboxed callback would widen each of those `Result` temporaries.
+    Callback(Box<PendingCallbackInvoke>),
+}
+
 /// The result of an outlined bytecode operation.
 enum InvokeFrameStep {
     Continue,
     Next,
-    InvokeJar(PendingJarInvoke),
+    Invoke(PendingInvoke),
 }
 
 /// Bounded anchor table for one woven method.
@@ -39982,32 +40038,6 @@ impl<H: Host> Runtime<'_, H> {
         Some(Value::Void)
     }
 
-    /// Run a jar body after the large dispatch helper has returned. Keeping
-    /// the recursive call in this small helper prevents that dispatcher's
-    /// temporary slots from being retained by every nested jar frame.
-    #[inline(never)]
-    fn invoke_pending_jar(&mut self, pending: PendingJarInvoke) -> Result<Value, NativeError> {
-        let PendingJarInvoke {
-            method,
-            call_site,
-            receiver,
-            args,
-            taint_receiver,
-            unknown_before,
-        } = pending;
-        let value = self.invoke(
-            &method.owner,
-            &method.name,
-            &method.descriptor,
-            receiver,
-            &args,
-        )?;
-        if self.host.counted_unknown_calls() > unknown_before {
-            self.post_dispatch_counted_taint(&call_site, true, taint_receiver.as_ref(), &args);
-        }
-        Ok(self.materialize_host_value(value))
-    }
-
     /// Execute an `invoke*` bytecode instruction out of line. The call dispatch
     /// contains many independent value temporaries, and keeping them in the
     /// instruction loop makes every recursive jar frame reserve their slots.
@@ -40464,7 +40494,7 @@ impl<H: Host> Runtime<'_, H> {
                 // (`jvm_dispatch.rs`).
                 jvm_dispatch::Dispatched::Body(owner) => {
                     return Ok((
-                        InvokeFrameStep::InvokeJar(PendingJarInvoke {
+                        InvokeFrameStep::Invoke(PendingInvoke::Jar(PendingJarInvoke {
                             call_site: r.as_ref().clone(),
                             method: MethodRef {
                                 owner,
@@ -40475,7 +40505,7 @@ impl<H: Host> Runtime<'_, H> {
                             args,
                             taint_receiver,
                             unknown_before,
-                        }),
+                        })),
                         pc,
                         frame_modified_identity,
                     ));
@@ -41199,14 +41229,14 @@ impl<H: Host> Runtime<'_, H> {
                     value
                 } else if jar_owned {
                     return Ok((
-                        InvokeFrameStep::InvokeJar(PendingJarInvoke {
+                        InvokeFrameStep::Invoke(PendingInvoke::Jar(PendingJarInvoke {
                             call_site: r.as_ref().clone(),
                             method: resolved.into_owned(),
                             receiver,
                             args,
                             taint_receiver,
                             unknown_before,
-                        }),
+                        })),
                         pc,
                         frame_modified_identity,
                     ));
@@ -41241,7 +41271,7 @@ impl<H: Host> Runtime<'_, H> {
                             | "java/util/function/Supplier"
                     ) || is_jdk_functional_method(&resolved)
                     {
-                        if let Some(receiver) = receiver.as_ref() {
+                        if let Some(receiver_value) = receiver.as_ref() {
                             // A default combinator (`Consumer.andThen`,
                             // `Function.compose`, `Predicate.and`) closes
                             // over both callbacks. Running the receiver
@@ -41250,32 +41280,31 @@ impl<H: Host> Runtime<'_, H> {
                             // callback's void, which loses the value the
                             // combinator returns.
                             if let Some(value) =
-                                functional_composition_marker(&resolved, receiver, &args)
+                                functional_composition_marker(&resolved, receiver_value, &args)
                             {
                                 invoke_or_catch!(at, value)
-                            } else if let Some(value) =
-                                invoke_or_catch!(at, self.invoke_callback(receiver, &args))
-                            {
-                                // A method reference whose target returns a
-                                // primitive (`list::add` as a `Function`) is
-                                // boxed by the lambda's own synthetic method in
-                                // Java, which the callback path bypasses.
-                                invoke_or_catch!(
-                                    at,
-                                    box_callback_result(
-                                        self,
-                                        receiver,
-                                        value,
-                                        &resolved.descriptor
-                                    )
-                                )
                             } else {
-                                invoke_or_catch!(
-                                    at,
-                                    self.invoke_host_or_client_reload_instance(
-                                        &resolved, receiver, &args
-                                    )
-                                )
+                                // The callback (or, when the runtime cannot
+                                // run it, the host's call) runs after this
+                                // dispatcher returns: `invoke_pending_callback`.
+                                return Ok((
+                                    InvokeFrameStep::Invoke(PendingInvoke::Callback(Box::new(
+                                        PendingCallbackInvoke {
+                                            method: resolved.into_owned(),
+                                            call_site: r.as_ref().clone(),
+                                            receiver: receiver
+                                                .expect("functional receiver checked above"),
+                                            args,
+                                            taint_receiver,
+                                            unknown_before,
+                                            jar_body,
+                                            mod_token,
+                                            sync_sub_list_tag,
+                                        },
+                                    ))),
+                                    pc,
+                                    frame_modified_identity,
+                                ));
                             }
                         } else {
                             invoke_or_catch!(at, {
@@ -41288,39 +41317,41 @@ impl<H: Host> Runtime<'_, H> {
                                 self.invoke_host_static(&resolved, &args)
                             })
                         }
-                    } else if let Some(receiver) = receiver.as_ref() {
+                    } else if let Some(receiver_value) = receiver.as_ref() {
                         // A library's own functional interface (log4j's
                         // `TriConsumer`, a mod API's callback type)
                         // called on a lambda of this jar: its one
                         // abstract method is the lambda's body.
-                        if self.foreign_functional_call(&resolved, receiver, &args) {
+                        if self.foreign_functional_call(&resolved, receiver_value, &args) {
                             // A lambda the runtime cannot run is the
                             // host's call to answer (and count), not a
-                            // silent default.
-                            match invoke_or_catch!(at, self.invoke_callback(receiver, &args)) {
-                                // Boxed or unboxed to the interface
-                                // method's return (`lambda_boxing.rs`).
-                                Some(value) => invoke_or_catch!(
-                                    at,
-                                    box_callback_result(
-                                        self,
-                                        receiver,
-                                        value,
-                                        &resolved.descriptor
-                                    )
-                                ),
-                                None => invoke_or_catch!(
-                                    at,
-                                    self.invoke_host_or_client_reload_instance(
-                                        &resolved, receiver, &args
-                                    )
-                                ),
-                            }
+                            // silent default. Both run after this
+                            // dispatcher returns: `invoke_pending_callback`.
+                            return Ok((
+                                InvokeFrameStep::Invoke(PendingInvoke::Callback(Box::new(
+                                    PendingCallbackInvoke {
+                                        method: resolved.into_owned(),
+                                        call_site: r.as_ref().clone(),
+                                        receiver: receiver
+                                            .expect("functional receiver checked above"),
+                                        args,
+                                        taint_receiver,
+                                        unknown_before,
+                                        jar_body,
+                                        mod_token,
+                                        sync_sub_list_tag,
+                                    },
+                                ))),
+                                pc,
+                                frame_modified_identity,
+                            ));
                         } else {
                             invoke_or_catch!(
                                 at,
                                 self.invoke_host_or_client_reload_instance(
-                                    &resolved, receiver, &args
+                                    &resolved,
+                                    receiver_value,
+                                    &args
                                 )
                             )
                         }
@@ -41346,14 +41377,51 @@ impl<H: Host> Runtime<'_, H> {
                 )));
             }
         };
+        let value = invoke_or_catch!(
+            at,
+            self.finish_invoke_dispatch(
+                &r,
+                jar_body,
+                taint_receiver.as_ref(),
+                &args,
+                unknown_before,
+                mod_token,
+                sync_sub_list_tag,
+                value,
+            )
+        );
+        if value != Value::Void {
+            stack.push(value);
+        }
+        Ok((InvokeFrameStep::Next, pc, frame_modified_identity))
+    }
+
+    /// The steps every answer `invoke_method_instruction` dispatched goes through before it
+    /// reaches the operand stack: counted taint, the counted-answer mark, Optional answers,
+    /// the `modCount` check and synchronized sub-list tags. Shared with
+    /// `invoke_pending_callback`, whose callback answer takes the same steps after the
+    /// dispatcher returned. An `Err` is a throw the caller delivers at the call instruction.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_invoke_dispatch(
+        &mut self,
+        r: &MethodRef,
+        jar_body: bool,
+        taint_receiver: Option<&Value>,
+        args: &[Value],
+        unknown_before: usize,
+        mod_token: Option<mod_count::ModToken>,
+        sync_sub_list_tag: u8,
+        value: Value,
+    ) -> Result<Value, NativeError> {
         // A counted call taints only when its known callee may mutate a multimap
         // operand.  Read-only JDK operations retain exact later multimap reads.
         // Nested reach through arrays, collections, fields, or lambda captures is a
         // known gap tracked separately for every host collection.
         if self.host.counted_unknown_calls() > unknown_before {
-            self.post_dispatch_counted_taint(&r, jar_body, taint_receiver.as_ref(), &args);
+            self.post_dispatch_counted_taint(r, jar_body, taint_receiver, args);
         }
-        let value = self.mark_counted_dispatch_result(&r, jar_body, unknown_before, value);
+        let value = self.mark_counted_dispatch_result(r, jar_body, unknown_before, value);
         let value = self.materialize_host_value(value);
         // No JDK or library API answers a `null` Optional: a host
         // answer of null for one is its empty value.
@@ -41373,15 +41441,84 @@ impl<H: Host> Runtime<'_, H> {
             _ => value,
         };
         if let Some(token) = mod_token.filter(|token| token.answer.is_none() && !jar_body) {
-            invoke_or_catch!(at, self.mod_count_after(token, &value));
+            self.mod_count_after(token, &value)?;
         }
         if sync_sub_list_tag != 0 && !jar_body {
             self.tag_synchronized_sub_list(&value, sync_sub_list_tag);
         }
-        if value != Value::Void {
-            stack.push(value);
+        Ok(value)
+    }
+
+    /// Run a pending call after `invoke_method_instruction` has returned, so the nested jar
+    /// frame it may start does not sit on top of the dispatcher's frame.
+    ///
+    /// A jar body runs here directly (not through a helper of its own), so a plain jar call
+    /// nests only this small frame between two `invoke_frame`s.
+    #[inline(never)]
+    fn invoke_pending(&mut self, pending: PendingInvoke) -> Result<Value, NativeError> {
+        let PendingJarInvoke {
+            method,
+            call_site,
+            receiver,
+            args,
+            taint_receiver,
+            unknown_before,
+        } = match pending {
+            PendingInvoke::Jar(pending) => pending,
+            PendingInvoke::Callback(pending) => return self.invoke_pending_callback(*pending),
+        };
+        let value = self.invoke(
+            &method.owner,
+            &method.name,
+            &method.descriptor,
+            receiver,
+            &args,
+        )?;
+        if self.host.counted_unknown_calls() > unknown_before {
+            self.post_dispatch_counted_taint(&call_site, true, taint_receiver.as_ref(), &args);
         }
-        Ok((InvokeFrameStep::Next, pc, frame_modified_identity))
+        Ok(self.materialize_host_value(value))
+    }
+
+    /// Run a callback `invoke_method_instruction` dispatched to (`PendingCallbackInvoke`),
+    /// then take its answer through the dispatcher's post-call steps. An `Err` is a throw
+    /// the caller delivers at the call instruction, as the dispatcher did for each step.
+    #[inline(never)]
+    fn invoke_pending_callback(
+        &mut self,
+        pending: PendingCallbackInvoke,
+    ) -> Result<Value, NativeError> {
+        let PendingCallbackInvoke {
+            method,
+            call_site,
+            receiver,
+            args,
+            taint_receiver,
+            unknown_before,
+            jar_body,
+            mod_token,
+            sync_sub_list_tag,
+        } = pending;
+        let value = match self.invoke_callback(&receiver, &args)? {
+            // A method reference whose target returns a primitive (`list::add` as a
+            // `Function`) is boxed by the lambda's own synthetic method in Java, which the
+            // callback path bypasses; a library interface's answer is boxed or unboxed to
+            // the interface method's return the same way (`lambda_boxing.rs`).
+            Some(value) => box_callback_result(self, &receiver, value, &method.descriptor)?,
+            // A lambda the runtime cannot run is the host's call to answer (and count),
+            // not a silent default.
+            None => self.invoke_host_or_client_reload_instance(&method, &receiver, &args)?,
+        };
+        self.finish_invoke_dispatch(
+            &call_site,
+            jar_body,
+            taint_receiver.as_ref(),
+            &args,
+            unknown_before,
+            mod_token,
+            sync_sub_list_tag,
+            value,
+        )
     }
 
     fn invoke_frame(
@@ -42346,8 +42483,8 @@ impl<H: Host> Runtime<'_, H> {
                 0xa5 | 0xa6 => {
                     let rhs = pop(&mut stack, class, method, at)?;
                     let lhs = pop(&mut stack, class, method, at)?;
-                    refuse_unknown_value(&lhs)?;
-                    refuse_unknown_value(&rhs)?;
+                    refuse_unknown_operand!(lhs);
+                    refuse_unknown_operand!(rhs);
                     // A String from a constructor Decaf counted (an unmodelled
                     // charset, ...) counts on every later use, `==` included
                     // (#423): record the comparison before answering it.
@@ -42423,7 +42560,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 0xc6 | 0xc7 => {
                     let value = pop(&mut stack, class, method, at)?;
-                    refuse_unknown_value(&value)?;
+                    refuse_unknown_operand!(value);
                     let is_null = matches!(&value, Value::Ref(None));
                     let take = if op == 0xc6 { is_null } else { !is_null };
                     let offset = read_i16(code, &mut pc)?;
@@ -42497,7 +42634,7 @@ impl<H: Host> Runtime<'_, H> {
                 0xbe => {
                     self.pull_array_views();
                     let array = pop(&mut stack, class, method, at)?;
-                    refuse_unknown_value(&array)?;
+                    refuse_unknown_operand!(array);
                     let data = self.array_data(&array).map_err(|error| {
                         array_operand_error(error, "arraylength", class, method, at)
                     })?;
@@ -42509,7 +42646,7 @@ impl<H: Host> Runtime<'_, H> {
                     self.pull_array_views();
                     let index = pop_int(&mut stack, class, method, at)?;
                     let array = pop(&mut stack, class, method, at)?;
-                    refuse_unknown_value(&array)?;
+                    refuse_unknown_operand!(array);
                     let data = self
                         .array_data(&array)
                         .map_err(|error| array_operand_error(error, "xaload", class, method, at))?;
@@ -42535,7 +42672,7 @@ impl<H: Host> Runtime<'_, H> {
                     let value = pop(&mut stack, class, method, at)?;
                     let index = pop_int(&mut stack, class, method, at)?;
                     let array = pop(&mut stack, class, method, at)?;
-                    refuse_unknown_value(&array)?;
+                    refuse_unknown_operand!(array);
                     let marker = expect_array_key(&array).map_err(|error| {
                         array_operand_error(error, "xastore", class, method, at)
                     })?;
@@ -42638,14 +42775,14 @@ impl<H: Host> Runtime<'_, H> {
                         .last()
                         .cloned()
                         .ok_or_else(|| underflow(class, method, at))?;
-                    refuse_unknown_value(&value)?;
+                    refuse_unknown_operand!(value);
                     invoke_or_catch!(at, self.checkcast(&value, &target));
                 }
                 0xc1 => {
                     let index = read_u16(code, &mut pc)?;
                     let wanted = class_name(&file.pool, index)?;
                     let value = pop(&mut stack, class, method, at)?;
-                    refuse_unknown_value(&value)?;
+                    refuse_unknown_operand!(value);
                     // A callback is an instance of its interfaces and their
                     // supertypes only (`callback_marker.rs`); one the run
                     // cannot decide is counted, never answered from the
@@ -42740,7 +42877,7 @@ impl<H: Host> Runtime<'_, H> {
                     // and monitorexit consume their receiver without adding
                     // JVM monitor state. Both still need an object.
                     let monitor = pop(&mut stack, class, method, at)?;
-                    refuse_unknown_value(&monitor)?;
+                    refuse_unknown_operand!(monitor);
                     if monitor == Value::Ref(None) {
                         invoke_or_catch!(at, Err(null_checks::enter_monitor_on_null()))
                     }
@@ -42780,7 +42917,7 @@ impl<H: Host> Runtime<'_, H> {
                         })
                     };
                     let receiver = pop(&mut stack, class, method, at)?;
-                    refuse_unknown_value(&receiver)?;
+                    refuse_unknown_operand!(receiver);
                     let outcome =
                         self.dispatch_field_anchor(&r, false, None, class, method, desc, at)?;
                     if outcome != AnchorOutcome::Normal && r.descriptor.starts_with(['L', '[']) {
@@ -42814,7 +42951,7 @@ impl<H: Host> Runtime<'_, H> {
                     };
                     let value = pop(&mut stack, class, method, at)?;
                     let receiver = pop(&mut stack, class, method, at)?;
-                    refuse_unknown_value(&receiver)?;
+                    refuse_unknown_operand!(receiver);
                     let outcome = self.dispatch_field_anchor(
                         &r,
                         true,
@@ -42850,8 +42987,8 @@ impl<H: Host> Runtime<'_, H> {
                     match step {
                         InvokeFrameStep::Continue => continue,
                         InvokeFrameStep::Next => {}
-                        InvokeFrameStep::InvokeJar(pending) => {
-                            let value = invoke_or_catch!(at, self.invoke_pending_jar(pending));
+                        InvokeFrameStep::Invoke(pending) => {
+                            let value = invoke_or_catch!(at, self.invoke_pending(pending));
                             if value != Value::Void {
                                 stack.push(value);
                             }
@@ -42973,7 +43110,7 @@ impl<H: Host> Runtime<'_, H> {
                     // its message and cause in the host and returns normally;
                     // only an uncaught throw fails.
                     let thrown = pop(&mut stack, class, method, at)?;
-                    refuse_unknown_value(&thrown)?;
+                    refuse_unknown_operand!(thrown);
                     if thrown == Value::Ref(None) {
                         invoke_or_catch!(at, Err(null_checks::throw_null()))
                     }
