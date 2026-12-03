@@ -6,9 +6,18 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Handles {
-    slots: Vec<Option<(i64, Value)>>,
+    slots: Vec<Option<Slot>>,
     hosts: HashMap<Identity, i64>,
     text: HashMap<String, i64>,
+}
+
+struct Slot {
+    live: i64,
+    value: Value,
+    /// Rust minted this value for a Java object that nothing else holds: a mod
+    /// object, a lambda, an array. A host value adopted onto a Java wrapper is
+    /// not one, since the value itself can make a new wrapper.
+    java_origin: bool,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -36,8 +45,16 @@ impl From<&HostRef> for Identity {
 
 impl Handles {
     pub(super) fn get(&self, id: i64) -> Option<&Value> {
-        let (live, value) = self.slots.get(id as u32 as usize)?.as_ref()?;
-        (*live == id).then_some(value)
+        let slot = self.slots.get(id as u32 as usize)?.as_ref()?;
+        (slot.live == id).then_some(&slot.value)
+    }
+
+    /// Whether the value behind `id` was minted for a Java object.
+    pub(super) fn java_origin(&self, id: i64) -> bool {
+        self.slots
+            .get(id as u32 as usize)
+            .and_then(|slot| slot.as_ref())
+            .is_some_and(|slot| slot.live == id && slot.java_origin)
     }
 
     pub(super) fn id(&self, value: &Value) -> Option<i64> {
@@ -48,12 +65,12 @@ impl Handles {
         }
     }
 
-    pub(super) fn insert(&mut self, id: i64, value: Value) -> Option<Value> {
+    pub(super) fn insert(&mut self, id: i64, value: Value, java_origin: bool) -> Option<Value> {
         let slot = id as u32 as usize;
         if slot >= self.slots.len() {
             self.slots.resize_with(slot + 1, || None);
         }
-        let retired = self.slots[slot].as_ref().map(|(id, _)| *id);
+        let retired = self.slots[slot].as_ref().map(|old| old.live);
         let previous = retired.and_then(|id| self.remove(id));
         match &value {
             Value::Host(handle) => {
@@ -64,16 +81,20 @@ impl Handles {
             }
             _ => {}
         }
-        self.slots[slot] = Some((id, value));
+        self.slots[slot] = Some(Slot {
+            live: id,
+            value,
+            java_origin,
+        });
         previous
     }
 
     pub(super) fn remove(&mut self, id: i64) -> Option<Value> {
         let slot = self.slots.get_mut(id as u32 as usize)?;
-        if !matches!(slot, Some((live, _)) if *live == id) {
+        if !matches!(slot, Some(old) if old.live == id) {
             return None;
         }
-        let (_, value) = slot.take()?;
+        let Slot { value, .. } = slot.take()?;
         match &value {
             Value::Host(handle) => {
                 let identity = Identity::from(handle);

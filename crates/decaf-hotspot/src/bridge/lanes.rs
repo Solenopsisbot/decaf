@@ -2,7 +2,8 @@
 //! descriptor. No descriptor parsing, JNI object reads or heap argument
 //! buffers are needed for a warm primitive/handle call.
 
-use super::{Backend, Fail, Handles, State, native_call, null_receiver, object_for_id};
+use super::{Backend, Fail, State, native_call, null_receiver, object_for_id};
+use crate::bridge::routes::Keeps;
 use crate::bridge::routes::{Route, RouteKind};
 use horizon_native_java::Value;
 use jni::objects::JClass;
@@ -11,13 +12,13 @@ use jni::{JNIEnv, NativeMethod};
 use std::ffi::c_void;
 use std::sync::Arc;
 
-fn handle(state: &Handles, id: jlong) -> Result<&Value, Fail> {
+fn handle(state: &super::handles::Handles, id: jlong) -> Result<&Value, Fail> {
     state
         .get(id)
         .ok_or_else(|| Fail::Refuse(format!("stale or unlinked handle {id}")))
 }
 
-fn value(handles: &Handles, ty: u8, bits: jlong) -> Result<Value, Fail> {
+fn value(handles: &super::handles::Handles, ty: u8, bits: jlong) -> Result<Value, Fail> {
     Ok(match ty {
         b'Z' if matches!(bits, 0 | 1) => Value::Int(bits as i32),
         b'B' | b'C' | b'S' | b'I' => Value::Int(bits as i32),
@@ -47,10 +48,11 @@ fn bits(ty: u8, result: Value) -> Result<jlong, Fail> {
 
 fn dispatch<const N: usize>(
     backend: &mut Backend,
-    handles: &Handles,
+    handles: &super::handles::Handles,
     route: &Route,
     recv: jlong,
     args: [jlong; N],
+    arrays: &[(usize, String, Vec<Value>)],
 ) -> Result<Value, Fail> {
     let receiver = match (route.kind, recv) {
         (RouteKind::Static | RouteKind::StaticField, 0) => None,
@@ -68,41 +70,77 @@ fn dispatch<const N: usize>(
     }
     if N == 1 && matches!(codes[0], b'L' | b'[') && args[0] != 0 {
         let arg = handle(handles, args[0])?;
-        return backend.dispatch(route, receiver, std::slice::from_ref(arg));
+        return backend.dispatch(route, receiver, std::slice::from_ref(arg), arrays);
     }
     let mut values: [Value; N] = std::array::from_fn(|_| Value::Void);
     for ((out, &ty), arg) in values.iter_mut().zip(codes).zip(args) {
         *out = value(handles, ty, arg)?;
     }
-    backend.dispatch(route, receiver, &values)
+    backend.dispatch(route, receiver, &values, arrays)
 }
 
+/// Answer one scalar lane call. With a JNI environment, a route whose model keeps
+/// an argument pins it afterwards; the FFM benchmark adapters pass none and measure
+/// int and boolean routes, which keep nothing.
 pub(super) fn invoke<const N: usize>(
     state: &mut State,
+    mut env: Option<&mut JNIEnv>,
     id: jint,
     recv: jlong,
     args: [jlong; N],
 ) -> Result<jlong, Fail> {
-    let route = state
-        .routes
-        .get(id)
-        .ok_or_else(|| Fail::Refuse(format!("invalid route {id}")))?;
-    if route.reference_result() {
-        return Err(Fail::Refuse(
-            "reference route through scalar result entry point".into(),
-        ));
+    // The tables are read while the backend answers; nothing is cloned on this path.
+    let (answer, result_code, keeps) = {
+        let State {
+            routes,
+            backend,
+            handles,
+            ..
+        } = &mut *state;
+        let route = routes
+            .get(id)
+            .ok_or_else(|| Fail::Refuse(format!("invalid route {id}")))?;
+        if route.reference_result() {
+            return Err(Fail::Refuse(
+                "reference route through scalar result entry point".into(),
+            ));
+        }
+        if route.has_array_param {
+            // A Java array argument needs the whole state to be read.
+            let route = Arc::clone(route);
+            let arrays = match env.as_deref_mut() {
+                Some(env) => state.lane_arrays(env, &route, args)?,
+                None => Vec::new(),
+            };
+            let answer = dispatch(
+                &mut state.backend,
+                &state.handles,
+                &route,
+                recv,
+                args,
+                &arrays,
+            )?;
+            (answer, route.result_code, route.keeps)
+        } else {
+            let answer = dispatch(backend, handles, route, recv, args, &[])?;
+            (answer, route.result_code, route.keeps)
+        }
+    };
+    if let Some(env) = env
+        && keeps != Keeps::None
+        && let Some(route) = state.routes.get(id)
+    {
+        let route = Arc::clone(route);
+        state.keep_model_arguments(env, &route, &args)?;
     }
-    bits(
-        route.result_code,
-        dispatch(&mut state.backend, &state.handles, route, recv, args)?,
-    )
+    bits(result_code, answer)
 }
 
 macro_rules! lane {
     ($scalar:ident, $object:ident; $($arg:ident),*) => {
         extern "system" fn $scalar(mut env: JNIEnv, _class: JClass, id: jint, recv: jlong, $($arg: jlong),*) -> jlong {
-            native_call(&mut env, 0, |s| s.member_text(id), |s, _| {
-                invoke(s, id, recv, [$($arg),*])
+            native_call(&mut env, 0, |s| s.member_text(id), |s, env| {
+                invoke(s, Some(env), id, recv, [$($arg),*])
             })
         }
 
@@ -127,7 +165,10 @@ macro_rules! lane {
                     }
                     s.shape_union(env, &route, &first, array)?
                 } else {
-                    dispatch(&mut s.backend, &s.handles, &route, recv, args)?
+                    let arrays = s.lane_arrays(env, &route, args)?;
+                    let answer = dispatch(&mut s.backend, &s.handles, &route, recv, args, &arrays)?;
+                    s.keep_model_arguments(env, &route, &args)?;
+                    answer
                 };
                 s.encode_value(env, answer, &route.result).map(jni::objects::JObject::into_raw)
             })

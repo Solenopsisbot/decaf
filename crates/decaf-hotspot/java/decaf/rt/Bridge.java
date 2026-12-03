@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -68,6 +69,12 @@ public final class Bridge {
 
     /** Bind the same member kind and descriptor under a mod instruction's symbolic owner. */
     public static native int alias(int declaration, String owner);
+
+    /**
+     * The route of a shim's declared method, by its declaring class, name and
+     * descriptor. An inherited call's site resolves its alias from it once, when linked.
+     */
+    public static native int declaredRoute(String declaringClass, String name, String descriptor);
 
     public static native Refused refuseConstructor(int member, String externalSuperclass);
 
@@ -249,8 +256,15 @@ public final class Bridge {
         }
     }
 
-    /** Rust is installing the value and owns the bridge lock until it is bound. */
-    static long adopt(Object object) {
+    /**
+     * Install the Java side of a handle whose Decaf value Rust is binding right now. The
+     * identity entry is created linked, so nothing calls a native for it.
+     *
+     * <p>Public for loaders that run inside a Rust-initiated JNI call, such as a
+     * lifecycle helper. The caller must be that call: Rust owns the bridge until its native
+     * returns, and the returned ID is not usable until Rust has bound the value to it.
+     */
+    public static long adopt(Object object) {
         Entry e = entry(object);
         e.linked = true;
         return e.handle.id;
@@ -274,6 +288,25 @@ public final class Bridge {
     /** Get metadata while the JNI caller still holds the original object. */
     static H metadata(Object object) {
         return entry(object).handle;
+    }
+
+    /** The box classes, in the order a native decodes them. */
+    private static final Map<Class<?>, Integer> BOXES = Map.of(
+            Integer.class, 1, Long.class, 2, Double.class, 3, Float.class, 4,
+            Boolean.class, 5, Short.class, 6, Byte.class, 7, Character.class, 8);
+    /** {@link #describe} asks for a value to be minted. */
+    static final int MINT = -16;
+
+    /**
+     * For a native that decodes an object, in one call: a linked handle's ID,
+     * {@code -1} to {@code -8} for a box of the class at that position in
+     * {@link #BOXES}, or {@link #MINT} when the object still needs a value.
+     */
+    static long describe(Object object) {
+        Integer box = BOXES.get(object.getClass());
+        if (box != null) return -box;
+        Entry e = entry(object);
+        return e.linked ? e.handle.id : MINT;
     }
 
     // ---- answers back to primitives ----------------------------------------------------------

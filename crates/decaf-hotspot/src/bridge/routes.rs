@@ -28,8 +28,69 @@ pub(super) struct Route {
     pub(super) shape_union: bool,
     pub(super) config_model: bool,
     pub(super) neoforge_listener: bool,
+    /// The argument a model keeps past the call. The bridge pins that
+    /// argument's Java object until the model gives it up.
+    pub(super) keeps: Keeps,
+    /// Whether any parameter is an array: only then does a call look for a Java
+    /// array to import.
+    pub(super) has_array_param: bool,
     interface_member: Option<(HostKind, MethodRef)>,
     registration_returns_value: bool,
+}
+
+/// What a route's model keeps of its arguments: listeners, consumers, deferred
+/// work, attachment serializers and IMC suppliers outlive their last Java
+/// reference once they are registered. `unregister` gives the target back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Keeps {
+    None,
+    Argument(usize),
+    Release(usize),
+}
+
+impl Keeps {
+    fn new(kind: RouteKind, m: &MethodRef, params: &[String]) -> Self {
+        let reference = |i: usize| params.get(i).is_some_and(|p| p.starts_with('L'));
+        let bus = matches!(
+            m.owner.as_str(),
+            "net/neoforged/bus/api/IEventBus"
+                | "net/neoforged/bus/EventBus"
+                | "net/minecraftforge/eventbus/api/IEventBus"
+        );
+        if kind == RouteKind::Virtual && bus {
+            return match (m.name.as_str(), params.len()) {
+                ("addListener", 1) if reference(0) => Self::Argument(0),
+                ("addListener", 2) if reference(1) => Self::Argument(1),
+                ("register", 1) if reference(0) => Self::Argument(0),
+                ("unregister", 1) if reference(0) => Self::Release(0),
+                ("enqueueWork", 1) if reference(0) => Self::Argument(0),
+                _ => Self::None,
+            };
+        }
+        // Every Fabric API event registers its listener through one `register`.
+        if m.name == "register"
+            && params.len() == 1
+            && reference(0)
+            && (m.owner.starts_with("net/fabricmc/fabric/api/")
+                || m.owner == "net/fabricmc/fabric/impl/base/event/ArrayBackedEvent")
+        {
+            return Self::Argument(0);
+        }
+        if let Some(last) = params.len().checked_sub(1)
+            && kind == RouteKind::Static
+            && m.owner == "net/neoforged/neoforge/intermod/InterModComms"
+            && matches!(m.name.as_str(), "send" | "sendTo")
+            && params[last] == "Ljava/util/function/Supplier;"
+        {
+            return Self::Argument(last);
+        }
+        // Attachment serializers run when a level saves.
+        if m.owner.contains("Attachment") && m.name != "<init>" && params.len() == 1 && reference(0)
+        {
+            return Self::Argument(0);
+        }
+        Self::None
+    }
 }
 
 impl Route {
@@ -71,6 +132,8 @@ impl Route {
                     spec.member.name.as_str(),
                     "addListener" | "register" | "unregister"
                 ),
+            keeps: Keeps::new(spec.kind, &spec.member, &params),
+            has_array_param: params.iter().any(|p| p.starts_with('[')),
             interface_member: (spec.kind == RouteKind::Virtual)
                 .then(|| event_interface(&spec.member))
                 .flatten(),
@@ -243,15 +306,31 @@ impl Routes {
         }
         self.append(spec)
     }
+
+    /// The table's first row for a declared method, static or virtual: the ID a
+    /// generated stub carries. Used when an inherited call's site is linked.
+    pub(super) fn declared(&self, owner: &str, name: &str, descriptor: &str) -> Option<i32> {
+        [RouteKind::Static, RouteKind::Virtual]
+            .into_iter()
+            .find_map(|kind| {
+                self.by_member
+                    .get(&key_text(kind, owner, name, descriptor))
+                    .copied()
+            })
+    }
+}
+
+fn key_text(kind: RouteKind, owner: &str, name: &str, descriptor: &str) -> MemberKey {
+    (
+        kind,
+        owner.to_owned(),
+        name.to_owned(),
+        descriptor.to_owned(),
+    )
 }
 
 fn key(kind: RouteKind, method: &MethodRef) -> MemberKey {
-    (
-        kind,
-        method.owner.clone(),
-        method.name.clone(),
-        method.descriptor.clone(),
-    )
+    key_text(kind, &method.owner, &method.name, &method.descriptor)
 }
 
 #[cfg(test)]
@@ -267,6 +346,96 @@ mod tests {
                 descriptor: descriptor.into(),
             },
         }
+    }
+
+    #[test]
+    fn routes_that_keep_a_callback_name_its_argument() {
+        let keeps = |owner: &str, name: &str, descriptor: &str, kind| {
+            Route::new(RouteSpec {
+                kind,
+                member: MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            })
+            .unwrap()
+            .keeps
+        };
+        let bus = "net/neoforged/bus/api/IEventBus";
+        assert_eq!(
+            keeps(
+                bus,
+                "addListener",
+                "(Ljava/util/function/Consumer;)V",
+                RouteKind::Virtual
+            ),
+            Keeps::Argument(0)
+        );
+        assert_eq!(
+            keeps(
+                bus,
+                "addListener",
+                "(Ljava/lang/Class;Ljava/util/function/Consumer;)V",
+                RouteKind::Virtual
+            ),
+            Keeps::Argument(1)
+        );
+        assert_eq!(
+            keeps(
+                bus,
+                "unregister",
+                "(Ljava/lang/Object;)V",
+                RouteKind::Virtual
+            ),
+            Keeps::Release(0)
+        );
+        assert_eq!(
+            keeps(
+                bus,
+                "post",
+                "(Lnet/neoforged/bus/api/Event;)Z",
+                RouteKind::Virtual
+            ),
+            Keeps::None
+        );
+        assert_eq!(
+            keeps(
+                "net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents",
+                "register",
+                "(Lnet/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents$StartTick;)V",
+                RouteKind::Static
+            ),
+            Keeps::Argument(0)
+        );
+        assert_eq!(
+            keeps(
+                "net/neoforged/neoforge/intermod/InterModComms",
+                "send",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/util/function/Supplier;)V",
+                RouteKind::Static
+            ),
+            Keeps::Argument(2)
+        );
+        // A primitive-only call, and a registration outside the loader APIs, keep nothing.
+        assert_eq!(
+            keeps(
+                "net/minecraft/core/BlockPos",
+                "register",
+                "(I)V",
+                RouteKind::Static
+            ),
+            Keeps::None
+        );
+        assert_eq!(
+            keeps(
+                "com/example/Mod",
+                "register",
+                "(Ljava/lang/Object;)V",
+                RouteKind::Static
+            ),
+            Keeps::None
+        );
     }
 
     #[test]

@@ -36,11 +36,71 @@ public final class BridgeProbe {
 
     // Keep installed receivers and arguments alive for each process. Timed shim
     // methods use final handle fields, as a generator can do on its instances.
-    private static final Object[] ROOTS = new Object[6];
+    private static final Object[] ROOTS = new Object[7];
     private static volatile long sink;
 
+    /** A mod class that inherits {@code Vec3i.getX} without overriding it. */
+    public static class Inherited extends net.minecraft.core.Vec3i {}
+
+    /** Overrides {@code getX}: its {@code super} call must keep the declared route. */
+    public static final class Overriding extends Inherited {
+        static int supers;
+
+        @Override
+        public int getX() {
+            supers++;
+            return super.getX() * 10;
+        }
+    }
+
     static Object root(int index) {
-        return ROOTS[index] = new Object();
+        // The inherited-call checks use a receiver that inherits the lane stub and one
+        // that overrides it.
+        return ROOTS[index] = switch (index) {
+            case 0 -> new Inherited();
+            case 6 -> new Overriding();
+            default -> new Object();
+        };
+    }
+
+    /**
+     * The inherited-call adapter's contract, through the real bridge. The stub records
+     * the route it was given, so a declared route and its alias are told apart.
+     */
+    static void checkInherited() throws Throwable {
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodType type = MethodType.methodType(int.class, Inherited.class);
+        MethodHandle original = lookup.findVirtual(Inherited.class, "getX", MethodType.methodType(int.class));
+        MethodHandle inherited = SymbolicCall.bootstrap(lookup, "getX", type, original, "net/minecraft/core/BlockPos")
+                .dynamicInvoker().asType(type);
+        check("linked".equals(SymbolicCall.lastLink), "adapter fell back: " + SymbolicCall.lastLink);
+        Inherited plain = (Inherited) ROOTS[0];
+        check((int) inherited.invokeExact(plain) == 7 && net.minecraft.core.Vec3i.lastRoute == 0,
+                "inherited call did not take the alias route");
+        // A receiver that overrides the method runs the override. Its super call reaches
+        // the stub directly and keeps the declaring class's route.
+        Overriding overriding = (Overriding) ROOTS[6];
+        int before = Overriding.supers;
+        check((int) inherited.invokeExact((Inherited) overriding) == 70 && Overriding.supers == before + 1
+                && net.minecraft.core.Vec3i.lastRoute == 9, "overriding receiver lost its declared route");
+        // A call that fails before the stub leaves no parked alias behind.
+        try {
+            int ignored = (int) inherited.invokeExact((Inherited) null);
+            throw new AssertionError("null receiver accepted with " + ignored);
+        } catch (NullPointerException expected) {
+            check(!SymbolicCall.parked(), "slot still parked after an exception");
+        }
+        // A static call takes its alias route too. Aliases are linked after the table.
+        MethodHandle originalStatic = lookup.findStatic(net.minecraft.core.Vec3i.class, "staticX",
+                MethodType.methodType(int.class));
+        MethodHandle inheritedStatic = SymbolicCall.bootstrap(lookup, "staticX",
+                MethodType.methodType(int.class), originalStatic, "net/minecraft/core/BlockPos").dynamicInvoker();
+        check((int) inheritedStatic.invokeExact() == 0
+                && net.minecraft.core.Vec3i.lastRoute > net.minecraft.core.Vec3i.STATIC_ROUTE,
+                "static inherited call did not take the alias route");
+        // A direct call keeps the declared route.
+        check(plain.getX() == 7 && net.minecraft.core.Vec3i.lastRoute == 9, "direct call changed route");
+        check(!SymbolicCall.parked(), "slot parked after a direct call");
     }
 
     private static void check(boolean ok, String message) {
@@ -78,6 +138,38 @@ public final class BridgeProbe {
         RuntimeException refusal = Bridge.refuseConstructor(7, "java/util/ArrayList");
         check(refusal instanceof Refused && refusal.getMessage().contains("probe/ExternalChild#<init>()V"),
                 "constructor refusal lost its provenance");
+    }
+
+    /** `EnvType`'s initializer called a native while Rust held the bridge for it. */
+    static void checkInitializerAdmitted() {
+        check(net.fabricmc.api.EnvType.initializerAdmitted,
+                "initializer native refused: " + net.fabricmc.api.EnvType.initializerAnswer);
+        check(net.fabricmc.api.EnvType.initializerAnswer == null, "counted null placeholder did not cross");
+    }
+
+    /** Routes 11 and 12 of the Rust fixture's table. */
+    static final int REGISTER = 11, UNREGISTER = 12;
+    private static Object registered;
+
+    /** Register a fresh listener object. Its model keeps it, so the bridge pins it. */
+    static void registerListener() {
+        registered = new Object();
+        Bridge.invoke1(REGISTER, 0, Bridge.linkHandle(registered));
+        Reference.reachabilityFence(registered);
+    }
+
+    static long registeredListener() {
+        return Bridge.linkHandle(registered);
+    }
+
+    static void listenerStillAnswers(long handle) {
+        check(Bridge.object(handle) == registered, "released handle lost its object");
+    }
+
+    static void unregisterListener(long handle) {
+        long bus = Bridge.linkHandle(new Object());
+        Bridge.invoke1(UNREGISTER, bus, handle);
+        Reference.reachabilityFence(registered);
     }
 
     static void cachedStrings() {
@@ -234,6 +326,9 @@ public final class BridgeProbe {
         }
     }
 
+    /** Registered by Rust: one native-to-Java upcall's cost, by name and with a cached ID. */
+    static native double[] upcallLoop(Object object, int n);
+
     private static double time(int n, LongSupplier call, long answer) {
         long sum = 0;
         for (int i = 0; i < n; i++) sum += call.getAsLong();
@@ -350,5 +445,40 @@ public final class BridgeProbe {
             times[11] = time(n, () -> { empty(roundTrip); return 0; }, 0);
         }
         return times;
+    }
+
+    /**
+     * One answered route three ways: a call with a cached handle, a lane stub called
+     * directly (it links its receiver and asks for its route), and that stub through the
+     * inherited-call adapter. The adapter is linked here by hand, as the mod loader's
+     * rewrite links it, over the {@code Vec3i.getX} declaration and the answered
+     * {@code BlockPos.getX} route. The legacy adapter is the comparison.
+     */
+    static double[] measureInherited(long[] ids, int n) throws Throwable {
+        Inherited receiver = (Inherited) ROOTS[0];
+        check(receiver.getX() == 7, "stub receiver");
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodType type = MethodType.methodType(int.class, Inherited.class);
+        MethodHandle original = lookup.findVirtual(Inherited.class, "getX", MethodType.methodType(int.class));
+        MethodHandle linked = SymbolicCall.bootstrap(lookup, "getX", type, original, "net/minecraft/core/BlockPos")
+                .dynamicInvoker().asType(type);
+        check("linked".equals(SymbolicCall.lastLink), "adapter fell back: " + SymbolicCall.lastLink);
+        MethodHandle legacy = SymbolicCall.legacy("getX", type, original, "net/minecraft/core/BlockPos")
+                .dynamicInvoker().asType(type);
+        BlockPos pos = new BlockPos(ids[0]);
+        return new double[] {
+            time(n, pos::getX, 7),
+            time(n, receiver::getX, 7),
+            time(n, () -> call(linked, receiver), 7),
+            time(n, () -> call(legacy, receiver), 7),
+        };
+    }
+
+    private static int call(MethodHandle adapter, Inherited receiver) {
+        try {
+            return (int) adapter.invokeExact(receiver);
+        } catch (Throwable e) {
+            throw new AssertionError(e);
+        }
     }
 }

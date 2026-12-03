@@ -57,28 +57,56 @@ public class Bridge {
         throw new AssertionError(row);
     }
 
+    /** A constructor lane: like `call`, it initializes the receiver and answers nothing. */
+    private static boolean constructor(int id, long recv) {
+        return recv == 61 && rows.get(id).contains(" <init> ");
+    }
+
     public static long linkHandle(Object o) { return o == null ? 0 : 61; }
     public static long invoke0(int id, long recv) {
-        if (rows.get(id).contains(" <init> ") && recv == 61) return 0;
+        if (constructor(id, recv)) return 0;
+        String[] row = rows.get(id).split(" ");
+        // An inherited call's lane stub asks with its alias row: answer by the owner it names.
+        if (row[3].equals("inheritedNumber") && recv == 61)
+            return switch (row[2]) {
+                case "net/minecraft/shimtest/Surface$Middle" -> 83;
+                case "net/minecraft/shimtest/Surface" -> 84;
+                default -> throw new AssertionError(row[2]);
+            };
         throw new AssertionError(id);
     }
     public static long invoke1(int id, long recv, long a) {
+        if (constructor(id, recv)) return 0;
         if (rows.get(id).contains(" net/minecraft/shimtest/Surface absent (I)I ") && recv == 0 && a == 826) {
             unknown++; return 43;
         }
         throw new AssertionError(id);
     }
-    public static long invoke2(int id, long recv, long a, long b) { throw new AssertionError(id); }
+    public static long invoke2(int id, long recv, long a, long b) {
+        if (constructor(id, recv)) return 0;
+        throw new AssertionError(id);
+    }
     public static long invoke3(int id, long recv, long a, long b, long d) {
+        if (constructor(id, recv)) return 0;
         if (id != 27 || recv != 0 || a != Float.floatToRawIntBits(-0.0f)
                 || b != Double.doubleToRawLongBits(-7.25) || d != 61) throw new AssertionError(id);
         return Double.doubleToRawLongBits(-13.5);
     }
-    public static Object object0(int id, long recv) { throw new AssertionError(id); }
-    public static Object object1(int id, long recv, long a) { throw new AssertionError(id); }
+    public static Object object0(int id, long recv) {
+        if (constructor(id, recv)) return null;
+        throw new AssertionError(id);
+    }
+    public static Object object1(int id, long recv, long a) {
+        if (constructor(id, recv)) return null;
+        throw new AssertionError(id);
+    }
     public static Object object2(int id, long recv, long a, long b) {
+        if (constructor(id, recv)) return null;
         if (id != 29 || recv != 0 || a != -9 || b != 0) throw new AssertionError(id);
         return "real reference";
     }
-    public static Object object3(int id, long recv, long a, long b, long d) { throw new AssertionError(id); }
+    public static Object object3(int id, long recv, long a, long b, long d) {
+        if (constructor(id, recv)) return null;
+        throw new AssertionError(id);
+    }
 }

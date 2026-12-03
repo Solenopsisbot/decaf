@@ -129,19 +129,42 @@ impl StdHost {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
-        if self.game_event.is_none()
-            && self.client.frame.is_none()
-            && self.menu_states.is_empty()
-            && self.placement_contexts.is_empty()
-            && self.render_objects.is_empty()
-            && let Some(answer) = self.common_instance_answer(r, receiver, args)
-        {
-            // The models above only read registry/list rows or append to the
+        let linked = self.level_clock_answer(r, receiver, args).or_else(|| {
+            // The models below only read registry/list rows or append to the
             // separate posted-events log, so none consumes this call ordinal.
+            (self.game_event.is_none()
+                && self.client.frame.is_none()
+                && self.menu_states.is_empty()
+                && self.placement_contexts.is_empty()
+                && self.render_objects.is_empty())
+            .then(|| self.common_instance_answer(r, receiver, args))
+            .flatten()
+        });
+        if let Some(answer) = linked {
             self.record(r, Some(receiver), args);
             return answer;
         }
         self.invoke_instance(r, receiver, args)
+    }
+
+    /// A level's clock while an event fires: the facade's time for that level,
+    /// which is the answer `invoke_instance` reaches through `game_event_call`.
+    /// It reads the firing alone, so it is valid while the firing is active.
+    fn level_clock_answer(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        if !matches!(r.name.as_str(), "getGameTime" | "getDayTime")
+            || r.descriptor != "()J"
+            || !args.is_empty()
+            || !matches!(receiver, Value::Host(level) if level.kind() == HostKind::GameLevel)
+            || self.game_event.is_none()
+        {
+            return None;
+        }
+        self.game_event_call(r, receiver, args)
     }
 
     /// Only a concrete list with its own storage can answer from this row.
@@ -218,6 +241,68 @@ impl StdHost {
                 )
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{EventContext, EventFacade, EventFiring, FacadeLevel, GameEvent};
+    use std::sync::Arc;
+
+    #[test]
+    fn linked_level_clock_is_the_general_paths_answer_in_every_firing_state() {
+        let dimension = "minecraft:overworld";
+        let mut host = StdHost::new();
+        let level = StdHost::server_level_handle(dimension);
+        for (name, game_time, day_time) in [("getGameTime", 11, 13), ("getDayTime", 17, 19)] {
+            let member = MethodRef {
+                owner: "net/minecraft/server/level/ServerLevel".into(),
+                name: name.into(),
+                descriptor: "()J".into(),
+            };
+            let both = |host: &mut StdHost| {
+                let general = format!("{:?}", host.invoke_instance(&member, &level, &[]));
+                let linked = format!("{:?}", host.invoke_linked_instance(&member, &level, &[]));
+                (general, linked)
+            };
+            // Without a firing the linked call takes the general path.
+            let (general, linked) = both(&mut host);
+            assert_eq!(general, linked, "{name} without a firing");
+            // A firing that names the level: the linked call reads its clock, and so
+            // does the general path.
+            let level_fact = FacadeLevel {
+                id: dimension.into(),
+                game_time,
+                day_time,
+                ..FacadeLevel::default()
+            };
+            host.set_game_event_firing(Some(EventFiring::new(
+                GameEvent::LevelTickStart,
+                Arc::new(EventFacade {
+                    levels: vec![level_fact],
+                    ..EventFacade::default()
+                }),
+                EventContext::default(),
+            )));
+            let expected = if name == "getGameTime" { game_time } else { day_time };
+            assert_eq!(
+                format!("{:?}", host.invoke_linked_instance(&member, &level, &[])),
+                format!("{:?}", Ok::<_, NativeError>(Value::Long(expected))),
+                "{name} in a firing"
+            );
+            let (general, linked) = both(&mut host);
+            assert_eq!(general, linked, "{name} in a firing");
+            // A firing that does not name the level answers the same as the general path.
+            host.set_game_event_firing(Some(EventFiring::new(
+                GameEvent::LevelTickStart,
+                Arc::new(EventFacade::default()),
+                EventContext::default(),
+            )));
+            let (general, linked) = both(&mut host);
+            assert_eq!(general, linked, "{name} in a firing without the level");
+            host.set_game_event_firing(None);
         }
     }
 }

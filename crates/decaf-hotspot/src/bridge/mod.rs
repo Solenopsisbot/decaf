@@ -26,16 +26,20 @@ use horizon_native_java::{
     optional_present, optional_wrap,
 };
 use jni::JNIEnv;
-use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
+use jni::objects::{
+    GlobalRef, JBooleanArray, JByteArray, JCharArray, JClass, JDoubleArray, JFloatArray, JIntArray,
+    JLongArray, JObject, JObjectArray, JShortArray, JStaticMethodID, JString, JValue,
+};
 use jni::sys::{jint, jlong, jobject};
-use routes::{Route, Routes};
+use routes::{Keeps, Route, Routes};
 pub use routes::{RouteKind, RouteSpec};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 /// Why a call could not be answered.
+#[derive(Debug)]
 pub enum Fail {
     Refuse(String),
     /// The host already counted a reference result which must remain opaque.
@@ -43,6 +47,9 @@ pub enum Fail {
     Reentrant,
     WrongThread,
     Inactive,
+    /// Control flow, never shown to Java: the body's next JNI call would run a
+    /// class initializer, so it gives the state back first (see [`retrying`]).
+    Initialize(String),
     Throw {
         class: String,
         message: Option<String>,
@@ -63,10 +70,24 @@ pub struct State {
     handles: Handles,
     next_java_object: usize,
     enum_values: HashMap<(String, String), Value>,
-    /// Listener registrations remain roots, since Decaf needs to fire them.
-    pub lambdas: Vec<(String, GlobalRef)>,
+    /// Keys and handles of the lambdas that crossed into the host. A lambda a
+    /// model keeps is also pinned in `model_pins`.
+    pub lambdas: Vec<(String, i64)>,
+    /// Java objects a host model holds: a strong root and a host retain, until
+    /// [`State::release_for_model`].
+    model_pins: BTreeMap<i64, ModelPin>,
+    /// Shim classes whose initializer has already run on the owning thread,
+    /// outside any state borrow.
+    initialized: HashSet<String>,
+    /// Classes and method IDs of the hot upcalls, found once per session.
+    upcalls: Vec<Option<Cached>>,
     pub refusals: Vec<String>,
     constructor_counts: BTreeMap<String, usize>,
+}
+
+struct ModelPin {
+    value: Value,
+    object: GlobalRef,
 }
 
 pub struct Backend {
@@ -81,7 +102,57 @@ pub struct Backend {
 // Java-only identities do not collide with small interpreter allocation serials.
 const JAVA_OBJECT_START: usize = (usize::MAX / 2) + 1;
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+static STATE: Locked<State> = Locked::new(None);
+
+/// The session lock. A native holds it for a fraction of a microsecond and only the
+/// shutdown drain and the reaper ever wait on it, so waiting spins briefly and then
+/// yields instead of parking.
+struct Locked<T> {
+    held: AtomicBool,
+    value: std::cell::UnsafeCell<Option<T>>,
+}
+
+// SAFETY: the value is reached only by the thread that holds `held`.
+unsafe impl<T: Send> Sync for Locked<T> {}
+
+impl<T> Locked<T> {
+    const fn new(value: Option<T>) -> Self {
+        Self {
+            held: AtomicBool::new(false),
+            value: std::cell::UnsafeCell::new(value),
+        }
+    }
+
+    fn lock(&self) -> Guard<'_, T> {
+        let mut spins = 0u32;
+        loop {
+            if !self.held.swap(true, Ordering::Acquire) {
+                return Guard(self);
+            }
+            spins = spins.wrapping_add(1);
+            if spins & 0x3f == 0 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+struct Guard<'a, T>(&'a Locked<T>);
+
+impl<T> Guard<'_, T> {
+    fn as_mut(&mut self) -> &mut Option<T> {
+        // SAFETY: the guard holds the lock.
+        unsafe { &mut *self.0.value.get() }
+    }
+}
+
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {
+        self.0.held.store(false, Ordering::Release);
+    }
+}
 const QUIESCED: u8 = 0;
 const STARTING_OR_CLOSING: u8 = 1;
 const ACTIVE: u8 = 2;
@@ -132,7 +203,7 @@ fn check_active() -> Result<(), Fail> {
 }
 
 pub fn install(state: State) {
-    *STATE.lock().expect("bridge mutex") = Some(state);
+    *STATE.lock().as_mut() = Some(state);
     REENTRANT_REFUSALS.store(0, Ordering::Relaxed);
     OUTSIDE_CONTEXT.store(0, Ordering::Relaxed);
     LIFECYCLE.store(ACTIVE, Ordering::Release);
@@ -158,10 +229,13 @@ fn access<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result<R, Fail> {
 }
 
 fn with_active_state<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result<R, Fail> {
-    let mut state = STATE.lock().map_err(|_| Fail::Jni)?;
+    let mut state = STATE.lock();
     // Check after locking, so a waiter that was queued before shutdown cannot enter.
     check_active()?;
-    f(state.as_mut().ok_or(Fail::Inactive)?)
+    match state.as_mut() {
+        Some(state) => f(state),
+        None => Err(Fail::Inactive),
+    }
 }
 
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -202,6 +276,9 @@ impl State {
             next_java_object: JAVA_OBJECT_START,
             enum_values: HashMap::new(),
             lambdas: Vec::new(),
+            model_pins: BTreeMap::new(),
+            initialized: HashSet::new(),
+            upcalls: Vec::new(),
             refusals: Vec::new(),
             constructor_counts: BTreeMap::new(),
         })
@@ -236,18 +313,303 @@ impl State {
         counts.into_iter().collect()
     }
 
+    /// Keep the Java object of handle `id` alive for as long as a host model holds
+    /// its value. The pin is a strong root plus one `StdHost::retain` hold, which
+    /// [`Self::release_for_model`] releases: the embedder half of H4's
+    /// `HostContext::retain`/`release` pair. Pinning a pinned handle changes nothing.
+    pub fn retain_for_model(&mut self, env: &mut JNIEnv, id: i64) -> Result<(), Fail> {
+        if self.model_pins.contains_key(&id) {
+            return Ok(());
+        }
+        let value = self
+            .handles
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Fail::Refuse(format!("cannot pin unlinked handle {id}")))?;
+        let local = self.object_for(env, id)?;
+        if local.is_null() {
+            return Err(Fail::Refuse("collected handle".into()));
+        }
+        let object = env.new_global_ref(&local)?;
+        // The lookup's local reference would outlive the pin on a long attachment.
+        env.delete_local_ref(local)?;
+        self.backend.host.retain(&value);
+        self.model_pins.insert(id, ModelPin { value, object });
+        Ok(())
+    }
+
+    /// Drop the pin [`Self::retain_for_model`] put on handle `id`, and say whether
+    /// there was one. The object then lives as an ordinary handle for as long as
+    /// Java reaches it.
+    pub fn release_for_model(&mut self, id: i64) -> bool {
+        let Some(pin) = self.model_pins.remove(&id) else {
+            return false;
+        };
+        self.backend.host.release(&pin.value);
+        true
+    }
+
+    /// The Java object pinned for handle `id`, if a model holds it.
+    pub fn pinned_object(&self, id: i64) -> Option<GlobalRef> {
+        self.model_pins.get(&id).map(|pin| pin.object.clone())
+    }
+
+    /// The pinned Java object of the first crossed lambda whose key contains `part`.
+    pub fn model_object(&self, part: &str) -> Option<GlobalRef> {
+        let id = self.lambdas.iter().find(|(key, _)| key.contains(part))?.1;
+        self.pinned_object(id)
+    }
+
+    /// How many Java objects host models hold.
+    pub fn model_pin_count(&self) -> usize {
+        self.model_pins.len()
+    }
+
+    /// Pin, or give back, what the route's model kept of its Java-origin
+    /// arguments. Run once the model has accepted them.
+    fn keep_model_arguments(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &routes::Route,
+        args: &[i64],
+    ) -> Result<(), Fail> {
+        match route.keeps {
+            Keeps::None => {}
+            Keeps::Argument(i) => {
+                if let Some(&id) = args.get(i)
+                    && id != 0
+                    && self.handles.java_origin(id)
+                {
+                    self.retain_for_model(env, id)?;
+                }
+            }
+            Keeps::Release(i) => {
+                if let Some(&id) = args.get(i) {
+                    self.release_for_model(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A box's `valueOf`, through the cache.
+    fn boxed<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        which: Upcall,
+        argument: jni::sys::jvalue,
+    ) -> Result<JObject<'l>, Fail> {
+        match self.upcall(env, which, &[argument])? {
+            Answer::Object(object) => Ok(object),
+            Answer::Long(_) => Err(Fail::Jni),
+        }
+    }
+
+    /// Call one of the hot upcalls through its cached class and method ID. Looking
+    /// both up by name costs about 950 ns per call on HotSpot; an ID found once
+    /// costs about 110 ns. The caller passes the method's exact argument types.
+    fn upcall<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        which: Upcall,
+        args: &[jni::sys::jvalue],
+    ) -> Result<Answer<'l>, Fail> {
+        let index = which as usize;
+        if self.upcalls.len() <= index {
+            self.upcalls.resize_with(index + 1, || None);
+        }
+        if self.upcalls[index].is_none() {
+            let (owner, name, descriptor) = which.member();
+            let class = env.find_class(owner)?;
+            let method = env.get_static_method_id(&class, name, descriptor)?;
+            self.upcalls[index] = Some(Cached {
+                class: env.new_global_ref(&class)?,
+                method: MethodId(method.into_raw()),
+            });
+        }
+        let Some(cached) = self.upcalls[index].as_ref() else {
+            unreachable!("the upcall was just cached")
+        };
+        let class = <&JClass>::from(cached.class.as_obj());
+        let long = jni::signature::ReturnType::Primitive(jni::signature::Primitive::Long);
+        let object = jni::signature::ReturnType::Object;
+        // SAFETY: the ID is this method on this class, called with its exact
+        // argument types, and the class is a global reference.
+        let value = unsafe {
+            env.call_static_method_unchecked(
+                class,
+                JStaticMethodID::from_raw(cached.method.0),
+                if which.answers_long() { long } else { object },
+                args,
+            )
+        }?;
+        Ok(if which.answers_long() {
+            Answer::Long(value.j()?)
+        } else {
+            Answer::Object(value.l()?)
+        })
+    }
+
+    /// The Java object behind handle `id`, or null once it is collected.
+    fn object_for<'l>(&mut self, env: &mut JNIEnv<'l>, id: i64) -> Result<JObject<'l>, Fail> {
+        match self.upcall(env, Upcall::Object, &[JValue::Long(id).as_jni()])? {
+            Answer::Object(object) => Ok(object),
+            Answer::Long(_) => Err(Fail::Jni),
+        }
+    }
+
+    /// Hand the state back so `class` can be initialized without a borrow.
+    fn require_initialized(&mut self, class: &str) -> Result<(), Fail> {
+        if self.initialized.insert(class.to_owned()) {
+            Err(Fail::Initialize(class.to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The Java arrays among a call's arguments, read into runtime-owned arrays. A
+    /// varargs array a mod built crosses as an opaque handle; a model that reads its
+    /// elements needs them inside its own heap. `ids` gives each argument's handle.
+    fn import_arrays(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &routes::Route,
+        ids: impl ExactSizeIterator<Item = Option<i64>>,
+    ) -> Result<Vec<(usize, String, Vec<Value>)>, Fail> {
+        let mut arrays = Vec::new();
+        if !route.has_array_param {
+            return Ok(arrays);
+        }
+        for (index, (param, id)) in route.params.iter().zip(ids).enumerate() {
+            let Some(id) = id else { continue };
+            if !param.starts_with('[') {
+                continue;
+            }
+            let is_java_array = self
+                .handles
+                .get(id)
+                .is_some_and(|v| matches!(v, Value::Host(h) if h.kind() == HostKind::Array));
+            if is_java_array {
+                arrays.push((index, param.clone(), self.array_elements(env, id, param)?));
+            }
+        }
+        Ok(arrays)
+    }
+
+    /// A lane call's Java array arguments. Lane registers carry handle IDs directly.
+    fn lane_arrays<const N: usize>(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &routes::Route,
+        args: [jlong; N],
+    ) -> Result<Vec<(usize, String, Vec<Value>)>, Fail> {
+        self.import_arrays(
+            env,
+            route,
+            args.into_iter().map(|id| (id != 0).then_some(id)),
+        )
+    }
+
+    /// A boxed call's Java array arguments, by the decoded values' handles.
+    fn boxed_arrays(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &routes::Route,
+        args: &[Value],
+    ) -> Result<Vec<(usize, String, Vec<Value>)>, Fail> {
+        let ids: Vec<Option<i64>> = args.iter().map(|v| self.handles.id(v)).collect();
+        self.import_arrays(env, route, ids.into_iter())
+    }
+
+    /// Elements of the Java array behind handle `id`, by the argument's descriptor.
+    fn array_elements(
+        &mut self,
+        env: &mut JNIEnv,
+        id: i64,
+        descriptor: &str,
+    ) -> Result<Vec<Value>, Fail> {
+        let array = self.object_for(env, id)?;
+        if array.is_null() {
+            return Err(Fail::Refuse("stale array handle".into()));
+        }
+        // One local reference, borrowed as the array type each read needs.
+        let raw = array.as_raw();
+        let length = unsafe { env.get_array_length(&JObjectArray::from_raw(raw)) }? as usize;
+        let element = &descriptor[1..];
+        let mut out = Vec::with_capacity(length);
+        if element.starts_with('L') || element.starts_with('[') {
+            let objects = unsafe { JObjectArray::from_raw(raw) };
+            for index in 0..length {
+                let item = env.get_object_array_element(&objects, index as i32)?;
+                out.push(self.decode_value(env, &item, element)?);
+                env.delete_local_ref(item)?;
+            }
+        } else {
+            // A primitive array, read in one region and converted element by element.
+            macro_rules! region {
+                ($array:ident, $ty:ty, $read:ident, $map:expr) => {{
+                    let mut buf = vec![0 as $ty; length];
+                    env.$read(&unsafe { $array::from_raw(raw) }, 0, &mut buf)?;
+                    buf.into_iter().map($map).collect::<Vec<Value>>()
+                }};
+            }
+            let values: Vec<Value> = match element {
+                "Z" => region!(JBooleanArray, u8, get_boolean_array_region, |v: u8| {
+                    Value::Int(i32::from(v))
+                }),
+                "B" => region!(JByteArray, i8, get_byte_array_region, |v: i8| {
+                    Value::Int(i32::from(v))
+                }),
+                "C" => region!(JCharArray, u16, get_char_array_region, |v: u16| {
+                    Value::Int(i32::from(v))
+                }),
+                "S" => region!(JShortArray, i16, get_short_array_region, |v: i16| {
+                    Value::Int(i32::from(v))
+                }),
+                "I" => region!(JIntArray, i32, get_int_array_region, Value::Int),
+                "J" => region!(JLongArray, i64, get_long_array_region, Value::Long),
+                "F" => region!(JFloatArray, f32, get_float_array_region, |v: f32| {
+                    Value::Float(f64::from(v))
+                }),
+                "D" => region!(JDoubleArray, f64, get_double_array_region, Value::Float),
+                other => {
+                    env.delete_local_ref(array)?;
+                    return Err(Fail::Refuse(format!("array of {other} is not a value")));
+                }
+            };
+            out.extend(values);
+        }
+        env.delete_local_ref(array)?;
+        Ok(out)
+    }
+
     // ---- Java → Value ----------------------------------------------------------------------
 
     fn decode_value(&mut self, env: &mut JNIEnv, obj: &JObject, ty: &str) -> Result<Value, Fail> {
         if obj.is_null() {
             return Ok(Value::Ref(None));
         }
-        let class_of = |env: &mut JNIEnv, c: &str| env.is_instance_of(obj, c);
+        // One upcall says what the object is. A linked handle's value is in the
+        // slab; a box is named by its class; anything else still needs a value.
+        let code = match self.upcall(env, Upcall::Describe, &[JValue::Object(obj).as_jni()])? {
+            Answer::Long(code) => code,
+            Answer::Object(_) => return Err(Fail::Jni),
+        };
+        if code >= 0 {
+            return match self.handles.get(code) {
+                Some(value) => Ok(value.clone()),
+                None => Err(Fail::Refuse(format!("stale or unlinked handle {code}"))),
+            };
+        }
+        if code == MINT_REQUEST {
+            return self.decode_new(env, obj);
+        }
+        let class = BOX_CLASSES[(-code - 1) as usize];
         match ty.as_bytes()[0] {
             b'Z' | b'B' | b'C' | b'S' | b'I' => {
-                let i = if class_of(env, "java/lang/Boolean")? {
+                let i = if class == "java/lang/Boolean" {
                     i32::from(env.call_method(obj, "booleanValue", "()Z", &[])?.z()?)
-                } else if class_of(env, "java/lang/Character")? {
+                } else if class == "java/lang/Character" {
                     i32::from(env.call_method(obj, "charValue", "()C", &[])?.c()?)
                 } else {
                     env.call_method(obj, "intValue", "()I", &[])?.i()?
@@ -270,45 +632,21 @@ impl State {
             }
             _ => {}
         }
-        // A box where the declared type is a reference.
-        for (class, getter, sig) in [
-            ("java/lang/Integer", "intValue", "()I"),
-            ("java/lang/Long", "longValue", "()J"),
-            ("java/lang/Double", "doubleValue", "()D"),
-            ("java/lang/Float", "floatValue", "()F"),
-            ("java/lang/Boolean", "booleanValue", "()Z"),
-            ("java/lang/Short", "shortValue", "()S"),
-            ("java/lang/Byte", "byteValue", "()B"),
-            ("java/lang/Character", "charValue", "()C"),
-        ] {
-            if class_of(env, class)? {
-                let v = env.call_method(obj, getter, sig, &[])?;
-                return Ok(match class {
-                    "java/lang/Integer" => Value::Boxed(Boxed::Integer(v.i()?)),
-                    "java/lang/Long" => Value::Long(v.j()?),
-                    "java/lang/Double" => Value::Float(v.d()?),
-                    "java/lang/Float" => Value::Boxed(Boxed::Float(v.f()?.to_bits())),
-                    "java/lang/Boolean" => Value::Boxed(Boxed::Boolean(v.z()?)),
-                    "java/lang/Short" => Value::Boxed(Boxed::Short(v.s()?)),
-                    "java/lang/Byte" => Value::Boxed(Boxed::Byte(v.b()?)),
-                    _ => Value::Boxed(Boxed::Character(v.c()?)),
-                });
-            }
-        }
-        let h = env
-            .call_static_method(
-                "decaf/rt/Bridge",
-                "metadata",
-                "(Ljava/lang/Object;)Ldecaf/rt/H;",
-                &[JValue::Object(obj)],
-            )?
-            .l()?;
-        self.handle_value(env, &h)
+        Ok(boxed_value(env, obj, Some(class))?.expect("a box class"))
     }
 
-    /// The value a `decaf.rt.H` stands for, minting it on first sight.
-    fn handle_value(&mut self, env: &mut JNIEnv, h: &JObject) -> Result<Value, Fail> {
-        let id = self.link_handle(env, h)?;
+    /// An object seen for the first time: read what its Java handle stands for.
+    fn decode_new(&mut self, env: &mut JNIEnv, obj: &JObject) -> Result<Value, Fail> {
+        let h = match self.upcall(env, Upcall::Metadata, &[JValue::Object(obj).as_jni()])? {
+            Answer::Object(h) => h,
+            Answer::Long(_) => return Err(Fail::Jni),
+        };
+        let id = env.get_field(&h, "id", "J")?.j()?;
+        if let Some(value) = self.handles.get(id) {
+            return Ok(value.clone());
+        }
+        let cls = handle_class(env, &h)?.unwrap_or_default();
+        self.mint(env, &h, id, cls)?;
         Ok(self.handles.get(id).expect("linked handle").clone())
     }
 
@@ -317,6 +655,12 @@ impl State {
         if self.handles.get(id).is_some() {
             return Ok(id);
         }
+        let cls = handle_class(env, h)?.unwrap_or_default();
+        self.mint(env, h, id, cls)
+    }
+
+    /// The value for a handle seen for the first time: what its Java object stands for.
+    fn mint(&mut self, env: &mut JNIEnv, h: &JObject, id: i64, cls: String) -> Result<i64, Fail> {
         let text = |env: &mut JNIEnv, name: &str| -> Result<Option<String>, Fail> {
             let o = env.get_field(h, name, "Ljava/lang/String;")?.l()?;
             if o.is_null() {
@@ -324,8 +668,7 @@ impl State {
             }
             Ok(Some(env.get_string(<&JString>::from(&o))?.into()))
         };
-        let cls = text(env, "cls")?.unwrap_or_default();
-        let obj = object_for_id(env, id)?;
+        let obj = self.object_for(env, id)?;
         if obj.is_null() {
             return Err(Fail::Refuse("collected handle".into()));
         }
@@ -364,8 +707,7 @@ impl State {
         } else if let Some(name) = text(env, "classLit")? {
             Value::Host(HostRef::new(HostKind::Class, name))
         } else if let Some(lambda) = text(env, "lambda")? {
-            self.lambdas
-                .push((lambda.clone(), env.new_global_ref(&obj)?));
+            self.lambdas.push((lambda.clone(), id));
             horizon_native_java::callback_test_token(&lambda)
         } else if let (Some(name), true) = (
             text(env, "enumName")?,
@@ -384,26 +726,23 @@ impl State {
             };
             Value::Host(HostRef::new(kind, format!("{cls}#{n}")))
         };
-        self.remember(id, value);
+        // The value was minted here for a Java object that nothing else holds.
+        self.remember(id, value, true);
         Ok(id)
     }
 
     fn adopt(&mut self, env: &mut JNIEnv, obj: &JObject, value: Value) -> Result<i64, Fail> {
-        let id = env
-            .call_static_method(
-                "decaf/rt/Bridge",
-                "adopt",
-                "(Ljava/lang/Object;)J",
-                &[JValue::Object(obj)],
-            )?
-            .j()?;
-        self.remember(id, value);
+        let id = match self.upcall(env, Upcall::Adopt, &[JValue::Object(obj).as_jni()])? {
+            Answer::Long(id) => id,
+            Answer::Object(_) => return Err(Fail::Jni),
+        };
+        self.remember(id, value, false);
         Ok(id)
     }
 
-    fn remember(&mut self, id: i64, value: Value) {
+    fn remember(&mut self, id: i64, value: Value, java_origin: bool) {
         self.backend.host.retain(&value);
-        if let Some(previous) = self.handles.insert(id, value) {
+        if let Some(previous) = self.handles.insert(id, value, java_origin) {
             self.backend.host.release(&previous);
         }
     }
@@ -424,7 +763,7 @@ impl State {
         };
         let id = self.routes.link(route).map_err(Fail::Refuse)?;
         let route = Arc::clone(self.route(id)?);
-        let v = self.backend.dispatch(&route, None, &[])?;
+        let v = self.backend.dispatch(&route, None, &[], &[])?;
         self.enum_values
             .insert((owner.to_owned(), name.to_owned()), v.clone());
         Ok(v)
@@ -438,16 +777,6 @@ impl State {
         value: Value,
         ty: &str,
     ) -> Result<JObject<'l>, Fail> {
-        let int = |env: &mut JNIEnv<'l>, i: i32| -> Result<JObject<'l>, Fail> {
-            Ok(env
-                .call_static_method(
-                    "java/lang/Integer",
-                    "valueOf",
-                    "(I)Ljava/lang/Integer;",
-                    &[JValue::Int(i)],
-                )?
-                .l()?)
-        };
         let value = match value {
             Value::Boxed(b) if ty.len() == 1 => match b {
                 Boxed::Boolean(z) => Value::Int(i32::from(z)),
@@ -465,66 +794,32 @@ impl State {
             (
                 "Z" | "B" | "C" | "S" | "I" | "Ljava/lang/Object;" | "Ljava/lang/Integer;",
                 Value::Int(i),
-            ) => return int(env, *i),
+            ) => return self.boxed(env, Upcall::IntegerValueOf, JValue::Int(*i).as_jni()),
             ("J" | "Ljava/lang/Object;" | "Ljava/lang/Long;", Value::Long(l)) => {
-                return Ok(env
-                    .call_static_method(
-                        "java/lang/Long",
-                        "valueOf",
-                        "(J)Ljava/lang/Long;",
-                        &[JValue::Long(*l)],
-                    )?
-                    .l()?);
+                return self.boxed(env, Upcall::LongValueOf, JValue::Long(*l).as_jni());
             }
             ("F" | "D" | "Ljava/lang/Object;" | "Ljava/lang/Double;", Value::Float(f)) => {
-                return Ok(env
-                    .call_static_method(
-                        "java/lang/Double",
-                        "valueOf",
-                        "(D)Ljava/lang/Double;",
-                        &[JValue::Double(*f)],
-                    )?
-                    .l()?);
+                return self.boxed(env, Upcall::DoubleValueOf, JValue::Double(*f).as_jni());
             }
             (t, v) if t.len() == 1 => return Err(Fail::Refuse(format!("{v:?} as {t}"))),
             ("Ljava/lang/String;" | "Ljava/lang/CharSequence;", Value::Ref(Some(s))) => {
                 return Ok(env.new_string(s)?.into());
             }
             (_, Value::Boxed(b)) => {
-                let (class, signature, argument) = match *b {
-                    Boxed::Boolean(x) => (
-                        "java/lang/Boolean",
-                        "(Z)Ljava/lang/Boolean;",
-                        JValue::Bool(x.into()),
-                    ),
-                    Boxed::Byte(x) => ("java/lang/Byte", "(B)Ljava/lang/Byte;", JValue::Byte(x)),
-                    Boxed::Short(x) => {
-                        ("java/lang/Short", "(S)Ljava/lang/Short;", JValue::Short(x))
-                    }
-                    Boxed::Character(x) => (
-                        "java/lang/Character",
-                        "(C)Ljava/lang/Character;",
-                        JValue::Char(x),
-                    ),
-                    Boxed::Integer(x) => (
-                        "java/lang/Integer",
-                        "(I)Ljava/lang/Integer;",
-                        JValue::Int(x),
-                    ),
-                    Boxed::Float(x) => (
-                        "java/lang/Float",
-                        "(F)Ljava/lang/Float;",
-                        JValue::Float(f32::from_bits(x)),
-                    ),
+                let (which, argument) = match *b {
+                    Boxed::Boolean(x) => (Upcall::BooleanValueOf, JValue::Bool(x.into())),
+                    Boxed::Byte(x) => (Upcall::ByteValueOf, JValue::Byte(x)),
+                    Boxed::Short(x) => (Upcall::ShortValueOf, JValue::Short(x)),
+                    Boxed::Character(x) => (Upcall::CharacterValueOf, JValue::Char(x)),
+                    Boxed::Integer(x) => (Upcall::IntegerValueOf, JValue::Int(x)),
+                    Boxed::Float(x) => (Upcall::FloatValueOf, JValue::Float(f32::from_bits(x))),
                 };
-                return Ok(env
-                    .call_static_method(class, "valueOf", signature, &[argument])?
-                    .l()?);
+                return self.boxed(env, which, argument.as_jni());
             }
             _ => {}
         }
         if let Some(id) = self.handles.id(&value) {
-            let obj = object_for_id(env, id)?;
+            let obj = self.object_for(env, id)?;
             if !obj.is_null() {
                 if let (Value::Host(new), Some(Value::Host(old))) = (&value, self.handles.get(id))
                     && new.same_object(old) != Some(true)
@@ -594,20 +889,21 @@ impl State {
         {
             for name in &shim.constants {
                 let constant = self.enum_constant(carrier, name)?;
-                if let (Value::Host(a), Value::Host(b)) = (&value, &constant)
-                    && a.same_object(b) == Some(true)
-                {
-                    let obj = env
-                        .get_static_field(carrier, name, format!("L{carrier};"))?
-                        .l()?;
-                    if !env.is_instance_of(&obj, declared)? {
-                        return Err(Fail::Refuse(format!(
-                            "{carrier}.{name} does not implement {ty}"
-                        )));
-                    }
-                    self.adopt(env, &obj, value)?;
-                    return Ok(obj);
+                if !same_constant(&value, &constant) {
+                    continue;
                 }
+                // Reading the constant runs the enum's initializer.
+                self.require_initialized(carrier)?;
+                let obj = env
+                    .get_static_field(carrier, name, format!("L{carrier};"))?
+                    .l()?;
+                if !env.is_instance_of(&obj, declared)? {
+                    return Err(Fail::Refuse(format!(
+                        "{carrier}.{name} does not implement {ty}"
+                    )));
+                }
+                self.adopt(env, &obj, value)?;
+                return Ok(obj);
             }
             return Err(Fail::Refuse(format!(
                 "{value:?} is none of {declared}'s constants"
@@ -626,6 +922,8 @@ impl State {
                 )));
             }
         };
+        // Allocating from the class may run its initializer.
+        self.require_initialized(&class)?;
         let obj = env.alloc_object(&jclass)?;
         if !env.is_instance_of(&obj, declared)? {
             return Err(Fail::Refuse(format!("{class} does not implement {ty}")));
@@ -772,14 +1070,16 @@ impl State {
             Some(args) => self.args(env, args, &route.params)?,
             None => Vec::new(),
         };
-        let answer = self.backend.dispatch(&route, receiver.as_ref(), &args)?;
+        let arrays = self.boxed_arrays(env, &route, &args)?;
+        let answer = self
+            .backend
+            .dispatch(&route, receiver.as_ref(), &args, &arrays)?;
+        let ids: Vec<i64> = args
+            .iter()
+            .map(|v| self.handles.id(v).unwrap_or(0))
+            .collect();
+        self.keep_model_arguments(env, &route, &ids)?;
         self.encode_value(env, answer, &route.result)
-    }
-
-    /// The host value for a Java object handed in by Rust (the tick bench's level).
-    pub fn java_for(&mut self, env: &mut JNIEnv<'_>, value: Value, ty: &str) -> Option<GlobalRef> {
-        let obj = self.encode_value(env, value, ty).ok()?;
-        env.new_global_ref(obj).ok()
     }
 
     fn shape_union(
@@ -822,10 +1122,146 @@ impl State {
     }
 }
 
+/// The box classes in the order `Bridge.describe` numbers them.
+const BOX_CLASSES: [&str; 8] = [
+    "java/lang/Integer",
+    "java/lang/Long",
+    "java/lang/Double",
+    "java/lang/Float",
+    "java/lang/Boolean",
+    "java/lang/Short",
+    "java/lang/Byte",
+    "java/lang/Character",
+];
+
+/// Java's request, through `Bridge.describe`, to mint a value for an object.
+const MINT_REQUEST: i64 = -16;
+
+/// A static method the bridge calls from native code. Each belongs to the
+/// runtime's own classes or the JDK's, which are never unloaded while a session
+/// runs, so its class and method ID are found once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum Upcall {
+    Describe,
+    Metadata,
+    Object,
+    Adopt,
+    IntegerValueOf,
+    LongValueOf,
+    DoubleValueOf,
+    BooleanValueOf,
+    CharacterValueOf,
+    ShortValueOf,
+    ByteValueOf,
+    FloatValueOf,
+}
+
+impl Upcall {
+    /// The class, the method and its descriptor.
+    const fn member(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Describe => ("decaf/rt/Bridge", "describe", "(Ljava/lang/Object;)J"),
+            Self::Metadata => (
+                "decaf/rt/Bridge",
+                "metadata",
+                "(Ljava/lang/Object;)Ldecaf/rt/H;",
+            ),
+            Self::Object => ("decaf/rt/Bridge", "object", "(J)Ljava/lang/Object;"),
+            Self::Adopt => ("decaf/rt/Bridge", "adopt", "(Ljava/lang/Object;)J"),
+            Self::IntegerValueOf => ("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;"),
+            Self::LongValueOf => ("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;"),
+            Self::DoubleValueOf => ("java/lang/Double", "valueOf", "(D)Ljava/lang/Double;"),
+            Self::BooleanValueOf => ("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;"),
+            Self::CharacterValueOf => {
+                ("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;")
+            }
+            Self::ShortValueOf => ("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;"),
+            Self::ByteValueOf => ("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;"),
+            Self::FloatValueOf => ("java/lang/Float", "valueOf", "(F)Ljava/lang/Float;"),
+        }
+    }
+
+    /// Whether the method answers a `long`.
+    const fn answers_long(self) -> bool {
+        matches!(self, Self::Describe | Self::Adopt)
+    }
+}
+
+/// One upcall's class, as a global reference, and its method's ID.
+struct Cached {
+    class: GlobalRef,
+    method: MethodId,
+}
+
+/// A method ID. It names a method of a loaded class and is the same on every
+/// thread, so the raw pointer may be sent; it is only used through an attached
+/// environment.
+struct MethodId(jni::sys::jmethodID);
+
+// SAFETY: a method ID is a process-wide value, valid while its class is loaded.
+unsafe impl Send for MethodId {}
+
+/// What an upcall answered.
+enum Answer<'l> {
+    Long(i64),
+    Object(JObject<'l>),
+}
+
+/// The class name a `decaf.rt.H` carries, if it carries one.
+fn handle_class(env: &mut JNIEnv, h: &JObject) -> Result<Option<String>, Fail> {
+    let name = env.get_field(h, "cls", "Ljava/lang/String;")?.l()?;
+    if name.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(env.get_string(<&JString>::from(&name))?.into()))
+}
+
+/// The value inside a boxed number or character, or `None` for any other class.
+fn boxed_value(
+    env: &mut JNIEnv,
+    obj: &JObject,
+    class: Option<&str>,
+) -> Result<Option<Value>, Fail> {
+    let (getter, signature) = match class {
+        Some("java/lang/Integer") => ("intValue", "()I"),
+        Some("java/lang/Long") => ("longValue", "()J"),
+        Some("java/lang/Double") => ("doubleValue", "()D"),
+        Some("java/lang/Float") => ("floatValue", "()F"),
+        Some("java/lang/Boolean") => ("booleanValue", "()Z"),
+        Some("java/lang/Short") => ("shortValue", "()S"),
+        Some("java/lang/Byte") => ("byteValue", "()B"),
+        Some("java/lang/Character") => ("charValue", "()C"),
+        _ => return Ok(None),
+    };
+    let value = env.call_method(obj, getter, signature, &[])?;
+    Ok(Some(match class {
+        Some("java/lang/Integer") => Value::Boxed(Boxed::Integer(value.i()?)),
+        Some("java/lang/Long") => Value::Long(value.j()?),
+        Some("java/lang/Double") => Value::Float(value.d()?),
+        Some("java/lang/Float") => Value::Boxed(Boxed::Float(value.f()?.to_bits())),
+        Some("java/lang/Boolean") => Value::Boxed(Boxed::Boolean(value.z()?)),
+        Some("java/lang/Short") => Value::Boxed(Boxed::Short(value.s()?)),
+        Some("java/lang/Byte") => Value::Boxed(Boxed::Byte(value.b()?)),
+        _ => Value::Boxed(Boxed::Character(value.c()?)),
+    }))
+}
+
 fn java_allocated(value: &Value) -> bool {
     matches!(value, Value::Host(h) if h.kind() == HostKind::JarObject
         && h.key().rsplit_once('#').and_then(|(_, n)| n.parse::<usize>().ok())
             .is_some_and(|n| n >= JAVA_OBJECT_START))
+}
+
+/// Whether `value` is the enum constant whose host value is `constant`. The
+/// interpreter identifies two reference texts by their text and two handles by
+/// `same_object`; a constant arrives as either (`Dist.DEDICATED_SERVER` is a text).
+fn same_constant(value: &Value, constant: &Value) -> bool {
+    match (value, constant) {
+        (Value::Ref(Some(a)), Value::Ref(Some(b))) => a == b,
+        (Value::Host(a), Value::Host(b)) => a.same_object(b) == Some(true),
+        _ => false,
+    }
 }
 
 impl Backend {
@@ -834,6 +1270,7 @@ impl Backend {
         route: &Route,
         receiver: Option<&Value>,
         args: &[Value],
+        arrays: &[(usize, String, Vec<Value>)],
     ) -> Result<Value, Fail> {
         let r = &route.member;
         let before = route
@@ -847,7 +1284,7 @@ impl Backend {
                     .get_field(receiver.ok_or_else(null_receiver)?, r)
                     .map_err(native_fail)
             }
-            _ => self.invoke(route, receiver, args),
+            _ => self.invoke(route, receiver, args, arrays),
         };
         // A call that did answer can count a different operation while doing
         // so. Registry.register returns its item even when exporting the
@@ -856,6 +1293,13 @@ impl Backend {
             && before != self.host.unknown_host_call_count()
             && !route.returns_registered_object(answer, args)
         {
+            // An unknown reference call answers `null` in the interpreter unless it
+            // models a neutral value. Java `null` is observable exactly as that
+            // `null`; a modelled placeholder (a collection, a codec) has JVM-side
+            // identity the interpreter answers through its models, so it stays opaque.
+            if matches!(answer, Value::Ref(None)) {
+                return result;
+            }
             return Err(Fail::Counted);
         }
         result
@@ -875,6 +1319,7 @@ impl Backend {
         route: &Route,
         receiver: Option<&Value>,
         args: &[Value],
+        arrays: &[(usize, String, Vec<Value>)],
     ) -> Result<Value, Fail> {
         self.host_calls += 1;
         if let Some(recv) = receiver
@@ -917,19 +1362,22 @@ impl Backend {
         match receiver {
             Some(recv) if self.host_only || jar_object => self.host.invoke_instance(r, recv, args),
             None if self.host_only => self.host.invoke(r, args),
-            Some(recv) => self.models.invoke_virtual_with_args(
+            Some(recv) => self.models.invoke_site_importing_arrays(
                 &r.owner,
                 &r.name,
                 &r.descriptor,
-                recv.clone(),
+                Some(recv),
                 args,
+                arrays,
                 &mut self.host,
             ),
-            None => self.models.invoke_static_site_with_args(
+            None => self.models.invoke_site_importing_arrays(
                 &r.owner,
                 &r.name,
                 &r.descriptor,
+                None,
                 args,
+                arrays,
                 &mut self.host,
             ),
         }
@@ -976,23 +1424,65 @@ fn native_fail(e: NativeError) -> Fail {
     }
 }
 
+/// Run `body` with the state borrowed. A body that must let a class initializer
+/// run returns [`Fail::Initialize`] after recording the class, so a retry cannot
+/// ask again. The initializer then runs here with the state free, and its own shim
+/// calls borrow it like any other native on this thread.
+fn retrying<'l, T>(
+    env: &mut JNIEnv<'l>,
+    mut body: impl FnMut(&mut State, &mut JNIEnv<'l>) -> Result<T, Fail>,
+) -> Result<T, Fail> {
+    loop {
+        match access(|state| body(state, env)) {
+            Err(Fail::Initialize(class)) => initialize_class(env, &class)?,
+            other => return other,
+        }
+    }
+}
+
+/// Run a class's initializer on the owning thread, in the loader that defines it.
+/// A failing initializer surfaces as the JVM's own error, left pending.
+fn initialize_class(env: &mut JNIEnv, class: &str) -> Result<(), Fail> {
+    let jclass = env.find_class(class)?;
+    let loader = env
+        .call_method(&jclass, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    let name = env.new_string(class.replace('/', "."))?;
+    env.call_static_method(
+        "java/lang/Class",
+        "forName",
+        "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+        &[
+            JValue::Object(&name),
+            JValue::Bool(true.into()),
+            JValue::Object(&loader),
+        ],
+    )?;
+    Ok(())
+}
+
 /// The state lock drains in-flight JNI work at shutdown. The successful
 /// path releases it immediately after producing the answer.
 fn native_call<'l, T: Copy>(
     env: &mut JNIEnv<'l>,
     fallback: T,
     site: impl FnOnce(&State) -> String,
-    body: impl FnOnce(&mut State, &mut JNIEnv<'l>) -> Result<T, Fail>,
+    body: impl Fn(&mut State, &mut JNIEnv<'l>) -> Result<T, Fail>,
 ) -> T {
-    decaf_hotspot::native::boundary(env, fallback, |env| {
-        match access(|state| body(state, env)) {
-            Ok(answer) => answer,
-            Err(fail) => {
-                native_failure(env, fail, site);
-                fallback
-            }
+    decaf_hotspot::native::boundary(env, fallback, |env| match retrying(env, body) {
+        Ok(answer) => answer,
+        Err(fail) => {
+            native_failure(env, fail, site);
+            fallback
         }
     })
+}
+
+/// The Java object for a host value, for Rust code that holds no bridge borrow:
+/// the NeoForge constructor arguments and the tick bench's level.
+pub fn java_for(env: &mut JNIEnv<'_>, value: Value, ty: &str) -> Option<GlobalRef> {
+    let obj = retrying(env, |s, env| s.encode_value(env, value.clone(), ty)).ok()?;
+    env.new_global_ref(obj).ok()
 }
 
 #[cold]
@@ -1277,6 +1767,34 @@ extern "system" fn refuse_constructor(
     )
 }
 
+/// `Bridge.declaredRoute`: the route of a shim's declared method, for an inherited
+/// call site that is being linked. The call site keeps the result.
+extern "system" fn declared_route(
+    mut env: JNIEnv,
+    _class: JClass,
+    owner: JString,
+    name: JString,
+    desc: JString,
+) -> jint {
+    native_call(
+        &mut env,
+        -1,
+        |_| "declared route".into(),
+        |s, env| {
+            let (owner, name, descriptor): (String, String, String) = (
+                env.get_string(&owner)?.into(),
+                env.get_string(&name)?.into(),
+                env.get_string(&desc)?.into(),
+            );
+            s.routes
+                .declared(&owner, &name, &descriptor)
+                .ok_or_else(|| {
+                    Fail::Refuse(format!("no declared route for {owner}#{name}{descriptor}"))
+                })
+        },
+    )
+}
+
 fn crossing<'l, T: Copy>(env: &mut JNIEnv<'l>, fallback: T, run: impl FnOnce() -> T) -> T {
     decaf_hotspot::native::boundary(env, fallback, |env| {
         if let Err(fail) = check_thread().and_then(|()| check_active()) {
@@ -1318,10 +1836,7 @@ pub fn scope<'l, T>(
     }));
 
     LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
-    let state = STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let state = STATE.lock().as_mut().take();
     // Drop the slab and its global JNI roots on this attachment before
     // joining the Java reaper. Joining while holding STATE would deadlock
     // if the reaper were queued in its last release native.
@@ -1393,6 +1908,11 @@ fn register(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "refuseConstructor",
             "(ILjava/lang/String;)Ljava/lang/RuntimeException;",
             refuse_constructor as *mut std::ffi::c_void,
+        ),
+        native(
+            "declaredRoute",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+            declared_route as *mut std::ffi::c_void,
         ),
         native(
             "bindHandle",
