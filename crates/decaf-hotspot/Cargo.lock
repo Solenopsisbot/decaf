@@ -92,6 +92,7 @@ dependencies = [
  "horizon-native-java",
  "java-locator",
  "jni",
+ "libc",
  "serde_json",
  "sha2",
  "tempfile",

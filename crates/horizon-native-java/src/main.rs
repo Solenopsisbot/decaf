@@ -22,6 +22,7 @@ const MAX_REPORTED_CLASS_ANNOTATION_WARNINGS: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Cli {
     json: bool,
+    parity_facts: bool,
     mixin_plans: bool,
     /// `--weave <out.jar>`: write a woven copy of the jar instead of running it.
     weave: Option<String>,
@@ -43,6 +44,7 @@ struct Cli {
 impl Cli {
     fn parse(args: impl IntoIterator<Item = String>) -> Option<Self> {
         let mut json = false;
+        let mut parity_facts = false;
         let mut mixin_plans = false;
         let mut weave = None;
         let mut links = Vec::new();
@@ -53,6 +55,9 @@ impl Cli {
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             if arg == "--json" {
+                json = true;
+            } else if arg == "--parity-facts" {
+                parity_facts = true;
                 json = true;
             } else if arg == "--mixin-plans" {
                 mixin_plans = true;
@@ -74,6 +79,7 @@ impl Cli {
         let mut positional = positional.into_iter();
         Some(Self {
             json,
+            parity_facts,
             mixin_plans,
             weave,
             links,
@@ -818,6 +824,7 @@ fn main() -> ExitCode {
     };
     let Cli {
         json,
+        parity_facts,
         mixin_plans,
         weave,
         links,
@@ -1026,6 +1033,20 @@ fn main() -> ExitCode {
         }],
         &horizon_native_java::ExecutionBudget::UNBOUNDED,
     );
+    let server = kind != "client" && !force_client;
+    let mut phases = Vec::new();
+    let mut failure_cursor = 0;
+    let mut checkpoint = |stage: &str, host: &StdHost, failures: &[String]| {
+        if parity_facts {
+            phases.push(serde_json::json!({
+                "stage": stage, "failures": &failures[failure_cursor..],
+                "registrations": horizon_native_java::verdict::registration_facts(host),
+                "events": horizon_native_java::verdict::event_facts(host, &jar, server),
+            }));
+            failure_cursor = failures.len();
+        }
+    };
+    checkpoint("bootstrap_mixins", &host, &failures);
     let booted = failures.is_empty();
     for (index, entry) in entrypoints.iter().enumerate().filter(|_| booted) {
         let stage = entry_stages.get(index).unwrap_or(&kind);
@@ -1051,16 +1072,39 @@ fn main() -> ExitCode {
     // built (`neoforge_inject.rs`); a failed injection fails that container.
     // Then NeoForge's loading stages, each followed by its deferred work
     // (`neoforge_lifecycle.rs`): what the jar's lifecycle listeners do is part of its load.
+    if booted {
+        checkpoint("entrypoints", &host, &failures);
+    }
     if ran > 0 {
         let budget = horizon_native_java::ExecutionBudget::UNBOUNDED;
         failures.extend(jar.inject_event_subscribers(&mut host, &budget, &failed_classes));
+        checkpoint("inject_event_subscribers", &host, &failures);
         for stage in horizon_native_java::neoforge_lifecycle::LoadingStage::ALL {
             failures.extend(jar.run_loading_stage(stage, &mut host, &budget));
             failures.extend(jar.run_deferred_work(&mut host, &budget));
+            if parity_facts {
+                checkpoint(&format!("lifecycle.{stage:?}"), &host, &failures);
+            }
         }
         jar.populate_block_shapes(&mut host, &budget);
         // The items' default components of the jar's own types, once those are registered.
         jar.declare_jar_component_defaults(&mut host);
+        checkpoint("content_defaults", &host, &failures);
+    }
+    if parity_facts {
+        let counted_calls = horizon_native_java::verdict::counted_calls(&host);
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "ok", "kind": kind, "phases": phases, "ran": ran,
+                "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), host.unknown_host_call_count()),
+                "failed": failures, "counted_calls": counted_calls,
+                "unknown_host_call_count": host.unknown_host_call_count(),
+                "registrations": horizon_native_java::verdict::registration_facts(&host),
+                "game_listeners": horizon_native_java::verdict::event_facts(&host, &jar, server),
+            })
+        );
+        return ExitCode::SUCCESS;
     }
     let error = (ran == 0).then(|| failures.join("; "));
     match error {
@@ -1400,9 +1444,18 @@ mod tests {
     }
 
     #[test]
+    fn parity_facts_are_opt_in() {
+        let legacy = parse(&["--json", "mod.jar"]).unwrap();
+        let parity = parse(&["mod.jar", "--parity-facts"]).unwrap();
+        assert!(legacy.json && !legacy.parity_facts);
+        assert!(parity.json && parity.parity_facts);
+    }
+
+    #[test]
     fn json_flag_is_position_independent() {
         let expected = Cli {
             json: true,
+            parity_facts: false,
             mixin_plans: false,
             weave: None,
             links: Vec::new(),
@@ -1425,6 +1478,7 @@ mod tests {
             parse(&["--client-role", "mod.jar", "main"]),
             Some(Cli {
                 json: false,
+                parity_facts: false,
                 mixin_plans: false,
                 weave: None,
                 links: Vec::new(),
@@ -1442,6 +1496,7 @@ mod tests {
     fn mixin_plan_flag_is_position_independent() {
         let expected = Cli {
             json: false,
+            parity_facts: false,
             mixin_plans: true,
             weave: None,
             links: Vec::new(),
@@ -1460,6 +1515,7 @@ mod tests {
     fn weave_flag_takes_its_value_and_is_position_independent() {
         let expected = Cli {
             json: false,
+            parity_facts: false,
             mixin_plans: false,
             weave: Some("out.jar".into()),
             links: Vec::new(),
@@ -1483,6 +1539,7 @@ mod tests {
     fn link_and_game_version_flags_take_their_values() {
         let expected = Cli {
             json: false,
+            parity_facts: false,
             mixin_plans: false,
             weave: None,
             links: vec!["a.jar".into(), "b.jar".into()],
@@ -1515,6 +1572,7 @@ mod tests {
     fn game_block_class_table_flag_takes_its_value() {
         let expected = Cli {
             json: false,
+            parity_facts: false,
             mixin_plans: false,
             weave: None,
             links: Vec::new(),
@@ -1538,6 +1596,7 @@ mod tests {
             parse(&["mod.jar"]),
             Some(Cli {
                 json: false,
+                parity_facts: false,
                 mixin_plans: false,
                 weave: None,
                 links: Vec::new(),

@@ -334,6 +334,15 @@ impl StdHost {
         heap
     }
 
+    /// Collect the live host at a parity benchmark checkpoint with its resident roots.
+    #[doc(hidden)]
+    pub fn parity_gc_checkpoint(&mut self) {
+        let mut heap = std::mem::take(&mut self.heap);
+        let roots = heap.roots.clone();
+        collect(&mut heap, self, &roots);
+        self.heap = heap;
+    }
+
     /// What the last collection walked and kept, if one ran.
     pub fn last_collection(&self) -> Option<&CollectionStats> {
         self.heap.last.as_ref()
