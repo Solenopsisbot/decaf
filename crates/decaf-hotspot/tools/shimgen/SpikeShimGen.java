@@ -377,6 +377,16 @@ final class SpikeShimGen {
         return out;
     }
 
+    /** Reflection does not specify an order. Fix it before selecting duplicate signatures
+     * or allocating constant-pool entries for generated library adapters. */
+    static Method[] ordered(Method[] methods) {
+        java.util.Arrays.sort(methods, java.util.Comparator.comparing(Method::getName)
+                .thenComparing(m -> java.lang.invoke.MethodType.methodType(m.getReturnType(),
+                        m.getParameterTypes()).descriptorString())
+                .thenComparing(m -> m.getDeclaringClass().getName()));
+        return methods;
+    }
+
     byte[] libraryInterfaceImpl(Class<?> k) {
         return ClassFile.of().build(ClassDesc.ofInternalName(implName(k.getName().replace('.', '/'))), cb -> {
             cb.withFlags(ACC_PUBLIC | ACC_SUPER | ACC_SYNTHETIC);
@@ -400,7 +410,7 @@ final class SpikeShimGen {
             cb.withSuperclass(ClassDesc.ofInternalName(name));
             Set<String> seen = new HashSet<>();
             for (Class<?> c = k; c != null && c != Object.class; c = c.getSuperclass()) {
-                for (Method m : c.getDeclaredMethods()) {
+                for (Method m : ordered(c.getDeclaredMethods())) {
                     int mod = m.getModifiers();
                     if (Modifier.isStatic(mod) || Modifier.isFinal(mod) || Modifier.isPrivate(mod) || m.isSynthetic()
                             || !(Modifier.isPublic(mod) || Modifier.isProtected(mod))) continue;
@@ -427,7 +437,7 @@ final class SpikeShimGen {
 
     /** Every abstract method of a library interface, dispatched by name. */
     void namedMethods(ClassBuilder cb, Class<?> k, Set<String> seen) {
-        for (Method m : k.getMethods()) {
+        for (Method m : ordered(k.getMethods())) {
             if (!Modifier.isAbstract(m.getModifiers()) || Modifier.isStatic(m.getModifiers())) continue;
             String desc = java.lang.invoke.MethodType.methodType(m.getReturnType(), m.getParameterTypes())
                     .toMethodDescriptorString();

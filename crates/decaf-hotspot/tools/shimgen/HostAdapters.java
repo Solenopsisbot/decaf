@@ -26,9 +26,9 @@ final class HostAdapters {
             Class<?> k = Class.forName(owner.replace('/', '.'), false, HostAdapters.class.getClassLoader());
             List<Mem> out = new ArrayList<>();
             for (Class<?> p = k; p != null; p = p.getSuperclass()) {
-                for (Method m : p.getDeclaredMethods()) out.add(libMethod(m));
+                for (Method m : ordered(p.getDeclaredMethods())) out.add(libMethod(m));
             }
-            for (Method m : k.getMethods()) out.add(libMethod(m));
+            for (Method m : ordered(k.getMethods())) out.add(libMethod(m));
             return out;
         } catch (ClassNotFoundException | LinkageError e) {
             // An adapter cannot implement declarations whose library is absent.
