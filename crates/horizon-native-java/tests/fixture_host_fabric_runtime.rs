@@ -391,31 +391,47 @@ fn real_loader_dependency_version_accessors_are_exact_or_counted() {
         &jar,
         r#"{"id":"probe-fixture","version":"1.0","schemaVersion":1,"depends":{"a":">=1"},"recommends":{"b":">=1"},"suggests":{"c":">=1"},"conflicts":{"d":">=1"},"breaks":{"e":">=1"}}"#,
     );
-    let mut host = fixture
-        .jar
-        .seed_host(StdHost::new().with_environment_type("SERVER"));
-    let result = fixture.jar.invoke_method_with_args(
-        "demo/Containers",
-        "dependencyAccessors",
-        "()Ljava/lang/String;",
-        None,
-        &[],
-        &mut host,
-    );
-    let real = "DEPENDS:a:1:1;RECOMMENDS:b:1:1;SUGGESTS:c:1:1;CONFLICTS:d:1:1;BREAKS:e:1:1;";
-    if !matches!(&result, Ok(horizon_native_java::Value::Ref(Some(text))) if text == real) {
+    // Each accessor's answer is exact, or the accessor is counted. Since #705 a
+    // counted reference answer is opaque, so the probe's `.size()` on it
+    // refuses (`UnknownValueUsed`) naming that accessor; each accessor gets
+    // its own probe so a refusal on the first cannot hide the second.
+    for (method, real, accessor) in [
+        (
+            "dependencyAccessors",
+            "DEPENDS:a:1:1;RECOMMENDS:b:1:1;SUGGESTS:c:1:1;CONFLICTS:d:1:1;BREAKS:e:1:1;",
+            "ModDependency#getVersionRequirements()Ljava/util/Collection;",
+        ),
+        (
+            "dependencyIntervals",
+            "DEPENDS:a:1;RECOMMENDS:b:1;SUGGESTS:c:1;CONFLICTS:d:1;BREAKS:e:1;",
+            "ModDependency#getVersionIntervals()Ljava/util/List;",
+        ),
+    ] {
+        let mut host = fixture
+            .jar
+            .seed_host(StdHost::new().with_environment_type("SERVER"));
+        let result = fixture.jar.invoke_method_with_args(
+            "demo/Containers",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        if matches!(&result, Ok(horizon_native_java::Value::Ref(Some(text))) if text == real) {
+            continue;
+        }
         assert!(
-            host.unknown_host_calls().iter().any(|(call, _)| call
-                .ends_with("ModDependency#getVersionRequirements()Ljava/util/Collection;")),
-            "result={result:?}, unknown={:?}",
+            matches!(&result, Err(horizon_native_java::NativeError::UnknownValueUsed { call })
+                if format!("{}#{}{}", call.owner, call.name, call.descriptor).ends_with(accessor)),
+            "{method}: result={result:?}, unknown={:?}",
             host.unknown_host_calls()
         );
         assert!(
             host.unknown_host_calls()
                 .iter()
-                .any(|(call, _)| call
-                    .ends_with("ModDependency#getVersionIntervals()Ljava/util/List;")),
-            "result={result:?}, unknown={:?}",
+                .any(|(call, _)| call.ends_with(accessor)),
+            "{method}: result={result:?}, unknown={:?}",
             host.unknown_host_calls()
         );
     }

@@ -120,4 +120,16 @@ public final class Containers {
         return out.toString();
     }
 
+    // getVersionIntervals on its own: in dependencyAccessors a counted (opaque)
+    // getVersionRequirements answer refuses before this accessor is reached.
+    public static String dependencyIntervals() {
+        var m = mod("probe-fixture").getMetadata();
+        StringBuilder out = new StringBuilder();
+        for (var d : m.getDependencies()) {
+            out.append(d.getKind()).append(':').append(d.getModId()).append(':');
+            out.append(d.getVersionIntervals().size()).append(';');
+        }
+        return out.toString();
+    }
+
 }
