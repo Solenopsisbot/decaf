@@ -34,7 +34,10 @@ pub(crate) const BOUND: &[(&str, &str)] = &[
         "player_clone",
         "player_clone: ServerPlayer.restoreFrom TAIL",
     ),
-    ("player_died", "player_died: ServerPlayer.die HEAD"),
+    (
+        "player_died",
+        "living_death (minecraft:player): ServerPlayer.die HEAD, once the death is not cancelled",
+    ),
     (
         "living_death",
         "living_death: LivingEntity.die HEAD (mobs; listen only)",
@@ -1123,6 +1126,42 @@ pub(crate) mod tests {
             Some(attacker.marker())
         );
         assert!(attack_target(&state, 9, "minecraft:player").is_none());
+    }
+
+    /// `server_stopping` v2 is not told after a failed start or tick loop, where vanilla's
+    /// `stopServer` (and so a HEAD Mixin there) still runs. `server_stopped` counts that on each
+    /// jar with such a callback, only when `server_stopping` was not told for the server, and
+    /// only once per stop.
+    #[test]
+    fn a_stop_server_head_callback_that_was_never_told_is_counted() {
+        let java = crate::HorizonJava::default();
+        let stops = "@Mixin(MinecraftServer.class) public class Stops { \
+               @Inject(method = \"stopServer\", at = @At(\"HEAD\")) \
+               private void onStop(CallbackInfo ci) { System.out.println(\"stopping\"); } }";
+        let ticks = "@Mixin(MinecraftServer.class) public class Ticks { \
+               @Inject(method = \"tickServer\", at = @At(\"TAIL\")) \
+               private void onTick(java.util.function.BooleanSupplier hasTime, CallbackInfo ci) {} }";
+        {
+            let mut state = crate::game_dispatch::lock_state(&java);
+            state.jars.push(load("stops", "Stops", stops));
+            state.jars.push(load("ticks", "Ticks", ticks));
+        }
+        let not_told = |java: &crate::HorizonJava, jar: usize| {
+            crate::game_dispatch::lock_state(java).jars[jar]
+                .host
+                .unknown_host_calls()
+                .into_iter()
+                .find(|(key, _)| key == "bridge: sunrise#server_stopping:not_told")
+                .map_or(0, |(_, count)| count)
+        };
+        // An orderly stop told `server_stopping`: nothing is counted.
+        crate::game_dispatch::lock_state(&java).stopping_told = true;
+        java.count_untold_stopping();
+        assert_eq!((not_told(&java, 0), not_told(&java, 1)), (0, 0));
+        // The next stop was not told (a failed start): the `stopServer` HEAD callback's jar is
+        // counted, the other is not.
+        java.count_untold_stopping();
+        assert_eq!((not_told(&java, 0), not_told(&java, 1)), (1, 0));
     }
 
     /// On a dedicated server Horizon fires no server tick during the empty pause, where

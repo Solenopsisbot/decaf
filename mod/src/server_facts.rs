@@ -113,10 +113,19 @@ pub(crate) fn server_facts(host: &dyn ServerHost) -> ServerFacts {
 /// (at `server_about_to_start`) or the host cannot read one, so
 /// `getGameRules()` refuses instead of answering defaults.
 pub(crate) fn game_rules(host: &dyn ServerHost) -> BTreeMap<String, GameRuleValue> {
-    host.levels()
-        .list_levels()
+    crate::server_levels(host)
         .into_iter()
-        .find_map(|level| level.game_rules(host).ok())
+        .find_map(|level| {
+            // The visit lends each rule; a refused read (stale level, no backend) lists none.
+            let mut rules = Vec::new();
+            level
+                .visit_game_rules(host, &mut |id, value| {
+                    rules.push((id.to_owned(), value));
+                    std::ops::ControlFlow::Continue(())
+                })
+                .ok()
+                .map(|_| rules)
+        })
         .map(rule_facts)
         .unwrap_or_default()
 }

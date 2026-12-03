@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex, TryLockError};
 
 use mod_api::client::hud_layout::Blend;
 use mod_api::{
-    ClientHost, DrawContext, GuiDraw, MenuScreen, MenuScreenFactory, MenuScreenFrame,
-    MenuScreenLayout, MenuScreenOpen, ScreenSlot,
+    ClientHost, DrawContext, GuiBlitRegion, GuiCanvas, GuiDrawError, MenuScreen, MenuScreenFactory,
+    MenuScreenFrame, MenuScreenLayout, MenuScreenOpen, ScreenSlot,
 };
 
 use super::{LoadedJar, State};
@@ -351,7 +351,7 @@ impl State {
                     .note_unknown_game_hook(&format!("sunrise#menu_screen:undrawable_{reason}")),
             }
         }
-        if !draws.is_empty() && draw.gui_paint(&draws).is_err() {
+        if !draws.is_empty() && paint(draw, &draws).is_err() {
             loaded
                 .host
                 .note_unknown_game_hook("sunrise#menu_screen:gui_paint_refused");
@@ -660,6 +660,124 @@ fn blit_texture(texture: &str) -> Option<String> {
     })
 }
 
+/// One `GuiGraphicsExtractor` draw in whole GUI pixels, as the screen's recorded ops become
+/// before [`paint`] hands them to Sunrise's canvas. (The SDK's own op list, `GuiDraw`, went with
+/// `DrawContext::gui_paint` in sdk-814d486; this keeps its shape.)
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum GuiDraw {
+    /// `blit(pipeline, texture, x, y, u, v, w, h, srcW, srcH, texW, texH, color)`; `texture` is
+    /// the path under `textures/` without `.png`.
+    Blit {
+        texture: String,
+        blend: Blend,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        uv: [f32; 2],
+        src: [i32; 2],
+        tex: [i32; 2],
+        color: u32,
+    },
+    /// `fill(x0, y0, x1, y1, color)`, the corners sorted.
+    Fill {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        color: u32,
+    },
+    /// `fillGradient(x0, y0, x1, y1, top, bottom)`.
+    FillGradient {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        top: u32,
+        bottom: u32,
+    },
+    /// `blitSprite(pipeline, sprite, x, y, w, h, color)`.
+    Sprite {
+        sprite: String,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: u32,
+        blend: Blend,
+    },
+    /// `text(font, text, x, y, argb, dropShadow)`.
+    Text {
+        text: mod_api::Text,
+        x: i32,
+        y: i32,
+        color: u32,
+        shadow: bool,
+    },
+}
+
+/// Paint `ops` in order as one drawing group (`DrawContext::draw_gui`): any refused op
+/// discards the whole group, as `gui_paint` refused a list before.
+pub(crate) fn paint(draw: &mut dyn DrawContext, ops: &[GuiDraw]) -> Result<(), GuiDrawError> {
+    let rect = |x: i32, y: i32, w: i32, h: i32| [x as f32, y as f32, w as f32, h as f32];
+    draw.draw_gui(&mut |canvas: &mut dyn GuiCanvas| {
+        for op in ops {
+            match op {
+                GuiDraw::Blit {
+                    texture,
+                    blend,
+                    x,
+                    y,
+                    w,
+                    h,
+                    uv,
+                    src,
+                    tex,
+                    color,
+                } => canvas.blit(
+                    texture,
+                    rect(*x, *y, *w, *h),
+                    GuiBlitRegion::new(*uv, *src, *tex),
+                    *color,
+                    *blend,
+                )?,
+                GuiDraw::Fill {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    color,
+                } => canvas.fill(rect(*x0, *y0, x1 - x0, y1 - y0), *color)?,
+                GuiDraw::FillGradient {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    top,
+                    bottom,
+                } => canvas.fill_gradient(rect(*x0, *y0, x1 - x0, y1 - y0), *top, *bottom)?,
+                GuiDraw::Sprite {
+                    sprite,
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    blend,
+                } => canvas.blit_sprite(sprite, rect(*x, *y, *w, *h), None, *color, *blend)?,
+                GuiDraw::Text {
+                    text,
+                    x,
+                    y,
+                    color,
+                    shadow,
+                } => canvas.text(text, [*x as f32, *y as f32], *color, *shadow)?,
+            }
+        }
+        Ok(())
+    })
+}
+
 /// One recorded `GuiGraphicsExtractor` op as Sunrise's GUI op, or why it has none.
 pub(crate) fn gui_draw(host: &dyn ClientHost, op: &DrawOp) -> Result<GuiDraw, &'static str> {
     gui_draw_with(op, &|text| api_text(host, text))
@@ -684,7 +802,7 @@ pub(crate) fn gui_draw_with(
         } => {
             let [x, y, w, h] = rect(*dst).ok_or("blit_off_pixel")?;
             GuiDraw::Blit {
-                texture: blit_texture(texture).ok_or("blit_texture_path")?.into(),
+                texture: blit_texture(texture).ok_or("blit_texture_path")?,
                 blend: Blend::Textured,
                 x,
                 y,
@@ -731,12 +849,11 @@ pub(crate) fn gui_draw_with(
         } => {
             let [x, y, w, h] = rect(*r).ok_or("sprite_off_pixel")?;
             GuiDraw::Sprite {
-                sprite: sprite.clone().into(),
+                sprite: sprite.clone(),
                 x,
                 y,
                 w,
                 h,
-                region: None,
                 color: *argb,
                 blend: Blend::Textured,
             }

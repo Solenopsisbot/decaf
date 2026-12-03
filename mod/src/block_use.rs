@@ -8,7 +8,7 @@
 //!
 //! The jar's host holds at most one Java menu per player, the one vanilla would have as the
 //! `ServerPlayer`'s `containerMenu`, and only while Sunrise shows it under the same window id:
-//! a refused open drops it at once, a close (`menu_closed`) runs its `removed` and drops it, and
+//! a refused open drops it at once, a close (`menu_removed`) runs its `removed` and drops it, and
 //! logout and a new server drop it ([`crate::runtime::StdHost::player_open_menu`]). Sunrise's
 //! window ids are the real `containerCounter`, so every open Sunrise reports
 //! (`player_container_open`) keeps each jar's counter in step.
@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use mod_api::{
-    BlockClick, BlockPart, Hand, InteractionResult, LogicalSide, MenuReplace, ModMenuOpen,
-    OpenMenuError, PlayerRef, ServerHost, UseItemOnEvent, UseWithoutItemEvent,
+    BlockClick, BlockPart, Hand, HostSide, InteractionResult, LogicalSide, MenuReplace,
+    ModMenuOpen, OpenMenuError, PlayerRef, ServerHost, UseItemOnEvent, UseWithoutItemEvent,
 };
 use serde_json::json;
 
@@ -156,7 +156,7 @@ impl JavaBlockUsePart {
         with_item: bool,
     ) -> Option<InteractionResult> {
         // The Java run holds the state lock; Sunrise's menu calls run without it, since
-        // opening and closing a window fires `player_container_open` and `menu_closed`, which
+        // opening and closing a window fires `player_container_open` and `menu_removed`, which
         // this mod listens to and which take the lock themselves.
         let (jar_index, jar_id, outcome) =
             self.run_java(&mut *host, state_val, click, with_item)?;
@@ -509,19 +509,29 @@ pub(crate) fn player_container(
 
 #[mod_api::sunrise_part]
 impl BlockPart for JavaBlockUsePart {
+    /// `use_item_on` v2 is also asked on the client (prediction). The Java block's `useItemOn`
+    /// runs only on the server here, as it did when the hook was server-only: the client
+    /// defers to the template (`None`), which is what it did when it was not asked.
     fn use_item_on(
         &self,
-        host: &mut dyn ServerHost,
+        host: HostSide<'_>,
         event: &mut UseItemOnEvent<'_>,
     ) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return None;
+        };
         self.dispatch(host, event.state, event.click, true)
     }
 
+    /// `use_without_item` v2: server only, as [`Self::use_item_on`].
     fn use_without_item(
         &self,
-        host: &mut dyn ServerHost,
+        host: HostSide<'_>,
         event: &mut UseWithoutItemEvent<'_>,
     ) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return None;
+        };
         self.dispatch(host, event.state, event.click, false)
     }
 }
@@ -847,13 +857,14 @@ pub(crate) fn record_menu_outcome(jar: &mut LoadedJar, player_uuid: u128, applie
     }
 }
 
-/// `menu_closed`: a window a mod opened closed (the player closed it, something replaced it, or
-/// the player left). A jar that holds its Java menu runs the menu's close
+/// `MenuPart::menu_removed` (`AbstractContainerMenu.removed`, which replaced the pinned SDK's
+/// `menu_removed` hook): a window a mod opened closed (the player closed it, something replaced
+/// it, or the player left). A jar that holds its Java menu runs the menu's close
 /// (`ServerPlayer.doCloseContainer`: its `removed(player)`) under the state lock; whatever that
 /// `removed` opened or closed then goes out on Sunrise without the lock (which those calls'
 /// own hooks take), and is recorded under it again.
 pub(crate) fn menu_closed(
-    java: &crate::HorizonJava,
+    java: &dyn crate::game_dispatch::LockState,
     host: &mut dyn ServerHost,
     player_uuid: u128,
     window: i32,
@@ -863,7 +874,7 @@ pub(crate) fn menu_closed(
         return;
     }
     let closes = {
-        let mut state = java.lock();
+        let mut state = java.lock_state();
         run_menu_closes(&mut state, host, player_uuid, window)
     };
     let delivered: Vec<(usize, String, Vec<MenuApplied>, Vec<&'static str>)> = closes
@@ -872,7 +883,7 @@ pub(crate) fn menu_closed(
             let applied = apply_menu_effects(host, player_uuid, &effects, &openings);
             // A menu the `removed` opened shows what Java put in it, as a block use's does.
             let contents = crate::live_menu::opened_window_contents(
-                &mut java.lock(),
+                &mut java.lock_state(),
                 &*host,
                 index,
                 &id,
@@ -891,7 +902,7 @@ pub(crate) fn menu_closed(
     {
         return;
     }
-    let mut state = java.lock();
+    let mut state = java.lock_state();
     for (index, id, applied, counted) in delivered {
         let Some(jar) = state.jars.get_mut(index).filter(|jar| jar.row.id == id) else {
             continue;
@@ -1126,16 +1137,32 @@ fn try_open_sunrise_menu(
     request.data = data;
     request.pos = effect.access_pos;
     request.replace = MenuReplace::CloseFirst;
-    let result = player_ref.open_mod_menu(host, request);
+    // Since sdk-814d486 the open answers the menu's handle; its window id is the live menu's
+    // container id, which a staged open (in a transaction, or asked during a menu's removal)
+    // does not have yet.
+    let result = player_ref
+        .open_mod_menu(host, request)
+        .map(|menu| menu.map(|menu| menu.container_id(&*host)));
     classify_open_mod_menu_result(menu_id, result)
 }
 
+/// What Sunrise did with an open: the opened menu's window id (`None` inside when the open is
+/// staged), `None` when a mod cancelled it, or the refusal.
 fn classify_open_mod_menu_result(
     menu_id: &str,
-    result: Result<Option<i32>, OpenMenuError>,
+    result: Result<Option<Option<i32>>, OpenMenuError>,
 ) -> SunriseMenuAttempt {
     match result {
-        Ok(Some(window_id)) => SunriseMenuAttempt::Opened(window_id),
+        Ok(Some(Some(window_id))) => SunriseMenuAttempt::Opened(window_id),
+        // The menu installs later, under a window id nobody knows yet: the Java menu cannot be
+        // bridged to it, so the jar does not hold it (its clicks are counted, never run).
+        Ok(Some(None)) => SunriseMenuAttempt::Refused {
+            hook_tag: "sunrise#openModMenu:staged",
+            reason: format!(
+                "openMenu: Sunrise staged opening `{menu_id}` (a transaction or a menu removal); \
+                 its window id is not known until it installs"
+            ),
+        },
         Ok(None) => SunriseMenuAttempt::Refused {
             hook_tag: "sunrise#openModMenu:cancelled",
             reason: format!("openMenu: Sunrise cancelled opening `{menu_id}`"),
@@ -1431,9 +1458,16 @@ mod tests {
     #[test]
     fn open_mod_menu_outcome_classification_counts_every_refusal_by_name() {
         assert_eq!(
-            classify_open_mod_menu_result("demo:bench", Ok(Some(4))),
+            classify_open_mod_menu_result("demo:bench", Ok(Some(Some(4)))),
             SunriseMenuAttempt::Opened(4)
         );
+        assert!(matches!(
+            classify_open_mod_menu_result("demo:bench", Ok(Some(None))),
+            SunriseMenuAttempt::Refused {
+                hook_tag: "sunrise#openModMenu:staged",
+                ..
+            }
+        ));
         assert!(matches!(
             classify_open_mod_menu_result("demo:bench", Ok(None)),
             SunriseMenuAttempt::Refused {

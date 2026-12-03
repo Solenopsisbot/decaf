@@ -1,11 +1,12 @@
 //! The live Java menu bridge (`live_menu.rs`) driven through Sunrise's own hook dispatch: a
 //! block's `use_without_item` (the real `BlockPart`), `menu_clicked` (`mod_api::dispatch_menu_clicked`
-//! over the installed `MenuPart`), `player_tick_post` and `menu_closed` (`dispatch_*` over the
-//! installed mod), on a test host that keeps a player, their inventory, their container counter
-//! and one blockless owned mod menu the way Sunrise's are described: owned slots written through
-//! `ItemPlace::MenuSlot`, the cursor through `ItemPlace::PlayerCursor`, the inventory through
-//! `PlayerRef::set_inventory_slot`, all journalled, and a window close that puts the cursor back
-//! into the inventory before `menu_closed` is heard.
+//! over the installed `MenuPart`), `player_tick_post` and `player_container_close` (`dispatch_*`
+//! over the installed mod) and `menu_removed` (over the menu type's `MenuPart`), on a test host
+//! that keeps a player, their inventory, their container counter and one blockless owned mod
+//! menu the way Sunrise's are described: owned slots written through `ItemPlace::MenuSlot`, the
+//! cursor through `ItemPlace::PlayerCursor`, the inventory through `PlayerRef::set_inventory_slot`,
+//! all journalled, and a window close that puts the cursor back into the inventory before the
+//! close is heard.
 //!
 //! The menus are the jar's own: a javac-built two-input combiner (`demo.BenchMenu`, the same
 //! sources as `crates/horizon-native-java/tests/fixtures/live_menu`, whose Java 25 oracle pins
@@ -26,13 +27,12 @@ use mod_api::testing::{FakeHost, FakeJournal};
 use mod_api::{
     Backend, BackendMut, BlockClick, BlockHit, BlockKey, BlockState, EntityRef, Hand, Hooks, Host,
     HostSide, Identifier, InteractionResult, InventoryView, ItemKey, ItemPlace, ItemResource,
-    ItemStack, ItemStackView, LevelDimension, LevelRef, LivingRef, LogicalSide, MenuClosedEvent,
-    MenuDataRefusal, MenuKey, MenuRef, MenuSlotBacking, ModEntry, ModMenuOpen, OpenMenuError,
-    PlayerDataRefusal, PlayerRef, PlayerTickPostEvent, Registrar, RegistrationContext, ServerHost,
-    StackWriteError, StatType, Text, TransactionContext, TransactionScopeError,
-    TransactionUnavailable, WorldEpoch,
+    ItemStack, ItemStackView, LevelDimension, LevelRef, LivingRef, LogicalSide, MenuDataRefusal,
+    MenuKey, MenuRef, MenuSlotBacking, ModEntry, ModMenuOpen, OpenMenuError, PlayerDataRefusal,
+    PlayerRef, PlayerTickPostEvent, Registrar, RegistrationContext, ServerHost, StackWriteError,
+    StatType, Text, TransactionContext, TransactionScopeError, TransactionUnavailable, WorldEpoch,
 };
-use mod_api::{EntityTickListenedEvent, EntityTickPostEvent, EntityTickPreEvent, Players};
+use mod_api::{EntityTickPostEvent, EntityTickPreEvent, Flow, Players};
 use zip::write::SimpleFileOptions;
 
 use crate::block_use::{FailedCall, JavaBlockUsePart};
@@ -176,8 +176,15 @@ struct MenuTestHost {
     block: String,
     tick_count: i32,
     eye: [f64; 3],
-    /// `menu_closed` notices waiting for the game to deliver them, as Sunrise queues them.
-    closes: RefCell<VecDeque<(i32, Vec<Option<ItemStack>>)>>,
+    /// Closes waiting for the game to tell them, as Sunrise queues them: the menu type, window,
+    /// generation and the owned slots' final values.
+    closes: RefCell<VecDeque<(String, i32, u64, Vec<Option<ItemStack>>)>>,
+    /// The window and generation of the menu being told closed: its handle still reads during
+    /// `player_container_close`, as the game's does.
+    closing: Option<(i32, u64)>,
+    /// Whether a close is also told through `player_container_close` (the game always does;
+    /// a test that checks the menu part's own `menu_removed` alone turns it off).
+    tell_container_close: bool,
     /// Every `open_mod_menu` request the bridge made: (menu, title as JSON, pos).
     opens: Vec<(String, Option<[i32; 3]>)>,
     /// The level's live `Level.random`, Sunrise's own `LegacyRandomSource`, which
@@ -227,6 +234,8 @@ impl MenuTestHost {
             tick_count: 1200,
             eye: [12.5, 66.62, -5.5],
             closes: RefCell::default(),
+            closing: None,
+            tell_container_close: true,
             opens: Vec::new(),
             level_random: None,
             sound_seeds: mod_api::LegacyRandomSource::new(SOUND_SEED_STREAM),
@@ -377,8 +386,8 @@ impl MenuTestHost {
     }
 
     /// The window closes as `ServerPlayer.doCloseContainer` does on Sunrise: the cursor goes
-    /// back into the inventory, the menu is gone, and `menu_closed` (with the generic owned
-    /// menu's final slots) is queued.
+    /// back into the inventory, the menu is gone, and the menu part's `menu_removed` (with the
+    /// generic owned menu's final slots) is queued.
     fn close_window(&mut self) -> bool {
         let Some(open) = self.world.menu.take() else {
             return false;
@@ -392,20 +401,53 @@ impl MenuTestHost {
                 self.world.spawned.push((cursor, at));
             }
         }
-        self.closes
-            .borrow_mut()
-            .push_back((open.window, open.owned.clone()));
+        self.closes.borrow_mut().push_back((
+            open.menu.clone(),
+            open.window,
+            open.generation,
+            open.owned.clone(),
+        ));
         true
     }
 
-    /// Deliver the queued `menu_closed` notices through the installed mods.
+    /// Tell the queued closes as the game does: the menu type's part's `menu_removed` (asked
+    /// only when the mod owns the menu type, which no test installation says here, so the
+    /// close runs from the hook that follows), then `player_container_close` with the closing
+    /// menu's handle. `player` is `None` in `menu_removed` once the player has gone.
     fn deliver_closes(&mut self) {
         loop {
             let next = self.closes.borrow_mut().pop_front();
-            let Some((window, owned)) = next else {
+            let Some((menu, window, generation, owned)) = next else {
                 return;
             };
-            mod_api::dispatch_menu_closed(self, UUID, window, None, &owned);
+            let player = self.present.then(|| self.player_ref());
+            mod_api::dispatch_menu_removed(
+                self,
+                mod_api::calls::MenuRemovedCall {
+                    menu: &menu,
+                    block: None,
+                    player,
+                    uuid: UUID,
+                    window,
+                    opening_hand: None,
+                    owned_slots: &owned,
+                },
+            );
+            if !self.tell_container_close {
+                continue;
+            }
+            let player = self.player_ref();
+            self.closing = Some((window, generation));
+            mod_api::dispatch_player_container_close(
+                self,
+                player,
+                &menu,
+                None,
+                Some(mod_api::__private::game::menu_ref(
+                    player, window, generation,
+                )),
+            );
+            self.closing = None;
         }
     }
 
@@ -432,25 +474,22 @@ impl MenuTestHost {
     /// `ServerPlayer.tick`, in which `between` runs as `gameMode.tick` would, `entity_tick_post`),
     /// then the connection's `doTick` (`player_tick_post`), then queued closes.
     fn tick_with(&mut self, between: impl FnOnce(&mut Self)) {
-        let mut listened = false;
-        mod_api::dispatch_entity_tick_listened(HostSide::Server(self), &mut listened);
-        if listened {
-            let mut canceled = Vec::new();
-            mod_api::dispatch_entity_tick_pre(
-                HostSide::Server(self),
-                "minecraft:overworld",
-                &[ENTITY_ID],
-                &["minecraft:player"],
-                &mut canceled,
-            );
-        }
+        // `entity_tick_pre`/`_post` v5: told for each ticking entity, one per call.
+        let mut canceled = false;
+        mod_api::dispatch_entity_tick_pre(
+            HostSide::Server(self),
+            "minecraft:overworld",
+            ENTITY_ID,
+            "minecraft:player",
+            &mut canceled,
+        );
         between(self);
-        if listened {
+        if !canceled {
             mod_api::dispatch_entity_tick_post(
                 HostSide::Server(self),
                 "minecraft:overworld",
-                &[ENTITY_ID],
-                &["minecraft:player"],
+                ENTITY_ID,
+                "minecraft:player",
             );
         }
         let player = self.player_ref();
@@ -466,7 +505,7 @@ impl MenuTestHost {
     }
 
     /// The player disconnects: Sunrise takes them off the list, drops their cursor
-    /// (`MenuRemoval::Disconnected`), closes the window and tells `menu_closed` after.
+    /// (`MenuRemoval::Disconnected`), closes the window and tells `menu_removed` after.
     fn disconnect(&mut self) {
         self.present = false;
         self.close_window();
@@ -604,39 +643,20 @@ mod_api::impl_host_areas!(
     )
 );
 
-/// The mod's `config/` folder as the server-stop report writes it: written, then read back
-/// from the rows ([`report_row`]), so its bytes are dropped.
-struct DiscardedReport;
-impl mod_api::ConfigFiles for DiscardedReport {
-    fn read(&self, _file: &mod_api::ConfigPath) -> Result<Vec<u8>, mod_api::ConfigFileError> {
-        Err(mod_api::ConfigFileError::NotFound)
-    }
-    fn write(
-        &self,
-        _file: &mod_api::ConfigPath,
-        _bytes: &[u8],
-    ) -> Result<(), mod_api::ConfigFileError> {
-        Ok(())
-    }
-    fn list(
-        &self,
-        _folder: &mod_api::ConfigPath,
-        _after: Option<&str>,
-        _limit: u32,
-    ) -> Result<Vec<mod_api::ConfigEntry>, mod_api::ConfigFileError> {
-        Ok(Vec::new())
-    }
-    fn stat(
-        &self,
-        _path: &mod_api::ConfigPath,
-    ) -> Result<Option<mod_api::ConfigStat>, mod_api::ConfigFileError> {
-        Ok(None)
-    }
-    fn remove(&self, _file: &mod_api::ConfigPath) -> Result<bool, mod_api::ConfigFileError> {
-        Ok(false)
-    }
+/// The mod's `config/` folder as the server-stop report writes it (with `std::fs`, under
+/// `ConfigHost::config_dir`): a folder of this test process's own, which the tests never read
+/// back (they read the rows, [`report_row`]).
+fn discarded_config_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::temp_dir()
+            .join(format!(
+                "horizon-java-live-menu-test-{}",
+                std::process::id()
+            ))
+            .join("config")
+    })
 }
-static DISCARDED_REPORT: DiscardedReport = DiscardedReport;
 
 impl mod_api::prelude::ConfigHost for MenuTestHost {
     fn dist(&self) -> mod_api::Dist {
@@ -648,12 +668,8 @@ impl mod_api::prelude::ConfigHost for MenuTestHost {
     fn on(&self, _mod_id: &str) -> bool {
         true
     }
-    fn setting(&self, _mod_id: &str, _key: &str) -> Option<String> {
-        None
-    }
-    fn set_setting(&self, _mod_id: &str, _key: &str, _value: &str) {}
-    fn config_files(&self) -> &'static dyn mod_api::ConfigFiles {
-        &DISCARDED_REPORT
+    fn config_dir(&self) -> &std::path::Path {
+        discarded_config_dir()
     }
     fn dimension(&self) -> &'static str {
         "minecraft:overworld"
@@ -898,6 +914,9 @@ impl mod_api::prelude::MenusBackend for MenuTestHost {
         let fields = menu.fields();
         if fields.window == 0 {
             return Some(0);
+        }
+        if self.closing == Some((fields.window, fields.generation)) {
+            return Some(fields.window);
         }
         if let Some(open) = self.menu_is(menu) {
             return Some(open.window);
@@ -1217,10 +1236,10 @@ impl mod_api::prelude::PlayerInventoryBackendMut for MenuTestHost {
         mod_api::dispatch_entity_join_level(
             self,
             "minecraft:overworld",
-            id,
             "minecraft:item",
             pos,
             false,
+            EntityRef::new(WorldEpoch::new(1), id),
             &mut canceled,
         );
         if canceled {
@@ -1245,9 +1264,9 @@ impl mod_api::prelude::PlayerInventoryBackendMut for MenuTestHost {
 impl mod_api::prelude::PlayerMenusBackendMut for MenuTestHost {
     fn player_open_mod_menu(
         &mut self,
-        _player: PlayerRef,
+        player: PlayerRef,
         request: ModMenuOpen,
-    ) -> Result<Option<i32>, OpenMenuError> {
+    ) -> Result<Option<MenuRef>, OpenMenuError> {
         let id = request
             .menu
             .id(&*self)
@@ -1275,7 +1294,11 @@ impl mod_api::prelude::PlayerMenusBackendMut for MenuTestHost {
             data: request.data.clone(),
         });
         self.opens.push((id, request.pos));
-        Ok(Some(self.world.counter))
+        Ok(Some(mod_api::__private::game::menu_ref(
+            player,
+            self.world.counter,
+            self.world.generation,
+        )))
     }
     fn player_next_container_counter(&mut self, _player: PlayerRef) -> Option<i32> {
         self.world.counter = self.world.counter % 100 + 1;
@@ -1323,7 +1346,7 @@ impl mod_api::prelude::LevelEntitiesBackendMut for MenuTestHost {
         y: f64,
         z: f64,
         stack: ItemStack,
-        _pickup_delay: u32,
+        _pickup_delay: i32,
     ) -> Result<Option<EntityRef>, StackWriteError> {
         let id = self.next_entity_id;
         self.next_entity_id += 1;
@@ -1331,10 +1354,10 @@ impl mod_api::prelude::LevelEntitiesBackendMut for MenuTestHost {
         mod_api::dispatch_entity_join_level(
             self,
             "minecraft:overworld",
-            id,
             "minecraft:item",
             [x, y, z],
             false,
+            EntityRef::new(WorldEpoch::new(1), id),
             &mut canceled,
         );
         if canceled {
@@ -1425,8 +1448,8 @@ fn right_click<'a>() -> BlockClick<'a> {
 // The mod as Sunrise installs it
 // ---------------------------------------------------------------------------
 
-/// The bridge's hooks as the game installs them: `HorizonJava`'s `menu_closed` and
-/// `player_tick_post`, and the `JavaMenuPart` its registration attaches to the menu type.
+/// The bridge's hooks as the game installs them: `HorizonJava`'s entity and player ticks, and
+/// the `JavaMenuPart` (clicks, `menu_removed`) its registration attaches to the menu type.
 struct BridgeMod {
     java: Arc<HorizonJava>,
     menus: &'static [&'static str],
@@ -1435,9 +1458,11 @@ struct BridgeMod {
 #[mod_api::__subscriptions]
 impl Hooks for BridgeMod {
     fn register(&self, registrar: &mut dyn Registrar, _context: &RegistrationContext) {
-        registrar.entity_tick_each("minecraft:player");
         for menu in self.menus {
-            registrar.menu_part(menu, JavaMenuPart::new(Arc::clone(&self.java.state)));
+            registrar.menu_part(
+                menu,
+                JavaMenuPart::new(crate::game_dispatch::StateHandle::new(&self.java)),
+            );
         }
     }
     fn entity_join_level(
@@ -1447,20 +1472,21 @@ impl Hooks for BridgeMod {
     ) -> mod_api::Flow {
         Hooks::entity_join_level(&*self.java, host, event)
     }
-    fn entity_tick_listened(&self, host: HostSide<'_>, event: &mut EntityTickListenedEvent) {
-        Hooks::entity_tick_listened(&*self.java, host, event);
-    }
-    fn entity_tick_pre(&self, host: HostSide<'_>, event: &mut EntityTickPreEvent<'_>) {
-        Hooks::entity_tick_pre(&*self.java, host, event);
+    fn entity_tick_pre(&self, host: HostSide<'_>, event: &mut EntityTickPreEvent<'_>) -> Flow {
+        Hooks::entity_tick_pre(&*self.java, host, event)
     }
     fn entity_tick_post(&self, host: HostSide<'_>, event: &mut EntityTickPostEvent<'_>) {
         Hooks::entity_tick_post(&*self.java, host, event);
     }
-    fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut MenuClosedEvent) {
-        Hooks::menu_closed(&*self.java, host, event);
-    }
     fn player_tick_post(&self, host: HostSide<'_>, event: &mut PlayerTickPostEvent) {
         Hooks::player_tick_post(&*self.java, host, event);
+    }
+    fn player_container_close(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerContainerCloseEvent<'_>,
+    ) {
+        Hooks::player_container_close(&*self.java, host, event);
     }
     fn server_stopping(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerStoppingEvent) {
         Hooks::server_stopping(&*self.java, host, event);
@@ -2754,7 +2780,7 @@ fn a_disconnect_or_a_death_drops_what_the_menu_held() {
                         host.deliver_closes();
                     }
                     _ => {
-                        // The logout reaches the mod before any `menu_closed`.
+                        // The logout reaches the mod before any `menu_removed`.
                         host.present = false;
                         crate::live_menu::close_for_removal(
                             &java,
@@ -2855,6 +2881,60 @@ fn a_disconnect_drops_the_inputs_in_slot_order() {
                 ]
             );
         });
+    });
+}
+
+/// When this mod owns the menu type (its baked package is `served_by` this mod), Sunrise asks
+/// the menu's part (`MenuPart::menu_removed`) at its teardown: that alone runs the Java close.
+/// The `player_container_close` that follows finds the window closed and does nothing, so the
+/// close runs once: the same drops, counted the same, with or without it.
+#[test]
+fn a_menu_part_that_owns_the_menu_type_closes_it_once() {
+    on_a_big_stack("live-menu-owned-close", || {
+        let jar = Arc::new(NativeJar::from_bytes(&bench_jar()).expect("load the fixture jar"));
+        for tell_container_close in [false, true] {
+            let java = java_with(Arc::clone(&jar));
+            with_bridge(&java, BENCH_MENUS, || {
+                mod_api::__private::install_content_owners(
+                    std::iter::empty::<(&str, &str)>(),
+                    std::iter::empty::<&str>(),
+                    std::iter::empty::<(&str, &str)>(),
+                    BENCH_MENUS.iter().map(|menu| (*menu, "horizon_java")),
+                );
+                let mut host = MenuTestHost::new(BENCH_ITEMS, BENCH_TYPES);
+                host.tell_container_close = tell_container_close;
+                open_bench(&java, &mut host);
+                assert!(host.click(hotbar(3, 0), 0, 0));
+                assert!(host.click(0, 1, 0));
+                assert!(host.click(hotbar(3, 0), 0, 0));
+                assert!(host.click(hotbar(3, 1), 0, 1));
+                host.tick();
+                host.disconnect();
+                assert_eq!(held_window(&java), None, "{tell_container_close}");
+                let spawned: Vec<String> = host
+                    .world
+                    .spawned
+                    .iter()
+                    .map(|(stack, _)| host.text(&Some(stack.clone())))
+                    .collect();
+                assert_eq!(
+                    spawned,
+                    ["1 minecraft:cobblestone", "3 minecraft:amethyst_shard"],
+                    "{tell_container_close}"
+                );
+                assert_eq!(
+                    counted(&java),
+                    [
+                        ("bridge: sunrise#live_menu:drop".to_owned(), 2),
+                        (
+                            "bridge: sunrise#live_menu:drop_without_player_throw".to_owned(),
+                            2
+                        ),
+                    ],
+                    "{tell_container_close}"
+                );
+            });
+        }
     });
 }
 
@@ -3668,7 +3748,10 @@ const ITEM_PART_SOURCES: &[(&str, &str)] = &[
 /// silently, with nothing counted.
 #[test]
 fn a_failing_click_override_refuses_the_click_instead_of_swapping() {
-    use mod_api::{ClickedStackResult, Flow, StackResult, StackedOnOther, StackedOnOtherResult};
+    use crate::live_menu_tests::click_compat::{
+        ClickCompat, ClickedStackResult, StackedOnOther, StackedOnOtherResult,
+    };
+    use mod_api::{Flow, StackResult};
     on_a_big_stack("item-part-failing-click", || {
         let jar = Arc::new(
             NativeJar::from_bytes(&javac_jar(&[ITEM_PART_SOURCES], "demo.ItemProbe"))
@@ -3697,7 +3780,7 @@ fn a_failing_click_override_refuses_the_click_instead_of_swapping() {
                 host.world.inventory[7].clone(),
             );
             let mut result = StackedOnOtherResult::default();
-            let flow = part.server_click(
+            let flow = part.server_click_compat(
                 &mut host,
                 &click,
                 &mut result,
@@ -3873,7 +3956,10 @@ fn item_part(id: &str) -> (Arc<HorizonJava>, crate::item_parts::JavaItemPart) {
 /// counts either way.
 #[test]
 fn a_click_override_reads_a_vanilla_items_can_fit_inside_container_items() {
-    use mod_api::{ClickedStackResult, Flow, StackResult, StackedOnOther, StackedOnOtherResult};
+    use crate::live_menu_tests::click_compat::{
+        ClickCompat, ClickedStackResult, StackedOnOther, StackedOnOtherResult,
+    };
+    use mod_api::{Flow, StackResult};
     on_a_big_stack("item-part-can-fit", || {
         let (java, part) = item_part("demo:fitter");
         with_bridge(&java, &[], || {
@@ -3904,7 +3990,7 @@ fn a_click_override_reads_a_vanilla_items_can_fit_inside_container_items() {
                     host.world.inventory[7].clone(),
                 );
                 let mut result = StackedOnOtherResult::default();
-                let flow = part.server_click(
+                let flow = part.server_click_compat(
                     &mut host,
                     &click,
                     &mut result,
@@ -3933,7 +4019,9 @@ fn a_failing_on_destroyed_keeps_sunrises_baseline_and_counts() {
             let baseline = vec![host.stack("minecraft:cobblestone", 3)];
             let mut drops = baseline.clone();
             let item = mod_api::ItemEntityRef::new(EntityRef::new(WorldEpoch::new(1), 77));
-            part.server_destroyed(&mut host, item, &stack, &mut drops);
+            crate::live_menu_tests::click_compat::with_drop_list(&mut drops, |drops| {
+                part.server_destroyed(&mut host, item, &stack, drops)
+            });
             assert_eq!(drops, baseline);
             assert_eq!(
                 counted(&java),
@@ -4043,10 +4131,10 @@ fn item_use_drops_reentering_entity_join_level_do_not_deadlock() {
 ///    `Keep`/`Keep`) and counts `item_stacked_on_other:clicked slot mismatch`.
 #[test]
 fn item_clicks_in_inventory_chest_furnace_and_crafting_table_respect_menu_layouts() {
-    use mod_api::{
-        ClickedStackResult, Flow, JavaString, StackResult, StackedOnOther, StackedOnOtherResult,
-        Tag,
+    use crate::live_menu_tests::click_compat::{
+        ClickCompat, ClickedStackResult, StackedOnOther, StackedOnOtherResult,
     };
+    use mod_api::{Flow, JavaString, StackResult, Tag};
     on_a_big_stack("item-part-menu-layouts", || {
         let jar = Arc::new(
             NativeJar::from_bytes(&javac_jar(&[ITEM_PART_SOURCES], "demo.ItemProbe"))
@@ -4125,7 +4213,7 @@ fn item_clicks_in_inventory_chest_furnace_and_crafting_table_respect_menu_layout
                         host.world.inventory[container_slot].clone(),
                     );
                     let mut result = StackedOnOtherResult::default();
-                    let flow = fitter.server_click(
+                    let flow = fitter.server_click_compat(
                         &mut host,
                         &click,
                         &mut result,
@@ -4174,7 +4262,7 @@ fn item_clicks_in_inventory_chest_furnace_and_crafting_table_respect_menu_layout
                 Some(named_noop.clone()),
             );
             let mut result = StackedOnOtherResult::default();
-            let flow = noop.server_click(
+            let flow = noop.server_click_compat(
                 &mut host,
                 &click,
                 &mut result,
@@ -4298,7 +4386,7 @@ fn item_clicks_in_inventory_chest_furnace_and_crafting_table_respect_menu_layout
                         host.world.inventory[container_slot].clone(),
                     );
                     let mut result = StackedOnOtherResult::default();
-                    let flow = fitter.server_click(
+                    let flow = fitter.server_click_compat(
                         &mut host,
                         &click,
                         &mut result,
@@ -4375,7 +4463,7 @@ fn item_clicks_in_inventory_chest_furnace_and_crafting_table_respect_menu_layout
                     Some(host.stack("minecraft:cobblestone", 1)),
                 );
                 let mut result = StackedOnOtherResult::default();
-                let flow = fitter.server_click(
+                let flow = fitter.server_click_compat(
                     &mut host,
                     &click,
                     &mut result,
@@ -4419,7 +4507,7 @@ fn item_clicks_in_inventory_chest_furnace_and_crafting_table_respect_menu_layout
                     Some(host.stack("minecraft:diamond", 2)),
                 );
                 let mut result = StackedOnOtherResult::default();
-                let flow = noop.server_click(
+                let flow = noop.server_click_compat(
                     &mut host,
                     &stale_click,
                     &mut result,
@@ -4468,7 +4556,10 @@ fn item_clicks_in_inventory_chest_furnace_and_crafting_table_respect_menu_layout
 ///   (`Flow::Cancel`, `handled: true`, `Keep`/`Keep`) and counted as `clicked slot mismatch`.
 #[test]
 fn real_runes_pouch_clicks_across_crafting_table_inventory_chest_and_furnace() {
-    use mod_api::{ClickedStackResult, Flow, StackResult, StackedOnOther, StackedOnOtherResult};
+    use crate::live_menu_tests::click_compat::{
+        ClickCompat, ClickedStackResult, StackedOnOther, StackedOnOtherResult,
+    };
+    use mod_api::{Flow, StackResult};
     let Some(jar_path) = std::env::var_os("RUNES_JAR") else {
         eprintln!("RUNES_JAR is unset; real Runes pouch menu-click test skipped");
         return;
@@ -4635,7 +4726,7 @@ fn real_runes_pouch_clicks_across_crafting_table_inventory_chest_and_furnace() {
                     Some(empty_pouch.clone()),
                 );
                 let mut left_result = StackedOnOtherResult::default();
-                let left_flow = part.server_click(
+                let left_flow = part.server_click_compat(
                     &mut host,
                     &left_click,
                     &mut left_result,
@@ -4660,7 +4751,7 @@ fn real_runes_pouch_clicks_across_crafting_table_inventory_chest_and_furnace() {
                     Some(empty_pouch.clone()),
                 );
                 let mut right_result = StackedOnOtherResult::default();
-                let right_flow = part.server_click(
+                let right_flow = part.server_click_compat(
                     &mut host,
                     &right_click,
                     &mut right_result,
@@ -4704,7 +4795,7 @@ fn real_runes_pouch_clicks_across_crafting_table_inventory_chest_and_furnace() {
                     Some(filled_pouch.clone()),
                 );
                 let mut take_result = StackedOnOtherResult::default();
-                let take_flow = part.server_click(
+                let take_flow = part.server_click_compat(
                     &mut host,
                     &take_click,
                     &mut take_result,
@@ -4739,7 +4830,7 @@ fn real_runes_pouch_clicks_across_crafting_table_inventory_chest_and_furnace() {
                     None,
                 );
                 let mut unload_result = StackedOnOtherResult::default();
-                let unload_flow = part.server_click(
+                let unload_flow = part.server_click_compat(
                     &mut host,
                     &unload_click,
                     &mut unload_result,
@@ -4798,7 +4889,7 @@ fn real_runes_pouch_clicks_across_crafting_table_inventory_chest_and_furnace() {
                     Some(empty_pouch.clone()),
                 );
                 let mut result = StackedOnOtherResult::default();
-                let flow = part.server_click(
+                let flow = part.server_click_compat(
                     &mut host,
                     &click,
                     &mut result,
@@ -4826,7 +4917,7 @@ fn real_runes_pouch_clicks_across_crafting_table_inventory_chest_and_furnace() {
                 Some(filled_pouch),
             );
             let mut result = StackedOnOtherResult::default();
-            let flow = part.server_click(
+            let flow = part.server_click_compat(
                 &mut host,
                 &mismatch,
                 &mut result,
@@ -4884,10 +4975,10 @@ fn real_runes_pouch_clicks_across_crafting_table_inventory_chest_and_furnace() {
 ///    sound, and fall back to `Flow::Continue` without recording a failure.
 #[test]
 fn client_click_prediction_covers_all_vanilla_menus_refusals_and_fallbacks() {
-    use mod_api::{
-        ClickedStackResult, Flow, StackResult, StackedOnOther, StackedOnOtherDirection,
-        StackedOnOtherResult,
+    use crate::live_menu_tests::click_compat::{
+        ClickedStackResult, StackedOnOther, StackedOnOtherResult,
     };
+    use mod_api::{Flow, StackResult, StackedOnOtherDirection};
     struct ItemPartBridge {
         java: Arc<HorizonJava>,
         items: &'static [&'static str],
@@ -4950,23 +5041,22 @@ fn client_click_prediction_covers_all_vanilla_menus_refusals_and_fallbacks() {
                             client: bool,
                             part_key: &str,
                             direction: StackedOnOtherDirection,
-                            mut click: StackedOnOther| {
-                click.direction = direction;
-                let mut result = StackedOnOtherResult::default();
-                let mut canceled = false;
+                            click: StackedOnOther| {
                 let side = if client {
                     HostSide::Client(host)
                 } else {
                     HostSide::Server(host)
                 };
-                mod_api::dispatch_item_stacked_on_other_part(
-                    side,
-                    part_key,
-                    &click,
-                    &mut result,
-                    &mut canceled,
-                );
-                let flow = if canceled {
+                let mut canceled = false;
+                let result: StackedOnOtherResult = click.run(direction, |v7| {
+                    mod_api::dispatch_item_stacked_on_other_part(side, part_key, v7, &mut canceled);
+                    if canceled {
+                        Flow::Cancel
+                    } else {
+                        Flow::Continue
+                    }
+                });
+                let flow = if result.handled {
                     Flow::Cancel
                 } else {
                     Flow::Continue
@@ -5502,10 +5592,10 @@ fn client_click_prediction_covers_all_vanilla_menus_refusals_and_fallbacks() {
 ///   behave identically to the javac suite.
 #[test]
 fn real_runes_pouch_client_click_prediction_across_all_menus() {
-    use mod_api::{
-        ClickedStackResult, Flow, JavaString, StackResult, StackedOnOther, StackedOnOtherResult,
-        Tag,
+    use crate::live_menu_tests::click_compat::{
+        ClickCompat, ClickedStackResult, StackedOnOther, StackedOnOtherResult,
     };
+    use mod_api::{Flow, JavaString, StackResult, Tag};
     let Some(jar_path) = std::env::var_os("RUNES_JAR") else {
         eprintln!("RUNES_JAR is unset; real Runes pouch client prediction test skipped");
         return;
@@ -5623,7 +5713,7 @@ fn real_runes_pouch_client_click_prediction_across_all_menus() {
                     Some(empty_pouch.clone()),
                 );
                 let mut res = StackedOnOtherResult::default();
-                let flow = part.client_click(
+                let flow = part.client_click_compat(
                     &mut host,
                     &left_click,
                     &mut res,
@@ -5646,7 +5736,7 @@ fn real_runes_pouch_client_click_prediction_across_all_menus() {
                     Some(empty_pouch.clone()),
                 );
                 let mut res = StackedOnOtherResult::default();
-                let flow = part.client_click(
+                let flow = part.client_click_compat(
                     &mut host,
                     &non_rune_click,
                     &mut res,
@@ -5669,7 +5759,7 @@ fn real_runes_pouch_client_click_prediction_across_all_menus() {
                     Some(empty_pouch.clone()),
                 );
                 let mut res = StackedOnOtherResult::default();
-                let flow = part.client_click(
+                let flow = part.client_click_compat(
                     &mut host,
                     &empty_on_empty,
                     &mut res,
@@ -5693,7 +5783,7 @@ fn real_runes_pouch_client_click_prediction_across_all_menus() {
                         host.world.inventory[inv_slot].clone(),
                     );
                     let mut res = StackedOnOtherResult::default();
-                    let flow = part.client_click(
+                    let flow = part.client_click_compat(
                         &mut host,
                         &carried_click,
                         &mut res,
@@ -5725,7 +5815,7 @@ fn real_runes_pouch_client_click_prediction_across_all_menus() {
                 Some(empty_pouch.clone()),
             );
             let mut insert_res = StackedOnOtherResult::default();
-            let insert_flow = part.client_click(
+            let insert_flow = part.client_click_compat(
                 &mut host,
                 &insert_click,
                 &mut insert_res,
@@ -5760,7 +5850,7 @@ fn real_runes_pouch_client_click_prediction_across_all_menus() {
                 Some(filled_pouch.clone()),
             );
             let mut remove_res = StackedOnOtherResult::default();
-            let remove_flow = part.client_click(
+            let remove_flow = part.client_click_compat(
                 &mut host,
                 &remove_click,
                 &mut remove_res,
@@ -5799,7 +5889,7 @@ fn real_runes_pouch_client_click_prediction_across_all_menus() {
                     Some(empty_pouch.clone()),
                 );
                 let mut res = StackedOnOtherResult::default();
-                let flow = part.client_click(
+                let flow = part.client_click_compat(
                     &mut host,
                     &click,
                     &mut res,
@@ -5821,7 +5911,7 @@ fn real_runes_pouch_client_click_prediction_across_all_menus() {
                 Some(filled_pouch),
             );
             let mut res = StackedOnOtherResult::default();
-            let flow = part.client_click(
+            let flow = part.client_click_compat(
                 &mut host,
                 &mismatch,
                 &mut res,
@@ -5841,7 +5931,7 @@ fn real_runes_pouch_client_click_prediction_across_all_menus() {
                 Some(empty_pouch),
             );
             let mut res = StackedOnOtherResult::default();
-            let flow = part.client_click(
+            let flow = part.client_click_compat(
                 &mut host,
                 &pre6835,
                 &mut res,
@@ -5885,4 +5975,182 @@ fn real_runes_pouch_client_click_prediction_across_all_menus() {
             );
         });
     });
+}
+
+/// The item-click tests' view of a click, as they were written against the SDK before
+/// `item_stacked_on_other` v7: the click's stacks going in, and the answer coming out as one
+/// cursor result, one slot result and whether the part took the click. Since v7 the part edits
+/// the click's working stacks (`mod_api::item::menu::StackedOnOther`); [`StackedOnOther::run`]
+/// lends them and reads the edits the part made back into that answer.
+pub(crate) mod click_compat {
+    use mod_api::item::menu::{StackedEdit, StackedEdits};
+    use mod_api::{ClickAction, Flow, ItemStack, ServerHost, StackResult, StackedOnOtherDirection};
+
+    use crate::item_parts::JavaItemPart;
+    use crate::runtime::ItemClickDirection;
+
+    /// What the part did to the clicked slot.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub(crate) enum ClickedStackResult {
+        #[default]
+        Keep,
+        Set(Option<ItemStack>),
+        Take(u32),
+    }
+
+    /// The part's answer: whether it took the click (`Flow::Cancel`), and its edits.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub(crate) struct StackedOnOtherResult {
+        pub(crate) handled: bool,
+        pub(crate) carried: StackResult,
+        pub(crate) clicked: ClickedStackResult,
+    }
+
+    /// One pickup click going in.
+    #[derive(Clone, Debug)]
+    pub(crate) struct StackedOnOther {
+        player: Option<u128>,
+        player_entity_id: Option<i32>,
+        slot: usize,
+        container: usize,
+        container_slot: usize,
+        primary: bool,
+        carried: Option<ItemStack>,
+        clicked: Option<ItemStack>,
+    }
+
+    impl StackedOnOther {
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn new(
+            player: Option<u128>,
+            player_entity_id: Option<i32>,
+            slot: usize,
+            container: usize,
+            container_slot: usize,
+            primary: bool,
+            carried: Option<ItemStack>,
+            clicked: Option<ItemStack>,
+        ) -> Self {
+            Self {
+                player,
+                player_entity_id,
+                slot,
+                container,
+                container_slot,
+                primary,
+                carried,
+                clicked,
+            }
+        }
+
+        /// Run `call` on the v7 click over this click's stacks, and read its edits back.
+        pub(crate) fn run(
+            &self,
+            direction: StackedOnOtherDirection,
+            call: impl FnOnce(&mut mod_api::item::menu::StackedOnOther<'_>) -> Flow,
+        ) -> StackedOnOtherResult {
+            let mut edits = StackedEdits::new(self.carried.clone(), self.clicked.clone());
+            let flow = {
+                let mut click = mod_api::item::menu::StackedOnOther::new(
+                    self.player,
+                    self.player_entity_id,
+                    self.slot,
+                    self.container,
+                    self.container_slot,
+                    if self.primary {
+                        ClickAction::Primary
+                    } else {
+                        ClickAction::Secondary
+                    },
+                    direction,
+                    &mut edits,
+                );
+                call(&mut click)
+            };
+            let mut result = StackedOnOtherResult {
+                handled: matches!(flow, Flow::Cancel),
+                ..StackedOnOtherResult::default()
+            };
+            for edit in edits.since(0) {
+                match edit {
+                    StackedEdit::Carried(stack) => result.carried = StackResult::Set(stack.clone()),
+                    StackedEdit::Clicked(stack) => {
+                        result.clicked = ClickedStackResult::Set(stack.clone())
+                    }
+                    StackedEdit::Take(count) => result.clicked = ClickedStackResult::Take(*count),
+                }
+            }
+            result
+        }
+    }
+
+    fn direction(direction: ItemClickDirection) -> StackedOnOtherDirection {
+        match direction {
+            ItemClickDirection::CarriedOnOther => StackedOnOtherDirection::CarriedOnOther,
+            ItemClickDirection::OtherStackedOnMe => StackedOnOtherDirection::OtherStackedOnMe,
+        }
+    }
+
+    /// The part's server and client clicks with the tests' two-part answer.
+    pub(crate) trait ClickCompat {
+        fn server_click_compat(
+            &self,
+            host: &mut dyn ServerHost,
+            click: &StackedOnOther,
+            result: &mut StackedOnOtherResult,
+            direction: ItemClickDirection,
+        ) -> Flow;
+        fn client_click_compat(
+            &self,
+            host: &mut dyn mod_api::ClientHost,
+            click: &StackedOnOther,
+            result: &mut StackedOnOtherResult,
+            direction: ItemClickDirection,
+        ) -> Flow;
+    }
+
+    impl ClickCompat for JavaItemPart {
+        fn server_click_compat(
+            &self,
+            host: &mut dyn ServerHost,
+            click: &StackedOnOther,
+            result: &mut StackedOnOtherResult,
+            which: ItemClickDirection,
+        ) -> Flow {
+            let mut flow = Flow::Continue;
+            *result = click.run(direction(which), |v7| {
+                flow = self.server_click(host, v7, which);
+                flow
+            });
+            flow
+        }
+        fn client_click_compat(
+            &self,
+            host: &mut dyn mod_api::ClientHost,
+            click: &StackedOnOther,
+            result: &mut StackedOnOtherResult,
+            which: ItemClickDirection,
+        ) -> Flow {
+            let mut flow = Flow::Continue;
+            *result = click.run(direction(which), |v7| {
+                flow = self.client_click(host, v7, which);
+                flow
+            });
+            flow
+        }
+    }
+
+    /// A drop list lent over `drops`, as the game lends `item_destroyed`'s.
+    pub(crate) fn with_drop_list<R>(
+        drops: &mut Vec<ItemStack>,
+        body: impl FnOnce(&mut mod_api::HookList<'_, ItemStack, mod_api::StackWriteError>) -> R,
+    ) -> R {
+        let mut journal = mod_api::HookListJournal::new(
+            mod_api::HookListStorage::Resizable(drops),
+            |stack: &ItemStack| Some(stack.clone()),
+            |stack: &ItemStack| Ok::<_, mod_api::StackWriteError>(stack.clone()),
+        );
+        let mut list = mod_api::HookList::new(&mut journal, "item_destroyed", "drops");
+        body(&mut list)
+    }
 }
