@@ -216,8 +216,9 @@ fn woven_code(woven: &[u8], name: &str, descriptor: &str) -> Vec<u8> {
         .method(name, descriptor)
         .unwrap()
         .code
-        .clone()
+        .as_deref()
         .unwrap()
+        .to_vec()
 }
 
 fn count(code: &[u8], opcode: u8) -> usize {
