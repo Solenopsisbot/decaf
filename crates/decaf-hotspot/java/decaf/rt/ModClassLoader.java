@@ -2,9 +2,14 @@ package decaf.rt;
 
 import static java.lang.constant.ConstantDescs.*;
 
+import decaf.rt.sandbox.Rewrite;
+
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.classfile.ClassBuilder;
 import java.lang.classfile.ClassElement;
+import java.lang.classfile.ClassTransform;
+import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.ClassModel;
@@ -37,7 +42,7 @@ import java.util.Set;
 
 /**
  * Loads one mod set's classes (the jar and its nested jars, extracted by Rust) on the real
- * JDK, with two load-time rewrites and nothing else:
+ * JDK, with load-time rewrites for sandboxed calls, shim fields and lambda identity:
  *
  * <ul>
  *   <li>{@code getstatic/putstatic/getfield/putfield} on a shim class become
@@ -58,6 +63,7 @@ public final class ModClassLoader extends URLClassLoader {
     /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
     private final Set<String> enumConstants = new HashSet<>();
     private final ShimFields fullFields;
+    private final Rewrite sandbox = new Rewrite(this);
     public int transformed;
     public long transformNanos;
 
@@ -111,6 +117,7 @@ public final class ModClassLoader extends URLClassLoader {
     byte[] transform(byte[] bytes) {
         ClassFile plain = ClassFile.of();
         ClassModel cm = plain.parse(bytes);
+        sandbox.validate(cm);
         if (!needsTransform(cm)) return bytes;
         transformed++;
         String cls = cm.thisClass().asInternalName();
@@ -120,21 +127,33 @@ public final class ModClassLoader extends URLClassLoader {
         ClassHierarchyResolver resolver = ClassHierarchyResolver.ofResourceParsing(this)
                 .orElse(ClassHierarchyResolver.defaultResolver())
                 .orElse(desc -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object));
-        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
-        return cf.transformClass(cm, (clb, ce) -> {
-            if (ce instanceof MethodModel mm && mm.code().isPresent()) {
-                String source = cls + "#" + mm.methodName().stringValue();
-                List<Integer> sites = indySites(mm.code().get());
-                int[] next = {0};
-                clb.transformMethod(mm, (mb, me) -> {
-                    if (me instanceof CodeModel code) {
-                        mb.transformCode(code, (cob, coe) -> rewrite(cob, coe, source, sites, next));
-                    } else {
-                        mb.with(me);
-                    }
-                });
-            } else {
-                clb.with(ce);
+        // A refused constructor removes the original stack edge. Local-variable
+        // entries following that edge can name a slot the verifier no longer sees.
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver),
+                ClassFile.DebugElementsOption.DROP_DEBUG);
+        Rewrite.Pass sandboxPass = sandbox.forClass(cm);
+        return cf.transformClass(cm, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder clb, ClassElement ce) {
+                if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                    String source = cls + "#" + mm.methodName().stringValue();
+                    List<Integer> sites = indySites(mm.code().get());
+                    int[] next = {0};
+                    clb.transformMethod(mm, (mb, me) -> {
+                        if (me instanceof CodeModel code) {
+                            mb.transformCode(code, (cob, coe) -> rewrite(cob, coe, source, sites, next, sandboxPass));
+                        } else {
+                            mb.with(me);
+                        }
+                    });
+                } else {
+                    clb.with(ce);
+                }
+            }
+
+            @Override
+            public void atEnd(ClassBuilder clb) {
+                sandboxPass.finish(clb);
             }
         });
     }
@@ -146,9 +165,14 @@ public final class ModClassLoader extends URLClassLoader {
                 if (e instanceof InvokeInstruction call && fullFields != null && fullFields.routedOwner(call) != null) return true;
                 if (e instanceof FieldInstruction fi && rewritesField(fi)) return true;
                 if (e instanceof InvokeDynamicInstruction idi && isLambda(idi)) return true;
+                if (sandbox.needs(e)) return true;
             }
         }
         return false;
+    }
+
+    public boolean isShim(String name) {
+        return shims.containsKey(name);
     }
 
     boolean rewritesField(FieldInstruction fi) {
@@ -189,7 +213,12 @@ public final class ModClassLoader extends URLClassLoader {
             DirectMethodHandleDesc.Kind.STATIC, ClassDesc.ofInternalName("decaf/rt/Lambdas"), "metafactory",
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_Object.arrayType()));
 
-    void rewrite(java.lang.classfile.CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next) {
+    void rewrite(CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next,
+            Rewrite.Pass sandboxPass) {
+        if (sandbox.rewrite(cob, coe)) {
+            if (coe instanceof InvokeDynamicInstruction) next[0]++;
+            return;
+        }
         if (coe instanceof InvokeInstruction call && fullFields != null) {
             String symbolic = fullFields.routedOwner(call);
             if (symbolic == null) { cob.with(coe); return; }
@@ -240,6 +269,7 @@ public final class ModClassLoader extends URLClassLoader {
                 return;
             }
             List<ConstantDesc> args = new ArrayList<>(idi.bootstrapArgs());
+            args.add(sandboxPass.lambda(idi, args));
             args.add(source);
             args.add(site);
             args.add(idi.bootstrapMethod().methodName().equals("altMetafactory") ? "alt" : "meta");

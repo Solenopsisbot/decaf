@@ -1,0 +1,215 @@
+package decaf.rt.sandbox;
+
+import java.util.Set;
+
+/** Classifies the symbolic member before HotSpot resolves or invokes it. */
+final class Policy {
+    enum Action { PASS, COUNT, REFUSE, MODEL, GUARD }
+
+    private static final Set<String> FILE_MODEL = Set.of("exists", "isFile", "isDirectory",
+            "length", "mkdir", "mkdirs", "createNewFile", "delete", "getAbsolutePath",
+            "getCanonicalPath", "getAbsoluteFile", "getCanonicalFile");
+    private static final Set<String> NIO_MODEL = Set.of("exists", "notExists", "isReadable",
+            "isDirectory", "isRegularFile", "isSymbolicLink", "isExecutable", "readString",
+            "readAllBytes", "writeString", "write", "createFile", "createDirectory", "createDirectories",
+            "delete", "deleteIfExists");
+    private static final Set<String> PATH_LEXICAL = Set.of("of", "equals", "hashCode", "toString",
+            "normalize", "getFileName", "getParent", "getRoot", "getName", "getNameCount",
+            "subpath", "resolve", "resolveSibling", "relativize", "startsWith", "endsWith",
+            "compareTo", "isAbsolute", "iterator", "spliterator", "forEach", "toFile");
+    private static final Set<String> URL_LEXICAL = Set.of("toString", "toExternalForm", "getProtocol",
+            "getHost", "getPort", "getDefaultPort", "getPath", "getFile", "getRef", "getQuery",
+            "getAuthority", "getUserInfo", "toURI");
+
+    private Policy() {}
+
+    static Action direct(String owner, String name, String type) {
+        return switch (owner) {
+            case "java/lang/System" -> switch (name) {
+                case "getenv", "getProperty", "getProperties", "currentTimeMillis", "nanoTime",
+                        "lineSeparator" -> Action.MODEL;
+                case "load", "loadLibrary", "setIn", "setOut", "setErr", "setSecurityManager",
+                        "console", "in", "out", "err" -> Action.REFUSE;
+                case "exit", "setProperty", "clearProperty", "setProperties", "gc",
+                        "runFinalization" -> Action.COUNT;
+                default -> Action.PASS;
+            };
+            case "java/lang/Boolean", "java/lang/Integer", "java/lang/Long" -> switch (name) {
+                case "getBoolean" -> Action.MODEL;
+                case "getInteger", "getLong" -> Action.COUNT;
+                default -> Action.PASS;
+            };
+            case "java/lang/Runtime" -> switch (name) {
+                case "exec", "halt", "exit", "load", "loadLibrary" -> Action.REFUSE;
+                case "addShutdownHook", "removeShutdownHook", "availableProcessors", "freeMemory",
+                        "totalMemory", "maxMemory", "gc", "runFinalization" -> Action.MODEL;
+                default -> Action.PASS;
+            };
+            case "java/lang/ProcessBuilder" -> name.equals("<init>") ? Action.PASS : Action.COUNT;
+            case "java/lang/Process", "java/lang/ProcessHandle", "java/lang/ProcessBuilder$Redirect" -> Action.COUNT;
+            case "java/lang/IO" -> Action.REFUSE;
+            case "java/lang/Thread" -> switch (name) {
+                case "start", "sleep", "join", "yield", "onSpinWait", "interrupt", "setPriority", "setName",
+                        "setContextClassLoader", "setDefaultUncaughtExceptionHandler" -> Action.COUNT;
+                case "startVirtualThread", "ofVirtual", "ofPlatform", "getAllStackTraces" -> Action.COUNT;
+                default -> Action.PASS;
+            };
+            case "java/lang/ThreadGroup", "java/util/Timer" -> Action.REFUSE;
+            case "java/util/concurrent/TimeUnit" -> switch (name) {
+                case "sleep", "timedWait", "timedJoin" -> Action.COUNT;
+                default -> Action.PASS;
+            };
+            case "java/util/concurrent/Executors" -> name.startsWith("new") || name.equals("defaultThreadFactory")
+                    ? Action.MODEL : Action.PASS;
+            case "java/util/concurrent/ForkJoinPool", "java/util/concurrent/ForkJoinTask",
+                    "java/util/concurrent/SubmissionPublisher",
+                    "java/util/concurrent/ScheduledThreadPoolExecutor", "java/util/concurrent/ExecutorCompletionService",
+                    "java/util/concurrent/StructuredTaskScope", "java/util/concurrent/locks/LockSupport" ->
+                    name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            case "java/util/concurrent/ThreadPoolExecutor" -> switch (name) {
+                case "<init>", "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.PASS;
+                default -> Action.COUNT;
+            };
+            case "java/util/concurrent/CountDownLatch" -> name.equals("await") ? Action.MODEL : Action.PASS;
+            case "java/util/concurrent/CompletableFuture", "java/util/concurrent/CompletionStage" ->
+                    name.contains("Async") || name.equals("orTimeout") || name.equals("completeOnTimeout")
+                            || name.equals("delayedExecutor") ? Action.COUNT : Action.PASS;
+            case "java/util/concurrent/Executor", "java/util/concurrent/ExecutorService",
+                    "java/util/concurrent/AbstractExecutorService",
+                    "java/util/concurrent/ScheduledExecutorService", "java/util/concurrent/ThreadFactory" ->
+                    Action.GUARD;
+            case "java/lang/Object" -> switch (name) {
+                case "wait", "notify", "notifyAll" -> Action.COUNT;
+                default -> Action.PASS;
+            };
+            case "java/io/File" -> FILE_MODEL.contains(name) ? Action.MODEL : switch (name) {
+                case "<init>" -> type.equals("(Ljava/net/URI;)V") ? Action.REFUSE : Action.PASS;
+                case "getName", "getParent", "getParentFile", "getPath", "toString", "isAbsolute",
+                        "equals", "hashCode", "compareTo", "toPath" -> Action.PASS;
+                default -> Action.COUNT;
+            };
+            case "java/nio/file/Files" -> NIO_MODEL.contains(name) ? Action.MODEL : Action.COUNT;
+            case "java/nio/file/Path", "sun/nio/fs/UnixPath" -> {
+                if (name.equals("of") && type.startsWith("(Ljava/net/URI;")) yield Action.REFUSE;
+                if (name.equals("toAbsolutePath") || name.equals("toRealPath")) yield Action.MODEL;
+                yield PATH_LEXICAL.contains(name) ? Action.PASS : Action.COUNT;
+            }
+            case "java/nio/file/Paths" -> type.startsWith("(Ljava/net/URI;") ? Action.REFUSE : Action.PASS;
+            case "java/util/Scanner" -> name.equals("<init>") &&
+                    (type.startsWith("(Ljava/io/File;") || type.startsWith("(Ljava/nio/file/Path;"))
+                    ? Action.REFUSE : Action.PASS;
+            case "java/net/URL" -> name.equals("<init>") ? Action.REFUSE :
+                    URL_LEXICAL.contains(name) ? Action.PASS : Action.COUNT;
+            case "java/net/Socket" -> name.equals("<init>") ?
+                    (type.equals("()V") ? Action.PASS : Action.REFUSE) : Action.COUNT;
+            case "java/net/URLConnection", "java/net/HttpURLConnection" ->
+                    name.equals("<init>") ? Action.PASS : Action.COUNT;
+            case "java/net/URI" -> name.equals("toURL") ? Action.MODEL : Action.PASS;
+            case "java/net/URLEncoder", "java/net/URLDecoder",
+                    "java/net/URISyntaxException", "java/net/MalformedURLException",
+                    "java/net/Proxy", "java/net/Proxy$Type", "java/net/HttpCookie",
+                    "java/net/IDN", "java/net/UnixDomainSocketAddress" -> Action.PASS;
+            case "java/net/http/HttpClient" -> switch (name) {
+                case "<init>" -> Action.PASS;
+                case "newBuilder" -> Action.MODEL;
+                case "newHttpClient", "send", "sendAsync", "newWebSocketBuilder", "cookieHandler",
+                        "shutdown", "shutdownNow", "awaitTermination", "isTerminated", "close" -> Action.COUNT;
+                default -> Action.GUARD;
+            };
+            case "java/net/http/HttpClient$Builder" -> switch (name) {
+                case "cookieHandler", "priority", "localAddress" -> Action.COUNT;
+                default -> Action.GUARD;
+            };
+            case "java/net/http/HttpRequest", "java/net/http/HttpRequest$Builder" -> Action.PASS;
+            case "java/net/http/HttpResponse$BodyHandlers", "java/net/http/HttpResponse$BodySubscribers",
+                    "java/net/http/HttpRequest$BodyPublishers" -> Action.COUNT;
+            case "java/lang/ClassLoader" -> switch (name) {
+                case "getResource", "getResources", "getResourceAsStream", "getSystemResource",
+                        "getSystemResources", "getSystemResourceAsStream", "resources" -> Action.MODEL;
+                case "defineClass", "definePackage", "getParent", "getPlatformClassLoader",
+                        "getSystemClassLoader", "setDefaultAssertionStatus" -> Action.REFUSE;
+                default -> Action.PASS;
+            };
+            case "java/lang/Class" -> switch (name) {
+                case "getResource", "getResourceAsStream" -> Action.MODEL;
+                case "newInstance" -> Action.GUARD;
+                default -> Action.PASS;
+            };
+            case "java/lang/reflect/Method", "java/lang/reflect/Constructor", "java/lang/reflect/Field",
+                    "java/lang/reflect/AccessibleObject", "java/lang/reflect/Executable" ->
+                    reflectiveOperation(name) ? Action.GUARD : Action.PASS;
+            case "java/lang/invoke/MethodHandles" -> name.equals("privateLookupIn") ? Action.GUARD : Action.PASS;
+            case "java/lang/invoke/MethodHandles$Lookup" -> {
+                if (name.startsWith("define")) yield Action.COUNT;
+                if (name.equals("lookupClass")) yield Action.COUNT;
+                yield name.startsWith("find") || name.startsWith("unreflect") || name.equals("bind")
+                        || name.equals("in") || name.equals("accessClass") ? Action.GUARD : Action.PASS;
+            }
+            case "java/lang/Module" -> name.startsWith("add") || name.equals("getResourceAsStream")
+                    ? Action.REFUSE : Action.PASS;
+            case "java/lang/ModuleLayer$Controller", "java/lang/invoke/LambdaMetafactory",
+                    "java/lang/invoke/MethodHandleProxies", "java/lang/invoke/ConstantBootstraps",
+                    "java/lang/constant/DynamicConstantDesc", "java/lang/constant/DirectMethodHandleDesc",
+                    "java/lang/constant/MethodHandleDesc" -> Action.REFUSE;
+            case "java/util/Random" -> switch (name) {
+                case "<init>", "setSeed", "nextBoolean", "nextInt", "nextLong", "nextDouble", "nextFloat" ->
+                    name.equals("nextInt") && type.equals("(II)I") ? Action.COUNT : Action.PASS;
+                default -> name.startsWith("next") || name.endsWith("s") ? Action.COUNT : Action.PASS;
+            };
+            case "java/lang/Math", "java/lang/StrictMath" -> name.equals("random") ? Action.COUNT : Action.PASS;
+            default -> other(owner, name, type);
+        };
+    }
+
+    private static boolean reflectiveOperation(String name) {
+        return name.equals("invoke") || name.equals("newInstance") || name.equals("setAccessible")
+                || name.equals("trySetAccessible") || name.startsWith("get") && primitiveField(name, "get")
+                || name.startsWith("set") && primitiveField(name, "set");
+    }
+
+    private static boolean primitiveField(String name, String prefix) {
+        return switch (name.substring(prefix.length())) {
+            case "", "Boolean", "Byte", "Char", "Short", "Int", "Long", "Float", "Double" -> true;
+            default -> false;
+        };
+    }
+
+    private static Action other(String owner, String name, String type) {
+        if (name.startsWith("defineClass") && owner.endsWith("ClassLoader")) return Action.REFUSE;
+        if (owner.startsWith("decaf/rt/") || owner.startsWith("jdk/internal/") ||
+                owner.startsWith("sun/misc/") || owner.startsWith("java/lang/instrument/") ||
+                owner.startsWith("java/lang/foreign/") || owner.startsWith("com/sun/tools/attach/") ||
+                owner.startsWith("java/lang/management/") || owner.startsWith("javax/management/") || owner.startsWith("javax/naming/") ||
+                owner.startsWith("java/sql/DriverManager") || owner.startsWith("java/awt/Desktop") ||
+                owner.startsWith("java/awt/Robot")) {
+            return Action.REFUSE;
+        }
+        if (owner.startsWith("java/net/http/HttpClient$") || owner.startsWith("java/net/http/HttpResponse")
+                || owner.endsWith("Exception") && owner.startsWith("java/net/")) return Action.PASS;
+        if (owner.startsWith("java/net/") || owner.startsWith("javax/net/") ||
+                owner.startsWith("java/nio/channels/") || owner.startsWith("java/nio/file/") ||
+                owner.startsWith("sun/nio/") || owner.startsWith("java/security/SecureRandom") ||
+                owner.startsWith("java/util/random/") || owner.equals("java/util/SplittableRandom") ||
+                owner.equals("java/util/concurrent/ThreadLocalRandom") ||
+                owner.startsWith("java/lang/Thread$Builder")) {
+            return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+        }
+        if (owner.startsWith("java/time/") && (name.equals("now") ||
+                owner.equals("java/time/Clock") && (name.startsWith("system") || name.startsWith("tick")) ||
+                owner.equals("java/time/ZoneId") && name.equals("systemDefault"))) return Action.COUNT;
+        if (owner.equals("java/util/Arrays") && name.startsWith("parallel") ||
+                owner.startsWith("java/util/stream/") && (name.equals("parallel") || name.equals("parallelStream")) ||
+                owner.startsWith("java/util/") && name.equals("parallelStream")) return Action.COUNT;
+        if (owner.startsWith("java/util/zip/ZipFile") || owner.startsWith("java/util/jar/JarFile") ||
+                owner.startsWith("java/io/FileInputStream") || owner.startsWith("java/io/FileOutputStream") ||
+                owner.startsWith("java/io/FileReader") || owner.startsWith("java/io/FileWriter") ||
+                owner.startsWith("java/io/RandomAccessFile") || owner.startsWith("java/io/ObjectInput") ||
+                owner.startsWith("java/io/ObjectOutput") || owner.equals("java/io/FileDescriptor") ||
+                name.equals("<init>") && (owner.equals("java/io/PrintWriter") ||
+                        owner.equals("java/io/PrintStream")) && (type.startsWith("(Ljava/lang/String;") ||
+                        type.startsWith("(Ljava/io/File;"))) {
+            return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+        }
+        return Action.PASS;
+    }
+}

@@ -66,16 +66,17 @@ public final class Lambdas {
     }
 
     /**
-     * {@code args}: the original bootstrap arguments, then source ({@code class#method}),
-     * site (bytecode offset) and kind ({@code "meta"} or {@code "alt"}).
+     * {@code args} contains the original bootstrap arguments followed by the original target
+     * (empty for ordinary lambdas), source method, bytecode offset and kind ({@code "meta"} or {@code "alt"}).
      */
     public static CallSite metafactory(MethodHandles.Lookup caller, String name, MethodType factoryType,
             Object... args) throws LambdaConversionException {
         int n = args.length;
+        String originalTarget = (String) args[n - 4];
         String source = (String) args[n - 3];
         int site = (Integer) args[n - 2];
         boolean alt = "alt".equals(args[n - 1]);
-        Object[] original = Arrays.copyOf(args, n - 3);
+        Object[] original = Arrays.copyOf(args, n - 4);
         CallSite real = alt
                 ? LambdaMetafactory.altMetafactory(caller, name, factoryType, original)
                 : LambdaMetafactory.metafactory(caller, name, factoryType, (MethodType) original[0],
@@ -83,6 +84,7 @@ public final class Lambdas {
         MethodHandleInfo info = caller.revealDirect((MethodHandle) original[1]);
         String target = info.getDeclaringClass().getName().replace('.', '/') + "#" + info.getName()
                 + info.getMethodType().toMethodDescriptorString();
+        if (!originalTarget.isEmpty()) target = originalTarget;
         String iface = factoryType.returnType().getName().replace('.', '/');
         String head = source + ":" + site;
         String tail = ":" + iface + ":" + target + ":";

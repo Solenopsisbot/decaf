@@ -367,6 +367,21 @@ impl State {
                 return Ok(c);
             }
         }
+        if ty == "Ljava/nio/file/Path;"
+            && let Value::Host(h) = &value
+            && h.kind() == HostKind::Path
+        {
+            let path = env.new_string(h.key())?;
+            let rest = env.new_object_array(0, "java/lang/String", JObject::null())?;
+            return Ok(env
+                .call_static_method(
+                    "java/nio/file/Path",
+                    "of",
+                    "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+                    &[JValue::Object(&path), JValue::Object(&rest)],
+                )?
+                .l()?);
+        }
         if ty.starts_with('[') {
             return self.host_array(env, &value, ty);
         }

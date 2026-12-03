@@ -17,6 +17,7 @@ mod bridge;
 mod facts;
 #[path = "bin/parity.rs"]
 mod parity;
+mod sandbox;
 
 use decaf_hotspot::vm::{Vm, VmConfig, VmError};
 use horizon_native_java::{Host, MethodRef, NativeJar, StdHost, Value};
@@ -149,7 +150,8 @@ fn register(env: &mut JNIEnv) -> Result<(), String> {
         n("hot", "(J)J", bridge::hot as *mut c_void),
     ];
     env.register_native_methods("decaf/rt/Bridge", &methods)
-        .map_err(|e| format!("RegisterNatives: {e}"))
+        .map_err(|e| format!("RegisterNatives: {e}"))?;
+    sandbox::register(env)
 }
 
 /// A pending Java exception as text (and cleared).
