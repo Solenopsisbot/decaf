@@ -61,8 +61,9 @@ methods, and nothing in it names a mod.
 
 1. **Component types.** Every `minecraft:data_component_type` a jar registers with a persistent
    codec is registered with Sunrise through `Hooks::component_types` (NBT component types). The
-   bake writes `served_by = "horizon_java"` into the packages of the namespaces those types are in,
-   so the SDK's `NamespaceAuthority` lets `horizon_java` register them. Values are stored as the
+   bake writes `served_by = "horizon_java"` into every package it bakes (it first did so only for
+   the packages of the namespaces those types are in), so the SDK's `NamespaceAuthority` lets
+   `horizon_java` register them. Values are stored as the
    NBT the jar's own codec encodes, run through the DFU models (#623 added encode).
    *Built:* the runtime keeps each type's persistent codec (`declarations_content.rs`), encodes
    with `NbtOps` semantics (`dfu_codec::encode_value_nbt`, checked against JDK 25 in

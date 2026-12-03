@@ -265,7 +265,8 @@ class BakeTests(unittest.TestCase):
         with zipfile.ZipFile(mods_dir / "ruby_mod.smod") as archive:
             own = tomllib.loads(archive.read("sunrise-mod.toml").decode())
             item = json.loads(archive.read("data/ruby_mod/sunrise/item/pouch.json"))
-        self.assertNotIn("served_by", own)
+        # Every package is served (`SERVE_EVERY_PACKAGE`), the jar's own included.
+        self.assertEqual(own["served_by"], "horizon_java")
         self.assertEqual(
             item["components"], {"gem_api:pouch_contents": pouch, "minecraft:lore": lore}
         )
@@ -300,7 +301,30 @@ class BakeTests(unittest.TestCase):
             manifest = tomllib.loads(archive.read("sunrise-mod.toml").decode())
         self.assertEqual(manifest["served_by"], "horizon_java")
         with zipfile.ZipFile(mods_dir / "ruby_mod.smod") as archive:
-            self.assertNotIn("served_by", tomllib.loads(archive.read("sunrise-mod.toml").decode()))
+            own = tomllib.loads(archive.read("sunrise-mod.toml").decode())
+        self.assertEqual(own["served_by"], "horizon_java")
+
+    def test_every_package_names_the_mod_that_serves_it(self):
+        """A jar with no component type at all: each package it bakes (one per namespace here,
+        without the probe's `mods`) names `horizon_java` in `served_by`, so the mod owns its
+        namespaces (its attachment types get keys, its menus' `menu_removed` reaches the mod).
+        With the switch off, only a component type's namespace is served, as before."""
+        report_text = json.loads(
+            declarations(items=[{"id": "ruby_mod:ruby", "file": ITEM}])
+        )
+        self.probe = fake_probe(self.root, json.dumps(report_text))
+        make_jar(self.mods / "ruby_mod.jar", ruby_jar())
+        self.bake()
+        package = self.game / "sunrise-mods" / "ruby_mod.smod"
+        with zipfile.ZipFile(package) as archive:
+            served = tomllib.loads(archive.read("sunrise-mod.toml").decode())
+        self.assertEqual(served["served_by"], "horizon_java")
+        with mock.patch.object(BAKE_MODULE, "SERVE_EVERY_PACKAGE", False):
+            self.bake()
+        with zipfile.ZipFile(package) as archive:
+            unserved = tomllib.loads(archive.read("sunrise-mod.toml").decode())
+        self.assertNotIn("served_by", unserved)
+        self.assertEqual({**unserved, "served_by": "horizon_java"}, served)
 
     def test_the_horizon_target_keeps_an_item_without_its_component_patch(self):
         lore = {"minecraft:lore": ["Ruby"]}
@@ -713,8 +737,15 @@ class HorizonTargetTests(unittest.TestCase):
         # the horizon target, for an input that carries every horizon-only rule's trigger.
         golden = json.loads(bake_golden.GOLDEN.read_text())
         self.assertEqual(golden.pop("generated_by"), "tools/bake.py at 91040874")
+        # The one Sunrise change since, on purpose: every package names the mod that serves it
+        # (`SERVE_EVERY_PACKAGE`, which `test_every_package_names_the_mod_that_serves_it` checks
+        # differs in that line alone). Off, the output must still be the original's.
         for arguments in ((), ("--target", "sunrise")):
-            with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as scratch:
+            with (
+                self.subTest(arguments=arguments),
+                tempfile.TemporaryDirectory() as scratch,
+                mock.patch.object(BAKE_MODULE, "SERVE_EVERY_PACKAGE", False),
+            ):
                 self.assertEqual(bake_golden.run(BAKE_MODULE, Path(scratch), *arguments), golden)
 
     def test_an_explicit_out_is_kept_for_the_horizon_target(self):

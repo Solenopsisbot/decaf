@@ -826,11 +826,19 @@ def _manifest(
             'side = "both"\n'
             'capabilities = ["registries"]\n'
         )
-    # A package with a namespace a jar registered a data component type in names the mod as the
-    # native runtime that serves it, so the game's namespace authority gives the mod that
-    # namespace (`NamespaceAuthority::from_packages`), and the mod registers the type
-    # (`Hooks::component_types`; docs/java-item-parts.md step 1).
-    serving = f"served_by = {_toml_string(SERVING_MOD)}\n" if served else ""
+    # Every Sunrise package names the mod as the native runtime that serves it
+    # (`SERVE_EVERY_PACKAGE`): the game's namespace authority then gives the mod the package's
+    # namespaces (`NamespaceAuthority::from_packages`) and makes it the owner of the package's
+    # content (`content_layer_owner`). That is what lets the mod register a jar's data component
+    # types (`Hooks::component_types`; docs/java-item-parts.md step 1) and NeoForge attachment
+    # types (`attachments::register_keys`) in the jar's namespaces, and what routes a jar menu's
+    # `MenuPart::menu_removed` to the mod's part. `served` alone (a namespace of the jar's
+    # component types) names it when the switch is off.
+    serving = (
+        f"served_by = {_toml_string(SERVING_MOD)}\n"
+        if served or SERVE_EVERY_PACKAGE
+        else ""
+    )
     if namespaces is not None:
         # A package per loaded mod (`_mod_packages`): its id is the mod's, and the jar's other
         # namespaces are listed so the package may carry their files (`content::check_namespace`).
@@ -1064,6 +1072,14 @@ def write_package(
 # The native runtime mod that serves a jar's packages (`mod/sunrise-mod.toml` `id`, with
 # `[native] serves_content = true`).
 SERVING_MOD = "horizon_java"
+
+# Whether every Sunrise package names `SERVING_MOD` in `served_by`, or only the packages owning
+# a namespace of the jar's component types. On: a jar's attachment types and menus are the mod's
+# in every namespace the bake gives it. Sunrise then refuses a baked package unless the mod is
+# installed and serves content (`dependencies::validate_served_by`: `MissingHost`). The only
+# reason to turn it off is `tests.test_bake`'s byte-for-byte comparison with the bake as it was
+# before this rule (`tests/bake_golden.py`).
+SERVE_EVERY_PACKAGE = True
 
 
 def _registered_components(
@@ -2270,9 +2286,9 @@ def _write_mod_packages(
 ) -> JarBake:
     """Writes `_mod_packages`' packages: each mod's own namespace and the namespaces it carries,
     the vanilla and `c` tag additions in the jar's own package. A namespace another jar of the
-    run already baked refuses the package that would carry it, as one per namespace did. A
-    package that owns a namespace of `served` (the jar's component types') names the mod in
-    `served_by`."""
+    run already baked refuses the package that would carry it, as one per namespace did. Every
+    package names the mod in `served_by` (`SERVE_EVERY_PACKAGE`); with that off, only a package
+    that owns a namespace of `served` (the jar's component types') does."""
     for index, (mod_id, extra) in enumerate(grouped):
         owned = [mod_id, *extra]
         taken = next((namespace for namespace in owned if namespace in claimed), None)
