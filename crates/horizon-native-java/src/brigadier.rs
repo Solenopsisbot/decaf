@@ -2173,6 +2173,9 @@ impl NativeJar {
                         budget,
                     );
                 }
+                if file.super_name.is_empty() {
+                    break;
+                }
                 current = file.super_name.clone();
             }
         }

@@ -479,7 +479,7 @@ impl<H: Host> Runtime<'_, H> {
                 .then_some(current);
             };
             if file.super_name.is_empty() {
-                return None;
+                return (current == "java/lang/Object").then_some(current);
             }
             current = file.super_name.clone();
         }

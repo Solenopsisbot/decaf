@@ -175,7 +175,9 @@ impl<H: Host> Runtime<'_, H> {
             )));
         }
         let (superclass, interfaces) = (file.super_name.clone(), file.interface_names());
-        self.check_supertypes(registered, &superclass, depth + 1)?;
+        if !superclass.is_empty() {
+            self.check_supertypes(registered, &superclass, depth + 1)?;
+        }
         for interface in interfaces {
             self.check_supertypes(registered, &interface, depth + 1)?;
         }
@@ -303,6 +305,7 @@ impl<H: Host> Runtime<'_, H> {
         let mut at = class.to_owned();
         for _ in 0..32 {
             match self.class(&at) {
+                Some(file) if file.super_name.is_empty() => return at == "java/lang/Object",
                 Some(file) => at = file.super_name.clone(),
                 None => {
                     return [

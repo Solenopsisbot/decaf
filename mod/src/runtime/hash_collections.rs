@@ -164,8 +164,8 @@ impl<H: Host> Runtime<'_, H> {
             crate::runtime::jar_object::object_key(value)?;
             for _ in 0..MAX_SUPERCLASS_WALK {
                 match self.class(&class) {
-                    Some(file) => class = file.super_name.clone(),
-                    None => break,
+                    Some(file) if !file.super_name.is_empty() => class = file.super_name.clone(),
+                    _ => break,
                 }
             }
             kind = table_kind_of(&class);
