@@ -517,7 +517,10 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     fn field_search(&self, class: &str, name: &str, declared: bool, depth: usize) -> FieldLookup {
-        if !declared && class == "java/lang/Object" {
+        // Enum and its JDK superinterfaces have no public fields (JDK 25).
+        // Finish a public lookup here rather than inventing an unresolved
+        // Field. Declared private fields of Enum still require a lookup.
+        if !declared && matches!(class, "java/lang/Object" | "java/lang/Enum") {
             return FieldLookup::Absent;
         }
         let Some(file) = self.class(class).filter(|_| depth < MAX_FIELD_SEARCH) else {

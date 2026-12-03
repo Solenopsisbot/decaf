@@ -1902,7 +1902,7 @@ impl<H: Host> Runtime<'_, H> {
                         Value::Int(-1)
                     } else {
                         let read = bytes.len();
-                        if let Some(array) = self.arrays.get_mut(&target) {
+                        if let Some(array) = self.array_data_mut(&target) {
                             for (index, byte) in bytes.into_iter().enumerate() {
                                 array.store(offset + index, Value::Int(i32::from(byte as i8)));
                             }
@@ -2077,7 +2077,7 @@ impl<H: Host> Runtime<'_, H> {
             };
             if let Some(target) = &target
                 && let Some(slots) = host_array::array_key(target)
-                    .and_then(|key| self.arrays.get_mut(key))
+                    .and_then(|key| self.array_data_mut(key))
                     .and_then(crate::runtime::array_data::ArrayData::refs_mut)
                 && slots.len() >= values.len()
             {
@@ -2096,7 +2096,7 @@ impl<H: Host> Runtime<'_, H> {
         // otherwise it answers a new array of `a`'s class.
         if let Some(target) = target
             && let Some(slots) = host_array::array_key(&target)
-                .and_then(|key| self.arrays.get_mut(key))
+                .and_then(|key| self.array_data_mut(key))
                 .and_then(crate::runtime::array_data::ArrayData::refs_mut)
             && slots.len() >= values.len()
         {

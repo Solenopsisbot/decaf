@@ -178,8 +178,15 @@ fn mutates(name: &str) -> bool {
 }
 
 impl<H: Host> Runtime<'_, H> {
+    fn uncertain_marker(value: &Value) -> Option<&str> {
+        match value {
+            Value::Host(handle) => Some(handle.key()),
+            _ => expect_ref(value).map(String::as_str),
+        }
+    }
+
     fn uncertain_key(collection: &Value) -> Option<String> {
-        expect_ref(collection).map(|marker| format!("{marker}|{UNCERTAIN_FIELD}"))
+        Self::uncertain_marker(collection).map(|marker| format!("{marker}|{UNCERTAIN_FIELD}"))
     }
 
     fn is_identity_collection(&self, collection: &Value) -> bool {
@@ -341,12 +348,26 @@ impl<H: Host> Runtime<'_, H> {
             return false;
         }
         if has_marked
+            && self
+                .fields
+                .contains_key(crate::reachable_taint::ALL_UNCERTAIN)
+            && (self.host_collection_kind(collection).is_some()
+                || self.host.holds_collection(collection)
+                || self.mutable_entry_reachable(collection)
+                || crate::host_array::array_key(collection).is_some()
+                || matches!(collection, Value::Host(handle) if handle.kind() == HostKind::GuavaMultimap))
+            && !expect_ref(collection)
+                .is_some_and(|marker| self.host.collection_contents_fixed(marker))
+        {
+            return true;
+        }
+        if has_marked
             && Self::uncertain_key(collection).is_some_and(|key| self.fields.contains_key(&key))
         {
             return true;
         }
         if has_host_marked
-            && expect_ref(collection)
+            && Self::uncertain_marker(collection)
                 .is_some_and(|marker| self.host.is_host_collection_uncertain(marker))
         {
             return true;
@@ -384,9 +405,7 @@ impl<H: Host> Runtime<'_, H> {
             _ => {}
         }
         if self.collection_uncertain(value) || self.is_identity_collection(value) {
-            return crate::jar_object::object_key(value)
-                .or_else(|| expect_ref(value).map(String::as_str))
-                .map(str::to_owned);
+            return Self::uncertain_marker(value).map(str::to_owned);
         }
         // Live or wrapped `Map.Entry` handles (from `forEach`, `iterator().next()`,
         // `toArray(T[])`, `compute`/`merge`, etc.). Detached copies (`SimpleEntry`,
@@ -428,6 +447,9 @@ impl<H: Host> Runtime<'_, H> {
             return self.identity_root_marker_depth(&source_map, depth + 1);
         }
         let marker = expect_ref(value)?;
+        if let Some((array, _, _, _)) = self.host.array_view_of(marker) {
+            return self.identity_root_marker_depth(&crate::host_array::handle(array), depth + 1);
+        }
         if let Some(inner) = self.host.unmodifiable_view_source(marker) {
             return self
                 .identity_root_marker_depth(&crate::jar_object::stored_value(&inner), depth + 1);
@@ -500,6 +522,30 @@ impl<H: Host> Runtime<'_, H> {
         }
         let mut visited = Vec::new();
         self.uncertain_reachable_depth(value, r, 0, &mut visited)
+    }
+
+    /// HashMap.containsKey only compares keys. A value's opaque nested
+    /// collection cannot affect that search, but unknown map contents or a
+    /// key's user-defined equality still can. Restrict this to concrete JDK
+    /// maps, whose containsKey cannot be a jar override inspecting values.
+    #[inline(never)]
+    fn uncertain_receiver_elements(&self, receiver: &Value, r: &MethodRef) -> Option<Value> {
+        if r.name == "containsKey"
+            && r.descriptor == "(Ljava/lang/Object;)Z"
+            && matches!(
+                crate::jar_object::object_class(receiver),
+                Some("java/util/HashMap" | "java/util/LinkedHashMap")
+            )
+            && let Ok(entries) = crate::runtime_collection_values(self.host, receiver)
+        {
+            return self.uncertain_identity_root(receiver, r).or_else(|| {
+                entries
+                    .iter()
+                    .step_by(2)
+                    .find_map(|key| self.uncertain_reachable(key, r))
+            });
+        }
+        self.uncertain_reachable(receiver, r)
     }
 
     fn uncertain_reachable_depth(
@@ -660,6 +706,9 @@ impl<H: Host> Runtime<'_, H> {
     #[inline(never)]
     fn uncertain_direct_array_element(&self, value: &Value, r: &MethodRef) -> Option<Value> {
         let key = crate::host_array::array_key(value)?;
+        if self.collection_uncertain(value) {
+            return Some(value.clone());
+        }
         let data = self.arrays.get(key)?;
         data.references()
             .iter()
@@ -834,7 +883,7 @@ impl<H: Host> Runtime<'_, H> {
             if reads_receiver_elements
                 && !self_equals
                 && !self.identity_only_member(r, op, Some(receiver))
-                && let Some(root) = self.uncertain_reachable(receiver, r)
+                && let Some(root) = self.uncertain_receiver_elements(receiver, r)
             {
                 if matches!(
                     r.name.as_str(),
@@ -956,6 +1005,22 @@ impl<H: Host> Runtime<'_, H> {
                 }
             })
         {
+            // Rendering an uncertain collection makes the builder's text
+            // unknown, but append/insert still return that same builder.
+            // Reuse the counted-text path so a fluent chain stays non-null
+            // and later observations cannot read the old text snapshot.
+            if matches!(
+                (r.owner.as_str(), r.name.as_str()),
+                (
+                    "java/lang/StringBuilder" | "java/lang/StringBuffer",
+                    "append" | "insert"
+                )
+            ) && let Some(builder) = receiver
+                && let Some(key) = jar_object::object_key(builder)
+            {
+                self.counted_strings.insert(key.to_owned());
+                return self.dispatch_counted_string_call(r, receiver, args);
+            }
             if matches!(
                 r.name.as_str(),
                 "putAll" | "addAll" | "removeAll" | "retainAll" | "<init>"
@@ -1491,7 +1556,16 @@ impl<H: Host> Runtime<'_, H> {
 
     /// Mark `collection` uncertain and drop any tracked identity provenance
     /// tokens so every later read or write on it is counted.
+    #[inline(never)]
     pub(crate) fn mark_collection_uncertain(&mut self, collection: &Value) {
+        // All Arrays.asList siblings and future views observe this same array.
+        if let Some((array, _, _, _)) =
+            expect_ref(collection).and_then(|marker| self.host.array_view_of(marker))
+            && let Some(key) = Self::uncertain_key(&crate::host_array::handle(array))
+        {
+            self.heap_flags |= crate::heap::HEAP_FLAG_UNCERTAIN_COLLECTION;
+            self.fields.insert(key, Value::Int(1));
+        }
         if let Some(key) = Self::uncertain_key(collection) {
             self.heap_flags |= crate::heap::HEAP_FLAG_UNCERTAIN_COLLECTION;
             self.fields.insert(key, Value::Int(1));
@@ -1597,14 +1671,89 @@ impl<H: Host> Runtime<'_, H> {
     /// dispatch: a counted call must not also run (#464). A counted mutation leaves `changed`
     /// uncertain, so its later calls are counted rather than answered from contents the call may
     /// have changed.
+    #[inline(never)]
     fn count_identity_call(
         &mut self,
         r: &MethodRef,
         changed: &Value,
     ) -> Result<Value, NativeError> {
         let neutral = self.host.unknown_operand_call(r)?;
+        // Preserve the printable empty shape of a neutral collection, while
+        // counting this rendering too. Never render its stale snapshot.
+        if (r.name == "toString" && r.descriptor == "()Ljava/lang/String;")
+            || (r.owner == "java/lang/String"
+                && r.name == "valueOf"
+                && r.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;")
+        {
+            let text = match self.host_collection_kind(changed) {
+                Some(object_methods::CollectionKind::Map) => Some("{}"),
+                Some(
+                    object_methods::CollectionKind::List | object_methods::CollectionKind::Set,
+                ) => Some("[]"),
+                None => None,
+            };
+            if let Some(text) = text {
+                return Ok(Value::Ref(Some(text.into())));
+            }
+        }
         if mutates(&r.name) {
             self.mark_collection_uncertain(changed);
+        }
+        // Collection iterator factories return a live iterator, even when
+        // its contents are unknown. Keep the origin and existing uncertainty
+        // flag so hasNext/next count instead of dereferencing a null result
+        // or treating an empty placeholder as an exact iterator.
+        if return_desc(&r.descriptor) == "Ljava/util/Iterator;"
+            && let Some(iterator) = self.host.new_host_iterator(Vec::new(), None)
+        {
+            if let Some(marker) = host_iterator::marker(&iterator) {
+                self.host.set_host_iterator_origin(marker, changed.clone());
+            }
+            self.mark_collection_uncertain(changed);
+            return Ok(iterator);
+        }
+        if matches!(
+            return_desc(&r.descriptor),
+            "Ljava/util/stream/Stream;"
+                | "Ljava/util/stream/IntStream;"
+                | "Ljava/util/stream/LongStream;"
+                | "Ljava/util/stream/DoubleStream;"
+                | "Ljava/util/stream/BaseStream;"
+        ) {
+            // Keep a live source without reading a snapshot of uncertain
+            // contents. Every stage/terminal follows this origin and counts.
+            let stream = self.new_stream(&r.owner, &r.name, Vec::new());
+            self.record_stream_kind(&stream, return_desc(&r.descriptor));
+            if let Some(marker) = expect_ref(&stream)
+                && let Some(entry) = self.streams.get_mut(marker)
+            {
+                entry.origin = Some(changed.clone());
+            }
+            self.mark_collection_uncertain(changed);
+            return Ok(stream);
+        }
+        // Every counted collection-valued result is an uncertain projection,
+        // including factories introduced by SequencedCollection/Map. Retain
+        // the source rather than exposing a fresh exact empty placeholder.
+        if self.host_collection_kind(&neutral).is_some() || self.host.holds_collection(&neutral) {
+            if let (Some(view), Some(source)) = (expect_ref(&neutral), expect_ref(changed)) {
+                self.host.note_view_copy(view, source);
+                self.host.note_view_kind(view, &r.name);
+                self.host.mark_host_collection_uncertain(view);
+            }
+            self.mark_collection_uncertain(&neutral);
+        }
+        if r.name == "next"
+            && return_desc(&r.descriptor) == "Ljava/lang/Object;"
+            && (self.host_collection_kind(changed) == Some(object_methods::CollectionKind::Map)
+                || expect_ref(changed)
+                    .and_then(|key| self.host.view_copy_kind(key))
+                    .as_deref()
+                    == Some("entrySet"))
+        {
+            let entry = self.new_object("java/util/Map$Entry");
+            self.mark_collection_uncertain(&entry);
+            return Ok(entry);
         }
         Ok(neutral)
     }

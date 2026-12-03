@@ -80,11 +80,15 @@ fn counted(name: &str, times: usize) -> Vec<(String, usize)> {
     vec![(format!("java/util/Set#{name}(Ljava/lang/Object;)Z"), times)]
 }
 
-/// JDK 25: `gk gk gv gk gk gv => true,false`. Counted twice, not `false`.
+/// JDK 25: `gk gk gv gk gk gv => true,false`. The first opaque entry access
+/// taints the backing map; obtaining the next entry view and reading that
+/// view must both count. An exact empty placeholder would hide the second read.
 #[test]
 fn a_hash_map_entry_set_contains_a_jar_entry_is_counted() {
     let (_, unknown) = run("hashMapEntrySetContainsJarEntry");
-    assert_eq!(unknown, counted("contains", 2));
+    let mut expected = counted("contains", 2);
+    expected.insert(0, ("java/util/HashMap#entrySet()Ljava/util/Set;".into(), 1));
+    assert_eq!(unknown, expected);
 }
 
 /// JDK 25: `gv gk => true`.
@@ -94,9 +98,12 @@ fn a_tree_map_entry_set_contains_a_jar_entry_is_counted() {
     assert_eq!(unknown, counted("contains", 1));
 }
 
-/// JDK 25: `gk gv => true:0`.
+/// JDK 25: `gk gv => true:0`. The counted removal can change the backing
+/// map, so its following size read must count as well.
 #[test]
 fn a_hash_map_entry_set_remove_of_a_jar_entry_is_counted() {
     let (_, unknown) = run("hashMapEntrySetRemoveJarEntry");
-    assert_eq!(unknown, counted("remove", 1));
+    let mut expected = counted("remove", 1);
+    expected.insert(0, ("java/util/HashMap#size()I".into(), 1));
+    assert_eq!(unknown, expected);
 }

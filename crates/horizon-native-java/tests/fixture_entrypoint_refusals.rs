@@ -586,8 +586,12 @@ public final class Main {
     }
     public static void main() {
         Handler first = HANDLERS.computeIfAbsent("demo", Handler::new);
-        Probe.check("modid", "demo".equals(first.modid));
-        Probe.check("cached", HANDLERS.computeIfAbsent("demo", Handler::new) == first);
+        boolean modid = "demo".equals(first.modid);
+        boolean cached = HANDLERS.computeIfAbsent("demo", Handler::new) == first;
+        // Probe is deliberately omitted from the jar. Observe both answers
+        // before calling an opaque reporter that could mutate jar statics.
+        Probe.check("modid", modid);
+        Probe.check("cached", cached);
     }
 }
 "#,

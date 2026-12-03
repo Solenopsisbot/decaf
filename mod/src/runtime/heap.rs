@@ -3357,6 +3357,8 @@ mod tests {
             "level_sound",
         ];
         const HOLDS_NO_OBJECT: &[&str] = &[
+            // The collection-store generation already covered by saturation.
+            "saturated_generation",
             // A dimension name and a lend id (`level_random.rs`).
             "level_random_lend",
             // Stream names (`level_random.rs`).

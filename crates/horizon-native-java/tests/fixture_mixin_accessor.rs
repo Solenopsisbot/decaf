@@ -406,9 +406,12 @@ public final class Main {
     public static String staticInvokerOnly() { InfosAccessor.callBootstrap(null); return "invoked"; }
     public static void main() {
         Map<Class<?>, Object> first = InfosAccessor.getByClass();
-        Probe.check("map", first != null);
+        boolean map = first != null;
         first.put(String.class, "info");
-        Probe.check("same-map", InfosAccessor.getByClass().get(String.class) == "info");
+        boolean sameMap = InfosAccessor.getByClass().get(String.class) == "info";
+        // The omitted reporter is opaque: read the map before reporting.
+        Probe.check("map", map);
+        Probe.check("same-map", sameMap);
         InfosAccessor.callBootstrap(null);
         Probe.check("invoker", true);
     }

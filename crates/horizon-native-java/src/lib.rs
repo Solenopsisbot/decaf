@@ -274,6 +274,7 @@ mod optionull;
 mod owned_class;
 mod pack_order;
 mod parked_threads;
+mod reachable_taint;
 mod recipe_serializer;
 mod scanner_model;
 pub mod screen_models;
@@ -2121,6 +2122,8 @@ struct PendingCallbackInvoke {
     args: Vec<Value>,
     taint_receiver: Option<Value>,
     unknown_before: usize,
+    method_unknown_before: usize,
+    opcode: u8,
     jar_body: bool,
     mod_token: Option<mod_count::ModToken>,
     sync_sub_list_tag: u8,
@@ -3472,6 +3475,34 @@ pub trait Host {
         false
     }
 
+    /// Mark one host collection uncertain after a counted call may have reached
+    /// it through an enclosing value.
+    fn mark_host_collection_uncertain(&mut self, _marker: &str) {}
+
+    /// Conservatively mark every host collection when a bounded reachability
+    /// walk cannot prove that the remaining graph is unreachable.
+    fn mark_all_host_collections_uncertain(&mut self) {}
+    fn reachability_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Visit stored links without materializing collection views. Return true
+    /// as soon as the visitor requests a stop.
+    fn reachable_host_edges(
+        &self,
+        value: &Value,
+        contents: bool,
+        visit: &mut dyn FnMut(&Value) -> bool,
+    ) -> bool {
+        contents && self.collection_any(value, visit) == Some(true)
+    }
+
+    /// A collection whose own contents cannot change (its elements may still
+    /// hold mutable objects). Views with a mutable backing source are false.
+    fn collection_contents_fixed(&self, _marker: &str) -> bool {
+        false
+    }
+
     /// Where a `subList` copy sits in its parent (`mod_count.rs`).
     fn sub_list_link(&self, _marker: &str) -> Option<mod_count::SubListLink> {
         None
@@ -4072,6 +4103,12 @@ pub trait Host {
         None
     }
 
+    /// Count for this call site only, so a modelled caller is not mistaken
+    /// for an opaque boundary merely because one nested call counted.
+    fn counted_unknown_method_calls(&self, _r: &MethodRef) -> usize {
+        self.counted_unknown_calls()
+    }
+
     /// Whether this host models Fabric's `RecipeSynchronization.synchronizeRecipeSerializer`.
     fn supports_recipe_sync(&self) -> bool {
         false
@@ -4598,6 +4635,7 @@ pub struct StdHost {
     /// Collections tainted by a counted host fallback (`#598`), checked on
     /// every subsequent host or runtime read.
     uncertain_collections: BTreeSet<String>,
+    saturated_generation: Option<u64>,
     /// `subList` copies and where they sit in their parents.
     sub_lists: BTreeMap<String, mod_count::SubListLink>,
     /// `listIterator()`s over host lists (`host_list_iterator.rs`).
@@ -4998,6 +5036,7 @@ impl StdHost {
             iterator_guards: BTreeMap::new(),
             mod_stamps: BTreeMap::new(),
             uncertain_collections: BTreeSet::new(),
+            saturated_generation: None,
             sub_lists: BTreeMap::new(),
             list_iterators: BTreeMap::new(),
             deque_layouts: BTreeMap::new(),
@@ -5384,6 +5423,9 @@ impl StdHost {
     pub(crate) fn mark_host_collection_uncertain(&mut self, marker: &str) {
         let target = self.synchronized_target(marker).to_owned();
         self.uncertain_collections.insert(target.clone());
+        if let Some(array) = self.array_view_array(&target).cloned() {
+            self.uncertain_collections.insert(array);
+        }
         let stamp = Host::mod_stamp(self, &target).bumped_unknown_contents();
         Host::store_mod_stamp(self, &target, stamp);
         if let Some(src) = Host::view_copy_source(self, &target) {
@@ -5445,7 +5487,13 @@ impl StdHost {
     /// scopes emit opaque reference markers before reaching this fallback.
     fn neutral_unmodelled_result(&mut self, descriptor: &str) -> Value {
         if let Some(kind) = empty_collection_kind(result_descriptor(descriptor)) {
-            return self.empty_collection(kind);
+            let value = self.empty_collection(kind);
+            if descriptor.starts_with('(')
+                && let Some(marker) = expect_ref(&value)
+            {
+                self.mark_host_collection_uncertain(marker);
+            }
+            return value;
         }
         if result_descriptor(descriptor).starts_with('[') {
             return host_array::shared_empty(result_descriptor(descriptor));
@@ -9397,6 +9445,14 @@ impl Host for StdHost {
             .and_then(|(call, ordinal)| (*ordinal > before).then(|| call.clone()))
     }
 
+    fn counted_unknown_method_calls(&self, r: &MethodRef) -> usize {
+        if self.unknown_host_calls.is_empty() {
+            return 0;
+        }
+        let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
+        self.unknown_host_calls.get(&key).copied().unwrap_or(0)
+    }
+
     fn supports_recipe_sync(&self) -> bool {
         true
     }
@@ -9650,7 +9706,10 @@ impl Host for StdHost {
             && !jar_object::spells_key(value)
             && let Some(values) = self.mutable_collections.get(marker)
             && self.synchronized_target(marker) == marker
-            && !self.unmodifiable_collections.contains_key(marker)
+            && self
+                .unmodifiable_collections
+                .get(marker)
+                .is_none_or(Option::is_none)
             && !self.reversed_views.contains_key(marker)
             && self.set_from_map_values(marker).is_none()
             && self.repeated_collection(value).is_none()
@@ -9981,6 +10040,70 @@ impl Host for StdHost {
                 self.uncertain_collections
                     .contains(self.synchronized_target(&src))
             })
+    }
+
+    fn mark_host_collection_uncertain(&mut self, marker: &str) {
+        StdHost::mark_host_collection_uncertain(self, marker);
+    }
+
+    fn mark_all_host_collections_uncertain(&mut self) {
+        let generation = self.mutable_collections.mutation_epoch();
+        if self.saturated_generation == Some(generation) {
+            return;
+        }
+        let markers = self
+            .mutable_collections
+            .keys()
+            .chain(self.repeated_collections.keys())
+            .filter(|marker| !self.collection_contents_fixed(marker))
+            .cloned()
+            .collect::<Vec<_>>();
+        for marker in markers {
+            StdHost::mark_host_collection_uncertain(self, &marker);
+        }
+        self.saturated_generation = Some(generation);
+    }
+
+    fn reachability_epoch(&self) -> u64 {
+        self.mutable_collections.mutation_epoch()
+    }
+
+    fn reachable_host_edges(
+        &self,
+        value: &Value,
+        contents: bool,
+        visit: &mut dyn FnMut(&Value) -> bool,
+    ) -> bool {
+        if self.guava_tables.reachable_edges(value, visit) {
+            return true;
+        }
+        let Some(marker) = jar_object::object_key(value) else {
+            return false;
+        };
+        if self.references.get(marker).is_some_and(&mut *visit) {
+            return true;
+        }
+        // All cached owner->collection links, including Properties.defaults.
+        for ((owner, _), target) in self
+            .cached_collections
+            .range((marker.to_owned(), String::new())..)
+        {
+            if owner != marker {
+                break;
+            }
+            if visit(&jar_object::stored(target)) {
+                return true;
+            }
+        }
+        if contents && let Some(values) = self.mutable_collections.get(marker) {
+            return values.iter().any(visit);
+        }
+        false
+    }
+
+    fn collection_contents_fixed(&self, marker: &str) -> bool {
+        matches!(self.unmodifiable_collections.get(marker), Some(None))
+            || self.repeated_collections.contains_key(marker)
     }
 
     fn sub_list_link(&self, marker: &str) -> Option<mod_count::SubListLink> {
@@ -17358,6 +17481,13 @@ impl Host for StdHost {
                 // a call of its own and is counted there. `super()` into
                 // `Object.<init>` and friends is the common case.
                 if r.name == "<init>" {
+                    if matches!(
+                        r.owner.as_str(),
+                        "java/util/concurrent/atomic/AtomicReference"
+                            | "java/util/concurrent/atomic/AtomicReferenceArray"
+                    ) {
+                        return self.unknown_host_call(r);
+                    }
                     return Ok(Value::Void);
                 }
                 // Any other unmodelled instance call is an unknown host call,
@@ -19712,14 +19842,15 @@ fn is_codec_type(name: &str) -> bool {
 
 fn empty_collection_kind(descriptor: &str) -> Option<&'static str> {
     let name = descriptor.strip_prefix('L')?.strip_suffix(';')?;
-    if is_map_owner(name) {
+    if is_map_owner(name) || name == "java/util/SequencedMap" {
         Some("map")
-    } else if is_set_owner(name) {
+    } else if is_set_owner(name) || name == "java/util/SequencedSet" {
         Some("set")
     } else if is_list_owner(name)
         || matches!(
             name,
             "java/util/Collection"
+                | "java/util/SequencedCollection"
                 | "java/util/Queue"
                 | "java/util/Deque"
                 | "java/util/BlockingQueue"
@@ -30157,8 +30288,11 @@ impl<H: Host> Runtime<'_, H> {
                         };
                         if value != Value::Ref(None) {
                             if plan.static_target {
-                                Arc::make_mut(&mut self.static_fields)
-                                    .insert(Self::static_field_key(&target), value.clone());
+                                {
+                                    self.fields.remove(reachable_taint::STATICS_SCANNED);
+                                    Arc::make_mut(&mut self.static_fields)
+                                }
+                                .insert(Self::static_field_key(&target), value.clone());
                             } else if let Some(key) =
                                 receiver.and_then(|receiver| instance_field_key(receiver, &target))
                             {
@@ -30181,8 +30315,11 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = args.first().cloned().unwrap_or(Value::Void);
                 if plan.static_target {
-                    Arc::make_mut(&mut self.static_fields)
-                        .insert(Self::static_field_key(&target), value);
+                    {
+                        self.fields.remove(reachable_taint::STATICS_SCANNED);
+                        Arc::make_mut(&mut self.static_fields)
+                    }
+                    .insert(Self::static_field_key(&target), value);
                 } else if let Some(key) =
                     receiver.and_then(|receiver| instance_field_key(receiver, &target))
                 {
@@ -30393,7 +30530,11 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(());
         }
         if !through_shadow || self.has_class(&target.owner) {
-            Arc::make_mut(&mut self.static_fields).insert(Self::static_field_key(&target), value);
+            {
+                self.fields.remove(reachable_taint::STATICS_SCANNED);
+                Arc::make_mut(&mut self.static_fields)
+            }
+            .insert(Self::static_field_key(&target), value);
         } else if self.host.defers_game_field_write_check() {
             return Err(NativeError::Metadata(format!(
                 "game hook callback writes the game's static field {}#{} through @Shadow, which the host does not apply",
@@ -30456,6 +30597,7 @@ impl<H: Host> Runtime<'_, H> {
         value: Value,
     ) -> Result<(), NativeError> {
         refuse_unknown_value(receiver)?;
+        self.fields.remove(reachable_taint::STATICS_SCANNED);
         if *receiver == Value::Ref(None) {
             return Err(null_checks::assign_field_on_null(r));
         }
@@ -30632,7 +30774,41 @@ impl<H: Host> Runtime<'_, H> {
         Ok(answer)
     }
 
+    #[inline(never)]
     fn invoke_callback(
+        &mut self,
+        marker: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        // External method references can call the host directly, without a
+        // bytecode call-site frame. Their target, rather than the SAM member,
+        // is what gets counted. Jar bodies visit their own opaque boundaries.
+        let external = callback_marker::lambda_of(marker)
+            .map(|callback| callback.target)
+            .filter(|target| {
+                self.class(&target.owner).is_none()
+                    || self
+                        .member_owner(&target.owner, &target.name, &target.descriptor)
+                        .is_none_or(|(_, jar_body)| !jar_body)
+            });
+        let before = self.host.counted_unknown_calls();
+        let answer = self.invoke_callback_body(marker, args);
+        if self.host.counted_unknown_calls() == before
+            && args
+                .iter()
+                .any(|v| matches!(v, Value::Host(_) | Value::Ref(Some(_))))
+        {
+            self.fields.remove(reachable_taint::STATICS_SCANNED);
+        }
+        if let Some(target) = external
+            && self.host.counted_unknown_calls() > before
+        {
+            self.taint_counted_reachable(&target, Some(marker), args);
+        }
+        answer
+    }
+
+    fn invoke_callback_body(
         &mut self,
         marker: &Value,
         args: &[Value],
@@ -31468,7 +31644,7 @@ impl<H: Host> Runtime<'_, H> {
                 self.mark_collection_uncertain(value);
             }
         }
-        self.post_dispatch_counted_taint(r, false, receiver, args);
+        self.post_dispatch_counted_taint(r, false, true, receiver, args, &Value::Void);
         if return_desc(&r.descriptor) != "V" {
             stack.push(if return_desc(&r.descriptor).starts_with(['L', '[']) {
                 unknown_value(r)
@@ -32187,7 +32363,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let mut values = self.array(&array)?.into_owned();
                 let sorted = self.sort_in_place(&mut values, &comparator);
-                if let Some(data) = self.arrays.get_mut(&key) {
+                if let Some(data) = self.array_data_mut(&key) {
                     for (index, value) in values.into_iter().enumerate() {
                         if !data.store(index, value) {
                             return Ok(None);
@@ -32325,7 +32501,7 @@ impl<H: Host> Runtime<'_, H> {
                 {
                     self.check_array_store(array, &value)?;
                 }
-                if let Some(data) = self.arrays.get_mut(key) {
+                if let Some(data) = self.array_data_mut(key) {
                     if from == 0 && to == len {
                         if !data.fill(value) {
                             return Ok(None);
@@ -32547,8 +32723,7 @@ impl<H: Host> Runtime<'_, H> {
                     _ => value,
                 };
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -32573,8 +32748,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = Value::Int(expect_int(r, StdHost::argument(r, args, 2)?)?);
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -32600,8 +32774,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = Value::Int(expect_int(r, StdHost::argument(r, args, 2)?)? & 1);
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -32630,8 +32803,7 @@ impl<H: Host> Runtime<'_, H> {
                     _ => return Err(argument_type_mismatch()),
                 };
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -32653,8 +32825,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = Value::Int(expect_int(r, StdHost::argument(r, args, 2)?)?);
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -32683,8 +32854,7 @@ impl<H: Host> Runtime<'_, H> {
                     _ => return Err(argument_type_mismatch()),
                 };
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -33408,7 +33578,11 @@ impl<H: Host> Runtime<'_, H> {
                     let value = coerce_argument(&descriptor, &value).unwrap_or(value);
                     let value = declared_value(&descriptor, value);
                     if access & 8 != 0 {
-                        Arc::make_mut(&mut self.static_fields).insert(key, value);
+                        {
+                            self.fields.remove(reachable_taint::STATICS_SCANNED);
+                            Arc::make_mut(&mut self.static_fields)
+                        }
+                        .insert(key, value);
                     } else {
                         self.fields.insert(key, value);
                     }
@@ -35962,7 +36136,11 @@ impl<H: Host> Runtime<'_, H> {
                                 }
                             } else {
                                 let count = length.min(remaining);
-                                if let Some(data) = self.arrays.get_mut(array) {
+                                if let Some(data) = crate::array_data::for_write(
+                                    &mut self.arrays,
+                                    &mut self.fields,
+                                    array,
+                                ) {
                                     for (index, byte) in
                                         file_bytes[*position..*position + count].iter().enumerate()
                                     {
@@ -36073,7 +36251,7 @@ impl<H: Host> Runtime<'_, H> {
                             bytes.len()
                         };
                         let count = length.min(bytes.len());
-                        if let Some(data) = self.arrays.get_mut(&array) {
+                        if let Some(data) = self.array_data_mut(&array) {
                             for index in 0..count {
                                 data.store(
                                     offset + index,
@@ -39854,9 +40032,15 @@ impl<H: Host> Runtime<'_, H> {
         &mut self,
         r: &MethodRef,
         jar_body: bool,
+        method_counted: bool,
         taint_receiver: Option<&Value>,
         args: &[Value],
+        result: &Value,
     ) {
+        if !jar_body && method_counted {
+            self.taint_counted_reachable(r, taint_receiver, args);
+            self.taint_counted_collection_result(r, taint_receiver, args, result);
+        }
         if crate::guava_multimap::counted_call_may_mutate(r) {
             crate::guava_multimap::taint_operands(self, taint_receiver, args);
         }
@@ -40251,6 +40435,7 @@ impl<H: Host> Runtime<'_, H> {
         // multimap taint is applied exactly when the host counts.
         let taint_receiver = receiver.clone();
         let unknown_before = self.host.counted_unknown_calls();
+        let method_unknown_before = self.counted_boundary_calls(&r, op, receiver.as_ref());
         let mut dispatched: Option<Value> = None;
         // SetFromMap inherits AbstractSet.equals. Handle it at
         // the runtime boundary so an argument whose class is a
@@ -41297,6 +41482,8 @@ impl<H: Host> Runtime<'_, H> {
                                             args,
                                             taint_receiver,
                                             unknown_before,
+                                            method_unknown_before,
+                                            opcode: op,
                                             jar_body,
                                             mod_token,
                                             sync_sub_list_tag,
@@ -41337,6 +41524,8 @@ impl<H: Host> Runtime<'_, H> {
                                         args,
                                         taint_receiver,
                                         unknown_before,
+                                        method_unknown_before,
+                                        opcode: op,
                                         jar_body,
                                         mod_token,
                                         sync_sub_list_tag,
@@ -41385,6 +41574,8 @@ impl<H: Host> Runtime<'_, H> {
                 taint_receiver.as_ref(),
                 &args,
                 unknown_before,
+                self.counted_boundary_calls(&r, op, taint_receiver.as_ref())
+                    > method_unknown_before,
                 mod_token,
                 sync_sub_list_tag,
                 value,
@@ -41410,17 +41601,25 @@ impl<H: Host> Runtime<'_, H> {
         taint_receiver: Option<&Value>,
         args: &[Value],
         unknown_before: usize,
+        method_counted: bool,
         mod_token: Option<mod_count::ModToken>,
         sync_sub_list_tag: u8,
         value: Value,
     ) -> Result<Value, NativeError> {
-        // A counted call taints only when its known callee may mutate a multimap
-        // operand.  Read-only JDK operations retain exact later multimap reads.
-        // Nested reach through arrays, collections, fields, or lambda captures is a
-        // known gap tracked separately for every host collection.
+        // Jar bodies visit their own boundaries; a nested count alone does
+        // not make the enclosing model opaque. Keep #705's result marking
+        // after taint so an unknown reference cannot hide its mutation edges.
         if self.host.counted_unknown_calls() > unknown_before {
-            self.post_dispatch_counted_taint(r, jar_body, taint_receiver, args);
+            self.post_dispatch_counted_taint(
+                r,
+                jar_body,
+                method_counted,
+                taint_receiver,
+                args,
+                &value,
+            );
         }
+        self.invalidate_static_graph_after_known_call(unknown_before, args);
         let value = self.mark_counted_dispatch_result(r, jar_body, unknown_before, value);
         let value = self.materialize_host_value(value);
         // No JDK or library API answers a `null` Optional: a host
@@ -41475,8 +41674,16 @@ impl<H: Host> Runtime<'_, H> {
             &args,
         )?;
         if self.host.counted_unknown_calls() > unknown_before {
-            self.post_dispatch_counted_taint(&call_site, true, taint_receiver.as_ref(), &args);
+            self.post_dispatch_counted_taint(
+                &call_site,
+                true,
+                false,
+                taint_receiver.as_ref(),
+                &args,
+                &value,
+            );
         }
+        self.invalidate_static_graph_after_known_call(unknown_before, &args);
         Ok(self.materialize_host_value(value))
     }
 
@@ -41495,6 +41702,8 @@ impl<H: Host> Runtime<'_, H> {
             args,
             taint_receiver,
             unknown_before,
+            method_unknown_before,
+            opcode,
             jar_body,
             mod_token,
             sync_sub_list_tag,
@@ -41515,6 +41724,8 @@ impl<H: Host> Runtime<'_, H> {
             taint_receiver.as_ref(),
             &args,
             unknown_before,
+            self.counted_boundary_calls(&call_site, opcode, taint_receiver.as_ref())
+                > method_unknown_before,
             mod_token,
             sync_sub_list_tag,
             value,
@@ -42663,6 +42874,11 @@ impl<H: Host> Runtime<'_, H> {
                         Some(value) => Ok(value),
                         None => Err(array_index_out_of_bounds(index, length)),
                     };
+                    let loaded = if op == 0x32 {
+                        self.uncertain_array_load(&array, loaded)
+                    } else {
+                        loaded
+                    };
                     // A Java bounds error is a catchable exception, so the
                     // frame's own table decides where it lands.
                     stack.push(invoke_or_catch!(at, loaded));
@@ -42689,9 +42905,10 @@ impl<H: Host> Runtime<'_, H> {
                     // `aastore` checks the value against the component
                     // (`array_store.rs`).
                     if op == 0x53 {
+                        self.fields.remove(reachable_taint::STATICS_SCANNED);
                         invoke_or_catch!(at, self.check_array_store(&array, &value));
                     }
-                    let data = self.arrays.get_mut(marker).ok_or_else(|| {
+                    let data = self.array_data_mut(marker).ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?;
                     // In bounds (checked above); `bastore` keeps the low 8 bits

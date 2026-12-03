@@ -24,7 +24,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::{HostKind, NativeError, StdHost, Value};
+use horizon_native_java::{NativeError, StdHost};
 use javac_fixture::Fixture;
 
 const PROBE: &str = include_str!("fixtures/deque_iterator_remove/demo/Probe.java");
@@ -131,18 +131,25 @@ fn array_deque_iterator_remove_on_a_stale_slot_is_counted() {
             None,
             &mut host,
         );
+        // #705 refuses the chained append before toString can observe the
+        // uncertain builder. Keep the exact origin and both counts pinned.
         assert!(
-            matches!(result, Ok(Value::Ref(Some(_))))
-                || matches!(result, Ok(Value::Host(ref handle)) if handle.kind() == HostKind::UnknownValue)
-                || matches!(result, Err(NativeError::UnknownValueUsed { .. })),
+            matches!(&result, Err(NativeError::UnknownValueUsed { call })
+            if call.owner == "java/lang/StringBuilder" && call.name == "append"
+                && call.descriptor == "(Ljava/lang/Object;)Ljava/lang/StringBuilder;"),
             "{method}: {result:?}"
         );
-        let counted = host.unknown_host_calls();
-        assert!(
-            counted
-                .iter()
-                .any(|(call, _)| call == "java/util/Iterator#remove()V"),
-            "{method}: {counted:?}"
+        assert_eq!(
+            host.unknown_host_calls(),
+            vec![
+                (
+                    "java/lang/StringBuilder#append(Ljava/lang/Object;)Ljava/lang/StringBuilder;"
+                        .into(),
+                    1
+                ),
+                ("java/util/Iterator#remove()V".into(), 1),
+            ],
+            "{method}"
         );
     }
 }
