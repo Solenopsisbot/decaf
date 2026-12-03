@@ -204,6 +204,8 @@ The command builds the fast-profile interpreter and release driver, downloads an
 
 Fabric tries main, server, then client. Client-only metadata selects client-role main, then client. NeoForge tries dedicated server then client. Only an absent entrypoint advances discovery. Cold samples use separate working directories, isolated networking and per-process deadlines.
 
+Cold samples and warm workers run with `LANG=C.UTF-8` and `TZ=UTC`. For HotSpot, the harness appends `-Duser.language=en -Duser.country=US -Duser.timezone=UTC` to `DECAF_JVM_OPTS` so host defaults cannot change the result. H6 will pass the player’s locale and timezone in production. The scoreboard above predates the explicit JVM and timezone pins.
+
 ```sh
 decaf-hotspot run --facts-json --report-file facts.json --facts "$facts" --cp "$classpath" --kind "$kind" "$jar"
 horizon-native-java --parity-facts "$jar" "$kind"
