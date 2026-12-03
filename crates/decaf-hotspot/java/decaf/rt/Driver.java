@@ -36,8 +36,16 @@ public final class Driver {
         Thread.currentThread().setContextClassLoader(loader);
     }
 
+    /** Classes the mod set's loader was asked for and no path supplied; see {@link ModClassLoader#missingLoads()}. */
+    public static String[] missingLoads() {
+        return loader.missingLoads();
+    }
+
     /** A class of the mod set by internal name, loaded but not initialized; null if absent. */
     public static Class<?> classFor(String internal) {
+        // The bridge's own lookup, not mod code: its miss is the bridge's refusal. An
+        // array name has no class resource and resolves its element class as before.
+        if (!internal.startsWith("[") && loader.getResource(internal + ".class") == null) return null;
         try {
             return Class.forName(internal.replace('/', '.'), false, loader);
         } catch (ClassNotFoundException | LinkageError e) {
@@ -45,7 +53,12 @@ public final class Driver {
         }
     }
 
-    /** A Fabric entrypoint: no-arg constructor, then {@code method}. Null, or why it failed. */
+    /**
+     * A Fabric entrypoint on the plain mod loader: no-arg constructor, then {@code method}.
+     * Null, or why it failed. The Fabric launcher routes stages through
+     * {@code decaf.rt.fabric.Entrypoints}; this entry point carries the same sandbox guard
+     * for a single jar.
+     */
     public static String fabric(String cls, String method) {
         int before = Boundary.refusalCount();
         String outcome = runFabric(cls, method);
@@ -121,7 +134,7 @@ public final class Driver {
         return "()V";
     }
 
-    static String describe(Throwable t) {
+    public static String describe(Throwable t) {
         while ((t instanceof InvocationTargetException || t instanceof ExceptionInInitializerError)
                 && t.getCause() != null) {
             t = t.getCause();

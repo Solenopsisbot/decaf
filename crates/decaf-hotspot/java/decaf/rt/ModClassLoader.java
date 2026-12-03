@@ -118,6 +118,35 @@ public class ModClassLoader extends URLClassLoader {
         return out;
     }
 
+    /** Binary names this loader was asked for and no path supplies, in lookup order. */
+    private final List<String> missing = new ArrayList<>();
+
+    /**
+     * Every lookup this loader fails: a mod class, the JVM resolving a reference or
+     * reflective code asking, for a name this loader's URLs or its parent would supply.
+     * The JVM turns the failure into a {@code NoClassDefFoundError} that mod code may
+     * catch, so the absence would otherwise leave no trace: the class is missing from
+     * Decaf's class path, and a dependency the real pack supplies would answer.
+     */
+    @Override
+    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        try {
+            return super.loadClass(name, resolve);
+        } catch (ClassNotFoundException e) {
+            synchronized (missing) {
+                if (missing.size() < 65_536) missing.add(name);
+            }
+            throw e;
+        }
+    }
+
+    /** {@link #missing}, for the launcher to count one load per entry. */
+    public String[] missingLoads() {
+        synchronized (missing) {
+            return missing.toArray(String[]::new);
+        }
+    }
+
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
         String path = name.replace('.', '/') + ".class";
@@ -219,11 +248,11 @@ public class ModClassLoader extends URLClassLoader {
         });
     }
 
-    private static String methodKey(MethodModel method) {
+    protected static String methodKey(MethodModel method) {
         return method.methodName().stringValue() + method.methodType().stringValue();
     }
 
-    private Set<String> rewrittenMethods(ClassModel cm) {
+    protected Set<String> rewrittenMethods(ClassModel cm) {
         Set<String> methods = new HashSet<>();
         for (MethodModel mm : cm.methods()) {
             if (mm.code().isEmpty()) continue;
@@ -285,7 +314,7 @@ public class ModClassLoader extends URLClassLoader {
             DirectMethodHandleDesc.Kind.STATIC, ClassDesc.ofInternalName("decaf/rt/Lambdas"), "metafactory",
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_Object.arrayType()));
 
-    void rewrite(CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next,
+    protected void rewrite(CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next,
             Rewrite.Pass sandboxPass) {
         // A refused constructor can make a local slot unreachable. Keep line numbers.
         if (coe instanceof java.lang.classfile.instruction.LocalVariable ||

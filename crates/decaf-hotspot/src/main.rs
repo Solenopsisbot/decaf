@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! decaf-hotspot bare
-//! decaf-hotspot run --facts F --cp CP --kind main|neoforge [--bench-listener S]
+//! decaf-hotspot run --facts F --cp CP [--facts-json] --kind fabric|fabric-client|STAGES|neoforge [--bench-listener S]
 //!     [--crossings] [--tick-loop TICKS,CALLS,KIB,RETAIN,RING] JAR
 //! decaf-hotspot copies --facts F --cp CP --n N JAR...
 //! ```
@@ -15,6 +15,7 @@
 
 mod bridge;
 mod facts;
+mod loader;
 #[path = "bin/parity.rs"]
 mod parity;
 mod sandbox;
@@ -52,9 +53,9 @@ struct Args {
     facts: String,
     cp: String,
     kind: String,
-    facts_json: bool,
     bench_listener: Option<String>,
     crossings: bool,
+    facts_json: bool,
     tick_loop: Option<Vec<i32>>,
     n: i32,
     jars: Vec<String>,
@@ -67,10 +68,10 @@ fn parse_args() -> Args {
         report_file: None,
         facts: String::new(),
         cp: String::new(),
-        kind: "main".into(),
-        facts_json: false,
+        kind: "fabric".into(),
         bench_listener: None,
         crossings: false,
+        facts_json: false,
         tick_loop: None,
         n: 1,
         jars: Vec::new(),
@@ -233,7 +234,7 @@ fn driver() -> u8 {
     let mut owner = None;
     let result = match args.cmd.as_str() {
         "bare" => bare(&args, &mut owner),
-        "run" => run(&args, &mut owner),
+        "run" => loader::run(&args, &mut owner),
         "copies" => copies(&args, &mut owner),
         other => Err(format!("unknown command {other:?}")),
     };
@@ -337,173 +338,6 @@ fn copies(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, Stri
         "load_link_ms": load_ms, "rss_before_kib": rss0.0, "rss_after_kib": rss1.0, "hwm_kib": rss1.1,
         "metaspace_used_bytes": metaspace, "heap_used_after_gc_bytes": heap,
     });
-    drop(bridge_installation);
-    attachment.detach().map_err(|e| e.to_string())?;
-    Ok(report)
-}
-
-fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
-    let t_all = Instant::now();
-    let rss_start = rss();
-    let path = PathBuf::from(args.jars.first().ok_or("no jar")?);
-    let server = !args.kind.contains("client");
-    let side = if server { "SERVER" } else { "CLIENT" };
-    let kind = args.kind.replace("-client", "");
-
-    if args.facts_json && args.kind == "decaf" {
-        return parity::warm(args, None);
-    }
-
-    // 1. Decaf's own reading of the jar: metadata, entrypoints, and the host seeded with
-    // the jar (resources, mod list), exactly as `horizon-native-java`'s probe does.
-    let t = Instant::now();
-    let jar = NativeJar::from_path(&path).map_err(|e| format!("load: {e}"))?;
-    let entrypoints = jar.discover_entrypoints_on(&kind, side);
-    let host = jar
-        .try_seed_host(StdHost::new().with_environment_type(side))
-        .map_err(|e| format!("seed: {e}"))?;
-    let seed_ms = ms(t);
-    let facts = facts::Facts::read(&args.facts)?;
-
-    // 2. The JVM, the natives, the mod class loader.
-    let rss_before_vm = rss();
-    let (vm, create_ms) = create_vm(owner, &args.cp)?;
-    let rss_after_vm = rss();
-    let mut attachment = vm.attach().map_err(|e| e.to_string())?;
-    // SAFETY: this driver retains no independent VM handles or environments.
-    let mut env = unsafe { attachment.raw_env() };
-    register(&mut env)?;
-    let bridge_installation = bridge::install(bridge::State::new(host, facts));
-
-    let t = Instant::now();
-    let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));
-    let mut jars = vec![path.display().to_string()];
-    extract_nested(&path, &nested_dir, &mut jars)?;
-    let jjars = jstrings(&mut env, &jars)?;
-    let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
-    env.call_static_method(
-        "decaf/rt/Driver",
-        "open",
-        "([Ljava/lang/String;Ljava/lang/String;)V",
-        &[JValue::Object(&jjars), JValue::Object(&jfacts)],
-    )
-    .map_err(|_| java_error(&mut env))?;
-
-    // 3. The entrypoints, in Decaf's order.
-    let mut ran = 0usize;
-    let mut failures: Vec<String> = Vec::new();
-    for entry in &entrypoints {
-        if let Some(adapter) = &entry.adapter {
-            failures.push(format!("{}: adapter {adapter} not supported", entry.class));
-            continue;
-        }
-        let cls = env.new_string(&entry.class).map_err(|e| e.to_string())?;
-        let outcome = if kind == "neoforge" {
-            neoforge_args(&mut env, &jar).and_then(|(bus, container, dist)| {
-                env.call_static_method(
-                    "decaf/rt/Driver",
-                    "neoforge",
-                    "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String;",
-                    &[JValue::Object(&cls), JValue::Object(&bus), JValue::Object(&container), JValue::Object(&dist)],
-                )
-                .map_err(|_| java_error(&mut env))
-            })
-        } else {
-            let method = entry.method.clone().unwrap_or_else(|| {
-                match kind.as_str() {
-                    "client" => "onInitializeClient",
-                    "server" => "onInitializeServer",
-                    _ => "onInitialize",
-                }
-                .into()
-            });
-            let m = env.new_string(&method).map_err(|e| e.to_string())?;
-            env.call_static_method(
-                "decaf/rt/Driver",
-                "fabric",
-                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-                &[JValue::Object(&cls), JValue::Object(&m)],
-            )
-            .map_err(|_| java_error(&mut env))
-        };
-        match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
-            Ok(o) if o.is_null() => ran += 1,
-            Ok(o) => {
-                let text: String = env
-                    .get_string((&o).into())
-                    .map(Into::into)
-                    .unwrap_or_default();
-                failures.push(format!("{kind} {}: {text}", entry.class));
-            }
-            Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
-        }
-    }
-    let entry_ms = ms(t);
-    let rss_after_entry = rss();
-    if args.facts_json {
-        let report = bridge::with(|s| parity::facts_json(s, &jar, server, ran, &failures, t_all));
-        let _ = std::fs::remove_dir_all(&nested_dir);
-        drop(bridge_installation);
-        attachment.detach().map_err(|e| e.to_string())?;
-        return Ok(report);
-    }
-    let transformed = env
-        .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
-        .and_then(|l| l.l())
-        .and_then(|l| env.get_field(&l, "transformed", "I"))
-        .and_then(|v| v.i())
-        .map_err(|e| format!("{e}: {}", java_error(&mut env)))?;
-
-    // 4. The report, in the probe's terms.
-    let mut report = bridge::with(|s| {
-        let outside = bridge::outside_context_refusals();
-        let counted = s.host.unknown_host_call_count() + s.refusals.len() + outside;
-        let unknown_calls = s.unknown_calls();
-        let listeners = s.host.game_listeners(&jar, server);
-        json!({
-            "status": "ok",
-            "runtime": "hotspot",
-            "kind": args.kind,
-            "entrypoints": entrypoints.iter().map(|e| &e.class).collect::<Vec<_>>(),
-            "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), counted),
-            "failed": failures,
-            "host_calls": s.host_calls,
-            "unknown_host_call_count": s.unknown_count(),
-            "unknown_host_calls": unknown_calls,
-            "bridge_refusals": s.refusals,
-            "outside_context_refusals": outside,
-            "registrations": s.host.registrations().iter()
-                .map(|e| json!({"registry": e.registry, "id": e.id, "typed": e.declaration.is_some()}))
-                .collect::<Vec<_>>(),
-            "listeners": s.host.listener_registrations().count(),
-            "game_listeners": json!({
-                "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
-                    *m.entry(l.event.name().to_owned()).or_default() += 1; m
-                }),
-                "unsupported": listeners.unsupported,
-            }),
-            "lambdas_crossed": s.lambdas.len(),
-            "timing": {
-                "seed_ms": seed_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,
-                "total_ms": ms(t_all), "classes_transformed": transformed,
-            },
-            "rss_kib": {
-                "start": rss_start.0, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,
-                "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
-            },
-        })
-    });
-    let _ = std::fs::remove_dir_all(&nested_dir);
-
-    if let Some(substr) = &args.bench_listener {
-        report["tick_bench"] = tick_bench(&mut env, substr, args.tick_loop.as_deref())
-            .unwrap_or_else(|e| json!({"error": e}));
-    }
-    if args.crossings {
-        report["crossings"] = crossings(&mut env).unwrap_or_else(|e| json!({"error": e}));
-    }
-    report["rss_kib"]["end"] = rss().0.into();
-    report["rss_kib"]["hwm_end"] = rss().1.into();
     drop(bridge_installation);
     attachment.detach().map_err(|e| e.to_string())?;
     Ok(report)
