@@ -1,9 +1,10 @@
 use super::fabric;
 use crate::{
-    Args, bridge, create_vm, crossings, extract_nested, facts, java_error, jstrings, ms, register,
-    rss, tick_bench,
+    Args, bridge, create_vm, crossings, extract_nested, facts, java_error, jstrings, ms, rss,
+    sandbox, tick_bench,
 };
 use decaf_hotspot::vm::Vm;
+use horizon_native_java::{NativeJar, StdHost};
 use jni::objects::JValue;
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
@@ -20,6 +21,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     // the jar (resources, mod list), exactly as `horizon-native-java`'s probe does.
     let t = Instant::now();
     let facts = facts::Facts::read(&args.facts);
+    // NeoForge runs go through `loader::neoforge::run`; this path is Fabric only.
     let (jar, host, mut fabric) = {
         let game_classes: Vec<_> = facts
             .iter()
@@ -50,7 +52,6 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                "registrations": horizon_native_java::verdict::registration_facts(&host),
                "events": horizon_native_java::verdict::event_facts(&host, &jar, server)})
     });
-    // NeoForge runs go through `loader::neoforge::run`; this path is Fabric only.
     let entrypoints = std::mem::take(&mut fabric.as_mut().expect("fabric plan").entries);
     let seed_ms = ms(t);
     let facts = facts?;
@@ -62,149 +63,156 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     let mut attachment = vm.attach().map_err(|e| e.to_string())?;
     // SAFETY: JNI references stay inside this command and the dispatcher owns the VM.
     let mut env = unsafe { attachment.raw_env() };
-    register(&mut env)?;
-    let installation = bridge::install(bridge::State::new(host, facts));
+    // H6's natives. The bridge registers its own when the session opens.
+    sandbox::register(&mut env)?;
+    // One bridge session for the whole load: the natives, the state and its teardown.
+    let report = bridge::scope(&mut env, |env| -> Result<serde_json::Value, String> {
+        let _session = bridge::install(bridge::State::try_new(host, facts)?);
 
-    let t = Instant::now();
-    let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));
-    let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
-    if let Some(plan) = &mut fabric {
-        // H7: opening also records a failed Mixin selection as a bootstrap failure.
-        plan.open(&mut env, &jfacts)?;
-    } else {
-        let mut paths = vec![path.display().to_string()];
-        extract_nested(&path, &nested_dir, &mut paths)?;
-        let jjars = jstrings(&mut env, &paths)?;
-        env.call_static_method(
-            "decaf/rt/Driver",
-            "open",
-            "([Ljava/lang/String;Ljava/lang/String;)V",
-            &[JValue::Object(&jjars), JValue::Object(&jfacts)],
-        )
-        .map_err(|_| java_error(&mut env))?;
-    }
+        let t = Instant::now();
+        let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));
+        let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
+        if let Some(plan) = &mut fabric {
+            // H7: opening also records a failed Mixin selection as a bootstrap failure.
+            plan.open(env, &jfacts)?;
+        } else {
+            let mut paths = vec![path.display().to_string()];
+            extract_nested(&path, &nested_dir, &mut paths)?;
+            let jjars = jstrings(env, &paths)?;
+            env.call_static_method(
+                "decaf/rt/Driver",
+                "open",
+                "([Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&jjars), JValue::Object(&jfacts)],
+            )
+            .map_err(|_| java_error(env))?;
+        }
 
-    // 3. The entrypoints, in Decaf's order.
-    let mut ran = 0usize;
-    let mut failures = fabric
-        .as_mut()
-        .map(|p| std::mem::take(&mut p.bootstrap_failures))
-        .unwrap_or_default();
-    let booted = failures.is_empty();
-    for (index, (kind, entry)) in entrypoints.iter().enumerate().filter(|_| booted) {
-        if let Some(reason) = fabric
-            .as_ref()
-            .and_then(|plan| plan.entry_failures.get(&index))
-        {
-            failures.push(format!("{kind} {}: {reason}", entry.class));
-            continue;
-        }
-        if let Some(adapter) = &entry.adapter {
-            failures.push(format!("{}: adapter {adapter} not supported", entry.class));
-            continue;
-        }
-        let cls = env.new_string(&entry.class).map_err(|e| e.to_string())?;
-        let outcome = fabric::invoke(
-            &mut env,
-            &cls,
-            entry,
-            kind,
-            fabric.as_ref().unwrap().slots[index],
-        );
-        match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
-            Ok(o) if o.is_null() => ran += 1,
-            Ok(o) => {
-                let text: String = env
-                    .get_string((&o).into())
-                    .map(Into::into)
-                    .unwrap_or_default();
-                failures.push(format!("{kind} {}: {text}", entry.class));
+        // 3. The entrypoints, in Decaf's order.
+        let mut ran = 0usize;
+        let mut failures = fabric
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.bootstrap_failures))
+            .unwrap_or_default();
+        let booted = failures.is_empty();
+        for (index, (kind, entry)) in entrypoints.iter().enumerate().filter(|_| booted) {
+            if let Some(reason) = fabric
+                .as_ref()
+                .and_then(|plan| plan.entry_failures.get(&index))
+            {
+                failures.push(format!("{kind} {}: {reason}", entry.class));
+                continue;
             }
-            Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
+            if let Some(adapter) = &entry.adapter {
+                failures.push(format!("{}: adapter {adapter} not supported", entry.class));
+                continue;
+            }
+            let cls = env.new_string(&entry.class).map_err(|e| e.to_string())?;
+            let outcome = fabric::invoke(
+                env,
+                &cls,
+                entry,
+                kind,
+                fabric.as_ref().unwrap().slots[index],
+            );
+            match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
+                Ok(o) if o.is_null() => ran += 1,
+                Ok(o) => {
+                    let text: String = env
+                        .get_string((&o).into())
+                        .map(Into::into)
+                        .unwrap_or_default();
+                    failures.push(format!("{kind} {}: {text}", entry.class));
+                }
+                Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
+            }
         }
-    }
-    if let Some(plan) = &fabric {
-        fabric::record_refused_loads(&mut env, plan)?;
-    }
-    fabric::record_missing_loads(&mut env)?;
-    let entry_ms = ms(t);
-    let rss_after_entry = rss();
-    if args.facts_json {
+        if let Some(plan) = &fabric {
+            fabric::record_refused_loads(env, plan)?;
+        }
+        fabric::record_missing_loads(env)?;
+        let entry_ms = ms(t);
+        let rss_after_entry = rss();
+        if args.facts_json {
+            let mut report = bridge::with(|s| {
+                crate::parity::facts_json(s, &jar, server, ran, &failures, bootstrap, t_all)
+            });
+            report["nested_entrypoints"] =
+                json!(fabric.as_ref().is_some_and(|p| p.nested_entrypoints));
+            if fabric.is_none() {
+                let _ = std::fs::remove_dir_all(&nested_dir);
+            }
+            return Ok(report);
+        }
+        let transformed = env
+            .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
+            .and_then(|l| l.l())
+            .and_then(|l| env.get_field(&l, "transformed", "I"))
+            .and_then(|v| v.i())
+            .map_err(|e| format!("{e}: {}", java_error(env)))?;
+
+        // 4. The report, in the probe's terms.
         let mut report = bridge::with(|s| {
-            crate::parity::facts_json(s, &jar, server, ran, &failures, bootstrap, t_all)
+            let outside = bridge::outside_context_refusals();
+            let reentrant = bridge::reentrant_refusals();
+            let counted =
+                s.backend.host.unknown_host_call_count() + s.refusals.len() + outside + reentrant;
+            let listeners = s.backend.host.game_listeners(&jar, server);
+            json!({
+                "status": "ok",
+                "runtime": "hotspot",
+                "kind": args.kind,
+                "entrypoints": entrypoints.iter().map(|(_, e)| &e.class).collect::<Vec<_>>(),
+                "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), counted),
+                "failed": failures,
+                "host_calls": s.backend.host_calls,
+                "unknown_host_call_count": s.unknown_count(),
+                "unknown_host_calls": s.unknown_calls(),
+                "bridge_refusals": s.refusals,
+                "outside_context_refusals": outside,
+                "reentrant_bridge_refusals": reentrant,
+                "registrations": horizon_native_java::verdict::registration_facts(&s.backend.host),
+                "listeners": s.backend.host.listener_registrations().count(),
+                "game_listeners": json!({
+                    "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
+                        *m.entry(l.event.name().to_owned()).or_default() += 1; m
+                    }),
+                    "unsupported": listeners.unsupported,
+                }),
+                "lambdas_crossed": s.lambdas.len(),
+                "model_pins": s.model_pin_count(),
+                "timing": {
+                    "seed_ms": seed_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,
+                    "total_ms": ms(t_all), "classes_transformed": transformed,
+                },
+                "rss_kib": {
+                    "start": rss_start.0, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,
+                    "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
+                },
+            })
         });
-        report["nested_entrypoints"] = json!(fabric.as_ref().is_some_and(|p| p.nested_entrypoints));
-        if fabric.is_none() {
+        if let Some(plan) = &fabric {
+            report["nested_entrypoints"] = json!(plan.nested_entrypoints);
+            report["mixin_configs"] = json!(plan.configs);
+            // H7: what the real Mixin wove, or null when it did not run.
+            report["mixin"] = crate::mixin::summary(env)?.into();
+            report["entrypoint_stages"] =
+                json!(entrypoints.iter().map(|(kind, _)| kind).collect::<Vec<_>>());
+        } else {
             let _ = std::fs::remove_dir_all(&nested_dir);
         }
-        drop(installation);
-        attachment.detach().map_err(|e| e.to_string())?;
-        return Ok(report);
-    }
-    let transformed = env
-        .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
-        .and_then(|l| l.l())
-        .and_then(|l| env.get_field(&l, "transformed", "I"))
-        .and_then(|v| v.i())
-        .map_err(|e| format!("{e}: {}", java_error(&mut env)))?;
 
-    // 4. The report, in the probe's terms.
-    let mut report = bridge::with(|s| {
-        let outside = bridge::outside_context_refusals();
-        let counted = s.host.unknown_host_call_count() + s.refusals.len() + outside;
-        let listeners = s.host.game_listeners(&jar, server);
-        json!({
-            "status": "ok",
-            "runtime": "hotspot",
-            "kind": args.kind,
-            "entrypoints": entrypoints.iter().map(|(_, e)| &e.class).collect::<Vec<_>>(),
-            "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), counted),
-            "failed": failures,
-            "host_calls": s.host_calls,
-            "unknown_host_call_count": s.unknown_count(),
-            "unknown_host_calls": s.unknown_calls(),
-            "bridge_refusals": s.refusals,
-            "outside_context_refusals": outside,
-            "registrations": horizon_native_java::verdict::registration_facts(&s.host),
-            "listeners": s.host.listener_registrations().count(),
-            "game_listeners": json!({
-                "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
-                    *m.entry(l.event.name().to_owned()).or_default() += 1; m
-                }),
-                "unsupported": listeners.unsupported,
-            }),
-            "lambdas_crossed": s.lambdas.len(),
-            "timing": {
-                "seed_ms": seed_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,
-                "total_ms": ms(t_all), "classes_transformed": transformed,
-            },
-            "rss_kib": {
-                "start": rss_start.0, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,
-                "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
-            },
-        })
-    });
-    if let Some(plan) = &fabric {
-        report["nested_entrypoints"] = json!(plan.nested_entrypoints);
-        report["mixin_configs"] = json!(plan.configs);
-        // H7: what the real Mixin wove, or null when it did not run.
-        report["mixin"] = crate::mixin::summary(&mut env)?.into();
-        report["entrypoint_stages"] =
-            json!(entrypoints.iter().map(|(kind, _)| kind).collect::<Vec<_>>());
-    } else {
-        let _ = std::fs::remove_dir_all(&nested_dir);
-    }
-
-    if let Some(substr) = &args.bench_listener {
-        report["tick_bench"] = tick_bench(&mut env, substr, args.tick_loop.as_deref())
-            .unwrap_or_else(|e| json!({"error": e}));
-    }
-    if args.crossings {
-        report["crossings"] = crossings(&mut env).unwrap_or_else(|e| json!({"error": e}));
-    }
-    report["rss_kib"]["end"] = rss().0.into();
-    report["rss_kib"]["hwm_end"] = rss().1.into();
-    drop(installation);
+        if let Some(substr) = &args.bench_listener {
+            report["tick_bench"] = tick_bench(env, substr, args.tick_loop.as_deref())
+                .unwrap_or_else(|e| json!({"error": e}));
+        }
+        if args.crossings {
+            report["crossings"] = crossings(env).unwrap_or_else(|e| json!({"error": e}));
+        }
+        report["rss_kib"]["end"] = rss().0.into();
+        report["rss_kib"]["hwm_end"] = rss().1.into();
+        Ok(report)
+    })?;
     attachment.detach().map_err(|e| e.to_string())?;
     Ok(report)
 }

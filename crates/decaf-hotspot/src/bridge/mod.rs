@@ -28,7 +28,7 @@ use horizon_native_java::{
 use jni::JNIEnv;
 use jni::objects::{
     GlobalRef, JBooleanArray, JByteArray, JCharArray, JClass, JDoubleArray, JFloatArray, JIntArray,
-    JLongArray, JObject, JObjectArray, JShortArray, JStaticMethodID, JString, JValue,
+    JLongArray, JObject, JObjectArray, JShortArray, JStaticMethodID, JString, JThrowable, JValue,
 };
 use jni::sys::{jint, jlong, jobject};
 use routes::{Keeps, Route, Routes};
@@ -159,7 +159,7 @@ const ACTIVE: u8 = 2;
 static LIFECYCLE: AtomicU8 = AtomicU8::new(QUIESCED);
 static REENTRANT_REFUSALS: AtomicUsize = AtomicUsize::new(0);
 static OUTSIDE_CONTEXT: AtomicUsize = AtomicUsize::new(0);
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ThreadContext {
     Outside,
     Ready,
@@ -168,6 +168,9 @@ enum ThreadContext {
 
 thread_local! {
     static THREAD_CONTEXT: Cell<ThreadContext> = const { Cell::new(ThreadContext::Outside) };
+    /// Set while a `Refused` that reports a call the host already counted is
+    /// constructed, so its constructor does not log a second count.
+    static ALREADY_COUNTED: Cell<bool> = const { Cell::new(false) };
 }
 
 struct RestoreContext(ThreadContext);
@@ -202,11 +205,60 @@ fn check_active() -> Result<(), Fail> {
     }
 }
 
-pub fn install(state: State) {
+/// A session opened from Rust with [`install`]. Dropping it closes the session and
+/// releases its state on the thread that drops it, which must be attached to HotSpot.
+/// A session opened through [`scope`] is closed there instead.
+pub struct Installation {
+    /// The state is released on the thread that opened the session.
+    _owner: std::marker::PhantomData<*const ()>,
+}
+
+pub fn install(state: State) -> Installation {
     *STATE.lock().as_mut() = Some(state);
     REENTRANT_REFUSALS.store(0, Ordering::Relaxed);
     OUTSIDE_CONTEXT.store(0, Ordering::Relaxed);
     LIFECYCLE.store(ACTIVE, Ordering::Release);
+    Installation {
+        _owner: std::marker::PhantomData,
+    }
+}
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        // Natives still registered refuse from here on. Java's own tables are
+        // cleared by `scope`, which joins the reaper on an attached owner.
+        LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
+        drop(STATE.lock().as_mut().take());
+        LIFECYCLE.store(QUIESCED, Ordering::Release);
+    }
+}
+
+/// Register the natives of `decaf.rt.Bridge` and admit the calling thread, for an
+/// embedder that opens a session with [`install`] instead of [`scope`]. The thread
+/// stays admitted: a native it calls from Java is answered.
+pub fn register(env: &mut JNIEnv) -> Result<(), String> {
+    let class = env
+        .find_class("decaf/rt/Bridge")
+        .map_err(|e| e.to_string())?;
+    register_on(env, &class)?;
+    if THREAD_CONTEXT.get() == ThreadContext::Outside {
+        THREAD_CONTEXT.set(ThreadContext::Ready);
+    }
+    Ok(())
+}
+
+/// Record a refusal that Java constructed: `decaf.rt.Refused` logs itself when it is
+/// created, so a refusal thrown by rewritten mod code is counted like one from a
+/// native. Without a session there is nothing to count into.
+pub fn log_refusal(text: String) {
+    // The host already counted the call this exception reports.
+    if ALREADY_COUNTED.replace(false) {
+        return;
+    }
+    let _ = with_active_state(|state| {
+        state.refusals.push(text);
+        Ok(())
+    });
 }
 
 pub fn is_quiesced() -> bool {
@@ -245,8 +297,35 @@ pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     }
 }
 
+/// The host and its counters are reached as the state's own: `s.host` is the
+/// session's host for the loader, the sandbox and the parity report.
+impl std::ops::Deref for State {
+    type Target = Backend;
+
+    fn deref(&self) -> &Backend {
+        &self.backend
+    }
+}
+
+impl std::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut Backend {
+        &mut self.backend
+    }
+}
+
 impl State {
-    pub fn new(host: StdHost, facts: Facts) -> Result<Self, String> {
+    /// A session over a route table that is known to be well formed. A driver that
+    /// reads a table from a file takes [`Self::try_new`].
+    #[allow(
+        dead_code,
+        reason = "the embedder entry the sandbox fixture opens a session with"
+    )]
+    pub fn new(host: StdHost, facts: Facts) -> Self {
+        Self::try_new(host, facts).expect("a well-formed route table")
+    }
+
+    /// A session and its route table, or why a row of the table is not a member.
+    pub fn try_new(host: StdHost, facts: Facts) -> Result<Self, String> {
         let table = facts.members.iter().map(|m| RouteSpec {
             kind: match (m.field, m.is_static) {
                 (false, false) => RouteKind::Virtual,
@@ -1491,45 +1570,80 @@ fn native_failure(env: &mut JNIEnv, fail: Fail, site: impl FnOnce(&State) -> Str
     match fail {
         Fail::Counted | Fail::Throw { .. } | Fail::Refuse(_) => {
             // The call may have failed just before shutdown drained the
-            // session. Consult the route and its counts only while admitted.
-            if let Err(closed) = access(|state| {
-                state.raise(env, fail, site);
-                Ok(())
-            }) {
-                reject(env, closed);
+            // session. Consult the route only while admitted, and build the
+            // exception afterwards: `Refused` logs itself through a native,
+            // which must find the state free.
+            let pending = access(|state| Ok(pending(state, &fail, site)));
+            match pending {
+                Ok(pending) => pending.throw(env),
+                Err(closed) => reject(env, closed),
             }
         }
         fail => reject(env, fail),
     }
 }
 
-impl State {
-    fn raise(&mut self, env: &mut JNIEnv, fail: Fail, site: impl FnOnce(&State) -> String) {
-        match fail {
-            Fail::Counted => {
-                let _ = env.throw_new(
-                    "decaf/rt/Refused",
-                    format!("counted opaque result: {}", site(self)),
-                );
-            }
-            Fail::Throw { class, message } => {
-                let msg = message.unwrap_or_default();
-                if env.throw_new(class.as_str(), &msg).is_err() {
-                    let _ = env.exception_clear();
-                    let text = format!("{class}: {msg}");
-                    self.refusals.push(text.clone());
-                    let _ = env.throw_new("decaf/rt/Refused", &text);
+/// An exception to build once no state is borrowed.
+enum Pending {
+    /// The host counted the call; the exception reports it without a second count.
+    Counted(String),
+    Refused(String),
+    Throw {
+        class: String,
+        message: String,
+    },
+}
+
+fn pending(state: &State, fail: &Fail, site: impl FnOnce(&State) -> String) -> Pending {
+    match fail {
+        Fail::Counted => Pending::Counted(format!("counted opaque result: {}", site(state))),
+        Fail::Throw { class, message } => Pending::Throw {
+            class: class.clone(),
+            message: message.clone().unwrap_or_default(),
+        },
+        Fail::Refuse(reason) => Pending::Refused(format!("{}: {reason}", site(state))),
+        other => Pending::Refused(format!("{other:?}")),
+    }
+}
+
+impl Pending {
+    fn throw(self, env: &mut JNIEnv) {
+        match self {
+            Self::Counted(text) => {
+                ALREADY_COUNTED.set(true);
+                if let Ok(exception) = refused(env, &text) {
+                    let _ = env.throw(JThrowable::from(exception));
+                } else {
+                    ALREADY_COUNTED.set(false);
                 }
             }
-            Fail::Refuse(reason) => {
-                let text = format!("{}: {reason}", site(self));
-                self.refusals.push(text.clone());
-                let _ = env.throw_new("decaf/rt/Refused", &text);
+            Self::Refused(text) => {
+                if let Ok(exception) = refused(env, &text) {
+                    let _ = env.throw(JThrowable::from(exception));
+                }
             }
-            fail => reject(env, fail),
+            Self::Throw { class, message } => {
+                if env.throw_new(&class, &message).is_err() {
+                    let _ = env.exception_clear();
+                    let _ = refused(env, &format!("{class}: {message}"));
+                }
+            }
         }
     }
+}
 
+/// A `decaf.rt.Refused` for Java to throw or return. Its constructor logs the
+/// refusal through a native, so the state must not be borrowed here.
+fn refused<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fail> {
+    let message = env.new_string(text)?;
+    Ok(env.new_object(
+        "decaf/rt/Refused",
+        "(Ljava/lang/String;)V",
+        &[JValue::Object(&message)],
+    )?)
+}
+
+impl State {
     fn member_text(&self, id: jint) -> String {
         self.routes.get(id).map_or_else(
             || format!("route {id}"),
@@ -1687,28 +1801,22 @@ extern "system" fn release(mut env: JNIEnv, class: JClass, id: jlong) {
 }
 
 /// `Bridge.refuse(what)`: count, and hand back the exception for Java to throw.
+/// `Bridge.refuse(what)`: the exception for a shim to throw. It logs itself.
 extern "system" fn refuse<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, what: JString<'l>) -> jobject {
-    native_call(
-        &mut env,
-        std::ptr::null_mut(),
-        |_| "refuse".into(),
-        |s, env| {
-            let text: String = env.get_string(&what)?.into();
-            refusal_object(s, env, text)
-        },
-    )
-}
-
-fn refusal_object(state: &mut State, env: &mut JNIEnv, text: String) -> Result<jobject, Fail> {
-    let message = env.new_string(&text)?;
-    state.refusals.push(text);
-    Ok(env
-        .new_object(
-            "decaf/rt/Refused",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&message)],
-        )?
-        .into_raw())
+    decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        let built = env
+            .get_string(&what)
+            .map(String::from)
+            .map_err(Fail::from)
+            .and_then(|text| refused(env, &text));
+        match built {
+            Ok(object) => object.into_raw(),
+            Err(fail) => {
+                native_failure(env, fail, |_| "refuse".into());
+                std::ptr::null_mut()
+            }
+        }
+    })
 }
 
 extern "system" fn alias(
@@ -1739,17 +1847,18 @@ extern "system" fn alias(
     )
 }
 
+/// `Bridge.refuseConstructor(member, superclass)`: count the constructor's member
+/// key, then hand back the exception for the shim to throw.
 extern "system" fn refuse_constructor(
     mut env: JNIEnv,
     _class: JClass,
     id: jint,
     parent: JString,
 ) -> jobject {
-    native_call(
-        &mut env,
-        std::ptr::null_mut(),
-        |s| s.member_text(id),
-        |s, env| {
+    decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        // The count is taken under the borrow. The exception is built after it,
+        // since its constructor logs the refusal through a native.
+        let text = retrying(env, |s, env| {
             if s.route(id)?.member.name != "<init>" {
                 return Err(Fail::Refuse(
                     "external superclass diagnostic requires a constructor route".into(),
@@ -1758,13 +1867,25 @@ extern "system" fn refuse_constructor(
             let parent: String = env.get_string(&parent)?.into();
             let site = s.member_text(id);
             *s.constructor_counts.entry(site.clone()).or_default() += 1;
-            refusal_object(
-                s,
-                env,
-                format!("{site}: external superclass constructor {parent}"),
-            )
-        },
-    )
+            Ok(Ok(format!(
+                "{site}: external superclass constructor {parent}"
+            )))
+        });
+        let text = match text {
+            Ok(Ok(text)) => text,
+            Ok(Err(fail)) | Err(fail) => {
+                native_failure(env, fail, |s| s.member_text(id));
+                return std::ptr::null_mut();
+            }
+        };
+        match refused(env, &text) {
+            Ok(object) => object.into_raw(),
+            Err(fail) => {
+                native_failure(env, fail, |_| "refuseConstructor".into());
+                std::ptr::null_mut()
+            }
+        }
+    })
 }
 
 /// `Bridge.declaredRoute`: the route of a shim's declared method, for an inherited
@@ -1831,7 +1952,7 @@ pub fn scope<'l, T>(
         )
         .map_err(|_| "bridge already has a session".to_owned())?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        register(env, &class)?;
+        register(env)?;
         with_thread(|| run(env))
     }));
 
@@ -1872,7 +1993,7 @@ fn native(name: &str, sig: &str, fn_ptr: *mut std::ffi::c_void) -> jni::NativeMe
     }
 }
 
-fn register(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
+fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
     let mut methods = vec![
         native(
             "call",
@@ -1896,7 +2017,7 @@ fn register(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
         ),
         native(
             "refuse",
-            "(Ljava/lang/String;)Ljava/lang/RuntimeException;",
+            "(Ljava/lang/String;)Ldecaf/rt/Refused;",
             refuse as *mut std::ffi::c_void,
         ),
         native(
@@ -1906,7 +2027,7 @@ fn register(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
         ),
         native(
             "refuseConstructor",
-            "(ILjava/lang/String;)Ljava/lang/RuntimeException;",
+            "(ILjava/lang/String;)Ldecaf/rt/Refused;",
             refuse_constructor as *mut std::ffi::c_void,
         ),
         native(

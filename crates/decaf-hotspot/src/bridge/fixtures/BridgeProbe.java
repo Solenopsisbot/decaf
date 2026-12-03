@@ -135,8 +135,8 @@ public final class BridgeProbe {
         int alias = Bridge.alias(POS, "net/minecraft/core/Vec3i");
         check(alias != POS && alias == Bridge.alias(POS, "net/minecraft/core/Vec3i"), "alias id changed");
         check(Bridge.invoke0(alias, ids[0]) == 7, "alias altered host dispatch");
-        RuntimeException refusal = Bridge.refuseConstructor(7, "java/util/ArrayList");
-        check(refusal instanceof Refused && refusal.getMessage().contains("probe/ExternalChild#<init>()V"),
+        Refused refusal = Bridge.refuseConstructor(7, "java/util/ArrayList");
+        check(refusal.getMessage().contains("probe/ExternalChild#<init>()V"),
                 "constructor refusal lost its provenance");
     }
 

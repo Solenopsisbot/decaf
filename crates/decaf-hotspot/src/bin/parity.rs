@@ -16,7 +16,11 @@ pub(super) fn facts_json(
 ) -> Value {
     let counted: std::collections::BTreeMap<_, _> = state.unknown_calls().into_iter().collect();
     let outside = super::bridge::outside_context_refusals();
-    let n = state.unknown_count() + state.refusals.len() + outside;
+    // A re-entrant call refused by the bridge is counted too.
+    let n = state.unknown_count()
+        + state.refusals.len()
+        + outside
+        + super::bridge::reentrant_refusals();
     let label = verdict::verdict(ran, failures.len(), n);
     let reason = if !failures.is_empty() {
         Some(failures.join("\n"))

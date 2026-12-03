@@ -1,5 +1,5 @@
 //! The Rust half of the Java bridge fixture and crossing benchmark.
-use super::{Fail, RouteKind, RouteSpec, State, access, install, lanes, with};
+use super::{Fail, Installation, RouteKind, RouteSpec, State, access, install, lanes, with};
 use crate::facts::{Facts, Shim};
 use horizon_native_java::{Host, HostKind, HostRef, MethodRef, StdHost, Value, posted_event};
 use jni::JNIEnv;
@@ -21,7 +21,7 @@ fn route(owner: &str, name: &str, descriptor: &str, kind: RouteKind) -> RouteSpe
     }
 }
 
-fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<JLongArray<'local>, String> {
+fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<(Installation, JLongArray<'local>), String> {
     let mut host = StdHost::with_counted_history();
     let list = host
         .invoke(
@@ -118,7 +118,7 @@ fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<JLongArray<'local>, String>
             ..Shim::default()
         },
     );
-    let mut state = State::new(host, facts)?.with_routes(table)?;
+    let mut state = State::try_new(host, facts)?.with_routes(table)?;
     state.backend.host_only = false;
     let handle = |kind, name| Value::Host(HostRef::new(kind, name));
     let values = [
@@ -146,13 +146,14 @@ fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<JLongArray<'local>, String>
             .adopt(env, &obj, value)
             .map_err(|_| "adopt fixture operand")?;
     }
-    install(state);
+    // The session lives as long as the fixture holds its installation.
+    let installation = install(state);
     let out = env
         .new_long_array(ids.len() as i32)
         .map_err(|e| e.to_string())?;
     env.set_long_array_region(&out, 0, &ids)
         .map_err(|e| e.to_string())?;
-    Ok(out)
+    Ok((installation, out))
 }
 
 // The benchmark lanes return int/boolean answers. Status values outside
@@ -279,7 +280,7 @@ extern "system" fn upcall_loop(
 }
 
 pub(crate) fn measure(env: &mut JNIEnv, iterations: i32) -> Result<Json, String> {
-    let ids = setup(env)?;
+    let (_session, ids) = setup(env)?;
     let addresses = ffi_addresses();
     let fn_addrs = env
         .new_long_array(addresses.len() as i32)
@@ -561,7 +562,9 @@ mod tests {
         };
         let result = thread::scope(|threads| {
             super::super::scope(&mut env, |env| {
-                let ids = setup(env)?;
+                // `Refused` logs itself through the sandbox's natives.
+                crate::sandbox::register(env)?;
+                let (_session, ids) = setup(env)?;
                 let ids = env.new_global_ref(ids).unwrap();
                 let barrier = Barrier::new(4);
                 thread::scope(|scope| {
