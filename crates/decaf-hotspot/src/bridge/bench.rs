@@ -560,6 +560,26 @@ mod tests {
                 crate::sandbox::register(env)?;
                 let (_session, ids) = setup(env)?;
                 let ids = env.new_global_ref(ids).unwrap();
+                // The call runs once. Only encoding its answer is retried while the
+                // carrier's initializer runs, so the model's side effect happens once.
+                let before = with(|s| s.backend.host_calls);
+                let component = env
+                    .call_static_method(PROBE, "componentOnce", "()Ljava/lang/Object;", &[])
+                    .map_err(|_| crate::java_error(env))?
+                    .l()
+                    .map_err(|e| e.to_string())?;
+                assert!(
+                    env.is_instance_of(&component, "net/minecraft/network/chat/MutableComponent")
+                        .unwrap()
+                );
+                env.delete_local_ref(component).unwrap();
+                with(|s| {
+                    assert_eq!(
+                        s.backend.host_calls,
+                        before + 1,
+                        "a call whose answer needed a class initializer ran twice"
+                    )
+                });
                 let barrier = Barrier::new(4);
                 thread::scope(|scope| {
                     for _ in 0..4 {
@@ -581,7 +601,9 @@ mod tests {
                     }
                 });
                 with(|s| {
-                    assert_eq!(s.backend.host_calls, 32_000);
+                    // Four answers on each of four workers, 2,000 times, and the
+                    // component call that ran once.
+                    assert_eq!(s.backend.host_calls, 32_001);
                     assert_eq!(s.backend.host().unknown_host_call_count(), 0);
                     assert_eq!(s.backend.host().posted_event_count(), 8_000);
                 });

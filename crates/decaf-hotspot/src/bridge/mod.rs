@@ -1212,14 +1212,16 @@ impl State {
         Ok(out)
     }
 
-    fn boxed_call<'l>(
+    /// A boxed shim call up to its answer, with the declared result type.
+    /// The caller encodes the answer; see [`native_object`].
+    fn boxed_answer(
         &mut self,
-        env: &mut JNIEnv<'l>,
+        env: &mut JNIEnv,
         id: i32,
         kind: Option<RouteKind>,
         recv: &JObject,
         args: Option<&JObjectArray>,
-    ) -> Result<JObject<'l>, Fail> {
+    ) -> Result<(Value, String), Fail> {
         self.ensure_models_bound()?;
         let route = Arc::clone(self.route(id)?);
         if kind.is_some_and(|kind| kind != route.kind)
@@ -1245,7 +1247,7 @@ impl State {
             let first = self.decode_value(env, &first, &route.params[0])?;
             let rest = env.get_object_array_element(args, 1)?;
             let answer = self.shape_union(env, &route, &first, rest)?;
-            return self.encode_value(env, answer, &route.result);
+            return Ok((answer, route.result.clone()));
         }
         let args = match args {
             Some(args) => self.args(env, args, &route.params)?,
@@ -1265,7 +1267,7 @@ impl State {
             .map(|v| self.handles.id(v).unwrap_or(0))
             .collect();
         self.keep_model_arguments(env, &route, &ids)?;
-        self.encode_value(env, answer, &route.result)
+        Ok((answer, route.result.clone()))
     }
 
     fn shape_union(
@@ -1739,6 +1741,39 @@ fn initialize_class(env: &mut JNIEnv, class: &str) -> Result<(), Fail> {
     Ok(())
 }
 
+/// A native that answers with a reference. The call runs exactly once, so
+/// its side effects happen once. Encoding the answer may have to let a class
+/// initializer run, and only that encoding is retried.
+fn native_object<'l>(
+    env: &mut JNIEnv<'l>,
+    site: impl FnOnce(&State) -> String,
+    call: impl Fn(&mut State, &mut JNIEnv<'l>) -> Result<(Value, String), Fail>,
+) -> jobject {
+    decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
+        let (answer, ty) = match retrying(env, call) {
+            Ok(answer) => answer,
+            Err(fail) => {
+                native_failure(env, fail, site);
+                return std::ptr::null_mut();
+            }
+        };
+        match retrying(env, |state, env| {
+            state.encode_value(env, answer.clone(), &ty)
+        }) {
+            Ok(object) => object.into_raw(),
+            Err(fail) => {
+                native_failure(env, fail, encoding_site);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Where a failure to encode an answer is reported.
+fn encoding_site(_: &State) -> String {
+    "encoding an answer".to_owned()
+}
+
 /// The state lock drains in-flight JNI work at shutdown. The successful
 /// path releases it immediately after producing the answer.
 fn native_call<'l, T: Copy>(
@@ -1892,14 +1927,10 @@ extern "system" fn call<'l>(
     recv: JObject<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
-    native_call(
+    native_object(
         &mut env,
-        std::ptr::null_mut(),
         |s| s.member_text(id),
-        |s, env| {
-            s.boxed_call(env, id, None, &recv, Some(&args))
-                .map(JObject::into_raw)
-        },
+        |s, env| s.boxed_answer(env, id, None, &recv, Some(&args)),
     )
 }
 
@@ -1931,19 +1962,17 @@ extern "system" fn link_virtual<'l>(
 }
 
 extern "system" fn get_static<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, id: jint) -> jobject {
-    native_call(
+    native_object(
         &mut env,
-        std::ptr::null_mut(),
         |s| s.member_text(id),
         |s, env| {
-            s.boxed_call(
+            s.boxed_answer(
                 env,
                 id,
                 Some(RouteKind::StaticField),
                 &JObject::null(),
                 None,
             )
-            .map(JObject::into_raw)
         },
     )
 }
@@ -1954,14 +1983,10 @@ extern "system" fn get_field<'l>(
     id: jint,
     recv: JObject<'l>,
 ) -> jobject {
-    native_call(
+    native_object(
         &mut env,
-        std::ptr::null_mut(),
         |s| s.member_text(id),
-        |s, env| {
-            s.boxed_call(env, id, Some(RouteKind::InstanceField), &recv, None)
-                .map(JObject::into_raw)
-        },
+        |s, env| s.boxed_answer(env, id, Some(RouteKind::InstanceField), &recv, None),
     )
 }
 

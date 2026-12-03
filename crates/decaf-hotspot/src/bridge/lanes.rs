@@ -2,7 +2,7 @@
 //! descriptor. No descriptor parsing, JNI object reads or heap argument
 //! buffers are needed for a warm primitive/handle call.
 
-use super::{Backend, Fail, State, native_call, null_receiver, object_for_id};
+use super::{Backend, Fail, State, native_call, native_object, null_receiver, object_for_id};
 use crate::bridge::routes::Keeps;
 use crate::bridge::routes::{Route, RouteKind};
 use horizon_native_java::Value;
@@ -151,7 +151,7 @@ macro_rules! lane {
         }
 
         extern "system" fn $object(mut env: JNIEnv, _class: JClass, id: jint, recv: jlong, $($arg: jlong),*) -> jobject {
-            native_call(&mut env, std::ptr::null_mut(), |s| s.member_text(id), |s, env| {
+            native_object(&mut env, |s| s.member_text(id), |s, env| {
                 s.ensure_models_bound()?;
                 let route = Arc::clone(s.route(id)?);
                 if !route.reference_result() {
@@ -178,7 +178,7 @@ macro_rules! lane {
                     s.keep_model_arguments(env, &route, &args)?;
                     answer
                 };
-                s.encode_value(env, answer, &route.result).map(jni::objects::JObject::into_raw)
+                Ok((answer, route.result.clone()))
             })
         }
     }

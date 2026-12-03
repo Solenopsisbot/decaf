@@ -172,6 +172,15 @@ public final class BridgeProbe {
         Reference.reachabilityFence(registered);
     }
 
+    /**
+     * Route 13 is a game model, so the call has a side effect in the host. Its
+     * answer is a shim object, and this is the first use of that shim as a
+     * carrier: encoding the answer has to let the shim's initializer run.
+     */
+    static Object componentOnce() {
+        return Bridge.object1(13, 0L, Bridge.linkHandle("probe"));
+    }
+
     static void cachedStrings() {
         String a = "decaf", b = "🌍";
         long first = Bridge.linkHandle(a);
