@@ -822,7 +822,7 @@ impl<H: Host> Runtime<'_, H> {
                     self.class(&class).map(|file| {
                         file.fields
                             .iter()
-                            .map(|field| field.descriptor.clone())
+                            .map(|field| field.descriptor.to_string())
                             .collect::<Vec<_>>()
                     })
                 } else {
@@ -863,8 +863,8 @@ impl<H: Host> Runtime<'_, H> {
                             .map(|method| {
                                 (
                                     class.clone(),
-                                    method.name.clone(),
-                                    method.descriptor.clone(),
+                                    method.name.to_string(),
+                                    method.descriptor.to_string(),
                                 )
                             })
                             .collect::<Vec<_>>()

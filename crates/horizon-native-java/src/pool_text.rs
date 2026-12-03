@@ -18,15 +18,18 @@ use std::sync::Arc;
 
 /// One constant pool's UTF-8 text: a thin, shared, immutable string.
 ///
+/// Also the type of [`crate::Method`] and [`crate::Field`] names and
+/// descriptors, which are the same pool entries.
+///
 /// `Arc<String>` rather than `Arc<str>` keeps the pointer one word wide, so a
 /// pool slot ([`crate::Cp`]) stays two words. It reads as `str`, compares and
 /// hashes by content, and its `Debug` is the `String` one, so a diagnostic that
 /// prints a pool entry (`Utf8("…")`) does not change.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct PoolText(Arc<String>);
+pub struct PoolText(Arc<String>);
 
 impl PoolText {
-    pub(crate) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
@@ -61,6 +64,42 @@ impl fmt::Debug for PoolText {
 impl fmt::Display for PoolText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self.0.as_str(), f)
+    }
+}
+
+impl AsRef<str> for PoolText {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl PartialEq<PoolText> for str {
+    fn eq(&self, other: &PoolText) -> bool {
+        self == other.0.as_str()
+    }
+}
+
+impl PartialEq<PoolText> for &str {
+    fn eq(&self, other: &PoolText) -> bool {
+        *self == other.0.as_str()
+    }
+}
+
+impl PartialEq<PoolText> for String {
+    fn eq(&self, other: &PoolText) -> bool {
+        self.as_str() == other.0.as_str()
+    }
+}
+
+impl From<PoolText> for String {
+    fn from(text: PoolText) -> Self {
+        text.0.as_str().to_owned()
+    }
+}
+
+impl From<&PoolText> for String {
+    fn from(text: &PoolText) -> Self {
+        text.0.as_str().to_owned()
     }
 }
 
