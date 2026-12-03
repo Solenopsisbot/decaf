@@ -1,0 +1,208 @@
+package decaf.rt;
+
+import static java.lang.constant.ConstantDescs.*;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.classfile.ClassElement;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassHierarchyResolver;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.CodeElement;
+import java.lang.classfile.CodeModel;
+import java.lang.classfile.Instruction;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.FieldInstruction;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
+import java.lang.classfile.instruction.LookupSwitchInstruction;
+import java.lang.classfile.instruction.TableSwitchInstruction;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDesc;
+import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.DynamicCallSiteDesc;
+import java.lang.constant.MethodHandleDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Loads one mod set's classes (the jar and its nested jars, extracted by Rust) on the real
+ * JDK, with two load-time rewrites and nothing else:
+ *
+ * <ul>
+ *   <li>{@code getstatic/putstatic/getfield/putfield} on a shim class become
+ *       {@code invokestatic} of the shim's accessor ({@code $g$name} and friends), so the
+ *       host answers every field the game owns. Both instructions are three bytes, so no
+ *       offset moves.</li>
+ *   <li>{@code invokedynamic} through {@code LambdaMetafactory} gets {@link Lambdas} as its
+ *       bootstrap, with the source method and site appended, so the lambda's key matches
+ *       Decaf's.</li>
+ * </ul>
+ *
+ * Everything else is HotSpot's own: verification, linking, the JDK, invokedynamic string
+ * concatenation, records, switch-on-strings.
+ */
+public final class ModClassLoader extends URLClassLoader {
+    /** Shim classes: internal name to {interface?}. */
+    private final Map<String, Boolean> shims = new HashMap<>();
+    /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
+    private final Set<String> enumConstants = new HashSet<>();
+    public int transformed;
+    public long transformNanos;
+
+    static {
+        registerAsParallelCapable();
+    }
+
+    public ModClassLoader(String[] jars, String facts, ClassLoader parent) throws IOException {
+        super(urls(jars), parent);
+        for (String line : Files.readAllLines(Path.of(facts))) {
+            String[] p = line.split(" ");
+            if (p[0].equals("C")) shims.put(p[2], (Integer.decode(p[1]) & ClassFile.ACC_INTERFACE) != 0);
+            else if (p[0].equals("E")) enumConstants.add(p[1] + "." + p[2]);
+        }
+    }
+
+    static URL[] urls(String[] jars) throws IOException {
+        URL[] out = new URL[jars.length];
+        for (int i = 0; i < jars.length; i++) out[i] = Path.of(jars[i]).toUri().toURL();
+        return out;
+    }
+
+    @Override
+    protected Class<?> findClass(String name) throws ClassNotFoundException {
+        String path = name.replace('.', '/') + ".class";
+        URL url = findResource(path);
+        if (url == null) throw new ClassNotFoundException(name);
+        byte[] bytes;
+        try (InputStream in = url.openStream()) {
+            bytes = in.readAllBytes();
+        } catch (IOException e) {
+            throw new ClassNotFoundException(name, e);
+        }
+        long t0 = System.nanoTime();
+        bytes = transform(bytes);
+        transformNanos += System.nanoTime() - t0;
+        return defineClass(name, bytes, 0, bytes.length);
+    }
+
+    byte[] transform(byte[] bytes) {
+        ClassFile plain = ClassFile.of();
+        ClassModel cm = plain.parse(bytes);
+        if (!needsTransform(cm)) return bytes;
+        transformed++;
+        String cls = cm.thisClass().asInternalName();
+        // Stack maps are regenerated; the hierarchy comes from this loader's resources (the
+        // mod, the shims, the JDK). A class absent everywhere (an optional dependency's API)
+        // is merged as a plain Object subclass, which is what the verifier assumes too.
+        ClassHierarchyResolver resolver = ClassHierarchyResolver.ofResourceParsing(this)
+                .orElse(ClassHierarchyResolver.defaultResolver())
+                .orElse(desc -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object));
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        return cf.transformClass(cm, (clb, ce) -> {
+            if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                String source = cls + "#" + mm.methodName().stringValue();
+                List<Integer> sites = indySites(mm.code().get());
+                int[] next = {0};
+                clb.transformMethod(mm, (mb, me) -> {
+                    if (me instanceof CodeModel code) {
+                        mb.transformCode(code, (cob, coe) -> rewrite(cob, coe, source, sites, next));
+                    } else {
+                        mb.with(me);
+                    }
+                });
+            } else {
+                clb.with(ce);
+            }
+        });
+    }
+
+    boolean needsTransform(ClassModel cm) {
+        for (MethodModel mm : cm.methods()) {
+            if (mm.code().isEmpty()) continue;
+            for (CodeElement e : mm.code().get()) {
+                if (e instanceof FieldInstruction fi && rewritesField(fi)) return true;
+                if (e instanceof InvokeDynamicInstruction idi && isLambda(idi)) return true;
+            }
+        }
+        return false;
+    }
+
+    boolean rewritesField(FieldInstruction fi) {
+        String owner = fi.owner().asInternalName();
+        return shims.containsKey(owner) && !enumConstants.contains(owner + "." + fi.name().stringValue());
+    }
+
+    static boolean isLambda(InvokeDynamicInstruction idi) {
+        DirectMethodHandleDesc bsm = idi.bootstrapMethod();
+        return bsm.owner().descriptorString().equals("Ljava/lang/invoke/LambdaMetafactory;")
+                && (bsm.methodName().equals("metafactory") || bsm.methodName().equals("altMetafactory"));
+    }
+
+    /**
+     * Each invokedynamic's bytecode offset in order, as Decaf's interpreter numbers call
+     * sites (the transform visits them in the same order).
+     */
+    static List<Integer> indySites(CodeModel code) {
+        List<Integer> out = new ArrayList<>();
+        int at = 0;
+        for (CodeElement e : code) {
+            if (!(e instanceof Instruction ins)) continue;
+            if (ins instanceof InvokeDynamicInstruction) out.add(at);
+            int pad = (4 - ((at + 1) % 4)) % 4;
+            if (ins instanceof TableSwitchInstruction ts) {
+                at += 1 + pad + 12 + 4 * (ts.highValue() - ts.lowValue() + 1);
+            } else if (ins instanceof LookupSwitchInstruction ls) {
+                at += 1 + pad + 8 + 8 * ls.cases().size();
+            } else {
+                at += ins.sizeInBytes();
+            }
+        }
+        return out;
+    }
+
+    static final DirectMethodHandleDesc LAMBDAS = MethodHandleDesc.ofMethod(
+            DirectMethodHandleDesc.Kind.STATIC, ClassDesc.ofInternalName("decaf/rt/Lambdas"), "metafactory",
+            MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_Object.arrayType()));
+
+    void rewrite(java.lang.classfile.CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next) {
+        if (coe instanceof FieldInstruction fi && rewritesField(fi)) {
+            ClassDesc owner = fi.owner().asSymbol();
+            boolean iface = shims.get(fi.owner().asInternalName());
+            ClassDesc type = fi.typeSymbol();
+            String n = fi.name().stringValue();
+            switch (fi.opcode()) {
+                case GETSTATIC -> cob.invokestatic(owner, "$g$" + n, MethodTypeDesc.of(type), iface);
+                case PUTSTATIC -> cob.invokestatic(owner, "$p$" + n, MethodTypeDesc.of(CD_void, type), iface);
+                case GETFIELD -> cob.invokestatic(owner, "$gf$" + n, MethodTypeDesc.of(type, owner), iface);
+                case PUTFIELD -> cob.invokestatic(owner, "$pf$" + n, MethodTypeDesc.of(CD_void, owner, type), iface);
+                default -> cob.with(coe);
+            }
+            return;
+        }
+        if (coe instanceof InvokeDynamicInstruction idi) {
+            int site = sites.get(next[0]++);
+            if (!isLambda(idi)) {
+                cob.with(coe);
+                return;
+            }
+            List<ConstantDesc> args = new ArrayList<>(idi.bootstrapArgs());
+            args.add(source);
+            args.add(site);
+            args.add(idi.bootstrapMethod().methodName().equals("altMetafactory") ? "alt" : "meta");
+            cob.invokedynamic(DynamicCallSiteDesc.of(LAMBDAS, idi.name().stringValue(), idi.typeSymbol(),
+                    args.toArray(ConstantDesc[]::new)));
+            return;
+        }
+        cob.with(coe);
+    }
+}

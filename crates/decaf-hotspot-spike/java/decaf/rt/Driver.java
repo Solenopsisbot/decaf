@@ -1,0 +1,320 @@
+package decaf.rt;
+
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.MethodModel;
+import java.lang.invoke.LambdaMetafactory;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.function.Consumer;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+
+/**
+ * What the Rust harness asks the JVM to do, one static method per step. Rust owns the
+ * sequence (the same order Decaf's probe runs a jar in); this class only does the Java half.
+ */
+public final class Driver {
+    private Driver() {}
+
+    public static ModClassLoader loader;
+
+    /** One mod set's loader: the jar plus its extracted nested jars. */
+    public static void open(String[] jars, String facts) throws Exception {
+        loader = new ModClassLoader(jars, facts, Driver.class.getClassLoader());
+        // As Knot and FML do: ServiceLoader.load(Class) and friends read the context loader.
+        Thread.currentThread().setContextClassLoader(loader);
+    }
+
+    /** A class of the mod set by internal name, loaded but not initialized; null if absent. */
+    public static Class<?> classFor(String internal) {
+        try {
+            return Class.forName(internal.replace('/', '.'), false, loader);
+        } catch (ClassNotFoundException | LinkageError e) {
+            return null;
+        }
+    }
+
+    /** A Fabric entrypoint: no-arg constructor, then {@code method}. Null, or why it failed. */
+    public static String fabric(String cls, String method) {
+        try {
+            Class<?> c = Class.forName(cls, true, loader);
+            Object o = c.getDeclaredConstructor().newInstance();
+            Method m = c.getMethod(method);
+            m.invoke(o);
+            return null;
+        } catch (Throwable t) {
+            return describe(t);
+        }
+    }
+
+    /**
+     * A NeoForge {@code @Mod} class: its first constructor in class-file order (Decaf's choice),
+     * with FML's injectables by type and neutral values for the rest.
+     */
+    public static String neoforge(String cls, Object bus, Object container, Object dist) {
+        try {
+            Class<?> c = Class.forName(cls, true, loader);
+            String first = firstConstructor(cls);
+            Constructor<?> ctor = null;
+            for (Constructor<?> k : c.getDeclaredConstructors()) {
+                if (MethodType.methodType(void.class, k.getParameterTypes()).toMethodDescriptorString().equals(first)) {
+                    ctor = k;
+                }
+            }
+            if (ctor == null) return "no constructor " + first;
+            Class<?>[] ps = ctor.getParameterTypes();
+            Object[] args = new Object[ps.length];
+            for (int i = 0; i < ps.length; i++) {
+                String n = ps[i].getName();
+                args[i] = switch (n) {
+                    case "net.neoforged.bus.api.IEventBus" -> bus;
+                    case "net.neoforged.fml.ModContainer" -> container;
+                    case "net.neoforged.api.distmarker.Dist" -> dist;
+                    case "boolean" -> false;
+                    case "int", "short", "byte", "char" -> 0;
+                    case "long" -> 0L;
+                    case "float" -> 0f;
+                    case "double" -> 0d;
+                    default -> null;
+                };
+            }
+            ctor.setAccessible(true);
+            ctor.newInstance(args);
+            return null;
+        } catch (Throwable t) {
+            return describe(t);
+        }
+    }
+
+    static String firstConstructor(String cls) throws Exception {
+        try (var in = loader.getResourceAsStream(cls.replace('.', '/') + ".class")) {
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            for (MethodModel mm : cm.methods()) {
+                if (mm.methodName().stringValue().equals("<init>")) return mm.methodType().stringValue();
+            }
+        }
+        return "()V";
+    }
+
+    static String describe(Throwable t) {
+        while ((t instanceof InvocationTargetException || t instanceof ExceptionInInitializerError)
+                && t.getCause() != null) {
+            t = t.getCause();
+        }
+        String out = one(t);
+        // A mod's own wrapper ("Failed to register rune pouches") hides the cause: name the root.
+        Throwable root = t;
+        while (root.getCause() != null && root.getCause() != root) root = root.getCause();
+        return root == t ? out : out + " <- caused by " + one(root);
+    }
+
+    static String one(Throwable t) {
+        StackTraceElement at = t.getStackTrace().length > 0 ? t.getStackTrace()[0] : null;
+        return t.getClass().getName() + ": " + t.getMessage() + (at == null ? "" : " (at " + at + ")");
+    }
+
+    // ---- many mods: load + link every class of N jars, each in its own loader --------------
+
+    static final List<ClassLoader> KEEP = new ArrayList<>();
+
+    /**
+     * For i in 0..n: a new loader over jars[i % jars.length]; every class in it loaded and
+     * linked (getDeclaredMethods links: HotSpot verifies there), none initialized.
+     * Returns {classes loaded, classes that failed to load or link, bytes of class files}.
+     */
+    public static long[] loadCopies(String[] jars, String facts, int n) throws Exception {
+        long loaded = 0, failed = 0, bytes = 0;
+        for (int i = 0; i < n; i++) {
+            String jar = jars[i % jars.length];
+            ModClassLoader l = new ModClassLoader(new String[] {jar}, facts, Driver.class.getClassLoader());
+            KEEP.add(l);
+            try (ZipFile z = new ZipFile(jar)) {
+                Enumeration<? extends ZipEntry> es = z.entries();
+                while (es.hasMoreElements()) {
+                    ZipEntry e = es.nextElement();
+                    String name = e.getName();
+                    if (!name.endsWith(".class") || name.startsWith("META-INF/") || name.endsWith("module-info.class")) {
+                        continue;
+                    }
+                    try {
+                        Class<?> c = Class.forName(name.substring(0, name.length() - 6).replace('/', '.'), false, l);
+                        c.getDeclaredMethods();
+                        loaded++;
+                        bytes += e.getSize();
+                    } catch (Throwable t) {
+                        failed++;
+                    }
+                }
+            }
+        }
+        return new long[] {loaded, failed, bytes};
+    }
+
+    // ---- per-tick: a mod listener called the way a loader's event invoker calls it ----------
+
+    /**
+     * A {@code Consumer} whose {@code accept(arg)} calls {@code listener}'s functional method
+     * by {@code invokeinterface}, as Fabric's array-backed event invoker does: the JIT sees
+     * one ordinary interface call.
+     */
+    public static Consumer<Object> invoker(Object listener) throws Throwable {
+        Class<?> iface = null;
+        Method sam = null;
+        for (Class<?> i : listener.getClass().getInterfaces()) {
+            for (Method m : i.getMethods()) {
+                if (Modifier.isAbstract(m.getModifiers()) && m.getParameterCount() == 1) {
+                    iface = i;
+                    sam = m;
+                }
+            }
+        }
+        if (sam == null) throw new IllegalArgumentException("no one-argument functional method: " + listener);
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodHandle impl = lookup.findVirtual(iface, sam.getName(), MethodType.methodType(void.class, sam.getParameterTypes()[0]));
+        @SuppressWarnings("unchecked")
+        Consumer<Object> c = (Consumer<Object>) LambdaMetafactory.metafactory(lookup, "accept",
+                MethodType.methodType(Consumer.class, iface), MethodType.methodType(void.class, Object.class), impl,
+                MethodType.methodType(void.class, sam.getParameterTypes()[0])).getTarget().invoke(listener);
+        return c;
+    }
+
+    /** One call, for a Rust-driven tick loop. */
+    public static void fire(Consumer<Object> c, Object arg) {
+        c.accept(arg);
+    }
+
+    /**
+     * {first 1000 calls ns, then `rounds` rounds of `per` calls after `warm` warm-up calls}:
+     * returns [cold ns total, round ns...].
+     */
+    public static long[] bench(Consumer<Object> c, Object arg, int warm, int rounds, int per) {
+        long[] out = new long[rounds + 1];
+        long t0 = System.nanoTime();
+        for (int i = 0; i < 1000; i++) c.accept(arg);
+        out[0] = System.nanoTime() - t0;
+        for (int i = 0; i < warm; i++) c.accept(arg);
+        for (int r = 0; r < rounds; r++) {
+            long s = System.nanoTime();
+            for (int i = 0; i < per; i++) c.accept(arg);
+            out[r + 1] = System.nanoTime() - s;
+        }
+        return out;
+    }
+
+    /** Java → Rust crossings: [empty native ns/call, long(long) native ns/call, Java static baseline]. */
+    public static double[] crossings(int n) {
+        for (int i = 0; i < n; i++) Bridge.nop();
+        long t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) Bridge.nop();
+        long a = System.nanoTime() - t0;
+        long acc = 0;
+        for (int i = 0; i < n; i++) acc += Bridge.hot(i);
+        t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) acc += Bridge.hot(i);
+        long b = System.nanoTime() - t0;
+        for (int i = 0; i < n; i++) acc += javaHot(i);
+        t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) acc += javaHot(i);
+        long c = System.nanoTime() - t0;
+        sink = acc;
+        return new double[] {(double) a / n, (double) b / n, (double) c / n};
+    }
+
+    static volatile long sink;
+
+    static long javaHot(long x) {
+        return x * 31 + 7;
+    }
+
+    /** ns per shim call that reaches the host through the generic {@link Bridge#call}. */
+    public static double shimCall(Consumer<Object> c, Object arg, int n) {
+        for (int i = 0; i < n; i++) c.accept(arg);
+        long t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) c.accept(arg);
+        return (double) (System.nanoTime() - t0) / n;
+    }
+
+    /**
+     * A Supplier that calls the static shim {@code owner.name(desc)} with {@code captured}
+     * as its arguments: one full shim call (boxing, the native, the host) per {@code get()}.
+     */
+    public static java.util.function.Supplier<Object> shimSupplier(String owner, String name, String desc,
+            Object[] captured) throws Throwable {
+        Class<?> k = Class.forName(owner.replace('/', '.'), true, Driver.class.getClassLoader());
+        MethodType mt = MethodType.fromMethodDescriptorString(desc, Driver.class.getClassLoader());
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodHandle impl = lookup.findStatic(k, name, mt);
+        @SuppressWarnings("unchecked")
+        java.util.function.Supplier<Object> s = (java.util.function.Supplier<Object>) LambdaMetafactory.metafactory(
+                lookup, "get", MethodType.methodType(java.util.function.Supplier.class, mt.parameterArray()),
+                MethodType.methodType(Object.class), impl, MethodType.methodType(mt.returnType()))
+                .getTarget().invokeWithArguments(captured);
+        return s;
+    }
+
+    /** ns per get(), after n warm-up calls. */
+    public static double timeSupplier(java.util.function.Supplier<Object> s, int n) {
+        Object last = null;
+        for (int i = 0; i < n; i++) last = s.get();
+        long t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) last = s.get();
+        long t = System.nanoTime() - t0;
+        sink = System.identityHashCode(last);
+        return (double) t / n;
+    }
+
+    /** Metaspace used, bytes (for the many-mods slope). */
+    public static long metaspaceUsed() {
+        for (var pool : java.lang.management.ManagementFactory.getMemoryPoolMXBeans()) {
+            if (pool.getName().equals("Metaspace")) return pool.getUsage().getUsed();
+        }
+        return -1;
+    }
+
+    /** Heap used after a full collection, bytes. */
+    public static long heapUsedAfterGc() {
+        System.gc();
+        Runtime r = Runtime.getRuntime();
+        return r.totalMemory() - r.freeMemory();
+    }
+
+    // ---- GC pauses on a tick-like loop ------------------------------------------------------
+
+    /**
+     * `ticks` ticks at most every 50 ms of wall time apart (no sleeping: it runs flat out and
+     * reports each tick's length). Each tick calls the listener `calls` times and allocates
+     * `garbageKb` KiB of short-lived objects, keeping every `retainEvery`-th one in a ring of
+     * `ringSize` (a mod's caches). Returns each tick's ns.
+     */
+    public static long[] tickLoop(Consumer<Object> c, Object arg, int ticks, int calls, int garbageKb,
+            int retainEvery, int ringSize) {
+        Object[] ring = new Object[ringSize];
+        int ringAt = 0;
+        long[] out = new long[ticks];
+        for (int t = 0; t < ticks; t++) {
+            long s = System.nanoTime();
+            for (int i = 0; i < calls; i++) c.accept(arg);
+            int chunks = garbageKb * 1024 / 64;
+            for (int i = 0; i < chunks; i++) {
+                Object o = new long[6]; // 64 bytes with header
+                if (retainEvery > 0 && i % retainEvery == 0) {
+                    ring[ringAt] = o;
+                    ringAt = (ringAt + 1) % ringSize;
+                }
+            }
+            out[t] = System.nanoTime() - s;
+        }
+        sink = Arrays.hashCode(ring);
+        return out;
+    }
+}
