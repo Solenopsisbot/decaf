@@ -17109,8 +17109,7 @@ impl Host for StdHost {
                 Ok(DIR.get_or_init(|| path_value("/horizon/config")).clone())
             }
             ("net/fabricmc/loader/api/FabricLoader", "getModsDir", "()Ljava/nio/file/Path;") => {
-                static DIR: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-                Ok(DIR.get_or_init(|| path_value("/horizon/mods")).clone())
+                Ok(path_value("/horizon/mods"))
             }
             (
                 "net/fabricmc/loader/api/FabricLoader",

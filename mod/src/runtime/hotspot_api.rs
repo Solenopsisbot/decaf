@@ -173,13 +173,27 @@ enum DirectModel {
     LoadedSpec,
     EnumCodec,
     ShapeUnion,
+    /// An `Identifier`'s text accessors and its `fromNamespaceAndPath` factory,
+    /// which only the host answers. The invoke instruction reaches the host
+    /// after some eighty earlier arms, none of which these members match.
+    IdentifierText,
+    /// A registry's `containsKey(Identifier)`, which only the host answers.
+    RegistryContains,
+    /// Fabric Loader's own zero-argument getters, which only the host answers:
+    /// `getInstance` and the directory reads on its instance.
+    FabricLoader,
 }
 
 impl DirectModel {
     /// Whether the model can count. `Shapes.or` counts a shape it holds no
-    /// geometry for; the others only allocate, read a spec or build a codec.
+    /// geometry for, and the three host leaves count whatever the host counts
+    /// (an identifier or registry entry it does not model). The others only
+    /// allocate, read a spec or build a codec.
     fn may_count(self) -> bool {
-        matches!(self, Self::ShapeUnion)
+        matches!(
+            self,
+            Self::ShapeUnion | Self::IdentifierText | Self::RegistryContains | Self::FabricLoader
+        )
     }
 
     fn resolve(access: Access, m: &MethodRef) -> Option<Self> {
@@ -219,6 +233,37 @@ impl DirectModel {
             (Access::Static, voxel_shape::SHAPES, "or", voxel_shape::OR_ARRAY_DESC) => {
                 Some(Self::ShapeUnion)
             }
+            (
+                Access::Virtual,
+                "net/minecraft/resources/Identifier",
+                "getPath" | "getNamespace" | "toString",
+                "()Ljava/lang/String;",
+            )
+            | (
+                Access::Static,
+                "net/minecraft/resources/Identifier",
+                "fromNamespaceAndPath",
+                "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+            ) => Some(Self::IdentifierText),
+            (
+                // `DefaultedRegistry` is an interface, so the bridge binds it as one.
+                Access::Virtual | Access::Interface,
+                "net/minecraft/core/Registry" | "net/minecraft/core/DefaultedRegistry",
+                "containsKey",
+                "(Lnet/minecraft/resources/Identifier;)Z",
+            ) => Some(Self::RegistryContains),
+            (
+                Access::Static,
+                "net/fabricmc/loader/api/FabricLoader",
+                "getInstance",
+                "()Lnet/fabricmc/loader/api/FabricLoader;",
+            )
+            | (
+                Access::Virtual | Access::Interface,
+                "net/fabricmc/loader/api/FabricLoader",
+                "getGameDir" | "getConfigDir" | "getModsDir",
+                "()Ljava/nio/file/Path;",
+            ) => Some(Self::FabricLoader),
             _ => None,
         }
     }
@@ -250,6 +295,34 @@ pub fn classify(error: NativeError) -> Failure {
         NativeError::UncaughtException { class, message, .. } => Failure::Throw { class, message },
         refused @ NativeError::UnknownValueUsed { .. } => Failure::Refuse(refused),
         other => Failure::Refuse(other),
+    }
+}
+
+impl Runtime<'_, StdHost> {
+    /// Whether a member can be answered from the host alone: this runtime holds
+    /// no jar class and no mixin, and the host has no uncertain collection that
+    /// a read through it would have to count.
+    fn plain_host_site(&self) -> bool {
+        self.classes.is_empty()
+            && self.linked.is_empty()
+            && !self.has_any_uncertain_collection()
+            && !self.has_game_member_mixins()
+            && self.mixin_index.failed_required_targets.is_empty()
+    }
+
+    /// The host's answer to a member nothing else models. The session's direct
+    /// path runs the instruction's post-dispatch steps around it, so a call that
+    /// counts taints and is marked exactly as on the general route.
+    fn plain_host_call(
+        &mut self,
+        m: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        match receiver {
+            Some(receiver) => self.invoke_host_instance(m, receiver, args),
+            None => self.invoke_host_static(m, args),
+        }
     }
 }
 
@@ -336,7 +409,10 @@ impl HostSession {
     /// embedder that makes host calls of its own between model calls, such as a
     /// native bridge's direct paths and its counting checks.
     pub fn host_mut(&mut self) -> &mut StdHost {
-        self.runtime.as_deref_mut().expect("open model session").host
+        self.runtime
+            .as_deref_mut()
+            .expect("open model session")
+            .host
     }
 
     fn store(&mut self) -> Result<(), NativeError> {
@@ -559,6 +635,7 @@ impl HostContext<'_, '_> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
+        let identifier = |value: &Value| matches!(value, Value::Host(handle) if handle.kind() == HostKind::Identifier);
         Ok(match (fast, receiver, args) {
             (DirectModel::ContentBuilder, None, []) => rt.content_builder_call(m, None, args)?,
             (DirectModel::StringCodec, None, [Value::Int(_)]) => stream_codec::static_call(m, args),
@@ -581,6 +658,33 @@ impl HostContext<'_, '_> {
                     }) =>
             {
                 rt.shape_union(m, args)?
+            }
+            // Only an identifier, or a string, is an operand the host knows.
+            // Anything else keeps the full instruction.
+            (DirectModel::IdentifierText, receiver, args)
+                if receiver.is_none_or(identifier)
+                    && args
+                        .iter()
+                        .all(|arg| matches!(arg, Value::Ref(_)) || identifier(arg))
+                    && rt.plain_host_site() =>
+            {
+                Some(rt.plain_host_call(m, receiver, args)?)
+            }
+            (DirectModel::RegistryContains, Some(receiver @ Value::Host(registry)), [key])
+                if registry.kind() == HostKind::Registry
+                    && identifier(key)
+                    && rt.plain_host_site() =>
+            {
+                Some(rt.plain_host_call(m, Some(receiver), args)?)
+            }
+            // The loader's instance is a handle the host minted, and these
+            // getters take no argument.
+            (DirectModel::FabricLoader, receiver, [])
+                if receiver.is_none_or(|receiver| {
+                    matches!(receiver, Value::Host(instance) if instance.kind() == HostKind::FabricLoaderInstance)
+                }) && rt.plain_host_site() =>
+            {
+                Some(rt.plain_host_call(m, receiver, args)?)
             }
             _ => None,
         })
@@ -646,6 +750,238 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    /// Binds a member twice: the route the session answers from its leaf, and
+    /// the same route with the leaf removed, which takes the full instruction.
+    fn bind_leaf_and_general(
+        routes: &mut Routes,
+        access: Access,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+    ) -> (RouteId, RouteId) {
+        let leaf = bind(routes, access, owner, name, descriptor);
+        let general = bind(routes, access, owner, name, descriptor);
+        routes.entries[general.index as usize].fast = None;
+        (leaf, general)
+    }
+
+    /// The `Identifier` and registry leaves answer exactly what the full
+    /// instruction answers, in a fresh session and with a game event firing:
+    /// the same value or error, and the same counted calls.
+    #[test]
+    fn identifier_and_registry_leaves_answer_as_the_instruction_does() {
+        let ident = "net/minecraft/resources/Identifier";
+        let registry = "net/minecraft/core/Registry";
+        let defaulted = "net/minecraft/core/DefaultedRegistry";
+        let contains = "(Lnet/minecraft/resources/Identifier;)Z";
+        let factory = "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;";
+        let loader = "net/fabricmc/loader/api/FabricLoader";
+        let mut routes = Routes::default();
+        let get_instance = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            loader,
+            "getInstance",
+            "()Lnet/fabricmc/loader/api/FabricLoader;",
+        );
+        let game_dir = bind_leaf_and_general(
+            &mut routes,
+            Access::Virtual,
+            loader,
+            "getGameDir",
+            "()Ljava/nio/file/Path;",
+        );
+        let get_path = bind_leaf_and_general(
+            &mut routes,
+            Access::Virtual,
+            ident,
+            "getPath",
+            "()Ljava/lang/String;",
+        );
+        let get_namespace = bind_leaf_and_general(
+            &mut routes,
+            Access::Virtual,
+            ident,
+            "getNamespace",
+            "()Ljava/lang/String;",
+        );
+        let to_string = bind_leaf_and_general(
+            &mut routes,
+            Access::Virtual,
+            ident,
+            "toString",
+            "()Ljava/lang/String;",
+        );
+        let from_parts = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            ident,
+            "fromNamespaceAndPath",
+            factory,
+        );
+        let contains_registry = bind_leaf_and_general(
+            &mut routes,
+            Access::Virtual,
+            registry,
+            "containsKey",
+            contains,
+        );
+        // `DefaultedRegistry` is an interface, which is how the bridge binds it.
+        let contains_defaulted = bind_leaf_and_general(
+            &mut routes,
+            Access::Interface,
+            defaulted,
+            "containsKey",
+            contains,
+        );
+        let stone = Value::Host(HostRef::new(HostKind::Identifier, "minecraft:stone"));
+        let text = |s: &str| Value::Ref(Some(s.into()));
+        let mut host = StdHost::new();
+        let items = host
+            .get_static(&MethodRef {
+                owner: "net/minecraft/core/registries/BuiltInRegistries".into(),
+                name: "ITEM".into(),
+                descriptor: "Lnet/minecraft/core/DefaultedRegistry;".into(),
+            })
+            .unwrap();
+        let loader_instance = host
+            .invoke(
+                &MethodRef {
+                    owner: loader.into(),
+                    name: "getInstance".into(),
+                    descriptor: "()Lnet/fabricmc/loader/api/FabricLoader;".into(),
+                },
+                &[],
+            )
+            .unwrap();
+        let jar = NativeJar::default();
+        with_host_context(&jar, &mut host, &routes, |ctx| {
+            // Each case: the leaf's route, the same member without its leaf,
+            // the operands, and whether the leaf's shape covers them.
+            let cases: [(RouteId, RouteId, Option<Value>, Vec<Value>, bool); 12] = [
+                (get_instance.0, get_instance.1, None, vec![], true),
+                (
+                    game_dir.0,
+                    game_dir.1,
+                    Some(loader_instance.clone()),
+                    vec![],
+                    true,
+                ),
+                (get_path.0, get_path.1, Some(stone.clone()), vec![], true),
+                (
+                    get_namespace.0,
+                    get_namespace.1,
+                    Some(stone.clone()),
+                    vec![],
+                    true,
+                ),
+                (to_string.0, to_string.1, Some(stone.clone()), vec![], true),
+                (
+                    from_parts.0,
+                    from_parts.1,
+                    None,
+                    vec![text("minecraft"), text("stone")],
+                    true,
+                ),
+                // A null namespace is the host's exception to answer.
+                (
+                    from_parts.0,
+                    from_parts.1,
+                    None,
+                    vec![Value::Ref(None), text("stone")],
+                    true,
+                ),
+                // An empty path is not an identifier the host accepts.
+                (
+                    from_parts.0,
+                    from_parts.1,
+                    None,
+                    vec![text("minecraft"), text("")],
+                    true,
+                ),
+                (
+                    contains_registry.0,
+                    contains_registry.1,
+                    Some(items.clone()),
+                    vec![stone.clone()],
+                    true,
+                ),
+                (
+                    contains_defaulted.0,
+                    contains_defaulted.1,
+                    Some(items.clone()),
+                    vec![stone.clone()],
+                    true,
+                ),
+                // An argument the leaf does not recognise takes the full instruction.
+                (
+                    contains_registry.0,
+                    contains_registry.1,
+                    Some(items.clone()),
+                    vec![Value::Int(3)],
+                    false,
+                ),
+                (
+                    contains_defaulted.0,
+                    contains_defaulted.1,
+                    Some(items.clone()),
+                    vec![Value::Int(3)],
+                    false,
+                ),
+            ];
+            for (leaf, general, receiver, args, covered) in &cases {
+                for firing in [false, true] {
+                    ctx.set_game_event_firing(firing.then(|| {
+                        EventFiring::new(
+                            GameEvent::ServerTickEnd,
+                            Arc::new(EventFacade::default()),
+                            EventContext::default(),
+                        )
+                    }));
+                    let before = ctx.host().unknown_host_call_count();
+                    // A covered call runs no interpreter frame.
+                    let frame = ctx.runtime.next_frame_id;
+                    let direct = format!("{:?}", ctx.call(*leaf, receiver.as_ref(), args));
+                    let leaf_frames = ctx.runtime.next_frame_id - frame;
+                    let direct_counted = ctx.host().unknown_host_call_count() - before;
+                    // The comparison route, the same member with its leaf
+                    // removed, always runs one.
+                    let before = ctx.host().unknown_host_call_count();
+                    let general = format!("{:?}", ctx.call(*general, receiver.as_ref(), args));
+                    let general_counted = ctx.host().unknown_host_call_count() - before;
+                    assert_eq!(
+                        leaf_frames == 0,
+                        *covered,
+                        "the leaf took a frame, or did not decline ({receiver:?} {args:?})"
+                    );
+                    assert!(
+                        ctx.runtime.next_frame_id > frame,
+                        "no instruction frame ran"
+                    );
+                    assert_eq!(
+                        direct, general,
+                        "leaf and instruction differ ({receiver:?} {args:?}, firing {firing})"
+                    );
+                    assert_eq!(
+                        direct_counted, general_counted,
+                        "counted calls differ ({receiver:?} {args:?})"
+                    );
+                }
+            }
+            ctx.set_game_event_firing(None);
+            // An uncertain collection anywhere in the host sends every call down
+            // the full instruction, which still answers the same.
+            let unrelated = ctx.allocate("java/util/IdentityHashMap")?;
+            ctx.runtime.mark_collection_uncertain(&unrelated);
+            assert!(ctx.runtime.collection_uncertain(&unrelated));
+            let direct = ctx.call(get_path.0, Some(&stone), &[])?;
+            let general = ctx.call(get_path.1, Some(&stone), &[])?;
+            assert_eq!(direct, general);
+            Ok(Value::Void)
+        })
+        .unwrap();
     }
 
     #[test]

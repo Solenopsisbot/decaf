@@ -124,6 +124,14 @@ pub(crate) fn id_text(host: &StdHost, value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// [`id_text`], borrowed from the value when it is an identifier handle.
+fn id_key<'v>(host: &StdHost, value: &'v Value) -> Option<std::borrow::Cow<'v, str>> {
+    match crate::host_ids::identifier_key(value) {
+        Some(key) => Some(std::borrow::Cow::Borrowed(key)),
+        None => id_text(host, value).map(std::borrow::Cow::Owned),
+    }
+}
+
 /// [`id_text`] split into `(namespace, path)`.
 fn id_parts(host: &StdHost, value: &Value) -> Option<(String, String)> {
     let id = id_text(host, value)?;
@@ -259,14 +267,19 @@ pub(crate) fn invoke_instance(
             Value::Void
         }));
     }
-    let Some((namespace, path)) = id_parts(host, receiver) else {
+    // Borrowed from the receiver's own key where it has one: a getter
+    // allocates only the string it answers.
+    let Some(id) = id_key(host, receiver) else {
+        return Some(host.unknown_host_call(r));
+    };
+    let Some((namespace, path)) = id.split_once(':') else {
         return Some(host.unknown_host_call(r));
     };
     let string = |text: String| Ok(Value::Ref(Some(text)));
-    let language_key = format!("{namespace}.{path}");
+    let language_key = || format!("{namespace}.{path}");
     let short = |full: String| {
         if namespace == "minecraft" {
-            path.clone()
+            path.to_owned()
         } else {
             full
         }
@@ -277,35 +290,39 @@ pub(crate) fn invoke_instance(
         || r.descriptor
             .ends_with(")Lnet/minecraft/resources/ResourceLocation;");
     let answer = match (r.name.as_str(), r.descriptor.as_str()) {
-        ("getNamespace", "()Ljava/lang/String;") => string(namespace.clone()),
-        ("getPath", "()Ljava/lang/String;") => string(path.clone()),
+        ("getNamespace", "()Ljava/lang/String;") => string(namespace.to_owned()),
+        ("getPath", "()Ljava/lang/String;") => string(path.to_owned()),
         ("toString", "()Ljava/lang/String;") => string(format!("{namespace}:{path}")),
         ("toShortString", "()Ljava/lang/String;") => string(short(format!("{namespace}:{path}"))),
-        ("toLanguageKey", "()Ljava/lang/String;") => string(language_key),
-        ("toShortLanguageKey", "()Ljava/lang/String;") => string(short(language_key)),
+        ("toLanguageKey", "()Ljava/lang/String;") => string(language_key()),
+        ("toShortLanguageKey", "()Ljava/lang/String;") => string(short(language_key())),
         ("toLanguageKey", "(Ljava/lang/String;)Ljava/lang/String;") => {
-            string(format!("{}.{language_key}", text(0)))
+            string(format!("{}.{}", text(0), language_key()))
         }
         ("toLanguageKey", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") => {
-            string(format!("{}.{language_key}.{}", text(0), text(1)))
+            string(format!("{}.{}.{}", text(0), language_key(), text(1)))
         }
         ("toDebugFileName", "()Ljava/lang/String;") => {
             string(format!("{namespace}:{path}").replace(['/', ':'], "_"))
         }
         ("withPath", descriptor) if returns_id && descriptor.starts_with("(Ljava/lang/String;") => {
-            checked(&r.owner, &namespace, text(0))
+            checked(&r.owner, namespace, text(0))
         }
         ("withPrefix", _) if returns_id => {
-            checked(&r.owner, &namespace, &(text(0).to_owned() + &path))
+            checked(&r.owner, namespace, &(text(0).to_owned() + path))
         }
-        ("withSuffix", _) if returns_id => checked(&r.owner, &namespace, &(path.clone() + text(0))),
+        ("withSuffix", _) if returns_id => {
+            checked(&r.owner, namespace, &(path.to_owned() + text(0)))
+        }
         ("hashCode", "()I") => Ok(Value::Int(
-            crate::stable_hash(&namespace)
+            crate::stable_hash(namespace)
                 .wrapping_mul(31)
-                .wrapping_add(crate::stable_hash(&path)),
+                .wrapping_add(crate::stable_hash(path)),
         )),
         ("equals", "(Ljava/lang/Object;)Z") => Ok(bool_value(
-            args.first().and_then(|other| id_parts(host, other)) == Some((namespace, path)),
+            args.first()
+                .and_then(|other| id_parts(host, other))
+                .is_some_and(|(n, p)| n == namespace && p == path),
         )),
         // Vanilla compares the paths, then the namespaces on a tie.
         ("compareTo", _) => {
@@ -320,8 +337,8 @@ pub(crate) fn invoke_instance(
             let Some((other_namespace, other_path)) = id_parts(host, other) else {
                 return Some(host.unknown_host_call(r));
             };
-            let order = match java_compare(&path, &other_path) {
-                0 => java_compare(&namespace, &other_namespace),
+            let order = match java_compare(path, &other_path) {
+                0 => java_compare(namespace, &other_namespace),
                 order => order,
             };
             Ok(Value::Int(order))

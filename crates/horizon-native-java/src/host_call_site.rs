@@ -286,7 +286,11 @@ mod tests {
                 }),
                 EventContext::default(),
             )));
-            let expected = if name == "getGameTime" { game_time } else { day_time };
+            let expected = if name == "getGameTime" {
+                game_time
+            } else {
+                day_time
+            };
             assert_eq!(
                 format!("{:?}", host.invoke_linked_instance(&member, &level, &[])),
                 format!("{:?}", Ok::<_, NativeError>(Value::Long(expected))),

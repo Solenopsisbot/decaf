@@ -16,8 +16,6 @@ struct Run<T> {
     // Number of unretained diagnostic calls before this run.
     skipped: usize,
     row: Arc<T>,
-    // The row's hash, so a repeated call can answer it without hashing again.
-    hash: u64,
 }
 
 pub(crate) struct Log<T> {
@@ -142,15 +140,7 @@ impl<T: Clone> Log<T> {
         })
     }
 
-    /// Record one more occurrence of a row, extending the previous run when it is
-    /// the same row. The hash is computed only when a new run is needed, so a call
-    /// that repeats the previous one hashes nothing. Returns the row's hash.
-    fn append(
-        &mut self,
-        hash: impl FnOnce() -> u64,
-        same: impl Fn(&T) -> bool,
-        make: impl FnOnce() -> T,
-    ) -> u64 {
+    fn append(&mut self, hash: u64, same: impl Fn(&T) -> bool, make: impl FnOnce() -> T) {
         if let Some(slice) = self.slice.take() {
             *self.prefix.get_mut().unwrap() = slice;
         }
@@ -160,9 +150,8 @@ impl<T: Clone> Log<T> {
             && same(&last.row)
         {
             last.end += 1;
-            return last.hash;
+            return;
         }
-        let hash = hash();
         let row = match self.recent.get(&hash).map(|&index| &runs[index].row) {
             Some(row) if same(row) => Arc::clone(row),
             _ => {
@@ -178,9 +167,7 @@ impl<T: Clone> Log<T> {
             end,
             skipped: self.skipped,
             row,
-            hash,
         });
-        hash
     }
 }
 
@@ -243,15 +230,11 @@ impl MethodContext {
 
 impl Log<MethodRef> {
     pub(super) fn record(&mut self, method: &MethodRef) -> u64 {
-        self.append(
-            || {
-                let mut hash = FxHasher::default();
-                method.hash(&mut hash);
-                hash.finish()
-            },
-            |row| row == method,
-            || method.clone(),
-        )
+        let mut hash = FxHasher::default();
+        method.hash(&mut hash);
+        let hash = hash.finish();
+        self.append(hash, |row| row == method, || method.clone());
+        hash
     }
 }
 
@@ -263,17 +246,14 @@ impl Log<HostInvocation> {
         receiver: Option<&Value>,
         args: &[Value],
     ) {
-        // Hashed before the run check: a receiver compared before it is hashed
-        // costs this log more than the hash saves (measured on the registry model).
         let mut hash = FxHasher::default();
         method_hash.hash(&mut hash);
         receiver.map(operand).hash(&mut hash);
         for arg in args {
             operand(arg).hash(&mut hash);
         }
-        let hash = hash.finish();
         self.append(
-            || hash,
+            hash.finish(),
             |row| {
                 row.method == *method
                     && row.receiver.as_ref().map(operand) == receiver.map(operand)
@@ -292,9 +272,8 @@ impl Log<Value> {
     pub(super) fn record_value(&mut self, value: &Value) {
         let mut hash = FxHasher::default();
         operand(value).hash(&mut hash);
-        let hash = hash.finish();
         self.append(
-            || hash,
+            hash.finish(),
             |row| operand(row) == operand(value),
             || value.clone(),
         );
