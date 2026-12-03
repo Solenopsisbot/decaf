@@ -143,7 +143,21 @@ unshare -rn env -u RUST_MIN_STACK -u RUSTC_WRAPPER cargo test --locked --offline
   --manifest-path "$spike/Cargo.toml" --test fabric_runes -- --nocapture
 ```
 
-The Runes integration test checks all 17 triples and the three entrypoints. Its real fixture is opt-in via the variables above. The generated JiJ integration fixture runs in the normal HotSpot test suite and exercises shared state, instance construction, explicit methods, lifecycle order and a counted mixin load. For debug binaries, the VM defaults to a 4 MiB native thread stack because a 1 MiB stack failed inside an unoptimized Rust host callback in the Runes test. An explicit JVM stack option takes precedence.
+The Runes integration test checks all 17 triples and the three entrypoints. Its real fixture is opt-in via the variables above. The generated JiJ integration fixture runs in the normal HotSpot test suite and exercises shared state, instance construction, explicit methods, lifecycle order and a counted mixin load.
+
+### Runes native stack check
+
+Runes 1.3.2+26.3 passed at both requested stack sizes in the optimized release build. Each cell covers three fresh processes on x86-64 agentbox standard-4 with Temurin 25.0.5+8. A pass requires exit status zero, all three entrypoints completing, and all 17 interpreter registrations matching in order, id, registry and type.
+
+| Release JVM options | Focused shims | Corpus shims | Effective launcher-thread stack |
+|---|---:|---:|---:|
+| `-Xss1m -XX:+UseSerialGC -Xmx640m` | 3/3 passed | 3/3 passed | 1,024 KiB |
+| `-Xss512k -XX:+UseSerialGC -Xmx640m` | 3/3 passed | 3/3 passed | 512 KiB |
+| H1's complete lowmem flag set at `97d14f8fa`, including `-Xss512k` | 3/3 passed | 3/3 passed | 512 KiB |
+
+The commands used the release binary and Runes invocation above with `--kind fabric`, `RUST_MIN_STACK` unset and the JVM options supplied through `DECAF_JVM_OPTS`. The lowmem row used H1’s flags with the H5a launcher. Diagnostic repeats with `-Xlog:os+thread=debug` confirmed the stack HotSpot assigned to the initial attached thread at both sizes. Every launch reported `ran-hollow`, nine counted calls with focused shims or 12 with corpus shims, and zero bridge refusals.
+
+The previously observed 1 MiB segfault occurred in a debug build. The debug-only 4 MiB default remains in place, and an explicit JVM stack option takes precedence.
 
 ## Integration files
 
