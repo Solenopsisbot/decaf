@@ -144,3 +144,9 @@ unshare -rn env -u RUST_MIN_STACK -u RUSTC_WRAPPER cargo test --locked --offline
 ```
 
 The Runes integration test checks all 17 triples and the three entrypoints. Its real fixture is opt-in via the variables above. The generated JiJ integration fixture runs in the normal HotSpot test suite and exercises shared state, instance construction, explicit methods, lifecycle order and a counted mixin load. For debug binaries, the VM defaults to a 4 MiB native thread stack because a 1 MiB stack failed inside an unoptimized Rust host callback in the Runes test. An explicit JVM stack option takes precedence.
+
+## Integration files
+
+- Under `crates/decaf-hotspot`, `src/main.rs` dispatches Fabric requests, `src/loader/mod.rs` declares the loader module and `java/decaf/rt/Driver.java` shares the active class loader and failure formatter with NeoForge. `java/decaf/rt/ModClassLoader.java` supplies the common transformer base.
+- The separate spike-shim commit touches `java/decaf/rt/ShimGen.java`, `java/decaf/rt/ModClassLoader.java` and `java/decaf/rt/MutableContainerShim.java`. H3’s full generator has its own constructor and field projections. `scripts/build.sh` compiles the Java subpackages and `scripts/fetch_inputs.sh` reads the library bundle at its current storage key.
+- `crates/horizon-native-java/src/dependencies.rs` exposes Fabric-only dependency nodes, `nested_jars.rs` returns the selected archives with their bytes, and `mixin_class_loading.rs` exposes preflight load decisions. The generated copies are `mod/src/runtime/dependencies.rs`, `mod/src/runtime/nested_jars.rs` and `mod/src/runtime/mixin_class_loading.rs`. Vendoring also brings `mod/src/runtime/mod.rs` up to date with the base branch's existing static-site invocation hook.
