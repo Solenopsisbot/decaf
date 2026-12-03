@@ -1,0 +1,198 @@
+//! Immutable dispatch information for resolved constant-pool members. Cache only
+//! facts about the signature. Operand types, class loading and host state are
+//! checked at execution time.
+
+use crate::{Host, HostKind, HostRef, MethodRef, NativeError, Runtime, StdHost, Value};
+
+#[derive(Clone, Debug)]
+pub(super) struct Member {
+    pub method: MethodRef,
+    pub arguments: usize,
+    pub route: Option<Route>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Route {
+    BlockCoordinate,
+    RegistryContains,
+    Literal,
+    ForgePost,
+    ListSize,
+}
+
+impl Member {
+    pub fn new(method: MethodRef) -> Self {
+        let route = match (
+            method.owner.as_str(),
+            method.name.as_str(),
+            method.descriptor.as_str(),
+        ) {
+            (
+                "net/minecraft/core/BlockPos" | "net/minecraft/core/Vec3i",
+                "getX" | "getY" | "getZ",
+                "()I",
+            ) => Some(Route::BlockCoordinate),
+            (
+                "net/minecraft/core/Registry",
+                "containsKey",
+                "(Lnet/minecraft/resources/Identifier;)Z",
+            ) => Some(Route::RegistryContains),
+            (
+                "net/minecraft/network/chat/Component",
+                "literal",
+                "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+            ) => Some(Route::Literal),
+            (
+                "net/minecraftforge/eventbus/api/IEventBus",
+                "post",
+                "(Lnet/minecraftforge/eventbus/api/Event;)Z",
+            ) => Some(Route::ForgePost),
+            ("java/util/List" | "java/util/Collection", "size", "()I") => Some(Route::ListSize),
+            _ => None,
+        };
+        Self {
+            arguments: crate::arg_count(&method.descriptor),
+            method,
+            route,
+        }
+    }
+}
+
+impl<H: Host> Runtime<'_, H> {
+    /// Only these exact typed operands have a single model. A jar receiver,
+    /// wrapper, opaque operand, rewritten site, or shadowing class keeps the
+    /// normal dispatch order. Both paths use the same model and post-call
+    /// bookkeeping.
+    #[inline(never)]
+    pub(super) fn invoke_known_host_site(
+        &mut self,
+        route: Route,
+        r: &MethodRef,
+        opcode: u8,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let Some(host) = self.host.as_std_host() else {
+            return Ok(None);
+        };
+        if self.has_class(&r.owner)
+            || self.has_any_uncertain_collection()
+            || !self.mixin_index.failed_required_targets.is_empty()
+            || self.has_game_member_mixins()
+        {
+            return Ok(None);
+        }
+        match (route, opcode, receiver, args) {
+            (Route::Literal, 0xb8, None, [Value::Ref(Some(text))])
+                if crate::value_class::is_plain_string(text) =>
+            {
+                Ok(Some(crate::host_component::literal(text)))
+            }
+            (
+                Route::RegistryContains,
+                0xb9,
+                Some(recv @ Value::Host(registry)),
+                [Value::Host(key)],
+            ) if registry.kind() == HostKind::Registry && key.kind() == HostKind::Identifier => {
+                self.invoke_host_instance(r, recv, args).map(Some)
+            }
+            (Route::BlockCoordinate, 0xb6, Some(recv @ Value::Host(pos)), [])
+                if pos.kind() == HostKind::GameValue
+                    && pos.key().starts_with(crate::server_values::BLOCK_POS) =>
+            {
+                self.invoke_host_instance(r, recv, args).map(Some)
+            }
+            (Route::ForgePost, 0xb9, Some(recv @ Value::Ref(Some(bus))), [Value::Host(event)])
+                if bus == &r.owner && event.kind() == HostKind::PostedEvent =>
+            {
+                self.invoke_host_instance(r, recv, args).map(Some)
+            }
+            (Route::ListSize, 0xb9, Some(recv @ Value::Host(list)), [])
+                if host.plain_list_size(list).is_some()
+                    && !self.has_class(crate::jar_object::collection_class(list.key())) =>
+            {
+                self.invoke_host_instance(r, recv, args).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+impl StdHost {
+    /// Only a concrete list with its own storage can answer from this row.
+    /// Views, detached sublists and invalidated collections keep their dispatch.
+    fn plain_list_size(&self, list: &HostRef) -> Option<i32> {
+        let key = list.key();
+        if list.kind() != HostKind::Collection
+            || !matches!(
+                crate::jar_object::collection_class(key),
+                "java/util/ArrayList"
+                    | "java/util/LinkedList"
+                    | "java/util/Collections$SingletonList"
+            )
+            || self.set_from_map_views.contains_key(key)
+            || self.repeated_collections.contains_key(key)
+            || self.view_copies.contains_key(key)
+            || self.sub_lists.contains_key(key)
+            || self.detached_sub_lists.contains(key)
+            || self.synchronized_views.contains_key(key)
+            // An immutable value owns its row (None). Only a live view has a backing key.
+            || self.unmodifiable_collections.get(key).is_some_and(Option::is_some)
+            || self.reversed_views.contains_key(key)
+            || self.uncertain_collections.contains(key)
+        {
+            return None;
+        }
+        self.mutable_collections
+            .get(key)
+            .map(|row| row.len() as i32)
+    }
+
+    /// At this point the normal pre-record hooks and random-draw boundary have
+    /// run. These three concrete receivers have no intervening library model.
+    /// Keep the client hook for the two calls whose original route visits it.
+    #[inline(never)]
+    pub(super) fn common_instance_answer(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        match (r.name.as_str(), receiver, args) {
+            ("containsKey", Value::Host(registry), [Value::Host(key)])
+                if registry.kind() == HostKind::Registry
+                    && key.kind() == HostKind::Identifier
+                    && r.owner == "net/minecraft/core/Registry"
+                    && r.descriptor == "(Lnet/minecraft/resources/Identifier;)Z" =>
+            {
+                crate::host_registry_holder::instance_call(self, r, receiver, args)
+            }
+            ("post", Value::Ref(Some(bus)), [event @ Value::Host(tag)])
+                if bus == "net/minecraftforge/eventbus/api/IEventBus"
+                    && bus == &r.owner
+                    && tag.kind() == HostKind::PostedEvent
+                    && r.descriptor == "(Lnet/minecraftforge/eventbus/api/Event;)Z"
+                    && self.game_event.is_none()
+                    && self.client.frame.is_none() =>
+            {
+                Some(
+                    self.client_call(r, receiver, args)
+                        .unwrap_or_else(|| Ok(Value::Int(i32::from(self.post_event(event))))),
+                )
+            }
+            ("size", Value::Host(list), [])
+                if matches!(r.owner.as_str(), "java/util/List" | "java/util/Collection")
+                    && r.descriptor == "()I"
+                    && self.game_event.is_none()
+                    && self.client.frame.is_none() =>
+            {
+                let size = self.plain_list_size(list)?;
+                Some(
+                    self.client_call(r, receiver, args)
+                        .unwrap_or(Ok(Value::Int(size))),
+                )
+            }
+            _ => None,
+        }
+    }
+}

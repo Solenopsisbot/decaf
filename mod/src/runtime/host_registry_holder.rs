@@ -377,12 +377,12 @@ fn observed_holder(host: &StdHost, registry: &Value, id: &str) -> Option<Value> 
     ))
 }
 
-fn id_argument(registry: &str, value: &Value) -> Option<String> {
+fn id_argument<'v>(registry: &str, value: &'v Value) -> Option<std::borrow::Cow<'v, str>> {
     if let Some(id) = host_ids::identifier_key(value) {
-        return Some(id.to_owned());
+        return Some(std::borrow::Cow::Borrowed(id));
     }
     let (key_registry, id) = host_ids::resource_key_parts(value)?;
-    (key_registry == registry).then_some(id)
+    (key_registry == registry).then_some(std::borrow::Cow::Owned(id))
 }
 
 fn registry_call(
@@ -391,12 +391,12 @@ fn registry_call(
     receiver: &Value,
     args: &[Value],
 ) -> Option<Result<Value, NativeError>> {
-    let registry = crate::runtime::host_registry::registry_id(receiver)?.to_owned();
+    let registry = crate::runtime::host_registry::registry_id(receiver)?;
     match (r.name.as_str(), r.descriptor.as_str()) {
         ("get", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
         | ("getOptional", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
         | ("get", "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;") => {
-            let Some(id) = args.first().and_then(|value| id_argument(&registry, value)) else {
+            let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
             if registry == "minecraft:entity_type" {
@@ -423,7 +423,7 @@ fn registry_call(
                 .find(|entry| entry.registry == registry && entry.value == *value)
             {
                 return Some(Ok(holder(
-                    host_ids::registry_key_of(&registry),
+                    host_ids::registry_key_of(registry),
                     host_ids::identifier_of_text(&entry.id),
                     entry.value.clone(),
                     true,
@@ -435,10 +435,10 @@ fn registry_call(
         ("getValue", "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;")
         | ("getValue", "(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/Object;")
         | ("getValueOrThrow", "(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/Object;") => {
-            let Some(id) = args.first().and_then(|value| id_argument(&registry, value)) else {
+            let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
-            if let Some(entry) = host.observed_registry_entry(&registry, &id) {
+            if let Some(entry) = host.observed_registry_entry(registry, &id) {
                 return Some(Ok(entry.value.clone()));
             }
             if registry == "minecraft:entity_type" {
@@ -466,7 +466,7 @@ fn registry_call(
             };
             Some(Ok(crate::runtime::host_optional::optional_wrap(
                 host_ids::resource_key(
-                    &host_ids::registry_key_of(&registry),
+                    &host_ids::registry_key_of(registry),
                     &host_ids::identifier_of_text(&entry.id),
                     Some(entry.id.clone()),
                 ),
@@ -494,15 +494,15 @@ fn registry_call(
         }
         ("containsKey", "(Lnet/minecraft/resources/Identifier;)Z")
         | ("containsKey", "(Lnet/minecraft/resources/ResourceKey;)Z") => {
-            let Some(id) = args.first().and_then(|value| id_argument(&registry, value)) else {
+            let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
-            if host.observed_registry_entry(&registry, &id).is_some() {
+            if host.observed_registry_entry(registry, &id).is_some() {
                 return Some(Ok(Value::Int(1)));
             }
             if registry == "minecraft:entity_type" {
                 return Some(Ok(Value::Int(i32::from(
-                    crate::runtime::vanilla_entity_types::handle(&id).is_some(),
+                    crate::runtime::vanilla_entity_types::ENTITY_TYPES.contains(&id.as_ref()),
                 ))));
             }
             Some(Ok(Value::Int(0)))
