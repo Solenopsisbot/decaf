@@ -803,9 +803,22 @@ fn identity_hashes_tree_bins_and_view_copies_are_counted() {
             &[("java/util/Map#keySet()Ljava/util/Set;", 1)],
         ),
     ];
+    let mut failures = Vec::new();
     for (method, expected) in cases {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        fixture.text_on(&mut host, method);
+        // Counted collection observations can now make the returned text
+        // opaque too. Inspect the result without demanding literal text.
+        let answer = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        if let Err(error) = answer {
+            failures.push(format!("{method}: {error}"));
+        }
         let counted = host.unknown_host_calls();
         for (call, count) in *expected {
             assert!(
@@ -813,5 +826,13 @@ fn identity_hashes_tree_bins_and_view_copies_are_counted() {
                 "{method}: {counted:?}"
             );
         }
+        if matches!(*method, "enumKeysIterated" | "accessOrder") {
+            assert!(
+                counted.iter().any(|(call, _)| call
+                    == "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;"),
+                "{method}: rendering the uncertain view must count: {counted:?}"
+            );
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

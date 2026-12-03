@@ -24,7 +24,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::StdHost;
+use horizon_native_java::{StdHost, Value};
 use javac_fixture::Fixture;
 
 const PROBE: &str = include_str!("fixtures/deque_iterator_remove/demo/Probe.java");
@@ -124,13 +124,33 @@ fn array_deque_iterator_remove_on_a_stale_slot_is_counted() {
             "{method} is not an oracle row"
         );
         let mut host = fixture.jar.seed_host(StdHost::new());
-        fixture.text_on(&mut host, method);
+        // A stale removal makes the deque, and therefore its appended text,
+        // uncertain. Read the opaque result directly rather than requiring
+        // the text helper to turn it back into an exact Rust string.
+        let answer = fixture
+            .jar
+            .invoke_method_with_args(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &[],
+                &mut host,
+            )
+            .unwrap_or_else(|error| panic!("{method}: {error}"));
+        assert!(matches!(answer, Value::Host(_) | Value::Ref(Some(_))));
         let counted = host.unknown_host_calls();
         assert!(
             counted
                 .iter()
                 .any(|(call, _)| call == "java/util/Iterator#remove()V"),
             "{method}: {counted:?}"
+        );
+        assert!(
+            counted
+                .iter()
+                .any(|(call, _)| call == "java/lang/StringBuilder#toString()Ljava/lang/String;"),
+            "{method}: text derived from the uncertain deque must count: {counted:?}"
         );
     }
 }

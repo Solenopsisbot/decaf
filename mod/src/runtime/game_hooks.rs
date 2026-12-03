@@ -1485,6 +1485,22 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.is_host_collection_uncertain(marker)
     }
 
+    fn mark_host_collection_uncertain(&mut self, marker: &str) {
+        self.inner.mark_host_collection_uncertain(marker)
+    }
+
+    fn mark_all_host_collections_uncertain(&mut self) {
+        self.inner.mark_all_host_collections_uncertain()
+    }
+
+    fn collection_contents_fixed(&self, marker: &str) -> bool {
+        self.inner.collection_contents_fixed(marker)
+    }
+
+    fn counted_unknown_method_calls(&self, r: &MethodRef) -> usize {
+        self.inner.counted_unknown_method_calls(r)
+    }
+
     fn sub_list_class(&self, value: &Value) -> Option<Option<String>> {
         self.inner.sub_list_class(value)
     }

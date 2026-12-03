@@ -271,6 +271,7 @@ mod optionull;
 mod owned_class;
 mod pack_order;
 mod parked_threads;
+mod reachable_taint;
 mod recipe_serializer;
 mod scanner_model;
 pub mod screen_models;
@@ -3318,6 +3319,20 @@ pub trait Host {
         false
     }
 
+    /// Mark one host collection uncertain after a counted call may have reached
+    /// it through an enclosing value.
+    fn mark_host_collection_uncertain(&mut self, _marker: &str) {}
+
+    /// Conservatively mark every host collection when a bounded reachability
+    /// walk cannot prove that the remaining graph is unreachable.
+    fn mark_all_host_collections_uncertain(&mut self) {}
+
+    /// A collection whose own contents cannot change (its elements may still
+    /// hold mutable objects). Views with a mutable backing source are false.
+    fn collection_contents_fixed(&self, _marker: &str) -> bool {
+        false
+    }
+
     /// Where a `subList` copy sits in its parent (`mod_count.rs`).
     fn sub_list_link(&self, _marker: &str) -> Option<mod_count::SubListLink> {
         None
@@ -3903,6 +3918,12 @@ pub trait Host {
     /// a neutral value), for a model that must not build a verdict on one.
     fn counted_unknown_calls(&self) -> usize {
         0
+    }
+
+    /// Count for this call site only, so a modelled caller is not mistaken
+    /// for an opaque boundary merely because one nested call counted.
+    fn counted_unknown_method_calls(&self, _r: &MethodRef) -> usize {
+        self.counted_unknown_calls()
     }
 
     /// Whether this host models Fabric's `RecipeSynchronization.synchronizeRecipeSerializer`.
@@ -9197,6 +9218,14 @@ impl Host for StdHost {
         self.unknown_host_call_count()
     }
 
+    fn counted_unknown_method_calls(&self, r: &MethodRef) -> usize {
+        if self.unknown_host_calls.is_empty() {
+            return 0;
+        }
+        let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
+        self.unknown_host_calls.get(&key).copied().unwrap_or(0)
+    }
+
     fn supports_recipe_sync(&self) -> bool {
         true
     }
@@ -9423,7 +9452,10 @@ impl Host for StdHost {
             && !jar_object::spells_key(value)
             && let Some(values) = self.mutable_collections.get(marker)
             && self.synchronized_target(marker) == marker
-            && !self.unmodifiable_collections.contains_key(marker)
+            && self
+                .unmodifiable_collections
+                .get(marker)
+                .is_none_or(Option::is_none)
             && !self.reversed_views.contains_key(marker)
             && self.set_from_map_values(marker).is_none()
             && self.repeated_collection(value).is_none()
@@ -9754,6 +9786,28 @@ impl Host for StdHost {
                 self.uncertain_collections
                     .contains(self.synchronized_target(&src))
             })
+    }
+
+    fn mark_host_collection_uncertain(&mut self, marker: &str) {
+        StdHost::mark_host_collection_uncertain(self, marker);
+    }
+
+    fn mark_all_host_collections_uncertain(&mut self) {
+        let markers = self
+            .mutable_collections
+            .keys()
+            .chain(self.repeated_collections.keys())
+            .filter(|marker| !self.collection_contents_fixed(marker))
+            .cloned()
+            .collect::<Vec<_>>();
+        for marker in markers {
+            StdHost::mark_host_collection_uncertain(self, &marker);
+        }
+    }
+
+    fn collection_contents_fixed(&self, marker: &str) -> bool {
+        matches!(self.unmodifiable_collections.get(marker), Some(None))
+            || self.repeated_collections.contains_key(marker)
     }
 
     fn sub_list_link(&self, marker: &str) -> Option<mod_count::SubListLink> {
@@ -30352,7 +30406,34 @@ impl<H: Host> Runtime<'_, H> {
         Ok(answer)
     }
 
+    #[inline(never)]
     fn invoke_callback(
+        &mut self,
+        marker: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        // External method references can call the host directly, without a
+        // bytecode call-site frame. Their target, rather than the SAM member,
+        // is what gets counted. Jar bodies visit their own opaque boundaries.
+        let external = callback_marker::lambda_of(marker)
+            .map(|callback| callback.target)
+            .filter(|target| {
+                self.class(&target.owner).is_none()
+                    || self
+                        .member_owner(&target.owner, &target.name, &target.descriptor)
+                        .is_none_or(|(_, jar_body)| !jar_body)
+            });
+        let before = self.host.counted_unknown_calls();
+        let answer = self.invoke_callback_body(marker, args);
+        if let Some(target) = external
+            && self.host.counted_unknown_calls() > before
+        {
+            self.taint_counted_reachable(&target, Some(marker), args);
+        }
+        answer
+    }
+
+    fn invoke_callback_body(
         &mut self,
         marker: &Value,
         args: &[Value],
@@ -39373,9 +39454,13 @@ impl<H: Host> Runtime<'_, H> {
         &mut self,
         r: &MethodRef,
         jar_body: bool,
+        method_counted: bool,
         taint_receiver: Option<&Value>,
         args: &[Value],
     ) {
+        if !jar_body && method_counted {
+            self.taint_counted_reachable(r, taint_receiver, args);
+        }
         if crate::guava_multimap::counted_call_may_mutate(r) {
             crate::guava_multimap::taint_operands(self, taint_receiver, args);
         }
@@ -41163,9 +41248,11 @@ impl<H: Host> Runtime<'_, H> {
                     // All counted calls, including library/JDK calls that do not
                     // pass through the jar-operand helper, converge below. Keep
                     // the operands until the result is known so structural
-                    // multimap taint is applied exactly when the host counts.
+                    // collection taint is applied exactly when the host counts.
                     let taint_receiver = receiver.clone();
                     let unknown_before = self.host.counted_unknown_calls();
+                    let method_unknown_before =
+                        self.counted_boundary_calls(&r, op, receiver.as_ref());
                     let mut dispatched: Option<Value> = None;
                     // SetFromMap inherits AbstractSet.equals. Handle it at
                     // the runtime boundary so an argument whose class is a
@@ -42377,14 +42464,15 @@ impl<H: Host> Runtime<'_, H> {
                             )));
                         }
                     };
-                    // A counted call taints only when its known callee may mutate a multimap
-                    // operand.  Read-only JDK operations retain exact later multimap reads.
-                    // Nested reach through arrays, collections, fields, or lambda captures is a
-                    // known gap tracked separately for every host collection.
+                    // Opaque callees can mutate every collection their operands reach.
+                    // Jar bodies already visited their own counted boundaries; a model's
+                    // nested count alone does not make its outer call opaque.
                     if self.host.counted_unknown_calls() > unknown_before {
                         self.post_dispatch_counted_taint(
                             &r,
                             jar_body,
+                            self.counted_boundary_calls(&r, op, taint_receiver.as_ref())
+                                > method_unknown_before,
                             taint_receiver.as_ref(),
                             &args,
                         );

@@ -341,6 +341,18 @@ impl<H: Host> Runtime<'_, H> {
             return false;
         }
         if has_marked
+            && self
+                .fields
+                .contains_key(crate::runtime::reachable_taint::ALL_UNCERTAIN)
+            && (self.host_collection_kind(collection).is_some()
+                || self.host.holds_collection(collection)
+                || matches!(collection, Value::Host(handle) if handle.kind() == HostKind::GuavaMultimap))
+            && !expect_ref(collection)
+                .is_some_and(|marker| self.host.collection_contents_fixed(marker))
+        {
+            return true;
+        }
+        if has_marked
             && Self::uncertain_key(collection).is_some_and(|key| self.fields.contains_key(&key))
         {
             return true;
@@ -956,6 +968,22 @@ impl<H: Host> Runtime<'_, H> {
                 }
             })
         {
+            // Rendering an uncertain collection makes the builder's text
+            // unknown, but append/insert still return that same builder.
+            // Reuse the counted-text path so a fluent chain stays non-null
+            // and later observations cannot read the old text snapshot.
+            if matches!(
+                (r.owner.as_str(), r.name.as_str()),
+                (
+                    "java/lang/StringBuilder" | "java/lang/StringBuffer",
+                    "append" | "insert"
+                )
+            ) && let Some(builder) = receiver
+                && let Some(key) = jar_object::object_key(builder)
+            {
+                self.counted_strings.insert(key.to_owned());
+                return self.dispatch_counted_string_call(r, receiver, args);
+            }
             if matches!(
                 r.name.as_str(),
                 "putAll" | "addAll" | "removeAll" | "retainAll" | "<init>"
@@ -1592,6 +1620,7 @@ impl<H: Host> Runtime<'_, H> {
     /// dispatch: a counted call must not also run (#464). A counted mutation leaves `changed`
     /// uncertain, so its later calls are counted rather than answered from contents the call may
     /// have changed.
+    #[inline(never)]
     fn count_identity_call(
         &mut self,
         r: &MethodRef,
@@ -1600,6 +1629,19 @@ impl<H: Host> Runtime<'_, H> {
         let neutral = self.host.unknown_operand_call(r)?;
         if mutates(&r.name) {
             self.mark_collection_uncertain(changed);
+        }
+        // Collection iterator factories return a live iterator, even when
+        // its contents are unknown. Keep the origin and existing uncertainty
+        // flag so hasNext/next count instead of dereferencing a null result
+        // or treating an empty placeholder as an exact iterator.
+        if return_desc(&r.descriptor) == "Ljava/util/Iterator;"
+            && let Some(iterator) = self.host.new_host_iterator(Vec::new(), None)
+        {
+            if let Some(marker) = host_iterator::marker(&iterator) {
+                self.host.set_host_iterator_origin(marker, changed.clone());
+            }
+            self.mark_collection_uncertain(changed);
+            return Ok(iterator);
         }
         Ok(neutral)
     }

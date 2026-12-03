@@ -133,6 +133,7 @@ fn fresh_get_value<H: Host>(this: &mut Runtime<'_, H>, source: &str, key: &Value
 
 fn tainted<H: Host>(this: &Runtime<'_, H>, source: &str) -> bool {
     matches!(field(this, source, "tainted"), Some(Value::Int(1)))
+        || this.collection_uncertain(&handle(source.to_owned()))
 }
 
 fn taint<H: Host>(this: &mut Runtime<'_, H>, source: &str) {

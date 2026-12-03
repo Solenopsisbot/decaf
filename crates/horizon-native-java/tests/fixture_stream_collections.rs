@@ -265,16 +265,19 @@ fn run(method: &str) -> (Option<String>, Vec<(String, usize)>) {
     let fixture =
         javac_fixture::Fixture::build("stream-collections-counted", &[("demo/Probe.java", PROBE)]);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let answer = fixture.jar.invoke_method_with_args(
-        "demo/Probe",
-        method,
-        "()Ljava/lang/String;",
-        None,
-        &[],
-        &mut host,
-    );
+    let answer = fixture
+        .jar
+        .invoke_method_with_args(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        )
+        .unwrap_or_else(|error| panic!("{method}: {error}"));
     let text = match answer {
-        Ok(Value::Ref(Some(text))) => Some(text),
+        Value::Ref(Some(text)) => Some(text),
         _ => None,
     };
     (text, host.unknown_host_calls())
@@ -306,11 +309,23 @@ fn a_set_changed_during_a_bulk_traversal_is_counted() {
 fn map_writes_behind_a_view_stream_are_counted() {
     for method in ["mapViewPutDuringForEach", "mapViewPutBeforeTerminal"] {
         let (_, unknown) = run(method);
+        // The counted TreeMap copy constructor makes its later values read
+        // uncertain already; the stream need not reach spliterator().
+        let read = if method == "mapViewPutDuringForEach" {
+            "java/util/Map#values()Ljava/util/Collection;"
+        } else {
+            "#spliterator()Ljava/util/Spliterator;"
+        };
         assert!(
-            unknown
-                .iter()
-                .any(|(call, _)| call.ends_with("#spliterator()Ljava/util/Spliterator;")),
+            unknown.iter().any(|(call, _)| call.ends_with(read)),
             "{method}: {unknown:?}"
         );
+        if method == "mapViewPutDuringForEach" {
+            assert!(
+                unknown.iter().any(|(call, _)| call
+                    == "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;"),
+                "{method}: rendering the uncertain map must count: {unknown:?}"
+            );
+        }
     }
 }

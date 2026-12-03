@@ -1,0 +1,250 @@
+//! Invalidate collections an opaque callee can reach (#603). This walk only
+//! reads stored state: it never invokes Java, recursively or otherwise.
+
+use super::*;
+
+// A static field-like sentinel survives resident-heap collection. It uses the
+// same uncertainty flag and read gates as individually tainted collections.
+pub(crate) const ALL_UNCERTAIN: &str = "<counted-reachability-bound>";
+const MAX_EDGES: usize = 4096;
+
+#[derive(Default)]
+struct Walk {
+    pending: Vec<Value>,
+    seen: BTreeSet<String>,
+    edges: usize,
+    exhausted: bool,
+}
+
+impl Walk {
+    fn push(&mut self, value: &Value) -> bool {
+        if self.edges == MAX_EDGES {
+            self.exhausted = true;
+            return true;
+        }
+        self.edges += 1;
+        self.pending.push(value.clone());
+        false
+    }
+
+    fn extend<'a>(&mut self, values: impl IntoIterator<Item = &'a Value>) {
+        for value in values {
+            if self.push(value) {
+                break;
+            }
+        }
+    }
+}
+
+impl<H: Host> Runtime<'_, H> {
+    /// An inherited host member is counted under its resolved superclass,
+    /// while earlier model stages use the symbolic owner at the call site.
+    /// Track both without mistaking a different, nested callee for this one.
+    #[inline(never)]
+    pub(crate) fn counted_boundary_calls(
+        &self,
+        r: &MethodRef,
+        op: u8,
+        receiver: Option<&Value>,
+    ) -> usize {
+        if self.host.counted_unknown_calls() == 0 {
+            return 0;
+        }
+        let direct = self.host.counted_unknown_method_calls(r);
+        let Some((owner, false)) = self.dispatch_owner(r, op, receiver) else {
+            return direct;
+        };
+        if owner == r.owner {
+            return direct;
+        }
+        direct.saturating_add(self.host.counted_unknown_method_calls(&MethodRef {
+            owner,
+            name: r.name.clone(),
+            descriptor: r.descriptor.clone(),
+        }))
+    }
+
+    #[inline(never)]
+    pub(crate) fn taint_counted_reachable(
+        &mut self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) {
+        // The collection read-only exemption is only proven for a known
+        // host receiver and keys whose hash/equals cannot run user code.
+        // A jar's opaque iterator(), or a Guava get with a jar key, can mutate
+        // collections held in fields just like any other opaque method.
+        let known_read_only = !guava_multimap::counted_call_may_mutate(r)
+            && args.iter().all(|arg| match arg {
+                Value::Int(_)
+                | Value::Long(_)
+                | Value::Float(_)
+                | Value::Boxed(_)
+                | Value::Ref(None) => true,
+                Value::Ref(Some(text)) => value_class::is_plain_string(text),
+                _ => false,
+            })
+            && receiver.is_some_and(|value| {
+                !jar_object::object_class(value).is_some_and(|class| {
+                    self.class(class).is_some() && !self.host.models_class(class)
+                }) && (self.host_collection_class(value).is_some()
+                    || guava_multimap::source_for_value(self, value).is_some())
+            });
+        // These operations cannot invoke user code or change their operands.
+        // Every other opaque call is treated as a possible mutation.
+        if known_read_only
+            || matches!(
+                (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),
+                (
+                    "java/lang/System",
+                    "identityHashCode",
+                    "(Ljava/lang/Object;)I"
+                ) | ("java/lang/Object", "getClass", "()Ljava/lang/Class;")
+            )
+        {
+            return;
+        }
+        let mut walk = Walk::default();
+        walk.extend(receiver);
+        walk.extend(args);
+        while !walk.exhausted {
+            let Some(value) = walk.pending.pop() else {
+                return;
+            };
+            let marker = match &value {
+                Value::Host(handle) => handle.key(),
+                Value::Ref(Some(text)) if !value_class::is_plain_string(text) => text,
+                _ => continue,
+            };
+            let visit_key = match &value {
+                Value::Host(handle) => format!(
+                    "{:?}:{marker}:{:p}:{:p}",
+                    handle.kind(),
+                    handle.row().map_or(std::ptr::null(), std::ptr::from_ref),
+                    handle.held().as_ptr()
+                ),
+                _ => marker.to_owned(),
+            };
+            if !walk.seen.insert(visit_key) {
+                continue;
+            }
+
+            // Rows retain exact captures even when a callback's printable key
+            // has been shortened. Held values cover entries, optionals and pairs.
+            if let Value::Host(handle) = &value {
+                if let Some(row) = handle.row() {
+                    walk.extend(row.values());
+                } else if handle.kind() == HostKind::Callback {
+                    // A legacy or unresolved callback may only have a bounded
+                    // encoded key. An unreadable capture list is not empty.
+                    if let Some(Ok(callback)) = callback_marker::read_lambda(&value) {
+                        walk.extend(&callback.captures);
+                    } else {
+                        walk.exhausted = true;
+                    }
+                }
+                walk.extend(handle.held());
+                // A method reference can capture an iterator (e.g. it::remove)
+                // whose backing collection is just as reachable as a direct capture.
+                let origin = match handle.kind() {
+                    HostKind::Iterator => self.host.host_iterator_origin(handle.key()),
+                    HostKind::ListIterator => self.host.list_iterator_source(handle.key()),
+                    HostKind::Enumeration => self.host.enumeration_source(handle.key()),
+                    HostKind::Spliterator => self.pipelines.splits.source_of(handle.key()),
+                    _ => None,
+                };
+                walk.extend(origin.as_ref());
+            }
+            if self.is_live_stream(marker) {
+                let root = self.pipelines.root_stream(marker);
+                for origin in self.pipelines.source_origins(root).into_iter().flatten() {
+                    walk.push(&origin);
+                }
+            }
+            if let Some(key) = host_array::array_key(&value) {
+                if let Some(data) = self.arrays.get(key) {
+                    walk.extend(data.references());
+                } else if host_array::class_of_key(key).starts_with("[L")
+                    || host_array::class_of_key(key).starts_with("[[")
+                {
+                    // An opaque reference array has no known element snapshot.
+                    walk.exhausted = true;
+                }
+                continue;
+            }
+            if (self.host_collection_kind(&value).is_some() || self.host.holds_collection(&value))
+                && !self.host.collection_contents_fixed(marker)
+            {
+                self.mark_collection_uncertain(&value);
+                self.host.mark_host_collection_uncertain(marker);
+            }
+            if guava_multimap::source_for_value(self, &value).is_some() {
+                guava_multimap::taint_operands(self, Some(&value), &[]);
+            }
+            // Follow backing handles instead of materializing a view. In
+            // particular, a view over nCopies(Integer.MAX_VALUE, child) must
+            // visit the one stored child, never allocate that many values.
+            let synchronized = self.host.synchronized_wrapped(&value);
+            let set_from_map = self.host.set_from_map_source(&value);
+            let sources = [
+                self.host.unmodifiable_view_source(marker),
+                self.host.view_copy_source(marker),
+                self.host.reversed_view_source(marker),
+                self.host
+                    .sub_list_link(marker)
+                    .map(|link| link.parent().to_owned()),
+                self.host.map_entry_source(&value),
+            ];
+            let has_backing = synchronized.is_some()
+                || set_from_map.is_some()
+                || sources.iter().any(Option::is_some);
+            walk.extend(synchronized.as_ref());
+            walk.extend(set_from_map.as_ref());
+            for source in sources.into_iter().flatten() {
+                walk.push(&jar_object::stored_value(&source));
+            }
+            // Map rows contain both keys and values. Stop pushing at the bound,
+            // including for a wide array/collection, not merely deep graphs.
+            if !has_backing {
+                if let Some((count, repeated)) = self.host.repeated_collection(&value) {
+                    if count != 0 {
+                        walk.push(&repeated);
+                    }
+                } else {
+                    self.host
+                        .collection_any(&value, &mut |child| walk.push(child));
+                }
+            }
+            walk.extend(self.host.collection_comparator(marker).as_ref());
+            if let Some((key, val)) = self.host.map_entry_parts(&value) {
+                walk.push(&key);
+                walk.push(&val);
+            }
+            walk.extend(self.host.unwrapped_view_entry(&value).as_ref());
+            if let Some((first, second)) = self.dfu_pair_subclass_state(&value) {
+                walk.push(&first);
+                walk.push(&second);
+            }
+
+            // Instance fields, including inherited fields, are stored under the
+            // allocation key. The same prefix covers model backing fields (e.g.
+            // Guava multimap sources), without guessing their Java class layout.
+            let prefix = format!("{marker}|");
+            for (_, child) in self
+                .fields
+                .range(prefix.clone()..)
+                .take_while(|(key, _)| key.starts_with(&prefix))
+            {
+                if walk.push(child) {
+                    break;
+                }
+            }
+        }
+        // A truncated walk proves nothing about unvisited objects. Saturate
+        // the existing taint state rather than leaving their snapshots exact.
+        self.heap_flags |= heap::HEAP_FLAG_UNCERTAIN_COLLECTION;
+        self.fields.insert(ALL_UNCERTAIN.into(), Value::Int(1));
+        self.host.mark_all_host_collections_uncertain();
+    }
+}
