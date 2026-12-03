@@ -23,12 +23,29 @@ fn malformed_utf8_is_counted() {
     // Java answers `|bad:false:NoSuchElementException:No line found`; Decaf leaves the
     // strict decoder's malformed-input stop unknown, so the text is not Java's and only
     // the count is pinned: both reads after the malformed input are counted.
-    let _ = f.text_on(&mut host, "malformed");
-    assert_eq!(
-        host.unknown_host_calls(),
-        vec![
-            ("java/util/Scanner#hasNextLine()Z".into(), 1),
-            ("java/util/Scanner#nextLine()Ljava/lang/String;".into(), 1),
-        ]
+    let result = f.jar.invoke_method(
+        "demo/Probe",
+        "malformed",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
     );
+    assert!(
+        matches!(result, Ok(horizon_native_java::Value::Host(ref handle)) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+            || matches!(
+                result,
+                Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+            ),
+        "{result:?}"
+    );
+    for call in [
+        "java/util/Scanner#hasNextLine()Z",
+        "java/util/Scanner#nextLine()Ljava/lang/String;",
+    ] {
+        assert!(
+            host.unknown_host_calls().contains(&(call.into(), 1)),
+            "{:?}",
+            host.unknown_host_calls()
+        );
+    }
 }

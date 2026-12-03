@@ -411,8 +411,13 @@ fn run(method: &str) -> (Option<String>, Vec<(String, usize)>) {
 /// text holds a marker, no substring casts to `Stream`).
 #[test]
 fn a_streams_text_is_counted_and_never_its_marker() {
-    let (text, _) = run("streamTextForgery");
-    assert_eq!(text.as_deref(), Some(" => 0,0|0,0|[1, 2][3]"));
+    let (text, calls) = run("streamTextForgery");
+    assert!(
+        text.as_deref()
+            .is_some_and(|text| text.starts_with("Err(UnknownValueUsed")),
+        "{text:?}"
+    );
+    assert!(!calls.is_empty());
     let fixture =
         javac_fixture::Fixture::build("stream-review-paths", &[("demo/Probe.java", PROBE)]);
     for builder in [false, true] {
@@ -449,7 +454,11 @@ fn a_streams_text_is_counted_and_never_its_marker() {
 #[test]
 fn a_stream_as_string_operand_is_counted_or_exact() {
     let (text, unknown) = run("streamTextOperands");
-    assert_eq!(text.as_deref(), Some(" => false,false,false,[1, 2]"));
+    assert!(
+        text.as_deref()
+            .is_some_and(|text| text.starts_with("Err(UnknownValueUsed")),
+        "{text:?}"
+    );
     assert!(
         unknown.iter().any(|(call, _)| call.contains("toString")),
         "stream Object conversion was answered without a count: {unknown:?}"

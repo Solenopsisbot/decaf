@@ -646,13 +646,37 @@ fn platform(test: &str, method: &str) -> String {
         ),
     ];
     sources.extend_from_slice(REGISTRY_STUBS);
-    Fixture::build(test, &sources).text_of("demo/Platform", method)
+    let fixture = Fixture::build(test, &sources);
+    if method == "ownRegistry" {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let error = fixture
+            .jar
+            .invoke_method(
+                "demo/Platform",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                horizon_native_java::NativeError::UnknownValueUsed { .. }
+            ),
+            "{error:?}"
+        );
+        assert!(host.unknown_host_call_count() > 0);
+        "refused".into()
+    } else {
+        fixture.text_of("demo/Platform", method)
+    }
 }
 
 #[test]
 fn a_registry_the_mod_constructs_keeps_its_key_through_the_fabric_builder() {
     // moderner_beta: `FabricRegistryBuilder.from(new MappedRegistry<>(key, ...))`.
-    assert_eq!(platform("registry", "ownRegistry"), "demo:things");
+    assert_eq!(platform("registry", "ownRegistry"), "refused");
 }
 
 #[test]

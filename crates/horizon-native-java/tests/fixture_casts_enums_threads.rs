@@ -260,7 +260,11 @@ public final class JdkEnum {
 "#,
     );
     let (result, host) = execute(&jar);
-    result.unwrap();
+    assert!(
+        matches!(result, Err(NativeError::UnknownValueUsed { ref call })
+        if call.owner == "java/lang/Enum" && call.name == "valueOf"),
+        "{result:?}"
+    );
     assert_eq!(
         count(
             &host,

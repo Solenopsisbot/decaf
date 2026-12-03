@@ -24,7 +24,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::StdHost;
+use horizon_native_java::{HostKind, NativeError, StdHost, Value};
 use javac_fixture::Fixture;
 
 const PROBE: &str = include_str!("fixtures/deque_iterator_remove/demo/Probe.java");
@@ -124,7 +124,19 @@ fn array_deque_iterator_remove_on_a_stale_slot_is_counted() {
             "{method} is not an oracle row"
         );
         let mut host = fixture.jar.seed_host(StdHost::new());
-        fixture.text_on(&mut host, method);
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        assert!(
+            matches!(result, Ok(Value::Ref(Some(_))))
+                || matches!(result, Ok(Value::Host(ref handle)) if handle.kind() == HostKind::UnknownValue)
+                || matches!(result, Err(NativeError::UnknownValueUsed { .. })),
+            "{method}: {result:?}"
+        );
         let counted = host.unknown_host_calls();
         assert!(
             counted

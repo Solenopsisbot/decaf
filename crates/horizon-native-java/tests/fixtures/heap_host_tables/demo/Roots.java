@@ -23,9 +23,13 @@ public final class Roots {
         return "ok";
     }
 
+    public static String checkLicense() {
+        return Boolean.toString(license == mod().getMetadata().getLicense());
+    }
+
     public static String check() {
         List<Path> now = mod().getRootPaths();
         return (now == held) + "|" + held.get(0) + "|" + before.equals(now.get(0).toString()) + "|"
-            + held.size() + "|" + (license == mod().getMetadata().getLicense());
+            + held.size();
     }
 }

@@ -64,6 +64,7 @@ pub(crate) fn modelled_checked<H: Host>(
     host: &mut H,
     value: &Value,
 ) -> Result<Option<String>, crate::runtime::NativeError> {
+    crate::runtime::refuse_unknown_value(value)?;
     // A jar's `new UUID(msb, lsb)` prints its halves (`host_jdk_value.rs`); one whose
     // constructor the host did not see prints nothing modelled (counted by the caller).
     if crate::runtime::host_jdk_value::is_uuid_object(value) {
@@ -84,6 +85,11 @@ pub(crate) fn modelled_checked<H: Host>(
         };
         return match host.invoke_instance(&to_string, value, &[]) {
             Ok(Value::Ref(Some(text))) => Ok(Some(text)),
+            Ok(value) if crate::runtime::is_unknown_value(&value) => {
+                crate::runtime::refuse_unknown_value(&value)?;
+                Ok(None)
+            }
+            Err(error @ crate::runtime::NativeError::UnknownValueUsed { .. }) => Err(error),
             Err(error) if crate::runtime::host_recursion::is_stack_overflow(&error) => Err(error),
             _ => Ok(None),
         };
@@ -113,6 +119,11 @@ fn modelled_marker_checked<H: Host>(
     };
     match host.invoke_instance(&to_string, value, &[]) {
         Ok(Value::Ref(Some(text))) if text != *marker => Ok(Some(text)),
+        Ok(value) if crate::runtime::is_unknown_value(&value) => {
+            crate::runtime::refuse_unknown_value(&value)?;
+            Ok(None)
+        }
+        Err(error @ crate::runtime::NativeError::UnknownValueUsed { .. }) => Err(error),
         Err(error) if crate::runtime::host_recursion::is_stack_overflow(&error) => Err(error),
         _ => Ok(None),
     }

@@ -20,7 +20,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::{StdHost, Value};
+use horizon_native_java::{NativeError, StdHost, Value};
 
 const PROBE: &str = include_str!("fixtures/callbacks_review/demo/Probe.java");
 const CB: &str = include_str!("fixtures/callbacks_review/lib/Cb.java");
@@ -74,9 +74,9 @@ const COUNTED: &[(&str, &[&str])] = &[
 
 /// The cases whose answer is not Java's, each counted (above), and why.
 const DEPARTURES: &[(&str, &str)] = &[
-    // A lambda's `getClass()` names its hidden class: counted, and the `null`
-    // it answers fails `isAssignableFrom` (P15b models the class).
-    ("getClassAssignable", "NullPointerException"),
+    // A lambda's counted hidden class cannot be inspected by assignability.
+    // Refuse before returning a neutral boolean or counting a second call.
+    ("getClassAssignable", "refused"),
     // `lib.Cb2` is not in the jar, so whether it extends `Runnable` is
     // unknown: counted.
     ("unkSuperRunnable", "false,false"),
@@ -111,6 +111,14 @@ fn every_review_case_answers_as_java_or_counts() {
             &mut host,
         ) {
             Ok(Value::Ref(Some(text))) => text,
+            Err(NativeError::UnknownValueUsed { call })
+                if method == "getClassAssignable"
+                    && call.owner == "java/lang/Object"
+                    && call.name == "getClass"
+                    && call.descriptor == "()Ljava/lang/Class;" =>
+            {
+                "refused".into()
+            }
             other => format!("{other:?}"),
         };
         let expected = DEPARTURES
@@ -133,4 +141,36 @@ fn every_review_case_answers_as_java_or_counts() {
     for (method, _) in DEPARTURES {
         assert!(!lookup(COUNTED, method).is_empty(), "{method}");
     }
+}
+
+#[test]
+fn unmodelled_jdk_class_assignability_is_independently_counted() {
+    let fixture = javac_fixture::Fixture::build(
+        "callbacks-unmodelled-assignability",
+        &[
+            ("demo/Probe.java", PROBE),
+            ("lib/Cb.java", CB),
+            ("lib/Cb2.java", CB2),
+        ],
+    );
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        "unmodelledAssignable",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![(
+            "java/lang/Class#isAssignableFrom(Ljava/lang/Class;)Z".into(),
+            1
+        )]
+    );
+    assert_eq!(
+        include_str!("fixtures/callbacks_review/java25-assignability.txt").trim_end(),
+        "unmodelledAssignable=true"
+    );
 }

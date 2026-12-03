@@ -2194,6 +2194,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.counted_unknown_calls()
     }
 
+    fn counted_reference_call_since(&self, before: usize) -> Option<MethodRef> {
+        self.inner.counted_reference_call_since(before)
+    }
+
     fn supports_recipe_sync(&self) -> bool {
         self.inner.supports_recipe_sync()
     }
@@ -2321,6 +2325,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
                     .get(mixin)
                     .is_some_and(|interfaces| interfaces.iter().any(|i| i == wanted))
         })
+    }
+
+    fn replace_unknown_value_markers(&mut self, enabled: bool) -> Option<bool> {
+        self.inner.replace_unknown_value_markers(enabled)
     }
 }
 
@@ -2472,6 +2480,7 @@ impl NativeJar {
             };
             let linked = wrapped.linked_class_table().cloned().unwrap_or_default();
             let mut callback_infos = CallbackInfos::new();
+            let unknown_value_markers = wrapped.replace_unknown_value_markers(true);
             let mut runtime = Runtime {
                 classes: &self.classes,
                 mixin_index: crate::interface_mixins::RuntimeMixinState::from_jar_side_host(
@@ -2531,6 +2540,7 @@ impl NativeJar {
                 check_shape_probes: false,
                 heap_flags: 0,
                 budget,
+                unknown_value_markers,
             };
             // `game_hook_callback_values` answers whether the callback is an
             // instance method: only those receive the game object as `this`.

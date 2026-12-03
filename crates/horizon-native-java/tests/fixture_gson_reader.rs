@@ -9,19 +9,18 @@ const RESOURCE: &[u8] = include_bytes!("fixtures/gson_reader/resource-config.jso
 const SIG: &str =
     "com/google/gson/Gson#fromJson(Ljava/io/Reader;Ljava/lang/Class;)Ljava/lang/Object;";
 fn call(f: &javac_fixture::Fixture, method: &str, host: &mut StdHost) -> String {
-    match f
-        .jar
-        .invoke_method_with_args(
-            "demo/Probe",
-            method,
-            "()Ljava/lang/String;",
-            None,
-            &[],
-            host,
-        )
-        .unwrap()
-    {
-        Value::Ref(Some(s)) => s,
+    match f.jar.invoke_method_with_args(
+        "demo/Probe",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        host,
+    ) {
+        Ok(Value::Ref(Some(s))) => s,
+        Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) if method == "trailing" => {
+            "refused".into()
+        }
         x => format!("{x:?}"),
     }
 }

@@ -710,6 +710,8 @@ pub enum HostKind {
     InteractionResult,
     /// Vanilla 26.3 `InteractionResult$ItemContext` record (`block_use.rs`).
     InteractionItemContext,
+    /// Opaque reference returned by a counted host call. Key encodes its MethodRef.
+    UnknownValue,
 }
 
 /// How a kind's Java class follows from its key.
@@ -3159,6 +3161,13 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Fixed(crate::block_use::INTERACTION_RESULT_ITEM_CONTEXT),
         canonical: always_canonical,
         methods: &crate::block_use::INTERACTION_ITEM_CONTEXT_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::UnknownValue,
+        tag: "unknown",
+        class: ClassRule::Unknown { declared: |_| &[] },
+        canonical: never_canonical,
+        methods: &crate::UNKNOWN_VALUE_METHODS,
     },
 ];
 

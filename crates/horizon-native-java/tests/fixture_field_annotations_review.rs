@@ -101,6 +101,9 @@ public final class Probe {
         + Child.class.isAnnotationPresent(I.class);
   }
 
+  public static String unheldMethodAnnotation() throws Exception {
+    return Boolean.toString(String.class.getDeclaredMethod("length").getAnnotation(A.class) == null);
+  }
   public static String unheld() throws Exception {
     Class<?> type = String.class;
     Method method = String.class.getDeclaredMethod("length");
@@ -124,7 +127,23 @@ public final class Probe {
 fn annotation_object_with_shared_default_buckets_is_counted() {
     let fixture = Fixture::build("field-annotations-review", &[("demo/Probe.java", PROBE)]);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let _ = fixture.text_on(&mut host, "objects");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "objects",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            horizon_native_java::NativeError::UnknownValueUsed { .. }
+        ),
+        "{error:?}"
+    );
     assert!(host.unknown_host_call_count() > 0);
 }
 
@@ -135,7 +154,23 @@ fn special_float_annotation_values_are_counted_with_shared_default_buckets() {
     // Java 25.0.5.1: `@demo.A(b=(byte)0x01, c='q', d=1.0/0.0, f=0.0f/0.0f, i=3, en=A,
     // cls=java.lang.String.class, l=4L, sa={}, n=@demo.N(x=7), s="def", na={}, sh=2,
     // ia={}, z=false, ea={}, ca={})`; the same shared buckets as above.
-    let _ = fixture.text_on(&mut host, "specials");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "specials",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            horizon_native_java::NativeError::UnknownValueUsed { .. }
+        ),
+        "{error:?}"
+    );
     assert!(host.unknown_host_call_count() > 0);
 }
 
@@ -199,7 +234,23 @@ fn inherited_class_annotations_match_java_25() {
 fn unheld_class_and_method_queries_are_counted() {
     let fixture = Fixture::build("field-annotations-unheld", &[("demo/Probe.java", PROBE)]);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    assert_eq!(fixture.text_on(&mut host, "unheld"), "true:true");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "unheld",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            horizon_native_java::NativeError::UnknownValueUsed { .. }
+        ),
+        "{error:?}"
+    );
     let unknown = host.unknown_host_calls();
     assert!(
         unknown
@@ -207,10 +258,25 @@ fn unheld_class_and_method_queries_are_counted() {
             .any(|(call, _)| call.contains("java/lang/Class#getAnnotation")),
         "{unknown:?}"
     );
-    assert!(
-        unknown
-            .iter()
-            .any(|(call, _)| call.contains("java/lang/reflect/Method#getAnnotation")),
-        "{unknown:?}"
+}
+
+#[test]
+fn unheld_method_annotation_is_independently_counted() {
+    let fixture = Fixture::build("method-annotation-counted", &[("demo/Probe.java", PROBE)]);
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        "unheldMethodAnnotation",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
     );
+    assert!(
+        matches!(
+            result,
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(host.unknown_host_calls(), vec![("java/lang/reflect/Method#getAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;".into(), 1)]);
 }

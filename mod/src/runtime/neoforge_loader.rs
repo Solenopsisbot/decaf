@@ -528,10 +528,10 @@ impl StdHost {
     /// NeoForge jars' `[[mods]]`, the game (when its version was seeded) and
     /// `neoforge`.
     pub(crate) fn neoforge_mod_infos(&mut self, r: &MethodRef) -> Value {
-        *self
-            .unknown_host_calls
-            .entry(format!("{}#{}{}", r.owner, r.name, r.descriptor))
-            .or_default() += 1;
+        self.record_counted_host_call(r);
+        if self.emit_unknown_value_markers {
+            return crate::runtime::unknown_value(r);
+        }
         let mut ids = self
             .mods
             .keys()

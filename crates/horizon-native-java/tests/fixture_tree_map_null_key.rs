@@ -15,19 +15,21 @@ const PROBE: &str = include_str!("fixtures/tree_map_null_key/demo/Probe.java");
 
 fn call(fixture: &Fixture, method: &str) -> (String, Vec<(String, usize)>) {
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let answer = fixture
-        .jar
-        .invoke_method_with_args(
-            "demo/Probe",
-            method,
-            "()Ljava/lang/String;",
-            None,
-            &[],
-            &mut host,
-        )
-        .unwrap_or_else(|error| panic!("{method} failed: {error}"));
-    let Value::Ref(Some(text)) = answer else {
-        panic!("{method} did not return a string: {answer:?}");
+    let answer = fixture.jar.invoke_method_with_args(
+        "demo/Probe",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    );
+    let text = match answer {
+        Ok(Value::Ref(Some(text))) => text,
+        Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => "refused".into(),
+        Ok(Value::Host(handle)) if handle.kind() == horizon_native_java::HostKind::UnknownValue => {
+            "opaque".into()
+        }
+        other => panic!("{method}: {other:?}"),
     };
     (text, host.unknown_host_calls())
 }

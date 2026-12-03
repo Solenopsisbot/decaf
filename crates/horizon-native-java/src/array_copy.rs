@@ -173,6 +173,9 @@ impl<H: Host> Runtime<'_, H> {
         let mut misfit = None;
         if checked {
             for (index, value) in slice.iter().enumerate() {
+                // A counted element cannot decide the destination type check.
+                // Do not return a counted no-op with an exact stale destination.
+                refuse_unknown_value(value)?;
                 match self.store_fits(&dst_component, value) {
                     Some(true) => {}
                     Some(false) => {

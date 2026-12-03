@@ -35,10 +35,20 @@ fn lambdas_and_forged_callback_text_answer_as_java() {
 
     // Java: `ClassCastException,false`, its message naming the lambda's
     // hidden class; the cast and the text are counted.
-    assert_eq!(
-        fixture.text_on(&mut host, "counted"),
-        "ClassCastException,false"
-    );
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "counted",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
     let counted: Vec<String> = host
         .unknown_host_calls()
         .into_iter()

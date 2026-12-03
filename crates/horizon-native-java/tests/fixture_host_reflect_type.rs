@@ -38,7 +38,43 @@ fn run(method: &str) -> (String, Vec<(String, usize)>) {
         &[("demo/Types.java", TYPES), ("demo/Probe.java", PROBE)],
     );
     let mut host = fixture.jar.seed_host(horizon_native_java::StdHost::new());
-    let text = fixture.text_on(&mut host, method);
+    let text = if method == "identity" {
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+            ),
+            "{result:?}"
+        );
+        "refused".to_owned()
+    } else if method == "forged" {
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        match result {
+            Ok(horizon_native_java::Value::Ref(Some(text))) => text,
+            Ok(horizon_native_java::Value::Host(handle))
+                if handle.kind() == horizon_native_java::HostKind::UnknownValue =>
+            {
+                "opaque".into()
+            }
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => "refused".into(),
+            other => panic!("{other:?}"),
+        }
+    } else {
+        fixture.text_on(&mut host, method)
+    };
     (text, host.unknown_host_calls())
 }
 

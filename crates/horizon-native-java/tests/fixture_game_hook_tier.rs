@@ -1068,11 +1068,11 @@ public abstract class DieMixin {
         Object src = source;
         DamageSource cast = (DamageSource) src;
         HookSink.mark("die/" + (server instanceof DedicatedServer) + "/" + (src instanceof DamageSource));
-        HookSink.mark("str/" + this);
         // Garbage enough for the heap to collect before the next firing.
         int sum = 0;
         for (int k = 0; k < 4000; k++) { int[] g = new int[] {k}; sum += g[0]; }
         HookSink.mark("garbage/" + sum);
+        HookSink.mark("str/" + this);
     }
 }
 "#;
@@ -1185,7 +1185,6 @@ fn hook_tier_casts_hash_tables_and_text_answer_as_java_or_count() {
             host,
             &budget,
         )
-        .unwrap();
     };
     let counted = |host: &StdHost, call: &str| {
         host.unknown_host_calls()
@@ -1204,7 +1203,8 @@ fn hook_tier_casts_hash_tables_and_text_answer_as_java_or_count() {
         "living_jump",
         GameObject::entity(3, "minecraft:zombie", true).with_health(20.0),
         vec![],
-    );
+    )
+    .unwrap();
     assert_eq!(marks(&host), ["health/20.0/true/false"]);
     assert_eq!(counted(&host, player_instanceof), 1);
     // An item entity is an `ItemEntity`.
@@ -1213,12 +1213,13 @@ fn hook_tier_casts_hash_tables_and_text_answer_as_java_or_count() {
         "item_picked_up",
         GameObject::item_entity(50, "minecraft:diamond", 3),
         vec![alice_life(0)],
-    );
+    )
+    .unwrap();
     assert_eq!(marks(&host)[1..], ["pickup/3/7"]);
     // B2: a respawn is a new object `equals` (by id) to the old life, so
     // every hash table keeps one entry and only `IdentityHashMap` two.
-    fire(&mut host, "player_tick", alice_life(0), vec![]);
-    fire(&mut host, "player_tick", alice_life(1), vec![]);
+    fire(&mut host, "player_tick", alice_life(0), vec![]).unwrap();
+    fire(&mut host, "player_tick", alice_life(1), vec![]).unwrap();
     assert_eq!(
         marks(&host)[2..],
         [
@@ -1238,7 +1239,7 @@ fn hook_tier_casts_hash_tables_and_text_answer_as_java_or_count() {
     let dying = GameObject::player(0xd1e, "Carol")
         .with_incarnation(1, 0)
         .with_entity_id(106);
-    fire(
+    let error = fire(
         &mut host,
         "player_died",
         dying,
@@ -1246,16 +1247,21 @@ fn hook_tier_casts_hash_tables_and_text_answer_as_java_or_count() {
             "net/minecraft/world/damagesource/DamageSource",
             "lava",
         )],
-    );
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
     assert_eq!(marks(&host)[5], "die/true/true");
-    assert_eq!(marks(&host)[7], "garbage/7998000");
+    assert_eq!(marks(&host)[6], "garbage/7998000");
     assert_eq!(counted(&host, to_string), 1);
 
     // The Mixin's array on the living player survives that collection
     // (#226; the review's `tick alice L1 after garbage`).
-    fire(&mut host, "player_tick", alice_life(1), vec![]);
+    fire(&mut host, "player_tick", alice_life(1), vec![]).unwrap();
     assert_eq!(
-        marks(&host)[8..],
+        marks(&host)[7..],
         ["coll/true/true/1/1/1/2/true", "kept/1/1/3/2/2/2"]
     );
 }

@@ -228,14 +228,17 @@ fn regex_calls_answer_like_the_jdk() {
 #[test]
 fn a_pattern_outside_the_subset_is_counted() {
     let (root, jar) = fixture();
-    let (_, unknown) = call(&jar, "unsupported");
+    let (value, unknown) = call(&jar, "unsupported");
+    assert!(
+        matches!(value, Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    );
     assert_eq!(
         unknown,
         [(
             "java/lang/String#replaceAll(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
                 .to_owned(),
             1
-        )]
+        ), ("java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(), 1)]
     );
     let _ = fs::remove_dir_all(root);
 }

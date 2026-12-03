@@ -3425,6 +3425,9 @@ mod tests {
             "unknown_host_calls",
             "nondeterministic",
             "strict_unknown_host_calls",
+            "emit_unknown_value_markers",
+            "last_unknown_reference_call",
+            "has_unknown_values",
             "next_lazy_optional",
             "next_fabric_event",
             "next_iterator",
@@ -3824,7 +3827,7 @@ mod tests {
             .insert(field("demo/Holder#1", "saved"), probe.clone());
         heap.arrays.insert(
             "[Ljava/lang/Object;#2".into(),
-            crate::runtime::array_data::ArrayData::Ref(vec![probe.clone()]),
+            crate::runtime::array_data::ArrayData::from(vec![probe.clone()]),
         );
         host.mutable_collections
             .insert("java/util/ArrayList#neutral3".into(), vec![probe]);

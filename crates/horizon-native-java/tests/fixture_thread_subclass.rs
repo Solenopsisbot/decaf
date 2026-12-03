@@ -71,7 +71,23 @@ fn start_is_counted_and_the_thread_parked_by_name() {
 fn an_unnamed_threads_name_and_an_inherited_priority_are_counted() {
     let fixture = fixture();
     let mut host = fixture.jar.seed_host(StdHost::new());
-    fixture.text_on(&mut host, "unknowns");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "unknowns",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            horizon_native_java::NativeError::UnknownValueUsed { .. }
+        ),
+        "{error:?}"
+    );
     let calls: Vec<String> = counted(&host).into_iter().map(|(call, _)| call).collect();
     assert_eq!(
         calls,

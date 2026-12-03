@@ -458,6 +458,8 @@ public class Probe {
             + "," + new JsonPrimitive(Short.valueOf((short) -3)) + "," + new JsonPrimitive(Long.valueOf(Long.MIN_VALUE));
     }
 
+    public static String floatExact() { return new JsonPrimitive(Float.valueOf(0.1f)).toString(); }
+
     /** What the model counts instead of answering. */
     public static String counted() {
         String ambiguous = new JsonPrimitive(Float.valueOf(0.1f)).toString();
@@ -709,16 +711,16 @@ fn gson_reads_text_into_tree_classes() {
 fn what_the_model_cannot_answer_is_counted() {
     let fixture = Fixture::build("counted");
     let mut host = StdHost::new();
-    let answer = fixture.call("counted", &mut host).unwrap();
+    let answer = fixture.call("counted", &mut host).unwrap_err();
+    assert!(matches!(
+        answer,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
     let counted = host
         .unknown_host_calls()
         .iter()
         .map(|(call, _)| call.clone())
         .collect::<Vec<_>>();
-    assert!(
-        matches!(&answer, Value::Ref(Some(text)) if text.starts_with("0.1|")),
-        "a Float's JSON text is its own: {answer:?}"
-    );
     for call in [
         "com/google/gson/JsonNull#hashCode()I",
         "com/google/gson/JsonParser#parseString(Ljava/lang/String;)Lcom/google/gson/JsonElement;",
@@ -728,4 +730,13 @@ fn what_the_model_cannot_answer_is_counted() {
             "{call} was not counted: {counted:?}"
         );
     }
+}
+
+#[test]
+fn boxed_float_point_one_remains_exact() {
+    let fixture = Fixture::build("floatExact");
+    assert_eq!(
+        fixture.exact("floatExact"),
+        include_str!("fixtures/gson_float/java25.txt").trim_end()
+    );
 }
