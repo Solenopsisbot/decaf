@@ -57,9 +57,14 @@ const COUNTED: &[(&str, &[&str])] = &[
             "java/util/Collections#max(Ljava/util/Collection;Ljava/util/Comparator;)Ljava/lang/Object;",
         ],
     ),
+    // The counted sort throws, and the list it changed stays uncertain: the
+    // `size` read after the handler runs counts too.
     (
         "cmpModifiesList",
-        &["java/util/List#sort(Ljava/util/Comparator;)V"],
+        &[
+            "java/util/List#size()I",
+            "java/util/List#sort(Ljava/util/Comparator;)V",
+        ],
     ),
 ];
 
@@ -70,6 +75,9 @@ const DEPARTURES: &[(&str, &str)] = &[
     // A comparator's `hashCode` is its identity hash: counted, so two
     // answer alike.
     ("cmpHashCodeText", "true,false,false"),
+    // The counted sort left the list uncertain, so the size read after it is
+    // the counted placeholder, not Java's `5`.
+    ("cmpModifiesList", "ConcurrentModificationException:null,0"),
 ];
 
 fn shown(out: Result<Value, horizon_native_java::NativeError>) -> String {
