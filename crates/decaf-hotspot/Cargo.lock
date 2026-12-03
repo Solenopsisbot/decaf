@@ -58,7 +58,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "decaf-hotspot-spike"
+name = "decaf-hotspot"
 version = "0.0.0"
 dependencies = [
  "horizon-native-java",

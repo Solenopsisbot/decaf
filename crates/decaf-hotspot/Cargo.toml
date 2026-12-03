@@ -1,10 +1,10 @@
 [package]
-name = "decaf-hotspot-spike"
+name = "decaf-hotspot"
 version = "0.0.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Spike: mod bytecode on embedded HotSpot, with game/loader classes as shims bound to Decaf's Rust host (docs/spikes/decaf-on-hotspot.md)"
+description = "Decaf-on-HotSpot: mod bytecode on an embedded HotSpot JVM with the real JDK; game/loader classes are shims bound to Decaf's Rust host (docs/hotspot/README.md)"
 
 # A spike, not part of the main workspace or the mod: its own workspace and lock file, so it
 # never changes the main Cargo.lock or CI.

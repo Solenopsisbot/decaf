@@ -1,8 +1,8 @@
 # Decaf interpreter baseline: verdict, registrations, wall time and peak RSS per jar (3 runs each).
-. crates/decaf-hotspot-spike/scripts/fetch_inputs.sh
+. crates/decaf-hotspot/scripts/fetch_inputs.sh
 env -u RUST_MIN_STACK cargo build --locked --profile fast -p horizon-native-java 2>&1 | tail -2
 P=target/fast/horizon-native-java
-M="python3 crates/decaf-hotspot-spike/tools/measure.py"
+M="python3 crates/decaf-hotspot/tools/measure.py"
 D=scratch/results/decaf; mkdir -p $D
 for i in 1 2 3; do
   $M $D/runes-$i.json -- $P --json scratch/jars/runes-fabric-1.3.2+26.3.jar main

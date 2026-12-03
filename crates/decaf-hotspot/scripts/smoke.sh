@@ -1,5 +1,5 @@
 # First light: each prototype jar once on HotSpot, plus Rust unit tests.
-. crates/decaf-hotspot-spike/scripts/build.sh
+. crates/decaf-hotspot/scripts/build.sh
 (cd $SPIKE && env -u RUST_MIN_STACK cargo test --release 2>&1 | grep -E 'test result|FAILED|panicked' | head)
 R=scratch/results/smoke; mkdir -p $R
 $BIN bare --cp $CP_FABRIC > $R/bare.json; cat $R/bare.json

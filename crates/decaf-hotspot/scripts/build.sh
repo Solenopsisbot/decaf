@@ -2,8 +2,8 @@
 # and the Rust harness (release). Sourced by the measurement payloads; sets $SPIKE, $BIN,
 # $CP_FABRIC, $CP_NEOFORGE.
 set -e
-. crates/decaf-hotspot-spike/scripts/fetch_inputs.sh
-SPIKE=crates/decaf-hotspot-spike
+. crates/decaf-hotspot/scripts/fetch_inputs.sh
+SPIKE=crates/decaf-hotspot
 OUT=scratch/build; rm -rf $OUT; mkdir -p $OUT/classes
 LIBS=$(ls scratch/libs/*.jar | tr '\n' ':')
 javac --release 25 -d $OUT/classes $SPIKE/java/decaf/rt/*.java
@@ -13,7 +13,7 @@ for side in fabric neoforge; do
 done
 du -sh $OUT/shims-*.jar
 (cd $SPIKE && env -u RUST_MIN_STACK cargo build --release 2>&1 | grep -E '^(warning|error)|Finished|-->' | head -60)
-BIN=$SPIKE/target/release/decaf-hotspot-spike
+BIN=$SPIKE/target/release/decaf-hotspot
 export LD_LIBRARY_PATH=$JAVA_HOME/lib/server
 CP_FABRIC=$OUT/classes:$OUT/shims-fabric.jar:$LIBS
 CP_NEOFORGE=$OUT/classes:$OUT/shims-neoforge.jar:$LIBS

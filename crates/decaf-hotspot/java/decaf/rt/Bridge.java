@@ -14,7 +14,7 @@ import java.util.IdentityHashMap;
 public final class Bridge {
     private Bridge() {}
 
-    // ---- natives (crates/decaf-hotspot-spike/src/bridge.rs) -------------------------------
+    // ---- natives (crates/decaf-hotspot/src/bridge.rs) -------------------------------
 
     /** A shim method or constructor: {@code member} indexes the facts file's M/F lines. */
     public static native Object call(int member, Object receiver, Object[] args);

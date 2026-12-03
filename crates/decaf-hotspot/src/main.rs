@@ -5,10 +5,10 @@
 //! See `docs/spikes/decaf-on-hotspot.md` for what was measured and what it means.
 //!
 //! ```text
-//! decaf-hotspot-spike bare
-//! decaf-hotspot-spike run --facts F --cp CP --kind main|neoforge [--bench-listener S]
+//! decaf-hotspot bare
+//! decaf-hotspot run --facts F --cp CP --kind main|neoforge [--bench-listener S]
 //!     [--crossings] [--tick-loop TICKS,CALLS,KIB,RETAIN,RING] JAR
-//! decaf-hotspot-spike copies --facts F --cp CP --n N JAR...
+//! decaf-hotspot copies --facts F --cp CP --n N JAR...
 //! ```
 //! JVM options come from `DECAF_JVM_OPTS` (space separated). Each command prints one JSON
 //! object on stdout.

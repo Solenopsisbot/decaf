@@ -1,0 +1,52 @@
+# Decaf-on-HotSpot
+
+Run mod bytecode on an embedded HotSpot JVM with the **real JDK 25**. Every Minecraft, Fabric and NeoForge class a mod
+references is a **generated shim** whose methods are natives bound to Decaf's Rust host (`horizon-native-java`'s
+`StdHost` and the interpreter's game models). Minecraft and NeoForge are never booted, and no Mojang code runs.
+
+The goal is giant Fabric and NeoForge modpacks on low-end hardware, so memory per mod, startup and tick cost decide
+every design choice.
+
+The honesty rule is the same as Decaf's: every answer a mod gets is exactly what the real game, loader or JDK gives,
+or the call is **COUNTED** as unknown. A silent wrong answer is the worst bug.
+
+## Where this starts (measured, see `docs/spikes/decaf-on-hotspot.md`)
+
+| | Decaf interpreter | Spike | Target |
+|---|---|---|---|
+| JVM floor | – | 43 ms, +35 MiB | same |
+| Per extra mod, 50→200 mods | 9.1 MiB (memory work running) | ~3 MiB (eager upper bound) | **< 2 MiB** |
+| Collective `onWorldTick`, warm | 110 µs | 9–10 µs | **< 1 µs** |
+| Answered host call, Java→Rust→Java | – | 6.1 µs (StdHost), 29.8 µs (interpreter models) | **< 200 ns** |
+| Parity with the interpreter (4 jars) | – | 2/4 | **all corpus jars** |
+
+The direct `StdHost` call costs 122–604 ns after `astra/host-call-fastpath`, which is merged into this branch.
+
+## Branching
+
+- `hotspot` is the integration branch. Every workstream branches from `origin/hotspot` as `hotspot/<slug>`, and the
+  coordinator merges finished work back into `hotspot`. `main` is merged into `hotspot` from time to time.
+- The crate `crates/decaf-hotspot/` stays outside the main workspace (its own `[workspace]` and `Cargo.lock`), so it
+  never affects main CI until it's ready.
+
+## Workstreams and file ownership
+
+Each workstream owns its files. Touch another workstream's files only through the smallest possible hook, and say so
+in your report.
+
+| Id | Workstream | Owns |
+|---|---|---|
+| H1 | VM lifecycle: create, attach and destroy; the jlink runtime; flag profiles; a working AOT/CDS cache for a JNI-created VM | `src/vm.rs`, `scripts/runtime/`, `docs/hotspot/vm.md` |
+| H2 | Bridge: id-based natives, handles and primitive marshalling with no strings on the hot path, under 200 ns per answered call | `src/bridge/`, `java/decaf/rt/Bridge.java`, `docs/hotspot/bridge.md` |
+| H3 | Shim generator: the full 26.3 Minecraft, Fabric API, Fabric Loader and NeoForge surface from real signatures; inherited fields and methods; enums; interfaces; unknown members counted | `tools/shimgen/`, `java/decaf/rt/ShimGen.java`, `facts/`, `docs/hotspot/shims.md` |
+| H4 | Shared host context: the interpreter's game models (and their state, such as `ModConfigSpec`) callable from HotSpot without building a context per call | `crates/horizon-native-java/src/hotspot_api.rs` (new), the smallest hooks elsewhere in that crate, `docs/hotspot/host-context.md` |
+| H5a | Fabric loading: every entrypoint kind, nested jars (JiJ), metadata, dependency resolution, mixin configs handed to H7 | `src/loader/fabric.rs`, `java/decaf/rt/fabric/`, `docs/hotspot/fabric.md` |
+| H5b | NeoForge loading: mod constructor injection, mod and game event buses, registry events, configs | `src/loader/neoforge.rs`, `java/decaf/rt/neoforge/`, `docs/hotspot/neoforge.md` |
+| H6 | Sandbox and honesty: JDK I/O, network, processes, `System.exit`, threads and executors, reflection into shims, `Unsafe`, all COUNTED or denied | `src/sandbox.rs`, `java/decaf/rt/sandbox/`, `docs/hotspot/sandbox.md` |
+| H8 | Parity harness: every corpus jar run on the interpreter and on HotSpot, comparing registrations, verdicts and counted calls | `tools/hotspot_parity.py`, `src/bin/parity.rs`, `docs/hotspot/parity.md` |
+
+Later waves: H7 Mixin on HotSpot (mod and shim targets, plus vanilla targets through Decaf's mixin→hook routing), H9
+memory and startup at 200 mods, H10 wiring into `mod/` behind a `hotspot` feature.
+
+`src/main.rs` and `java/decaf/rt/Driver.java` (the spike driver) are shared. H5a and H5b may split them into
+`src/loader/`; everyone else adds modules and the smallest call sites.
