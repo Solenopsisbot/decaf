@@ -41788,7 +41788,9 @@ impl<H: Host> Runtime<'_, H> {
         {
             return Ok(value);
         }
-        let Some(ref code) = target.code else {
+        // One slice for the whole frame: `Bytecode`'s own deref (the backing's
+        // inflate-once check plus the range) must not run per instruction.
+        let Some(code) = target.code.as_deref() else {
             // An `@Accessor`/`@Invoker` member also has no body of its own:
             // real Mixin generates the getter, setter or forwarding call. The
             // interpreter runs that contract here, before the functional
