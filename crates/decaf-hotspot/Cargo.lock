@@ -62,8 +62,10 @@ name = "decaf-hotspot"
 version = "0.0.0"
 dependencies = [
  "horizon-native-java",
+ "java-locator",
  "jni",
  "serde_json",
+ "thiserror",
  "zip",
 ]
 

@@ -16,9 +16,10 @@
 mod bridge;
 mod facts;
 
+use decaf_hotspot::vm::{Vm, VmConfig};
 use horizon_native_java::{Host, MethodRef, NativeJar, StdHost, Value};
 use jni::objects::{JObject, JObjectArray, JValue};
-use jni::{InitArgsBuilder, JNIEnv, JNIVersion, JavaVM, NativeMethod};
+use jni::{JNIEnv, NativeMethod};
 use serde_json::json;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -86,19 +87,11 @@ fn parse_args() -> Args {
     a
 }
 
-/// Create the JVM in this process (JNI Invocation API) and bind `decaf.rt.Bridge`'s natives.
-fn create_vm(cp: &str) -> Result<(JavaVM, f64), String> {
-    let class_path = format!("-Djava.class.path={cp}");
-    let extra = std::env::var("DECAF_JVM_OPTS").unwrap_or_default();
-    let mut b = InitArgsBuilder::new()
-        .version(JNIVersion::V8)
-        .option(class_path.as_str());
-    for o in extra.split_whitespace() {
-        b = b.option(o);
-    }
-    let init = b.build().map_err(|e| format!("jvm args: {e}"))?;
+/// Keep the owner in the command dispatcher so every return path reaches shutdown.
+fn create_vm<'a>(owner: &'a mut Option<Vm>, cp: &str) -> Result<(&'a Vm, f64), String> {
+    let config = VmConfig::from_env(cp).map_err(|e| e.to_string())?;
     let t = Instant::now();
-    let vm = JavaVM::new(init).map_err(|e| format!("JavaVM::new: {e}"))?;
+    let vm = owner.insert(Vm::create(&config).map_err(|e| e.to_string())?);
     Ok((vm, ms(t)))
 }
 
@@ -178,7 +171,7 @@ fn extract_nested(jar: &Path, out: &Path, found: &mut Vec<String>) -> Result<(),
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().map_err(|e| e.to_string())?.to_owned();
+        let name = entry.name().map_err(|e| e.to_string())?;
         if name.starts_with("META-INF/jars/") && name.ends_with(".jar") {
             std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
             let path = out.join(name.rsplit('/').next().unwrap_or("nested.jar"));
@@ -194,13 +187,19 @@ fn extract_nested(jar: &Path, out: &Path, found: &mut Vec<String>) -> Result<(),
 
 fn main() {
     let args = parse_args();
+    let mut owner = None;
     let result = match args.cmd.as_str() {
-        "bare" => bare(&args),
-        "run" => run(&args),
-        "copies" => copies(&args),
+        "bare" => bare(&args, &mut owner),
+        "run" => run(&args, &mut owner),
+        "copies" => copies(&args, &mut owner),
         other => Err(format!("unknown command {other:?}")),
     };
-    match result {
+    let shutdown = owner.map_or(Ok(()), |vm| {
+        // SAFETY: the command returned, dropping its bridge state, attachment and JNI
+        // references. This driver starts no native workers and registers no daemon natives.
+        unsafe { vm.destroy() }.map_err(|e| e.to_string())
+    });
+    match result.and_then(|report| shutdown.map(|()| report)) {
         Ok(report) => println!("{report}"),
         Err(e) => {
             println!("{}", json!({"status": "error", "error": e}));
@@ -209,13 +208,12 @@ fn main() {
     }
 }
 
-fn bare(args: &Args) -> Result<serde_json::Value, String> {
+fn bare(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
     let before = rss();
-    let (vm, create_ms) = create_vm(&args.cp)?;
+    let (vm, create_ms) = create_vm(owner, &args.cp)?;
     let after = rss();
-    let mut env = vm
-        .attach_current_thread_permanently()
-        .map_err(|e| e.to_string())?;
+    let mut attachment = vm.attach().map_err(|e| e.to_string())?;
+    let mut env = attachment.env();
     let t = Instant::now();
     env.find_class("java/util/ArrayList")
         .map_err(|e| e.to_string())?;
@@ -225,14 +223,13 @@ fn bare(args: &Args) -> Result<serde_json::Value, String> {
     }))
 }
 
-fn copies(args: &Args) -> Result<serde_json::Value, String> {
-    let (vm, create_ms) = create_vm(&args.cp)?;
-    let mut env = vm
-        .attach_current_thread_permanently()
-        .map_err(|e| e.to_string())?;
+fn copies(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
+    let (vm, create_ms) = create_vm(owner, &args.cp)?;
+    let mut attachment = vm.attach().map_err(|e| e.to_string())?;
+    let mut env = attachment.env();
     register(&mut env)?;
     let facts = facts::Facts::read(&args.facts)?;
-    bridge::install(bridge::State::new(
+    let _bridge = bridge::install(bridge::State::new(
         StdHost::new().with_environment_type("SERVER"),
         facts,
     ));
@@ -257,7 +254,7 @@ fn copies(args: &Args) -> Result<serde_json::Value, String> {
     let load_ms = ms(t);
     let rss1 = rss();
     let mut counts = [0i64; 3];
-    env.get_long_array_region(&jni::objects::JLongArray::from(out), 0, &mut counts)
+    env.get_long_array_region(jni::objects::JLongArray::from(out), 0, &mut counts)
         .map_err(|e| e.to_string())?;
     let metaspace = env
         .call_static_method("decaf/rt/Driver", "metaspaceUsed", "()J", &[])
@@ -275,7 +272,7 @@ fn copies(args: &Args) -> Result<serde_json::Value, String> {
     }))
 }
 
-fn run(args: &Args) -> Result<serde_json::Value, String> {
+fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
     let t_all = Instant::now();
     let rss_start = rss();
     let path = PathBuf::from(args.jars.first().ok_or("no jar")?);
@@ -296,13 +293,12 @@ fn run(args: &Args) -> Result<serde_json::Value, String> {
 
     // 2. The JVM, the natives, the mod class loader.
     let rss_before_vm = rss();
-    let (vm, create_ms) = create_vm(&args.cp)?;
+    let (vm, create_ms) = create_vm(owner, &args.cp)?;
     let rss_after_vm = rss();
-    let mut env = vm
-        .attach_current_thread_permanently()
-        .map_err(|e| e.to_string())?;
+    let mut attachment = vm.attach().map_err(|e| e.to_string())?;
+    let mut env = attachment.env();
     register(&mut env)?;
-    bridge::install(bridge::State::new(host, facts));
+    let _bridge = bridge::install(bridge::State::new(host, facts));
 
     let t = Instant::now();
     let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));
@@ -431,16 +427,6 @@ fn run(args: &Args) -> Result<serde_json::Value, String> {
         let _ = std::io::stdout().flush();
         let _ = env.call_static_method("java/lang/System", "exit", "(I)V", &[JValue::Int(0)]);
     }
-    // `DECAF_DESTROY_VM=1`: print, then `DestroyJavaVM`, the launcher's own way out.
-    if std::env::var("DECAF_DESTROY_VM").is_ok_and(|v| v == "1") {
-        println!("{report}");
-        use std::io::Write as _;
-        let _ = std::io::stdout().flush();
-        drop(env);
-        // SAFETY: nothing touches the VM after this; the process exits right after.
-        let _ = unsafe { vm.destroy() };
-        std::process::exit(0);
-    }
     Ok(report)
 }
 
@@ -544,7 +530,7 @@ fn tick_bench(
         .l()
         .map_err(|e| e.to_string())?;
     let mut v = [0i64; 8];
-    env.get_long_array_region(&jni::objects::JLongArray::from(out), 0, &mut v)
+    env.get_long_array_region(jni::objects::JLongArray::from(out), 0, &mut v)
         .map_err(|e| e.to_string())?;
     let mut rounds: Vec<f64> = v[1..].iter().map(|&ns| ns as f64 / 100_000.0).collect();
     rounds.sort_by(f64::total_cmp);
@@ -601,6 +587,14 @@ fn tick_bench(
         "shim_static_call_2_strings_ns": shim_ns,
     });
     if let Some(&[ticks, calls, kib, retain, ring]) = tick_loop {
+        // Match the timemillis decorator in unified GC logs, excluding the warmup.
+        let epoch_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .map_err(|e| e.to_string())
+        };
+        let start_ms = epoch_ms()?;
         let t = env
             .call_static_method(
                 "decaf/rt/Driver",
@@ -619,13 +613,14 @@ fn tick_bench(
             .map_err(|_| java_error(env))?
             .l()
             .map_err(|e| e.to_string())?;
+        let end_ms = epoch_ms()?;
         let mut ns = vec![0i64; ticks as usize];
-        env.get_long_array_region(&jni::objects::JLongArray::from(t), 0, &mut ns)
+        env.get_long_array_region(jni::objects::JLongArray::from(t), 0, &mut ns)
             .map_err(|e| e.to_string())?;
         ns.sort_unstable();
         let pct = |p: f64| ns[((ns.len() as f64 - 1.0) * p) as usize] as f64 / 1e6;
         out["tick_loop"] = json!({
-            "ticks": ticks, "listener_calls_per_tick": calls, "garbage_kib_per_tick": kib,
+            "epoch_ms": [start_ms, end_ms], "ticks": ticks, "listener_calls_per_tick": calls, "garbage_kib_per_tick": kib,
             "tick_ms_p50": pct(0.5), "tick_ms_p99": pct(0.99), "tick_ms_max": pct(1.0),
         });
     }
@@ -686,7 +681,7 @@ fn crossings(env: &mut JNIEnv) -> Result<serde_json::Value, String> {
         .l()
         .map_err(|e| e.to_string())?;
     let mut v = [0f64; 3];
-    env.get_double_array_region(&jni::objects::JDoubleArray::from(out), 0, &mut v)
+    env.get_double_array_region(jni::objects::JDoubleArray::from(out), 0, &mut v)
         .map_err(|e| e.to_string())?;
     Ok(json!({
         "java_to_rust_native_void_ns": v[0],

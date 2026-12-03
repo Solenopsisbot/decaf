@@ -1,6 +1,10 @@
 # Second pass: tick, GC and AOT after measure.sh's first pass (see the doc).
 # All measurements for docs/spikes/decaf-on-hotspot.md, on agentbox standard-4.
 # Every line of scratch/results/measure/all.jsonl is one process: {"label", "config", "run", ...report}.
+if [[ ${1:-} = --vm-profiles ]]; then
+  shift
+  exec bash crates/decaf-hotspot/scripts/runtime/measure.sh "$@"
+fi
 . crates/decaf-hotspot/scripts/build.sh
 R=scratch/results/measure2; rm -rf $R; mkdir -p $R/gc $R/aot
 ALL=$R/all.jsonl

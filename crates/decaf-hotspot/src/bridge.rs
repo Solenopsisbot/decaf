@@ -68,8 +68,19 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-pub fn install(state: State) {
+/// Clears this thread's JNI global references while its VM attachment is still live.
+#[must_use = "hold the bridge installation for the duration of the command"]
+pub struct Installation(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        STATE.with(|s| s.borrow_mut().take());
+    }
+}
+
+pub fn install(state: State) -> Installation {
     STATE.with(|s| *s.borrow_mut() = Some(state));
+    Installation(std::marker::PhantomData)
 }
 
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -118,7 +129,7 @@ impl State {
 
     // ---- Java → Value ----------------------------------------------------------------------
 
-    fn to_value(&mut self, env: &mut JNIEnv, obj: &JObject, ty: &str) -> Result<Value, Fail> {
+    fn decode_value(&mut self, env: &mut JNIEnv, obj: &JObject, ty: &str) -> Result<Value, Fail> {
         if obj.is_null() {
             return Ok(Value::Ref(None));
         }
@@ -262,7 +273,7 @@ impl State {
 
     // ---- Value → Java ----------------------------------------------------------------------
 
-    fn to_java<'l>(
+    fn encode_value<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         value: Value,
@@ -346,10 +357,10 @@ impl State {
             .strip_prefix('L')
             .and_then(|t| t.strip_suffix(';'))
             .unwrap_or(ty);
-        if declared == "java/lang/Object" {
-            if let Value::Ref(Some(s)) = &value {
-                return Ok(env.new_string(s)?.into());
-            }
+        if declared == "java/lang/Object"
+            && let Value::Ref(Some(s)) = &value
+        {
+            return Ok(env.new_string(s)?.into());
         }
         // A shim enum: the constant whose host value this is.
         if let Some(shim) = self
@@ -444,7 +455,7 @@ impl State {
             .unwrap_or(element);
         let arr = env.new_object_array(elements.len() as i32, class, JObject::null())?;
         for (i, v) in elements.into_iter().enumerate() {
-            let o = self.to_java(env, v, element)?;
+            let o = self.encode_value(env, v, element)?;
             env.set_object_array_element(&arr, i as i32, o)?;
         }
         Ok(arr.into())
@@ -511,7 +522,7 @@ impl State {
         let mut out = Vec::with_capacity(params.len());
         for (i, ty) in params.iter().enumerate() {
             let o = env.get_object_array_element(args, i as i32)?;
-            out.push(self.to_value(env, &o, ty)?);
+            out.push(self.decode_value(env, &o, ty)?);
             env.delete_local_ref(o)?;
         }
         Ok(out)
@@ -529,11 +540,11 @@ impl State {
         let receiver = if recv.is_null() || is_static {
             None
         } else {
-            Some(self.to_value(env, recv, &format!("L{};", r.owner))?)
+            Some(self.decode_value(env, recv, &format!("L{};", r.owner))?)
         };
         let values = self.args(env, args, &params)?;
         let answer = self.invoke(&r, receiver.as_ref(), &values)?;
-        self.to_java(env, answer, &ret)
+        self.encode_value(env, answer, &ret)
     }
 
     fn call_named<'l>(
@@ -544,16 +555,16 @@ impl State {
         args: &JObjectArray,
     ) -> Result<JObject<'l>, Fail> {
         let (params, ret) = split_method(&r.descriptor);
-        let receiver = self.to_value(env, recv, &format!("L{};", r.owner))?;
+        let receiver = self.decode_value(env, recv, &format!("L{};", r.owner))?;
         let values = self.args(env, args, &params)?;
         let answer = self.invoke(&r, Some(&receiver), &values)?;
-        self.to_java(env, answer, &ret)
+        self.encode_value(env, answer, &ret)
     }
 
     fn get_static<'l>(&mut self, env: &mut JNIEnv<'l>, member: usize) -> Result<JObject<'l>, Fail> {
         let (r, _, _) = self.method_ref(member)?;
         let v = self.static_field(&r)?;
-        self.to_java(env, v, &r.descriptor.clone())
+        self.encode_value(env, v, &r.descriptor.clone())
     }
 
     fn get_field<'l>(
@@ -563,15 +574,15 @@ impl State {
         recv: &JObject,
     ) -> Result<JObject<'l>, Fail> {
         let (r, _, _) = self.method_ref(member)?;
-        let receiver = self.to_value(env, recv, &format!("L{};", r.owner))?;
+        let receiver = self.decode_value(env, recv, &format!("L{};", r.owner))?;
         self.host_calls += 1;
         let v = self.host.get_field(&receiver, &r).map_err(native_fail)?;
-        self.to_java(env, v, &r.descriptor.clone())
+        self.encode_value(env, v, &r.descriptor.clone())
     }
 
     /// The host value for a Java object handed in by Rust (the tick bench's level).
     pub fn java_for(&mut self, env: &mut JNIEnv<'_>, value: Value, ty: &str) -> Option<GlobalRef> {
-        let obj = self.to_java(env, value, ty).ok()?;
+        let obj = self.encode_value(env, value, ty).ok()?;
         env.new_global_ref(obj).ok()
     }
 }

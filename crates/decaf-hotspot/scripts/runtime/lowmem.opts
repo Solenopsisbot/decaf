@@ -1,0 +1,7 @@
+-XX:+UseSerialGC
+-XX:+UseCompactObjectHeaders
+-Xms16m
+-Xmx512m
+-Xss512k
+-XX:ReservedCodeCacheSize=48m
+-XX:TieredStopAtLevel=1
