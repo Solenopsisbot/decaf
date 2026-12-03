@@ -182,19 +182,23 @@ fn string_join_prints_jar_char_sequences_through_their_to_string() {
     assert_eq!(unknown, Vec::new());
 }
 
-/// JDK 25: `2|false`: `removeEldestEntry` evicts. The host keeps all three
-/// and every `put` is counted.
+/// JDK 25: `2|false`: `removeEldestEntry` evicts. Skipping that callback
+/// counts the put and taints every later observation of the map.
 #[test]
 fn an_lru_map_counts_its_puts() {
-    let (text, unknown) = run("lru");
-    assert_eq!(text, "3|true");
-    assert_eq!(
-        unknown,
-        calls(&[(
-            "java/util/LinkedHashMap#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-            3
-        )])
-    );
+    let (_, unknown) = run("lru");
+    for member in [
+        "#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        "#size()I",
+        "#containsKey(Ljava/lang/Object;)Z",
+    ] {
+        assert!(
+            unknown
+                .iter()
+                .any(|(call, count)| call.ends_with(member) && *count > 0),
+            "{member} must count: {unknown:?}"
+        );
+    }
 }
 
 /// JDK 25: `[x]|x`: `toString` and `String.join` iterate the override.

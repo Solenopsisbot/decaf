@@ -521,8 +521,18 @@ impl<H: Host> Runtime<'_, H> {
         {
             if matches!(
                 r.name.as_str(),
-                "compute" | "computeIfAbsent" | "computeIfPresent" | "merge" | "replaceAll"
+                "put"
+                    | "putAll"
+                    | "putIfAbsent"
+                    | "compute"
+                    | "computeIfAbsent"
+                    | "computeIfPresent"
+                    | "merge"
+                    | "replaceAll"
             ) {
+                // A skipped mutation callback (including removeEldestEntry)
+                // can change the collection beyond the host's row. Persist
+                // uncertainty so reads in later invocations count too.
                 return self
                     .count_and_taint_collection(&counted, receiver)
                     .map(Some);
