@@ -156,8 +156,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             let outside = bridge::outside_context_refusals();
             let reentrant = bridge::reentrant_refusals();
             let counted =
-                s.backend.host.unknown_host_call_count() + s.refusals.len() + outside + reentrant;
-            let listeners = s.backend.host.game_listeners(&jar, server);
+                s.backend.host().unknown_host_call_count() + s.refusals.len() + outside + reentrant;
+            let listeners = s.backend.host().game_listeners(&jar, server);
             json!({
                 "status": "ok",
                 "runtime": "hotspot",
@@ -171,8 +171,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                 "bridge_refusals": s.refusals,
                 "outside_context_refusals": outside,
                 "reentrant_bridge_refusals": reentrant,
-                "registrations": horizon_native_java::verdict::registration_facts(&s.backend.host),
-                "listeners": s.backend.host.listener_registrations().count(),
+                "registrations": horizon_native_java::verdict::registration_facts(s.backend.host()),
+                "listeners": s.backend.host().listener_registrations().count(),
                 "game_listeners": json!({
                     "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
                         *m.entry(l.event.name().to_owned()).or_default() += 1; m

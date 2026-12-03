@@ -100,6 +100,13 @@ fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<(Installation, JLongArray<'
             "(Ljava/lang/Object;)V",
             RouteKind::Virtual,
         ),
+        // A game model the fixture calls from Rust through the session.
+        route(
+            "net/minecraft/network/chat/Component",
+            "literal",
+            "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+            RouteKind::Static,
+        ),
     ];
     let mut facts = Facts::default();
     // Return the Identifier through a Java stub the fixture can instantiate.
@@ -351,8 +358,8 @@ pub(crate) fn measure(env: &mut JNIEnv, iterations: i32) -> Result<Json, String>
             "upcall_cases": ["Bridge.describe by name", "Bridge.describe with a cached method ID"],
             "upcall_ns": &upcall_times[0..2],
             "host_calls": s.backend.host_calls,
-            "counted": s.backend.host.unknown_host_call_count(),
-            "posted": s.backend.host.posted_event_count(),
+            "counted": s.backend.host().unknown_host_call_count(),
+            "posted": s.backend.host().posted_event_count(),
         })
     }))
 }
@@ -361,6 +368,8 @@ pub(crate) fn measure(env: &mut JNIEnv, iterations: i32) -> Result<Json, String>
 mod tests {
     use super::super::retrying;
     use super::*;
+    /// Route 13 of the fixture table: `Component.literal`, a game model.
+    const COMPONENT: i32 = 13;
     use horizon_native_java::{optional_present, optional_wrap};
     use jni::objects::JObject;
     use std::path::{Path, PathBuf};
@@ -457,25 +466,10 @@ mod tests {
             matches!((path, decoded), (Value::Host(original), Value::Host(received)) if original.same_object(&received) == Some(true))
         );
 
-        let component = route(
-            "net/minecraft/network/chat/Component",
-            "literal",
-            "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
-            RouteKind::Static,
-        );
-        let component = with(|state| {
-            state
-                .backend
-                .models
-                .invoke_static_site_with_args(
-                    &component.member.owner,
-                    &component.member.name,
-                    &component.member.descriptor,
-                    &[Value::Ref(Some("probe".into()))],
-                    &mut state.backend.host,
-                )
-                .unwrap()
-        });
+        // A game model through the session: the component it allocates crosses
+        // back as its shim.
+        let component =
+            with(|state| state.model_call(COMPONENT, &[Value::Ref(Some("probe".into()))])).unwrap();
         let value = encode(
             env,
             component.clone(),
@@ -512,7 +506,7 @@ mod tests {
             .unwrap();
         same(env, &actual, &value);
         call(env, "checkInitializerAdmitted", "()V", &[]);
-        with(|s| assert_eq!(s.backend.host.unknown_host_call_count(), 3));
+        with(|s| assert_eq!(s.backend.host().unknown_host_call_count(), 3));
         assert_eq!(super::super::reentrant_refusals(), 0);
     }
 
@@ -588,13 +582,13 @@ mod tests {
                 });
                 with(|s| {
                     assert_eq!(s.backend.host_calls, 32_000);
-                    assert_eq!(s.backend.host.unknown_host_call_count(), 0);
-                    assert_eq!(s.backend.host.posted_event_count(), 8_000);
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 0);
+                    assert_eq!(s.backend.host().posted_event_count(), 8_000);
                 });
                 with(|s| s.backend.host_only = true);
                 call(env, "counted", "()V", &[]);
                 with(|s| {
-                    assert_eq!(s.backend.host.unknown_host_call_count(), 2);
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 2);
                     assert!(
                         s.refusals.is_empty(),
                         "counted references are already counted in StdHost"
@@ -615,7 +609,7 @@ mod tests {
                 call(env, "reuse", "(J)V", &[JValue::Long(old_id)]);
                 call(env, "cachedStrings", "()V", &[]);
                 with(|s| {
-                    assert_eq!(s.backend.host.unknown_host_call_count(), 2);
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 2);
                     assert_eq!(s.refusals.len(), 2);
                 });
                 value_objects(env);

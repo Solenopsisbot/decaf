@@ -1,3 +1,4 @@
+use horizon_native_java::hotspot_api::{Access, Routes as ModelRoutes};
 use horizon_native_java::{HostKind, MethodRef, Value};
 use jni::signature::TypeSignature;
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ pub struct RouteSpec {
     pub member: MethodRef,
 }
 
+#[derive(Clone)]
 pub(super) struct Route {
     pub(super) kind: RouteKind,
     pub(super) member: MethodRef,
@@ -34,6 +36,9 @@ pub(super) struct Route {
     /// Whether any parameter is an array: only then does a call look for a Java
     /// array to import.
     pub(super) has_array_param: bool,
+    /// This route's index in H4's model table, once the session bound it. A
+    /// member H4 cannot bind has none, and the model path refuses it.
+    pub(super) model: Option<i32>,
     interface_member: Option<(HostKind, MethodRef)>,
     registration_returns_value: bool,
 }
@@ -134,6 +139,7 @@ impl Route {
                 ),
             keeps: Keeps::new(spec.kind, &spec.member, &params),
             has_array_param: params.iter().any(|p| p.starts_with('[')),
+            model: None,
             interface_member: (spec.kind == RouteKind::Virtual)
                 .then(|| event_interface(&spec.member))
                 .flatten(),
@@ -205,6 +211,7 @@ fn event_interface(member: &MethodRef) -> Option<(HostKind, MethodRef)> {
 
 /// These exact operand shapes are owned by StdHost. Other shapes keep the
 /// runtime model path, including receiver types that a mod could override.
+#[derive(Clone)]
 pub(super) enum Direct {
     None,
     Coordinate,
@@ -290,6 +297,11 @@ impl Routes {
         self.entries.get(id as usize)
     }
 
+    /// How many routes the table holds.
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn append(&mut self, spec: RouteSpec) -> Result<i32, String> {
         let id = i32::try_from(self.entries.len()).map_err(|e| e.to_string())?;
         let route = Route::new(spec)?;
@@ -305,6 +317,30 @@ impl Routes {
             return Ok(*id);
         }
         self.append(spec)
+    }
+
+    /// Bind every route into H4's model table and remember each one's index
+    /// there. Reads bind as field reads: a write has no model route yet.
+    pub(super) fn bind_models(
+        &mut self,
+        models: &mut ModelRoutes,
+        interface: impl Fn(&str) -> bool,
+    ) {
+        for entry in &mut self.entries {
+            let route = std::sync::Arc::make_mut(entry);
+            let access = match route.kind {
+                RouteKind::Static => Access::Static,
+                RouteKind::Virtual if route.member.name == "<init>" => Access::Constructor,
+                RouteKind::Virtual if interface(&route.member.owner) => Access::Interface,
+                RouteKind::Virtual => Access::Virtual,
+                RouteKind::StaticField => Access::GetStatic,
+                RouteKind::InstanceField => Access::GetField,
+            };
+            route.model = models
+                .bind(access, route.member.clone())
+                .ok()
+                .map(|id| id.index());
+        }
     }
 
     /// The table's first row for a declared method, static or virtual: the ID a

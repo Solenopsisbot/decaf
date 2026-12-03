@@ -332,6 +332,13 @@ impl HostSession {
         }
     }
 
+    /// The host, mutably, for as long as the session is borrowed: for an
+    /// embedder that makes host calls of its own between model calls, such as a
+    /// native bridge's direct paths and its counting checks.
+    pub fn host_mut(&mut self) -> &mut StdHost {
+        self.runtime.as_deref_mut().expect("open model session").host
+    }
+
     fn store(&mut self) -> Result<(), NativeError> {
         let mut runtime = self.runtime.take().expect("open model session");
         let class_state = runtime.persist_class_state();

@@ -21,6 +21,7 @@ mod routes;
 
 use crate::facts::Facts;
 use handles::Handles;
+use horizon_native_java::hotspot_api::{HostSession, Routes as ModelRoutes};
 use horizon_native_java::{
     Boxed, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, StdHost, Value,
     optional_present, optional_wrap,
@@ -91,10 +92,16 @@ struct ModelPin {
 }
 
 pub struct Backend {
-    pub host: StdHost,
     pub host_calls: u64,
     next_object: usize,
-    models: NativeJar,
+    /// H4's model session: the interpreter's heap, class state and clocks, kept
+    /// across native calls. It owns the host.
+    session: Option<HostSession>,
+    /// H4's table for the session, to turn a route's index into its `RouteId`.
+    model_routes: Arc<ModelRoutes>,
+    /// How many routes the session bound. One linked since then is bound at the
+    /// next model call.
+    bound: usize,
     pub neoforge_jar: Option<Arc<NativeJar>>,
     host_only: bool,
 }
@@ -228,7 +235,9 @@ impl Drop for Installation {
         // Natives still registered refuse from here on. Java's own tables are
         // cleared by `scope`, which joins the reaper on an attached owner.
         LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
-        drop(STATE.lock().as_mut().take());
+        if let Some(mut state) = STATE.lock().as_mut().take() {
+            state.backend.finish();
+        }
         LIFECYCLE.store(QUIESCED, Ordering::Release);
     }
 }
@@ -245,6 +254,17 @@ pub fn register(env: &mut JNIEnv) -> Result<(), String> {
         THREAD_CONTEXT.set(ThreadContext::Ready);
     }
     Ok(())
+}
+
+/// A tick boundary for the model session: it stores its state, the interpreter
+/// runs its ordinary collection check, and the next tick adopts what survives.
+/// Call it between ticks, when no native is running.
+pub fn collection_point() -> Result<(), String> {
+    with_active_state(|state| {
+        state.backend.collection_point()?;
+        Ok(())
+    })
+    .map_err(|fail| format!("collection point: {fail:?}"))
 }
 
 /// Record a refusal that Java constructed: `decaf.rt.Refused` logs itself when it is
@@ -339,16 +359,19 @@ impl State {
                 descriptor: m.desc.clone(),
             },
         });
-        let routes = Routes::from_table(table)?;
+        let mut routes = Routes::from_table(table)?;
+        let mut backend = Backend {
+            host_calls: 0,
+            next_object: 1,
+            session: None,
+            model_routes: Arc::default(),
+            bound: 0,
+            neoforge_jar: None,
+            host_only: std::env::var_os("DECAF_HOST_ONLY").is_some(),
+        };
+        backend.open_session(host, &mut routes, &facts)?;
         Ok(Self {
-            backend: Backend {
-                host,
-                host_calls: 0,
-                next_object: 1,
-                models: NativeJar::default(),
-                neoforge_jar: None,
-                host_only: std::env::var_os("DECAF_HOST_ONLY").is_some(),
-            },
+            backend,
             facts,
             routes,
             handles: Handles::default(),
@@ -372,20 +395,89 @@ impl State {
         Ok(self)
     }
 
+    /// Call a game or loader model from Rust through the session, by a route of
+    /// the installed table. Models keep their state until a collection point.
+    #[allow(dead_code, reason = "an embedder's entry; the fixture exercises it")]
+    pub fn model_call(&mut self, route: i32, args: &[Value]) -> Result<Value, Fail> {
+        self.ensure_models_bound()?;
+        let route = Arc::clone(self.route(route)?);
+        let model = route.model.ok_or_else(|| {
+            let r = &route.member;
+            Fail::Refuse(format!(
+                "{}#{}{} has no model route",
+                r.owner, r.name, r.descriptor
+            ))
+        })?;
+        let id = self
+            .backend
+            .model_routes
+            .get(model)
+            .ok_or_else(|| Fail::Refuse("model route is not in the session's table".into()))?;
+        self.backend
+            .session()
+            .enter()
+            .call(id, None, args)
+            .map_err(native_fail)
+    }
+
+    /// Bind routes linked since the session was built. Closing a session stores
+    /// its state into the host and opening one adopts it back, so nothing is lost.
+    fn ensure_models_bound(&mut self) -> Result<(), Fail> {
+        if self.backend.bound == self.routes.len() {
+            return Ok(());
+        }
+        let session = self
+            .backend
+            .session
+            .take()
+            .ok_or_else(|| Fail::Refuse("the model session is closed".into()))?;
+        let host = session
+            .finish()
+            .map_err(|e| Fail::Refuse(format!("model session: {e}")))?;
+        self.backend
+            .open_session(host, &mut self.routes, &self.facts)
+            .map_err(Fail::Refuse)
+    }
+
+    /// A constructor answered with the handle it initialized: from now on the
+    /// shim's handle stands for that value, as the interpreter's object would.
+    fn install_constructor(
+        &mut self,
+        route: &Route,
+        receiver: i64,
+        answer: &Value,
+    ) -> Result<(), Fail> {
+        if route.member.name != "<init>"
+            || receiver == 0
+            || matches!(answer, Value::Void | Value::Ref(None))
+        {
+            return Ok(());
+        }
+        self.backend.host().retain(answer);
+        if let Some(previous) = self.handles.insert(receiver, answer.clone(), false) {
+            self.backend.host().release(&previous);
+        }
+        Ok(())
+    }
+
     fn route(&self, id: i32) -> Result<&Arc<Route>, Fail> {
         self.routes
             .get(id)
             .ok_or_else(|| Fail::Refuse(format!("invalid route {id}")))
     }
 
-    pub fn unknown_count(&self) -> usize {
-        self.backend.host.unknown_host_call_count()
+    pub fn unknown_count(&mut self) -> usize {
+        self.backend.host().unknown_host_call_count()
             + self.constructor_counts.values().sum::<usize>()
     }
 
-    pub fn unknown_calls(&self) -> Vec<(String, usize)> {
-        let mut counts: BTreeMap<_, _> =
-            self.backend.host.unknown_host_calls().into_iter().collect();
+    pub fn unknown_calls(&mut self) -> Vec<(String, usize)> {
+        let mut counts: BTreeMap<_, _> = self
+            .backend
+            .host()
+            .unknown_host_calls()
+            .into_iter()
+            .collect();
         for (site, count) in &self.constructor_counts {
             *counts.entry(site.clone()).or_default() += count;
         }
@@ -412,7 +504,7 @@ impl State {
         let object = env.new_global_ref(&local)?;
         // The lookup's local reference would outlive the pin on a long attachment.
         env.delete_local_ref(local)?;
-        self.backend.host.retain(&value);
+        self.backend.host().retain(&value);
         self.model_pins.insert(id, ModelPin { value, object });
         Ok(())
     }
@@ -424,7 +516,7 @@ impl State {
         let Some(pin) = self.model_pins.remove(&id) else {
             return false;
         };
-        self.backend.host.release(&pin.value);
+        self.backend.host().release(&pin.value);
         true
     }
 
@@ -620,7 +712,16 @@ impl State {
             let objects = unsafe { JObjectArray::from_raw(raw) };
             for index in 0..length {
                 let item = env.get_object_array_element(&objects, index as i32)?;
-                out.push(self.decode_value(env, &item, element)?);
+                let value = self.decode_value(env, &item, element)?;
+                // H4's `array` accepts whatever it is given. An element whose Java
+                // object is gone would reach the model as a dangling handle.
+                if let Some(id) = self.handles.id(&value)
+                    && self.handles.java_origin(id)
+                    && self.object_for(env, id)?.is_null()
+                {
+                    return Err(Fail::Refuse("collected array element".into()));
+                }
+                out.push(value);
                 env.delete_local_ref(item)?;
             }
         } else {
@@ -820,9 +921,9 @@ impl State {
     }
 
     fn remember(&mut self, id: i64, value: Value, java_origin: bool) {
-        self.backend.host.retain(&value);
+        self.backend.host().retain(&value);
         if let Some(previous) = self.handles.insert(id, value, java_origin) {
-            self.backend.host.release(&previous);
+            self.backend.host().release(&previous);
         }
     }
 
@@ -1075,7 +1176,7 @@ impl State {
         value: &Value,
         ty: &str,
     ) -> Result<JObject<'l>, Fail> {
-        let Some((_, elements)) = self.backend.host.host_array_values(value) else {
+        let Some((_, elements)) = self.backend.host().host_array_values(value) else {
             return Err(Fail::Refuse(format!(
                 "{value:?} as {ty}: not an array the host holds"
             )));
@@ -1119,6 +1220,7 @@ impl State {
         recv: &JObject,
         args: Option<&JObjectArray>,
     ) -> Result<JObject<'l>, Fail> {
+        self.ensure_models_bound()?;
         let route = Arc::clone(self.route(id)?);
         if kind.is_some_and(|kind| kind != route.kind)
             || (kind.is_none() && !matches!(route.kind, RouteKind::Static | RouteKind::Virtual))
@@ -1153,6 +1255,11 @@ impl State {
         let answer = self
             .backend
             .dispatch(&route, receiver.as_ref(), &args, &arrays)?;
+        let receiver = receiver
+            .as_ref()
+            .and_then(|v| self.handles.id(v))
+            .unwrap_or(0);
+        self.install_constructor(&route, receiver, &answer)?;
         let ids: Vec<i64> = args
             .iter()
             .map(|v| self.handles.id(v).unwrap_or(0))
@@ -1187,14 +1294,14 @@ impl State {
             rest.push(self.decode_value(env, &entry, element)?);
             env.delete_local_ref(entry)?;
         }
-        let before = self.backend.host.unknown_host_call_count();
+        let before = self.backend.host().unknown_host_call_count();
         self.backend.host_calls += 1;
         let answer = self
             .backend
-            .host
+            .host()
             .voxel_shape_or_array(&route.member, first, &rest)
             .map_err(native_fail)?;
-        if self.backend.host.unknown_host_call_count() != before {
+        if self.backend.host().unknown_host_call_count() != before {
             return Err(Fail::Counted);
         }
         Ok(answer)
@@ -1344,6 +1451,56 @@ fn same_constant(value: &Value, constant: &Value) -> bool {
 }
 
 impl Backend {
+    /// Open a session over the host that binds every route of the table.
+    fn open_session(
+        &mut self,
+        host: StdHost,
+        routes: &mut Routes,
+        facts: &Facts,
+    ) -> Result<(), String> {
+        let mut models = ModelRoutes::default();
+        routes.bind_models(&mut models, |owner| {
+            facts
+                .classes
+                .get(owner)
+                .is_some_and(|shim| shim.is_interface)
+        });
+        let model_routes = Arc::new(models);
+        self.session = Some(HostSession::new(
+            NativeJar::default(),
+            host,
+            Arc::clone(&model_routes),
+        ));
+        self.model_routes = model_routes;
+        self.bound = routes.len();
+        Ok(())
+    }
+
+    fn session(&mut self) -> &mut HostSession {
+        self.session.as_mut().expect("open model session")
+    }
+
+    /// The host between model calls: the session's own reference, lent on.
+    pub fn host(&mut self) -> &mut StdHost {
+        self.session().host_mut()
+    }
+
+    /// A tick boundary: the session stores its state and lets the interpreter collect.
+    fn collection_point(&mut self) -> Result<(), Fail> {
+        self.session()
+            .collection_point()
+            .map_err(|e| Fail::Refuse(format!("model collection point: {e}")))
+    }
+
+    /// Store the session's state for the last time and drop it with its host.
+    fn finish(&mut self) {
+        if let Some(session) = self.session.take()
+            && let Err(error) = session.finish()
+        {
+            eprintln!("Decaf: model session did not store its last state: {error}");
+        }
+    }
+
     fn dispatch(
         &mut self,
         route: &Route,
@@ -1354,12 +1511,12 @@ impl Backend {
         let r = &route.member;
         let before = route
             .reference_result()
-            .then(|| self.host.unknown_host_call_count());
+            .then(|| self.host().unknown_host_call_count());
         let result = match route.kind {
             RouteKind::StaticField => self.static_field(r),
             RouteKind::InstanceField => {
                 self.host_calls += 1;
-                self.host
+                self.host()
                     .get_field(receiver.ok_or_else(null_receiver)?, r)
                     .map_err(native_fail)
             }
@@ -1369,7 +1526,7 @@ impl Backend {
         // so. Registry.register returns its item even when exporting the
         // item's lore could not be completed.
         if let (Ok(answer), Some(before)) = (&result, before)
-            && before != self.host.unknown_host_call_count()
+            && before != self.host().unknown_host_call_count()
             && !route.returns_registered_object(answer, args)
         {
             // An unknown reference call answers `null` in the interpreter unless it
@@ -1386,9 +1543,16 @@ impl Backend {
 
     fn static_field(&mut self, r: &MethodRef) -> Result<Value, Fail> {
         self.host_calls += 1;
-        let answer = match self.host.allocating_static_field(r, &mut self.next_object) {
+        // The host and the allocation counter are both the backend's.
+        let Self {
+            session,
+            next_object,
+            ..
+        } = self;
+        let host = session.as_mut().expect("open model session").host_mut();
+        let answer = match host.allocating_static_field(r, next_object) {
             Some(a) => a,
-            None => self.host.get_static(r),
+            None => host.get_static(r),
         };
         answer.map_err(native_fail)
     }
@@ -1405,23 +1569,31 @@ impl Backend {
             && route.direct.accepts(recv, args)
         {
             return self
-                .host
+                .host()
                 .invoke_linked_instance(&route.member, recv, args)
                 .map_err(native_fail);
         }
         let r = route.host_member(receiver);
-        if let Some(answer) = self
-            .host
-            .allocating_call(r, receiver, args, &mut self.next_object)
         {
-            return answer.map_err(native_fail);
+            let Self {
+                session,
+                next_object,
+                ..
+            } = self;
+            let host = session.as_mut().expect("open model session").host_mut();
+            if let Some(answer) = host.allocating_call(r, receiver, args, next_object) {
+                return answer.map_err(native_fail);
+            }
         }
         if !self.host_only
             && route.neoforge_listener
-            && let (Some(jar), Some(recv)) = (&self.neoforge_jar, receiver)
+            && let Some(jar) = self.neoforge_jar.clone()
+            && let Some(recv) = receiver
         {
             // Listener classification uses the jar's subscriber annotations and
             // callback signatures. The registration itself stays in StdHost.
+            // That runtime loads the host's stored state, so the session stores first.
+            self.collection_point()?;
             return jar
                 .invoke_virtual_with_args(
                     &r.owner,
@@ -1429,7 +1601,7 @@ impl Backend {
                     &r.descriptor,
                     recv.clone(),
                     args,
-                    &mut self.host,
+                    self.host(),
                 )
                 .map_err(native_fail);
         }
@@ -1439,28 +1611,47 @@ impl Backend {
         // is a mod object stays on the host door: the runtime would look for its class.
         let jar_object = !route.config_model && receiver.is_some_and(java_allocated);
         match receiver {
-            Some(recv) if self.host_only || jar_object => self.host.invoke_instance(r, recv, args),
-            None if self.host_only => self.host.invoke(r, args),
-            Some(recv) => self.models.invoke_site_importing_arrays(
-                &r.owner,
-                &r.name,
-                &r.descriptor,
-                Some(recv),
-                args,
-                arrays,
-                &mut self.host,
-            ),
-            None => self.models.invoke_site_importing_arrays(
-                &r.owner,
-                &r.name,
-                &r.descriptor,
-                None,
-                args,
-                arrays,
-                &mut self.host,
-            ),
+            Some(recv) if self.host_only || jar_object => self
+                .host()
+                .invoke_instance(r, recv, args)
+                .map_err(native_fail),
+            None if self.host_only => self.host().invoke(r, args).map_err(native_fail),
+            // H4's session runs the interpreter's own model, with its heap alive
+            // across calls.
+            receiver => self.model(route, receiver, args, arrays),
         }
-        .map_err(native_fail)
+    }
+
+    /// One call on H4's model session. Java arrays are imported first, as arrays
+    /// the model owns.
+    fn model(
+        &mut self,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
+        arrays: &[(usize, String, Vec<Value>)],
+    ) -> Result<Value, Fail> {
+        let r = &route.member;
+        let model = route.model.ok_or_else(|| {
+            Fail::Refuse(format!(
+                "{}#{}{} has no model route",
+                r.owner, r.name, r.descriptor
+            ))
+        })?;
+        let id = self
+            .model_routes
+            .get(model)
+            .ok_or_else(|| Fail::Refuse("model route is not in the session's table".into()))?;
+        let mut call = args.to_vec();
+        {
+            let mut context = self.session().enter();
+            for (index, descriptor, elements) in arrays {
+                call[*index] = context
+                    .array(descriptor, elements.clone())
+                    .map_err(native_fail)?;
+            }
+            context.call(id, receiver, &call).map_err(native_fail)
+        }
     }
 }
 fn null_receiver() -> Fail {
@@ -1789,7 +1980,7 @@ extern "system" fn release(mut env: JNIEnv, class: JClass, id: jlong) {
             }
             with_active_state(|s| {
                 if let Some(value) = s.handles.remove(id) {
-                    s.backend.host.release(&value);
+                    s.backend.host().release(&value);
                 }
                 Ok(())
             })
@@ -1957,7 +2148,10 @@ pub fn scope<'l, T>(
     }));
 
     LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
-    let state = STATE.lock().as_mut().take();
+    let mut state = STATE.lock().as_mut().take();
+    if let Some(state) = state.as_mut() {
+        state.backend.finish();
+    }
     // Drop the slab and its global JNI roots on this attachment before
     // joining the Java reaper. Joining while holding STATE would deadlock
     // if the reaper were queued in its last release native.

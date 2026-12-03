@@ -89,6 +89,9 @@ pub(super) fn invoke<const N: usize>(
     recv: jlong,
     args: [jlong; N],
 ) -> Result<jlong, Fail> {
+    // A route linked since the model session was built binds now, before the
+    // route is read.
+    state.ensure_models_bound()?;
     // The tables are read while the backend answers; nothing is cloned on this path.
     let (answer, result_code, keeps) = {
         let State {
@@ -126,6 +129,9 @@ pub(super) fn invoke<const N: usize>(
             (answer, route.result_code, route.keeps)
         }
     };
+    if let Some(route) = state.routes.get(id).cloned() {
+        state.install_constructor(&route, recv, &answer)?;
+    }
     if let Some(env) = env
         && keeps != Keeps::None
         && let Some(route) = state.routes.get(id)
@@ -146,6 +152,7 @@ macro_rules! lane {
 
         extern "system" fn $object(mut env: JNIEnv, _class: JClass, id: jint, recv: jlong, $($arg: jlong),*) -> jobject {
             native_call(&mut env, std::ptr::null_mut(), |s| s.member_text(id), |s, env| {
+                s.ensure_models_bound()?;
                 let route = Arc::clone(s.route(id)?);
                 if !route.reference_result() {
                     return Err(Fail::Refuse("scalar route through reference result entry point".into()));
@@ -167,6 +174,7 @@ macro_rules! lane {
                 } else {
                     let arrays = s.lane_arrays(env, &route, args)?;
                     let answer = dispatch(&mut s.backend, &s.handles, &route, recv, args, &arrays)?;
+                    s.install_constructor(&route, recv, &answer)?;
                     s.keep_model_arguments(env, &route, &args)?;
                     answer
                 };

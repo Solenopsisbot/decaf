@@ -26745,46 +26745,6 @@ impl NativeJar {
         })
     }
 
-    /// [`Self::invoke_static_site_with_args`] and [`Self::invoke_virtual_with_args`] for a
-    /// caller whose array arguments are opaque handles, as an embedded JVM's are. Each
-    /// `(index, descriptor, elements)` entry replaces that argument with an array the
-    /// runtime owns, made in the same call.
-    #[doc(hidden)]
-    pub fn invoke_site_importing_arrays<H: Host>(
-        &self,
-        owner: &str,
-        method: &str,
-        descriptor: &str,
-        receiver: Option<&Value>,
-        args: &[Value],
-        arrays: &[(usize, String, Vec<Value>)],
-        host: &mut H,
-    ) -> Result<Value, NativeError> {
-        let mut roots = Vec::with_capacity(args.len() + 1);
-        roots.extend(receiver.cloned());
-        roots.extend_from_slice(args);
-        for (_, _, elements) in arrays {
-            roots.extend_from_slice(elements);
-        }
-        self.with_persistent_runtime(host, &roots, |runtime| {
-            let mut call = args.to_vec();
-            for (index, descriptor, elements) in arrays {
-                call[*index] = runtime.new_array_value(descriptor, elements.clone());
-            }
-            match receiver {
-                Some(receiver) => runtime.call_virtual(
-                    jdk_call::Site::Virtual,
-                    owner,
-                    method,
-                    descriptor,
-                    receiver,
-                    &call,
-                ),
-                None => runtime.call_static(owner, method, descriptor, &call),
-            }
-        })
-    }
-
     /// Invoke one jar method the way a later firing of a registered callback
     /// runs: against the host's persistent class state and resident heap (so a
     /// listener sees the statics and objects its entrypoint built, and the next

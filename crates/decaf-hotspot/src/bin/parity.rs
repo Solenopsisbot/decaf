@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 pub(super) fn facts_json(
-    state: &State,
+    state: &mut State,
     jar: &NativeJar,
     server: bool,
     ran: usize,
@@ -32,9 +32,8 @@ pub(super) fn facts_json(
         None
     };
     // The route-table bridge keeps the host in its backend.
-    let host = &state.backend.host;
-    let registrations = verdict::registration_facts(host);
-    let events = verdict::event_facts(host, jar, server);
+    let registrations = verdict::registration_facts(state.backend.host());
+    let events = verdict::event_facts(state.backend.host(), jar, server);
     // The Fabric loader reports the interpreted bootstrap as its own phase. A
     // throwing bootstrap callback prevents entrypoints, which then never ran.
     let mut phases = Vec::new();

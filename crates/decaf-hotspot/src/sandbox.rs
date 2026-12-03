@@ -104,7 +104,7 @@ extern "system" fn write_console<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, text: J
     native::boundary(&mut env, (), |env| {
         if let Ok(text) = env.get_string(&text) {
             let text = String::from(text);
-            bridge::with(|s| s.host.write_console(&text));
+            bridge::with(|s| s.host().write_console(&text));
         }
     })
 }
@@ -120,7 +120,7 @@ extern "system" fn count<'l>(
         let Ok(call) = member(env, owner, name, desc) else {
             return 0;
         };
-        match bridge::with(|s| s.host.unknown_operand_call(&call)) {
+        match bridge::with(|s| s.host().unknown_operand_call(&call)) {
             Ok(Value::Host(handle)) if handle.kind() == HostKind::UnknownArray => 4,
             Ok(Value::Host(handle)) if handle.kind() == HostKind::Collection => {
                 match handle.class() {
@@ -161,7 +161,7 @@ extern "system" fn model<'l>(
                 env.delete_local_ref(arg)?;
                 values.push(Value::Ref(value));
             }
-            let answer = bridge::with(|s| answer(&mut s.host, &call, values));
+            let answer = bridge::with(|s| answer(s.host(), &call, values));
             match answer {
                 Ok(answer) => to_java(env, &call, answer),
                 Err(e) => {
@@ -834,7 +834,7 @@ mod tests {
         ] {
             let before = interpreter.unknown_host_calls();
             let (counted, refusal_count) =
-                bridge::with(|s| (s.host.unknown_host_calls(), s.refusals.len()));
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
             let actual = hotspot(&mut env, &extra, method);
             let baseline = jar.invoke_method_with_args(
                 "sandboxprobe/Extra",
@@ -847,7 +847,7 @@ mod tests {
             let interpreter_counts = delta(&before, interpreter.unknown_host_calls());
             let (hotspot_counts, refusals) = bridge::with(|s| {
                 (
-                    delta(&counted, s.host.unknown_host_calls()),
+                    delta(&counted, s.host().unknown_host_calls()),
                     s.refusals[refusal_count..].to_vec(),
                 )
             });
@@ -1085,7 +1085,7 @@ mod tests {
         ] {
             let before = interpreter.unknown_host_calls();
             let (counted, refused) =
-                bridge::with(|s| (s.host.unknown_host_calls(), s.refusals.len()));
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
             let actual = hotspot(&mut env, &class, method);
             let reference =
                 jar.invoke_method_with_args(CLASS, method, DESC, None, &[], &mut interpreter);
@@ -1110,7 +1110,7 @@ mod tests {
             }
             let (hotspot_counts, refusals) = bridge::with(|s| {
                 (
-                    delta(&counted, s.host.unknown_host_calls()),
+                    delta(&counted, s.host().unknown_host_calls()),
                     s.refusals[refused..].to_vec(),
                 )
             });
@@ -1224,7 +1224,7 @@ mod tests {
         }
 
         assert_eq!(
-            bridge::with(|s| s.host.take_stdout()),
+            bridge::with(|s| s.host().take_stdout()),
             interpreter.take_stdout()
         );
         for (name, counted) in [
@@ -1235,7 +1235,7 @@ mod tests {
             ),
         ] {
             let before = interpreter.unknown_host_calls();
-            let hotspot_before = bridge::with(|s| s.host.unknown_host_calls());
+            let hotspot_before = bridge::with(|s| s.host().unknown_host_calls());
             assert_eq!(hotspot(&mut env, &class, name), Ok(Some("false".into())));
             // Re-measured after merging main's #705: the interpreter's counted
             // `getDefault()` is an unknown value, and the probe's `== null` check
@@ -1254,33 +1254,33 @@ mod tests {
             );
             assert_eq!(
                 hotspot_before,
-                bridge::with(|s| s.host.unknown_host_calls())
+                bridge::with(|s| s.host().unknown_host_calls())
             );
         }
-        let before = bridge::with(|s| s.host.unknown_host_calls());
+        let before = bridge::with(|s| s.host().unknown_host_calls());
         assert_eq!(
             hotspot(&mut env, &class, "pureRoundFour"),
             Ok(Some("true".into()))
         );
-        assert_eq!(before, bridge::with(|s| s.host.unknown_host_calls()));
+        assert_eq!(before, bridge::with(|s| s.host().unknown_host_calls()));
         assert_eq!(
             hotspot(&mut env, &class, "parkedScheduler"),
             Ok(Some("true".into()))
         );
         assert_eq!(
-            delta(&before, bridge::with(|s| s.host.unknown_host_calls())),
+            delta(&before, bridge::with(|s| s.host().unknown_host_calls())),
             [("java/util/concurrent/ScheduledExecutorService#schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;".into(), 1)]
         );
-        let before = bridge::with(|s| s.host.unknown_host_calls());
+        let before = bridge::with(|s| s.host().unknown_host_calls());
         assert_eq!(hotspot(&mut env, &class, "jul"), Ok(Some("true".into())));
-        let console = bridge::with(|s| s.host.take_stdout());
+        let console = bridge::with(|s| s.host().take_stdout());
         assert!(console.contains("WARNING: h6-jul-capture"), "{console:?}");
         assert!(
             console.contains("IllegalStateException: h6-stack-capture"),
             "{console:?}"
         );
         assert_eq!(
-            delta(&before, bridge::with(|s| s.host.unknown_host_calls())),
+            delta(&before, bridge::with(|s| s.host().unknown_host_calls())),
             [
                 ("java/util/logging/LogManager#reset()V".into(), 1),
                 ("java/util/logging/LogRecord#getInstant()Ljava/time/Instant;".into(), 1),

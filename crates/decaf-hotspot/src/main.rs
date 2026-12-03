@@ -378,7 +378,7 @@ fn tick_bench(
             ..EventContext::default()
         };
         let firing = EventFiring::new(GameEvent::LevelTickStart, Arc::new(facade), context);
-        bridge::with(|s| s.backend.host.set_game_event_firing(Some(firing)));
+        bridge::with(|s| s.backend.host().set_game_event_firing(Some(firing)));
         StdHost::server_level_handle(dimension)
     };
     let level = bridge::java_for(env, level_value, "Lnet/minecraft/server/level/ServerLevel;")
@@ -432,7 +432,7 @@ fn tick_bench(
     let (calls0, unknown0) = bridge::with(|s| {
         (
             s.backend.host_calls,
-            s.backend.host.unknown_host_call_count(),
+            s.backend.host().unknown_host_call_count(),
         )
     });
     let out = env
@@ -459,7 +459,7 @@ fn tick_bench(
     let (calls1, unknown1) = bridge::with(|s| {
         (
             s.backend.host_calls,
-            s.backend.host.unknown_host_call_count(),
+            s.backend.host().unknown_host_call_count(),
         )
     });
     let java_calls = 1000 + 50_000 + 7 * 100_000;
@@ -500,6 +500,20 @@ fn tick_bench(
         .collect::<Result<_, _>>()?;
     from_rust.sort_by(f64::total_cmp);
 
+    // The shape a server has: one fired tick, then the model session's tick boundary.
+    let tick = |env: &mut JNIEnv| -> Result<(), String> {
+        fire(env, 1)?;
+        bridge::collection_point()
+    };
+    for _ in 0..10_000 {
+        tick(env)?;
+    }
+    let start = Instant::now();
+    for _ in 0..10_000 {
+        tick(env)?;
+    }
+    let boundary = start.elapsed().as_nanos() as f64 / 10_000.0;
+
     // One full shim call (two String arguments in, an Identifier value out) per get().
     let shim_ns = shim_call_ns(env).unwrap_or(-1.0);
     // The listener's one host call alone, and which adapter its site linked to.
@@ -539,6 +553,7 @@ fn tick_bench(
         "host_calls_per_listener_call": (calls1 - calls0) as f64 / java_calls as f64,
         "unknown_calls_during_bench": unknown1 - unknown0,
         "fired_from_rust_ns_per_call_median": from_rust[3],
+        "fired_from_rust_with_tick_boundary_ns_per_call": boundary,
         "shim_static_call_2_strings_ns": shim_ns,
         "clock_call_ns": {
             "through_the_adapter": clock_ns[0],
