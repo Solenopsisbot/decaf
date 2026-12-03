@@ -30,7 +30,9 @@ mod array_copy;
 mod array_data;
 mod array_deque;
 mod class_bytes;
+mod pool_text;
 pub use class_bytes::Bytecode;
+use pool_text::PoolText;
 mod array_store;
 mod array_views;
 mod attachment_codec;
@@ -22390,7 +22392,7 @@ impl ClassFile {
         }
         let utf8 = |index: u16| match self.pool.get(index as usize) {
             Some(Cp::String(text)) => match self.pool.get(*text as usize) {
-                Some(Cp::Utf8(text)) => Some(text.clone()),
+                Some(Cp::Utf8(text)) => Some(text.to_string()),
                 _ => None,
             },
             _ => None,
@@ -22415,7 +22417,9 @@ impl ClassFile {
 #[derive(Debug, Clone)]
 enum Cp {
     Empty,
-    Utf8(String),
+    /// Interned text shared with every other pool holding the same entry
+    /// ([`pool_text`]); one word, so a slot is two.
+    Utf8(PoolText),
     Integer(i32),
     Float(f32),
     Long(i64),
@@ -43734,7 +43738,7 @@ fn constant_value(pool: &[Cp], index: u16) -> Result<Value, NativeError> {
         // `Foo.class`, `int[].class`: the class's one `Class` object.
         Some(Cp::Class(_)) => Ok(host_class::class_value(&class_name(pool, index)?)),
         Some(Cp::String(i)) => match pool.get(*i as usize) {
-            Some(Cp::Utf8(s)) => Ok(Value::Ref(Some(s.clone()))),
+            Some(Cp::Utf8(s)) => Ok(Value::Ref(Some(s.to_string()))),
             x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
         },
         // Text Rust cannot hold: no value stands for it. The `ldc` sites count
@@ -43772,7 +43776,7 @@ fn constant_wide_value(pool: &[Cp], index: u16) -> Result<Value, NativeError> {
 fn class_name(pool: &[Cp], index: u16) -> Result<String, NativeError> {
     match pool.get(index as usize) {
         Some(Cp::Class(i)) => match pool.get(*i as usize) {
-            Some(Cp::Utf8(s)) => Ok(s.clone()),
+            Some(Cp::Utf8(s)) => Ok(s.to_string()),
             x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
         },
         x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
@@ -43788,7 +43792,7 @@ fn name_type(pool: &[Cp], index: u16) -> Result<(String, String), NativeError> {
 }
 fn utf8(pool: &[Cp], index: u16) -> Result<String, NativeError> {
     match pool.get(index as usize) {
-        Some(Cp::Utf8(s)) => Ok(s.clone()),
+        Some(Cp::Utf8(s)) => Ok(s.to_string()),
         x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
     }
 }
@@ -44940,7 +44944,7 @@ fn read_pool(r: &mut Reader<'_>) -> Result<Vec<Cp>, NativeError> {
                 if !decoded.exact {
                     inexact_utf8.push(pool.len() as u16);
                 }
-                Cp::Utf8(decoded.text)
+                Cp::Utf8(pool_text::intern(decoded.text))
             }
             3 => Cp::Integer(r.u4()? as i32),
             7 => Cp::Class(r.u2()?),
