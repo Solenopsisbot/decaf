@@ -38,7 +38,7 @@ in your report.
 |---|---|---|
 | H1 | VM lifecycle: create, attach and destroy; the jlink runtime; flag profiles; a working AOT/CDS cache for a JNI-created VM | `src/vm.rs`, `scripts/runtime/`, `docs/hotspot/vm.md` |
 | H2 | Bridge: id-based natives, handles and primitive marshalling with no strings on the hot path, under 200 ns per answered call | `src/bridge/`, `java/decaf/rt/Bridge.java`, `docs/hotspot/bridge.md` |
-| H3 | Shim generator: the full 26.3 Minecraft, Fabric API, Fabric Loader and NeoForge surface from real signatures; inherited fields and methods; enums; interfaces; unknown members counted | `tools/shimgen/`, `java/decaf/rt/ShimGen.java`, `facts/`, `docs/hotspot/shims.md` |
+| H3 | Shim generator: the full 26.3 Minecraft, Fabric API, Fabric Loader and NeoForge surface from real signatures; inherited fields and methods; enums; interfaces; unknown members counted | `tools/shimgen/` (ShimGen moved here), `facts/`, `docs/hotspot/shims.md` |
 | H4 | Shared host context: the interpreter's game models (and their state, such as `ModConfigSpec`) callable from HotSpot without building a context per call | `crates/horizon-native-java/src/hotspot_api.rs` (new), the smallest hooks elsewhere in that crate, `docs/hotspot/host-context.md` |
 | H5a | Fabric loading: every entrypoint kind, nested jars (JiJ), metadata, dependency resolution, mixin configs handed to H7 | `src/loader/fabric.rs`, `java/decaf/rt/fabric/`, `docs/hotspot/fabric.md` |
 | H5b | NeoForge loading: mod constructor injection, mod and game event buses, registry events, configs | `src/loader/neoforge.rs`, `java/decaf/rt/neoforge/`, `docs/hotspot/neoforge.md` |
