@@ -835,5 +835,12 @@ fn identity_hashes_tree_bins_and_view_copies_are_counted() {
                 "{method}: {counted:?}"
             );
         }
+        if matches!(*method, "enumKeysIterated" | "accessOrder") {
+            assert!(
+                counted.iter().any(|(call, _)| call
+                    == "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;"),
+                "{method}: rendering the uncertain view must count: {counted:?}"
+            );
+        }
     }
 }

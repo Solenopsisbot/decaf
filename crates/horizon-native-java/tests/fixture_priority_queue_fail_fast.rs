@@ -8,7 +8,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::StdHost;
+use horizon_native_java::{NativeError, StdHost};
 use javac_fixture::Fixture;
 
 const PROBE: &str = r##"package demo;
@@ -121,7 +121,24 @@ fn for_each_that_polls_is_counted() {
     )];
     for (method, expected) in cases {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        fixture.text_on(&mut host, method);
+        // The counted member leaves its collection uncertain: the text read
+        // after it counts too, and #705 refuses that counted reference.
+        let error = fixture
+            .jar
+            .invoke_method(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, NativeError::UnknownValueUsed { call }
+                if call.owner == "java/lang/String" && call.name == "valueOf"
+                    && call.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;"),
+            "{method}: {error:?}"
+        );
         let counted = host.unknown_host_calls();
         for (call, count) in *expected {
             assert!(
@@ -129,5 +146,16 @@ fn for_each_that_polls_is_counted() {
                 "{method}: {counted:?}"
             );
         }
+        assert_eq!(
+            counted,
+            vec![
+                (
+                    "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(),
+                    1
+                ),
+                (expected[0].0.into(), expected[0].1),
+            ],
+            "{method}"
+        );
     }
 }

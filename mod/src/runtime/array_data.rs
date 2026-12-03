@@ -262,6 +262,21 @@ impl ArrayData {
     }
 }
 
+/// Borrow an existing array for writes, invalidating the cached static graph
+/// before any partial write or exceptional return can occur.
+#[inline(never)]
+pub(crate) fn for_write<'a>(
+    arrays: &'a mut std::collections::BTreeMap<String, ArrayData>,
+    fields: &mut std::collections::BTreeMap<String, Value>,
+    key: &str,
+) -> Option<&'a mut ArrayData> {
+    let class = crate::runtime::host_array::class_of_key(key);
+    if class.starts_with("[L") || class.starts_with("[[") {
+        fields.remove(crate::runtime::reachable_taint::STATICS_SCANNED);
+    }
+    arrays.get_mut(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

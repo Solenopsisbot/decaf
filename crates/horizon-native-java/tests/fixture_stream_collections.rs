@@ -10,7 +10,7 @@ mod javac_fixture;
 #[path = "support/jdk_differential.rs"]
 mod jdk_differential;
 
-use horizon_native_java::{StdHost, Value};
+use horizon_native_java::{NativeError, StdHost, Value};
 
 const PROBE: &str = r#"package demo;
 
@@ -260,8 +260,8 @@ fn to_map_and_host_collection_streams_run_as_jdk_25_does() {
     );
 }
 
-/// Runs `method` and answers its text and the unknown host calls it counted.
-fn run(method: &str) -> (Option<String>, Vec<(String, usize)>) {
+/// Runs `method` and answers its result and the unknown host calls it counted.
+fn run(method: &str) -> (Result<Value, NativeError>, Vec<(String, usize)>) {
     let fixture =
         javac_fixture::Fixture::build("stream-collections-counted", &[("demo/Probe.java", PROBE)]);
     let mut host = fixture.jar.seed_host(StdHost::new());
@@ -273,11 +273,19 @@ fn run(method: &str) -> (Option<String>, Vec<(String, usize)>) {
         &[],
         &mut host,
     );
+    (answer, host.unknown_host_calls())
+}
+
+/// `run` for a method that answered: its text when it is a `String`, with
+/// the unknown host calls it counted.
+fn run_answered(method: &str) -> (Option<String>, Vec<(String, usize)>) {
+    let (answer, unknown) = run(method);
+    assert!(answer.is_ok(), "{method}: {answer:?}; calls={unknown:?}");
     let text = match answer {
         Ok(Value::Ref(Some(text))) => Some(text),
         _ => None,
     };
-    (text, host.unknown_host_calls())
+    (text, unknown)
 }
 
 /// Not JDK behaviour, counted instead: a `HashSet`'s bulk traversal visits
@@ -286,7 +294,7 @@ fn run(method: &str) -> (Option<String>, Vec<(String, usize)>) {
 /// thrown.
 #[test]
 fn a_set_changed_during_a_bulk_traversal_is_counted() {
-    let (text, unknown) = run("hashSetAddDuringForEach");
+    let (text, unknown) = run_answered("hashSetAddDuringForEach");
     assert_eq!(
         text.as_deref(),
         Some("s1 s2 => java.util.ConcurrentModificationException:null")
@@ -304,13 +312,33 @@ fn a_set_changed_during_a_bulk_traversal_is_counted() {
 /// `put` to its map (and its iterator fails fast).
 #[test]
 fn map_writes_behind_a_view_stream_are_counted() {
-    for method in ["mapViewPutDuringForEach", "mapViewPutBeforeTerminal"] {
-        let (_, unknown) = run(method);
-        assert!(
-            unknown
-                .iter()
-                .any(|(call, _)| call.ends_with("#spliterator()Ljava/util/Spliterator;")),
-            "{method}: {unknown:?}"
-        );
-    }
+    let (text, unknown) = run_answered("mapViewPutBeforeTerminal");
+    assert_eq!(text.as_deref(), Some(" => [a]"));
+    assert!(
+        unknown
+            .iter()
+            .any(|(call, _)| call.ends_with("#spliterator()Ljava/util/Spliterator;")),
+        "mapViewPutBeforeTerminal: {unknown:?}"
+    );
+}
+
+/// The counted `TreeMap` copy constructor leaves the map uncertain, so
+/// obtaining its `values` view counts; under #705 that counted view is an
+/// unknown reference and the stream taken from it is refused.
+#[test]
+fn a_view_of_a_map_a_counted_constructor_made_is_refused() {
+    let (answer, unknown) = run("mapViewPutDuringForEach");
+    assert!(
+        matches!(&answer, Err(NativeError::UnknownValueUsed { call })
+            if call.owner == "java/util/Map" && call.name == "values"
+                && call.descriptor == "()Ljava/util/Collection;"),
+        "{answer:?}"
+    );
+    assert_eq!(
+        unknown,
+        vec![
+            ("java/util/Map#values()Ljava/util/Collection;".to_owned(), 1),
+            ("java/util/TreeMap#<init>(Ljava/util/Map;)V".to_owned(), 2),
+        ]
+    );
 }

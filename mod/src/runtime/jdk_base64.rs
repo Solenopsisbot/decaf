@@ -303,7 +303,7 @@ fn invoke_encoder<H: Host>(
                     return Ok(None);
                 };
                 let signed: Vec<i8> = encoded.iter().map(|byte| *byte as i8).collect();
-                let Some(target) = rt.arrays.get_mut(&key) else {
+                let Some(target) = rt.array_data_mut(&key) else {
                     return Ok(None);
                 };
                 if target.copy_bytes(0, &signed, 0, signed.len()).is_none() {

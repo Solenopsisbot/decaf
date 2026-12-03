@@ -369,7 +369,7 @@ impl<H: Host> Runtime<'_, H> {
                     let escaped = self.escape_translation_arg(&value, class, method)?;
                     if let Some(array_key) = crate::host_array::array_key(array)
                         && let Some(crate::array_data::ArrayData::Ref(elements)) =
-                            self.arrays.get_mut(array_key)
+                            self.array_data_mut(array_key)
                         && let Some(slot) = elements.get_mut(index)
                     {
                         *slot = escaped.clone();

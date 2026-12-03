@@ -200,17 +200,13 @@ fn string_join_prints_jar_char_sequences_through_their_to_string() {
     assert_eq!(unknown, Vec::new());
 }
 
-/// JDK 25: `2|false`: `removeEldestEntry` evicts. Skipping that callback
-/// counts the put and taints every later observation of the map.
-///
-/// Exactly: the first `put` is counted as the JDK `LinkedHashMap.put` whose
-/// `afterNodeInsertion` would call `removeEldestEntry` back. From then on the
-/// map is tainted, so the two later puts, `size()` and `containsKey` each count
-/// once against the jar class. The answer text is the counted placeholder
-/// (`0|false`), not the JVM's, so it is deliberately not asserted.
+/// JDK 25: `2|false`: `removeEldestEntry` evicts. Opaque puts must count,
+/// and later reads cannot trust the map snapshot left by those calls.
 #[test]
 fn an_lru_map_counts_its_puts() {
     let (_, unknown) = run("lru");
+    // Owners pinned: the override's own calls and the one `super.put` that
+    // reaches `LinkedHashMap`, so a count moving between them is noticed.
     assert_eq!(
         unknown,
         calls(&[

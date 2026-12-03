@@ -103,11 +103,17 @@ pub(crate) fn call<H: crate::Host>(
                 } else {
                     Value::Ref(None)
                 };
+                runtime
+                    .fields
+                    .remove(crate::reachable_taint::STATICS_SCANNED);
                 runtime.fields.insert(state_key, value.clone());
                 return Some(Ok(value));
             }
             ("set", "(Ljava/lang/Object;)V") => {
                 let value = args.first()?.clone();
+                runtime
+                    .fields
+                    .remove(crate::reachable_taint::STATICS_SCANNED);
                 runtime.fields.insert(state_key, value);
                 return Some(Ok(Value::Void));
             }
@@ -137,11 +143,17 @@ pub(crate) fn call<H: crate::Host>(
                 Ok(None) => return Some(runtime.host.invoke(r, &[])),
                 Err(error) => return Some(Err(error)),
             };
+            runtime
+                .fields
+                .remove(crate::reachable_taint::STATICS_SCANNED);
             runtime.fields.insert(state_key, result.clone());
             Some(Ok(result))
         }
         ("set", "(Ljava/lang/Object;)V") => {
             let value = args.first()?.clone();
+            runtime
+                .fields
+                .remove(crate::reachable_taint::STATICS_SCANNED);
             runtime.fields.insert(state_key, value);
             Some(Ok(Value::Void))
         }
