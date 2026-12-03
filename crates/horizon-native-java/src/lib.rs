@@ -3134,6 +3134,12 @@ pub trait Host {
         true
     }
 
+    /// Per-holder conservative provenance; false proves that no stored
+    /// element needs the opaque-reference walk. Custom hosts may opt out.
+    fn may_contain_unknown_values(&self, _value: &Value) -> bool {
+        true
+    }
+
     /// A marker may arrive from another interpreter sharing this host.
     fn note_unknown_values(&mut self) {}
 
@@ -9524,6 +9530,25 @@ impl Host for StdHost {
 
     fn mutable_collection_values(&self, value: &Value) -> Option<Vec<Value>> {
         self.mutable_values(value)
+    }
+
+    fn may_contain_unknown_values(&self, value: &Value) -> bool {
+        let Value::Host(handle) = value else {
+            return false;
+        };
+        let marker = handle.key();
+        // Views must use their backing row. Derived families have their own
+        // state, so only the plain-row case is classified by CollectionStore.
+        if !jar_object::spells_key(value)
+            && self.synchronized_target(marker) == marker
+            && !self.unmodifiable_collections.contains_key(marker)
+            && !self.reversed_views.contains_key(marker)
+            && !self.set_from_map_views.contains_key(marker)
+            && let Some(unknown) = self.mutable_collections.may_contain_unknown(marker)
+        {
+            return unknown;
+        }
+        unknown_observation::may_need_walk(value)
     }
 
     fn has_unknown_values(&self) -> bool {
@@ -22858,7 +22883,7 @@ pub struct NativeJar {
 
 /// Zero-length array backing a host answer such as `Thread.getStackTrace`
 /// that has no runtime-owned storage but must still satisfy `arraylength`.
-static EMPTY_ARRAY_DATA: ArrayData = ArrayData::Ref(Vec::new());
+static EMPTY_ARRAY_DATA: ArrayData = ArrayData::Ref(array_data::ReferenceArray::empty());
 
 const MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_TOTAL: usize = 32 * 1024 * 1024;
@@ -31381,7 +31406,9 @@ impl<H: Host> Runtime<'_, H> {
         }
         for value in receiver.into_iter().chain(args) {
             unknown_observation::value_with_arrays(&*self.host, value, |array| {
-                self.owned_array(array).map(|items| items.into_owned())
+                let data = self.arrays.get(host_array::array_key(array)?)?;
+                data.may_contain_unknown()
+                    .then(|| data.values().into_owned())
             })?;
         }
         Ok(())
@@ -41006,7 +41033,7 @@ impl<H: Host> Runtime<'_, H> {
                     let data = if atype == 8 {
                         invoke_or_catch!(at, zeroed_byte_array(length))
                     } else {
-                        ArrayData::Ref(invoke_or_catch!(at, repeated_array_values(empty, length)))
+                        ArrayData::from(invoke_or_catch!(at, repeated_array_values(empty, length)))
                     };
                     stack.push(self.new_array_data(&class, data));
                 }

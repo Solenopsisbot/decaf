@@ -4,6 +4,22 @@
 use crate::runtime::{Host, MethodRef, NativeError, Value, unknown_value_call};
 use std::collections::BTreeSet;
 
+/// Whether this value can hide an opaque reference from the direct check.
+/// Mutable/nested holders remain conservative even when currently empty.
+#[inline(never)]
+pub(crate) fn may_need_walk(value: &Value) -> bool {
+    let Value::Host(handle) = value else {
+        return false;
+    };
+    match handle.kind() {
+        crate::runtime::HostKind::Class => false,
+        crate::runtime::HostKind::JarObject => handle.class().is_none_or(|class| {
+            !crate::runtime::jdk_closure::in_jdk_package(class) || crate::runtime::is_collection_owner(class)
+        }),
+        _ => true,
+    }
+}
+
 #[inline(never)]
 pub(crate) fn observes(r: &MethodRef) -> bool {
     matches!(
@@ -157,7 +173,7 @@ pub(crate) fn value_with_arrays<H: Host + ?Sized>(
     if let Some(call) = unknown_value_call(v) {
         return Err(NativeError::UnknownValueUsed { call });
     }
-    if !host.has_unknown_values() {
+    if !host.has_unknown_values() || !host.may_contain_unknown_values(v) {
         return Ok(());
     }
     if let Some(call) = find(host, v, &mut BTreeSet::new(), &mut arrays) {
@@ -185,6 +201,9 @@ fn find<H: Host + ?Sized>(
             continue;
         };
         if !seen.insert((handle.kind(), handle.key().to_owned())) {
+            continue;
+        }
+        if !host.may_contain_unknown_values(&v) {
             continue;
         }
         if let Some(items) = arrays(&v) {

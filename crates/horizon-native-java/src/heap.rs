@@ -3821,7 +3821,7 @@ mod tests {
             .insert(field("demo/Holder#1", "saved"), probe.clone());
         heap.arrays.insert(
             "[Ljava/lang/Object;#2".into(),
-            crate::array_data::ArrayData::Ref(vec![probe.clone()]),
+            crate::array_data::ArrayData::from(vec![probe.clone()]),
         );
         host.mutable_collections
             .insert("java/util/ArrayList#neutral3".into(), vec![probe]);
