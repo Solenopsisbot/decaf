@@ -36,11 +36,11 @@ pub(crate) const BOUND: &[(&str, &str)] = &[
     ),
     (
         "player_died",
-        "living_death (minecraft:player): ServerPlayer.die HEAD, once the death is not cancelled",
+        "living_death (minecraft:player): ServerPlayer.die HEAD, after Fabric ALLOW_DEATH and before NeoForge LivingDeathEvent",
     ),
     (
         "living_death",
-        "living_death: LivingEntity.die HEAD (mobs; listen only)",
+        "living_death: LivingEntity.die HEAD (mobs; listen only), after Fabric ALLOW_DEATH and before NeoForge LivingDeathEvent",
     ),
     (
         "server_stopping",
@@ -631,6 +631,15 @@ pub(crate) mod tests {
     /// [`SOURCES`] and `extra` (compile-only stubs outside `demo/` and `demoprobe/` are
     /// left out).
     fn jar_bytes_with(id: &str, extra: &[(&str, &str)], mixins: &[&str]) -> Vec<u8> {
+        jar_bytes_from(id, SOURCES.iter().chain(extra), mixins)
+    }
+
+    /// [`jar_bytes_with`] over exactly `sources` (which hold `demoprobe/Main.java`).
+    fn jar_bytes_from<'a>(
+        id: &str,
+        sources: impl IntoIterator<Item = &'a (&'a str, &'a str)>,
+        mixins: &[&str],
+    ) -> Vec<u8> {
         let root = std::env::temp_dir().join(format!(
             "horizon-java-mod-hooks-{id}-{}",
             std::process::id()
@@ -638,7 +647,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let (src, classes) = (root.join("src"), root.join("classes"));
         let mut paths = Vec::new();
-        for (path, body) in SOURCES.iter().chain(extra) {
+        for (path, body) in sources {
             let file = src.join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, body).unwrap();
@@ -1126,6 +1135,169 @@ pub(crate) mod tests {
             Some(attacker.marker())
         );
         assert!(attack_target(&state, 9, "minecraft:player").is_none());
+    }
+
+    /// A jar with all three Java moments of a player's death, each printing its name: a Fabric
+    /// `ALLOW_DEATH` listener, a `ServerPlayer.die` HEAD Mixin, and a NeoForge `LivingDeathEvent`
+    /// listener that cancels the death when `cancel`.
+    fn death_order_jar(cancel: bool) -> LoadedJar {
+        let main = format!(
+            "package demoprobe; \
+             import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents; \
+             import net.neoforged.neoforge.common.NeoForge; \
+             import net.neoforged.neoforge.event.entity.living.LivingDeathEvent; \
+             public final class Main {{ public void onInitialize() {{ \
+               ServerLivingEntityEvents.ALLOW_DEATH.register((entity, source, amount) -> {{ \
+                 System.out.println(\"allow\"); return true; }}); \
+               NeoForge.EVENT_BUS.addListener(LivingDeathEvent.class, e -> {{ \
+                 System.out.println(\"event\"); e.setCanceled({cancel}); }}); \
+             }} }}"
+        );
+        let head = "package demo; \
+             import net.minecraft.server.level.ServerPlayer; \
+             import net.minecraft.world.damagesource.DamageSource; \
+             import org.spongepowered.asm.mixin.Mixin; \
+             import org.spongepowered.asm.mixin.injection.*; \
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; \
+             @Mixin(ServerPlayer.class) public class HeadMixin { \
+               @Inject(method = \"die\", at = @At(\"HEAD\")) \
+               private void onDie(DamageSource source, CallbackInfo ci) { System.out.println(\"head\"); } }";
+        let stubs: &[(&str, &str)] = &[
+            (
+                "net/fabricmc/fabric/api/event/Event.java",
+                "package net.fabricmc.fabric.api.event; \
+                 public abstract class Event<T> { public abstract void register(T listener); }",
+            ),
+            (
+                "net/fabricmc/fabric/api/entity/event/v1/ServerLivingEntityEvents.java",
+                "package net.fabricmc.fabric.api.entity.event.v1; \
+                 import net.fabricmc.fabric.api.event.Event; \
+                 public final class ServerLivingEntityEvents { \
+                   public static Event<AllowDeath> ALLOW_DEATH; \
+                   public interface AllowDeath { boolean allowDeath(net.minecraft.world.entity.LivingEntity entity, \
+                     net.minecraft.world.damagesource.DamageSource source, float amount); } }",
+            ),
+            (
+                "net/minecraft/world/entity/LivingEntity.java",
+                "package net.minecraft.world.entity; public class LivingEntity {}",
+            ),
+            (
+                "net/neoforged/bus/api/Event.java",
+                "package net.neoforged.bus.api; public abstract class Event { protected Event() {} }",
+            ),
+            (
+                "net/neoforged/bus/api/ICancellableEvent.java",
+                "package net.neoforged.bus.api; public interface ICancellableEvent { \
+                 default void setCanceled(boolean canceled) {} }",
+            ),
+            (
+                "net/neoforged/bus/api/IEventBus.java",
+                "package net.neoforged.bus.api; public interface IEventBus { \
+                 <T extends Event> void addListener(Class<T> type, java.util.function.Consumer<T> l); }",
+            ),
+            (
+                "net/neoforged/neoforge/common/NeoForge.java",
+                "package net.neoforged.neoforge.common; \
+                 public class NeoForge { public static final net.neoforged.bus.api.IEventBus EVENT_BUS = null; }",
+            ),
+            (
+                "net/neoforged/neoforge/event/entity/living/LivingDeathEvent.java",
+                "package net.neoforged.neoforge.event.entity.living; \
+                 public class LivingDeathEvent extends net.neoforged.bus.api.Event \
+                 implements net.neoforged.bus.api.ICancellableEvent {}",
+            ),
+        ];
+        let own = [
+            ("demoprobe/Main.java", main.as_str()),
+            ("demo/HeadMixin.java", head),
+        ];
+        let sources: Vec<&(&str, &str)> = SOURCES
+            .iter()
+            .filter(|(path, _)| *path != "demoprobe/Main.java")
+            .chain(stubs)
+            .chain(&own)
+            .collect();
+        let bytes = jar_bytes_from("deathorder", sources, &["HeadMixin"]);
+        let jar = Arc::new(NativeJar::from_bytes(&bytes).unwrap());
+        let imc = crate::runtime::neoforge_imc::ImcBus::default();
+        let Ok(loaded) = crate::load_jar("deathorder.jar".into(), jar, &[], &imc, None) else {
+            panic!("deathorder did not load")
+        };
+        loaded
+    }
+
+    /// The mod's `living_death`, as the game installs it.
+    struct DeathBridge(Arc<crate::HorizonJava>);
+
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for DeathBridge {
+        fn living_death(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut mod_api::LivingDeathEvent<'_>,
+        ) -> mod_api::Flow {
+            mod_api::Hooks::living_death(&*self.0, host, event)
+        }
+    }
+
+    /// A player's death runs its three Java moments in Java's order: Fabric's `ALLOW_DEATH`
+    /// (`hurtServer`), then the `ServerPlayer.die` HEAD Mixin, then NeoForge's `LivingDeathEvent`
+    /// (posted inside `die`, after its HEAD injections). A NeoForge cancel comes after the HEAD
+    /// callback ran, so it cannot keep it from running; it still cancels the death.
+    #[test]
+    fn a_players_death_runs_allow_death_then_die_head_then_living_death_event() {
+        const UUID: u128 = 0x00aa_00aa_00aa_00aa_00aa_00aa_00aa_00aa;
+        crate::test_log::install();
+        for cancel in [false, true] {
+            let java = Arc::new(crate::HorizonJava::default());
+            {
+                let mut state = crate::game_dispatch::lock_state(&java);
+                state.jars.push(death_order_jar(cancel));
+                state.players = vec![FacadePlayer {
+                    uuid: UUID,
+                    name: "Alex".into(),
+                    level: Some("minecraft:overworld".into()),
+                    entity_id: Some(7),
+                    session: 1,
+                    life: 0,
+                }];
+            }
+            let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+                "horizon_java",
+                Box::new(DeathBridge(Arc::clone(&java))),
+            )]
+            .into();
+            let mut host = mod_api::testing::FakeHost::new();
+            host.join(UUID, 7);
+            let mut cancelled = false;
+            mod_api::testing::with_mods(mods.clone(), || {
+                mod_api::__private::part_tests::install_parts_fixture(&mods)
+                    .expect("install the parts");
+                let source = mod_api::HurtSource {
+                    damage_type: "minecraft:lava",
+                    causing: 0,
+                    direct: 0,
+                    direct_type: None,
+                    position: None,
+                };
+                mod_api::dispatch_living_death(
+                    &mut host,
+                    7,
+                    "minecraft:player",
+                    &source,
+                    None,
+                    &mut cancelled,
+                );
+            });
+            let mut state = crate::game_dispatch::lock_state(&java);
+            // What Java printed, in order: the logged lines, then whatever is still unlogged.
+            let ours = |line: &str| ["allow", "head", "event"].contains(&line);
+            let mut printed = crate::test_log::take_printed("deathorder", ours);
+            printed.extend(stdout(&mut state, 0).into_iter().filter(|line| ours(line)));
+            assert_eq!(printed, ["allow", "head", "event"], "{cancel}");
+            assert_eq!(cancelled, cancel);
+            assert_eq!(state.jars[0].row.game_hooks.ran, 1, "{cancel}");
+        }
     }
 
     /// `server_stopping` v2 is not told after a failed start or tick loop, where vanilla's

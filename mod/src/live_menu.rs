@@ -112,6 +112,12 @@ pub(crate) struct Bridge {
     layouts: BTreeMap<String, BTreeMap<String, Result<MenuLayout, String>>>,
     /// What each player's `ServerPlayer.tick` check read at `entity_tick_pre`.
     tick_facts: BTreeMap<u128, TickFacts>,
+    /// Players who logged out while a jar held a Java menu for them, with their `ServerPlayer`'s
+    /// game objects. `PlayerList.remove` posts the logout before `Player.remove` closes the
+    /// menu, so the logout's listeners still see it held; the close (a disconnect's) runs from
+    /// the removal hooks that follow ([`close_held`]), and only then is the old `ServerPlayer`
+    /// forgotten ([`finish_disconnect`]).
+    pub(crate) disconnecting: BTreeMap<u128, Vec<crate::runtime::GameObject>>,
 }
 
 impl Bridge {
@@ -1386,7 +1392,7 @@ pub(crate) fn record(state: &mut State, prepared: Prepared, applied: Applied) {
 }
 
 /// The window a jar holds a Java menu in for the player, if any.
-fn held_window(state: &State, uuid: u128) -> Option<i32> {
+pub(crate) fn held_window(state: &State, uuid: u128) -> Option<i32> {
     state.jars.iter().find_map(|jar| {
         jar.host
             .player_open_menu(uuid)
@@ -1549,16 +1555,25 @@ pub(crate) fn player_tick(java: &crate::HorizonJava, host: &mut dyn ServerHost, 
 
 /// Sunrise closed window `window` (the player closed it, walked away, died, or left): the jar
 /// that holds its Java menu runs `doCloseContainer` with the flags vanilla would see. A player
-/// Sunrise still has is a live close, or a killed one when they are dying (Sunrise closes a dead
-/// player's menu with `MenuRemoval::Killed`); one it no longer has left (Sunrise tells the close
-/// after the disconnect). `false` when no jar holds that window.
+/// whose logout was told, or whom Sunrise no longer has, left (Sunrise tells the close after
+/// the logout, as `Player.remove` follows `PlayerList.remove`'s logout event); a player it still
+/// has is a live close, or a killed one when they are dying (Sunrise closes a dead player's menu
+/// with `MenuRemoval::Killed`). `false` when no jar holds that window.
 pub(crate) fn close_held(
     java: &dyn crate::game_dispatch::LockState,
     host: &mut dyn ServerHost,
     uuid: u128,
     window: i32,
 ) -> bool {
+    let disconnecting = java
+        .lock_state()
+        .live_menus
+        .disconnecting
+        .contains_key(&uuid);
     let removal = match host.player(uuid) {
+        // A player whose logout was told: `Player.remove` after `PlayerList.remove`'s logout,
+        // whether or not Sunrise can still read them.
+        _ if disconnecting => Removal::Disconnected,
         None => Removal::Disconnected,
         Some(player) => {
             let dying = host
@@ -1583,7 +1598,25 @@ pub(crate) fn close_held(
         let applied = apply_and_show(host, &prepared, || java.lock_state());
         record(&mut java.lock_state(), prepared, applied);
     }
+    if disconnecting {
+        finish_disconnect(&mut java.lock_state(), uuid);
+    }
     true
+}
+
+/// A logged-out player's menu closed: their old `ServerPlayer` is gone now, and so is what the
+/// jars kept for it (its game objects, its menus), as `player_logged_out` does for a player who
+/// held no Java menu.
+pub(crate) fn finish_disconnect(state: &mut State, uuid: u128) {
+    let Some(objects) = state.live_menus.disconnecting.remove(&uuid) else {
+        return;
+    };
+    for object in &objects {
+        crate::game_hooks::forget(state, object);
+    }
+    for jar in &mut state.jars {
+        jar.host.server_player_removed(uuid);
+    }
 }
 
 /// The player's `ServerPlayer` is going (a logout, a respawn's new player): a Java menu a jar
