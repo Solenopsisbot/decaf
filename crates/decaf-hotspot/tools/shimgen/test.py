@@ -21,17 +21,27 @@ def jar(path, classes, metadata=None):
             z.writestr('fabric.mod.json', json.dumps(metadata))
 
 
-def exercise(work, hotspot):
+def exercise(work, hotspot, interpreter=None):
     here = Path(__file__).resolve().parent
     src = here / 'tests'
     rt = here.parents[1] / 'java/decaf/rt'
     api, mod, out = work / 'api.jar', work / 'mod.jar', work / 'generated'
-    run('javac', '--release', '25', '-d', work / 'api', src / 'Surface.java')
+    data = work / 'LibraryData.java'
+    data.write_text('package lib; public class LibraryData { public final String text; public final boolean flag;'
+                    ' public LibraryData(String text, boolean flag) { this.text=text; this.flag=flag; } }')
+    lib = work / 'library.jar'
+    run('javac', '--release', '25', '-d', work / 'lib', data)
+    jar(lib, work / 'lib')
+    identifier = work / 'Identifier.java'
+    identifier.write_text('package net.minecraft.resources; public class Identifier extends '
+                          'net.minecraft.shimtest.Surface<Integer> {}')
+    run('javac', '--release', '25', '-cp', lib, '-d', work / 'api', src / 'Surface.java', identifier)
     jar(api, work / 'api')
-    run('javac', '--release', '25', '-cp', api, '-d', work / 'mod', src / 'Probe.java')
+    source_cp = os.pathsep.join(map(str, [api, lib]))
+    run('javac', '--release', '25', '-cp', source_cp, '-d', work / 'mod', src / 'Probe.java')
     jar(mod, work / 'mod', {'schemaVersion': 1, 'id': 'shimtest', 'version': '1',
                             'entrypoints': {'main': ['mod.Probe']}})
-    run('python3', here / 'build.py', out, api)
+    run('python3', here / 'build.py', out, api, '--classpath', lib)
     with zipfile.ZipFile(out / 'shims.jar') as z:
         for name in z.namelist():
             assert b'BODY_SHOULD_NEVER_SURVIVE' not in z.read(name), name
@@ -39,21 +49,40 @@ def exercise(work, hotspot):
     run('javac', '--release', '25', '-d', runtime, *sorted(rt.rglob('*.java')))
     run('javac', '--release', '25', '-cp', runtime, '-d', recording, here / 'SpikeShimGen.java', here / 'BridgeLanes.java', src / 'LaneProbe.java',
         src / 'Bridge.java', src / 'Run.java')
-    cp = os.pathsep.join(map(str, [runtime, out / 'shims.jar']))
+    cp = os.pathsep.join(map(str, [runtime, out / 'shims.jar', lib]))
     run('java', '-Xverify:all', '-cp', str(recording) + os.pathsep + cp, 'decaf.rt.Run', out / 'facts.txt', mod)
     if hotspot:
-        # Use a plain mod object to isolate the single counted call.
+        # The mod is compiled against real declarations and run without the API jar.
         main = work / 'Entry.java'
         main.write_text('package mod; public class Entry { public void onInitialize() {'
-                        ' if(net.minecraft.shimtest.Surface.absent(9)!=0) throw new AssertionError(); } }')
-        run('javac', '--release', '25', '-cp', api, '-d', work / 'entry', main)
+                        ' if(net.minecraft.shimtest.Surface.absent(9)!=0) throw new AssertionError();'
+                        ' if(!net.minecraft.resources.Identifier.isValidNamespace("runes")) throw new AssertionError();'
+                        ' net.minecraft.shimtest.Surface.Middle alias = new Child();'
+                        ' if(alias.inheritedNumber()!=0) throw new AssertionError();'
+                        ' try { new net.minecraft.shimtest.Surface.ExternalThread(); }'
+                        ' catch(RuntimeException ex) { if(!ex.getClass().getName().equals("decaf.rt.Refused")) throw ex; } }'
+                        ' static final class Child extends net.minecraft.shimtest.Surface.Middle {} }')
+        run('javac', '--release', '25', '-cp', source_cp, '-d', work / 'entry', main)
         jar(mod, work / 'entry', {'schemaVersion': 1, 'id': 'shimtest', 'version': '1',
                                   'entrypoints': {'main': ['mod.Entry']}})
         p = run(hotspot, 'run', '--facts', out / 'facts.txt', '--cp', cp, '--kind', 'main', mod,
                 capture_output=True, text=True)
         report = json.loads(p.stdout)
-        assert report['failed'] == [] and report['bridge_refusals'] == [], report
-        assert report['unknown_host_calls'] == [['net/minecraft/shimtest/Surface#absent(I)I', 1]], report
+        assert report['failed'] == [] and len(report['bridge_refusals']) == 1, report
+        counts = dict(report['unknown_host_calls'])
+        for key in ['Surface#absent(I)I', 'Surface$Middle#inheritedNumber()I', 'Surface$ExternalThread#<init>()V']:
+            assert counts['net/minecraft/shimtest/' + key] == 1, report
+        assert 'net/minecraft/shimtest/Surface#inheritedNumber()I' not in counts, report
+        assert not any('isValidNamespace' in key for key in counts), report
+        if interpreter:
+            canonical = run(interpreter, '--json', mod, 'main', capture_output=True, text=True)
+            oracle = json.loads(canonical.stdout)
+            assert oracle['status'] == 'ok', oracle
+            # The bounded interpreter can create a marker for ExternalThread. HotSpot
+            # must count the refusal because constructing a JDK Thread has side effects.
+            member = 'net/minecraft/shimtest/Surface$Middle#inheritedNumber()I'
+            assert dict(oracle['unknown_host_calls'])[member] == counts[member], (oracle, report)
+            assert not any('isValidNamespace' in key for key, _ in oracle['unknown_host_calls']), oracle
     print('shimgen fixture passed' + (' including StdHost counted path' if hotspot else ''))
 
 
@@ -61,7 +90,8 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('scratch', type=Path)
     p.add_argument('--hotspot', type=Path)
+    p.add_argument('--interpreter', type=Path, help='compare the owner-sensitive methods against Decaf')
     args = p.parse_args()
     args.scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.scratch) as tmp:
-        exercise(Path(tmp).resolve(), args.hotspot)
+        exercise(Path(tmp).resolve(), args.hotspot, args.interpreter)

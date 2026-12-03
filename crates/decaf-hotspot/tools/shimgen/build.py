@@ -21,8 +21,13 @@ def expand(path, work, origins):
             children = versions
         else:
             yield path
-            children = sorted(n for n in jar.namelist() if n.startswith(('META-INF/jars/', 'META-INF/jarjar/'))
-                              and n.endswith('.jar') and not Path(n).name.startswith('mixinextras-'))
+            if 'fabric.mod.json' in jar.NameToInfo:
+                metadata = json.loads(jar.read('fabric.mod.json'))
+                children = [entry['file'] for entry in metadata.get('jars', [])
+                            if not Path(entry['file']).name.startswith('mixinextras-')]
+            else:
+                children = sorted(n for n in jar.namelist() if n.startswith(('META-INF/jars/', 'META-INF/jarjar/'))
+                                  and n.endswith('.jar') and not Path(n).name.startswith('mixinextras-'))
         for name in children:
             data = jar.read(name)
             digest = hashlib.sha256(data).hexdigest()
@@ -32,12 +37,39 @@ def expand(path, work, origins):
             yield from expand(child, work, origins)
 
 
+def select_fabric_modules(inputs, rules, roots, metadata, loader, origins, here, stage, classes, classpath):
+    # The distribution identifies its modules. Newer packs can also introduce an
+    # official module carrying the Fabric API lifecycle marker.
+    modules = {meta['id'] for p, meta in metadata.items()
+               if 'fabric-api:module-lifecycle' in meta.get('custom', {})
+               or (p in inputs and p not in roots and meta['id'].startswith('fabric-'))}
+    candidates = {p: meta for p, meta in metadata.items() if meta['id'] in modules}
+    if candidates:
+        if not loader:
+            raise ValueError("Fabric API version selection requires Fabric Loader")
+        table = stage / 'versions.tsv'
+        table.write_text(''.join(f"{meta['id']}\t{meta['version']}\t{p}\n"
+                                 for p, meta in candidates.items()))
+        tool_cp = os.pathsep.join([str(classes), str(loader), classpath])
+        subprocess.run(['javac', '--release', '25', '-cp', tool_cp, '-d', classes,
+                        here / 'fabric/FabricVersions.java'], check=True)
+        result = subprocess.run(['java', '-cp', tool_cp, 'decaf.tools.FabricVersions', table],
+                                check=True, text=True, capture_output=True)
+        winners = {k: Path(v) for k, v in (line.split('\t', 1) for line in result.stdout.splitlines())}
+        inputs = list(dict.fromkeys([*(winners[metadata[p]['id']] if p in candidates else p
+                                       for p in inputs), *winners.values()]))
+        rules = [p for p in rules if p not in candidates]
+        for mod_id, path in winners.items():
+            origins.append([f"selected:{mod_id}@{metadata[path]['version']}", hashlib.sha256(path.read_bytes()).hexdigest()])
+    return inputs, rules
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path)
     parser.add_argument('api', type=Path, nargs='+')
-    parser.add_argument('--fabric-rules', type=Path, action='append', default=[], metavar='MOD_JAR',
-                        help="Include this mod's declared class tweakers in a pack-specific surface")
+    parser.add_argument('--fabric-rules', '--fabric-pack', type=Path, action='append', default=[], metavar='MOD_JAR',
+                        help="Resolve this pack mod's nested API modules and apply its declared class tweakers")
     parser.add_argument('--neoforge-rules', type=Path, action='append', default=[], metavar='MOD_JAR',
                         help="Include the access transformers declared by this mod and its nested jars")
     parser.add_argument('--classpath', default='', help="Real libraries used for host-value adapters")
@@ -60,20 +92,23 @@ def main():
             origins.append([path.name, hashlib.sha256(path.read_bytes()).hexdigest()])
             inputs.extend(expand(path, stage, origins))
         tweakers = []
-        loader = None
         rules = []
         for path in args.fabric_rules:
             origins.append([path.name, hashlib.sha256(path.read_bytes()).hexdigest()])
             rules.extend(expand(path, stage, origins))
-        for path in [*inputs, *rules]:
+        metadata = {}
+        for path in dict.fromkeys([*inputs, *rules]):
             with zipfile.ZipFile(path) as z:
-                if 'fabric.mod.json' not in z.namelist():
-                    continue
-                meta = json.loads(z.read('fabric.mod.json'))
-                if path in inputs and meta['id'] == 'fabricloader':
-                    loader = path
-                if 'accessWidener' in meta:
-                    tweakers.append([str(path), meta['id'], meta['accessWidener']])
+                if 'fabric.mod.json' in z.NameToInfo:
+                    metadata[path] = json.loads(z.read('fabric.mod.json'))
+        loader = next((p for p in inputs if metadata.get(p, {}).get('id') == 'fabricloader'), None)
+        if rules:
+            inputs, rules = select_fabric_modules(inputs, rules, args.api, metadata, loader, origins,
+                                                 here, stage, classes, args.classpath)
+        for path in dict.fromkeys([*inputs, *rules]):
+            meta = metadata.get(path, {})
+            if 'accessWidener' in meta:
+                tweakers.append([str(path), meta['id'], meta['accessWidener']])
         if tweakers:
             if not loader:
                 raise ValueError("Fabric class tweakers require the matching Fabric Loader jar")

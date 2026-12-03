@@ -73,7 +73,8 @@ final class HostAdapters {
                 cb.withMethodBody(m.name(), mt, ACC_PUBLIC, c -> {
                     if (m.id() >= 0) {
                         if (BridgeLanes.emit(c, m.id(), true, mt)) return;
-                        dispatch(c, m.id(), true, mt, 1);
+                        BridgeLanes.route(c, m.id());
+                        dispatchArguments(c, true, mt, 1);
                     } else {
                         c.ldc(m.owner()).ldc(m.name()).ldc(m.desc()).aload(0).invokestatic(BRIDGE, "arg", ARG);
                         args(c, mt, 1);

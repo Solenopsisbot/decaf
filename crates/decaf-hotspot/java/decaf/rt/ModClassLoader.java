@@ -14,6 +14,7 @@ import java.lang.classfile.Instruction;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.instruction.FieldInstruction;
+import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.LookupSwitchInstruction;
 import java.lang.classfile.instruction.TableSwitchInstruction;
@@ -69,8 +70,9 @@ public final class ModClassLoader extends URLClassLoader {
         try (var rows = Files.newBufferedReader(Path.of(facts))) {
             String first = rows.readLine();
             if (first != null && first.startsWith("# decaf-shims 1 ")) {
-                shims = ShimFields.index(parent, first.substring("# decaf-shims 1 ".length()));
-                fullFields = new ShimFields(this, shims);
+                var index = ShimFields.index(parent, first.substring("# decaf-shims 1 ".length()));
+                shims = index.classes();
+                fullFields = new ShimFields(this, index);
                 return;
             }
             fullFields = null;
@@ -141,6 +143,7 @@ public final class ModClassLoader extends URLClassLoader {
         for (MethodModel mm : cm.methods()) {
             if (mm.code().isEmpty()) continue;
             for (CodeElement e : mm.code().get()) {
+                if (e instanceof InvokeInstruction call && fullFields != null && fullFields.routedOwner(call) != null) return true;
                 if (e instanceof FieldInstruction fi && rewritesField(fi)) return true;
                 if (e instanceof InvokeDynamicInstruction idi && isLambda(idi)) return true;
             }
@@ -187,6 +190,29 @@ public final class ModClassLoader extends URLClassLoader {
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_Object.arrayType()));
 
     void rewrite(java.lang.classfile.CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next) {
+        if (coe instanceof InvokeInstruction call && fullFields != null) {
+            String symbolic = fullFields.routedOwner(call);
+            if (symbolic == null) { cob.with(coe); return; }
+            var kind = switch (call.opcode()) {
+                case INVOKEVIRTUAL -> DirectMethodHandleDesc.Kind.VIRTUAL;
+                case INVOKEINTERFACE -> DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL;
+                case INVOKESTATIC -> call.isInterface() ? DirectMethodHandleDesc.Kind.INTERFACE_STATIC : DirectMethodHandleDesc.Kind.STATIC;
+                case INVOKESPECIAL -> call.isInterface() ? DirectMethodHandleDesc.Kind.INTERFACE_SPECIAL : DirectMethodHandleDesc.Kind.SPECIAL;
+                default -> throw new AssertionError(call.opcode());
+            };
+            var owner = call.owner().asSymbol();
+            var type = call.typeSymbol();
+            var target = MethodHandleDesc.ofMethod(kind, owner, call.name().stringValue(), type);
+            if (call.opcode() != Opcode.INVOKESTATIC)
+                type = type.insertParameterTypes(0, call.opcode() == Opcode.INVOKESPECIAL
+                        ? ClassDesc.ofInternalName(source.substring(0, source.lastIndexOf('#'))) : owner);
+            var bootstrap = MethodHandleDesc.ofMethod(DirectMethodHandleDesc.Kind.STATIC,
+                    ClassDesc.of("decaf.rt.SymbolicCall"), "bootstrap", MethodTypeDesc.of(CD_CallSite,
+                            CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_MethodHandle, CD_String));
+            cob.invokedynamic(DynamicCallSiteDesc.of(bootstrap, call.name().stringValue(), type,
+                    target, symbolic));
+            return;
+        }
         if (coe instanceof FieldInstruction fi && fullFields != null) {
             var access = fullFields.resolve(fi);
             if (access == null) cob.with(coe);

@@ -130,6 +130,16 @@ fn register(env: &mut JNIEnv) -> Result<(), String> {
             "(Ljava/lang/String;)Ljava/lang/RuntimeException;",
             bridge::refuse as *mut c_void,
         ),
+        n(
+            "alias",
+            "(ILjava/lang/String;)I",
+            bridge::alias as *mut c_void,
+        ),
+        n(
+            "refuseConstructor",
+            "(ILjava/lang/String;)Ljava/lang/RuntimeException;",
+            bridge::refuse_constructor as *mut c_void,
+        ),
         n("nop", "()V", bridge::nop as *mut c_void),
         n("hot", "(J)J", bridge::hot as *mut c_void),
     ];
@@ -189,6 +199,17 @@ fn extract_nested(jar: &Path, out: &Path, found: &mut Vec<String>) -> Result<(),
 }
 
 fn main() {
+    // JNI, HotSpot and debug interpreter callbacks share this native stack.
+    std::thread::Builder::new()
+        .name("decaf-jvm".to_owned())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(driver)
+        .expect("start JVM worker")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+fn driver() {
     let args = parse_args();
     use std::io::Write;
     let mut output: Box<dyn Write> = match args.report_file {
@@ -413,6 +434,7 @@ fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String>
     let mut report = bridge::with(|s| {
         let outside = bridge::outside_context_refusals();
         let counted = s.host.unknown_host_call_count() + s.refusals.len() + outside;
+        let unknown_calls = s.unknown_calls();
         let listeners = s.host.game_listeners(&jar, server);
         json!({
             "status": "ok",
@@ -422,8 +444,8 @@ fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String>
             "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), counted),
             "failed": failures,
             "host_calls": s.host_calls,
-            "unknown_host_call_count": s.host.unknown_host_call_count(),
-            "unknown_host_calls": s.host.unknown_host_calls(),
+            "unknown_host_call_count": s.unknown_count(),
+            "unknown_host_calls": unknown_calls,
             "bridge_refusals": s.refusals,
             "outside_context_refusals": outside,
             "registrations": s.host.registrations().iter()

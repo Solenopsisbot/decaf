@@ -45,6 +45,7 @@ impl From<jni::errors::Error> for Fail {
 
 pub struct State {
     pub host: StdHost,
+    aliases: HashMap<(usize, String), jint>,
     pub facts: Facts,
     /// Java id → the value it stands for.
     by_id: HashMap<i64, Value>,
@@ -57,6 +58,7 @@ pub struct State {
     /// Lambdas that crossed into the host, with their keys (for the tick bench).
     pub lambdas: Vec<(String, GlobalRef)>,
     pub refusals: Vec<String>,
+    constructor_counts: std::collections::BTreeMap<String, usize>,
     pub host_calls: u64,
     /// The interpreter's model layer: a `Runtime` over this empty jar (see `invoke`).
     models: NativeJar,
@@ -95,6 +97,7 @@ impl State {
     pub fn new(host: StdHost, facts: Facts) -> Self {
         Self {
             host,
+            aliases: HashMap::new(),
             facts,
             by_id: HashMap::new(),
             by_value: HashMap::new(),
@@ -104,10 +107,24 @@ impl State {
             enum_values: HashMap::new(),
             lambdas: Vec::new(),
             refusals: Vec::new(),
+            constructor_counts: Default::default(),
             host_calls: 0,
             models: NativeJar::default(),
             host_only: std::env::var_os("DECAF_HOST_ONLY").is_some(),
         }
+    }
+
+    pub fn unknown_calls(&self) -> Vec<(String, usize)> {
+        let mut counts: std::collections::BTreeMap<_, _> =
+            self.host.unknown_host_calls().into_iter().collect();
+        for (key, count) in &self.constructor_counts {
+            *counts.entry(key.clone()).or_default() += count;
+        }
+        counts.into_iter().collect()
+    }
+
+    pub fn unknown_count(&self) -> usize {
+        self.host.unknown_host_call_count() + self.constructor_counts.values().sum::<usize>()
     }
 
     fn method_ref(&self, member: usize) -> Result<(MethodRef, bool, bool), Fail> {
@@ -632,8 +649,12 @@ pub fn outside_context_refusals() -> usize {
     OUTSIDE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn dispatch<'l>(env: &mut JNIEnv<'l>, f: impl FnOnce(&mut JNIEnv<'l>) -> jobject) -> jobject {
-    decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
+fn dispatch<'l, T: Copy>(
+    env: &mut JNIEnv<'l>,
+    fallback: T,
+    f: impl FnOnce(&mut JNIEnv<'l>) -> T,
+) -> T {
+    decaf_hotspot::native::boundary(env, fallback, |env| {
         if !STATE
             .try_with(|s| s.try_borrow().is_ok_and(|s| s.is_some()))
             .unwrap_or(false)
@@ -644,7 +665,7 @@ fn dispatch<'l>(env: &mut JNIEnv<'l>, f: impl FnOnce(&mut JNIEnv<'l>) -> jobject
                 "decaf/rt/Refused",
                 "no active bridge context on this thread",
             );
-            return std::ptr::null_mut();
+            return fallback;
         }
         f(env)
     })
@@ -657,7 +678,7 @@ pub extern "system" fn call<'l>(
     recv: JObject<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
-    dispatch(&mut env, |env| {
+    dispatch(&mut env, std::ptr::null_mut(), |env| {
         match with(|s| s.call(env, member as usize, &recv, &args)) {
             Ok(o) => o.into_raw(),
             Err(f) => raise(env, f, || member_text(member)),
@@ -674,7 +695,7 @@ pub extern "system" fn call_named<'l>(
     recv: JObject<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
-    dispatch(&mut env, |env| {
+    dispatch(&mut env, std::ptr::null_mut(), |env| {
         let r = (|| -> Result<MethodRef, jni::errors::Error> {
             Ok(MethodRef {
                 owner: env.get_string(&owner)?.into(),
@@ -698,7 +719,7 @@ pub extern "system" fn get_static<'l>(
     _c: JClass<'l>,
     member: jint,
 ) -> jobject {
-    dispatch(&mut env, |env| {
+    dispatch(&mut env, std::ptr::null_mut(), |env| {
         match with(|s| s.get_static(env, member as usize)) {
             Ok(o) => o.into_raw(),
             Err(f) => raise(env, f, || member_text(member)),
@@ -712,7 +733,7 @@ pub extern "system" fn get_field<'l>(
     member: jint,
     recv: JObject<'l>,
 ) -> jobject {
-    dispatch(&mut env, |env| {
+    dispatch(&mut env, std::ptr::null_mut(), |env| {
         match with(|s| s.get_field(env, member as usize, &recv)) {
             Ok(o) => o.into_raw(),
             Err(f) => raise(env, f, || member_text(member)),
@@ -726,17 +747,80 @@ pub extern "system" fn refuse<'l>(
     _c: JClass<'l>,
     what: JString<'l>,
 ) -> jobject {
-    dispatch(&mut env, |env| {
+    dispatch(&mut env, std::ptr::null_mut(), |env| {
         let text: String = env.get_string(&what).map(Into::into).unwrap_or_default();
-        with(|s| s.refusals.push(text.clone()));
-        let msg = env.new_string(&text).unwrap_or_default();
-        env.new_object(
-            "decaf/rt/Refused",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&msg)],
+        refusal_exception(env, text)
+    })
+}
+
+fn refusal_exception(env: &mut JNIEnv, text: String) -> jobject {
+    with(|s| s.refusals.push(text.clone()));
+    let Ok(msg) = env.new_string(text) else {
+        return std::ptr::null_mut();
+    };
+    env.new_object(
+        "decaf/rt/Refused",
+        "(Ljava/lang/String;)V",
+        &[JValue::Object(&msg)],
+    )
+    .map(JObject::into_raw)
+    .unwrap_or(std::ptr::null_mut())
+}
+
+pub extern "system" fn alias(
+    mut env: JNIEnv,
+    _class: JClass,
+    declaration: jint,
+    owner: JString,
+) -> jint {
+    dispatch(&mut env, -1, |env| {
+        let Ok(owner) = env.get_string(&owner) else {
+            return -1;
+        };
+        let owner: String = owner.into();
+        let linked = with(|s| {
+            let key = (declaration as usize, owner);
+            if let Some(id) = s.aliases.get(&key) {
+                return Some(*id);
+            }
+            let mut member = s.facts.members.get(key.0)?.clone();
+            if member.owner == key.1 {
+                return Some(declaration);
+            }
+            let id = jint::try_from(s.facts.members.len()).ok()?;
+            member.owner.clone_from(&key.1);
+            s.facts.members.push(member);
+            s.aliases.insert(key, id);
+            Some(id)
+        });
+        linked.unwrap_or_else(|| {
+            raise(
+                env,
+                Fail::Refuse(format!("invalid symbolic alias for {declaration}")),
+                || "alias".into(),
+            );
+            -1
+        })
+    })
+}
+
+pub extern "system" fn refuse_constructor<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    member: jint,
+    parent: JString<'l>,
+) -> jobject {
+    dispatch(&mut env, std::ptr::null_mut(), |env| {
+        let key = member_text(member);
+        let Ok(parent) = env.get_string(&parent) else {
+            return std::ptr::null_mut();
+        };
+        let parent: String = parent.into();
+        with(|s| *s.constructor_counts.entry(key.clone()).or_default() += 1);
+        refusal_exception(
+            env,
+            format!("{key}: external superclass constructor {parent}"),
         )
-        .map(JObject::into_raw)
-        .unwrap_or(std::ptr::null_mut())
     })
 }
 

@@ -457,6 +457,10 @@ final class SpikeShimGen {
     /** Push member id, receiver (or null) and the boxed arguments; call Bridge.call. */
     static void dispatch(CodeBuilder code, int id, boolean instance, MethodTypeDesc mt, int firstSlot) {
         code.loadConstant(id);
+        dispatchArguments(code, instance, mt, firstSlot);
+    }
+
+    static void dispatchArguments(CodeBuilder code, boolean instance, MethodTypeDesc mt, int firstSlot) {
         if (instance) code.aload(0).invokestatic(BRIDGE, "arg", ARG);
         else code.aconst_null();
         args(code, mt, firstSlot);
