@@ -12,7 +12,12 @@ from api_facts import parse_class
 def report(directory, output):
     rows = (directory / 'facts.txt').read_text().splitlines()
     parents = {}
+    explicit = "# constructor-limits 1" in rows
+    refusals = {}
     for row in rows:
+        if row.startswith('X '):
+            _, owner, desc, parent = row.split()
+            refusals[owner, desc] = parent
         if row.startswith('C '):
             _, _, owner, parent, _, _ = row.split()
             parents[owner] = parent
@@ -47,8 +52,10 @@ def report(directory, output):
                 if ('$decaf$put$' + name, signature) in setters:
                     op = 'putstatic' if static else 'putfield'
                     print(route, owner, name, desc, op, 'bridge has no host write route', sep='\t', file=output)
-            elif name == '<init>' and (parent := external_parent(owner)):
-                print(route, owner, name, desc, 'constructor', 'external superclass ' + parent, sep='\t', file=output)
+            elif name == '<init>':
+                parent = refusals.get((owner, desc)) if explicit else external_parent(owner)
+                if parent:
+                    print(route, owner, name, desc, 'constructor', 'external superclass ' + parent, sep='\t', file=output)
             route += 1
 
 

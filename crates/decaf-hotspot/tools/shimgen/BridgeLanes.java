@@ -29,12 +29,16 @@ final class BridgeLanes {
         } catch (NoSuchMethodException e) { return false; }
     }
 
+    static void route(CodeBuilder code, int id) {
+        code.loadConstant(id).invokestatic(ClassDesc.of("decaf.rt.SymbolicCall"), "route", MethodTypeDesc.of(CD_int, CD_int));
+    }
+
     static boolean emit(CodeBuilder c, int id, boolean instance, MethodTypeDesc mt) {
         int n = mt.parameterCount();
         if (!AVAILABLE || n > 3) return false;
         boolean hasReferences = instance || mt.parameterList().stream().anyMatch(p -> !p.isPrimitive());
         var start = hasReferences ? c.newBoundLabel() : null;
-        c.loadConstant(id);
+        route(c, id);
         if (instance) c.aload(0).invokestatic(BRIDGE, "linkHandle", HANDLE);
         else c.lconst_0();
         int slot = instance ? 1 : 0;

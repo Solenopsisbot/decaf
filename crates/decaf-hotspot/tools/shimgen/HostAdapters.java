@@ -26,9 +26,9 @@ final class HostAdapters {
             Class<?> k = Class.forName(owner.replace('/', '.'), false, HostAdapters.class.getClassLoader());
             List<Mem> out = new ArrayList<>();
             for (Class<?> p = k; p != null; p = p.getSuperclass()) {
-                for (Method m : p.getDeclaredMethods()) out.add(libMethod(m));
+                for (Method m : ordered(p.getDeclaredMethods())) out.add(libMethod(m));
             }
-            for (Method m : k.getMethods()) out.add(libMethod(m));
+            for (Method m : ordered(k.getMethods())) out.add(libMethod(m));
             return out;
         } catch (ClassNotFoundException | LinkageError e) {
             // An adapter cannot implement declarations whose library is absent.
@@ -73,7 +73,8 @@ final class HostAdapters {
                 cb.withMethodBody(m.name(), mt, ACC_PUBLIC, c -> {
                     if (m.id() >= 0) {
                         if (BridgeLanes.emit(c, m.id(), true, mt)) return;
-                        dispatch(c, m.id(), true, mt, 1);
+                        BridgeLanes.route(c, m.id());
+                        dispatchArguments(c, true, mt, 1);
                     } else {
                         c.ldc(m.owner()).ldc(m.name()).ldc(m.desc()).aload(0).invokestatic(BRIDGE, "arg", ARG);
                         args(c, mt, 1);

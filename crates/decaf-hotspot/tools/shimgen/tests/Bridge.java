@@ -7,12 +7,24 @@ public class Bridge {
     static final List<String> rows = new ArrayList<>();
     static int unknown;
     public static Object arg(Object o) { return o; }
+    public static int alias(int declaration, String owner) {
+        String[] row = rows.get(declaration).split(" ");
+        row[2] = owner;
+        rows.add(String.join(" ", row));
+        return rows.size() - 1;
+    }
     public static int unI(Object o) { return (int)o; }
     public static Object call(int id, Object receiver, Object[] args) {
         String[] row = rows.get(id).split(" ");
         if (row[3].equals("<init>") && receiver != null) return null;
         if (row[2].equals("net/minecraft/shimtest/Surface") && row[3].equals("absent") && row[4].equals("(I)I")
                 && receiver == null && Arrays.equals(args, new Object[]{826})) { unknown++; return 43; }
+        if (row[3].equals("inheritedNumber") && receiver != null)
+            return switch (row[2]) {
+                case "net/minecraft/shimtest/Surface$Middle" -> 83;
+                case "net/minecraft/shimtest/Surface" -> 84;
+                default -> throw new AssertionError(row[2]);
+            };
         throw new AssertionError(rows.get(id));
     }
     public static Object getField(int id, Object receiver) {

@@ -14,20 +14,24 @@ import java.util.concurrent.ConcurrentHashMap;
 final class ShimFields {
     record Key(String name, String descriptor) {}
     record Field(int flags, boolean mediated) {}
-    record Node(ClassDesc owner, boolean iface, String parent, List<String> interfaces, Map<Key, Field> fields) {}
+    record Node(ClassDesc owner, boolean iface, String parent, List<String> interfaces, Map<Key, Field> fields, Set<Key> methods) {}
     record Hit(Node node, Field field) {}
-    private static final Map<ClassLoader, Map<String, Map<String, Boolean>>> INDEXES = new WeakHashMap<>();
+    record Index(Map<String, Boolean> classes, Set<String> overridden) {}
+    private static final Map<ClassLoader, Map<String, Index>> INDEXES = new WeakHashMap<>();
+    private final Map<String, Boolean> modClasses = new ConcurrentHashMap<>();
+    private final Set<String> overridden;
     private final ClassLoader loader;
     private final Map<String, Boolean> shims;
     private final Map<String, Optional<Node>> nodes = new ConcurrentHashMap<>();
 
-    ShimFields(ClassLoader loader, Map<String, Boolean> shims) {
+    ShimFields(ClassLoader loader, Index index) {
         this.loader = loader;
-        this.shims = shims;
+        this.shims = index.classes;
+        this.overridden = index.overridden;
     }
 
     /** A single small index per surface and parent loader. The 160k+ route rows stay on the native side. */
-    static synchronized Map<String, Boolean> index(ClassLoader parent, String digest) throws IOException {
+    static synchronized Index index(ClassLoader parent, String digest) throws IOException {
         if (!digest.matches("[0-9a-f]{64}")) throw new IOException("invalid shim table fingerprint");
         var byDigest = INDEXES.computeIfAbsent(parent, k -> new HashMap<>());
         var index = byDigest.get(digest);
@@ -36,9 +40,11 @@ final class ShimFields {
         try (var in = parent.getResourceAsStream(path)) {
             if (in == null) throw new IOException("shim jar and facts table do not match: " + digest);
             try (var rows = new BufferedReader(new InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8))) {
-                index = new HashMap<>();
-                for (String row; (row = rows.readLine()) != null; )
-                    index.put(row.substring(2), row.charAt(0) == 'I');
+                index = new Index(new HashMap<>(), new HashSet<>());
+                for (String row; (row = rows.readLine()) != null; ) {
+                    if (row.startsWith("D ")) index.overridden.add(row.substring(2));
+                    else index.classes.put(row.substring(2), row.charAt(0) == 'I');
+                }
                 byDigest.put(digest, index);
                 return index;
             }
@@ -52,6 +58,8 @@ final class ShimFields {
             ClassModel cm = ClassFile.of().parse(in.readAllBytes());
             var fields = new HashMap<Key, Field>();
             var getters = new HashSet<Key>();
+            var methods = new HashSet<Key>();
+            for (var m : cm.methods()) methods.add(new Key(m.methodName().stringValue(), m.methodType().stringValue()));
             // Only a parent-defined shim has generated accessors. A mod may hide a field.
             if (shims.containsKey(owner)) {
                 for (var m : cm.methods()) {
@@ -69,7 +77,7 @@ final class ShimFields {
             }
             return Optional.of(new Node(cm.thisClass().asSymbol(), (cm.flags().flagsMask() & ACC_INTERFACE) != 0,
                     cm.superclass().map(s -> s.asInternalName()).orElse(null),
-                    cm.interfaces().stream().map(i -> i.asInternalName()).toList(), fields));
+                    cm.interfaces().stream().map(i -> i.asInternalName()).toList(), fields, methods));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -86,6 +94,36 @@ final class ShimFields {
             if (hit != null) return hit;
         }
         return lookup(node.parent, key, seen);
+    }
+
+    String routedOwner(java.lang.classfile.instruction.InvokeInstruction call) {
+        String owner = call.owner().asInternalName();
+        if (call.name().stringValue().startsWith("<") || owner.startsWith("[")) return null;
+        var key = new Key(call.name().stringValue(), call.type().stringValue());
+        // Decaf walks the mod's own superclasses until it finds a body or leaves the mod.
+        var seen = new HashSet<String>();
+        while (!shims.containsKey(owner)) {
+            if (!seen.add(owner) || !(loader instanceof ModClassLoader mods)
+                    || !modClasses.computeIfAbsent(owner, n -> mods.findResource(n + ".class") != null)) return null;
+            var mod = nodes.computeIfAbsent(owner, this::read).orElse(null);
+            if (mod == null || mod.methods.contains(key) || mod.parent == null) return null;
+            owner = mod.parent;
+        }
+        var node = nodes.computeIfAbsent(owner, this::read).orElseThrow();
+        if (node.methods.contains(key)) {
+            boolean virtual = call.opcode() == Opcode.INVOKEVIRTUAL || call.opcode() == Opcode.INVOKEINTERFACE;
+            return virtual && (node.iface || overridden.contains(owner + "#" + key.name + key.descriptor)) ? owner : null;
+        }
+        if (declaresShimMethod(node.parent, key, new HashSet<>())
+                || node.interfaces.stream().anyMatch(i -> declaresShimMethod(i, key, new HashSet<>()))) return owner;
+        return null;
+    }
+
+    private boolean declaresShimMethod(String name, Key key, Set<String> seen) {
+        if (!shims.containsKey(name) || !seen.add(name)) return false;
+        Node n = nodes.computeIfAbsent(name, this::read).orElseThrow();
+        return n.methods.contains(key) || declaresShimMethod(n.parent, key, seen)
+                || n.interfaces.stream().anyMatch(i -> declaresShimMethod(i, key, seen));
     }
 
     record Access(ClassDesc owner, String name, MethodTypeDesc type, boolean iface) {

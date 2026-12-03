@@ -10,6 +10,18 @@ public class Probe extends Surface.Middle {
         Probe p = new Probe();
         if (p.inherited() != 29 || Probe.dynamic != 31 || new Hides().own() != 37) throw new AssertionError("field resolution");
         try { p.nullRead(null); throw new AssertionError("null field receiver"); } catch (NullPointerException expected) {}
+        Surface.Middle alias = p;
+        if (alias.inheritedNumber() != 83) throw new AssertionError("symbolic virtual owner");
+        Surface<Integer> shimOverride = new Surface.Overrides();
+        if (shimOverride.inheritedNumber() != 84) throw new AssertionError("virtual shim override alias");
+        Surface.Middle override = new Probe() {
+            @Override public int inheritedNumber() { return ((Surface<Integer>) new Probe()).inheritedNumber(); }
+        };
+        if (override.inheritedNumber() != 84) throw new AssertionError("nested override route leaked");
+        if (!"reason".equals(new Surface.ExternalFailure("reason").getMessage()))
+            throw new AssertionError("external throwable arguments");
+        var data = new Surface.Data("value");
+        if (!data.flag || !"value".equals(data.text)) throw new AssertionError("external data constructor");
         Surface.Order[] order = Surface.Order.values();
         if (order[0] != Surface.Order.THIRD || order[0].getClass() == Surface.Order.class
                 || order[1].ordinal() != 1 || order[2] != Surface.Order.valueOf("SECOND")) throw new AssertionError("enum");

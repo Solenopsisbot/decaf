@@ -130,6 +130,16 @@ fn register(env: &mut JNIEnv) -> Result<(), String> {
             "(Ljava/lang/String;)Ljava/lang/RuntimeException;",
             bridge::refuse as *mut c_void,
         ),
+        n(
+            "alias",
+            "(ILjava/lang/String;)I",
+            bridge::alias as *mut c_void,
+        ),
+        n(
+            "refuseConstructor",
+            "(ILjava/lang/String;)Ljava/lang/RuntimeException;",
+            bridge::refuse_constructor as *mut c_void,
+        ),
         n("nop", "()V", bridge::nop as *mut c_void),
         n("hot", "(J)J", bridge::hot as *mut c_void),
     ];
@@ -188,7 +198,19 @@ fn extract_nested(jar: &Path, out: &Path, found: &mut Vec<String>) -> Result<(),
     Ok(())
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    // JNI, HotSpot and debug interpreter callbacks share this native stack.
+    let status = std::thread::Builder::new()
+        .name("decaf-jvm".to_owned())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(driver)
+        .expect("start JVM worker")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    std::process::ExitCode::from(status)
+}
+
+fn driver() -> u8 {
     let args = parse_args();
     use std::io::Write;
     let mut output: Box<dyn Write> = match args.report_file {
@@ -196,7 +218,7 @@ fn main() {
             Ok(file) => Box::new(file),
             Err(e) => {
                 eprintln!("opening report {}: {e}", path.display());
-                std::process::exit(1);
+                return 1;
             }
         },
         None => Box::new(std::io::stdout()),
@@ -231,10 +253,10 @@ fn main() {
                 unsafe { _exit(124) }
             }
             eprintln!("Decaf: {e}");
-            std::process::exit(1);
+            return 1;
         }
     }
-    std::process::exit(status);
+    status
 }
 
 fn bare(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
@@ -413,6 +435,7 @@ fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String>
     let mut report = bridge::with(|s| {
         let outside = bridge::outside_context_refusals();
         let counted = s.host.unknown_host_call_count() + s.refusals.len() + outside;
+        let unknown_calls = s.unknown_calls();
         let listeners = s.host.game_listeners(&jar, server);
         json!({
             "status": "ok",
@@ -422,8 +445,8 @@ fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String>
             "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), counted),
             "failed": failures,
             "host_calls": s.host_calls,
-            "unknown_host_call_count": s.host.unknown_host_call_count(),
-            "unknown_host_calls": s.host.unknown_host_calls(),
+            "unknown_host_call_count": s.unknown_count(),
+            "unknown_host_calls": unknown_calls,
             "bridge_refusals": s.refusals,
             "outside_context_refusals": outside,
             "registrations": s.host.registrations().iter()

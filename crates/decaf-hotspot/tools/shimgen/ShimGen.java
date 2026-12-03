@@ -67,6 +67,7 @@ public final class ShimGen {
                                 new Source(input, e)));
             }
             facts.write(HEADER + " " + "0".repeat(64) + "\n");
+            gen.line("# constructor-limits 1");
             for (var entry : gen.sources.entrySet()) {
                 ClassModel cm = entry.getValue().model();
                 if (!cm.thisClass().asInternalName().equals(entry.getKey()))
@@ -78,6 +79,7 @@ public final class ShimGen {
             StringBuilder index = new StringBuilder();
             for (Cls cls : gen.adapters.classes.values())
                 index.append(cls.isInterface() ? "I " : "C ").append(cls.name()).append('\n');
+            for (String key : gen.overriddenMethods()) index.append("D ").append(key).append('\n');
             gen.entry("META-INF/decaf/shims/" + fingerprint, index.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             System.out.printf("%d API classes, %d route rows%n", gen.sources.size(), gen.nextId);
         } finally {
@@ -87,6 +89,33 @@ public final class ShimGen {
             output.seek(HEADER.length() + 1);
             output.writeBytes(fingerprint);
         }
+    }
+
+    Set<String> overriddenMethods() {
+        var declared = new HashMap<String, Set<String>>();
+        for (var group : adapters.members.entrySet()) {
+            var keys = new HashSet<String>();
+            for (var m : group.getValue()) keys.add(m.name() + m.desc());
+            declared.put(group.getKey(), keys);
+        }
+        var result = new TreeSet<String>();
+        for (var cls : adapters.classes.values()) {
+            var own = declared.get(cls.name());
+            if (own == null) continue;
+            var parents = new ArrayDeque<String>(cls.ifaces());
+            parents.add(cls.sup());
+            var seen = new HashSet<String>();
+            while (!parents.isEmpty()) {
+                String parent = parents.remove();
+                Cls ancestor = adapters.classes.get(parent);
+                if (ancestor == null || !seen.add(parent)) continue;
+                for (String signature : declared.getOrDefault(parent, Set.of()))
+                    if (own.contains(signature)) result.add(parent + "#" + signature);
+                parents.add(ancestor.sup());
+                parents.addAll(ancestor.ifaces());
+            }
+        }
+        return result;
     }
 
     void line(String s) {
@@ -268,6 +297,93 @@ public final class ShimGen {
         for (String k : constants) c.dup().loadConstant(i++).getstatic(self, k, self).aastore();
     }
 
+    final Map<String, String> externalRoots = new HashMap<>();
+    final Map<String, Set<String>> safeLibraryConstructors = new HashMap<>();
+
+    String externalRoot(Cls cls) {
+        var chain = new ArrayList<String>();
+        String owner = cls.sup();
+        while (sources.containsKey(owner) && !externalRoots.containsKey(owner)) {
+            chain.add(owner);
+            try { owner = sources.get(owner).model().superclass().orElseThrow().asInternalName(); }
+            catch (IOException e) { throw new UncheckedIOException(e); }
+        }
+        String root = externalRoots.getOrDefault(owner, owner);
+        for (String name : chain) externalRoots.put(name, root);
+        externalRoots.put(cls.name(), root);
+        return root;
+    }
+
+    static boolean localOrLiteral(Instruction ins) {
+        if (ins instanceof LoadInstruction) return true;
+        if (!(ins instanceof ConstantInstruction literal)) return false;
+        var value = literal.constantValue();
+        return ins.opcode() == Opcode.ACONST_NULL || value instanceof String || value instanceof Integer
+                || value instanceof Long || value instanceof Double || value instanceof Float;
+    }
+
+    static boolean loadsThis(Instruction ins) {
+        return ins instanceof LoadInstruction load && load.typeKind() == TypeKind.REFERENCE && load.slot() == 0;
+    }
+
+    /** A library constructor that calls Object() and only stores its arguments or literals
+     * into its own fields cannot start a thread, perform I/O, or enter a mod callback. */
+    static boolean dataOnlyConstructor(MethodModel method) {
+        if (method.code().isEmpty() || !method.code().get().exceptionHandlers().isEmpty()) return false;
+        var ops = method.code().get().elementStream().filter(Instruction.class::isInstance)
+                .map(Instruction.class::cast).toList();
+        if (ops.size() < 3 || ops.getLast().opcode() != Opcode.RETURN || !loadsThis(ops.getFirst())
+                || !(ops.get(1) instanceof InvokeInstruction init) || init.opcode() != Opcode.INVOKESPECIAL
+                || !init.owner().asSymbol().equals(CD_Object) || !init.name().equalsString(INIT_NAME)
+                || !init.typeSymbol().equals(MTD_void) || (ops.size() - 3) % 3 != 0) return false;
+        for (int i = 2; i < ops.size() - 1; i += 3) {
+            if (!loadsThis(ops.get(i)) || !localOrLiteral(ops.get(i + 1))
+                    || !(ops.get(i + 2) instanceof FieldInstruction field) || field.opcode() != Opcode.PUTFIELD
+                    || !field.owner().equals(method.parent().orElseThrow().thisClass())) return false;
+        }
+        return true;
+    }
+
+    static Set<String> inspectLibrary(String name) {
+        var allowed = new HashSet<String>();
+        try (var in = ShimGen.class.getClassLoader().getResourceAsStream(name + ".class")) {
+            if (in == null) return allowed;
+            boolean throwable = name.startsWith("java/") && Throwable.class.isAssignableFrom(
+                    Class.forName(name.replace('/', '.'), false, null));
+            for (var method : CF.parse(in.readAllBytes()).methods())
+                if (method.methodName().equalsString(INIT_NAME) && (throwable || dataOnlyConstructor(method)))
+                    allowed.add(method.methodType().stringValue());
+        } catch (ClassNotFoundException ignored) {
+            // The JDK bootstrap loader cannot supply this class.
+        } catch (IOException e) { throw new UncheckedIOException(e); }
+        return allowed;
+    }
+
+    /** Project the actual arguments of a direct safe super call, including e.g. the
+     * constant changesType boolean supplied by a data fixer. Discard the original body. */
+    boolean emitExternalSuper(CodeBuilder c, Cls cls, MethodModel method) {
+        if (sources.containsKey(cls.sup()) || !method.code().orElseThrow().exceptionHandlers().isEmpty()) return false;
+        var allowed = safeLibraryConstructors.computeIfAbsent(cls.sup(), ShimGen::inspectLibrary);
+        if (allowed.isEmpty()) return false;
+        List<Instruction> arguments = new ArrayList<>();
+        for (var element : method.code().orElseThrow()) {
+            if (!(element instanceof Instruction ins)) continue;
+            if (localOrLiteral(ins)) { arguments.add(ins); continue; }
+            if (arguments.isEmpty() || !loadsThis(arguments.getFirst()) || !(ins instanceof InvokeInstruction target)
+                    || target.opcode() != Opcode.INVOKESPECIAL || !target.name().equalsString(INIT_NAME)
+                    || !target.owner().asInternalName().equals(cls.sup()) || !allowed.contains(target.type().stringValue())
+                    || target.typeSymbol().parameterCount() + 1 != arguments.size()) return false;
+            for (var arg : arguments) {
+                if (arg instanceof LoadInstruction load) c.loadLocal(load.typeKind(), load.slot());
+                else if (arg.opcode() == Opcode.ACONST_NULL) c.aconst_null();
+                else c.loadConstant(((ConstantInstruction)arg).constantValue());
+            }
+            c.invokespecial(target.owner().asSymbol(), INIT_NAME, target.typeSymbol());
+            return true;
+        }
+        return false;
+    }
+
     void body(CodeBuilder c, ClassDesc self, Cls cls, MethodModel m, int id,
               Map<String,ClassDesc> enums, Optional<String> backing) {
         String name = m.methodName().stringValue();
@@ -299,13 +415,21 @@ public final class ShimGen {
             c.return_();
         } else {
             if (name.equals(INIT_NAME)) {
-                c.aload(0);
-                if (enumFamily(cls)) c.aload(1).iload(2).aconst_null().invokespecial(self, INIT_NAME, ENUM_MARKER_CTOR);
-                else c.aconst_null().invokespecial(self, INIT_NAME, MARKER_CTOR);
+                String root = externalRoot(cls);
+                if (enumFamily(cls)) c.aload(0).aload(1).iload(2).aconst_null().invokespecial(self, INIT_NAME, ENUM_MARKER_CTOR);
+                else if (root.equals("java/lang/Object") || root.equals("java/lang/Record"))
+                    c.aload(0).aconst_null().invokespecial(self, INIT_NAME, MARKER_CTOR);
+                else if (!emitExternalSuper(c, cls, m)) {
+                    line("X " + cls.name() + " " + mt.descriptorString() + " " + root);
+                    c.loadConstant(id).ldc(root).invokestatic(BRIDGE, "refuseConstructor",
+                            MethodTypeDesc.of(ClassDesc.of("java.lang.RuntimeException"), CD_int, CD_String)).athrow();
+                    return;
+                }
             }
             boolean instance = (m.flags().flagsMask() & ACC_STATIC) == 0;
             if (!BridgeLanes.emit(c, id, instance, mt)) {
-                dispatch(c, id, instance, mt, instance ? 1 : 0);
+                BridgeLanes.route(c, id);
+                dispatchArguments(c, instance, mt, instance ? 1 : 0);
                 unbox(c, mt.returnType());
             }
         }
