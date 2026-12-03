@@ -1432,7 +1432,33 @@ impl<H: Host> Runtime<'_, H> {
     ) -> Result<(), NativeError> {
         let entries = self.collection_elements(source)?;
         table.presize(entries.len() / 2)?;
+        // `putMapEntries` walks source.entrySet() through a fail-fast
+        // iterator. A wrapper may delegate that iterator to this same map.
+        // Keep its stamp so an access-order put of the first entry makes
+        // the next next() throw, preserving the move already performed.
+        let source_stamp = self.capture_mod_count(source);
+        let aliases_receiver = expect_ref(receiver).is_some_and(|marker| {
+            expect_ref(source)
+                .is_some_and(|source| self.mod_count_root(source) == self.mod_count_root(marker))
+        });
         for pair in entries.chunks(2) {
+            if aliases_receiver {
+                match self.capture_mod_count(source).verdict(source_stamp) {
+                    ModVerdict::Same => {}
+                    ModVerdict::Changed => return Err(concurrent_modification()),
+                    ModVerdict::Unknown => {
+                        self.count_and_taint_collection(
+                            &MethodRef {
+                                owner: "java/util/HashMap".into(),
+                                name: "putAll".into(),
+                                descriptor: "(Ljava/util/Map;)V".into(),
+                            },
+                            receiver,
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
             let [key, value] = pair else { continue };
             if self
                 .put_value(receiver, table, key, value.clone(), false)?

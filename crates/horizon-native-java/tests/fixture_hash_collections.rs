@@ -675,6 +675,7 @@ fn hash_collections_answer_the_reviewers_programs_like_jdk_25() {
             ("hashSetStrings", "apple,a,pear,b"),
             ("hashMapInts", "[17, 5, 300]"),
             ("hashMapRecords", "1,20,4,"),
+            ("accessOrder", "[b, a]"),
         ],
     );
 }
