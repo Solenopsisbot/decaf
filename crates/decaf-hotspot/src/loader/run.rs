@@ -54,6 +54,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     });
     let entrypoints = std::mem::take(&mut fabric.as_mut().expect("fabric plan").entries);
     let seed_ms = ms(t);
+    // The bridge takes the jar by shared reference.
+    let jar = std::sync::Arc::new(jar);
     let facts = facts?;
 
     // 2. The JVM, the natives, the mod class loader.
@@ -67,7 +69,12 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     sandbox::register(&mut env)?;
     // One bridge session for the whole load: the natives, the state and its teardown.
     let report = bridge::scope(&mut env, |env| -> Result<serde_json::Value, String> {
-        let _session = bridge::install(bridge::State::try_new(host, facts)?);
+        let mut state = bridge::State::try_new(host, facts)?;
+        if neoforge {
+            // The bridge classifies this jar's event subscribers itself.
+            state.backend.neoforge_jar = Some(std::sync::Arc::clone(&jar));
+        }
+        let _session = bridge::install(state);
 
         let t = Instant::now();
         let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));

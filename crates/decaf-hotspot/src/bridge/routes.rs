@@ -39,7 +39,10 @@ pub(super) struct Route {
     /// This route's index in H4's model table, once the session bound it. A
     /// member H4 cannot bind has none, and the model path refuses it.
     pub(super) model: Option<i32>,
-    interface_member: Option<(HostKind, MethodRef)>,
+    /// The index of this route's interface member (see `interface_member`) in
+    /// the model table: the call the interpreter makes for a receiver of that kind.
+    pub(super) interface_model: Option<i32>,
+    pub(super) interface_member: Option<(HostKind, MethodRef)>,
     registration_returns_value: bool,
 }
 
@@ -140,6 +143,7 @@ impl Route {
             keeps: Keeps::new(spec.kind, &spec.member, &params),
             has_array_param: params.iter().any(|p| p.starts_with('[')),
             model: None,
+            interface_model: None,
             interface_member: (spec.kind == RouteKind::Virtual)
                 .then(|| event_interface(&spec.member))
                 .flatten(),
@@ -340,6 +344,12 @@ impl Routes {
                 .bind(access, route.member.clone())
                 .ok()
                 .map(|id| id.index());
+            if let Some((_, member)) = &route.interface_member {
+                route.interface_model = models
+                    .bind(access, member.clone())
+                    .ok()
+                    .map(|id| id.index());
+            }
         }
     }
 

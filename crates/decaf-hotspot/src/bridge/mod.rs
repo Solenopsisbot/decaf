@@ -1631,8 +1631,16 @@ impl Backend {
         args: &[Value],
         arrays: &[(usize, String, Vec<Value>)],
     ) -> Result<Value, Fail> {
-        let r = &route.member;
-        let model = route.model.ok_or_else(|| {
+        // A receiver of a known kind is called through its interface member, as
+        // the interpreter's own dispatch does: a Fabric event answers `Event#register`.
+        let model = match (&route.interface_member, receiver) {
+            (Some((kind, _)), Some(Value::Host(handle))) if handle.kind() == *kind => {
+                route.interface_model.or(route.model)
+            }
+            _ => route.model,
+        };
+        let model = model.ok_or_else(|| {
+            let r = &route.member;
             Fail::Refuse(format!(
                 "{}#{}{} has no model route",
                 r.owner, r.name, r.descriptor

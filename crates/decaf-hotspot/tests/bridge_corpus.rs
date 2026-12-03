@@ -118,11 +118,11 @@ fn runes_matches_all_interpreter_registrations_in_order() {
     let path = corpus.dir.join("jars/runes-fabric-1.3.2+26.3.jar");
     let hotspot = corpus.hotspot(&path, "fabric", "fabric");
     let (_, oracle, _) = interpreter_entrypoints(&path, &["main", "server"]);
-    let rows: Vec<_> = oracle.registrations().iter().map(|row| {
-        json!({"registry": row.registry, "id": row.id, "typed": row.declaration.is_some()})
-    }).collect();
-    assert_eq!(rows.len(), 17);
+    // The driver reports registrations with the interpreter's own fact function.
+    let rows = horizon_native_java::verdict::registration_facts(&oracle);
+    assert_eq!(rows.len(), 17, "{rows:?}");
     assert_eq!(hotspot["registrations"], json!(rows), "{hotspot}");
+    assert_eq!(hotspot["verdict"], "ran-partial", "{hotspot}");
     assert_eq!(hotspot["bridge_refusals"], json!([]), "{hotspot}");
 }
 
@@ -178,10 +178,41 @@ fn natures_compass_matches_interpreter_subscribers_and_counts() {
         listeners(&jar, &host),
         "{hotspot}"
     );
-    assert_eq!(
-        hotspot["unknown_host_calls"],
-        json!(host.unknown_host_calls()),
-        "{hotspot}"
+    // The driver does not inject `@EventBusSubscriber` classes yet (H5b's phase).
+    // The interpreter counts that injection; every other count is the same.
+    let counted = host.unknown_host_calls();
+    for (site, count) in hotspot["unknown_host_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pair| {
+            (
+                pair[0].as_str().unwrap().to_owned(),
+                pair[1].as_u64().unwrap() as usize,
+            )
+        })
+    {
+        assert_eq!(
+            counted.iter().find(|(s, _)| *s == site).map(|(_, c)| *c),
+            Some(count),
+            "HotSpot counted {site} differently from the interpreter"
+        );
+    }
+    let injection_only: Vec<_> = counted
+        .iter()
+        .filter(|(site, _)| {
+            !hotspot["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|pair| pair[0] == json!(site))
+        })
+        .collect();
+    assert!(
+        injection_only
+            .iter()
+            .all(|(site, _)| site.contains("AutomaticEventSubscriber#inject")),
+        "counts the driver should have made: {injection_only:?}"
     );
     assert_eq!(hotspot["bridge_refusals"], json!([]), "{hotspot}");
 }
