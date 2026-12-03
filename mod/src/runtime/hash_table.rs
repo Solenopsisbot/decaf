@@ -102,9 +102,13 @@ pub struct HashTable {
     /// Iterates in insertion order (`LinkedHashMap`/`LinkedHashSet`), which
     /// the host's list already is.
     pub(crate) linked: bool,
-    /// A `LinkedHashMap` in access order, whose reordering the host does not
-    /// model.
+    /// A `LinkedHashMap` in access order, whose reordering moves through
+    /// `linked_order` when a node is accessed.
     pub(crate) access_order: bool,
+    /// The linked-list order of a `LinkedHashMap`/`LinkedHashSet`. For an
+    /// access-order map this changes when an existing node is touched. The
+    /// ordinary hash bins remain the lookup table and do not move.
+    pub(crate) linked_order: Vec<String>,
     /// Filled from a source whose order was unknown.
     pub(crate) tainted: bool,
     /// Every node by marker, with its spread hash (`None`: unplaced), so
@@ -152,6 +156,7 @@ impl HashTable {
             treeified: false,
             linked: false,
             access_order: false,
+            linked_order: Vec::new(),
             tainted: false,
             index: HashMap::new(),
             synced: None,
@@ -171,6 +176,9 @@ impl HashTable {
     /// the bins before its own, then its place in its bin. `None` for an
     /// unplaced key and a marker not in the table.
     pub(crate) fn rank_of(&self, marker: &str) -> Option<usize> {
+        if self.linked {
+            return self.linked_order.iter().position(|item| item == marker);
+        }
         let spread = (*self.index.get(marker)?)?;
         let bin = spread as u32 as usize & (self.bins.len() - 1);
         let within = self.bins[bin]
@@ -185,13 +193,12 @@ impl HashTable {
         if self.len() <= 1 {
             return false;
         }
-        // A linked table iterates in insertion order, which the host's list is, wherever
-        // its keys hash (an unplaced key, a tree bin): only access order or an unknown fill
-        // order hide it (#156 P14e: a map's `entrySet()` view of identity-hashed keys).
+        // A linked table iterates in its linked-list order, which the host's
+        // list mirrors, wherever its keys hash (an unplaced key, a tree bin).
         if self.linked {
-            return self.access_order || self.tainted;
+            return self.tainted;
         }
-        !self.unplaced.is_empty() || self.treeified || self.access_order || self.tainted
+        !self.unplaced.is_empty() || self.treeified || self.tainted
     }
 
     /// Whether a lookup's `equals` calls are unknown: an unplaced key may sit
@@ -248,6 +255,9 @@ impl HashTable {
 
     /// The nodes' markers in iteration order (bin by bin), unplaced keys last.
     pub(crate) fn order(&self) -> Vec<String> {
+        if self.linked {
+            return self.linked_order.clone();
+        }
         self.bins
             .iter()
             .flatten()
@@ -258,6 +268,21 @@ impl HashTable {
 
     /// The stored keys, in the order of [`Self::order`].
     pub(crate) fn keys(&self) -> Vec<Value> {
+        if self.linked {
+            return self
+                .linked_order
+                .iter()
+                .filter_map(|marker| {
+                    self.unplaced.get(marker).cloned().or_else(|| {
+                        self.bins
+                            .iter()
+                            .flatten()
+                            .find(|node| node.marker == *marker)
+                            .map(|node| node.key.clone())
+                    })
+                })
+                .collect();
+        }
         self.bins
             .iter()
             .flatten()
@@ -384,6 +409,9 @@ impl HashTable {
         self.version += 1;
         self.synced = None;
         self.index.insert(marker.clone(), hash.map(spread));
+        if self.linked {
+            self.linked_order.push(marker.clone());
+        }
         if let Some(hash) = hash {
             let spread = spread(hash);
             let bin = spread as u32 as usize & (self.bins.len() - 1);
@@ -420,6 +448,9 @@ impl HashTable {
         self.version += 1;
         self.synced = None;
         self.index.insert(marker.clone(), hash.map(spread));
+        if self.linked {
+            self.linked_order.push(marker.clone());
+        }
         if let Some(hash) = hash {
             let spread = spread(hash);
             let bin = spread as u32 as usize & (self.bins.len() - 1);
@@ -446,6 +477,9 @@ impl HashTable {
         let Some(spread) = self.index.remove(marker) else {
             return;
         };
+        if self.linked {
+            self.linked_order.retain(|item| item != marker);
+        }
         self.version += 1;
         self.synced = None;
         let Some(spread) = spread else {
@@ -465,6 +499,7 @@ impl HashTable {
         }
         self.unplaced.clear();
         self.index.clear();
+        self.linked_order.clear();
         self.version += 1;
         self.synced = None;
     }

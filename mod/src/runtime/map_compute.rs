@@ -13,6 +13,7 @@
 //! (#598).
 
 use super::*;
+use crate::runtime::hash_collections::TableKind;
 use crate::runtime::mod_count::ModVerdict;
 use crate::runtime::object_methods::Equality;
 
@@ -875,11 +876,31 @@ impl<H: Host> Runtime<'_, H> {
             }
         };
 
-        let snapshot: Vec<(Value, Value)> = self
-            .collection_elements(&map)?
-            .chunks(2)
-            .filter_map(|pair| Some((pair.first()?.clone(), pair.get(1)?.clone())))
-            .collect();
+        let entries = self.collection_elements(&map)?;
+        let snapshot: Vec<(Value, Value)> = if is_hash {
+            // `SetFromMap.removeIf` delegates to the backing map's key-set
+            // iterator. The host row may still reflect insertion order after
+            // a direct SetFromMap write, so derive the predicate order from
+            // the hash model that already lays out HashMap and LinkedHashMap.
+            let linked = class == "java/util/LinkedHashMap";
+            let table = self.take_table(source_marker, TableKind { map: true, linked });
+            let order = table.order();
+            self.host.store_hash_table(source_marker, table);
+            order
+                .into_iter()
+                .filter_map(|marker| {
+                    entries
+                        .chunks(2)
+                        .find(|pair| collection_item_marker(&pair[0]) == marker)
+                        .and_then(|pair| pair.get(1).cloned().map(|value| (pair[0].clone(), value)))
+                })
+                .collect()
+        } else {
+            entries
+                .chunks(2)
+                .filter_map(|pair| Some((pair.first()?.clone(), pair.get(1)?.clone())))
+                .collect()
+        };
         if snapshot.is_empty() {
             return Ok(Value::Int(0));
         }
