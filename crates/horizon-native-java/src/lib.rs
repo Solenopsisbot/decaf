@@ -5285,15 +5285,17 @@ impl StdHost {
 
     /// The neutral answer an unmodelled call gives for its declared result.
     ///
-    /// Java never returns null from a method declared to return a collection or
-    /// an array, and the caller's very next `iterator()`/`arraylength` fails on
-    /// a null. Both answer an empty modelled value instead, so the call chain
-    /// stays on the bounded path; every other type keeps the neutral default
-    /// (null, 0, false) a handler can observe.
+    /// A non-null collection or array keeps a counted call chain on the bounded
+    /// path. Collection method results remain uncertain. Field placeholders
+    /// retain the existing writable-row contract used by generated accessors:
+    /// they cache one field object and observe subsequent writes to that row.
+    /// Every other type keeps the neutral default (null, 0, false).
     fn neutral_unmodelled_result(&mut self, descriptor: &str) -> Value {
         if let Some(kind) = empty_collection_kind(result_descriptor(descriptor)) {
             let value = self.empty_collection(kind);
-            if let Some(marker) = expect_ref(&value) {
+            if descriptor.starts_with('(')
+                && let Some(marker) = expect_ref(&value)
+            {
                 self.mark_host_collection_uncertain(marker);
             }
             return value;
