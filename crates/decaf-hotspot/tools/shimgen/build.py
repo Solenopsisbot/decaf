@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate a shim jar and its matching route table with JDK 25. Input order is precedence."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -47,17 +48,31 @@ def select_fabric_modules(inputs, rules, roots, metadata, loader, origins, here,
     if candidates:
         if not loader:
             raise ValueError("Fabric API version selection requires Fabric Loader")
+        # An explicitly installed module is a root candidate. A nested copy cannot replace it.
+        pinned = {}
+        for path in roots:
+            if path not in candidates:
+                continue
+            name = candidates[path]['id']
+            if name in pinned and pinned[name] != path:
+                raise ValueError(f"multiple installed Fabric modules named {name}")
+            pinned[name] = path
+        paths = [p for p in candidates if pinned.get(candidates[p]['id'], p) == p]
         table = stage / 'versions.tsv'
-        table.write_text(''.join(f"{meta['id']}\t{meta['version']}\t{p}\n"
-                                 for p, meta in candidates.items()))
+        with table.open('w') as rows:
+            for path in paths:
+                meta = candidates[path]
+                fields = [base64.b64encode(meta[k].encode('utf-8')).decode('ascii') for k in ('id', 'version')]
+                print(*fields, sep='\t', file=rows)
         tool_cp = os.pathsep.join([str(classes), str(loader), classpath])
         subprocess.run(['javac', '--release', '25', '-cp', tool_cp, '-d', classes,
                         here / 'fabric/FabricVersions.java'], check=True)
         result = subprocess.run(['java', '-cp', tool_cp, 'decaf.tools.FabricVersions', table],
-                                check=True, text=True, capture_output=True)
-        winners = {k: Path(v) for k, v in (line.split('\t', 1) for line in result.stdout.splitlines())}
-        inputs = list(dict.fromkeys([*(winners[metadata[p]['id']] if p in candidates else p
-                                       for p in inputs), *winners.values()]))
+                                check=True, text=True, stdout=subprocess.PIPE)
+        selected = [paths[int(line)] for line in result.stdout.splitlines()]
+        winners = {metadata[p]['id']: p for p in selected}
+        inputs = [winners[metadata[p]['id']] if p in candidates else p for p in inputs]
+        inputs = list(dict.fromkeys(inputs + selected))
         rules = [p for p in rules if p not in candidates]
         for mod_id, path in winners.items():
             origins.append([f"selected:{mod_id}@{metadata[path]['version']}", hashlib.sha256(path.read_bytes()).hexdigest()])
@@ -103,7 +118,7 @@ def main():
                     metadata[path] = json.loads(z.read('fabric.mod.json'))
         loader = next((p for p in inputs if metadata.get(p, {}).get('id') == 'fabricloader'), None)
         if rules:
-            inputs, rules = select_fabric_modules(inputs, rules, args.api, metadata, loader, origins,
+            inputs, rules = select_fabric_modules(inputs, rules, [*args.api, *args.fabric_rules], metadata, loader, origins,
                                                  here, stage, classes, args.classpath)
         for path in dict.fromkeys([*inputs, *rules]):
             meta = metadata.get(path, {})

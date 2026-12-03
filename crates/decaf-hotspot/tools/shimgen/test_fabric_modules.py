@@ -12,6 +12,8 @@ from build import expand, select_fabric_modules
 def module(path, mod_id, version, nested=()):
     with zipfile.ZipFile(path, 'w') as jar:
         meta = {'id': mod_id, 'version': version, 'jars': []}
+        if mod_id == 'fabric-networking-api-v1':
+            meta['custom'] = {'fabric-api:module-lifecycle': 'stable'}
         for child in nested:
             entry = 'META-INF/jars/' + child.name
             meta['jars'].append({'file': entry})
@@ -45,6 +47,9 @@ def main():
                 args.loader.resolve(), [], Path(__file__).resolve().parent, stage, stage, '')
             assert [metadata[p]['version'] for p in selected if metadata[p]['id'] == mod_id] == ['6.4.10+local']
             assert set(rule_owners) == {pack, older} and set(selected).isdisjoint(rule_owners)
+        pinned, _ = select_fabric_modules(inputs, rules, inputs, metadata, args.loader.resolve(), [],
+                                          Path(__file__).resolve().parent, stage, stage, '')
+        assert pinned == inputs
     print('Fabric nested module selection passed in both pack orders')
 
 
