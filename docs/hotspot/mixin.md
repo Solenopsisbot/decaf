@@ -134,7 +134,9 @@ bootstrap failure, and whose every weave refuses and counts.
 Every launcher that runs Fabric mods with Mixin goes through `loader::fabric::Plan::open(&mut self, env, facts)`.
 It does the whole H7 handshake itself:
 1. `crate::mixin::register(env)` registers `decaf.rt.mixin.Counted.total`, the counted-call total the weaver
-   reads (below). The weaver calls it once while opening, so a launcher that skipped it fails closed;
+   reads (below). The weaver calls it once while opening, so a launcher that skipped it fails closed. It reads the
+   bridge state of the calling thread, so a call from a thread without one throws loudly rather than answering 0.
+   H10's engine runs every mod load on its one owner thread, so the weaver never calls it from another;
 2. `Entrypoints.open` builds the loader, opens Mixin and runs selection;
 3. `crate::mixin::start_failure(env)` is pushed onto `plan.bootstrap_failures`: a failed open (a second launch in
    the JVM included) or a failed selection.
@@ -182,13 +184,34 @@ target.
   - **The selection itself.** Plugins choose part of the weave at run time (`getMixins()`, `shouldApplyMixin`), and a
     class no selected mixin targets is still recorded as implied by its jar. So every rewrite made while Mixin runs
     also records `~mixin-selection`, a digest of the whole kept-target map: a plugin that answers differently on the
-    next launch invalidates the file (`rewrite_cache_follows_a_plugin_that_changes_its_answer`).
+    next launch invalidates the file (`rewrite_cache_follows_a_plugin_that_changes_its_answer`). **Known cost:** the
+    digest covers the whole map, so any change to any mod's mixin set invalidates every jar's file, not only the files
+    whose rewrites read an affected target. Rewriting a class again costs about 0.9 ms, once per loaded class.
+    Follow-up: a per-jar digest scoped to the targets that jar's rewrites actually read.
 - **Selection and the kept targets.** `Weaving.keptTargets` is read from Mixin after `start()`, not from the config
   files: each config's prepared `MixinInfo`s, which include a plugin's `getMixins()` and leave out the targets its
-  `shouldApplyMixin` rejected (`plugin_get_mixins_targets_are_kept`). `Mixins.getConfigs()` lists only configs Mixin
-  has not consumed, so the weaver keeps its `Config` handles from `open`. Until then (`ModClassLoader.weaveSelecting`)
-  the loader bypasses the rewrite cache, and `Rewrite` treats every local class as a possible mixin target, so a class
-  a plugin's `onLoad` loads is rewritten fail-closed and never cached.
+  `shouldApplyMixin` rejected (`plugin_get_mixins_targets_are_kept`). The configs come from Mixin's own registry, the
+  processor's selected list (`Mixins.getConfigs()` lists only configs Mixin has not consumed), so a config a mod adds
+  itself with `Mixins.addConfiguration` is read too. Until then (`ModClassLoader.weaveSelecting`) the loader bypasses
+  the rewrite cache, and `Rewrite` treats every local class as a possible mixin target, so a class a plugin's `onLoad`
+  loads is rewritten fail-closed and never cached.
+- **Late configs.** Mixin 0.8.7 selects a config added with `Mixins.addConfiguration` at its next transformation, as
+  long as no mixin has applied yet (`MixinProcessor.checkSelect`); after that it ignores it. Fabric does the same, so
+  Decaf lets the real Mixin decide and reads the result:
+  - added in a plugin's `onLoad`: `start()` transforms its probe class again while `Mixins.getUnvisitedCount() > 0`.
+    Mixin would select the config at the next class load anyway, and no class loads in between, so it becomes part of
+    the selection: exact, and cached as usual (`late_config_from_a_plugin_onload_is_part_of_the_selection`);
+  - added later (an entrypoint): after every transformation the weaver checks whether Mixin's selected list grew, and
+    if so reads the selection again before H6 rewrites the class just transformed (`MixinWeaver.reselect`). The loader
+    gets the new kept targets (`Weaving.Owners.reselected`). A class rewritten before the config existed may have
+    been rewritten against a target's raw hierarchy, and that cannot be undone, so every newly kept target counts on
+    every load, a library target Knot would weave counts once, and the rewrite cache is bypassed for the rest of the
+    launch, since its entries were made for the first selection
+    (`late_config_from_an_entrypoint_is_read_before_the_next_rewrite`).
+
+  A late config never passed `Configs`' ownership filter. Like a plugin's `getMixins()` mixin, a late mixin that also
+  targets a game or library class has its mod targets woven and counted on every load, and a library target counted
+  once.
 - **Mixin's own classes.** The parent loader supplies `org.spongepowered.` and `com.llamalad7.mixinextras.`. The
   prefixes are parent-first, so a mod's bundled copy never shadows the running weaver.
 
@@ -256,6 +279,7 @@ then. The set holds:
 | Builtin MixinExtras 0.5.4 config at its mod-id place, compat 10000 | A mod set in which Fabric would resolve another MixinExtras (a newer nested copy, a `depends` range without 0.5.4) is refused before the JVM starts. |
 | Plugin `onLoad` before the first mod class | Plugins run in the JVM. The interpreter still runs them too, for its own checks. Any host calls they make are seen twice. |
 | No refmap remapper | Fabric installs `MixinIntermediaryDevRemapper` only in development, so there is nothing to match. |
+| — | A method reference H6 sends through the boundary (`b::parallelStream`) gets a forwarder whose captured parameters are the call site's captured types. LambdaMetafactory requires them exactly, and the handle's owner may be a supertype (`Collection`), with or without a mixin (`method_references_to_a_mixin_added_default_count`, `bound_method_reference_to_an_inherited_method_links`). |
 | — | H6's hierarchy reads (`ClassInputs.bytes`) answer a woven class's woven bytes from the moment it is woven, before its own rewrite, and `Rewrite` forgets what it resolved through the raw class. Code a mixin merges into `this` is classified with the interfaces the mixin adds (`h6_sees_the_woven_hierarchy`: a `parallelStream()` on a mixin-added `Collection` is modelled and counted like the same call in a plain `Collection`). A class rewritten *before* its mixin target is woven fails closed: a non-static call (virtual, interface or `invokespecial`) that the hierarchy it read does not declare, through a mixin target, becomes a boundary site with plan COUNT. At run time the site selects on the woven classes: a virtual site on each receiver class, an `invokespecial` or a final receiver type once at link time. A JDK method there (the mixin-added `Collection`'s `parallelStream`, or `super.parallelStream()` in a subclass) is counted; a mod method runs directly (`reader_rewritten_before_its_mixin_target_fails_closed`, `invokespecial_to_a_mixin_added_default_counts`). |
 | — | Woven classes are rewoven on every launch. Only H6's rewrite of the woven bytes is cached. |
 
@@ -402,12 +426,14 @@ The review rounds added one test per finding: early loads (`early_load_of_a_left
 `missing_fabric_api_target_is_left_to_h5a`, MixinExtras (`bundled_newer_mixinextras_refuses`,
 `mixinextras_config_takes_its_mod_id_place`, `mixinextras_breaks_range_refuses`),
 `plugin_decision_from_a_counted_call_counts_the_targets`, `a_counted_load_during_selection_counts_the_targets`,
-`plugin_get_mixins_targets_are_kept`, `cross_mod_injection_order_ignores_jar_order`,
+`plugin_get_mixins_targets_are_kept`, `late_config_from_a_plugin_onload_is_part_of_the_selection`,
+`late_config_from_an_entrypoint_is_read_before_the_next_rewrite`, `cross_mod_injection_order_ignores_jar_order`,
 `broken_shadow_follows_required`, `injected_body_is_sandboxed_like_mod_code`, and the cache and hierarchy set
 (`rewrite_cache_follows_the_mixin_jar`, `rewrite_cache_never_serves_another_weave`,
 `rewrite_cache_follows_a_plugin_that_changes_its_answer`, `warm_launches_hit_for_a_jar_whose_rewrites_read_a_weave`,
 `h6_sees_the_woven_hierarchy`, `reader_rewritten_before_its_mixin_target_fails_closed`,
-`invokespecial_to_a_mixin_added_default_counts`).
+`invokespecial_to_a_mixin_added_default_counts`, `method_references_to_a_mixin_added_default_count`,
+`bound_method_reference_to_an_inherited_method_links`).
 
 `tests/fabric_entrypoints.rs` still pins the H5a answers without Mixin, including #714's interpreter answer.
 

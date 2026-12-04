@@ -1786,11 +1786,13 @@ public abstract class {class} implements java.util.Collection<String> {{
 /// `b.parallelStream()` and `Sub extends Bag` calls `super.parallelStream()`; each answers
 /// the names of the threads the stream ran on. Entrypoints: `StartA` and `StartB` run `Use`
 /// (`StartB` loads `Use` before `Bag`), `StartC` and `StartD` run `Sub` (`StartD` loads `Bag`
-/// first; `StartC` rewrites `Sub` before its superclass is woven).
+/// first; `StartC` rewrites `Sub` before its superclass is woven). `StartH` and `StartI` take
+/// `parallelStream` as a bound (`b::parallelStream`) and an unbound (`Bag::parallelStream`)
+/// method reference.
 fn bag_readers(work: &Work) -> PathBuf {
     let stub_src = work.0.join("stubsrc");
     let stub_out = work.0.join("stubout");
-    if stub_out.join("demo/StartD.class").is_file() {
+    if stub_out.join("demo/StartI.class").is_file() {
         return stub_out;
     }
     fs::create_dir_all(&stub_out).unwrap();
@@ -1857,6 +1859,37 @@ fn bag_readers(work: &Work) -> PathBuf {
     throw new AssertionError("OBSERVED " + new Sub().go());
 } }"#,
         ),
+        write(
+            &stub_src.join("demo/Refs.java"),
+            &format!(
+                r#"package demo; public class Refs {{
+    public static String bound(Bag b) {{
+        if (!(((Object) b) instanceof java.util.Collection)) return "not-collection";
+        java.util.function.Supplier<java.util.stream.Stream<String>> sup = b::parallelStream;
+        {}
+    }}
+    public static String unbound(Bag b) {{
+        if (!(((Object) b) instanceof java.util.Collection)) return "not-collection";
+        java.util.function.Function<Bag, java.util.stream.Stream<String>> f = Bag::parallelStream;
+        {}
+    }}
+}}"#,
+                threads("sup.get()"),
+                threads("f.apply(b)")
+            ),
+        ),
+        write(
+            &stub_src.join("demo/StartH.java"),
+            r#"package demo; public class StartH { public static void run() {
+    throw new AssertionError("OBSERVED " + Refs.bound(new Bag()));
+} }"#,
+        ),
+        write(
+            &stub_src.join("demo/StartI.java"),
+            r#"package demo; public class StartI { public static void run() {
+    throw new AssertionError("OBSERVED " + Refs.unbound(new Bag()));
+} }"#,
+        ),
     ];
     javac(&[], &files, &stub_out);
     stub_out
@@ -1865,14 +1898,30 @@ fn bag_readers(work: &Work) -> PathBuf {
 /// A jar of the `bag_readers`, the compiled `classes` (`demo/Bag`, mixins, a plugin) and
 /// `config` as `par.mixins.json`, with entrypoints `a` to `d` (`StartA` to `StartD`).
 fn bag_jar(rt: &Runtime, work: &Work, file: &str, config: &str, classes: &[&str]) -> PathBuf {
+    bag_jar_with(rt, work, file, config, classes, Vec::new(), &[])
+}
+
+/// `bag_jar` plus `extra` jar entries and `entrypoints` (stage, class).
+fn bag_jar_with(
+    rt: &Runtime,
+    work: &Work,
+    file: &str,
+    config: &str,
+    classes: &[&str],
+    extra: Vec<(String, Vec<u8>)>,
+    entrypoints: &[(&str, &str)],
+) -> PathBuf {
     let readers = bag_readers(work);
     let mut entries: Vec<(String, Vec<u8>)> = [
         "demo/Use",
         "demo/Sub",
+        "demo/Refs",
         "demo/StartA",
         "demo/StartB",
         "demo/StartC",
         "demo/StartD",
+        "demo/StartH",
+        "demo/StartI",
     ]
     .iter()
     .map(|c| {
@@ -1884,17 +1933,30 @@ fn bag_jar(rt: &Runtime, work: &Work, file: &str, config: &str, classes: &[&str]
     .collect();
     entries.extend(classes.iter().map(|c| rt.class(c)));
     entries.push(("par.mixins.json".into(), config.as_bytes().to_vec()));
+    entries.extend(extra);
     let files: Vec<(&str, Vec<u8>)> = entries
         .iter()
         .map(|(n, b)| (n.as_str(), b.clone()))
         .collect();
+    let mut stages = serde_json::Map::new();
+    for (stage, class) in [
+        ("a", "StartA"),
+        ("b", "StartB"),
+        ("c", "StartC"),
+        ("d", "StartD"),
+        ("h", "StartH"),
+        ("i", "StartI"),
+    ]
+    .iter()
+    .chain(entrypoints)
+    {
+        stages.insert(stage.to_string(), json!([format!("demo.{class}::run")]));
+    }
     let path = work.0.join(file);
     fs::write(
         &path,
         jar(
-            json!({"id":"par","version":"1","mixins":["par.mixins.json"],
-                   "entrypoints":{"a":["demo.StartA::run"],"b":["demo.StartB::run"],
-                                  "c":["demo.StartC::run"],"d":["demo.StartD::run"]}}),
+            json!({"id":"par","version":"1","mixins":["par.mixins.json"],"entrypoints":stages}),
             files,
         ),
     )
@@ -2254,4 +2316,222 @@ public class SecondMixin {
     assert_eq!(report["mixin"]["selection_counted"], true, "{report}");
     assert_eq!(observed(&report), "count=42", "{report}");
     assert!(counted(&report, "demo/Second"), "{report}");
+}
+
+/// `parallelStream` taken as a method reference on a class that becomes a `Collection` only
+/// through a mixin: bound (`b::parallelStream`, whose call site captures a `Bag` while the
+/// handle's owner is `Collection`) and unbound (`Bag::parallelStream`). Both link and count,
+/// whichever of the reader and `Bag` loads first.
+#[test]
+fn method_references_to_a_mixin_added_default_count() {
+    let work = work("refs");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Bag.java", BAG),
+        ("demo/mixin/BagMixin.java", &bag_mixin("BagMixin", false)),
+    ]);
+    let jar = bag_jar(
+        &rt,
+        &work,
+        "refs.jar",
+        r#"{"required":true,"package":"demo.mixin","mixins":["BagMixin"]}"#,
+        &["demo/Bag", "demo/mixin/BagMixin"],
+    );
+    for stage in ["h", "i"] {
+        let report = rt.launch(&[&jar], stage, true, "-Ddecaf.rewrite.cache=off");
+        assert!(
+            !report["failed"]
+                .to_string()
+                .contains("BootstrapMethodError"),
+            "{report}"
+        );
+        assert_stream_not_real(&report);
+    }
+}
+
+/// The same bound reference with no mixin at all: `list::parallelStream` captures a `List`,
+/// and the handle's owner is `Collection`. H6's forwarder takes the call site's captured
+/// type, so the reference links and the stream is counted.
+#[test]
+fn bound_method_reference_to_an_inherited_method_links() {
+    let work = work("plain-ref");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/PlainRef.java",
+        r#"package demo; public class PlainRef { public static void run() {
+    java.util.List<String> list = new java.util.ArrayList<>();
+    for (int i = 0; i < 20000; i++) list.add("x" + i);
+    java.util.function.Supplier<java.util.stream.Stream<String>> sup = list::parallelStream;
+    java.util.Set<String> names = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    sup.get().forEach(s -> names.add(Thread.currentThread().getName()));
+    throw new AssertionError("OBSERVED " + new java.util.TreeSet<>(names));
+} }"#,
+    )]);
+    let jar = rt.jar(
+        "plain-ref.jar",
+        json!({"id":"pr","version":"1","entrypoints":{"main":["demo.PlainRef::run"]}}),
+        &["demo/PlainRef"],
+        vec![],
+    );
+    let report = rt.launch(&[&jar], "main", false, "-Ddecaf.rewrite.cache=off");
+    assert!(
+        !report["failed"]
+            .to_string()
+            .contains("BootstrapMethodError"),
+        "{report}"
+    );
+    assert!(observed(&report).starts_with('['), "{report}");
+    assert_stream_not_real(&report);
+}
+
+/// Entrypoints that add `late.mixins.json` (in the jar, not in `fabric.mod.json`) with
+/// `Mixins.addConfiguration`, compiled against the readers and the real Mixin: `StartK` then
+/// loads `Use` before `Bag`, `StartL` loads `Bag` first, and `StartM` loads `Use` before it
+/// adds the config.
+fn late_readers(rt: &Runtime, work: &Work) -> Vec<(String, Vec<u8>)> {
+    let readers = bag_readers(work);
+    let src = work.0.join("latesrc");
+    let out = work.0.join("lateout");
+    fs::create_dir_all(&out).unwrap();
+    let add = r#"org.spongepowered.asm.mixin.Mixins.addConfiguration("late.mixins.json");"#;
+    let files = vec![
+        write(
+            &src.join("demo/StartK.java"),
+            &format!(
+                r#"package demo; public class StartK {{ public static void run() {{
+    {add}
+    Use.prepare();
+    throw new AssertionError("OBSERVED " + Use.go(new Bag()));
+}} }}"#
+            ),
+        ),
+        write(
+            &src.join("demo/StartL.java"),
+            &format!(
+                r#"package demo; public class StartL {{ public static void run() {{
+    {add}
+    throw new AssertionError("OBSERVED " + Use.go(new Bag()));
+}} }}"#
+            ),
+        ),
+        write(
+            &src.join("demo/StartM.java"),
+            &format!(
+                r#"package demo; public class StartM {{ public static void run() {{
+    Use.prepare();
+    {add}
+    throw new AssertionError("OBSERVED " + Use.go(new Bag()));
+}} }}"#
+            ),
+        ),
+    ];
+    let mut cp: Vec<&Path> = rt.libs.iter().map(PathBuf::as_path).collect();
+    cp.push(&readers);
+    javac(&["-cp", &class_path(&cp)], &files, &out);
+    ["StartK", "StartL", "StartM"]
+        .iter()
+        .map(|c| {
+            let entry = format!("demo/{c}.class");
+            let bytes = fs::read(out.join(&entry)).unwrap();
+            (entry, bytes)
+        })
+        .collect()
+}
+
+const LATE_CONFIG: &str = r#"{"required":true,"package":"demo.mixin","mixins":["BagMixin"]}"#;
+
+/// A plugin's `onLoad` adds a config with `Mixins.addConfiguration`. Mixin selects it before
+/// the first class it transforms after selection, so it is part of the selection Decaf reads:
+/// its target is a kept target whichever class loads first, and warm launches still hit.
+#[test]
+fn late_config_from_a_plugin_onload_is_part_of_the_selection() {
+    let work = work("late-onload");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Bag.java", BAG),
+        ("demo/mixin/BagMixin.java", &bag_mixin("BagMixin", false)),
+        (
+            "demo/plug/Plug.java",
+            &plugin(
+                r#"org.spongepowered.asm.mixin.Mixins.addConfiguration("late.mixins.json");"#,
+                "return true;",
+            )
+            .replace("package demo;", "package demo.plug;"),
+        ),
+    ]);
+    let jar = bag_jar_with(
+        &rt,
+        &work,
+        "late-onload.jar",
+        r#"{"required":true,"package":"demo.plug.none","plugin":"demo.plug.Plug","mixins":[]}"#,
+        &["demo/Bag", "demo/mixin/BagMixin", "demo/plug/Plug"],
+        vec![("late.mixins.json".into(), LATE_CONFIG.as_bytes().to_vec())],
+        &[],
+    );
+    for stage in ["a", "b", "c", "h"] {
+        let report = rt.launch(&[&jar], stage, true, "-Ddecaf.rewrite.cache=off");
+        assert_stream_not_real(&report);
+    }
+    let cache = work.0.join("cache");
+    let opts = format!("-Ddecaf.rewrite.cache={}", cache.display());
+    let first = rt.launch(&[&jar], "b", true, &opts);
+    assert_stream_not_real(&first);
+    let written = cache_files(&cache);
+    assert!(!written.is_empty(), "nothing cached: {first}");
+    let warm = rt.launch(&[&jar], "b", true, &opts);
+    assert_eq!(observed(&warm), observed(&first), "{warm}\n{first}");
+    assert_stream_not_real(&warm);
+    assert_eq!(
+        cache_files(&cache),
+        written,
+        "a warm launch rewrote the cache file"
+    );
+}
+
+/// An entrypoint adds a config with `Mixins.addConfiguration` before any mixin applied, so
+/// Mixin selects it at the next class it transforms (as on Fabric). Decaf reads the new
+/// selection before H6 rewrites that class (`StartK`, `StartL`), cache or not. A reader
+/// rewritten before the config existed (`StartM`) cannot be fixed afterwards: the newly woven
+/// target counts its load instead.
+#[test]
+fn late_config_from_an_entrypoint_is_read_before_the_next_rewrite() {
+    let work = work("late-entry");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Bag.java", BAG),
+        ("demo/mixin/BagMixin.java", &bag_mixin("BagMixin", false)),
+    ]);
+    let mut extra = late_readers(&rt, &work);
+    extra.push(("late.mixins.json".into(), LATE_CONFIG.as_bytes().to_vec()));
+    let jar = bag_jar_with(
+        &rt,
+        &work,
+        "late-entry.jar",
+        r#"{"required":true,"package":"demo.mixin","mixins":[]}"#,
+        &["demo/Bag", "demo/mixin/BagMixin"],
+        extra,
+        &[("k", "StartK"), ("l", "StartL"), ("m", "StartM")],
+    );
+    for stage in ["k", "l"] {
+        let report = rt.launch(&[&jar], stage, true, "-Ddecaf.rewrite.cache=off");
+        assert_stream_not_real(&report);
+        assert!(counted(&report, "demo/Bag"), "{report}");
+    }
+    let report = rt.launch(&[&jar], "m", true, "-Ddecaf.rewrite.cache=off");
+    assert!(counted(&report, "demo/Bag"), "{report}");
+    let cache = work.0.join("cache");
+    let opts = format!("-Ddecaf.rewrite.cache={}", cache.display());
+    for _ in 0..2 {
+        let report = rt.launch(&[&jar], "k", true, &opts);
+        assert_stream_not_real(&report);
+        assert!(counted(&report, "demo/Bag"), "{report}");
+    }
 }

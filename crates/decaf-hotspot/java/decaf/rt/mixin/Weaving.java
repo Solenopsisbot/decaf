@@ -42,6 +42,13 @@ public interface Weaving {
         default long countedLoads() {
             return 0;
         }
+
+        /**
+         * Mixin selected a config a mod added late; {@code kept} replaces the kept targets
+         * (as {@link Weaving#keptTargets} answers them), and no later rewrite may use the
+         * rewrite cache.
+         */
+        default void reselected(Map<String, String> kept) {}
     }
 
     /**

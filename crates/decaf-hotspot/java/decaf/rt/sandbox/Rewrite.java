@@ -117,6 +117,14 @@ public final class Rewrite {
                 name = "$decaf$sandbox$" + suffix++;
             } while (!names.add(name));
             MethodTypeDesc type = old.invocationType();
+            // A static implementation's captured parameters must be exactly the call site's
+            // captured types (LambdaMetafactory). A bound method reference such as
+            // b::parallelStream captures the receiver as its static type (Bag) while the
+            // handle's owner may be a supertype (Collection), so take the call site's types.
+            MethodTypeDesc captured = i.typeSymbol();
+            for (int p = 0; p < captured.parameterCount() && p < type.parameterCount(); p++) {
+                type = type.changeParameterType(p, captured.parameterType(p));
+            }
             forwarders.add(new Forwarder(name, type, site));
             DirectMethodHandleDesc.Kind kind = isInterface ? DirectMethodHandleDesc.Kind.INTERFACE_STATIC
                     : DirectMethodHandleDesc.Kind.STATIC;

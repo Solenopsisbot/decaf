@@ -121,9 +121,22 @@ public final class ClassInputs {
         selecting = true;
     }
 
-    /** H7: whether Mixin is still selecting (the loader bypasses the rewrite cache). */
+    /** H7: whether Mixin is still selecting. */
     public boolean isSelecting() {
         return selecting;
+    }
+
+    /** H7: Mixin selected a late config; see {@code ModClassLoader.weaveReselected}. */
+    private volatile boolean bypass;
+
+    /** H7: no later rewrite reads or writes the rewrite cache in this launch. */
+    public void bypassCache() {
+        bypass = true;
+    }
+
+    /** H7: whether a rewrite may use the rewrite cache now. */
+    public boolean cacheable() {
+        return !selecting && !bypass;
     }
 
     /**

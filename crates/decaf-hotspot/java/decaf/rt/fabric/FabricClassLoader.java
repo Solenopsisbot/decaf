@@ -54,6 +54,7 @@ final class FabricClassLoader extends ModClassLoader {
             @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
             @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
             @Override public long countedLoads() { return COUNTED_LOADS.get()[0]; }
+            @Override public void reselected(java.util.Map<String, String> kept) { weaveReselected(kept); }
         }, side, mixinRows);
         // H7: until startWeaving, plugins may still choose which mixins apply.
         if (weaving != null) weaveSelecting();

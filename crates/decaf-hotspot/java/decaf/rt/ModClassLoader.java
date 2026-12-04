@@ -258,6 +258,16 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     /**
+     * H7: Mixin selected a config a mod added late. {@code targets} replaces the kept
+     * targets, and the rewrite cache is bypassed for the rest of the launch: its entries,
+     * and those this launch stored, were made for the first selection.
+     */
+    protected void weaveReselected(java.util.Map<String, String> targets) {
+        weaveTargets(targets);
+        inputs.bypassCache();
+    }
+
+    /**
      * H7: the class Mixin makes of {@code bytes}, or {@code bytes} itself when nothing
      * targets it. This loader applies no mixins; {@code FabricClassLoader} does.
      */
@@ -281,8 +291,9 @@ public class ModClassLoader extends URLClassLoader {
 
     private byte[] transform(byte[] bytes, String key) {
         var cache = rewriteCache.forClass(key);
-        // H7: while Mixin selects, which classes it weaves is not known; see ClassInputs.selecting.
-        if (cache == null || inputs.isSelecting()) return rewriteClass(bytes);
+        // H7: while Mixin selects, which classes it weaves is not known (ClassInputs.selecting),
+        // and after a late config the cache's entries name another selection.
+        if (cache == null || !inputs.cacheable()) return rewriteClass(bytes);
         byte[] cached = cache.lookup(key, bytes);
         if (cached != null) {
             cacheHits++;
