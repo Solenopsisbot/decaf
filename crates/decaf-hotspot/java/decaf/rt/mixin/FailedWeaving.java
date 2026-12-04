@@ -43,6 +43,12 @@ final class FailedWeaving implements Weaving {
         return counts.toArray(String[]::new);
     }
 
+    /** Mixin never selected, so no plugin ran in the JVM (H7 adversarial round). */
+    @Override
+    public boolean pluginsExact() {
+        return false;
+    }
+
     @Override
     public String summary() {
         return "{\"weaver\":null,\"failure\":\"" + failure.replace("\\", "\\\\").replace("\"", "\\\"")

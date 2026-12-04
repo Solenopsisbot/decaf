@@ -469,6 +469,16 @@ public final class MixinWeaver implements Weaving {
         return counts.toArray(String[]::new);
     }
 
+    /**
+     * H7 adversarial round: no applying mixin of any selected config was left to H5a, so each
+     * plugin sees Fabric's {@code shouldApplyMixin} calls and target sets (see
+     * {@link Weaving#pluginsExact}). {@link Configs#excluded} is fixed once the rows are read.
+     */
+    @Override
+    public boolean pluginsExact() {
+        return configs.excluded == 0;
+    }
+
     @Override
     public synchronized String summary() {
         var out = new StringBuilder();

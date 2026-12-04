@@ -28,22 +28,27 @@ final class FabricClassLoader extends ModClassLoader {
     private static final ThreadLocal<long[]> COUNTED_LOADS = ThreadLocal.withInitial(() -> new long[1]);
     /** Per index of {@link #counts}: whether a load of that class is refused as well as counted. */
     private final boolean[] refuses;
+    /** H7: the first index of the plugin-state list in {@link #counts}. */
+    private final int pluginStart;
     /** H7: the real Mixin weave for this mod set, or null when the Mixin libraries are absent. */
     final Weaving weaving;
 
     /**
      * @param weaveRefused classes H5a refuses because a selected weave changes them (H7)
-     * @param weaveCounted classes H5a counts for the same reason, and classes whose static
-     *     state only an interpreted config plugin set
+     * @param weaveCounted classes H5a counts for the same reason
+     * @param pluginCounted classes whose static state only an interpreted config plugin set
+     *     (H7 adversarial round: Collective's {@code DuskConfig} classes)
      * @param mixinRows {@link Weaving#open}'s rows; when the real Mixin runs, it weaves those
-     *     classes and runs those plugins itself, so the two weave lists are not applied. The
-     *     counts array keeps all four lists in order: refused, counted, weaveRefused, weaveCounted.
+     *     classes itself, so the two weave lists are not applied. It also reruns the plugins, so
+     *     a plugin-state load counts only while {@link Weaving#pluginsExact} is false. The
+     *     counts array keeps all five lists in order: refused, counted, weaveRefused,
+     *     weaveCounted, pluginCounted.
      */
     FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
-            String[] weaveCounted, String side, String[] mixinRows) throws IOException {
+            String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows) throws IOException {
         // H7: the weave context names the rewrite cache file (docs/hotspot/mixin.md, "Load path").
         super(jars, facts, FabricClassLoader.class.getClassLoader(), Weaving.context(side, mixinRows));
-        String[][] lists = {refused, counted, weaveRefused, weaveCounted};
+        String[][] lists = {refused, counted, weaveRefused, weaveCounted, pluginCounted};
         int total = 0;
         for (String[] list : lists) total += list.length;
         counts = new AtomicIntegerArray(total);
@@ -60,8 +65,10 @@ final class FabricClassLoader extends ModClassLoader {
         if (weaving != null) weaveSelecting();
         int[] start = new int[lists.length];
         for (int l = 0, at = 0; l < lists.length; at += lists[l].length, l++) start[l] = at;
-        // A class on a refused list wins over the same class on a counted one.
-        for (int l : weaving == null ? new int[] {3, 1, 2, 0} : new int[] {1, 0}) {
+        pluginStart = start[4];
+        // A class on a refused list wins over the same class on a counted one; a plugin-state
+        // class on any other list takes that list's rule.
+        for (int l : weaving == null ? new int[] {4, 3, 1, 2, 0} : new int[] {4, 1, 0}) {
             for (int i = 0; i < lists[l].length; i++) {
                 this.refused.put(lists[l][i], start[l] + i);
                 refuses[start[l] + i] = l == 0 || l == 2;
@@ -167,6 +174,9 @@ final class FabricClassLoader extends ModClassLoader {
         // H7: with the real Mixin running, a mixin package is Mixin's to enforce, as on Knot.
         // H5a's model of it would refuse the plugin loads Mixin itself makes there.
         if (index != null && weaving != null && weaving.mixinPackage(name)) index = null;
+        // H7 adversarial round: the JVM's plugins ran exactly as Fabric's, so their state is
+        // the JVM's own answer (docs/hotspot/mixin.md, "Plugin state").
+        if (index != null && index >= pluginStart && weaving != null && weaving.pluginsExact()) index = null;
         if (index != null) {
             counts.incrementAndGet(index);
             COUNTED_LOADS.get()[0]++;

@@ -54,11 +54,15 @@ pub struct Plan {
     pub configs: Vec<Value>,
     refused_classes: Vec<String>,
     counted_classes: Vec<String>,
-    /// H7: H5a's guards for classes a selected weave changes, and for static state only an
-    /// interpreted config plugin set. They apply only when the real Mixin does not run
-    /// (`FabricClassLoader`); with it, Mixin weaves those classes and runs those plugins.
+    /// H7: H5a's guards for classes a selected weave changes. They apply only when the real
+    /// Mixin does not run (`FabricClassLoader`); with it, Mixin weaves those classes.
     weave_refused: Vec<String>,
     weave_counted: Vec<String>,
+    /// H7: classes whose static state only an interpreted config plugin set. With the real
+    /// Mixin the JVM reruns the plugins, but their loads stay counted unless Mixin gives every
+    /// plugin exactly Fabric's calls (`Weaving.pluginsExact`): a mixin left to H5a is never
+    /// offered to its plugin's `shouldApplyMixin` (Collective's `DuskConfig` classes).
+    plugin_counted: Vec<String>,
     /// H7: `decaf.rt.mixin.Weaving.open`'s config rows (`crate::mixin::config_rows`).
     mixin_rows: Vec<String>,
     side: &'static str,
@@ -82,18 +86,20 @@ impl Plan {
         let counted = crate::jstrings(env, &self.counted_classes)?;
         let weave_refused = crate::jstrings(env, &self.weave_refused)?;
         let weave_counted = crate::jstrings(env, &self.weave_counted)?;
+        let plugin_counted = crate::jstrings(env, &self.plugin_counted)?;
         let side = env.new_string(self.side).map_err(|e| e.to_string())?;
         let mixin_rows = crate::jstrings(env, &self.mixin_rows)?;
         let declared = crate::jstrings(env, &self.query_entries)?;
         env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "open",
-            "([Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V",
+            "([Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V",
             &[
                 JValue::Object(&jars),
                 JValue::Object(facts),
                 JValue::Object(&refused), JValue::Object(&counted),
                 JValue::Object(&weave_refused), JValue::Object(&weave_counted),
+                JValue::Object(&plugin_counted),
                 JValue::Object(&side), JValue::Object(&mixin_rows),
                 JValue::Object(&declared),
             ],
@@ -193,6 +199,7 @@ pub fn prepare(
     let mut counted_classes = BTreeSet::new();
     let mut weave_refused = BTreeSet::new();
     let mut weave_counted = BTreeSet::new();
+    let mut plugin_counted = BTreeSet::new();
     let mut query_entries = Vec::new();
     let mut slots_by_stage = BTreeMap::new();
     // FabricLoader.getEntrypoints exposes providers in mod-id order.
@@ -293,7 +300,7 @@ pub fn prepare(
     );
     // H7: static state that exists before the entrypoint checks came from bootstrap. What
     // the checks add came from interpreted config plugins, which the real Mixin reruns in
-    // the JVM itself (see `weave_counted`).
+    // the JVM itself (see `plugin_counted`).
     let bootstrap_state = host.persistent_class_state_shared().1;
     let mut entries = Vec::new();
     let mut entry_failures = BTreeMap::new();
@@ -316,7 +323,7 @@ pub fn prepare(
             if bootstrap_state.contains(name) {
                 counted_classes.insert(name.replace('/', "."));
             } else {
-                weave_counted.insert(name.replace('/', "."));
+                plugin_counted.insert(name.replace('/', "."));
             }
         }
     }
@@ -334,6 +341,7 @@ pub fn prepare(
             counted_classes: counted_classes.into_iter().collect(),
             weave_refused: weave_refused.into_iter().collect(),
             weave_counted: weave_counted.into_iter().collect(),
+            plugin_counted: plugin_counted.into_iter().collect(),
             mixin_rows,
             side: if client { "CLIENT" } else { "SERVER" },
             query_entries,
@@ -349,12 +357,13 @@ pub fn prepare(
 /// Class resolution can re-enter Java while the bridge has the host borrowed. Read the
 /// loader's counters once, outside any JNI callback.
 pub fn record_refused_loads(env: &mut JNIEnv, plan: &Plan) -> Result<(), String> {
-    // H7: the weave's own counts first; the four guard lists below follow.
+    // H7: the weave's own counts first; the five guard lists below follow.
     crate::mixin::record_loads(env)?;
     let guarded = plan.refused_classes.len()
         + plan.counted_classes.len()
         + plan.weave_refused.len()
-        + plan.weave_counted.len();
+        + plan.weave_counted.len()
+        + plan.plugin_counted.len();
     if guarded == 0 {
         return Ok(());
     }
@@ -372,6 +381,7 @@ pub fn record_refused_loads(env: &mut JNIEnv, plan: &Plan) -> Result<(), String>
             .chain(&plan.counted_classes)
             .chain(&plan.weave_refused)
             .chain(&plan.weave_counted)
+            .chain(&plan.plugin_counted)
             .zip(counts)
         {
             let call = MethodRef {

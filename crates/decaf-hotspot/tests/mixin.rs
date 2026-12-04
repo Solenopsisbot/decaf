@@ -593,6 +593,84 @@ public class VetoMixin { /** @author d @reason t */ @Overwrite public static int
     assert_clean(&report);
 }
 
+/// H7 adversarial round: the Collective shape. A plugin's `shouldApplyMixin` sets state (on
+/// Fabric, Collective's reads its config and initializes three `DuskConfig` classes), but the
+/// config's one mixin targets the game, so it is left to H5a and Mixin never asks the plugin.
+/// The JVM's state is then not Fabric's, and the load of the class the interpreted plugin
+/// set stays counted although the JVM reran the plugin's `onLoad`.
+#[test]
+fn plugin_state_counts_while_a_mixin_is_left_to_h5a() {
+    let work = work("plugin-state");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "demo/State.java",
+            "package demo; public class State { public static String LOADED; public static String ASKED; }",
+        ),
+        (
+            "demo/Main.java",
+            r#"package demo;
+public class Main {
+    public static void run() {
+        if (!"loaded demo.mixin".equals(State.LOADED)) throw new AssertionError("onLoad: " + State.LOADED);
+        // Fabric asks the plugin about GameMixin; Decaf left it to H5a, so nothing did.
+        if (State.ASKED != null) throw new AssertionError("asked: " + State.ASKED);
+    }
+}"#,
+        ),
+        (
+            "demo/SeePlugin.java",
+            r#"package demo;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class SeePlugin implements IMixinConfigPlugin {
+    public void onLoad(String mixinPackage) { State.LOADED = "loaded " + mixinPackage; }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { State.ASKED = mixin; return true; }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#,
+        ),
+        (
+            "demo/mixin/GameMixin.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+@Mixin(targets = "net.minecraft.server.MinecraftServer")
+public class GameMixin {}"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "state.jar",
+        json!({"id":"statedemo","version":"1","mixins":["state.mixins.json"],
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &[
+            "demo/State",
+            "demo/Main",
+            "demo/SeePlugin",
+            "demo/mixin/GameMixin",
+        ],
+        vec![(
+            "state.mixins.json",
+            br#"{"package":"demo.mixin","plugin":"demo.SeePlugin","mixins":["GameMixin"]}"#
+                .to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_eq!(report["failed"], json!([]), "{report}");
+    assert_eq!(report["mixin"]["left_to_h5a"], 1, "{report}");
+    assert!(
+        report["unknown_host_calls"]
+            .to_string()
+            .contains("demo/State#<load>()V"),
+        "{report}"
+    );
+}
+
 /// A weave real Mixin rejects (an injector with `require = 1` whose method does not
 /// exist). Fabric's Knot fails that class load ("Mixin transformation of X failed"); here
 /// the load is refused and counted, never answered with the unwoven class.
@@ -2738,20 +2816,19 @@ public class ModApi {
 ];
 
 fn files_jar(rt: &Runtime, file: &str, config: &str) -> PathBuf {
-    let stages: serde_json::Map<String, Value> =
-        [
-            "debug",
-            "option",
-            "reads",
-            "provider",
-            "resource",
-            "transformer",
-            "node",
-            "reader",
-        ]
-            .iter()
-            .map(|s| (s.to_string(), json!([format!("demo.ModApi::{s}")])))
-            .collect();
+    let stages: serde_json::Map<String, Value> = [
+        "debug",
+        "option",
+        "reads",
+        "provider",
+        "resource",
+        "transformer",
+        "node",
+        "reader",
+    ]
+    .iter()
+    .map(|s| (s.to_string(), json!([format!("demo.ModApi::{s}")])))
+    .collect();
     rt.jar(
         file,
         json!({"id":"files","version":"1","mixins":["files.mixins.json"],"entrypoints":stages}),

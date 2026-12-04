@@ -277,15 +277,32 @@ then. The set holds:
 | Config order, `fabric-modId`, `fabric-compat` | A mixin that targets a mod class *and* a game class is left to H5a. Every load of its mod target counts (`unwoven_targets`); a `required` config's target loaded during selection is refused, as Fabric fails it. A mixin into a game library (Gson, Guava, fastutil, netty, JOML, LWJGL) is left out too, and its target counts (`unwoven_library_targets`): phase 2b. |
 | Side selection of configs and of `client`/`server` lists | A plugin's `getMixins()` extras bypass the filter. Their mod targets are kept targets. A game target there is inert: no game class is ever defined by the mod loader. When such a mixin also targets a game or library class, Decaf weaves only its mod targets, so those count on every load, and a library target Knot would weave counts once. |
 | Builtin MixinExtras 0.5.4 config at its mod-id place, compat 10000 | A mod set in which Fabric would resolve another MixinExtras (a newer nested copy, a `depends` range without 0.5.4) is refused before the JVM starts. |
-| Plugin `onLoad` before the first mod class | Plugins run in the JVM. The interpreter still runs them too, for its own checks. Any host calls they make are seen twice. |
+| Plugin `onLoad` before the first mod class | Plugins run in the JVM. The interpreter still runs them too, for its own checks. Any host calls they make are seen twice. A plugin is offered only the kept mixins, so state the interpreter's plugins set stays counted while any mixin is left to H5a ("Plugin state" below). |
 | No refmap remapper | Fabric installs `MixinIntermediaryDevRemapper` only in development, so there is nothing to match. |
 | — | A method reference H6 sends through the boundary (`b::parallelStream`) gets a forwarder whose captured parameters are the call site's captured types. LambdaMetafactory requires them exactly, and the handle's owner may be a supertype (`Collection`), with or without a mixin (`method_references_to_a_mixin_added_default_count`, `bound_method_reference_to_an_inherited_method_links`). |
 | — | H6's hierarchy reads (`ClassInputs.bytes`) answer a woven class's woven bytes from the moment it is woven, before its own rewrite, and `Rewrite` forgets what it resolved through the raw class. Code a mixin merges into `this` is classified with the interfaces the mixin adds (`h6_sees_the_woven_hierarchy`: a `parallelStream()` on a mixin-added `Collection` is modelled and counted like the same call in a plain `Collection`). A class rewritten *before* its mixin target is woven fails closed: a non-static call (virtual, interface or `invokespecial`) that the hierarchy it read does not declare, through a mixin target, becomes a boundary site with plan COUNT. At run time the site selects on the woven classes: a virtual site on each receiver class, an `invokespecial` or a final receiver type once at link time. A JDK method there (the mixin-added `Collection`'s `parallelStream`, or `super.parallelStream()` in a subclass) is counted; a mod method runs directly (`reader_rewritten_before_its_mixin_target_fails_closed`, `invokespecial_to_a_mixin_added_default_counts`). |
 | — | Woven classes are rewoven on every launch. Only H6's rewrite of the woven bytes is cached. |
 
-When sponge-mixin is absent, nothing changes: the H5a lists (`weave_refused`, `weave_counted`) apply as before.
-These are the own-jar targets the interpreter weaves, plus plugin-only interpreted state. When Mixin runs,
-`FabricClassLoader` ignores them, because the JVM itself now gives the exact answer.
+When sponge-mixin is absent, nothing changes: the H5a lists (`weave_refused`, `weave_counted`) and the
+plugin-state list (`plugin_counted`) apply as before. The first two are the own-jar targets the interpreter weaves.
+When Mixin runs, `FabricClassLoader` ignores them, because the JVM itself now gives the exact answer.
+
+**Plugin state** (adversarial round; `plugin_state_counts_while_a_mixin_is_left_to_h5a`). `plugin_counted` holds the
+classes whose static state only an interpreted config plugin set. The JVM reruns the plugins, but Mixin offers a
+plugin only the mixins Decaf kept. A mixin left to H5a never reaches its plugin's `shouldApplyMixin`, and every
+plugin's `acceptTargets` sees fewer targets. Collective's plugin calls `FabricBundleConfigCheck.isModEnabled` from
+`shouldApplyMixin`, which reads its config and initializes `DuskConfigMigration`, `DuskConfigMod` and
+`DuskConfigModToggles` during selection on Fabric. Every Collective mixin targets the game, so on HotSpot nothing
+asks the plugin, and those classes first initialize from the entrypoint instead.
+
+So a plugin-state load is uncounted only while `Weaving.pluginsExact()` holds, which needs no applying mixin of
+any config left to H5a (`left_to_h5a` is 0). Otherwise every such load counts, with or without Mixin. The rule is
+global and conservative. A state class that only `onLoad` sets, which the JVM does rerun, still counts in a mod set
+with any left-out mixin, and in practice that is nearly every one.
+
+A plugin-state class the JVM loads during selection counts too. Like any counted load there, it also counts the
+kept targets (`a_counted_load_during_selection_counts_the_targets`): a plugin whose state is uncertain makes
+uncertain choices.
 
 H5a's mixin-package model is also left to Mixin when Mixin runs. As on Knot, Mixin lets through the loads it makes
 while selecting, such as Collective's plugin, which lives inside its own mixin package. It refuses a later direct
@@ -531,7 +548,7 @@ this branch.
 | `@Redirect`, `@ModifyArg(s)`, `@ModifyVariable`, `@ModifyConstant`, `@Overwrite`, `INVOKE` anchors, slices | skipped (`UnsupportedFamily`/`NonHeadAnchor`/`SelectorModifier`), counted | counted | woven | **HotSpot more correct** |
 | MixinExtras on mod classes (`@WrapOperation`, `@ModifyExpressionValue`, `@WrapMethod`…) | discovered, not applied | counted | woven (host MixinExtras 0.5.4) | **HotSpot more correct** |
 | `@Accessor`/`@Invoker` on mod classes | woven | refused (accessor owner) | woven | MATCH |
-| Config plugin (`onLoad`, `shouldApplyMixin`) | runs on the interpreter heap; plugin-gated plans skipped (`ConfigPlugin`) | second Java initialization counted (`Main#<load>()V`) | runs once in the JVM, veto honoured | **HotSpot more correct** |
+| Config plugin (`onLoad`, `shouldApplyMixin`) | runs on the interpreter heap; plugin-gated plans skipped (`ConfigPlugin`) | second Java initialization counted (`Main#<load>()V`) | runs once in the JVM, veto honoured; its interpreted state still counts while any mixin is left to H5a | **HotSpot more correct** |
 | Cross-mod target (#714) | **wrong**: weaves nothing and counts nothing | load counted | woven | **HotSpot more correct**: the interpreter's answer is silently wrong |
 | Weave Mixin rejects (`require` unmet, invalid mixin in a required config) | `RequiredMixinFailed`: first use counted or refused | counted or refused | refused + counted (`Mixin transformation of X failed`) | MATCH in kind (both refuse); HotSpot's reason is Mixin's own |
 | Mixin with game and mod targets | game part via hooks, mod part as above | counted | mod target counted on every load | MATCH (both count) |
