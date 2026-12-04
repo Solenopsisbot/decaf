@@ -83,5 +83,7 @@ HotSpot (next wave, H2):
   `instanceof`/`checkcast` on shim types.
 - **Never** answer a placeholder's methods from the model's empty collection or opaque codec. That's a guess.
 
-Today's bridge refuses at return. That's honest, but stricter than the interpreter: it lowers Runes, BedrockSkins,
-Jade, armor-stand-poses and shogi.
+Status 2026-12-04: on `hotspot`, the old spike bridge still hands placeholders to Java. After #705 the interpreter
+refuses them, so on the H8 board this is now the single biggest gap: 26 jars where the interpreter refuses and HotSpot
+answers. H2's fix round refuses an `UnknownValue` at the crossing, and the next wave replaces that with the refusing
+placeholder described above.
