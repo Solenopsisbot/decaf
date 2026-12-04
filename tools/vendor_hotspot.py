@@ -24,15 +24,18 @@ The rewrite is mechanical, like ``vendor.py``'s:
   with ``#[path]``);
 * ``crate::`` and ``decaf_hotspot::`` become ``crate::hotspot::``, and ``horizon_native_java::``
   becomes ``crate::runtime::``, the mod's vendored interpreter;
-* each ``include_str!``/``include_bytes!`` file is copied under ``hotspot/data/`` and the macro
+* each ``include_str!``/``include_bytes!`` file is copied under ``hotspot/data/`` at its path
+  relative to the crate (``scripts/runtime/lowmem.opts`` becomes
+  ``data/scripts/runtime/lowmem.opts``, so two files with one name never collide) and the macro
   points there;
-* unit-test modules (``#[cfg(test)]`` followed by a ``mod``) are dropped: they test the crate in
-  its own workspace, with its own paths (``CARGO_MANIFEST_DIR``), where its CI runs them;
+* unit-test modules are dropped, inline (``#[cfg(test)] mod x { ... }``) or in their own file
+  (``#[cfg(test)] mod x;``, whose file and folder are not copied): they test the crate in its own
+  workspace, with its own paths (``CARGO_MANIFEST_DIR``), where its CI runs them;
 * ``mod.rs`` gets a header naming this tool and allowing the lints a partial use of the crate
   raises (the command's functions are dead code inside the mod).
 
 ``--check`` compares ``mod/src/hotspot/`` with what this tool would write now and fails on any
-difference, missing file or extra file.
+difference, missing file or extra file. ``--self-test`` checks the rewrite rules on small inputs.
 """
 
 from __future__ import annotations
@@ -52,65 +55,113 @@ HEADER = """\
 #![allow(dead_code, unused_imports, clippy::all)]
 """
 INCLUDE = re.compile(r'(include_(?:str|bytes)!\(\s*")([^"]+)("\s*\))')
-CRATE = re.compile(r"(?<![\w$])crate::")
+CRATE_PATH = re.compile(r"(?<![\w$])crate::")
 ALIASES = [
     (re.compile(r"(?<![\w$])decaf_hotspot::"), "crate::hotspot::"),
     (re.compile(r"(?<![\w$])horizon_native_java::"), "crate::runtime::"),
 ]
 
 
-def strip_tests(text: str, name: str) -> str:
-    """Drop every ``#[cfg(test)] mod ... { ... }`` item. The crate is rustfmt-formatted, so a
-    top-level module's closing brace is the first ``}`` at column 0 after its opening line."""
+TEST_MOD_FILE = re.compile(r"(pub(\([^)]*\))? )?mod (\w+);$")
+TEST_MOD_INLINE = re.compile(r"(pub(\([^)]*\))? )?mod \w+ \{$")
+PATH_ATTR = re.compile(r'#\[path = "([^"]+)"\]$')
+
+
+def module_dir(rel: Path) -> Path:
+    """Where ``rel``'s child modules live, relative to SRC: beside a ``main.rs``/``mod.rs``/``lib.rs``,
+    in a folder named after any other file."""
+    if rel.name in ("main.rs", "mod.rs", "lib.rs"):
+        return rel.parent
+    return rel.parent / rel.stem
+
+
+def strip_tests(text: str, name: str, rel: Path = Path("x.rs")) -> tuple[str, list[Path]]:
+    """Drop every ``#[cfg(test)]`` module of a file (``rel``, relative to SRC). Inline modules are
+    cut out: the crate is rustfmt-formatted, so a top-level module's closing brace is the first
+    ``}`` at column 0 after its opening line. A file module's declaration is cut, and its file
+    (and its own folder of children) is answered so the caller does not copy it."""
     lines = text.split("\n")
     out: list[str] = []
+    skipped: list[Path] = []
     i = 0
     while i < len(lines):
-        if lines[i] == "#[cfg(test)]" and i + 1 < len(lines) and re.match(r"(pub(\(crate\))? )?mod \w+ \{$", lines[i + 1]):
-            end = i + 2
-            while end < len(lines) and lines[end] != "}":
-                end += 1
-            if end == len(lines):
-                sys.exit(f"{name}: unterminated test module at line {i + 1}")
-            # Also drop one blank line before it, so the file ends as rustfmt would leave it.
-            while out and out[-1] == "":
-                out.pop()
-            out.append("")
-            i = end + 1
-            continue
+        if lines[i] == "#[cfg(test)]":
+            # Attributes between `#[cfg(test)]` and the item, such as `#[path = "..."]`.
+            j = i + 1
+            path = None
+            while j < len(lines) and lines[j].startswith("#["):
+                found = PATH_ATTR.match(lines[j])
+                path = found.group(1) if found else path
+                j += 1
+            item = lines[j] if j < len(lines) else ""
+            file_mod = TEST_MOD_FILE.match(item)
+            if file_mod or TEST_MOD_INLINE.match(item):
+                end = j
+                if not file_mod:
+                    end = j + 1
+                    while end < len(lines) and lines[end] != "}":
+                        end += 1
+                    if end == len(lines):
+                        sys.exit(f"{name}: unterminated test module at line {i + 1}")
+                else:
+                    module = file_mod.group(3)
+                    if path is not None:
+                        skipped.append(rel.parent / path)
+                    else:
+                        base = module_dir(rel)
+                        skipped += [base / f"{module}.rs", base / module]
+                # Also drop one blank line before it, so the file ends as rustfmt would leave it.
+                while out and out[-1] == "":
+                    out.pop()
+                out.append("")
+                i = end + 1
+                continue
         out.append(lines[i])
         i += 1
     while len(out) > 1 and out[-1] == "" and out[-2] == "":
         out.pop()
-    return "\n".join(out)
+    return "\n".join(out), skipped
+
+
+CRATE = Path("crates/decaf-hotspot")
+
+
+def skipped(rel: Path, test_files: list[Path]) -> bool:
+    """Whether ``rel`` is the command, or a test module's file or one of its children."""
+    return rel in SKIP or any(rel == t or t in rel.parents for t in test_files)
 
 
 def generate() -> dict[Path, bytes]:
-    files: dict[Path, bytes] = {}
-    for source in sorted(SRC.rglob("*.rs")):
-        rel = source.relative_to(SRC)
-        if rel in SKIP:
-            continue
+    sources = {source.relative_to(SRC): source for source in sorted(SRC.rglob("*.rs"))}
+    texts: dict[Path, str] = {}
+    test_files: list[Path] = []
+    for rel, source in sources.items():
         text = source.read_text()
-        dest = Path("mod.rs") if rel == Path("main.rs") else rel
         if rel == Path("main.rs"):
             text, n = re.subn(r"^extern crate self as decaf_hotspot;\n", "", text, flags=re.M)
             if n != 1:
                 sys.exit("main.rs: expected one `extern crate self as decaf_hotspot;`")
-        text = strip_tests(text, str(rel))
+        texts[rel], dropped = strip_tests(text, str(rel), rel)
+        test_files += dropped
+    files: dict[Path, bytes] = {}
+    for rel, text in texts.items():
+        if skipped(rel, test_files):
+            continue
+        source = sources[rel]
+        dest = Path("mod.rs") if rel == Path("main.rs") else rel
 
         def data(match: re.Match[str]) -> str:
             target = (source.parent / match.group(2)).resolve()
             try:
-                target.relative_to(Path("crates/decaf-hotspot").resolve())
+                inside = target.relative_to(CRATE.resolve())
             except ValueError:
                 sys.exit(f"{rel}: {match.group(2)} is outside crates/decaf-hotspot")
-            files[Path("data") / target.name] = target.read_bytes()
+            files[Path("data") / inside] = target.read_bytes()
             depth = len(dest.parent.parts)
-            return f'{match.group(1)}{"../" * depth}data/{target.name}{match.group(3)}'
+            return f'{match.group(1)}{"../" * depth}data/{inside.as_posix()}{match.group(3)}'
 
         text = INCLUDE.sub(data, text)
-        text = CRATE.sub("crate::hotspot::", text)
+        text = CRATE_PATH.sub("crate::hotspot::", text)
         for pattern, replacement in ALIASES:
             text = pattern.sub(replacement, text)
         # A crate name left in code (a path, a `use` of the crate itself, an `extern crate`) would
@@ -125,10 +176,46 @@ def generate() -> dict[Path, bytes]:
     return files
 
 
+def self_test() -> int:
+    """The rewrite rules on small inputs."""
+    text = "\n".join(
+        [
+            "mod a;",
+            "",
+            "#[cfg(test)]",
+            "mod tests;",
+            "",
+            "#[cfg(test)]",
+            '#[path = "other_tests.rs"]',
+            "mod more;",
+            "",
+            "#[cfg(test)]",
+            "mod inline {",
+            "    fn t() {}",
+            "}",
+            "",
+        ]
+    )
+    stripped, dropped = strip_tests(text, "main.rs", Path("main.rs"))
+    assert stripped == "mod a;\n", repr(stripped)
+    assert dropped == [Path("tests.rs"), Path("tests"), Path("other_tests.rs")], dropped
+    _, dropped = strip_tests("#[cfg(test)]\npub(crate) mod tests;\n", "vm.rs", Path("loader/vm.rs"))
+    assert dropped == [Path("loader/vm/tests.rs"), Path("loader/vm/tests")], dropped
+    assert skipped(Path("loader/vm/tests/x.rs"), dropped) and not skipped(Path("loader/vm.rs"), dropped)
+    # A test-only function is not a module, and stays.
+    kept = "#[cfg(test)]\nfn helper() {}\n"
+    assert strip_tests(kept, "x.rs")[0] == kept
+    print("vendor_hotspot: self-test ok")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--check", action="store_true", help="fail unless mod/src/hotspot is current")
+    parser.add_argument("--self-test", action="store_true", help="check the rewrite rules and exit")
     args = parser.parse_args()
+    if args.self_test:
+        return self_test()
     if not SRC.is_dir():
         sys.exit("run from the repository root")
     files = generate()

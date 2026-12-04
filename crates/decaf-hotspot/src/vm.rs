@@ -59,18 +59,32 @@ impl VmConfig {
                 Err(_) => Err(VmError::InvalidEnvironment(key)),
             }
         }
-        let profile = match setting("DECAF_JVM_PROFILE")?.as_str() {
-            "" => "",
-            "lowmem" => include_str!("../scripts/runtime/lowmem.opts"),
-            "throughput" => include_str!("../scripts/runtime/throughput.opts"),
-            other => return Err(VmError::UnknownProfile(other.into())),
-        };
+        let profile = setting("DECAF_JVM_PROFILE")?;
         let extra = setting("DECAF_JVM_OPTS")?;
         let java_home = match env::var_os("DECAF_JAVA_HOME").or_else(|| env::var_os("JAVA_HOME")) {
             Some(home) if !home.is_empty() => PathBuf::from(home),
             _ => java_locator::locate_java_home()
                 .map_err(StartJvmError::NotFound)?
                 .into(),
+        };
+        Self::with_settings(java_home, class_path, &profile, &extra)
+    }
+
+    /// The configuration [`VmConfig::from_env`] builds, from settings the caller already has:
+    /// `profile` and `extra` are what `DECAF_JVM_PROFILE` and `DECAF_JVM_OPTS` would hold. Reads
+    /// nothing from the process and never searches for a runtime, so an embedder (H10's mod
+    /// engine) decides where every value comes from.
+    pub fn with_settings(
+        java_home: PathBuf,
+        class_path: &str,
+        profile: &str,
+        extra: &str,
+    ) -> Result<Self, VmError> {
+        let profile = match profile {
+            "" => "",
+            "lowmem" => include_str!("../scripts/runtime/lowmem.opts"),
+            "throughput" => include_str!("../scripts/runtime/throughput.opts"),
+            other => return Err(VmError::UnknownProfile(other.into())),
         };
         Ok(Self {
             java_home,

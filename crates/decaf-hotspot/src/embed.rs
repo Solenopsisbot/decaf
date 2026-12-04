@@ -5,8 +5,11 @@
 //!
 //! What it adds over `loader::run` is ownership, not behaviour:
 //!
-//! * the embedder owns the [`Vm`](crate::vm::Vm) and the attached thread, and calls
-//!   [`start_fabric`] on that thread with its environment;
+//! * the launch is split at the JVM: [`prepare_fabric`] is Decaf's resolver and the
+//!   interpreter-side bootstrap, before any JVM exists, so an embedder can decline a pack the
+//!   resolver refuses without starting one, and runs it on a thread HotSpot has not attached
+//!   yet (`loader::fabric::prepare`'s own rule); [`start_prepared`] is the rest, on the attached
+//!   thread that owns the [`Vm`](crate::vm::Vm);
 //! * the host comes back in [`FabricStart`], with every bridge refusal and every constructor the
 //!   bridge counted on its own side moved into the host's counted calls, so the embedder's
 //!   verdict (which reads `StdHost::unknown_host_call_count`) sees them;
@@ -14,10 +17,11 @@
 //!   copies alive until the embedder drops it, on the same attached thread, before destroying the
 //!   VM.
 //!
-//! **Coordination with H2.** `hotspot-bridge` replaces `bridge::install` with `bridge::scope`
-//! and moves native registration into the bridge. When it lands, [`start_fabric`] keeps its
-//! signature and its body follows `loader::run` there: register through the bridge, open the
-//! session, and keep the session in [`Session`]. Nothing else in this module touches `src/bridge/`.
+//! **Coordination with H2.** `hotspot-bridge` replaces `bridge::install` with `bridge::scope`,
+//! moves native registration into the bridge and makes `State::host` a method. Every bridge use
+//! of this module is in two functions, `open_session` and `take_host`, so that port touches
+//! nothing else here. **H7.** Mixin's launch handshake is inside `Plan::open`, and a failed open
+//! or selection arrives in `bootstrap_failures`, which [`start_prepared`] already honours.
 //!
 //! **What the embedder may not do yet.** The bridge state keeps the Java objects a model holds
 //! (listeners, lambdas, deferred work), but the host they belong to moves out to the embedder.
@@ -74,20 +78,23 @@ pub struct Session {
     _plan: fabric::Plan,
 }
 
-/// Run one Fabric launch on the attached calling thread: Decaf's resolver selects the jars and
-/// seeds one host (`loader::fabric::prepare`), the shims' natives go to that host through the
-/// bridge, and every selected entrypoint runs in Decaf's order.
+/// The part of a launch that runs before the JVM: the facts, Decaf's resolver, the seeded host,
+/// and the interpreter-side bootstrap (`loader::fabric::prepare`). Holds no JNI state.
+pub struct Prepared {
+    jar: NativeJar,
+    host: StdHost,
+    plan: fabric::Plan,
+    facts: facts::Facts,
+}
+
+/// Resolve and prepare one Fabric launch without a JVM: read the facts, select the jars and seed
+/// one host (`loader::fabric::prepare`), and set the game version.
 ///
-/// `Err` means the launch stopped before or while opening the mod class loader (the resolver
-/// refused the pack, the facts could not be read, or the loader failed): nothing of the result is
-/// usable. Entrypoint failures are not errors; they are in [`FabricStart::failures`].
-///
-/// Call it once per VM: it registers the bridge and sandbox natives.
-pub fn start_fabric(
-    env: &mut JNIEnv<'_>,
-    launch: &FabricLaunch<'_>,
-) -> Result<(FabricStart, Session), String> {
-    // Steps 1-3 of `loader::run`, without its report. Keep the two in step.
+/// `Err` is the resolver's refusal (a client-only mod on the server, a missing dependency, no
+/// entrypoint for this side) or an unreadable jar or facts file. Run it on a thread HotSpot has
+/// not attached: the bootstrap injectors and config plugins it runs are Decaf's interpreter on
+/// this thread's native stack.
+pub fn prepare_fabric(launch: &FabricLaunch<'_>) -> Result<Prepared, String> {
     let facts = facts::Facts::read(launch.facts)?;
     let game_classes: Vec<&str> = facts
         .classes
@@ -95,15 +102,51 @@ pub fn start_fabric(
         .filter(|name| name.starts_with("net/minecraft/"))
         .map(String::as_str)
         .collect();
-    let (jar, mut host, mut plan) = fabric::prepare(launch.jars, launch.kind, &game_classes)?;
+    let (jar, mut host, plan) = fabric::prepare(launch.jars, launch.kind, &game_classes)?;
     if let Some(version) = launch.game_version {
         host = host.with_game_version(version);
     }
-    let entries = std::mem::take(&mut plan.entries);
+    Ok(Prepared {
+        jar,
+        host,
+        plan,
+        facts,
+    })
+}
 
-    crate::register(env)?;
-    let installation = bridge::install(bridge::State::new(host, facts));
-    let jfacts = env.new_string(launch.facts).map_err(|e| e.to_string())?;
+/// Run one Fabric launch on the attached calling thread: [`prepare_fabric`], then
+/// [`start_prepared`]. For an embedder that does not need to decline between the two.
+pub fn start_fabric(
+    env: &mut JNIEnv<'_>,
+    launch: &FabricLaunch<'_>,
+) -> Result<(FabricStart, Session), String> {
+    start_prepared(env, prepare_fabric(launch)?, launch.facts)
+}
+
+/// Run a prepared launch on the attached calling thread: the shims' natives go to the prepared
+/// host through the bridge, and every selected entrypoint runs in Decaf's order. `facts` is the
+/// path [`prepare_fabric`] read.
+///
+/// `Err` means the launch stopped before or while opening the mod class loader (the loader
+/// failed): nothing of the result is usable. Entrypoint failures are not errors; they are in
+/// [`FabricStart::failures`].
+///
+/// Call it once per VM: it registers the bridge and sandbox natives.
+pub fn start_prepared(
+    env: &mut JNIEnv<'_>,
+    prepared: Prepared,
+    facts: &str,
+) -> Result<(FabricStart, Session), String> {
+    // Steps 2-3 of `loader::run`, without its report. Keep the two in step.
+    let Prepared {
+        jar,
+        host,
+        mut plan,
+        facts: read,
+    } = prepared;
+    let entries = std::mem::take(&mut plan.entries);
+    let installation = open_session(env, host, read)?;
+    let jfacts = env.new_string(facts).map_err(|e| e.to_string())?;
     plan.open(env, &jfacts)?;
 
     let mut ran = 0;
@@ -135,7 +178,44 @@ pub fn start_fabric(
     fabric::record_refused_loads(env, &plan)?;
     fabric::record_missing_loads(env)?;
 
-    let (host, host_calls, bridge_counted) = bridge::with(|state| {
+    let (host, host_calls, bridge_counted) = take_host();
+    let start = FabricStart {
+        jar,
+        host,
+        entrypoints: entries
+            .iter()
+            .map(|(kind, entry)| (kind.clone(), entry.class.clone()))
+            .collect(),
+        ran,
+        failures,
+        host_calls,
+        bridge_counted,
+        nested_entrypoints: plan.nested_entrypoints,
+    };
+    Ok((
+        start,
+        Session {
+            _installation: installation,
+            _plan: plan,
+        },
+    ))
+}
+
+/// Register the natives and install the bridge session over `host`. One of the two bridge uses
+/// of this module (H2 ports it to `bridge::scope`).
+fn open_session(
+    env: &mut JNIEnv<'_>,
+    host: StdHost,
+    facts: facts::Facts,
+) -> Result<bridge::Installation, String> {
+    crate::register(env)?;
+    Ok(bridge::install(bridge::State::new(host, facts)))
+}
+
+/// Take the host out of the bridge session, with everything the bridge counted on its own side
+/// moved into it: `(host, host calls, calls moved)`. The other bridge use of this module.
+fn take_host() -> (StdHost, u64, usize) {
+    bridge::with(|state| {
         // The CLI's verdict adds the bridge's refusals and its constructor counts to the
         // host's count. The embedder reads the host alone, so they move into it here, each
         // under its own key: `bridge: hotspot: <what the bridge counted>`.
@@ -162,25 +242,5 @@ pub fn start_fabric(
             state.host_calls,
             extra.len(),
         )
-    });
-    let start = FabricStart {
-        jar,
-        host,
-        entrypoints: entries
-            .iter()
-            .map(|(kind, entry)| (kind.clone(), entry.class.clone()))
-            .collect(),
-        ran,
-        failures,
-        host_calls,
-        bridge_counted,
-        nested_entrypoints: plan.nested_entrypoints,
-    };
-    Ok((
-        start,
-        Session {
-            _installation: installation,
-            _plan: plan,
-        },
-    ))
+    })
 }
