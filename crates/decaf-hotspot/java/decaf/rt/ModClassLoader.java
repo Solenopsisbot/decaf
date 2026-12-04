@@ -238,9 +238,18 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     /**
-     * H7: the classes the selected mixins target (binary names), each with a digest of the
-     * mixins that target it. The rewrite cache records them by that value, never as implied by
-     * the jar, and H6 fails closed on a call it cannot resolve through one (see Rewrite).
+     * H7: Mixin starts selecting. Until {@link #weaveTargets}, H6 treats every local class as
+     * a possible mixin target and the rewrite cache is bypassed.
+     */
+    protected void weaveSelecting() {
+        inputs.selecting();
+    }
+
+    /**
+     * H7: Mixin has selected. {@code targets} holds the classes the mixins it will apply
+     * target (binary names), each with a digest of those mixins. The rewrite cache records
+     * them by that value, never as implied by the jar, and H6 fails closed on a call it
+     * cannot resolve through one (see Rewrite).
      */
     protected void weaveTargets(java.util.Map<String, String> targets) {
         var internal = new java.util.HashMap<String, String>();
@@ -272,7 +281,8 @@ public class ModClassLoader extends URLClassLoader {
 
     private byte[] transform(byte[] bytes, String key) {
         var cache = rewriteCache.forClass(key);
-        if (cache == null) return rewriteClass(bytes);
+        // H7: while Mixin selects, which classes it weaves is not known; see ClassInputs.selecting.
+        if (cache == null || inputs.isSelecting()) return rewriteClass(bytes);
         byte[] cached = cache.lookup(key, bytes);
         if (cached != null) {
             cacheHits++;

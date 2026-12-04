@@ -78,7 +78,10 @@ final class Configs {
     final Set<String> unwovenRequired = new LinkedHashSet<>();
     /** Parent library classes (not shims, not the JDK or log4j) a left-out mixin targets. */
     final Set<String> unwovenParents = new LinkedHashSet<>();
-    /** Every target of every mixin given to Mixin, with the mixins that target it. */
+    /**
+     * Every target of every mixin given to Mixin, with the mixins that target it. Read from
+     * the config files first; {@code MixinWeaver.start} replaces it with what Mixin selected.
+     */
     final Map<String, java.util.TreeSet<String>> keptBy = new LinkedHashMap<>();
     int woven;
     int excluded;
@@ -218,7 +221,7 @@ final class Configs {
      * into one is H5a's (hooks, interface mixins, counts). Fabric API classes missing from the
      * shims count here too, never as an absent optional mod.
      */
-    private static boolean isGame(String name) {
+    static boolean isGame(String name) {
         return name.startsWith("net.minecraft.") || name.startsWith("com.mojang.")
                 || name.startsWith("net.fabricmc.");
     }
@@ -228,7 +231,7 @@ final class Configs {
      * except the JDK's (the platform loader defines them) and log4j's; Mixin, ASM and
      * MixinExtras are the weaver itself.
      */
-    private static boolean knotTransforms(String name) {
+    static boolean knotTransforms(String name) {
         for (String prefix : new String[] {"java.", "javax.", "jdk.", "sun.", "com.sun.",
                 "org.apache.logging.log4j.", "org.spongepowered.", "org.objectweb.asm.",
                 "com.llamalad7.mixinextras."}) {

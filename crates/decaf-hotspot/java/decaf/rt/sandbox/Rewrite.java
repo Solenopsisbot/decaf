@@ -271,8 +271,11 @@ public final class Rewrite {
         // selected mixin targets, may reach a method the weave adds, including a JDK default
         // method of an interface the mixin adds. This rewrite may run before that class is
         // woven, so the site goes through the boundary, which counts it if the woven receiver
-        // inherits a JDK method there and runs it directly otherwise.
-        if (member.kind == 0 && chain.inputs.stream().anyMatch(inputs::keptTarget)
+        // inherits a JDK method there and runs it directly otherwise. Every non-static kind:
+        // an invokespecial ({@code super.parallelStream()} in a subclass of the target)
+        // reaches an inherited default the same way. A static call cannot: interface statics
+        // are not inherited, and a mixin cannot change a class's superclass.
+        if (member.kind != 1 && chain.inputs.stream().anyMatch(inputs::keptTarget)
                 && declaration(owner, key, new HashSet<>(), dependencies).isEmpty()) {
             return new Resolution(new Site(owner, name, descriptor, Action.COUNT, member.kind),
                     Set.copyOf(dependencies));

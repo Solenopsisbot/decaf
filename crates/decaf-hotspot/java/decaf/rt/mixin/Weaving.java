@@ -33,6 +33,15 @@ public interface Weaving {
 
         /** Whether the loader has already defined {@code binaryName}. */
         boolean isLoaded(String binaryName);
+
+        /**
+         * Counted class loads the loader has made on this thread so far (a class H5a counts
+         * and still defines). The weaver adds them to {@code Counted.total()}, which counts
+         * calls, around selection.
+         */
+        default long countedLoads() {
+            return 0;
+        }
     }
 
     /**

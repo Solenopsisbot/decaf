@@ -31,6 +31,20 @@ public final class ClassInputs {
      * it validates in any load order.
      */
     private volatile Map<String, String> kept = Map.of();
+    /**
+     * H7: true while Mixin selects its configs. Plugins decide then, from {@code getMixins}
+     * and {@code shouldApplyMixin}, which mixins apply, so the kept targets are not known yet:
+     * every local class may be one, and the loader bypasses the rewrite cache.
+     */
+    private volatile boolean selecting;
+    /** H7: a digest of the whole selected weave, or null when Mixin does not run. */
+    private volatile String selection;
+    /**
+     * H7: the dependency every rewrite records while Mixin runs, valued {@link #selection}. A
+     * class no selected mixin targets is recorded as implied by its jar ({@code "@" + name}),
+     * so this is what stops a cache file being served after a plugin chose another weave.
+     */
+    static final String SELECTION = "~mixin-selection";
     private final ThreadLocal<Set<String>> recording = new ThreadLocal<>();
     private RewriteCache cache;
     /** Dependency values the cache file name already covers; see {@link RewriteCache}. */
@@ -65,6 +79,7 @@ public final class ClassInputs {
 
     public Set<String> end(Set<String> previous) {
         Set<String> result = recording.get();
+        if (result != null && selection != null) result.add(SELECTION);
         if (previous == null) recording.remove();
         else recording.set(previous);
         return result;
@@ -101,13 +116,39 @@ public final class ClassInputs {
         woven.put(owner, bytes);
     }
 
-    /** H7: the selected weave's targets (internal names), each with a digest of its mixins. */
-    public void kept(Map<String, String> targets) {
-        this.kept = Map.copyOf(targets);
+    /** H7: Mixin is about to select; see {@link #selecting}. */
+    public void selecting() {
+        selecting = true;
     }
 
-    /** H7: whether a selected mixin targets {@code owner}, an internal name. */
+    /** H7: whether Mixin is still selecting (the loader bypasses the rewrite cache). */
+    public boolean isSelecting() {
+        return selecting;
+    }
+
+    /**
+     * H7: the selected weave's targets (internal names), each with a digest of the mixins
+     * Mixin will apply to it. Ends {@link #selecting}.
+     */
+    public void kept(Map<String, String> targets) {
+        Map<String, String> previous = kept;
+        kept = Map.copyOf(targets);
+        var lines = new java.util.TreeSet<String>();
+        kept.forEach((name, mixins) -> lines.add(name + "=" + mixins));
+        selection = digest(String.join("\n", lines).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        // A value computed before now named the old weave.
+        previous.keySet().forEach(hashes::remove);
+        kept.keySet().forEach(hashes::remove);
+        hashes.remove(SELECTION);
+        selecting = false;
+    }
+
+    /**
+     * H7: whether a selected mixin targets {@code owner}, an internal name. While Mixin
+     * selects, any local class may be one.
+     */
     public boolean keptTarget(String owner) {
+        if (selecting) return !owner.startsWith("^") && !Policy.jdk(owner) && childFirst.test(owner);
         return kept.containsKey(owner);
     }
 
@@ -137,6 +178,7 @@ public final class ClassInputs {
     }
 
     private String baseHash(String name) {
+        if (name.equals(SELECTION)) return selection == null ? "-" : "mixin:" + selection;
         if (name.startsWith("^")) return PLATFORM;
         if (name.startsWith("@")) return "local";
         // Answer from memory only when the loader would load this name from a local jar:

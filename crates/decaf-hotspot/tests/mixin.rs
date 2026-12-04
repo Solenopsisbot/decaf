@@ -1731,40 +1731,76 @@ fn cache_contents(dir: &Path) -> String {
 /// `b` loads `Use` first. `client_only` puts the mixin in the config's `client` list.
 fn collection_jar(rt: &Runtime, work: &Work, client_only: bool) -> PathBuf {
     rt.compile(&[
-        (
-            "demo/Bag.java",
-            r#"package demo;
+        ("demo/Bag.java", BAG),
+        ("demo/mixin/BagMixin.java", &bag_mixin("BagMixin", false)),
+    ]);
+    let list = if client_only { "client" } else { "mixins" };
+    bag_jar(
+        rt,
+        work,
+        &format!("collection-{client_only}.jar"),
+        &format!(r#"{{"required":true,"package":"demo.mixin","{list}":["BagMixin"]}}"#),
+        &["demo/Bag", "demo/mixin/BagMixin"],
+    )
+}
+
+const BAG: &str = r#"package demo;
 public class Bag {
     public java.util.List<String> items = new java.util.ArrayList<>();
     public Bag() { for (int i = 0; i < 20000; i++) items.add("x" + i); }
-}"#,
-        ),
-        (
-            "demo/mixin/BagMixin.java",
-            r#"package demo.mixin;
+}"#;
+
+/// A mixin named `class` that makes `demo.Bag` a `Collection`. With `own_stream` it also
+/// declares `parallelStream()`, as a sequential stream, so no call reaches the JDK default.
+fn bag_mixin(class: &str, own_stream: bool) -> String {
+    let stream = if own_stream {
+        "    public java.util.stream.Stream<String> parallelStream() { return items.stream(); }\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"package demo.mixin;
 import org.spongepowered.asm.mixin.*;
 @Mixin(demo.Bag.class)
-public abstract class BagMixin implements java.util.Collection<String> {
+public abstract class {class} implements java.util.Collection<String> {{
     @Shadow public java.util.List<String> items;
-    public int size() { return items.size(); }
-    public boolean isEmpty() { return items.isEmpty(); }
-    public boolean contains(Object o) { return items.contains(o); }
-    public java.util.Iterator<String> iterator() { return items.iterator(); }
-    public Object[] toArray() { return items.toArray(); }
-    public <T> T[] toArray(T[] a) { return items.toArray(a); }
-    public boolean add(String s) { return items.add(s); }
-    public boolean remove(Object o) { return items.remove(o); }
-    public boolean containsAll(java.util.Collection<?> c) { return items.containsAll(c); }
-    public boolean addAll(java.util.Collection<? extends String> c) { return items.addAll(c); }
-    public boolean removeAll(java.util.Collection<?> c) { return items.removeAll(c); }
-    public boolean retainAll(java.util.Collection<?> c) { return items.retainAll(c); }
-    public void clear() { items.clear(); }
-}"#,
-        ),
-    ]);
+    public int size() {{ return items.size(); }}
+    public boolean isEmpty() {{ return items.isEmpty(); }}
+    public boolean contains(Object o) {{ return items.contains(o); }}
+    public java.util.Iterator<String> iterator() {{ return items.iterator(); }}
+    public Object[] toArray() {{ return items.toArray(); }}
+    public <T> T[] toArray(T[] a) {{ return items.toArray(a); }}
+    public boolean add(String s) {{ return items.add(s); }}
+    public boolean remove(Object o) {{ return items.remove(o); }}
+    public boolean containsAll(java.util.Collection<?> c) {{ return items.containsAll(c); }}
+    public boolean addAll(java.util.Collection<? extends String> c) {{ return items.addAll(c); }}
+    public boolean removeAll(java.util.Collection<?> c) {{ return items.removeAll(c); }}
+    public boolean retainAll(java.util.Collection<?> c) {{ return items.retainAll(c); }}
+    public void clear() {{ items.clear(); }}
+{stream}}}"#
+    )
+}
+
+/// The classes that read `demo.Bag`, compiled against a `Bag` that already is a
+/// `Collection`, as a mod is compiled against its own mixin's interface. `Use` calls
+/// `b.parallelStream()` and `Sub extends Bag` calls `super.parallelStream()`; each answers
+/// the names of the threads the stream ran on. Entrypoints: `StartA` and `StartB` run `Use`
+/// (`StartB` loads `Use` before `Bag`), `StartC` and `StartD` run `Sub` (`StartD` loads `Bag`
+/// first; `StartC` rewrites `Sub` before its superclass is woven).
+fn bag_readers(work: &Work) -> PathBuf {
     let stub_src = work.0.join("stubsrc");
     let stub_out = work.0.join("stubout");
+    if stub_out.join("demo/StartD.class").is_file() {
+        return stub_out;
+    }
     fs::create_dir_all(&stub_out).unwrap();
+    let threads = |stream: &str| {
+        format!(
+            r#"java.util.Set<String> names = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        {stream}.forEach(s -> names.add(Thread.currentThread().getName()));
+        return new java.util.TreeSet<>(names).toString();"#
+        )
+    };
     let files = vec![
         write(
             &stub_src.join("demo/Bag.java"),
@@ -1772,15 +1808,28 @@ public abstract class BagMixin implements java.util.Collection<String> {
         ),
         write(
             &stub_src.join("demo/Use.java"),
-            r#"package demo; public class Use {
-    public static void prepare() {}
-    public static String go(Bag b) {
+            &format!(
+                r#"package demo; public class Use {{
+    public static void prepare() {{}}
+    public static String go(Bag b) {{
         if (!(((Object) b) instanceof java.util.Collection)) return "not-collection";
-        java.util.Set<String> names = java.util.concurrent.ConcurrentHashMap.newKeySet();
-        b.parallelStream().forEach(s -> names.add(Thread.currentThread().getName()));
-        return new java.util.TreeSet<>(names).toString();
-    }
-}"#,
+        {}
+    }}
+}}"#,
+                threads("b.parallelStream()")
+            ),
+        ),
+        write(
+            &stub_src.join("demo/Sub.java"),
+            &format!(
+                r#"package demo; public class Sub extends Bag {{
+    public String go() {{
+        if (!(((Object) this) instanceof java.util.Collection)) return "not-collection";
+        {}
+    }}
+}}"#,
+                threads("super.parallelStream()")
+            ),
         ),
         write(
             &stub_src.join("demo/StartA.java"),
@@ -1795,32 +1844,57 @@ public abstract class BagMixin implements java.util.Collection<String> {
     throw new AssertionError("OBSERVED " + Use.go(new Bag()));
 } }"#,
         ),
+        write(
+            &stub_src.join("demo/StartC.java"),
+            r#"package demo; public class StartC { public static void run() {
+    throw new AssertionError("OBSERVED " + new Sub().go());
+} }"#,
+        ),
+        write(
+            &stub_src.join("demo/StartD.java"),
+            r#"package demo; public class StartD { public static void run() {
+    new Bag();
+    throw new AssertionError("OBSERVED " + new Sub().go());
+} }"#,
+        ),
     ];
     javac(&[], &files, &stub_out);
-    let list = if client_only { "client" } else { "mixins" };
-    let config = format!(r#"{{"required":true,"package":"demo.mixin","{list}":["BagMixin"]}}"#);
-    let mut entries: Vec<(String, Vec<u8>)> = ["demo/Use", "demo/StartA", "demo/StartB"]
-        .iter()
-        .map(|c| {
-            (
-                format!("{c}.class"),
-                fs::read(stub_out.join(format!("{c}.class"))).unwrap(),
-            )
-        })
-        .collect();
-    entries.push(rt.class("demo/Bag"));
-    entries.push(rt.class("demo/mixin/BagMixin"));
-    entries.push(("par.mixins.json".into(), config.into_bytes()));
+    stub_out
+}
+
+/// A jar of the `bag_readers`, the compiled `classes` (`demo/Bag`, mixins, a plugin) and
+/// `config` as `par.mixins.json`, with entrypoints `a` to `d` (`StartA` to `StartD`).
+fn bag_jar(rt: &Runtime, work: &Work, file: &str, config: &str, classes: &[&str]) -> PathBuf {
+    let readers = bag_readers(work);
+    let mut entries: Vec<(String, Vec<u8>)> = [
+        "demo/Use",
+        "demo/Sub",
+        "demo/StartA",
+        "demo/StartB",
+        "demo/StartC",
+        "demo/StartD",
+    ]
+    .iter()
+    .map(|c| {
+        (
+            format!("{c}.class"),
+            fs::read(readers.join(format!("{c}.class"))).unwrap(),
+        )
+    })
+    .collect();
+    entries.extend(classes.iter().map(|c| rt.class(c)));
+    entries.push(("par.mixins.json".into(), config.as_bytes().to_vec()));
     let files: Vec<(&str, Vec<u8>)> = entries
         .iter()
         .map(|(n, b)| (n.as_str(), b.clone()))
         .collect();
-    let path = work.0.join(format!("collection-{client_only}.jar"));
+    let path = work.0.join(file);
     fs::write(
         &path,
         jar(
             json!({"id":"par","version":"1","mixins":["par.mixins.json"],
-                   "entrypoints":{"a":["demo.StartA::run"],"b":["demo.StartB::run"]}}),
+                   "entrypoints":{"a":["demo.StartA::run"],"b":["demo.StartB::run"],
+                                  "c":["demo.StartC::run"],"d":["demo.StartD::run"]}}),
             files,
         ),
     )
@@ -1959,4 +2033,225 @@ fn mixinextras_breaks_range_refuses() {
         "{report}"
     );
     assert_eq!(observed(&report), "", "{report}");
+}
+
+/// `super.parallelStream()` in a subclass of a class that becomes a `Collection` only through
+/// a mixin: an `invokespecial` reaches the JDK default exactly as a virtual call does. It
+/// counts whether `Sub` is rewritten before `Bag` is woven (`c`) or after (`d`). When the
+/// mixin declares `parallelStream()` itself, the call runs it, uncounted.
+#[test]
+fn invokespecial_to_a_mixin_added_default_counts() {
+    let work = work("special");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Bag.java", BAG),
+        ("demo/mixin/BagMixin.java", &bag_mixin("BagMixin", false)),
+        ("demo/mixin/OwnStream.java", &bag_mixin("OwnStream", true)),
+    ]);
+    let off = "-Ddecaf.rewrite.cache=off";
+    let default = bag_jar(
+        &rt,
+        &work,
+        "special.jar",
+        r#"{"required":true,"package":"demo.mixin","mixins":["BagMixin"]}"#,
+        &["demo/Bag", "demo/mixin/BagMixin"],
+    );
+    let own = bag_jar(
+        &rt,
+        &work,
+        "own.jar",
+        r#"{"required":true,"package":"demo.mixin","mixins":["OwnStream"]}"#,
+        &["demo/Bag", "demo/mixin/OwnStream"],
+    );
+    for stage in ["c", "d"] {
+        let report = rt.launch(&[&default], stage, true, off);
+        assert_stream_not_real(&report);
+        let report = rt.launch(&[&own], stage, true, off);
+        assert!(!observed(&report).contains("ForkJoinPool"), "{report}");
+        assert!(observed(&report).starts_with('['), "{report}");
+        assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    }
+}
+
+/// A plugin's `getMixins()` supplies the mixin no config lists: it applies, so its target is
+/// a kept target like a listed mixin's, whichever of `Use` and `Bag` loads first.
+#[test]
+fn plugin_get_mixins_targets_are_kept() {
+    let work = work("get-mixins");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Bag.java", BAG),
+        ("demo/mixin/BagMixin.java", &bag_mixin("BagMixin", false)),
+        (
+            "demo/plug/Plug.java",
+            &plugin("", "return true;")
+                .replace("package demo;", "package demo.plug;")
+                .replace(
+                    "public List<String> getMixins() { return null; }",
+                    r#"public List<String> getMixins() { return List.of("BagMixin"); }"#,
+                ),
+        ),
+    ]);
+    let jar = bag_jar(
+        &rt,
+        &work,
+        "get-mixins.jar",
+        r#"{"required":true,"package":"demo.mixin","plugin":"demo.plug.Plug","mixins":[]}"#,
+        &["demo/Bag", "demo/mixin/BagMixin", "demo/plug/Plug"],
+    );
+    for stage in ["a", "b", "c"] {
+        let report = rt.launch(&[&jar], stage, true, "-Ddecaf.rewrite.cache=off");
+        assert_stream_not_real(&report);
+    }
+}
+
+/// A plugin's `shouldApplyMixin` reads an input Decaf passes uncounted (an identity hash,
+/// fixed by `-XX:hashCode=2`) and picks one of two mixins on `Bag`. A cache primed under one
+/// answer is never served under the other: the second launch matches a launch without the
+/// cache.
+#[test]
+fn rewrite_cache_follows_a_plugin_that_changes_its_answer() {
+    let work = work("flip");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Bag.java", BAG),
+        ("demo/mixin/BagPlain.java", &bag_mixin("BagPlain", false)),
+        ("demo/mixin/BagOwn.java", &bag_mixin("BagOwn", true)),
+        (
+            "demo/plug/Plug.java",
+            &plugin(
+                "",
+                r#"boolean own = System.identityHashCode(new Object()) == 1;
+        return mixin.endsWith("BagOwn") == own;"#,
+            )
+            .replace("package demo;", "package demo.plug;"),
+        ),
+    ]);
+    let jar = bag_jar(
+        &rt,
+        &work,
+        "flip.jar",
+        r#"{"required":true,"package":"demo.mixin","plugin":"demo.plug.Plug","mixins":["BagPlain","BagOwn"]}"#,
+        &[
+            "demo/Bag",
+            "demo/mixin/BagPlain",
+            "demo/mixin/BagOwn",
+            "demo/plug/Plug",
+        ],
+    );
+    let opts = |own: bool| {
+        if own {
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
+        } else {
+            ""
+        }
+    };
+    for (first, second) in [(true, false), (false, true)] {
+        for stage in ["a", "b"] {
+            let cache = work.0.join(format!("cache-{first}-{stage}"));
+            let with_cache =
+                |own: bool| format!("-Ddecaf.rewrite.cache={} {}", cache.display(), opts(own));
+            let primed = rt.launch(&[&jar], stage, true, &with_cache(first));
+            let run = rt.launch(&[&jar], stage, true, &with_cache(second));
+            let fresh = rt.launch(
+                &[&jar],
+                stage,
+                true,
+                &format!("-Ddecaf.rewrite.cache=off {}", opts(second)),
+            );
+            assert_eq!(primed["mixin"]["selection_counted"], false, "{primed}");
+            // The plugin did change its answer, so the two launches differ.
+            assert_ne!(
+                (observed(&primed), &primed["unknown_host_calls"]),
+                (observed(&fresh), &fresh["unknown_host_calls"]),
+                "{primed}\n{fresh}"
+            );
+            assert_eq!(observed(&run), observed(&fresh), "{run}\n{fresh}");
+            assert_eq!(
+                run["unknown_host_calls"], fresh["unknown_host_calls"],
+                "{run}\n{fresh}"
+            );
+        }
+    }
+}
+
+/// A plugin's `onLoad` loads a class whose every load counts and still runs (the target of
+/// a left-out mixin in a config that is not `required`). Selection ran after a count, so
+/// `selection_counted` is set and a kept mixin's target counts too, as it does after a
+/// counted call's placeholder.
+#[test]
+fn a_counted_load_during_selection_counts_the_targets() {
+    let work = work("select-load");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        (
+            "demo/Second.java",
+            "package demo; public class Second { public static int count() { return 5; } }",
+        ),
+        (
+            "demo/Observe.java",
+            r#"package demo; public class Observe { public static void run() {
+    throw new AssertionError("OBSERVED count=" + Second.count());
+} }"#,
+        ),
+        (
+            "demo/Plug.java",
+            &plugin("demo.Target.count();", "return true;"),
+        ),
+        (
+            "demo/mixin/BothMixin.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(value = demo.Target.class, targets = "net.minecraft.server.MinecraftServer")
+public class BothMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true, require = 0)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+        ),
+        (
+            "demo/mixin/SecondMixin.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(demo.Second.class)
+public class SecondMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "select-load.jar",
+        json!({"id":"sl","version":"1","mixins":["sl.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
+        &[
+            "demo/Target",
+            "demo/Second",
+            "demo/Observe",
+            "demo/Plug",
+            "demo/mixin/BothMixin",
+            "demo/mixin/SecondMixin",
+        ],
+        vec![(
+            "sl.mixins.json",
+            br#"{"required":false,"package":"demo.mixin","plugin":"demo.Plug","mixins":["BothMixin","SecondMixin"]}"#
+                .to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert!(counted(&report, "demo/Target"), "{report}");
+    assert_eq!(report["mixin"]["selection_counted"], true, "{report}");
+    assert_eq!(observed(&report), "count=42", "{report}");
+    assert!(counted(&report, "demo/Second"), "{report}");
 }

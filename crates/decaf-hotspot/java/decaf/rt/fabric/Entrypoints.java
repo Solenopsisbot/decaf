@@ -34,7 +34,7 @@ public final class Entrypoints {
         // failed bootstrap: mixinFailure() reports it and no entrypoint runs.
         if (loader.weaving != null) {
             try {
-                loader.weaving.start();
+                loader.startWeaving();
             } catch (Throwable t) {
                 // Recorded by the weaver; nothing else to do here.
             }

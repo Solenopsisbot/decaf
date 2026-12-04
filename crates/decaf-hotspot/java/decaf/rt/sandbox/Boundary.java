@@ -154,8 +154,43 @@ public final class Boundary {
                 default -> caller.findVirtual(type.parameterType(0), name, memberType);
             }).asFixedArity();
         }
+        if (plan == Action.COUNT && !Policy.jdk(owner) && !Policy.internal(owner) &&
+                (kind == 2 || kind == 0 && Modifier.isFinal(type.parameterType(0).getModifiers()))) {
+            MethodHandle direct = woven(caller, declaring, name, desc, memberType, type, kind);
+            if (direct != null) return new ConstantCallSite(direct);
+        }
         Site site = new Site(caller, owner, name, desc, plan, kind, original, type, memberType);
         return site.callSite;
+    }
+
+    /**
+     * H7 (docs/hotspot/mixin.md): {@code Rewrite} plans COUNT for a call on a mod class
+     * only when the class's hierarchy holds a mixin target and the raw hierarchy declares no
+     * such method, so a mixin may add it, or add an interface whose JDK default it reaches.
+     * A virtual site re-selects on each receiver class. This is the same choice for a site
+     * with one possible target: an {@code invokespecial}, or a receiver type that is final.
+     * Linking runs when the call first executes, after its owner is loaded and woven, so
+     * select the method now: the call runs it directly unless Java would run a JDK or
+     * internal method, and null keeps the counted site. A selection that fails also counts.
+     */
+    private static MethodHandle woven(MethodHandles.Lookup caller, Class<?> declaring, String name, String desc,
+            MethodType memberType, MethodType type, int kind) {
+        // invokespecial on a superclass selects from the caller's direct superclass (JVMS
+        // invokespecial with ACC_SUPER); on an interface, from that interface.
+        Class<?> start = kind == 0 ? type.parameterType(0) :
+                !declaring.isInterface() && declaring.isAssignableFrom(caller.lookupClass())
+                        ? caller.lookupClass().getSuperclass() : declaring;
+        Method method = start == null ? null : selected(start, name, desc);
+        if (method == null || Policy.jdk(internal(method.getDeclaringClass())) ||
+                Policy.internal(internal(method.getDeclaringClass()))) return null;
+        try {
+            MethodHandle target = kind == 2
+                    ? caller.findSpecial(declaring, name, memberType, caller.lookupClass())
+                    : caller.findVirtual(type.parameterType(0), name, memberType);
+            return target.asFixedArity().asType(type);
+        } catch (ReflectiveOperationException | IllegalArgumentException e) {
+            return null;
+        }
     }
 
     private static boolean sameReceiverClass(Class<?> expected, Object receiver) {

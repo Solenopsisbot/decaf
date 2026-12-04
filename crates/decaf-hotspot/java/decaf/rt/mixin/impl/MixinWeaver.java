@@ -83,8 +83,21 @@ public final class MixinWeaver implements Weaving {
     private volatile boolean selectionCounted;
     private int woven, generated, failed;
 
-    private MixinWeaver(Configs configs) {
+    /**
+     * Mixin's handles for the configs Decaf gave it. {@code Mixins.getConfigs()} lists only
+     * configs Mixin has not consumed yet, so they are kept here before selection.
+     */
+    private final List<Config> handles;
+    /**
+     * Every class a mixin may target: the listed mixins' targets before any plugin answered,
+     * and the selected ones. A selection that ran after a count may have rejected a target
+     * from a placeholder, so then all of these are uncertain.
+     */
+    private final Set<String> candidates = new java.util.LinkedHashSet<>();
+
+    private MixinWeaver(Configs configs, List<Config> handles) {
         this.configs = configs;
+        this.handles = handles;
         uncertain.addAll(configs.unwoven);
         uncertain.addAll(configs.unwovenParents);
     }
@@ -114,9 +127,11 @@ public final class MixinWeaver implements Weaving {
             byName.put(config.path(), config);
             Mixins.addConfiguration(config.path());
         }
+        List<Config> handles = new ArrayList<>();
         for (Config config : Mixins.getConfigs()) {
             var selected = byName.get(config.getName());
             if (selected == null) continue;
+            handles.add(config);
             config.getConfig().decorate(FabricUtil.KEY_MOD_ID, selected.modId());
             config.getConfig().decorate(FabricUtil.KEY_COMPATIBILITY, selected.compat());
         }
@@ -126,7 +141,7 @@ public final class MixinWeaver implements Weaving {
         gotoPhase.invoke(null, MixinEnvironment.Phase.DEFAULT);
         if (Service.transformer == null) throw new IllegalStateException("Mixin offered no transformer");
         pinSession(side, rows);
-        return new MixinWeaver(configs);
+        return new MixinWeaver(configs, handles);
     }
 
     /**
@@ -141,10 +156,13 @@ public final class MixinWeaver implements Weaving {
      * coprocessor in its constructor, so that copy is replaced too.
      */
     private static void pinSession(String side, String[] rows) throws ReflectiveOperationException {
-        String id = java.util.UUID.nameUUIDFromBytes(
-                        ("decaf mixin session\n" + side + "\n" + String.join("\0", rows))
-                                .getBytes(java.nio.charset.StandardCharsets.UTF_8))
-                .toString();
+        var named = java.util.UUID.nameUUIDFromBytes(
+                ("decaf mixin session\n" + side + "\n" + String.join("\0", rows))
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        // nameUUIDFromBytes makes a version 3 UUID; randomUUID's are version 4. The variant
+        // bits are already IETF's, so only the version nibble changes.
+        String id = new java.util.UUID((named.getMostSignificantBits() & ~0xF000L) | 0x4000L,
+                named.getLeastSignificantBits()).toString();
         Field processorField = Service.transformer.getClass().getDeclaredField("processor");
         processorField.setAccessible(true);
         Object processor = processorField.get(Service.transformer);
@@ -189,7 +207,7 @@ public final class MixinWeaver implements Weaving {
     public void start() {
         byte[] probe = ClassFile.of().build(ClassDesc.of(PROBE), builder -> {});
         int before = Boundary.refusalCount();
-        long counted = Counted.total();
+        long counted = countedHere();
         try {
             Service.transformer.transformClassBytes(PROBE, PROBE, probe);
         } catch (Throwable t) {
@@ -204,11 +222,17 @@ public final class MixinWeaver implements Weaving {
             failure = "refused while selecting: " + refusal;
             throw new Refused("Mixin selection: " + refusal);
         }
-        if (Counted.total() != counted) {
-            // A plugin decided from a counted placeholder: which mixins apply is unknown, so
-            // every class any of them targets is. Loads made before now are counted once.
+        try {
+            readSelection();
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            failure = "reading Mixin's selection: " + Weaving.describe(e);
+            throw new IllegalStateException(failure, e);
+        }
+        if (countedHere() != counted) {
+            // A plugin decided after a counted call or load: which mixins apply is unknown,
+            // so every class any of them targets is. Loads made before now are counted once.
             selectionCounted = true;
-            for (String target : configs.keptBy.keySet()) {
+            for (String target : candidates) {
                 if (uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
             }
         }
@@ -218,8 +242,81 @@ public final class MixinWeaver implements Weaving {
         started = true;
     }
 
+    /**
+     * Replace {@link Configs#keptBy} with the mixins Mixin will apply, read from its prepared
+     * configs: the listed mixins Decaf kept, plus each plugin's {@code getMixins()}, with the
+     * targets a plugin's {@code shouldApplyMixin} rejected left out (Mixin asks it while it
+     * reads a mixin's targets). The rewrite cache keys every rewrite that read a target by
+     * this, so a plugin that answers differently on the next launch gets fresh rewrites.
+     *
+     * <p>A plugin's mixin never passed {@link Configs}' ownership rule. When it also targets a
+     * game class or a parent library class, Decaf weaves only its mod targets, which Fabric
+     * would not do: those count on every load, as a left-out mixin's do, and a library target
+     * Knot would weave counts once (see {@link #start}).
+     */
+    @SuppressWarnings("unchecked")
+    private void readSelection() throws ReflectiveOperationException {
+        // Every config Decaf gave Mixin must be read, or a plugin's choice would go unseen.
+        if (handles.size() != configs.selected.size()) {
+            throw new IllegalStateException("Mixin holds " + handles.size() + " of the "
+                    + configs.selected.size() + " configs Decaf gave it");
+        }
+        Map<String, java.util.TreeSet<String>> kept = new java.util.LinkedHashMap<>();
+        for (Config config : handles) {
+            Object mixinConfig = config.getConfig();
+            var infos = new java.util.LinkedHashSet<Object>();
+            for (String list : new String[] {"pendingMixins", "mixins"}) {
+                Field field = mixinConfig.getClass().getDeclaredField(list);
+                field.setAccessible(true);
+                infos.addAll((List<Object>) field.get(mixinConfig));
+            }
+            for (Object info : infos) {
+                var mixin = (org.spongepowered.asm.mixin.extensibility.IMixinInfo) info;
+                List<String> modTargets = new ArrayList<>();
+                boolean partial = false;
+                for (String target : mixin.getTargetClasses()) {
+                    String name = target.replace('/', '.');
+                    // Ownership first, as in Configs.weaves: a mod's class in a game package
+                    // is the mod's.
+                    int owner = Service.owners.owner(name);
+                    if (owner != Weaving.MOD && (Configs.isGame(name) || owner == Weaving.PARENT)) {
+                        partial = true;
+                        if (owner == Weaving.PARENT && !Configs.isGame(name) && Configs.knotTransforms(name)) {
+                            configs.unwovenParents.add(name);
+                        }
+                    } else {
+                        modTargets.add(name);
+                    }
+                }
+                for (String target : modTargets) {
+                    kept.computeIfAbsent(target, t -> new java.util.TreeSet<>()).add(mixin.getClassName());
+                    if (partial && uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
+                }
+            }
+        }
+        candidates.addAll(configs.keptBy.keySet());
+        candidates.addAll(kept.keySet());
+        configs.keptBy.clear();
+        configs.keptBy.putAll(kept);
+        uncertain.addAll(configs.unwovenParents);
+    }
+
     private synchronized void count(String name) {
         counts.add(name);
+        OWN_COUNTS.get()[0]++;
+    }
+
+    /** Loads this weaver counted on each thread (see {@link #countedHere}). */
+    private static final ThreadLocal<long[]> OWN_COUNTS = ThreadLocal.withInitial(() -> new long[1]);
+
+    /**
+     * Every count made on this thread so far: counted calls, placeholder or count-and-run
+     * ({@link Counted#total}), counted class loads ({@link Weaving.Owners#countedLoads}) and
+     * this weaver's own load counts. Each is per thread, so another thread's counts do not
+     * mark this thread's selection or weave.
+     */
+    private static long countedHere() {
+        return Counted.total() + Service.owners.countedLoads() + OWN_COUNTS.get()[0];
     }
 
     @Override
@@ -249,7 +346,7 @@ public final class MixinWeaver implements Weaving {
         }
         byte[] out;
         int before = Boundary.refusalCount();
-        long counted = Counted.total();
+        long counted = countedHere();
         try {
             out = Service.transformer.transformClassBytes(name, name, bytes);
             // A refusal Mixin swallowed while weaving this class (see start()).
@@ -270,7 +367,7 @@ public final class MixinWeaver implements Weaving {
         }
         // The weave ran a counted call, or selection did and this class is woven: the bytes
         // may differ from Fabric's. loaded() counts this load and every later one.
-        if (Counted.total() != counted || (selectionCounted && out != bytes)) uncertain.add(name);
+        if (countedHere() != counted || (selectionCounted && out != bytes)) uncertain.add(name);
         return out;
     }
 

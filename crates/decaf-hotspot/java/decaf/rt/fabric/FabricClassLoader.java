@@ -24,6 +24,8 @@ final class FabricClassLoader extends ModClassLoader {
             .flatMap(module -> module.getPackages().stream()).collect(Collectors.toUnmodifiableSet());
     private final Map<String, Integer> refused = new HashMap<>();
     private final AtomicIntegerArray counts;
+    /** H7: counted loads made on each thread, for Weaving.Owners.countedLoads. */
+    private static final ThreadLocal<long[]> COUNTED_LOADS = ThreadLocal.withInitial(() -> new long[1]);
     /** Per index of {@link #counts}: whether a load of that class is refused as well as counted. */
     private final boolean[] refuses;
     /** H7: the real Mixin weave for this mod set, or null when the Mixin libraries are absent. */
@@ -51,8 +53,10 @@ final class FabricClassLoader extends ModClassLoader {
         weaving = mixinRows.length == 0 ? null : Weaving.open(this, new Weaving.Owners() {
             @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
             @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
+            @Override public long countedLoads() { return COUNTED_LOADS.get()[0]; }
         }, side, mixinRows);
-        if (weaving != null) weaveTargets(weaving.keptTargets());
+        // H7: until startWeaving, plugins may still choose which mixins apply.
+        if (weaving != null) weaveSelecting();
         int[] start = new int[lists.length];
         for (int l = 0, at = 0; l < lists.length; at += lists[l].length, l++) start[l] = at;
         // A class on a refused list wins over the same class on a counted one.
@@ -164,6 +168,7 @@ final class FabricClassLoader extends ModClassLoader {
         if (index != null && weaving != null && weaving.mixinPackage(name)) index = null;
         if (index != null) {
             counts.incrementAndGet(index);
+            COUNTED_LOADS.get()[0]++;
             if (refuses[index]) throw new Refused("Mixin transformation of " + name + " failed");
         }
         Class<?> type = select(name, resolve);
@@ -182,6 +187,19 @@ final class FabricClassLoader extends ModClassLoader {
             }
             if (resolve) resolveClass(type);
             return type;
+        }
+    }
+
+    /**
+     * H7 (docs/hotspot/mixin.md): Mixin selects every config, running plugin {@code onLoad},
+     * {@code getMixins} and {@code shouldApplyMixin}, then H6 learns the targets of the mixins
+     * it will apply. That happens even when selection fails: every later weave refuses then.
+     */
+    void startWeaving() {
+        try {
+            weaving.start();
+        } finally {
+            weaveTargets(weaving.keptTargets());
         }
     }
 }
