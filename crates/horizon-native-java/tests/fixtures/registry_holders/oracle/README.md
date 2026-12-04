@@ -40,10 +40,3 @@ interned key. `getOptional(ResourceKey)` returns the value.
 Unknown rows are exercised individually by the Rust fixture and assert counted
 calls. These registry reads have no mutating effects, and the fixture confirms
 that a later known membership read still answers exactly.
-
-`java25-absent.txt` is the five absent-id probes
-(`unknownItemGet`, `unknownItemKeyGet`, `unknownItemKeyOptional`,
-`unknownEntityContains`, `unknownEntityGet`) captured on the same JDK 25 /
-26.3 run. `minecraft:item` and `minecraft:entity_type` hold their complete
-captured `keySet()`s (1,658 and 161 entries), so each is Java's `false` and
-Decaf answers it exactly instead of counting (#721).

@@ -1,14 +1,13 @@
 # `containsKey`/`get`/`getOptional` oracle for a built-in registry (#721)
 
 `java25.txt` is the unmodified stdout of `Capture` on Temurin 25.0.5+8 with the
-real 26.3 server jar and its bundled libraries. It holds the nine booleans
+real 26.3 server jar and its bundled libraries. It holds the six booleans
 `demo.Probe.rows()` asks `BuiltInRegistries.ITEM` for:
 
-| row | id | `containsKey` | `getOptional` | `get` |
-| --- | --- | --- | --- | --- |
-| vanilla | `minecraft:stone` | `true` | present | present |
-| mod-registered | `demo:test_item` | `true` | present | present |
-| missing | `minecraft:not_a_real_item` | `false` | empty | empty |
+| id | `containsKey` | `getOptional` | `get` |
+| --- | --- | --- | --- |
+| `minecraft:stone` (vanilla) | `true` | present | present |
+| `demo:test_item` (mod-registered) | `true` | present | present |
 
 `demo:test_item` is registered the way a mod's registry step registers into a
 built-in registry: on a bootstrapped game the registry is frozen, so `Capture`
@@ -47,17 +46,17 @@ PY
 
 ## Rows Decaf counts
 
-The block registry's contents are **not** complete in the model: the captured
-`Blocks` table holds 878 of the registry's 1,286 entries (`minecraft:black_bed`
-and the other dyed blocks are registered from another 26.3 class). So Decaf
-counts both of these instead of answering, and the Rust fixture asserts the
-counted call:
+The host is one jar's: an id it did not observe may still be in the game
+registry because another mod registered it, so an absent id is counted, never
+answered `false`. That covers:
 
+- `BuiltInRegistries.ITEM.containsKey/getOptional/get(minecraft:not_a_real_item)`
+  — Java: `false` / empty / empty.
 - `BuiltInRegistries.BLOCK.containsKey(minecraft:black_bed)` — Java: `true`
+  (the captured `Blocks` table holds 878 of the registry's 1,286 entries; the
+  dyed blocks are registered from another 26.3 class).
 - `BuiltInRegistries.BLOCK.containsKey(minecraft:not_a_real_block)` — Java:
-  `false`
+  `false`.
 
-Both were run on the same JDK 25 / 26.3 jar as above. The item registry's
-table is complete (1,658 = its real `keySet()`), and the entity type table is
-complete (161 = its real `keySet()`), so those two registries answer an absent
-id exactly.
+Those Java answers were run on the same JDK 25 / 26.3 jar as above; the Rust
+fixture asserts the counted call for each.

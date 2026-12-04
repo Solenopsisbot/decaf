@@ -78,13 +78,11 @@ fn holder_members_and_identity_match_real_java25() {
     }
 }
 
-/// Every registry whose captured contents are not complete counts its own
-/// lookup exactly once: the `minecraft:block` and `minecraft:mob_effect`
-/// tables cannot prove an id absent. Since #705 a counted reference is opaque:
-/// the `containsKey` rows answer the counted boolean placeholder, and the
-/// `Optional`/value rows refuse when the probe observes the opaque answer
-/// (`isPresent()`, `!= null`), naming that lookup. A later lookup of a known
-/// key stays exact and uncounted.
+/// Every unknown registry row counts its own lookup exactly once. Since #705 a
+/// counted reference is opaque: the `containsKey` rows answer the counted
+/// boolean placeholder, and the `Optional`/value rows refuse when the probe
+/// observes the opaque answer (`isPresent()`, `!= null`), naming that lookup.
+/// A later lookup of a known key stays exact and uncounted.
 #[test]
 fn unknown_registry_rows_are_counted_and_later_reads_remain_counted() {
     let fixture = fixture("registry-holders-counted");
@@ -97,6 +95,21 @@ fn unknown_registry_rows_are_counted_and_later_reads_remain_counted() {
             false,
         ),
         (
+            "unknownItemGet",
+            "net/minecraft/core/DefaultedRegistry#get(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+            true,
+        ),
+        (
+            "unknownItemKeyGet",
+            "net/minecraft/core/Registry#get(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;",
+            true,
+        ),
+        (
+            "unknownItemKeyOptional",
+            "net/minecraft/core/Registry#getOptional(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;",
+            true,
+        ),
+        (
             "unknownRegistryContains",
             "net/minecraft/core/Registry#containsKey(Lnet/minecraft/resources/Identifier;)Z",
             false,
@@ -104,6 +117,16 @@ fn unknown_registry_rows_are_counted_and_later_reads_remain_counted() {
         (
             "unknownRegistryGet",
             "net/minecraft/core/Registry#getOptional(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+            true,
+        ),
+        (
+            "unknownEntityContains",
+            "net/minecraft/core/DefaultedRegistry#containsKey(Lnet/minecraft/resources/Identifier;)Z",
+            false,
+        ),
+        (
+            "unknownEntityGet",
+            "net/minecraft/core/DefaultedRegistry#getOptional(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
             true,
         ),
         (
@@ -149,32 +172,4 @@ fn unknown_registry_rows_are_counted_and_later_reads_remain_counted() {
     let before = host.unknown_host_call_count();
     let _ = fixture.text_on(&mut host, "laterRead");
     assert_eq!(host.unknown_host_call_count(), before);
-}
-
-/// The item and entity type registries hold their complete captured 26.3 key
-/// sets (1,658 and 161 entries, both equal to the real registry's `keySet()`),
-/// so an id in neither the table nor the run's registrations is exactly
-/// Java's absent entry (#721). The oracle line is `java25-absent.txt`, captured
-/// by running the same probe on Temurin 25.0.5+8 against the real 26.3 server
-/// jar.
-#[test]
-fn absent_item_and_entity_rows_match_java25() {
-    let fixture = fixture("registry-holders-absent");
-    let mut host = fixture.jar.seed_host(StdHost::new());
-    let expected = include_str!("fixtures/registry_holders/java25-absent.txt");
-    let methods = [
-        "unknownItemGet",
-        "unknownItemKeyGet",
-        "unknownItemKeyOptional",
-        "unknownEntityContains",
-        "unknownEntityGet",
-    ];
-    for (method, answer) in methods.into_iter().zip(expected.trim().split('|')) {
-        assert_eq!(fixture.text_on(&mut host, method), answer, "{method}");
-    }
-    assert!(
-        host.unknown_host_calls().is_empty(),
-        "{:?}",
-        host.unknown_host_calls()
-    );
 }

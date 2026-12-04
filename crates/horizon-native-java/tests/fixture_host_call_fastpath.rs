@@ -138,15 +138,17 @@ fn routed_size_counts_a_tainted_list() {
     }
 }
 
-/// #696: a registry whose captured table is not complete counts an id it does
-/// not hold on every call through the routed `Registry.containsKey`, never
-/// answered `false`. `minecraft:block`'s captured `Blocks` list holds 878 of
-/// the registry's 1,286 entries.
+/// #696: a registry id the host has no table for is counted on every call
+/// through the routed `Registry.containsKey`, never answered `false`.
 #[test]
-fn routed_registry_counts_ids_of_incomplete_registries() {
+fn routed_registry_counts_unknown_ids() {
     let fixture = Fixture::build("host-call-fastpath-registry", SOURCES);
-    for id in ["minecraft:not_a_block", "othermod:ore"] {
-        let registry = "2minecraft:block";
+    for (registry, id) in [
+        ("2minecraft:entity_type", "minecraft:not_a_mob"),
+        ("2minecraft:entity_type", "othermod:wisp"),
+        ("2minecraft:block", "othermod:ore"),
+        ("2minecraft:item", "othermod:gem"),
+    ] {
         for seed in [StdHost::new, StdHost::with_counted_history] {
             let mut host = fixture.jar.seed_host(seed());
             let answer = fixture
@@ -173,45 +175,6 @@ fn routed_registry_counts_ids_of_incomplete_registries() {
                     5
                 )],
                 "{registry} {id}"
-            );
-        }
-    }
-}
-
-/// #721: `minecraft:item` and `minecraft:entity_type` hold their complete
-/// captured 26.3 key sets, so the routed `Registry.containsKey` answers an id
-/// in neither the table nor the run's registrations exactly, and counts
-/// nothing.
-#[test]
-fn routed_registry_answers_absent_ids_of_complete_registries() {
-    let fixture = Fixture::build("host-call-fastpath-registry-absent", SOURCES);
-    for (registry, id) in [
-        ("2minecraft:entity_type", "minecraft:not_a_mob"),
-        ("2minecraft:entity_type", "othermod:wisp"),
-        ("2minecraft:item", "othermod:gem"),
-    ] {
-        for seed in [StdHost::new, StdHost::with_counted_history] {
-            let mut host = fixture.jar.seed_host(seed());
-            let answer = fixture
-                .jar
-                .invoke_method_with_args(
-                    GUARD,
-                    "unknownRegistryIds",
-                    &format!("(I{REGISTRY}{IDENTIFIER})I"),
-                    None,
-                    &[
-                        Value::Int(5),
-                        handle(HostKind::Registry, registry),
-                        handle(HostKind::Identifier, id),
-                    ],
-                    &mut host,
-                )
-                .unwrap();
-            assert_eq!(answer, Value::Int(0), "{registry} {id}");
-            assert!(
-                host.unknown_host_calls().is_empty(),
-                "{registry} {id}: {:?}",
-                host.unknown_host_calls()
             );
         }
     }
@@ -253,8 +216,7 @@ fn counted_routed_call_taints_what_it_reaches() {
         );
 
         // Counted: the size before is exact, the one after is counted
-        // (`0` is its placeholder default, not an answer). The block registry's
-        // contents are not complete, so its absent ids count (#721).
+        // (`0` is its placeholder default, not an answer).
         let mut host = fixture.jar.seed_host(seed());
         let answer = fixture
             .jar
@@ -264,8 +226,8 @@ fn counted_routed_call_taints_what_it_reaches() {
                 &descriptor,
                 None,
                 &[
-                    handle(HostKind::Registry, "2minecraft:block"),
-                    handle(HostKind::Identifier, "othermod:ore"),
+                    handle(HostKind::Registry, "2minecraft:entity_type"),
+                    handle(HostKind::Identifier, "othermod:wisp"),
                 ],
                 &mut host,
             )
