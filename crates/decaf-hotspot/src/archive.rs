@@ -122,30 +122,43 @@ fn manifest(id: &str, archive: &Path, digests: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Arbitrary agents, boot/module paths, extra properties and indirect flag files can change the
+/// training inputs. Only the supported heap, JIT, GC and logging flags are cached, plus the one
+/// property `Vm::create` itself always sets (`-Djava.awt.headless=true`; a caller cannot set
+/// that property, `Vm::create` rejects it). Every option is also part of the archive key.
+///
+/// Every flag a profile (`scripts/runtime/*.opts`) uses must be on this list, or that profile
+/// silently runs without its archive; `profiles_are_cacheable` checks it.
+fn cacheable(options: &[String]) -> io::Result<()> {
+    const PREFIXES: [&str; 13] = [
+        "-Xms",
+        "-Xmx",
+        "-Xmn",
+        "-Xss",
+        "-Xlog:",
+        "-XX:+UseSerialGC",
+        "-XX:+UseG1GC",
+        "-XX:+UseCompactObjectHeaders",
+        "-XX:ReservedCodeCacheSize=",
+        "-XX:TieredStopAtLevel=",
+        "-XX:MinHeapFreeRatio=",
+        "-XX:MaxHeapFreeRatio=",
+        "-XX:-ShrinkHeapInSteps",
+    ];
+    const EXACT: [&str; 1] = ["-Djava.awt.headless=true"];
+    for flag in options {
+        if !EXACT.contains(&flag.as_str()) && !PREFIXES.iter().any(|p| flag.starts_with(p)) {
+            return Err(io::Error::other(format!("uncacheable VM option {flag}")));
+        }
+    }
+    Ok(())
+}
+
 fn select(config: &VmConfig, mode: &str, root: &Path) -> io::Result<PathBuf> {
     if !matches!(mode, "aot" | "cds") {
         return Err(io::Error::other("expected aot or cds"));
     }
-    // Arbitrary agents, boot/module paths, extra properties and indirect flag files can
-    // change the training inputs. Only cache the supported heap, JIT, GC and logging flags.
-    for flag in &config.options {
-        if ![
-            "-Xms",
-            "-Xmx",
-            "-Xss",
-            "-Xlog:",
-            "-XX:+UseSerialGC",
-            "-XX:+UseG1GC",
-            "-XX:+UseCompactObjectHeaders",
-            "-XX:ReservedCodeCacheSize=",
-            "-XX:TieredStopAtLevel=",
-        ]
-        .iter()
-        .any(|prefix| flag.starts_with(prefix))
-        {
-            return Err(io::Error::other(format!("uncacheable VM option {flag}")));
-        }
-    }
+    cacheable(&config.options)?;
     let jars: Vec<_> = env::split_paths(&config.class_path).collect();
     if jars.len() < 2 || !jars.iter().all(|j| j.is_file()) {
         return Err(io::Error::other(
@@ -274,5 +287,27 @@ mod tests {
         cfg.options.clear();
         fs::write(home.path().join("release"), "two").unwrap();
         assert_ne!(original, key(&cfg, "cds", &jars, digests).unwrap());
+    }
+
+    /// Each profile, with the property `Vm::create` adds to every launch, can be archived.
+    /// Before this check, `-Djava.awt.headless=true` (added on 2026-12-03) made every archive
+    /// request fall back to `-Xshare:off` unnoticed.
+    #[test]
+    fn profiles_are_cacheable() {
+        for profile in ["lowmem", "throughput"] {
+            let mut options = VmConfig::with_settings(".".into(), "", profile, "")
+                .unwrap()
+                .options;
+            options.push("-Djava.awt.headless=true".into());
+            cacheable(&options).unwrap_or_else(|e| panic!("{profile}: {e}"));
+        }
+        for refused in [
+            "-Dsome.property=1",
+            "-Djava.awt.headless=false",
+            "-javaagent:x.jar",
+            "-XX:Flags=x",
+        ] {
+            assert!(cacheable(&[refused.to_owned()]).is_err(), "{refused}");
+        }
     }
 }

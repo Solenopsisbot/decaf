@@ -42,6 +42,8 @@ pub enum VmError {
     ShutdownDisconnected,
     #[error("destroying HotSpot: {0}")]
     Destroy(#[source] JniError),
+    #[error("reading or trimming the Java heap: {0}")]
+    Heap(#[source] JniError),
 }
 
 pub struct VmConfig {
@@ -99,6 +101,88 @@ impl VmConfig {
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// The Java heap at one moment, in bytes, as `java.lang.Runtime` reports it: `committed` is
+/// `totalMemory()` (the heap the JVM holds from the OS, which is what RSS pays for), `used` is
+/// `totalMemory() - freeMemory()` (live objects plus garbage not yet collected).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapUsage {
+    pub committed: u64,
+    pub used: u64,
+}
+
+/// What one [`trim_heap`] did: the heap before and after, and how long the collection paused
+/// the calling thread (every Java thread stops for it: SerialGC collects stop-the-world).
+#[derive(Clone, Copy, Debug)]
+pub struct HeapTrim {
+    pub before: HeapUsage,
+    pub after: HeapUsage,
+    pub pause: std::time::Duration,
+}
+
+/// The Java heap's committed and used bytes. Cheap (three JNI calls, no safepoint), so the
+/// embedder can poll it at every tick boundary to decide whether a [`trim_heap`] is worth its
+/// pause.
+pub fn heap_usage(env: &mut JNIEnv) -> Result<HeapUsage, VmError> {
+    no_pending_exception(env)?;
+    env.with_local_frame(4, |env| {
+        let runtime = env
+            .call_static_method(
+                "java/lang/Runtime",
+                "getRuntime",
+                "()Ljava/lang/Runtime;",
+                &[],
+            )?
+            .l()?;
+        let total = env.call_method(&runtime, "totalMemory", "()J", &[])?.j()?;
+        let free = env.call_method(&runtime, "freeMemory", "()J", &[])?.j()?;
+        Ok(HeapUsage {
+            committed: total as u64,
+            used: (total - free) as u64,
+        })
+    })
+    .map_err(VmError::Heap)
+}
+
+/// Give unused Java heap back to the OS: a full collection (`System.gc()`), after which the
+/// collector resizes the heap by `-XX:MinHeapFreeRatio`/`MaxHeapFreeRatio` and uncommits what
+/// it no longer needs, so the process's RSS falls with it.
+///
+/// This is the shrink the `lowmem` profile relies on (docs/hotspot/vm.md, "Sizing lowmem's
+/// heap"). SerialGC never collects the old generation while it can still grow, and shrinks
+/// it only after a full collection, so without this call a server's committed heap only grows
+/// towards `-Xmx`. `lowmem` sets `-XX:-ShrinkHeapInSteps`, so one call shrinks the heap all the
+/// way rather than by 0 %, 10 %, 40 % and then 100 % of the excess over four calls.
+///
+/// The collection is stop-the-world: every Java thread waits for it, for tens of milliseconds
+/// with a large pack's heap (vm.md measures it). Call it where the game can absorb that, such as
+/// H10's tick boundary after a world save or while no player is online, never every tick.
+/// Under `-XX:+DisableExplicitGC` the call collects nothing and `after` equals `before`.
+///
+/// Call it from host code, outside any mod's Java frame: it runs no mod code itself, but
+/// finalizers and cleaners the collection enqueues run afterwards on the JVM's own threads.
+pub fn trim_heap(env: &mut JNIEnv) -> Result<HeapTrim, VmError> {
+    let before = heap_usage(env)?;
+    let start = std::time::Instant::now();
+    env.call_static_method("java/lang/System", "gc", "()V", &[])
+        .map_err(VmError::Heap)?;
+    let pause = start.elapsed();
+    let after = heap_usage(env)?;
+    Ok(HeapTrim {
+        before,
+        after,
+        pause,
+    })
+}
+
+/// JNI calls are undefined with an exception pending; leave the caller's exception in place.
+fn no_pending_exception(env: &mut JNIEnv) -> Result<(), VmError> {
+    match env.exception_check() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(VmError::Heap(JniError::JavaException)),
+        Err(e) => Err(VmError::Heap(e)),
+    }
+}
 
 fn managed_property(option: &str) -> bool {
     let name = option
@@ -278,6 +362,18 @@ impl ThreadAttachment<'_> {
     pub fn find_class(&mut self, name: &str) -> jni::errors::Result<jni::objects::JClass<'_>> {
         // SAFETY: this operation only returns a local ref tied to this guard.
         unsafe { self.raw_env() }.find_class(name)
+    }
+
+    /// [`heap_usage`] on this thread.
+    pub fn heap_usage(&mut self) -> Result<HeapUsage, VmError> {
+        // SAFETY: the call keeps no environment or reference beyond this borrow.
+        heap_usage(&mut unsafe { self.raw_env() })
+    }
+
+    /// [`trim_heap`] on this thread.
+    pub fn trim_heap(&mut self) -> Result<HeapTrim, VmError> {
+        // SAFETY: the call keeps no environment or reference beyond this borrow.
+        trim_heap(&mut unsafe { self.raw_env() })
     }
 
     /// # Safety
