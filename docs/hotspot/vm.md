@@ -108,7 +108,7 @@ H6 still owns policy for side effects when mods invoke any of these APIs.
 
 | `DECAF_JVM_PROFILE` | Options |
 | --- | --- |
-| `lowmem` | Serial GC, compact object headers, 16–512 MiB heap, 512 KiB stacks for JVM-created threads, 48 MiB code cache, C1 tier 1 |
+| `lowmem` | Serial GC, compact object headers, 16–512 MiB heap with an 8 MiB young generation that gives memory back after a full collection (`MinHeapFreeRatio=10`, `MaxHeapFreeRatio=30`, `-ShrinkHeapInSteps`; see [Sizing lowmem's heap](#sizing-lowmems-heap)), 512 KiB stacks for JVM-created threads, 48 MiB code cache, C1 tier 1 |
 | `throughput` | G1, 32–768 MiB heap, full tiered compilation |
 | Unset | Existing HotSpot ergonomics |
 
@@ -225,6 +225,165 @@ registrations, unknown calls and failures across both profiles and all cache mod
 reported `ran-hollow` with two existing unknown host calls (`MapColor.ICE` and `WATER`).
 Carryon reported `ran-hollow` with six counted `ModConfigSpec.Builder` calls. VM configuration failures are
 host startup errors and do not increment the mod's unknown-call counter.
+
+## Sizing lowmem's heap
+
+**Measured 2026-12-04** on agentbox standard-4, with H9's pack harness (`tools/hotspot_pack_bench.py`) at 10, 50 and
+200 Fabric mods. Every cell is a median of 3, and no archive was used. H9 found the old profile holding 176–205 MiB
+of heap committed for 62–90 MiB live. The new profile keeps the committed heap within 1.2× of live at 200 mods. That
+cuts **104–124 MiB of RSS after entrypoints at 200 mods**, and **cuts every GC pause on the tick loop to 8.3 ms or
+less, from up to 153 ms**. Wall time doesn't change.
+
+```
+-Xmn8m -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30 -XX:-ShrinkHeapInSteps
+```
+
+### Why SerialGC kept the heap
+
+- **It never collects the old generation while it can still grow.** When a young collection can't promote into the
+  old generation, SerialGC expands the old generation, up to `-Xmx`. It runs a full collection only when expansion
+  is impossible. On the tick loop below (about 1.5 s of ticks), the old profile's committed heap reached 237–286 MiB
+  with no full collection.
+- **It shrinks only after a full collection, and by default in steps.** After a full collection the heap is
+  resized to `MinHeapFreeRatio`/`MaxHeapFreeRatio` (default 40/70). With `ShrinkHeapInSteps` on (the default),
+  consecutive full collections shrink by 0 %, 10 %, 40 % and then 100 % of the excess. So the first full collection
+  gives nothing back. Old `lowmem`'s committed heap even *grew* at the final full collection: from 113 to 156 MiB at
+  10 mods.
+- **`-Xms16m` sets the young generation by accident.** With no `-Xmn`, young is a third of the initial heap (about
+  5 MiB) until the first full collection, which then resizes it from the old generation's size. A full collection
+  late in a launch leaves a large young generation behind, and each young pause copies more. That is where the old
+  profile's 10–23 ms p99 and 52–135 ms worst tick pauses came from.
+
+### What was tried
+
+All nine variants ran interleaved in one sandbox (`--variants`; the flags were appended to the old profile). At 200
+mods:
+
+| Flags added to old `lowmem` | RSS after entrypoints MiB (cold / warm) | Heap committed / live MiB (cold) | RSS after trim MiB (cold / warm) | Total s (cold / warm) | Tick GC p99 / max ms | Committed after ticks MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| old `lowmem` | 1142 / 1120 | 205 / 90 | 1143 / 1120 | 25.5 / 23.0 | 23.21 / 52.0 | 286 |
+| `SoftMaxHeapSize=48m` | 1142 / 1119 | 205 / 90 | 1143 / 1120 | 25.3 / 23.0 | 22.80 / 53.8 | 286 |
+| ratios 10/30 | 1140 / 1114 | 202 / 90 | 1133 / 1093 | 25.8 / 23.1 | 3.44 / 16.3 | 281 |
+| ratios 10/30, `-ShrinkHeapInSteps` | 1065 / 1018 | 132 / 93 | 1065 / 1020 | 25.6 / 23.3 | 2.26 / 11.5 | 272 |
+| ratios 5/20, `-ShrinkHeapInSteps` | 1061 / 1015 | 129 / 93 | 1061 / 1015 | 25.8 / 22.8 | 1.83 / 11.6 | 278 |
+| `-Xmn8m` | 1079 / 1065 | 148 / 91 | 1079 / 1065 | 25.7 / 23.8 | 0.66 / 7.5 | 249 |
+| `-Xmn24m` | 1093 / 1079 | 161 / 89 | 1093 / 1079 | 25.5 / 23.1 | 1.47 / 8.3 | 260 |
+| **ratios 10/30, `-ShrinkHeapInSteps`, `-Xmn8m` (new)** | 1037 / 996 | 106 / 93 | 1037 / 996 | 25.6 / 22.7 | 0.66 / 5.0 | 252 |
+| ratios 10/30, `-ShrinkHeapInSteps`, `-Xmn24m` | 1048 / 1009 | 116 / 92 | 1049 / 1011 | 25.5 / 22.9 | 1.55 / 23.5 | 276 |
+
+"Heap committed" is taken just before the final full collection, and "live" just after it. "Trim" is that final
+full collection, `DECAF_SCALE_GC`'s `System.gc()`, which is the same call as `vm::trim_heap` below. Findings:
+
+- **`-XX:SoftMaxHeapSize` does nothing on SerialGC in JDK 25.** The JVM accepts the flag, but every number matches
+  the old profile. Only ZGC and Shenandoah read it.
+- **The free ratios do nothing without `-XX:-ShrinkHeapInSteps`.** A launch has 0–2 full collections, and the
+  first steps of the stepped shrink give back almost nothing.
+- **`-Xms`** only sets the starting size, because SerialGC grows from it at once. Its real effect was the
+  young-generation size above, which `-Xmn` now sets explicitly, so `-Xms16m` stays.
+- **The young-generation size trades pause length against pause count.** `-Xmn8m` gives the shortest pauses
+  (p99 0.53–0.66 ms) at about one young collection every 3 ticks under 2 MiB of garbage per tick. `-Xmn24m` collects
+  3× less often, but its p99 is 2–4× higher, its maximum up to 5× higher, and it commits 10–14 MiB more at 200 mods.
+  A Minecraft tick is 50 ms, so short pauses win. During a launch, `-Xmn8m` makes more young collections (189 rather
+  than 146 at 200 mods, cold), which adds about 0.1 s of GC time to a 25 s launch.
+- **Ratios 5/20 shrank 3–8 MiB more than 10/30 at 200 mods,** with mixed pause results, and weren't measured together
+  with `-Xmn8m`. 10/30 stays. Trying 5/20 with `-Xmn8m` is a cheap follow-up.
+
+### Before and after (old `lowmem` → new `lowmem`)
+
+| N | Cache | RSS after entrypoints MiB | Heap committed MiB | Live heap MiB | RSS after trim MiB | Committed after trim MiB | Trim pause ms | Total s | GCs during launch (ms) |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | cold | 548 → 550 | 113 → 114 | 20 → 19 | 549 → 471 | 156 → 34 | 33 → 42 | 3.67 → 3.67 | 36 (78) → 24 (71) |
+| 10 | warm | 538 → 541 | 107 → 108 | 14 → 14 | 539 → 459 | 147 → 26 | 19 → 26 | 3.34 → 3.43 | 22 (42) → 14 (37) |
+| 50 | cold | 724 → 725 | 187 → 62 | 39 → 38 | 725 → 654 | 186 → 61 | 69 → 62 | 7.76 → 7.68 | 99 (262) → 67 (246) |
+| 50 | warm | 711 → 713 | 169 → 48 | 29 → 28 | 709 → 637 | 166 → 47 | 41 → 38 | 7.11 → 6.94 | 57 (158) → 39 (144) |
+| 200 | cold | 1142 → 1037 | 205 → 106 | 90 → 93 | 1143 → 1037 | 214 → 109 | 159 → 155 | 25.52 → 25.55 | 146 (596) → 189 (694) |
+| 200 | warm | 1120 → 996 | 189 → 72 | 62 → 62 | 1120 → 996 | 189 → 75 | 81 → 82 | 22.99 → 22.73 | 89 (308) → 90 (323) |
+
+The trim pause is the cost of one `vm::trim_heap`. Above 50 mods the new profile has already shrunk at the launch's
+own full collections, so the trim gives little more there. A pack's total varies up to 4 % between repetitions,
+and every total above is within that.
+
+At 50 mods the committed heap had already fallen to 48–62 MiB at the launch's one full collection, yet RSS only
+fell (by 71–72 MiB) at the trim. The mechanism wasn't isolated, because the GC logs didn't survive the sandbox. The
+drop repeated in all three runs.
+
+The JVM made the same calls in every run: entrypoints, counted calls, failures, refusals, registrations and classes
+defined are identical in all 162 measured launches of the 9 variants (for example 244 entrypoints, 173 counted, 98
+failed and 3,862 classes at 200 mods). H8's parity board is identical, too: 70 of 70 jars, with the board's own
+flags and with the new heap flags added to them.
+
+### GC pauses on a tick loop
+
+This is the spike's loop (3,000 ticks, 20 listener calls and 2 MiB of garbage per tick, every 64th allocation
+retained in a 200,000-slot ring), now run at pack scale with `--tick`. The listener is Collective's level-tick
+lambda, swapped in for a pack's last jar when the pack is too small to hold it. The launch's final full collection
+runs before the loop, so the loop starts from a trimmed heap. Pauses are the completed stop-the-world pauses inside
+the loop's window, with nearest-rank p99 per run. Old `lowmem` → new:
+
+| N | Pauses | GC p99 ms | GC max ms (worst of 3) | GC total ms | Tick p99 ms | Committed at end MiB | RSS at end MiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 136 → 924 | 10.70 → 0.55 | 130.6 (131.4) → 7.7 (8.3) | 421 → 363 | 2.67 → 0.95 | 237 → 194 | 754 → 704 |
+| 50 | 130 → 924 | 10.96 → 0.55 | 135.2 (152.6) → 7.7 (8.1) | 470 → 377 | 3.20 → 0.92 | 247 → 213 | 893 → 854 |
+| 200 | 115 → 924 | 23.21 → 0.66 | 52.0 (57.2) → 5.0 (8.3) | 444 → 460 | 3.55 → 1.06 | 286 → 252 | 1255 → 1217 |
+
+Neither profile ran a full collection inside the loop. Both grow committed heap under this promotion rate, the new
+one by 30–40 MiB less. A trim is what returns that memory.
+
+### Trimming at the tick boundary (for H10)
+
+SerialGC returns memory only at a full collection, so a long-running server's heap only grows unless the host
+asks. `decaf_hotspot::vm` provides:
+
+- `heap_usage(env)` (or `ThreadAttachment::heap_usage`): the committed and used bytes from `java.lang.Runtime`.
+  It's cheap (three JNI calls in one local frame, no safepoint), so it's fine at every tick boundary.
+- `trim_heap(env)` (or `ThreadAttachment::trim_heap`): one `System.gc()`. With the new profile, one call shrinks
+  the heap to the 8 MiB young generation plus at most 1.43× the live old generation, and releases the pages. It returns the heap before and after and the pause.
+  `tests/heap_trim.rs` inflates the heap by 96 MiB and requires one call to return over half of it. That test fails
+  on the old profile.
+
+The trim is stop-the-world: about 26–42 ms at 10 mods, 38–62 ms at 50 and 82–155 ms at 200. That is one to three
+ticks, so H10 shouldn't trim every tick. A rule H10 can start from, run at the collection point after
+`collection_point()`:
+
+- **Wait for real growth:** trim only when `committed` exceeds the `used` the last trim left by both 2× and
+  64 MiB.
+- **Pick a moment that absorbs the pause:** right after the pack's entrypoints, after an autosave, or while no
+  player is online.
+
+The calls belong on the owner thread, outside any mod's Java frame. Under `-XX:+DisableExplicitGC` (which no
+profile sets) the trim collects nothing, and `after` equals `before`.
+
+### Archives were silently off, and now aren't
+
+`archive::select` caches only allow-listed flags. Since `56e8f949f` (2026-12-03), `Vm::create` adds
+`-Djava.awt.headless=true` to every launch, and that flag wasn't on the list. So every `DECAF_ARCHIVE_MODE=cds|aot`
+launch logged `proceeding without application archive: uncacheable VM option -Djava.awt.headless=true` and ran with
+`-Xshare:off`, which disables even the JDK's default CDS archive. `test_cli.py` would have caught this, but it
+couldn't compile its fixture.
+
+The list now has that exact property and the new heap flags. `archive::tests::profiles_are_cacheable` requires
+every profile, plus that property, to be cacheable.
+
+**This affects H9's archive cells.** In `docs/hotspot/scale.md`, the cds and aot rows ran without an archive, for
+two reasons. Their commits add the headless property, and H9's harness passes `-Ddecaf.rewrite.cache=…`, which is
+still not cacheable. Their "+9–10 MiB metaspace and 37–49 ms JVM create" fits `-Xshare:off` rather than an
+archive's cost, though that wasn't re-measured here. The archive comparison needs a re-run, with the rewrite-cache
+path passed some other way.
+
+### Reproduce
+
+```bash
+V='lowmem=;new=-Xmn8m -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30 -XX:-ShrinkHeapInSteps'
+python3 tools/hotspot_pack_bench.py --agentbox --id decaf-hs-vm2 --sizes 10,50,200 --reps 3 \
+  --archives none --no-interpreter --sandbox-timeout 170m --tick --variants "$V" \
+  --base BedrockSkins,CustomPlayerModels,Jade,NoChatRestrictions,PatPat,StringDupersReturn,appleskin,architectury,armor-stand-poses,baguettelib,clientsort,collective,e4mc,jei,konkrete,locator-heads,mcwifipnp,modernregsyncfix,naturally_trimmed,runes,shogi,swinginglanterns,takeitout
+python3 tools/hotspot_pack_bench.py table scratch/results/scale.json
+```
+
+`--base` is H9's selected base set (`docs/hotspot/scale.md`). Leave it out to select it again. With the variants
+given, `lowmem=` is the profile file as committed. To compare against the old profile, put the old flags back into
+`scripts/runtime/lowmem.opts` for the baseline run, or measure from `origin/hotspot` at `b16195ffe`. The full
+9-variant run took 70 minutes.
 
 ## Regression checks
 

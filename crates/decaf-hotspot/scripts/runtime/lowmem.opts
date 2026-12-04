@@ -2,6 +2,10 @@
 -XX:+UseCompactObjectHeaders
 -Xms16m
 -Xmx512m
+-Xmn8m
+-XX:MinHeapFreeRatio=10
+-XX:MaxHeapFreeRatio=30
+-XX:-ShrinkHeapInSteps
 -Xss512k
 -XX:ReservedCodeCacheSize=48m
 -XX:TieredStopAtLevel=1

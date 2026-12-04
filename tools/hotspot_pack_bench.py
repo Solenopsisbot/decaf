@@ -41,10 +41,28 @@ Modes:
 The rewrite cache lives in one fixed directory, emptied before a cold run, because its path
 is a JVM option and the archive key covers JVM options: a fresh path per run would retrain
 the archive inside the timed run.
+
+H1's heap-sizing comparison (docs/hotspot/vm.md, "Sizing lowmem's heap") adds two options:
+
+    --variants 'name=-XX:Flag ...;name2=...'
+        JVM flags appended to the lowmem profile (HotSpot keeps the last value of a flag).
+        Every run of every variant is interleaved inside one repetition, so drift on the box
+        affects them all alike. The default is the profile alone.
+    --tick
+        One more launch per (size, variant, repetition): Collective's level-tick listener (swapped
+        in for the last jar of a pack too small to hold it) in the spike's tick loop (3,000 ticks, 20 listener calls and 2 MiB of garbage per tick, every
+        64th allocation retained in a 200,000-slot ring), with a GC log. Pauses are the
+        completed stop-the-world pauses inside the loop's epoch window, as summarize.py does.
+
+Every measured launch writes a GC log (``-Xlog:gc``), so a row also carries the collections
+during the launch and the pause of the full collection ``DECAF_SCALE_GC`` makes at the end:
+that collection is the heap trim H10 would call (``vm::trim_heap``).
 """
 import argparse
 import json
+import math
 import os
+import re
 import shlex
 import shutil
 import statistics
@@ -60,6 +78,17 @@ SPIKE = ROOT / "crates/decaf-hotspot"
 DEFAULT_OUTPUT = Path("scratch/results/scale.json")
 ARCHIVES = ("none", "cds", "aot")
 CACHES = ("cold", "warm")
+# The spike's tick loop (docs/hotspot/vm.md): ticks, listener calls per tick, KiB of garbage per
+# tick, retain every Nth 64-byte allocation, ring slots.
+TICK_LOOP = "3000,20,2048,64,200000"
+# Collective's level-tick lambda, the spike's listener. Matched by its implementation method and
+# descriptor: CustomPlayerModels has a `lambda$onInitialize$4` too, and a `#` would ask for a
+# static method instead. Collective is the base set's 12th jar, so a smaller pack swaps it in
+# for its last jar (tick_jars).
+TICK_LISTENER = "lambda$onInitialize$4(Lnet/minecraft/server/level/ServerLevel;)V"
+# `-Xlog:gc` with `timemillis`: `[1733300000000ms][info][gc] GC(12) Pause Young (Allocation
+# Failure) 45M->12M(60M) 3.456ms`. The figure in brackets is the heap committed after the pause.
+GC_PAUSE = re.compile(r"^\[(\d+)ms\].* GC\(\d+\) (Pause [^(]*)\(([^)]*)\)\)? ?.*?(\d+)M->(\d+)M\((\d+)M\) ([\d.]+)ms$")
 
 
 # --------------------------------------------------------------------------------------
@@ -249,11 +278,11 @@ class HotSpot:
         self.rewrite = out / "rewrite-cache"
         self.archives = {mode: out / f"archive-{mode}" for mode in ARCHIVES}
 
-    def env(self, archive: str, extra=""):
+    def env(self, archive: str, extra="", variant=""):
         env = dict(os.environ)
         env["DECAF_JVM_PROFILE"] = "lowmem"
         env["DECAF_SCALE_GC"] = "1"
-        env["DECAF_JVM_OPTS"] = f"-Ddecaf.rewrite.cache={self.rewrite} {extra}".strip()
+        env["DECAF_JVM_OPTS"] = f"-Ddecaf.rewrite.cache={self.rewrite} {variant} {extra}".strip()
         env.pop("DECAF_ARCHIVE_MODE", None)
         if archive != "none":
             env["DECAF_ARCHIVE_MODE"] = archive
@@ -267,12 +296,16 @@ class HotSpot:
         shutil.rmtree(self.rewrite, ignore_errors=True)
         self.rewrite.mkdir(parents=True)
 
-    def launch(self, jars, archive="none", label="", extra="", wrap=()):
+    def launch(self, jars, archive="none", label="", extra="", wrap=(), variant="", gc_log=None, args=()):
         report = self.out / "report.json"
         report.unlink(missing_ok=True)
+        if gc_log is not None:
+            gc_log.parent.mkdir(parents=True, exist_ok=True)
+            gc_log.unlink(missing_ok=True)
+            extra = f"{extra} -Xlog:gc:file={gc_log}:timemillis,level,tags".strip()
         cmd = ["unshare", "-rn", "--", *wrap, self.args.bin, "run", "--kind", "fabric", "--facts", self.args.facts,
-               "--cp", self.args.cp, "--report-file", report, *jars]
-        code, maxrss, wall, out, err = child(cmd, self.env(archive, extra), self.args.timeout)
+               "--cp", self.args.cp, "--report-file", report, *args, *jars]
+        code, maxrss, wall, out, err = child(cmd, self.env(archive, extra, variant), self.args.timeout)
         self.last_stdout = out
         try:
             data = json.loads(report.read_text())
@@ -361,6 +394,77 @@ def hotspot_row(r):
     }
 
 
+def gc_pauses(log: Path, window=None):
+    """Completed stop-the-world pauses from a `-Xlog:gc` file: (epoch ms, kind, cause, MiB
+    committed after, ms). `window` keeps only pauses whose end falls inside [start, end]."""
+    out = []
+    try:
+        lines = log.read_text().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        m = GC_PAUSE.match(line)
+        if not m:
+            continue
+        at = int(m[1])
+        if window and not window[0] <= at <= window[1]:
+            continue
+        out.append((at, m[2].strip(), m[3], int(m[6]), float(m[7])))
+    return out
+
+
+def gc_row(log: Path):
+    """The launch's collections: how many and how long before the final DECAF_SCALE_GC
+    collection, and that collection itself (the heap trim: its pause and the committed heap it
+    leaves)."""
+    pauses = gc_pauses(log)
+    trim = next((p for p in reversed(pauses) if p[2].startswith("System.gc")), None)
+    before = [p for p in pauses if p is not trim]
+    return {
+        "gc_count": len(before), "gc_full_count": sum(1 for p in before if p[1].startswith("Pause Full")),
+        "gc_total_ms": sum(p[4] for p in before), "gc_max_ms": max((p[4] for p in before), default=0.0),
+        "trim_ms": trim[4] if trim else None, "committed_after_trim_mib": trim[3] if trim else None,
+    }
+
+
+def tick_row(r, log: Path):
+    """The tick loop's pauses (nearest-rank p99 within the loop, as summarize.py) and the
+    process's RSS once the loop is done."""
+    loop = (r.get("tick_bench") or {}).get("tick_loop") or {}
+    window = loop.get("epoch_ms")
+    pauses = sorted(p[4] for p in gc_pauses(log, window)) if window else []
+    last = gc_pauses(log, window)[-1:] if window else []
+    return {
+        "status": r.get("status"), "error": (r.get("tick_bench") or {}).get("error"),
+        "unknown_calls_during_bench": (r.get("tick_bench") or {}).get("unknown_calls_during_bench"),
+        "pauses": len(pauses),
+        "full_pauses": sum(1 for p in gc_pauses(log, window) if p[1].startswith("Pause Full")) if window else None,
+        "gc_p99_ms": pauses[math.ceil(.99 * len(pauses)) - 1] if pauses else None,
+        "gc_max_ms": pauses[-1] if pauses else None,
+        "gc_total_ms": sum(pauses),
+        "tick_p99_ms": loop.get("tick_ms_p99"), "tick_max_ms": loop.get("tick_ms_max"),
+        "committed_end_mib": last[0][3] if last else None,
+        "rss_end_mib": (r.get("rss_kib") or {}).get("end", 0) / 1024,
+        "peak_rss_mib": r.get("_process", {}).get("maxrss_kib", 0) / 1024,
+    }
+
+
+def tick_jars(jars, base):
+    """The pack for a tick run: `jars`, holding Collective (whose listener the loop fires)."""
+    if any(Path(j).name.startswith("collective") for j in jars):
+        return jars
+    return jars[:-1] + [next(b for b in base if Path(b).name.startswith("collective"))]
+
+
+def parse_variants(text: str) -> dict:
+    """`name=flags;name2=flags`, in order. An empty list is the profile alone."""
+    out = {}
+    for item in filter(None, (part.strip() for part in (text or "").split(";"))):
+        name, _, flags = item.partition("=")
+        out[name.strip()] = flags.strip()
+    return out or {"lowmem": ""}
+
+
 def interpreter_run(binary, manifest, timeout):
     code, maxrss, wall, out, err = child([binary, "shared", manifest], dict(os.environ), timeout)
     samples = {}
@@ -401,7 +505,14 @@ def measure(args):
         log_file.flush()
 
     hs = HotSpot(args, out)
-    base, single, rejected = select_base(hs, Path(args.corpus), log)
+    if args.base:
+        # A known base set (docs/hotspot/scale.md lists H9's), skipping the selection launches.
+        fabric = Path(args.corpus) / "fabric"
+        base = [next(fabric.glob(f"{name}*.jar")) if not (fabric / name).exists() else fabric / name
+                for name in args.base.split(",")]
+        single, rejected = {}, []
+    else:
+        base, single, rejected = select_base(hs, Path(args.corpus), log)
     log(f"base set: {len(base)} jars: {[p.name for p in base]}")
     sizes = [int(s) for s in args.sizes.split(",")]
     slots = make_replicas(base, max(sizes), out / "replicas", args.asm)
@@ -413,33 +524,58 @@ def measure(args):
               "sizes": sizes, "reps": args.reps, "machine": os.uname().nodename, "cpus": os.cpu_count(),
               "hotspot": {}, "interpreter": {}, "load": []}
     modes = args.archives.split(",")
+    variants = parse_variants(args.variants)
+    result["variants"] = variants
+    result["tick"] = {}
+    gc_dir = out / "gc"
     for n in sizes:
         jars = slots[:n]
-        runs = {(a, c): [] for a in modes for c in CACHES}
-        for a in modes:
-            # Prime: trains the archive for this mode (unmeasured), warms the page cache.
-            hs.clear_cache()
-            r = hs.launch(jars, a, label=f"prime {n} {a}")
-            log(f"prime n={n} {a}: {r.get('status')} {r.get('verdict')} {r['_process']['exit']}")
-        for rep in range(args.reps):
+        runs = {(v, a, c): [] for v in variants for a in modes for c in CACHES}
+        ticks = {v: [] for v in variants}
+        for v, flags in variants.items():
             for a in modes:
+                # Prime: trains the archive for this mode (unmeasured), warms the page cache.
+                hs.clear_cache()
+                r = hs.launch(jars, a, label=f"prime {n} {v} {a}", variant=flags)
+                log(f"prime n={n} {v} {a}: {r.get('status')} {r.get('verdict')} {r['_process']['exit']} "
+                    f"{r['_process']['stderr_tail'][-300:] if r['_process']['exit'] else ''}")
+        for rep in range(args.reps):
+            for (v, flags), a in ((vf, a) for vf in variants.items() for a in modes):
                 hs.clear_cache()
                 for c in CACHES:
-                    r = hs.launch(jars, a, label=f"{n} {a} {c} {rep}")
+                    gc_log = gc_dir / f"{n}-{v}-{a}-{c}-{rep}.log"
+                    r = hs.launch(jars, a, label=f"{n} {v} {a} {c} {rep}", variant=flags, gc_log=gc_log)
                     row = hotspot_row(r)
-                    runs[(a, c)].append(row)
+                    row.update(gc_row(gc_log))
+                    runs[(v, a, c)].append(row)
                     cached = sum(1 for _ in hs.rewrite.iterdir()) if hs.rewrite.exists() else 0
-                    log(f"n={n} {a} {c} rep{rep}: cache files {cached}, hits {row['cache_hits']}, "
-                        f"malloc {row['malloc_mib']:.1f} MiB, heap committed {row['heap_committed_mib']:.1f}")
-                    log(f"n={n} {a} {c} rep{rep}: total {row['total_ms']:.0f} ms, rss {row['rss_after_entry_mib']:.1f} "
-                        f"MiB, peak {row['peak_rss_mib']:.1f}, verdict {row['verdict']}, "
-                        f"counted {row['counted']}, failed {row['failed']}")
-                    if rep == 0 and c == "warm" and a == modes[0]:
+                    log(f"n={n} {v} {a} {c} rep{rep}: cache files {cached}, hits {row['cache_hits']}, "
+                        f"malloc {row['malloc_mib']:.1f} MiB, heap committed {row['heap_committed_mib']:.1f}, "
+                        f"after GC {row['heap_after_gc_mib']:.1f}, gcs {row['gc_count']} ({row['gc_total_ms']:.0f} ms), "
+                        f"trim {row['trim_ms']} ms -> {row['committed_after_trim_mib']} MiB, "
+                        f"rss after trim {row['rss_after_gc_mib']:.1f}")
+                    log(f"n={n} {v} {a} {c} rep{rep}: total {row['total_ms'] or 0:.0f} ms, "
+                        f"rss {row['rss_after_entry_mib']:.1f} MiB, peak {row['peak_rss_mib']:.1f}, "
+                        f"verdict {row['verdict']}, counted {row['counted']}, failed {row['failed']}")
+                    if rep == 0 and c == "warm" and a == modes[0] and v == next(iter(variants)):
                         # Keep one full report per size for the doc.
                         (out / f"report-{n}-{a}-{c}.json").write_text(json.dumps(r, indent=1))
+            if args.tick:
+                for v, flags in variants.items():
+                    gc_log = gc_dir / f"{n}-{v}-tick-{rep}.log"
+                    r = hs.launch(tick_jars(jars, base), "none", label=f"tick {n} {v} {rep}", variant=flags,
+                                  gc_log=gc_log,
+                                  args=("--bench-listener", TICK_LISTENER, "--tick-loop", TICK_LOOP))
+                    row = tick_row(r, gc_log)
+                    ticks[v].append(row)
+                    log(f"tick n={n} {v} rep{rep}: {row}")
             result["load"].append(os.getloadavg())
-        result["hotspot"][str(n)] = {f"{a}/{c}": {"median": median_row(rows), "runs": rows}
-                                     for (a, c), rows in runs.items()}
+        single_variant = list(variants) == ["lowmem"] and not variants["lowmem"]
+        result["hotspot"][str(n)] = {(f"{a}/{c}" if single_variant else f"{v}/{a}/{c}"):
+                                     {"median": median_row(rows), "runs": rows}
+                                     for (v, a, c), rows in runs.items()}
+        if args.tick:
+            result["tick"][str(n)] = {v: {"median": median_row(rows), "runs": rows} for v, rows in ticks.items()}
         if args.interpreter:
             rows = [interpreter_run(args.interpreter, manifests[n], args.timeout) for _ in range(args.reps)]
             for r in rows:
@@ -451,6 +587,8 @@ def measure(args):
     Path(args.result).parent.mkdir(parents=True, exist_ok=True)
     Path(args.result).write_text(json.dumps(result, indent=1))
     print(tables(result))
+    if args.variants or args.tick:
+        print(variant_tables(result))
 
 
 # --------------------------------------------------------------------------------------
@@ -557,6 +695,36 @@ def parity_diff(before, after) -> int:
 # Tables
 # --------------------------------------------------------------------------------------
 
+def variant_tables(result) -> str:
+    """H1's heap-sizing comparison: per size and variant, memory, time and GC (medians)."""
+    lines = ["| N | Variant / cache | RSS after entry MiB | Heap committed MiB | Heap after GC MiB "
+             "| GCs (full) | GC ms | Total ms | Trim ms | Committed after trim MiB | RSS after trim MiB |",
+             "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+
+    def f(m, key, fmt="{:.1f}"):
+        v = m.get(key)
+        return fmt.format(v) if isinstance(v, (int, float)) else "–"
+
+    for n in result["sizes"]:
+        for mode, cell in result["hotspot"].get(str(n), {}).items():
+            m = cell["median"]
+            lines.append(f"| {n} | {mode} | {f(m, 'rss_after_entry_mib')} | {f(m, 'heap_committed_mib')} "
+                         f"| {f(m, 'heap_after_gc_mib')} | {f(m, 'gc_count', '{:.0f}')} ({f(m, 'gc_full_count', '{:.0f}')}) "
+                         f"| {f(m, 'gc_total_ms', '{:.0f}')} | {f(m, 'total_ms', '{:.0f}')} | {f(m, 'trim_ms')} "
+                         f"| {f(m, 'committed_after_trim_mib', '{:.0f}')} | {f(m, 'rss_after_gc_mib')} |")
+    if result.get("tick"):
+        lines += ["", "| N | Variant | Pauses (full) | GC p99 ms | GC max ms | GC total ms | Tick p99 ms "
+                  "| Committed at end MiB | RSS at end MiB |", "|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
+        for n in result["sizes"]:
+            for v, cell in result["tick"].get(str(n), {}).items():
+                m = cell["median"]
+                lines.append(f"| {n} | {v} | {f(m, 'pauses', '{:.0f}')} ({f(m, 'full_pauses', '{:.0f}')}) "
+                             f"| {f(m, 'gc_p99_ms', '{:.2f}')} | {f(m, 'gc_max_ms', '{:.2f}')} "
+                             f"| {f(m, 'gc_total_ms', '{:.0f}')} | {f(m, 'tick_p99_ms', '{:.2f}')} "
+                             f"| {f(m, 'committed_end_mib', '{:.0f}')} | {f(m, 'rss_end_mib')} |")
+    return "\n".join(lines)
+
+
 def tables(result) -> str:
     sizes = result["sizes"]
     hs = result["hotspot"]
@@ -635,7 +803,9 @@ PAYLOAD = r'''export PATH=/opt/jdk25/bin:/root/.cargo/bin:$PATH
 set -eo pipefail
 . crates/decaf-hotspot/scripts/build.sh
 set -e
-env -u RUST_MIN_STACK cargo build --locked --release -p horizon-native-java --example pack-memory-slope 2>&1 | tail -2
+if [ -n "$DECAF_BENCH_INTERPRETER" ]; then
+  env -u RUST_MIN_STACK cargo build --locked --release -p horizon-native-java --example pack-memory-slope 2>&1 | tail -2
+fi
 corpus=$(mktemp -d scratch/scale-corpus.XXXXXX)
 for group in fabric; do
   curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/pack-memory/$group.tar" |
@@ -651,12 +821,17 @@ tar xf $shims/fabric.tgz -C $shims
 CP_H3="$OUT/classes:$shims/shims.jar:$(ls scratch/libs/*.jar | tr '\n' ':')"
 asm=$(ls scratch/libs/asm-9*.jar scratch/libs/asm-commons-9*.jar | tr '\n' ':')
 python3 tools/hotspot_pack_bench.py run --bin "$BIN" --cp "${CP_H3%:}" --facts "$shims/facts.txt" \
-  --corpus "$corpus" --asm "${asm%:}" --out scratch/scale-run --interpreter target/release/examples/pack-memory-slope \
+  --corpus "$corpus" --asm "${asm%:}" --out scratch/scale-run \
+  ${DECAF_BENCH_INTERPRETER:+--interpreter target/release/examples/pack-memory-slope} \
   --result scratch/results/scale.json '''
 
 
 def agentbox(args):
-    payload = PAYLOAD + shlex.join(["--sizes", args.sizes, "--reps", str(args.reps), "--archives", args.archives])
+    options = ["--sizes", args.sizes, "--reps", str(args.reps), "--archives", args.archives]
+    options += ["--variants", args.variants] if args.variants else []
+    options += ["--base", args.base] if args.base else []
+    options += ["--tick"] if args.tick else []
+    payload = PAYLOAD + shlex.join(options)
     if args.profile:
         # The same inputs, then the largest pack profiled; tarred for --pull.
         payload += "\n"
@@ -665,7 +840,8 @@ def agentbox(args):
                     "\nrm -f scratch/scale-run/profile/*.jfr scratch/scale-run/profile/heaptrack*.zst"
                     "\ntar czf scratch/results/scale-profile.tgz -C scratch/scale-run profile")
     subprocess.run(["agentbox", "run", "--id", args.id, "--snapshot", "decaf-dev",
-                    "--timeout", "120m", "-e", "JAVA_HOME=/opt/jdk25", "-e",
+                    "--timeout", args.sandbox_timeout, "-e", "JAVA_HOME=/opt/jdk25",
+                    *(["-e", "DECAF_BENCH_INTERPRETER=1"] if not args.no_interpreter else []), "-e",
                     "PATH=/opt/jdk25/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin",
                     "-e", "RUSTC_WRAPPER=sccache", "-e", "CARGO_INCREMENTAL=0",
                     "-e", "CARGO_BUILD_JOBS=4", "-e", "CARGO_PROFILE_DEV_DEBUG=0",
@@ -673,7 +849,10 @@ def agentbox(args):
                     "--cache", "cargo-reg-decaf-{{hash:Cargo.lock}}=/root/.cargo/registry,/root/.cargo/git",
                     "--pull", str(DEFAULT_OUTPUT), *(["--pull", "scratch/results/scale-profile.tgz"] if args.profile else []),
                     "--", payload], cwd=ROOT, check=True)
-    print(tables(json.loads((ROOT / DEFAULT_OUTPUT).read_text())))
+    result = json.loads((ROOT / DEFAULT_OUTPUT).read_text())
+    print(tables(result))
+    if result.get("variants"):
+        print(variant_tables(result))
 
 
 def main():
@@ -696,6 +875,11 @@ def main():
     p.add_argument("--reps", type=int, default=3)
     p.add_argument("--archives", default=",".join(ARCHIVES))
     p.add_argument("--timeout", type=float, default=600)
+    p.add_argument("--variants", default="", help="'name=JVM flags;...' appended to lowmem (H1's sizing runs)")
+    p.add_argument("--base", default="", help="comma-separated base jar names: skip the base-set selection")
+    p.add_argument("--tick", action="store_true", help="also run the tick loop per size, variant and repetition")
+    p.add_argument("--no-interpreter", action="store_true", help="with --agentbox: skip the interpreter comparison")
+    p.add_argument("--sandbox-timeout", default="120m", help="with --agentbox: the sandbox command's time limit")
     args = p.parse_args()
     if args.agentbox:
         agentbox(args)
@@ -704,7 +888,10 @@ def main():
     elif args.mode == "profile":
         profile(args)
     elif args.mode == "table":
-        print(tables(json.loads(Path(args.file[0]).read_text())))
+        result = json.loads(Path(args.file[0]).read_text())
+        print(tables(result))
+        if result.get("variants"):
+            print(variant_tables(result))
     elif args.mode == "parity-diff":
         sys.exit(parity_diff(*args.file))
     else:

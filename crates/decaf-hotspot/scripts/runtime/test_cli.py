@@ -23,8 +23,17 @@ class CliTests(unittest.TestCase):
         cls.work = Path(cls.tmp.name).resolve()
         cls.classes = cls.work / "classes"
         cls.classes.mkdir()
-        java = HERE.parents[1] / "java/decaf/rt"
-        subprocess.run([JDK / "javac", "-d", cls.classes, *[s for s in java.glob("*.java") if s.name != "Driver.java"],
+        # Compile the runtime the way scripts/build.sh does: every source of the packages the CLI
+        # loads, not only those another class names. The top-level classes import
+        # decaf.rt.sandbox, and the sandbox reads VfsCalls.class as a resource, so both packages
+        # go in whole (minus fixtures). -sourcepath resolves anything else they reach. The loader
+        # packages (fabric, neoforge, mixin) and the Mixin jars they compile against stay out:
+        # the `copies` command never loads them. FixtureDriver is given explicitly, so it, not
+        # java/decaf/rt/Driver.java, is the decaf.rt.Driver the CLI finds.
+        java = HERE.parents[1] / "java"
+        rt = [s for package in ("decaf/rt", "decaf/rt/sandbox") for s in (java / package).glob("*.java")
+              if s.name != "Driver.java"]
+        subprocess.run([JDK / "javac", "--release", "25", "-d", cls.classes, "-sourcepath", java, *rt,
                         HERE / "FixtureDriver.java", HERE / "CacheTrainer.java"], check=True)
         cls.rt = cls.work / "rt.jar"
         subprocess.run([JDK / "jar", "cf", cls.rt, "-C", cls.classes, "."], check=True)

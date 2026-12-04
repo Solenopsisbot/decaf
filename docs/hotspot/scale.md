@@ -41,7 +41,9 @@ uses): 186 458 fact rows, 169 174 bridge routes.
 
 **The profile.** H1's `lowmem` (`DECAF_JVM_PROFILE=lowmem`: SerialGC, compact object headers, `-Xms16m -Xmx512m
 -Xss512k`, `ReservedCodeCacheSize=48m`, C1 only). Archives are H1's `DECAF_ARCHIVE_MODE=cds|aot`, trained by an
-unmeasured priming launch of the same pack; `none` runs without one.
+unmeasured priming launch of the same pack; `none` runs without one. (H1, 2026-12-04: `lowmem` has since added
+heap-sizing flags, and the cds and aot cells here turned out to run without an archive; see `vm.md`, "Sizing
+lowmem's heap".)
 
 **Rewrite cache.** One fixed directory (`-Ddecaf.rewrite.cache=DIR`, since the archive key covers JVM flags): emptied
 before each `cold` run, which then fills it; the `warm` run right after reuses it.
@@ -225,6 +227,11 @@ The counts column is the interpreter's own census line. It counts differently fr
 report, so no cell compares the two; H8's board does that per jar.
 
 ### Archives
+
+**H1, 2026-12-04: these cells ran without an application archive.** Every `cds`/`aot` launch here was refused at
+archive selection and ran with `-Xshare:off`, because of `-Djava.awt.headless=true` (since fixed) and this harness's
+`-Ddecaf.rewrite.cache=…` (still not cacheable). See `vm.md`, "Archives were silently off". The findings below
+describe `-Xshare:off` against the JDK's default CDS, not archives:
 
 CDS and AOT archives do not pay for themselves on this path yet:
 
@@ -412,7 +419,7 @@ The pack runs agree as well: every count above is identical in all 144 runs.
 | 5 | H2's route table over H3's full facts | ~265 MiB, ~0.75 s, fixed | H2 / H2b (`bridge/routes.rs`) | Build a `Route` the first time its id is called (shims call by id, so the table can stay index-complete as compact fact rows); share one `MethodRef` between H2's and H4's tables |
 | 6 | `seed_selected_fabric` | 2.0 s | H5a | Linear; part of item 2 |
 | 7 | Rewrite, cold | 2.25 s (0.35 s warm) | H6 | Already cached; a first launch pays it once |
-| 8 | Committed Java heap | 176–205 MiB for 62–90 MiB live | H1 (`lowmem`) | `-XX:MaxHeapFreeRatio`/`MinHeapFreeRatio`, or a `System.gc()` plus shrink after entrypoints |
+| 8 | Committed Java heap | 176–205 MiB for 62–90 MiB live | H1 (`lowmem`) | **Done (H1, 2026-12-04):** `-Xmn8m`, ratios 10/30, `-ShrinkHeapInSteps`; 72–106 MiB committed and 104–124 MiB less RSS at 200 mods, plus `vm::trim_heap` for H10 (`vm.md`, "Sizing lowmem's heap") |
 | 9 | Handle reaper spins on the session lock | up to a core while a host call holds the lock (35% of CPU samples at 10 mods before cut 1) | H2 / H2b (`bridge/mod.rs` `Locked`) | Park the reaper (or batch releases to the owner thread's next native call) instead of spinning: the lock's "a fraction of a microsecond" holds a whole model call |
 | 10 | Mixin open and select | 0.6 s plus config reads | H7 | Linear; nothing dominant |
 
@@ -421,11 +428,9 @@ The pack runs agree as well: every count above is identical in all 144 runs.
 - **NeoForge has no multi-mod path.** H5b's `neoforge.rs` runs one root jar (plus `--link` siblings)
   and the bridge's `set_neoforge_jar` takes one jar, so a NeoForge pack cannot be loaded into one JVM
   yet. Every number here is Fabric. Measuring NeoForge needs a multi-root loader first (H5b with H2).
-- **H1's `scripts/runtime/test_cli.py` cannot compile its fixture** on `hotspot`: it builds only
-  `java/decaf/rt/*.java`, and `Refused`, `ModClassLoader` and `ShimFields` import
-  `decaf.rt.sandbox`. With `DECAF_HOTSPOT_BIN` set, its CLI test class errors in `setUpClass`;
-without it, those tests skip. This
-  predates H9: the same imports are on `origin/hotspot`.
+- ~~**H1's `scripts/runtime/test_cli.py` cannot compile its fixture.**~~ Fixed by H1 (2026-12-04): it compiles
+  `decaf.rt` and `decaf.rt.sandbox` as `build.sh` does. Once it ran again, it found the archive regression
+  described above.
 - Items 1–5 and 9 above.
 
 ## Reproduce
