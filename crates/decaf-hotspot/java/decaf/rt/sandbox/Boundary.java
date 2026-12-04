@@ -75,8 +75,8 @@ public final class Boundary {
     static native int count(String owner, String name, String desc);
 
     /**
-     * The host answered the counted call with a placeholder (#705): a reference
-     * no Java object stands for. Its use is refused, as the interpreter refuses it.
+     * The host answered the counted call with a placeholder (#705). {@link #counted} hands
+     * the mod a placeholder object that refuses every use, as the interpreter refuses it.
      */
     static final int PLACEHOLDER = -1;
 
@@ -647,8 +647,9 @@ public final class Boundary {
     static Object counted(String owner, String name, String desc, Class<?> result) {
         int shape = count(owner, name, desc);
         if (shape == PLACEHOLDER && !result.isPrimitive()) {
-            String call = owner + "#" + name + desc;
-            throw new decaf.rt.Refused(call + ": unknown value from counted host call " + call + " was used");
+            // H2 (docs/hotspot/bridge.md, "Placeholders"): a placeholder of the declared type
+            // that refuses every use, or, when the type cannot have one, the refusal at return.
+            return decaf.rt.Placeholders.forCall(result, owner, name, desc);
         }
         if (shape == 4 && result.isArray()) return Array.newInstance(result.getComponentType(), 0);
         if (shape == 1) {

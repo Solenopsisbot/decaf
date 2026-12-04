@@ -11,11 +11,13 @@ import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.TypeKind;
+import java.lang.classfile.instruction.BranchInstruction;
 import java.lang.classfile.instruction.ConstantInstruction.LoadConstantInstruction;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.TypeCheckInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.MonitorInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDesc;
 import java.lang.constant.DirectMethodHandleDesc;
@@ -93,6 +95,7 @@ public final class Rewrite {
     }
 
     public boolean needs(CodeElement element) {
+        if (placeholderUse(element)) return true; // H2: see placeholderUse
         return switch (element) {
             case InvokeInstruction i -> site(i).action != Action.PASS;
             case FieldInstruction f -> consoleField(f) || deniedField(f);
@@ -176,6 +179,9 @@ public final class Rewrite {
     }
 
     public boolean rewrite(CodeBuilder code, CodeElement element) {
+        // H2: refuse a counted call's placeholder before mod code observes it without a call.
+        boolean guarded = placeholderUse(element);
+        if (guarded && guardPlaceholder(code, element)) return true;
         switch (element) {
             case InvokeInstruction i -> {
                 Site site = site(i);
@@ -217,8 +223,64 @@ public final class Rewrite {
                 refuse(code, "bootstrap " + i.bootstrapMethod());
                 return true;
             }
-            default -> { return false; }
+            default -> {
+                if (guarded) code.with(element);
+                return guarded;
+            }
         }
+    }
+
+    // ---- H2: placeholder guard (docs/hotspot/bridge.md, "Placeholders") ----------------------
+
+    private static final ClassDesc PLACEHOLDERS = ClassDesc.of("decaf.rt.Placeholders");
+    private static final MethodTypeDesc CHECKED = MethodTypeDesc.of(CD_Object, CD_Object, CD_String);
+    private static final MethodTypeDesc SAME = MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object);
+    /**
+     * {@code -Ddecaf.placeholders.unguarded=true} leaves the guard out, only to measure what
+     * it costs. Read once, before any mod class loads (and H6 refuses a mod's
+     * {@code System.setProperty}). Part of {@link RewriteCache}'s version.
+     */
+    static final boolean GUARDED = !Boolean.getBoolean("decaf.placeholders.unguarded");
+
+    /**
+     * The instructions that observe a reference without calling it, so a placeholder (a
+     * counted call's answer, #705) cannot refuse them itself: {@code instanceof},
+     * {@code checkcast}, {@code monitorenter}, the null checks and reference {@code ==}.
+     * The interpreter refuses each of them on an unknown value.
+     */
+    private static boolean placeholderUse(CodeElement element) {
+        return GUARDED && switch (element) {
+            case TypeCheckInstruction t -> true;
+            case MonitorInstruction m -> m.opcode() == Opcode.MONITORENTER;
+            case BranchInstruction b -> switch (b.opcode()) {
+                case IFNULL, IFNONNULL, IF_ACMPEQ, IF_ACMPNE -> true;
+                default -> false;
+            };
+            default -> false;
+        };
+    }
+
+    /**
+     * Emits the guard. A reference comparison is replaced whole
+     * ({@code Placeholders.same}, then {@code ifne}/{@code ifeq} to the same target) and
+     * this answers true. Otherwise {@code operand -> Placeholders.checked(operand, site)} is
+     * emitted, the caller emits the original instruction, and this answers false.
+     */
+    private static boolean guardPlaceholder(CodeBuilder code, CodeElement element) {
+        if (element instanceof BranchInstruction b
+                && (b.opcode() == Opcode.IF_ACMPEQ || b.opcode() == Opcode.IF_ACMPNE)) {
+            code.invokestatic(PLACEHOLDERS, "same", SAME);
+            code.branch(b.opcode() == Opcode.IF_ACMPEQ ? Opcode.IFNE : Opcode.IFEQ, b.target());
+            return true;
+        }
+        code.ldc(switch (element) {
+            case TypeCheckInstruction t ->
+                    (t.opcode() == Opcode.CHECKCAST ? "checkcast " : "instanceof ") + t.type().asInternalName();
+            case BranchInstruction b -> b.opcode() == Opcode.IFNULL ? "ifnull" : "ifnonnull";
+            default -> "monitorenter";
+        });
+        code.invokestatic(PLACEHOLDERS, "checked", CHECKED);
+        return false;
     }
 
     private record Site(String owner, String name, String descriptor, Action action, int kind) {

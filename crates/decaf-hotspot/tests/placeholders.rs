@@ -1,0 +1,525 @@
+//! H2's counted placeholders (docs/hotspot/bridge.md, "Placeholders"), each kind on both
+//! runtimes. Every scenario is a Fabric jar whose `main` entrypoint reads a counted call's
+//! answer from a small synthetic surface (`tests/placeholders/facts.txt`) that no host
+//! model knows, so the call is counted on both sides and its answer is a placeholder
+//! (#705). A scenario either stores, passes and returns the placeholder, and both runtimes
+//! run the entrypoint, or uses it, and both refuse, naming the same counted call. The
+//! interpreter runs in process (`NativeJar::execute`), HotSpot through `decaf-hotspot run`.
+//!
+//! The surface (`tests/placeholders/api/` is the API mods compile against, as real mods
+//! compile against the game; they run against the shims ShimGen makes from the facts):
+//! - `fixture/api/Spec`, an interface: a generated placeholder implements it.
+//! - `fixture/api/Base`, an abstract class, and `fixture/api/Thing`, a concrete class with
+//!   a field: a generated placeholder extends the shim, and a native refuses it as a
+//!   receiver or argument, the field accessor included.
+//! - `fixture/api/Token`, final in the API. The two-argument ShimGen keeps neither
+//!   `ABSTRACT` nor `FINAL`, so `Base` and `Token` cross here as generated subclasses too;
+//!   `bridge::bench`'s `value_objects` covers a final shim allocated as itself.
+//! - `fixture/api/Sources`, the static routes that answer them.
+use horizon_native_java::{NativeError, NativeJar, StdHost};
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// What a scenario's entrypoint does with its placeholder.
+enum Outcome {
+    /// Stores, passes or returns it: both runtimes run the entrypoint.
+    Runs,
+    /// Uses it: both refuse, naming `call`. HotSpot's refusal names the use's `site`, when
+    /// given (a native's own site is the bridge's business, not this test's).
+    Refused {
+        call: &'static str,
+        site: Option<&'static str>,
+    },
+}
+
+const SPEC: &str = "fixture/api/Sources#spec()Lfixture/api/Spec;";
+const BASE: &str = "fixture/api/Sources#base()Lfixture/api/Base;";
+const THING: &str = "fixture/api/Sources#thing()Lfixture/api/Thing;";
+const TOKEN: &str = "fixture/api/Sources#token()Lfixture/api/Token;";
+const WEIGH: &str = "fixture/api/Sources#weigh(Lfixture/api/Thing;)I";
+const TO_STRING: &str = "java/lang/Object#toString()Ljava/lang/String;";
+
+/// Each scenario: its name, the body of `onInitialize`, what happens, and the calls both
+/// runtimes count. `KEPT` is a static `Object` field the body may store into, and
+/// `Holder.SPEC` a `static final Spec` initialised from `Sources.spec()`.
+fn scenarios() -> Vec<(&'static str, &'static str, Outcome, Vec<&'static str>)> {
+    use Outcome::*;
+    let used = |call, site| Refused {
+        call,
+        site: Some(site),
+    };
+    vec![
+        // An interface placeholder in a `static final`, stored and used later.
+        (
+            "static_final_kept",
+            "KEPT = pass(Holder.SPEC);",
+            Runs,
+            vec![SPEC],
+        ),
+        (
+            "static_final_used",
+            "KEPT = Holder.SPEC; ((Spec) KEPT).name();",
+            used(SPEC, "checkcast fixture/api/Spec"),
+            vec![SPEC],
+        ),
+        (
+            "static_final_called",
+            "Spec spec = Holder.SPEC; spec.name();",
+            used(SPEC, "fixture/api/Spec#name()Ljava/lang/String;"),
+            vec![SPEC],
+        ),
+        // `toString`, `hashCode` and `equals` refuse too.
+        (
+            "to_string",
+            "Sources.spec().toString();",
+            used(SPEC, TO_STRING),
+            vec![SPEC],
+        ),
+        (
+            "hash_code",
+            "Sources.spec().hashCode();",
+            used(SPEC, "java/lang/Object#hashCode()I"),
+            vec![SPEC],
+        ),
+        (
+            "equals",
+            "Sources.spec().equals(new Object());",
+            used(SPEC, "java/lang/Object#equals(Ljava/lang/Object;)Z"),
+            vec![SPEC],
+        ),
+        // A lambda capturing a placeholder, kept, then called.
+        (
+            "lambda_kept",
+            "Spec spec = Sources.spec(); Supplier<Spec> s = () -> spec; KEPT = s;",
+            Runs,
+            vec![SPEC],
+        ),
+        (
+            "lambda_used",
+            "Spec spec = Sources.spec(); Runnable r = () -> spec.name(); r.run();",
+            used(SPEC, "fixture/api/Spec#name()Ljava/lang/String;"),
+            vec![SPEC],
+        ),
+        // A placeholder in a collection: `a_placeholder_in_a_collection` below.
+        // An abstract shim class.
+        (
+            "abstract_kept",
+            "KEPT = pass(Sources.base());",
+            Runs,
+            vec![BASE],
+        ),
+        (
+            "abstract_used",
+            "Sources.base().size();",
+            used(BASE, "fixture/api/Base#size()I"),
+            vec![BASE],
+        ),
+        // A concrete shim class: kept, passed to another host route, called, its field read.
+        (
+            "concrete_kept",
+            "KEPT = pass(Sources.thing());",
+            Runs,
+            vec![THING],
+        ),
+        // Passed to another host route that neither runtime knows: that call is counted
+        // too, and its primitive answer is the counted neutral one on both.
+        (
+            "concrete_argument",
+            "KEPT = Sources.weigh(Sources.thing());",
+            Runs,
+            vec![THING, WEIGH],
+        ),
+        (
+            "concrete_called",
+            "Sources.thing().weight();",
+            Refused {
+                call: THING,
+                site: None,
+            },
+            vec![THING],
+        ),
+        (
+            "concrete_field",
+            "KEPT = Sources.thing().mass;",
+            Refused {
+                call: THING,
+                site: None,
+            },
+            vec![THING],
+        ),
+        // A final shim class, allocated as itself.
+        (
+            "final_kept",
+            "KEPT = pass(Sources.token());",
+            Runs,
+            vec![TOKEN],
+        ),
+        (
+            "final_called",
+            "Sources.token().id();",
+            Refused {
+                call: TOKEN,
+                site: None,
+            },
+            vec![TOKEN],
+        ),
+        // What the JVM checks without a call, refused by H2's load-time guard.
+        (
+            "null_check",
+            "if (Sources.spec() == null) KEPT = \"null\";",
+            used(SPEC, "ifnonnull"),
+            vec![SPEC],
+        ),
+        (
+            "identity",
+            "Object spec = Sources.spec(); if (spec == OTHER) KEPT = spec;",
+            used(SPEC, "=="),
+            vec![SPEC],
+        ),
+        (
+            "instance_of",
+            "Object spec = Sources.spec(); if (spec instanceof Runnable) KEPT = spec;",
+            used(SPEC, "instanceof java/lang/Runnable"),
+            vec![SPEC],
+        ),
+        (
+            "synchronized",
+            "synchronized (Sources.spec()) { KEPT = OTHER; }",
+            used(SPEC, "monitorenter"),
+            vec![SPEC],
+        ),
+    ]
+}
+
+/// A placeholder in a collection, kept, then read back and used. HotSpot's list is the
+/// JDK's: it stores the placeholder, and `get` hands the same one back, which refuses its
+/// `toString` naming `Sources#spec`. The interpreter's list model does not store an unknown
+/// value: it counts `List#add`, and `get` answers that list's own counted placeholder, so
+/// its refusal names `List#get`. Both runtimes run the kept case, refuse the used one and
+/// never answer silently; they differ in what they count. HotSpot is the JDK's answer.
+#[test]
+fn a_placeholder_in_a_collection() {
+    let work = tempfile::tempdir().unwrap();
+    let work = work.path();
+    build_surface(work);
+    let add = "java/util/List#add(Ljava/lang/Object;)Z";
+    let get = "java/util/List#get(I)Ljava/lang/Object;";
+    let store = "List<Object> list = new ArrayList<>(); list.add(Sources.spec());";
+    let kept = mod_jar(work, "collection_kept", &format!("{store} KEPT = list;"));
+    let (result, counted) = interpreter(&kept);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(counted, [(SPEC.into(), 1), (add.into(), 1)]);
+    let report = hotspot(work, &kept, &[]);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        serde_json::json!([[SPEC, 1]]),
+        "{report}"
+    );
+
+    let used = mod_jar(
+        work,
+        "collection_used",
+        &format!("{store} list.get(0).toString();"),
+    );
+    let (result, counted) = interpreter(&used);
+    assert!(
+        matches!(&result, Err(NativeError::UnknownValueUsed { call }) if call.name == "get"),
+        "{result:?}"
+    );
+    assert_eq!(
+        counted,
+        [(SPEC.into(), 1), (add.into(), 1), (get.into(), 1)]
+    );
+    let report = hotspot(work, &used, &[]);
+    let text = format!("{TO_STRING}: unknown value from counted host call {SPEC} was used");
+    assert!(
+        report["failed"][0].as_str().unwrap().contains(&text),
+        "{report}"
+    );
+    assert_eq!(
+        report["unknown_host_calls"],
+        serde_json::json!([[SPEC, 1]]),
+        "{report}"
+    );
+}
+
+#[test]
+fn placeholders_match_the_interpreter() {
+    let work = tempfile::tempdir().unwrap();
+    let work = work.path();
+    build_surface(work);
+    let mut differences = Vec::new();
+    for (name, body, outcome, counted) in scenarios() {
+        let jar = mod_jar(work, name, body);
+        let interpreter = interpreter(&jar);
+        let hotspot = hotspot(work, &jar, &[]);
+        let failed: Vec<&str> = hotspot["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap())
+            .collect();
+        let hotspot_counted: Vec<(String, usize)> =
+            serde_json::from_value(hotspot["unknown_host_calls"].clone()).unwrap();
+        let mut expected_counts: Vec<(String, usize)> =
+            counted.iter().map(|c| (c.to_string(), 1)).collect();
+        expected_counts.sort();
+        let matches = match &outcome {
+            Outcome::Runs => interpreter.0.is_ok() && failed.is_empty(),
+            Outcome::Refused { call, site } => {
+                let text = format!("unknown value from counted host call {call} was used");
+                let hotspot_ok = failed.len() == 1
+                    && failed[0].contains(&match site {
+                        Some(site) => format!("decaf.rt.Refused: {site}: {text}"),
+                        None => format!(": {text}"),
+                    });
+                let interpreter_ok = matches!(&interpreter.0, Err(NativeError::UnknownValueUsed { call: c })
+                    if format!("{}#{}{}", c.owner, c.name, c.descriptor) == *call);
+                hotspot_ok && interpreter_ok
+            }
+        };
+        // A use refusal is not a second count: the call was counted when it returned.
+        if !matches
+            || interpreter.1 != expected_counts
+            || hotspot_counted != expected_counts
+            || hotspot["bridge_refusals"] != Value::Array(vec![])
+        {
+            differences.push(format!(
+                "{name}: HotSpot failed {failed:?}, counted {hotspot_counted:?}, refusals {}. \
+                 Interpreter {:?}, counted {:?}",
+                hotspot["bridge_refusals"], interpreter.0, interpreter.1
+            ));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+/// A counted call whose declared type has no Java placeholder (`String`, a box, an array,
+/// a final JDK class) still refuses at its return on HotSpot. The call is counted once, so
+/// that refusal is not logged a second time.
+/// The interpreter stores the value and runs on: the known gap (bridge.md, "Placeholders").
+/// Only HotSpot's side is pinned, so a later fix on either side does not fail here.
+#[test]
+fn final_jdk_types_still_refuse_at_return() {
+    let work = tempfile::tempdir().unwrap();
+    let work = work.path();
+    build_surface(work);
+    let label = "fixture/api/Sources#label()Ljava/lang/String;";
+    let jar = mod_jar(work, "string_kept", "KEPT = Sources.label();");
+    let report = hotspot(work, &jar, &[]);
+    let text = format!("encoding an answer: unknown value from counted host call {label} was used");
+    assert!(
+        report["failed"][0].as_str().unwrap().contains(&text),
+        "{report}"
+    );
+    assert_eq!(report["bridge_refusals"], serde_json::json!([]), "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        serde_json::json!([[label, 1]]),
+        "{report}"
+    );
+}
+
+/// The guard's load-time cost, in classes rewritten: with
+/// `-Ddecaf.placeholders.unguarded=true` a method whose only rewrite is the guard is left
+/// alone, and the guarded scenario then answers its null check silently (the gap the
+/// guard closes), with the call still counted. The rewrite cache is off, so both runs
+/// rewrite (the cache keys the switch too).
+#[test]
+fn the_guard_rewrites_and_can_be_measured_without() {
+    let work = tempfile::tempdir().unwrap();
+    let work = work.path();
+    build_surface(work);
+    let jar = mod_jar(
+        work,
+        "null_check",
+        "if (Sources.spec() == null) KEPT = \"null\";",
+    );
+    let guarded = hotspot(work, &jar, &["-Ddecaf.rewrite.cache=off"]);
+    let unguarded = hotspot(
+        work,
+        &jar,
+        &[
+            "-Ddecaf.rewrite.cache=off",
+            "-Ddecaf.placeholders.unguarded=true",
+        ],
+    );
+    assert_eq!(guarded["failed"].as_array().unwrap().len(), 1, "{guarded}");
+    assert_eq!(unguarded["failed"], serde_json::json!([]), "{unguarded}");
+    for report in [&guarded, &unguarded] {
+        assert_eq!(
+            report["unknown_host_calls"],
+            serde_json::json!([[SPEC, 1]]),
+            "{report}"
+        );
+    }
+    assert!(
+        guarded["timing"]["classes_transformed"].as_u64()
+            > unguarded["timing"]["classes_transformed"].as_u64(),
+        "{guarded}\n{unguarded}"
+    );
+}
+
+/// The decaf runtime and the surface's shims, as `tests/neoforge/build.sh` builds them,
+/// and the compile-time API.
+fn build_surface(work: &Path) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources: Vec<PathBuf> = walk(&root.join("java"))
+        .into_iter()
+        .filter(|p| {
+            let text = p.to_string_lossy();
+            text.ends_with(".java")
+                && !text.contains("/fixtures/")
+                && !text.contains("/mixin/impl/")
+        })
+        .collect();
+    sources.extend(
+        fs::read_dir(root.join("tools/shimgen"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "java")),
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-d"])
+        .arg(work.join("runtime"))
+        .args(&sources));
+    run(Command::new("java")
+        .args(["-cp"])
+        .arg(work.join("runtime"))
+        .arg("decaf.rt.ShimGen")
+        .arg(root.join("tests/placeholders/facts.txt"))
+        .arg(work.join("shims")));
+    run(Command::new("javac")
+        .args(["--release", "25", "-d"])
+        .arg(work.join("api"))
+        .args(walk(&root.join("tests/placeholders/api"))));
+}
+
+/// A Fabric jar whose `main` entrypoint `fixture.Mod` runs `body`.
+fn mod_jar(work: &Path, name: &str, body: &str) -> PathBuf {
+    let dir = work.join(name);
+    let classes = dir.join("classes");
+    fs::create_dir_all(classes.join("fixture")).unwrap();
+    fs::write(
+        classes.join("fabric.mod.json"),
+        format!(
+            r#"{{"schemaVersion":1,"id":"{}","version":"1","entrypoints":{{"main":["fixture.Mod"]}}}}"#,
+            name.replace('_', "-")
+        ),
+    )
+    .unwrap();
+    let source = dir.join("Mod.java");
+    fs::write(
+        &source,
+        format!(
+            r#"package fixture;
+import fixture.api.*;
+import java.util.*;
+import java.util.function.*;
+public class Mod {{
+    static Object KEPT;
+    static final Object OTHER = new Object();
+    static final class Holder {{ static final Spec SPEC = Sources.spec(); }}
+    static Object pass(Object value) {{ return value; }}
+    public void onInitialize() {{ {body} }}
+}}"#
+        ),
+    )
+    .unwrap();
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp"])
+        .arg(work.join("api"))
+        .arg("-d")
+        .arg(&classes)
+        .arg(&source));
+    let jar = dir.join(format!("{name}.jar"));
+    run(Command::new("jar")
+        .arg("cf")
+        .arg(&jar)
+        .arg("-C")
+        .arg(&classes)
+        .arg("."));
+    jar
+}
+
+/// The interpreter's run of the jar's `main` entrypoints, and the calls it counted.
+fn interpreter(jar: &Path) -> (Result<(), NativeError>, Vec<(String, usize)>) {
+    // The decoded interpreter frames need the same native stack as the CLI worker.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let jar = NativeJar::from_path(jar).unwrap();
+                let mut host = jar
+                    .try_seed_host(StdHost::with_counted_history().with_environment_type("SERVER"))
+                    .unwrap();
+                let entries = jar.discover_entrypoints_on("main", "SERVER");
+                assert_eq!(entries.len(), 1);
+                let entry = &entries[0];
+                let result = jar
+                    .execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+                    .map(|_| ());
+                let mut counted = host.unknown_host_calls();
+                counted.sort();
+                (result, counted)
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+}
+
+/// `decaf-hotspot run`'s report for the jar's `main` entrypoints. `jvm` options go to the
+/// embedded VM through `DECAF_JVM_OPTS`.
+fn hotspot(work: &Path, jar: &Path, jvm: &[&str]) -> Value {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    command
+        .current_dir(work)
+        .args(["run", "--kind", "main", "--facts"])
+        .arg(root.join("tests/placeholders/facts.txt"))
+        .args(["--cp", "runtime:shims"]);
+    if !jvm.is_empty() {
+        command.env("DECAF_JVM_OPTS", jvm.join(" "));
+    }
+    let output = command.arg(jar).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: Value = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "{command:?}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    assert!(output.status.success(), "{command:?}: {report}");
+    report
+}
+
+fn run(command: &mut Command) {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command:?}: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}

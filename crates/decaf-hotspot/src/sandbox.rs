@@ -142,10 +142,11 @@ extern "system" fn count<'l>(
         };
         match answer {
             // #705: the session's host answers a counted reference call with its
-            // placeholder. No Java object stands for it until the placeholder
-            // redesign, so the shape is `PLACEHOLDER` and `Boundary.counted` refuses
-            // rather than answer `null`, which JDK 25 would not. A caller that only
-            // counts (a Java-side model that answers for itself) ignores the shape.
+            // placeholder, so the shape is `PLACEHOLDER`. `Boundary.counted` hands
+            // the mod a Java placeholder of the declared type (H2,
+            // `decaf.rt.Placeholders`), or refuses when that type has none, rather
+            // than answer `null`, which JDK 25 would not. A caller that only counts
+            // (a Java-side model that answers for itself) ignores the shape.
             Ok(Value::Host(handle)) if handle.kind() == HostKind::UnknownValue => -1,
             Ok(Value::Host(handle)) if handle.kind() == HostKind::UnknownArray => 4,
             Ok(Value::Host(handle)) if handle.kind() == HostKind::Collection => {
@@ -942,10 +943,11 @@ mod tests {
         // what HotSpot does. `None`: HotSpot answers from a Java-side model (or,
         // for `outsideRead`, refuses through the model native, checked below).
         // `Some(call)`: since the rebase onto #705 (2026-12-04) the session's host
-        // answers the counted call with its placeholder and `Boundary.counted`
-        // refuses it at return, where it used to answer H6's neutral null. That is
-        // the interpreter's own call, or an earlier counted call in the same chain
-        // (`http`, `reflectedTime`, `reflectFiles`) whose placeholder the
+        // answers the counted call with its placeholder, where it used to answer
+        // H6's neutral null, and HotSpot refuses it, naming `call`: at its first
+        // use (`REFUSED_AT_USE` below) or, when its type has no Java placeholder,
+        // at return. That is the interpreter's own call, or an earlier counted call
+        // in the same chain (`reflectedTime`, `reflectFiles`) whose placeholder the
         // interpreter carries until a later use.
         const REFUSED_SINCE_705: &[(&str, &str, Option<&str>)] = &[
             (
@@ -957,7 +959,7 @@ mod tests {
                 "http",
                 "java/net/http/HttpClient#send(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;",
                 Some(
-                    "java/net/http/HttpResponse$BodyHandlers#discarding()Ljava/net/http/HttpResponse$BodyHandler;",
+                    "java/net/http/HttpClient#send(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;",
                 ),
             ),
             (
@@ -1089,18 +1091,45 @@ mod tests {
                 Some("java/util/prefs/Preferences#userRoot()Ljava/util/prefs/Preferences;"),
             ),
         ];
+        // H2's placeholder redesign (2026-12-04): where the counted call's declared
+        // type can have a placeholder, `Boundary.counted` hands one to the probe and
+        // HotSpot refuses at its first use, as the interpreter does, rather than at
+        // the call's return. The site is the use: a placeholder's method, or H2's
+        // load-time guard on a null check. The call was counted at its return, so a
+        // use refusal is not logged a second time. `http` used to refuse at
+        // `BodyHandlers#discarding`'s return; its placeholder now reaches `send`
+        // and HotSpot refuses `send`'s answer, the interpreter's own call.
+        // `reflectedTime` and `reflectFiles` still stop one call before the
+        // interpreter: `String.valueOf` is the JDK's, which calls `toString` on the
+        // placeholder, where the interpreter counts `String#valueOf` and refuses it.
+        const REFUSED_AT_USE: &[(&str, &str)] = &[
+            ("http", "ifnonnull"),
+            ("customConnection", "ifnonnull"),
+            ("stackTraces", "java/util/Map#size()I"),
+            ("poolQueue", "ifnonnull"),
+            ("reflectedProcess", "ifnonnull"),
+            (
+                "reflectedTime",
+                "java/lang/Object#toString()Ljava/lang/String;",
+            ),
+            (
+                "reflectFiles",
+                "java/lang/Object#toString()Ljava/lang/String;",
+            ),
+            ("defaultBeansEvent", "ifnonnull"),
+            ("defaultPreferences", "ifnonnull"),
+        ];
         // Probes the interpreter answers while it carries a counted call's
-        // placeholder it never uses. HotSpot cannot hand Java an object for the
-        // placeholder, so it refuses at that call's return instead (#705, until
-        // the placeholder redesign). Both count the same call.
+        // placeholder it never uses, and whose declared type has no Java
+        // placeholder (`Process` is abstract but has fields, `Class` and `String`
+        // are final), so HotSpot refuses at that call's return instead (#705).
+        // Both count the same call. Since H2's placeholder redesign
+        // `reflectiveExec` and `reflectThread` (`Method#invoke`, an `Object`) are
+        // answered with a placeholder they never use and match the interpreter.
         const REFUSED_AT_RETURN: &[(&str, &str)] = &[
             (
                 "process",
                 "java/lang/ProcessBuilder#start()Ljava/lang/Process;",
-            ),
-            (
-                "reflectiveExec",
-                "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
             ),
             (
                 "define",
@@ -1109,10 +1138,6 @@ mod tests {
             (
                 "propertySetter",
                 "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            ),
-            (
-                "reflectThread",
-                "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
             ),
         ];
         // The message `Boundary.counted` refuses a counted call's placeholder with.
@@ -1251,9 +1276,8 @@ mod tests {
             // (`UnknownValueUsed`, naming the call) where it used to answer from the
             // counted neutral placeholder. JDK 25 gives none of the expected strings
             // below for them (it would connect, resolve, read the clock and so on).
-            // HotSpot still answers from H6's neutral placeholder, unchanged here:
-            // that is the known gap in the 2026-12-04 placeholder decision, owned by
-            // the next H2/H6 wave. Both runtimes must still count the same calls.
+            // HotSpot refuses the same counted call, at its first use or at its
+            // return (the tables above). Both runtimes must count the same calls.
             // `outsideRead` reaches the model's own unknown value, which HotSpot now
             // refuses at return too.
             if let Some(&(_, call)) = REFUSED_AT_RETURN.iter().find(|(m, _)| *m == method) {
@@ -1274,14 +1298,22 @@ mod tests {
                     matches!(error, NativeError::UnknownValueUsed { call }
                         if format!("{}#{}{}", call.owner, call.name, call.descriptor) == refused_by)
                 };
-                let hotspot_ok = match hotspot_refuses {
-                    Some(call) => {
+                let at_use = REFUSED_AT_USE.iter().find(|(m, _)| *m == method);
+                let hotspot_ok = match (hotspot_refuses, at_use) {
+                    (Some(call), Some(&(_, site))) => {
+                        actual
+                            == Err(format!(
+                                "decaf.rt.Refused: {site}: unknown value from counted host call {call} was used"
+                            ))
+                            && refusals.is_empty()
+                    }
+                    (Some(call), None) => {
                         actual == Err(format!("decaf.rt.Refused: {}", refused_at(call)))
                             && refusals == [refused_at(call)]
                     }
                     // The refusal names the counted call that produced the
                     // placeholder, the one the interpreter's refusal names.
-                    None if method == "outsideRead" => {
+                    (None, _) if method == "outsideRead" => {
                         let producer =
                             format!("unknown value from counted host call {refused_by} was used");
                         actual
@@ -1290,7 +1322,7 @@ mod tests {
                             && refusals.len() == 1
                             && refusals[0].contains(&producer)
                     }
-                    None => actual == Ok(Some(expected.into())) && refusals.is_empty(),
+                    (None, _) => actual == Ok(Some(expected.into())) && refusals.is_empty(),
                 };
                 // Where HotSpot refuses at an earlier call of the chain, the
                 // interpreter goes on to the call it refuses, which it counts: the
@@ -1411,18 +1443,22 @@ mod tests {
         assert_eq!(before, bridge::with(|s| s.host().unknown_host_calls()));
         // A mod's own `ScheduledThreadPoolExecutor` must not run the task, so
         // `schedule` is counted. JDK 25 answers a `ScheduledFuture`, never null.
-        // Since #705 (rebased 2026-12-04) the session's host answers the counted
-        // call with its placeholder, and `Boundary.counted` refuses it, naming the
-        // call, where it used to answer null and the probe printed "true".
+        // Since #705 the session's host answers the counted call with its
+        // placeholder. Since H2's placeholder redesign `Boundary.counted` hands the
+        // probe a `ScheduledFuture` placeholder, and H2's load-time guard refuses
+        // the probe's `== null` on it (`ifnonnull`), naming the call, as the
+        // interpreter refuses that null check. The call was counted at its return,
+        // so the use is not logged as a second refusal. (Before the redesign
+        // `Boundary.counted` refused at return and logged that refusal.)
         let schedule = "java/util/concurrent/ScheduledExecutorService#schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;";
         let refusals = bridge::with(|s| s.refusals.len());
         assert_eq!(
             hotspot(&mut env, &class, "parkedScheduler"),
             Err(format!(
-                "decaf.rt.Refused: {schedule}: unknown value from counted host call {schedule} was used"
+                "decaf.rt.Refused: ifnonnull: unknown value from counted host call {schedule} was used"
             ))
         );
-        assert_eq!(bridge::with(|s| s.refusals.len()), refusals + 1);
+        assert_eq!(bridge::with(|s| s.refusals.len()), refusals);
         assert_eq!(
             delta(&before, bridge::with(|s| s.host().unknown_host_calls())),
             [(schedule.into(), 1)]

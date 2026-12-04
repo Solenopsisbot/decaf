@@ -1071,6 +1071,24 @@ impl State {
         }
         let value = if cls == "java/lang/String" {
             Value::Ref(Some(string_value(env, <&JString>::from(&obj))?))
+        } else if cls.starts_with(PLACEHOLDER_PACKAGE) {
+            // A placeholder Java made itself (H6's `Boundary.counted`): it stands for the
+            // counted call it carries, as one Rust made does.
+            let key = env
+                .call_static_method(
+                    "decaf/rt/Placeholders",
+                    "key",
+                    "(Ljava/lang/Object;)Ljava/lang/String;",
+                    &[JValue::Object(&obj)],
+                )?
+                .l()?;
+            if key.is_null() {
+                return Err(Fail::Refuse("placeholder without its counted call".into()));
+            }
+            Value::Host(HostRef::new(
+                HostKind::UnknownValue,
+                string_value(env, <&JString>::from(&key))?,
+            ))
         } else if cls == "sun/nio/fs/UnixPath" {
             let text = env
                 .call_method(&obj, "toString", "()Ljava/lang/String;", &[])?
@@ -1179,14 +1197,12 @@ impl State {
         value: Value,
         ty: &str,
     ) -> Result<JObject<'l>, Fail> {
-        // #705: a counted call's placeholder has no Java answer. Until the
-        // placeholder redesign (docs/hotspot/README.md) no Java object stands for
-        // it, so every route that would hand one to Java refuses here, the one
-        // choke point for host values going out.
-        if let Value::Host(handle) = &value
-            && handle.kind() == HostKind::UnknownValue
-        {
-            return Err(Fail::Placeholder(placeholder_member(handle.key())));
+        // #705: a counted call's placeholder crosses as a Java object that refuses
+        // every use (docs/hotspot/bridge.md, "Placeholders"), or is refused here, at
+        // its return, when its declared type cannot have one. This is the one choke
+        // point for host values going out.
+        if placeholder_call(&value).is_some() {
+            return self.encode_placeholder(env, value, ty);
         }
         let value = match value {
             Value::Boxed(b) if ty.len() == 1 => match b {
@@ -1329,6 +1345,70 @@ impl State {
                 "{} does not implement {ty}",
                 class.class
             )));
+        }
+        self.adopt(env, &obj, value)?;
+        Ok(obj)
+    }
+
+    /// A counted call's placeholder (`HostKind::UnknownValue`) as a Java object of the
+    /// declared type `ty` that refuses every use, made by `decaf.rt.Placeholders` and bound
+    /// to the placeholder's value, so every native refuses it as a receiver or argument.
+    /// A type that cannot have one (a primitive, an array, `String`, a box, an enum, a
+    /// final, sealed or concrete JDK class, a stateful JDK class) refuses at return,
+    /// naming the producing call: that call is already counted, so nothing more is.
+    fn encode_placeholder<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        value: Value,
+        ty: &str,
+    ) -> Result<JObject<'l>, Fail> {
+        let Value::Host(handle) = &value else {
+            unreachable!("encode_value checked the placeholder");
+        };
+        let key = handle.key().to_owned();
+        let call = placeholder_member(&key);
+        let Some(declared) = ty.strip_prefix('L').and_then(|t| t.strip_suffix(';')) else {
+            return Err(Fail::Placeholder(call));
+        };
+        // The same producer's placeholder while it is live and of this type: a static field
+        // read twice is one object, and a read in a loop allocates nothing new.
+        if let Some(id) = self.handles.id(&value) {
+            let obj = self.object_for(env, id)?;
+            if !obj.is_null() && env.is_instance_of(&obj, declared)? {
+                return Ok(obj);
+            }
+        }
+        let shim = match self.facts.classes.get(declared) {
+            Some(class) if class.is_enum => return Err(Fail::Placeholder(call)),
+            Some(_) => true,
+            None => false,
+        };
+        // Allocating it initializes the shim class (a subclass's superclass), whose
+        // initializer may call a native: let it run with the state free first.
+        if shim {
+            self.require_initialized(declared)?;
+        }
+        let type_name = env.new_string(declared)?;
+        let key_text = env.new_string(&key)?;
+        let call_text = env.new_string(&call)?;
+        let made = self.upcall(
+            env,
+            Upcall::Placeholder,
+            &[
+                JValue::Object(&type_name).as_jni(),
+                JValue::Object(&key_text).as_jni(),
+                JValue::Object(&call_text).as_jni(),
+                JValue::Bool(shim.into()).as_jni(),
+            ],
+        )?;
+        env.delete_local_ref(type_name)?;
+        env.delete_local_ref(key_text)?;
+        env.delete_local_ref(call_text)?;
+        let Answer::Object(obj) = made else {
+            return Err(Fail::Jni);
+        };
+        if obj.is_null() {
+            return Err(Fail::Placeholder(call));
         }
         self.adopt(env, &obj, value)?;
         Ok(obj)
@@ -1522,6 +1602,11 @@ impl State {
         route: &Route,
         args: &[Value],
     ) -> Result<Option<ImcRead<'l>>, Fail> {
+        // #705: the queue is a modelled host owner, which refuses a placeholder argument
+        // before it runs (`check_host`), as the interpreter does.
+        if let Some(call) = args.iter().find_map(placeholder_call) {
+            return Err(Fail::Placeholder(call));
+        }
         let Some(Value::Ref(Some(receiver))) = args.first() else {
             return Ok(None);
         };
@@ -1594,6 +1679,14 @@ impl State {
             rest.push(self.decode_value(env, &entry, element)?);
             env.delete_local_ref(entry)?;
         }
+        // #705: `Shapes` is a modelled owner, which refuses a placeholder operand before
+        // it runs (`check_host`), as the interpreter does.
+        if let Some(call) = std::iter::once(first)
+            .chain(&rest)
+            .find_map(placeholder_call)
+        {
+            return Err(Fail::Placeholder(call));
+        }
         let before = self.backend.host().unknown_host_call_count();
         self.backend.host_calls += 1;
         let answer = self
@@ -1641,6 +1734,7 @@ enum Upcall {
     ShortValueOf,
     ByteValueOf,
     FloatValueOf,
+    Placeholder,
 }
 
 impl Upcall {
@@ -1665,6 +1759,11 @@ impl Upcall {
             Self::ShortValueOf => ("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;"),
             Self::ByteValueOf => ("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;"),
             Self::FloatValueOf => ("java/lang/Float", "valueOf", "(F)Ljava/lang/Float;"),
+            Self::Placeholder => (
+                "decaf/rt/Placeholders",
+                "make",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/Object;",
+            ),
         }
     }
 
@@ -1808,20 +1907,34 @@ impl Backend {
         args: &[Value],
         arrays: &[(usize, String, Vec<Value>)],
     ) -> Result<Value, Fail> {
+        // #705: a placeholder receiver is a use. Every instruction that uses a receiver
+        // refuses it before it dispatches (`invoke_host_instance`, `HostContext::call`), so
+        // nothing runs and nothing more is counted. The refusal names the producing call.
+        if let Some(call) = receiver.and_then(placeholder_call) {
+            return Err(Fail::Placeholder(call));
+        }
         let r = &route.member;
         let before = route
             .reference_result()
             .then(|| self.host().unknown_host_call_count());
-        let result = match route.kind {
-            RouteKind::StaticField => self.static_field(r),
+        let (door, result) = match route.kind {
+            RouteKind::StaticField => (Door::Host, self.static_field(r)),
             RouteKind::InstanceField => {
                 self.host_calls += 1;
-                self.host()
+                let answer = self
+                    .host()
                     .get_field(receiver.ok_or_else(null_receiver)?, r)
-                    .map_err(native_fail)
+                    .map_err(native_fail);
+                (Door::Host, answer)
             }
             _ => self.invoke(route, receiver, args, arrays),
         };
+        // #705, step for step as the interpreter's `finish_host_call`. A value that is
+        // already a placeholder keeps its own call. It crosses to Java as a placeholder
+        // object that refuses every use (`State::encode_placeholder`).
+        if matches!(&result, Ok(answer) if placeholder_call(answer).is_some()) {
+            return result;
+        }
         // A call that did answer can count a different operation while doing
         // so. Registry.register returns its item even when exporting the
         // item's lore could not be completed.
@@ -1829,22 +1942,13 @@ impl Backend {
             && before != self.host().unknown_host_call_count()
             && !route.returns_registered_object(answer, args)
         {
-            // #705, step for step as the interpreter's `finish_host_call`. A value that is
-            // already a placeholder keeps its own call. Otherwise, when a reference-producing
-            // call was counted during this one, the interpreter answers that call's
-            // placeholder, `null` included, and refuses it at its first use. No Java object
-            // stands for a placeholder, so it is refused here, naming the same call.
-            if let Value::Host(handle) = answer
-                && handle.kind() == HostKind::UnknownValue
-            {
-                return Err(Fail::Placeholder(placeholder_member(handle.key())));
-            }
+            // When a reference-producing call was counted during this one, the interpreter
+            // answers that call's placeholder, `null` included, and refuses it at its first
+            // use. Its arguments are not checked: the answer is already unknown.
             if let Some(call) = self.host().counted_reference_call_since(before) {
-                return Err(Fail::Placeholder(format!(
-                    "{}#{}{}",
-                    call.owner, call.name, call.descriptor
-                )));
+                return Ok(placeholder_value(&call));
             }
+            door.refuse_placeholder_arguments(args)?;
             // Only a primitive or `void` call was counted. Java `null` is observable exactly
             // as that `null`; a modelled value (a collection, a codec) has JVM-side identity
             // the interpreter answers through its models, so it stays opaque.
@@ -1852,6 +1956,9 @@ impl Backend {
                 return result;
             }
             return Err(Fail::Counted);
+        }
+        if result.is_ok() {
+            door.refuse_placeholder_arguments(args)?;
         }
         result
     }
@@ -1872,21 +1979,37 @@ impl Backend {
         answer.map_err(native_fail)
     }
 
+    /// One call through the door that answers it, and which door that was.
     fn invoke(
         &mut self,
         route: &Route,
         receiver: Option<&Value>,
         args: &[Value],
         arrays: &[(usize, String, Vec<Value>)],
-    ) -> Result<Value, Fail> {
+    ) -> (Door, Result<Value, Fail>) {
+        match self.invoke_through(route, receiver, args) {
+            Ok(Some(answer)) => (Door::Host, answer),
+            Ok(None) => (Door::Session, self.model(route, receiver, args, arrays)),
+            Err(fail) => (Door::Host, Err(fail)),
+        }
+    }
+
+    /// A call the doors in front of the model session answer, or `None` for the session.
+    fn invoke_through(
+        &mut self,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Option<Result<Value, Fail>>, Fail> {
         self.host_calls += 1;
         if let Some(recv) = receiver
             && route.direct.accepts(recv, args)
         {
-            return self
-                .host()
-                .invoke_linked_instance(&route.member, recv, args)
-                .map_err(native_fail);
+            return Ok(Some(
+                self.host()
+                    .invoke_linked_instance(&route.member, recv, args)
+                    .map_err(native_fail),
+            ));
         }
         let r = route.host_member(receiver);
         {
@@ -1897,7 +2020,7 @@ impl Backend {
             } = self;
             let host = session.as_mut().expect("open model session").host_mut();
             if let Some(answer) = host.allocating_call(r, receiver, args, next_object) {
-                return answer.map_err(native_fail);
+                return Ok(Some(answer.map_err(native_fail)));
             }
         }
         if !self.host_only
@@ -1909,8 +2032,8 @@ impl Backend {
             // callback signatures. The registration itself stays in StdHost.
             // That runtime loads the host's stored state, so the session stores first.
             self.collection_point()?;
-            return jar
-                .invoke_virtual_with_args(
+            return Ok(Some(
+                jar.invoke_virtual_with_args(
                     &r.owner,
                     &r.name,
                     &r.descriptor,
@@ -1918,7 +2041,8 @@ impl Backend {
                     args,
                     self.host(),
                 )
-                .map_err(native_fail);
+                .map_err(native_fail),
+            ));
         }
         // The interpreter's model layer: a `Runtime` over an empty jar, so it holds
         // no class body to interpret and every call lands on a game model, the runtime's own
@@ -1942,16 +2066,17 @@ impl Backend {
                 && route.model.is_some()
                 && receiver.is_some_and(shim_class));
         let jar_object = !model_object && receiver.is_some_and(java_allocated);
-        match receiver {
-            Some(recv) if self.host_only || jar_object => self
-                .host()
-                .invoke_instance(r, recv, args)
-                .map_err(native_fail),
-            None if self.host_only => self.host().invoke(r, args).map_err(native_fail),
+        Ok(match receiver {
+            Some(recv) if self.host_only || jar_object => Some(
+                self.host()
+                    .invoke_instance(r, recv, args)
+                    .map_err(native_fail),
+            ),
+            None if self.host_only => Some(self.host().invoke(r, args).map_err(native_fail)),
             // H4's session runs the interpreter's own model, with its heap alive
             // across calls.
-            receiver => self.model(route, receiver, args, arrays),
-        }
+            _ => None,
+        })
     }
 
     /// One call on H4's model session. Java arrays are imported first, as arrays
@@ -1986,7 +2111,9 @@ impl Backend {
         if arrays.is_empty() {
             // The operands as they are: no copy of each value for a call that
             // imports no array.
-            return context.call(id, receiver, args).map_err(native_fail);
+            return context
+                .call_keeping_placeholder(id, receiver, args)
+                .map_err(native_fail);
         }
         let mut call = args.to_vec();
         for (index, descriptor, elements) in arrays {
@@ -1994,9 +2121,36 @@ impl Backend {
                 .array(descriptor, elements.clone())
                 .map_err(native_fail)?;
         }
-        context.call(id, receiver, &call).map_err(native_fail)
+        context
+            .call_keeping_placeholder(id, receiver, &call)
+            .map_err(native_fail)
     }
 }
+/// Which door answered a call. The model session runs the interpreter's own invoke
+/// instruction, which checks its operands for placeholders as the interpreter does. The
+/// doors in front of it (a direct `StdHost` shape, an allocating model, the host for a mod
+/// object or a host-only run, a NeoForge listener) do not: for them the bridge finishes the
+/// call as the interpreter's `finish_host_call` does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Door {
+    Host,
+    Session,
+}
+
+impl Door {
+    /// `finish_host_call`'s last step: a host call that answered, with no placeholder
+    /// answer, refuses a placeholder among its arguments. The call has run and is counted
+    /// as the interpreter counts it; the refusal names the argument's producing call.
+    fn refuse_placeholder_arguments(self, args: &[Value]) -> Result<(), Fail> {
+        if self == Door::Host
+            && let Some(call) = args.iter().find_map(placeholder_call)
+        {
+            return Err(Fail::Placeholder(call));
+        }
+        Ok(())
+    }
+}
+
 fn null_receiver() -> Fail {
     Fail::Throw {
         class: "java/lang/NullPointerException".into(),
@@ -2300,6 +2454,29 @@ enum Pending {
         class: String,
         message: String,
     },
+}
+
+/// The package of the classes `decaf.rt.Placeholders` generates, as an internal name.
+const PLACEHOLDER_PACKAGE: &str = "decaf/rt/placeholder/";
+
+/// The counted call a placeholder names, as `owner#namedescriptor`, when `value` is one.
+fn placeholder_call(value: &Value) -> Option<String> {
+    match value {
+        Value::Host(handle) if handle.kind() == HostKind::UnknownValue => {
+            Some(placeholder_member(handle.key()))
+        }
+        _ => None,
+    }
+}
+
+/// The interpreter's placeholder for the counted call `call` (`unknown_value` in
+/// `horizon-native-java`'s `lib.rs`): its key is `[owner, name, descriptor]` as JSON.
+fn placeholder_value(call: &MethodRef) -> Value {
+    Value::Host(HostRef::new(
+        HostKind::UnknownValue,
+        serde_json::to_string(&[&call.owner, &call.name, &call.descriptor])
+            .expect("a placeholder key is three strings"),
+    ))
 }
 
 /// The counted call a placeholder's key names (`["owner","name","descriptor"]`,

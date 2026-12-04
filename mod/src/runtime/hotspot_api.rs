@@ -538,6 +538,26 @@ impl HostContext<'_, '_> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        let result = self.call_keeping_placeholder(id, receiver, args)?;
+        // #705: a counted reference result is a placeholder that refuses every use.
+        // The bridge must not hand it to Java as a real object, so refuse it here.
+        // The call is already counted; the error names it.
+        refuse_unknown_value(&result)?;
+        Ok(result)
+    }
+
+    /// [`Self::call`], except that a counted reference result comes back as its
+    /// placeholder (`HostKind::UnknownValue`, naming the counted call) instead of
+    /// being refused. Every operand check is the same. For an embedder that hands
+    /// Java an object which itself refuses every use of the placeholder: H2's
+    /// HotSpot bridge (`docs/hotspot/bridge.md`, "Placeholders"). Anything else
+    /// that would hand the value to Java as a real object calls [`Self::call`].
+    pub fn call_keeping_placeholder(
+        &mut self,
+        id: RouteId,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
         let route = self
             .routes
             .entries
@@ -572,10 +592,6 @@ impl HostContext<'_, '_> {
         }
         let result = self.dispatch(route, receiver, args)?;
         self.runtime.refuse_exhausted_allocations(&m.owner)?;
-        // #705: a counted reference result is a placeholder that refuses every use.
-        // The bridge must not hand it to Java as a real object, so refuse it here.
-        // The call is already counted; the error names it.
-        refuse_unknown_value(&result)?;
         Ok(result)
     }
 
@@ -1234,6 +1250,59 @@ mod tests {
             matches!(with_host_context(&jar, &mut host, &routes, |ctx| ctx.call(call, None, &[])), Err(NativeError::UnknownHostCall(r)) if r == missing)
         );
         assert_eq!(host.unknown_host_call_count(), 3);
+    }
+
+    /// H2's placeholder redesign: `call_keeping_placeholder` answers the same counted
+    /// reference call with the interpreter's own placeholder, naming the call, where
+    /// `call` refuses it. It counts exactly what `call` and the interpreter count, and
+    /// it still refuses a placeholder receiver before anything runs.
+    #[test]
+    fn keeping_a_placeholder_answers_it_and_counts_the_same() {
+        let jar = NativeJar::default();
+        let mut routes = Routes::default();
+        let missing = MethodRef {
+            owner: "example/Missing".into(),
+            name: "lookup".into(),
+            descriptor: "()Ljava/util/List;".into(),
+        };
+        let size = MethodRef {
+            owner: "example/Missing".into(),
+            name: "size".into(),
+            descriptor: "()I".into(),
+        };
+        let call = routes.bind(Access::Static, missing.clone()).unwrap();
+        let on_it = routes.bind(Access::Virtual, size).unwrap();
+        let mut host = StdHost::new();
+        let mut control = StdHost::new();
+        let expected = jar
+            .invoke_static_site_with_args(
+                &missing.owner,
+                &missing.name,
+                &missing.descriptor,
+                &[],
+                &mut control,
+            )
+            .unwrap();
+        assert_eq!(unknown_value_call(&expected).as_ref(), Some(&missing));
+        let (kept, refused) = {
+            let mut kept = None;
+            let mut refused = None;
+            with_host_context(&jar, &mut host, &routes, |ctx| {
+                let value = ctx.call_keeping_placeholder(call, None, &[])?;
+                refused = Some(ctx.call_keeping_placeholder(on_it, Some(&value), &[]));
+                kept = Some(value);
+                Ok(Value::Void)
+            })
+            .unwrap();
+            (kept.unwrap(), refused.unwrap())
+        };
+        assert_eq!(kept, expected);
+        assert!(
+            matches!(&refused, Err(NativeError::UnknownValueUsed { call }) if *call == missing),
+            "{refused:?}"
+        );
+        assert_eq!(host.unknown_host_calls(), control.unknown_host_calls());
+        assert_eq!(host.unknown_host_call_count(), 1);
     }
 
     /// #705: every use of a counted placeholder is refused. A route's receiver is
