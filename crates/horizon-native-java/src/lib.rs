@@ -11,6 +11,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::File,
+    ops::Deref,
     path::Path,
     sync::{Arc, OnceLock},
     time::Instant,
@@ -2834,7 +2835,7 @@ pub trait Host {
         &mut self,
     ) -> Option<(
         &mut neoforge_attachments::AttachmentState,
-        &mut BTreeMap<String, usize>,
+        &mut CountedCalls,
     )> {
         None
     }
@@ -2847,16 +2848,12 @@ pub trait Host {
     /// The listeners NeoForge's buses hold and the unknown-call table registrations are counted
     /// in (`neoforge_bus.rs`). A host that keeps neither answers `None`, and `addListener` stays
     /// unmodelled.
-    fn neoforge_bus(
-        &mut self,
-    ) -> Option<(&mut neoforge_bus::BusState, &mut BTreeMap<String, usize>)> {
+    fn neoforge_bus(&mut self) -> Option<(&mut neoforge_bus::BusState, &mut CountedCalls)> {
         None
     }
     /// The `InterModComms` queues this host reads and sends to, and the unknown-call table
     /// (`neoforge_imc.rs`). A host that keeps none answers `None`, and IMC stays unmodelled.
-    fn neoforge_imc(
-        &mut self,
-    ) -> Option<(&mut neoforge_imc::ImcHandle, &mut BTreeMap<String, usize>)> {
+    fn neoforge_imc(&mut self) -> Option<(&mut neoforge_imc::ImcHandle, &mut CountedCalls)> {
         None
     }
     /// An instance field the interpreter does not hold, read with its
@@ -4302,11 +4299,47 @@ const MAX_PERSISTENT_INITIALIZED_CLASSES: usize = 1 << 20;
 const MAX_PERSISTENT_IO_ENTRIES: usize = 4096;
 const MAX_PERSISTENT_IO_BYTES: usize = 16 * 1024 * 1024;
 
+/// The counted-call table and its running total.
+///
+/// [`StdHost::unknown_host_call_count`] sits on every host call's hot path, and
+/// every direct host-session call reads it at least twice (`hotspot_api.rs`):
+/// summing the map there made a host call cost O(distinct counted keys). Every
+/// mutation goes through [`Self::count`] (or replaces the whole table through
+/// [`StdHost::rewind_unknown_calls`]), so [`Self::total`] is O(1) and always
+/// equals the sum of the map's values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CountedCalls {
+    calls: BTreeMap<String, usize>,
+    total: usize,
+}
+
+impl CountedCalls {
+    /// Count one call under `key`, keeping the running total in step.
+    pub(crate) fn count(&mut self, key: impl Into<String>) {
+        *self.calls.entry(key.into()).or_default() += 1;
+        self.total += 1;
+        debug_assert_eq!(self.total, self.calls.values().sum::<usize>());
+    }
+
+    /// The sum of every counted call, without walking the table.
+    pub fn total(&self) -> usize {
+        self.total
+    }
+}
+
+impl Deref for CountedCalls {
+    type Target = BTreeMap<String, usize>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.calls
+    }
+}
+
 /// A copy of a host's counted-call record, and of the classes it holds as erroneous
 /// ([`StdHost::unknown_calls_mark`]).
 #[derive(Clone, Debug)]
 pub struct UnknownCallsMark {
-    counted: BTreeMap<String, usize>,
+    counted: CountedCalls,
     last_counted: Option<(MethodRef, usize)>,
     erroneous: std::collections::BTreeSet<String>,
 }
@@ -4702,7 +4735,7 @@ pub struct StdHost {
     /// skips logging non-event calls in [`Self::record`] that would only be truncated.
     suppress_call_log_depth: usize,
     /// Bounded diagnostics for calls outside the modeled host surface.
-    unknown_host_calls: BTreeMap<String, usize>,
+    unknown_host_calls: CountedCalls,
     /// Runtime outcomes whose Java answer is inherently per-process or order-dependent.
     nondeterministic: BTreeSet<String>,
     /// The threads the jar made and started (`parked_threads.rs`).
@@ -5074,7 +5107,7 @@ impl StdHost {
             freed_objects: heap::FreedObjects::default(),
             collections_paused: false,
             suppress_call_log_depth: 0,
-            unknown_host_calls: BTreeMap::new(),
+            unknown_host_calls: CountedCalls::default(),
             nondeterministic: BTreeSet::new(),
             threads: parked_threads::ThreadTable::default(),
             strict_unknown_host_calls: false,
@@ -5196,7 +5229,7 @@ impl StdHost {
     }
 
     pub fn unknown_host_call_count(&self) -> usize {
-        self.unknown_host_calls.values().sum()
+        self.unknown_host_calls.total()
     }
 
     /// The counted-call record as it stands, for an embedder that runs a call once to learn
@@ -5217,6 +5250,10 @@ impl StdHost {
     /// Put the counted-call record back to `mark` ([`Self::unknown_calls_mark`]).
     pub fn rewind_unknown_calls(&mut self, mark: UnknownCallsMark) {
         self.unknown_host_calls = mark.counted;
+        debug_assert_eq!(
+            self.unknown_host_calls.total(),
+            self.unknown_host_calls.values().sum::<usize>()
+        );
         self.last_unknown_reference_call = mark.last_counted;
     }
 
@@ -5266,10 +5303,7 @@ impl StdHost {
     /// screen Sunrise cannot draw, a tooltip line it refuses, a game hook re-entered during a
     /// dispatch): the tag says which, the prefix only that a bridge counted it.
     pub fn note_unknown_game_hook(&mut self, method: &str) {
-        *self
-            .unknown_host_calls
-            .entry(format!("bridge: {method}"))
-            .or_default() += 1;
+        self.unknown_host_calls.count(format!("bridge: {method}"));
     }
 
     pub(crate) fn mark_nondeterministic(&mut self, marker: &str) {
@@ -5469,7 +5503,7 @@ impl StdHost {
         // (it was 64 keys) silently dropped every later new method from
         // `unknown_host_call_count()` and the per-phase deltas taken from it.
         let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
-        *self.unknown_host_calls.entry(key).or_default() += 1;
+        self.unknown_host_calls.count(key);
         if result_descriptor(&r.descriptor).starts_with(['L', '[']) {
             self.has_unknown_values = true;
             self.last_unknown_reference_call = Some((r.clone(), self.unknown_host_call_count()));
@@ -8427,10 +8461,7 @@ impl StdHost {
             return;
         }
         if !properties.contains_key(LORE_SETTING) {
-            *self
-                .unknown_host_calls
-                .entry(LORE_UNENCODED.to_owned())
-                .or_default() += 1;
+            self.unknown_host_calls.count(LORE_UNENCODED);
         }
     }
 
@@ -9320,10 +9351,8 @@ impl Host for StdHost {
     }
 
     fn block_placement_unknown(&mut self) {
-        *self
-            .unknown_host_calls
-            .entry("Block#getStateForPlacement (placement hook)".into())
-            .or_default() += 1;
+        self.unknown_host_calls
+            .count("Block#getStateForPlacement (placement hook)");
     }
 
     fn voxel_shape_or_array(
@@ -9382,18 +9411,14 @@ impl Host for StdHost {
         };
         let Some(field) = property.strip_prefix("property/BlockStateProperties.") else {
             self.unknown_block_state_definitions.insert(block.clone());
-            *self
-                .unknown_host_calls
-                .entry("BlockStateProperties custom Property".into())
-                .or_default() += 1;
+            self.unknown_host_calls
+                .count("BlockStateProperties custom Property");
             return Ok(());
         };
         let Some(info) = Self::captured_property(field) else {
             self.unknown_block_state_definitions.insert(block.clone());
-            *self
-                .unknown_host_calls
-                .entry(format!("unknown BlockStateProperties.{field}"))
-                .or_default() += 1;
+            self.unknown_host_calls
+                .count(format!("unknown BlockStateProperties.{field}"));
             return Ok(());
         };
         let name = crate::vanilla_block_state_properties::TABLE
@@ -9415,12 +9440,9 @@ impl Host for StdHost {
                 // this host cannot spell. The duplicate is counted instead, and the block's state
                 // set is left undeclared rather than declared with one copy.
                 self.unknown_block_state_definitions.insert(block.clone());
-                *self
-                    .unknown_host_calls
-                    .entry(format!(
-                        "net/minecraft/world/level/block/state/StateDefinition$Builder#validateProperty duplicate {name}"
-                    ))
-                    .or_default() += 1;
+                self.unknown_host_calls.count(format!(
+                    "net/minecraft/world/level/block/state/StateDefinition$Builder#validateProperty duplicate {name}"
+                ));
                 return Ok(());
             }
             self.block_state_properties
@@ -9436,13 +9458,10 @@ impl Host for StdHost {
             self.unknown_block_state_definitions
                 .insert(block.to_owned());
         }
-        *self
-            .unknown_host_calls
-            .entry(format!(
-                "{}#{}{}",
-                method.owner, method.name, method.descriptor
-            ))
-            .or_default() += 1;
+        self.unknown_host_calls.count(format!(
+            "{}#{}{}",
+            method.owner, method.name, method.descriptor
+        ));
     }
 
     fn finish_block_state_definition(&mut self, block: &Value, builder: &Value) {
@@ -9530,7 +9549,7 @@ impl Host for StdHost {
         &mut self,
     ) -> Option<(
         &mut neoforge_attachments::AttachmentState,
-        &mut BTreeMap<String, usize>,
+        &mut CountedCalls,
     )> {
         Some((&mut self.neoforge_attachments, &mut self.unknown_host_calls))
     }
@@ -9538,14 +9557,10 @@ impl Host for StdHost {
         let firing = self.game_event.as_deref()?;
         events::is_clone_original(firing, text).then_some(firing.context.original.as_ref()?.uuid)
     }
-    fn neoforge_bus(
-        &mut self,
-    ) -> Option<(&mut neoforge_bus::BusState, &mut BTreeMap<String, usize>)> {
+    fn neoforge_bus(&mut self) -> Option<(&mut neoforge_bus::BusState, &mut CountedCalls)> {
         Some((&mut self.neoforge_bus, &mut self.unknown_host_calls))
     }
-    fn neoforge_imc(
-        &mut self,
-    ) -> Option<(&mut neoforge_imc::ImcHandle, &mut BTreeMap<String, usize>)> {
+    fn neoforge_imc(&mut self) -> Option<(&mut neoforge_imc::ImcHandle, &mut CountedCalls)> {
         Some((&mut self.imc, &mut self.unknown_host_calls))
     }
     fn write_console(&mut self, text: &str) {
@@ -52412,6 +52427,48 @@ mandatory = true
         host.set_strict_unknown_host_calls(false);
         assert_eq!(host.invoke(&unknown, &[]).unwrap(), Value::Int(0));
         assert_eq!(host.unknown_host_call_count(), 2);
+    }
+
+    #[test]
+    fn counted_host_call_total_tracks_the_map_after_counting_rewinding_and_clearing() {
+        fn assert_consistent(host: &StdHost, expected: usize) {
+            let sum: usize = host.unknown_host_calls.values().sum();
+            assert_eq!(host.unknown_host_calls.total(), sum);
+            assert_eq!(host.unknown_host_call_count(), sum);
+            assert_eq!(sum, expected);
+        }
+
+        let mut host = StdHost::new();
+        let first = MethodRef {
+            owner: "demo/Unknown".into(),
+            name: "first".into(),
+            descriptor: "()I".into(),
+        };
+        let second = MethodRef {
+            owner: "demo/Unknown".into(),
+            name: "second".into(),
+            descriptor: "()V".into(),
+        };
+        for _ in 0..3 {
+            host.unknown_host_call(&first).unwrap();
+        }
+        host.unknown_host_call(&second).unwrap();
+        assert_consistent(&host, 4);
+
+        let mark = host.unknown_calls_mark();
+        host.unknown_host_call(&first).unwrap();
+        host.unknown_host_call(&second).unwrap();
+        assert_consistent(&host, 6);
+        host.rewind_unknown_calls(mark);
+        assert_consistent(&host, 4);
+
+        host.unknown_host_call(&second).unwrap();
+        assert_consistent(&host, 5);
+
+        let empty = StdHost::new().unknown_calls_mark();
+        host.rewind_unknown_calls(empty);
+        assert_consistent(&host, 0);
+        assert!(host.unknown_host_calls().is_empty());
     }
 
     #[test]

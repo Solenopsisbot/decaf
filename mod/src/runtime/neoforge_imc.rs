@@ -60,8 +60,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::runtime::events::ListenerCallback;
 use crate::runtime::host_events::key_of;
 use crate::runtime::{
-    ExecutionBudget, Host, HostKind, MethodRef, NativeError, NativeJar, Runtime, StdHost, Value,
-    expect_ref,
+    CountedCalls, ExecutionBudget, Host, HostKind, MethodRef, NativeError, NativeJar, Runtime,
+    StdHost, Value, expect_ref,
 };
 
 const COMMS: &str = "net/neoforged/fml/InterModComms";
@@ -188,8 +188,8 @@ pub(crate) fn active_id(_handle: &ImcHandle) -> Option<String> {
     ACTIVE_CONTAINER.with(|active| active.borrow().clone())
 }
 
-fn count(unknown: &mut BTreeMap<String, usize>, call: &str, why: &str) {
-    *unknown.entry(format!("{call} ({why})")).or_default() += 1;
+fn count(unknown: &mut CountedCalls, call: &str, why: &str) {
+    unknown.count(format!("{call} ({why})"));
 }
 
 /// The counted cross-jar supplier has no knowable Java reference result.

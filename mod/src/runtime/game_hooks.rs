@@ -1297,7 +1297,7 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         &mut self,
     ) -> Option<(
         &mut neoforge_attachments::AttachmentState,
-        &mut BTreeMap<String, usize>,
+        &mut CountedCalls,
     )> {
         self.inner.neoforge_attachments()
     }
@@ -1317,15 +1317,11 @@ impl<H: Host> Host for GameHookHost<'_, H> {
             .immutable_collection_from(owner, name, kind, values)
     }
 
-    fn neoforge_bus(
-        &mut self,
-    ) -> Option<(&mut neoforge_bus::BusState, &mut BTreeMap<String, usize>)> {
+    fn neoforge_bus(&mut self) -> Option<(&mut neoforge_bus::BusState, &mut CountedCalls)> {
         self.inner.neoforge_bus()
     }
 
-    fn neoforge_imc(
-        &mut self,
-    ) -> Option<(&mut neoforge_imc::ImcHandle, &mut BTreeMap<String, usize>)> {
+    fn neoforge_imc(&mut self) -> Option<(&mut neoforge_imc::ImcHandle, &mut CountedCalls)> {
         self.inner.neoforge_imc()
     }
 

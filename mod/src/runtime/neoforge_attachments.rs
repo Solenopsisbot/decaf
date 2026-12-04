@@ -494,10 +494,7 @@ impl StdHost {
     }
 
     fn count_sync_not_sent(&mut self) {
-        *self
-            .unknown_host_calls
-            .entry(SYNC_NOT_SENT.to_owned())
-            .or_default() += 1;
+        self.unknown_host_calls.count(SYNC_NOT_SENT);
         self.neoforge_attachments.stats.sync_not_sent += 1;
         self.neoforge_attachments.sync_in_batch += 1;
     }
@@ -573,19 +570,17 @@ impl<H: Host> Runtime<'_, H> {
     pub(crate) fn attachment_unknown_total(&mut self) -> usize {
         self.host
             .neoforge_attachments()
-            .map_or(0, |(_, unknown)| unknown.values().sum())
+            .map_or(0, |(_, unknown)| unknown.total())
     }
 
     /// Counts a holder call refused by name and answers what an unmodelled call answers.
     fn attachment_refusal(&mut self, r: &MethodRef, subject: &str, why: &str) -> Value {
         if let Some((state, unknown)) = self.host.neoforge_attachments() {
             state.stats.refusals += 1;
-            *unknown
-                .entry(format!(
-                    "{}#{}{} (attachment {subject}: {why})",
-                    r.owner, r.name, r.descriptor
-                ))
-                .or_default() += 1;
+            unknown.count(format!(
+                "{}#{}{} (attachment {subject}: {why})",
+                r.owner, r.name, r.descriptor
+            ));
         }
         Value::default_for(&r.descriptor)
     }
@@ -595,7 +590,7 @@ impl<H: Host> Runtime<'_, H> {
             return;
         }
         if let Some((state, unknown)) = self.host.neoforge_attachments() {
-            *unknown.entry(SYNC_NOT_SENT.to_owned()).or_default() += 1;
+            unknown.count(SYNC_NOT_SENT);
             state.stats.sync_not_sent += 1;
             state.sync_in_batch += 1;
         }
@@ -1734,9 +1729,7 @@ impl<H: Host> Runtime<'_, H> {
     fn attachment_refusal_note(&mut self, id: &str, why: &str) {
         if let Some((state, unknown)) = self.host.neoforge_attachments() {
             state.stats.refusals += 1;
-            *unknown
-                .entry(format!("neoforge attachment {id}: {why}"))
-                .or_default() += 1;
+            unknown.count(format!("neoforge attachment {id}: {why}"));
         }
     }
 }
