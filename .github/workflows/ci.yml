@@ -126,6 +126,75 @@ jobs:
       - name: Unit tests (mod)
         run: cargo +stable test --manifest-path mod/Cargo.toml --lib
 
+  # The mod with Decaf-on-HotSpot compiled in (`--cfg decaf_hotspot`, docs/hotspot/mod-integration.md).
+  # The HotSpot sources are generated into mod/src/hotspot/ and never committed, so nothing else
+  # builds this path: this job keeps it from rotting while crates/decaf-hotspot moves. It needs no
+  # JVM (the engine's JVM tests are #[ignore]d and run in the smoke-test harness).
+  mod-hotspot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Deliberate while HotSpot is a development build: a red run reports a break in the cfg path
+    # and never blocks a PR. Make it blocking when the mod ships HotSpot.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mod
+          key: hotspot
+      - name: Fetch the pinned Sunrise SDK
+        # The same step as the `mod` job's.
+        # `mod/Cargo.toml` names the mod API by `.sunrise/sdk/` (the only form Sunrise accepts), so the
+        # SDK of the build pinned in `mod/sunrise-mod.toml` is fetched before cargo runs. The tool comes
+        # from that build's release and is checked against Sunrise's signed SHA256SUMS, as Sunrise's
+        # install docs do (docs/modding/src/start/install-tool.md; the key is in
+        # crates/sunrise-release-sign/release-keys.txt). `check --uses` then fetches and verifies the SDK.
+        run: |
+          set -eu
+          PIN=$(sed -n 's/^sunrise = "\([0-9a-f]\{40\}\)"$/\1/p' mod/sunrise-mod.toml)
+          [ -n "$PIN" ] || { echo "no [native] sunrise pin in mod/sunrise-mod.toml" >&2; exit 1; }
+          BASE=https://github.com/sunrise-org/sunrise/releases/download/sdk-$PIN
+          KEY=r53xb3cuafGxZSicLz06KC+xXp9NJdPH8snNmXo5pAc=
+          TOOL=tool-x86_64-unknown-linux-gnu.tar.xz
+          WORK=$RUNNER_TEMP/sunrise-tool
+          mkdir -p "$WORK" && cd "$WORK"
+          curl -fsSLO "$BASE/$TOOL"
+          curl -fsSLO "$BASE/SHA256SUMS"
+          curl -fsSLO "$BASE/SHA256SUMS.sig"
+          printf 'horizon release %s\n' "sdk-$PIN" | cat - SHA256SUMS > message
+          { printf '\060\052\060\005\006\003\053\145\160\003\041\000'; printf '%s' "$KEY" | openssl base64 -d -A; } > key.der
+          signed=
+          while read -r line || [ -n "$line" ]; do
+            printf '%s' "$line" | openssl base64 -d -A > signature
+            openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey key.der -in message -sigfile signature > /dev/null 2>&1 && signed=1
+          done < SHA256SUMS.sig
+          [ -n "$signed" ] || { echo "SHA256SUMS is not signed by Sunrise" >&2; exit 1; }
+          grep " $TOOL\$" SHA256SUMS | sha256sum -c -
+          tar -xJf "$TOOL"
+          install -Dm755 cargo-sunrise-mod "$HOME/.local/bin/cargo-sunrise-mod"
+          cd "$GITHUB_WORKSPACE/mod"
+          "$HOME/.local/bin/cargo-sunrise-mod" sunrise-mod check --uses > /dev/null
+          test -f .sunrise/sdk/api/crates/sunrise-mod-api/Cargo.toml
+      - name: Generate the HotSpot sources
+        run: |
+          python3 tools/vendor_hotspot.py --self-test
+          python3 tools/vendor_hotspot.py
+          python3 tools/vendor_hotspot.py --check
+      - name: Clippy (mod, HotSpot compiled in)
+        env:
+          RUSTFLAGS: --cfg decaf_hotspot
+        run: cargo +stable clippy --manifest-path mod/Cargo.toml --all-targets -- -D warnings
+      - name: Engine tests (mod, HotSpot compiled in)
+        env:
+          RUSTFLAGS: --cfg decaf_hotspot
+        run: cargo +stable test --manifest-path mod/Cargo.toml --lib engine
+
   # `mod-horizon/` is the same mod built on the official Horizon's `horizon-mod-api` (the `mod/` job
   # above builds the Sunrise one). Gabbotampo's side owns this build and keeps it green (#310): a
   # runtime change that breaks it is fixed in a follow-up there, so this job never holds a runtime PR.

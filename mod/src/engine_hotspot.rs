@@ -7,14 +7,21 @@
 //!
 //! This is H10's skeleton (docs/hotspot/mod-integration.md). What it does:
 //!
-//! * **Selection.** It takes the pack only when `DECAF_ENGINE` allows it, a Java 25 runtime is
-//!   configured, generated shims and their facts are configured, the pack is one Fabric jar, and the
-//!   JVM starts. Otherwise it declines and the interpreter runs the pack, as in the default build.
-//! * **Thread.** The JVM lives on one owner thread this module starts (`decaf-jvm`, 32 MiB of
-//!   native stack like the CLI's): creation, the attachment, the bridge session, every Java call
-//!   and the shutdown happen there. Game threads send it jobs and wait for the answer.
-//! * **Start.** `crate::hotspot::embed::start_fabric` runs the jar's `main` and `server`
-//!   entrypoints. The verdict is the interpreter's rule over the same counts.
+//! * **Selection.** `DECAF_ENGINE` is `auto` (the default: HotSpot when it can take the pack, else
+//!   the interpreter), `hotspot` (HotSpot or nothing: a pack it cannot take is refused, never
+//!   quietly interpreted) or `interpreter`. HotSpot takes a pack when a Java 25 runtime and
+//!   generated shims with their facts are configured, the pack is one Fabric jar, Decaf's
+//!   resolver accepts it, and the JVM starts.
+//! * **Thread.** Everything runs on one owner thread this module starts (`decaf-jvm`, 32 MiB of
+//!   native stack like the CLI's): the resolver and the interpreter-side bootstrap
+//!   (`embed::prepare_fabric`) *before* the JVM exists, then creation, the attachment, the bridge
+//!   session, every Java call and the shutdown. The game thread waits for it with a deadline.
+//! * **Start.** `embed::start_prepared` runs the jar's `main` and `server` entrypoints. The verdict
+//!   is the interpreter's rule over the same counts. A start that outlives [`START_BUDGET`] is
+//!   refused and the game goes on; a panic on the owner thread refuses the jar and the JVM is
+//!   still destroyed at shutdown.
+//! * **Signals.** The JVM starts with `-Xrs`, so Ctrl-C, `SIGTERM` and `SIGHUP` stay Sunrise's
+//!   (mod-integration.md, "Signals").
 //! * **Shutdown.** [`shutdown`] runs `Vm::destroy` on the owner thread with HotSpot's five-second
 //!   deadline. A `ShutdownTimeout` is logged and the game goes on; nothing kills the process.
 //!
@@ -22,14 +29,16 @@
 //! game-class Mixin hook, a block or item part, a component codec or an attachment type would run
 //! the jar's Java on Decaf's interpreter against objects that live in the JVM, which is a silent
 //! wrong answer waiting to happen. So none of them is bound: each one the start recorded is counted
-//! in the jar's host (`bridge: hotspot: ...`), the content code skips the jar for parts, component
-//! types and attachment types ([`runs_on_interpreter`]), and the verdict can never read clean.
+//! in the jar's host (`bridge: hotspot: ...`), and the content code skips the jar for parts,
+//! component types and attachment types ([`runs_on_interpreter`]). A jar that recorded none of
+//! them and made no counted call reads `ran-clean`, honestly: nothing of it was left unbound.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::hotspot::embed::{self, FabricLaunch, FabricStart};
 use crate::hotspot::vm::{Vm, VmConfig, VmError};
@@ -38,20 +47,66 @@ use crate::engine::{Declined, Engine, JarFile};
 use crate::runtime::{self, NativeJar, StdHost};
 use crate::{JarRow, LOG, LoadedJar, State, game_hooks};
 
-/// Selects the engine: `interpreter` never uses HotSpot; `hotspot` or unset (`auto`) uses it when
-/// everything below is present.
+/// Selects the engine: `interpreter` never uses HotSpot; `auto` (or unset) uses it when it can;
+/// `hotspot` requires it.
 const ENGINE: &str = "DECAF_ENGINE";
 /// The class path the JVM starts with: Decaf's runtime classes (`decaf.rt`), the generated shim
 /// jar and the game's libraries, `:`-separated (docs/hotspot/fabric.md, "Reproduction").
 const CLASS_PATH: &str = "DECAF_HOTSPOT_CP";
 /// The facts file those shims were generated from (route ids are positions in it).
 const FACTS: &str = "DECAF_HOTSPOT_FACTS";
+/// The JVM's flag profile and extra options, as the CLI reads them (`VmConfig::from_env`).
+const PROFILE: &str = "DECAF_JVM_PROFILE";
+const OPTIONS: &str = "DECAF_JVM_OPTS";
 /// The owner thread's native stack: HotSpot, JNI and the interpreter's callbacks (bootstrap
 /// Mixins, config plugins) share it, as on the CLI's `decaf-jvm` worker.
 const OWNER_STACK: usize = 32 * 1024 * 1024;
+/// How long the game waits for a pack's start: the interpreter's per-jar bound for the jar's own
+/// code ([`crate::JAR_BUDGET`]), plus room for the resolver, JVM creation and class loading on a
+/// cold archive. Past it the jar is refused (see [`Owner::wedged`]).
+const START_BUDGET: Duration = crate::JAR_BUDGET.saturating_add(Duration::from_secs(30));
+/// How long [`shutdown`] waits for the owner thread: `Vm::destroy`'s own five seconds, plus room.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 
 /// The HotSpot engine. Stateless: the JVM it starts is process-wide ([`OWNER`]).
 pub(crate) struct HotSpot;
+
+/// What `DECAF_ENGINE` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Never HotSpot.
+    Interpreter,
+    /// HotSpot when it can take the pack, else the interpreter.
+    Auto,
+    /// HotSpot or nothing: a pack HotSpot cannot take is refused.
+    Required,
+}
+
+/// The process environment, or a test's.
+type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+/// `key`'s value as text, `None` when unset.
+fn text(env: Env<'_>, key: &str) -> Result<Option<String>, String> {
+    env(key)
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| format!("{key} is not Unicode"))
+        })
+        .transpose()
+}
+
+/// What `DECAF_ENGINE` selects. An unknown value is an error: the engine declines with it.
+fn mode_in(env: Env<'_>) -> Result<Mode, String> {
+    match text(env, ENGINE)?.as_deref() {
+        Some("interpreter") => Ok(Mode::Interpreter),
+        None | Some("auto" | "") => Ok(Mode::Auto),
+        Some("hotspot") => Ok(Mode::Required),
+        Some(other) => Err(format!(
+            "{ENGINE}={other:?} is neither interpreter, hotspot nor auto"
+        )),
+    }
+}
 
 /// What the engine needs before it may take a pack.
 struct Config {
@@ -60,35 +115,12 @@ struct Config {
 }
 
 impl Config {
-    /// Everything [`HotSpot`] reads from the environment, or why it declines. No JVM is touched.
-    fn discover() -> Result<Self, String> {
-        Self::discover_in(&|key| std::env::var_os(key))
-    }
-
-    /// [`Config::discover`] over an injected environment, so the decline paths are testable.
-    /// `VmConfig::from_env` still reads the JVM profile and options (`DECAF_JVM_PROFILE`,
-    /// `DECAF_JVM_OPTS`) from the process; the runtime is the one this lookup found.
-    fn discover_in(env: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, String> {
-        let text = |key: &str| {
-            env(key)
-                .map(|value| {
-                    value
-                        .into_string()
-                        .map_err(|_| format!("{key} is not Unicode"))
-                })
-                .transpose()
-        };
-        match text(ENGINE)?.as_deref() {
-            Some("interpreter") => return Err(format!("{ENGINE}=interpreter")),
-            None | Some("hotspot" | "auto" | "") => {}
-            Some(other) => {
-                return Err(format!(
-                    "{ENGINE}={other:?} is neither interpreter, hotspot nor auto"
-                ));
-            }
-        }
+    /// Everything [`HotSpot`] reads, from `env` alone, or why it declines. No JVM is touched, and
+    /// nothing else of the process is read: the runtime is the one found here (never `java` on
+    /// `PATH`), and the JVM profile and options are `env`'s too.
+    fn discover_in(env: Env<'_>) -> Result<Self, String> {
         // Provisioning (fetching and linking a pinned Temurin, vm.md) is not in the skeleton: the
-        // runtime must be configured, and `java` on PATH is never asked.
+        // runtime must be configured.
         let home = ["DECAF_JAVA_HOME", "JAVA_HOME"]
             .into_iter()
             .find_map(|key| env(key).filter(|home| !home.is_empty()))
@@ -97,7 +129,7 @@ impl Config {
         if !home.join("release").is_file() {
             return Err(format!("{} is not a Java runtime image", home.display()));
         }
-        let class_path = text(CLASS_PATH)?
+        let class_path = text(env, CLASS_PATH)?
             .ok_or_else(|| format!("no generated shims configured ({CLASS_PATH})"))?;
         let facts = env(FACTS)
             .map(PathBuf::from)
@@ -105,8 +137,15 @@ impl Config {
         if !facts.is_file() {
             return Err(format!("{FACTS}={} is not a file", facts.display()));
         }
-        let mut vm = VmConfig::from_env(&class_path).map_err(|e| e.to_string())?;
-        vm.java_home = home;
+        let profile = text(env, PROFILE)?.unwrap_or_default();
+        let options = text(env, OPTIONS)?.unwrap_or_default();
+        let mut vm = VmConfig::with_settings(home, &class_path, &profile, &options)
+            .map_err(|e| e.to_string())?;
+        // HotSpot in someone else's process: leave SIGINT, SIGTERM and SIGHUP (and SIGQUIT's
+        // thread dumps) to the game, so a Ctrl-C or a service stop reaches Sunrise's own
+        // shutdown instead of running Java shutdown hooks and `exit()` behind the world save.
+        // Last, so no option before it turns it off again.
+        vm.options.push("-Xrs".into());
         Ok(Self { vm, facts })
     }
 }
@@ -120,57 +159,159 @@ impl Engine for HotSpot {
         &mut self,
         state: &mut State,
         files: Vec<JarFile>,
-        _owned: &[String],
+        owned: &[String],
         game_version: Option<&str>,
     ) -> Result<(), Declined> {
-        let decline = |files, reason: String| Err(Declined { files, reason });
-        let config = match Config::discover() {
-            Ok(config) => config,
-            Err(reason) => return decline(files, reason),
-        };
-        if let Err(reason) = supported_pack(&files) {
-            return decline(files, reason);
+        let env = |key: &str| std::env::var_os(key);
+        start_within(state, files, owned, game_version, &env, START_BUDGET)
+    }
+}
+
+/// [`HotSpot::start_pack`] over an injected environment and budget, for the tests.
+fn start_within(
+    state: &mut State,
+    files: Vec<JarFile>,
+    owned: &[String],
+    game_version: Option<&str>,
+    env: Env<'_>,
+    budget: Duration,
+) -> Result<(), Declined> {
+    let deadline = Instant::now() + budget;
+    let mode = match mode_in(env) {
+        Ok(Mode::Interpreter) => {
+            return Err(Declined {
+                files,
+                reason: format!("{ENGINE}=interpreter"),
+            });
         }
-        let owner = match Owner::start(config.vm) {
-            Ok(owner) => owner,
-            Err(reason) => return decline(files, format!("HotSpot did not start: {reason}")),
-        };
-        log::info!(
-            "{LOG}: the pack runs on HotSpot ({})",
-            config.facts.display()
-        );
-        // From here the pack is HotSpot's, whatever happens: no Java has run yet, but the JVM
-        // has, and a failed start is a refused jar, never a replay on the interpreter.
-        let (file, bytes) = files.into_iter().next().expect("supported_pack: one jar");
-        let start = owner.start_fabric(&file, &bytes, &config.facts, game_version);
-        *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(owner);
+        Ok(mode) => mode,
+        Err(reason) => return Err(Declined { files, reason }),
+    };
+    // Before any Java of the pack runs on HotSpot, a pack the engine cannot take goes to the
+    // interpreter under `auto`, and is refused under `hotspot`.
+    let give_up = |state: &mut State, files: Vec<JarFile>, reason: String| match mode {
+        Mode::Required => {
+            refuse_pack(state, files, &reason);
+            Ok(())
+        }
+        _ => Err(Declined { files, reason }),
+    };
+    let config = match Config::discover_in(env) {
+        Ok(config) => config,
+        Err(reason) => return give_up(state, files, reason),
+    };
+    if let Err(reason) = supported_pack(&files) {
+        return give_up(state, files, reason);
+    }
+    let (file, bytes) = &files[0];
+    let id = NativeJar::from_bytes(bytes)
+        .map(|jar| crate::jar_id(&jar, file))
+        .unwrap_or_else(|_| file.trim_end_matches(".jar").to_owned());
+    let launched = Owner::launch(config.vm, file, bytes, &config.facts, game_version);
+    let (mut owner, ready, started) = match launched {
+        Ok(launched) => launched,
+        Err(reason) => return give_up(state, files, format!("HotSpot did not start: {reason}")),
+    };
+    match ready.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(())) => {}
+        // The resolver refused the pack, or the JVM did not start: no Java of the pack has run on
+        // HotSpot, and the interpreter-side bootstrap wrote only into the host it dropped.
+        Ok(Err(reason)) => {
+            owner.ended();
+            return give_up(state, files, reason);
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            owner.ended();
+            return give_up(state, files, "the JVM owner thread ended".into());
+        }
+        // Still in the resolver's bootstrap, or in JVM creation: the jar's code may be running,
+        // so the pack is HotSpot's and refused.
+        Err(RecvTimeoutError::Timeout) => {
+            owner.wedged = true;
+            *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(owner);
+            not_interpreted().insert(file.clone());
+            refuse(
+                state,
+                file,
+                id,
+                format!(
+                    "HotSpot: {}",
+                    over_budget(budget, "before the JVM was ready")
+                ),
+            );
+            return Ok(());
+        }
+    }
+    log::info!(
+        "{LOG}: the pack runs on HotSpot ({})",
+        config.facts.display()
+    );
+    // From here the pack is HotSpot's, whatever happens: a failed start is a refused jar, never a
+    // replay on the interpreter.
+    not_interpreted().insert(file.clone());
+    let start = match started.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(start) => start,
+        Err(RecvTimeoutError::Disconnected) => {
+            Err("the JVM owner thread ended during the start".into())
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            owner.wedged = true;
+            Err(over_budget(budget, "in the entrypoints"))
+        }
+    };
+    *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(owner);
+    match start {
+        Ok(start) => match loaded(file.clone(), id, start, owned) {
+            Ok(jar) => {
+                log::info!("{LOG}: {} (on HotSpot)", jar.row);
+                state.jars.push(jar);
+            }
+            Err(row) => {
+                log::info!("{LOG}: {row} (on HotSpot)");
+                state.refused.push(row);
+            }
+        },
+        Err(reason) => refuse(state, file, id, format!("HotSpot: {reason}")),
+    }
+    Ok(())
+}
+
+/// The refusal reason for a start that outlived its budget.
+fn over_budget(budget: Duration, where_: &str) -> String {
+    format!(
+        "the start exceeded its {} s budget {where_}; the jar's code may still be \
+         running on the JVM's owner thread",
+        budget.as_secs()
+    )
+}
+
+/// One refused row for `file`.
+fn refuse(state: &mut State, file: &str, id: String, reason: String) {
+    let row = JarRow::refused(file, id, reason);
+    log::warn!("{LOG}: {row}");
+    state.refused.push(row);
+}
+
+/// `DECAF_ENGINE=hotspot` and HotSpot cannot take the pack: every jar is refused with the reason,
+/// so the report says why nothing ran instead of the interpreter running it unasked.
+fn refuse_pack(state: &mut State, files: Vec<JarFile>, reason: &str) {
+    log::error!("{LOG}: {ENGINE}=hotspot, and the HotSpot engine cannot take the pack: {reason}");
+    for (file, bytes) in files {
         let id = NativeJar::from_bytes(&bytes)
             .map(|jar| crate::jar_id(&jar, &file))
             .unwrap_or_else(|_| file.trim_end_matches(".jar").to_owned());
-        not_interpreted().insert(file.clone());
-        match start {
-            Ok(start) => match loaded(file, id, start) {
-                Ok(jar) => {
-                    log::info!("{LOG}: {} (on HotSpot)", jar.row);
-                    state.jars.push(jar);
-                }
-                Err(row) => {
-                    log::info!("{LOG}: {row} (on HotSpot)");
-                    state.refused.push(row);
-                }
-            },
-            Err(reason) => {
-                let row = JarRow::refused(&file, id, format!("HotSpot: {reason}"));
-                log::info!("{LOG}: {row}");
-                state.refused.push(row);
-            }
-        }
-        Ok(())
+        refuse(
+            state,
+            &file,
+            id,
+            format!("{ENGINE}=hotspot, and HotSpot cannot run the pack: {reason}"),
+        );
     }
 }
 
 /// The packs the skeleton takes: exactly one Fabric jar with a server-side entrypoint. A bigger
 /// pack is the interpreter's until the start hands back one host per root (mod-integration.md).
+/// Decaf's resolver then checks the jar itself, before the JVM ([`Owner::launch`]).
 fn supported_pack(files: &[JarFile]) -> Result<(), String> {
     let [(file, bytes)] = files else {
         return Err(format!(
@@ -190,9 +331,15 @@ fn supported_pack(files: &[JarFile]) -> Result<(), String> {
 
 /// A finished start as the interpreter's `run_prepared` would have left it, minus everything that
 /// would run the jar's Java on the interpreter later (see the module docs): each such binding is
-/// counted instead, so the verdict says the jar leaned on something Decaf did not do.
+/// counted instead, so the verdict says the jar leaned on something Decaf did not do. The content
+/// it declares outside `owned` is reported as the interpreter's path reports it.
 #[allow(clippy::result_large_err)]
-fn loaded(file: String, id: String, start: FabricStart) -> Result<LoadedJar, JarRow> {
+fn loaded(
+    file: String,
+    id: String,
+    start: FabricStart,
+    owned: &[String],
+) -> Result<LoadedJar, JarRow> {
     let FabricStart {
         jar,
         mut host,
@@ -209,13 +356,14 @@ fn loaded(file: String, id: String, start: FabricStart) -> Result<LoadedJar, Jar
         row.reason = Some(failures.join("; "));
         return Err(row);
     }
-    withhold(&jar, &mut host);
+    let hooks = withhold(&jar, &mut host);
     row.unknown_host_calls = host.unknown_host_call_count();
     row.verdict = runtime::verdict::verdict(ran, failures.len(), row.unknown_host_calls);
     row.reason =
         (!failures.is_empty()).then(|| format!("entrypoint(s) failed: {}", failures.join("; ")));
+    row.game_hooks = hooks;
     row.start_counting(&host);
-    Ok(LoadedJar {
+    let mut loaded = LoadedJar {
         row,
         jar,
         host,
@@ -228,12 +376,15 @@ fn loaded(file: String, id: String, start: FabricStart) -> Result<LoadedJar, Jar
         failures,
         hooks: runtime::GameHookRegistrations::default(),
         hook_state: runtime::GameHookState::default(),
-    })
+    };
+    crate::content::note_unowned_content(&mut loaded, owned);
+    Ok(loaded)
 }
 
 /// Count every binding of the start the skeleton does not make, once each, under
-/// `bridge: hotspot: ...`.
-fn withhold(jar: &NativeJar, host: &mut StdHost) {
+/// `bridge: hotspot: ...`. Answers the jar's game-hook tally for its row: what registration
+/// found, with every hook a bound site would take counted as unbound, because here none is.
+fn withhold(jar: &NativeJar, host: &mut StdHost) -> game_hooks::Tally {
     let mut withheld: Vec<String> = Vec::new();
     for listener in host.game_listeners(jar, true).listeners {
         withheld.push(format!(
@@ -246,6 +397,7 @@ fn withhold(jar: &NativeJar, host: &mut StdHost) {
     for hook in hooks.hooks() {
         withheld.push(format!("game hook {hook} not bound"));
     }
+    tally.unbound += std::mem::take(&mut tally.bound);
     for entry in host.registrations() {
         match entry.registry.as_str() {
             "minecraft:block" => {
@@ -267,6 +419,7 @@ fn withhold(jar: &NativeJar, host: &mut StdHost) {
     for what in withheld {
         host.note_unknown_game_hook(&format!("hotspot: {what}"));
     }
+    tally
 }
 
 /// Files of jars HotSpot started this process. The JVM is process-wide, so this is too.
@@ -287,7 +440,8 @@ pub(crate) fn runs_on_interpreter(file: &str) -> bool {
 static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
 
 /// Stop the JVM if this process started one: drop the bridge sessions and detach on the owner
-/// thread, then `Vm::destroy` with HotSpot's deadline. Safe to call more than once.
+/// thread, then `Vm::destroy` with HotSpot's deadline. Never waits longer than [`SHUTDOWN_WAIT`],
+/// never kills the process, and is safe to call more than once.
 pub(crate) fn shutdown() {
     let owner = OWNER
         .lock()
@@ -297,22 +451,15 @@ pub(crate) fn shutdown() {
     match owner.shutdown() {
         Ok(()) => log::info!("{LOG}: HotSpot stopped"),
         // HotSpot is still shutting down on its worker (a live non-daemon thread or a stuck
-        // hook). The game goes on; the JVM's library stays loaded for the rest of the process.
+        // hook), or the owner thread is still running a start past its budget. The game goes
+        // on; the JVM stays in the process until it exits.
         Err(error) => log::warn!("{LOG}: HotSpot did not stop cleanly: {error}"),
     }
 }
 
-/// A job for the owner thread.
+/// A job for the owner thread once the start is done.
 enum Job {
-    Start {
-        jar: PathBuf,
-        facts: PathBuf,
-        game_version: Option<String>,
-        reply: Sender<Result<FabricStart, String>>,
-    },
-    Shutdown {
-        reply: Sender<Result<(), String>>,
-    },
+    Shutdown { reply: Sender<Result<(), String>> },
 }
 
 /// The owner thread's handle, and the private folder the pack's jars are copied to (the JVM's
@@ -321,73 +468,100 @@ struct Owner {
     jobs: Sender<Job>,
     thread: Option<std::thread::JoinHandle<()>>,
     folder: PathBuf,
+    /// The start outlived its budget and the owner thread may still be running the jar's code.
+    /// Java offers no safe way to stop a thread from outside, so the JVM is left running: no job
+    /// is sent, shutdown does not wait, and the folder stays (the class loader may still read
+    /// it). It costs the core that thread spins on until the process exits.
+    wedged: bool,
 }
 
-impl Owner {
-    /// Start the owner thread and the JVM on it. `Err` means no JVM is running (creation failed
-    /// before or inside JNI); in the second case this process cannot start another one.
-    fn start(config: VmConfig) -> Result<Self, String> {
-        let folder = private_folder()?;
-        let (jobs, inbox) = mpsc::channel();
-        let (ready_tx, ready) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("decaf-jvm".into())
-            .stack_size(OWNER_STACK)
-            .spawn(move || owner_main(config, ready_tx, inbox))
-            .map_err(|e| format!("owner thread: {e}"))?;
-        match ready.recv() {
-            Ok(Ok(())) => Ok(Self {
-                jobs,
-                thread: Some(thread),
-                folder,
-            }),
-            Ok(Err(error)) => {
-                let _ = thread.join();
-                let _ = std::fs::remove_dir_all(&folder);
-                Err(error)
-            }
-            Err(_) => {
-                let _ = std::fs::remove_dir_all(&folder);
-                Err("the JVM owner thread ended before it reported".into())
-            }
-        }
-    }
+/// What the owner thread reports: `ready` once, when the resolver accepted the pack and the JVM is
+/// up and attached (or why not); `started` once, with the start.
+type Ready = Receiver<Result<(), String>>;
+type Started = Receiver<Result<FabricStart, String>>;
 
-    fn start_fabric(
-        &self,
+impl Owner {
+    /// Copy the jar to a private folder and start the owner thread on it. The thread resolves and
+    /// prepares the pack first and creates the JVM only if that succeeds; the caller waits on
+    /// [`Ready`] and [`Started`] with its deadline.
+    fn launch(
+        config: VmConfig,
         file: &str,
         bytes: &[u8],
         facts: &Path,
         game_version: Option<&str>,
-    ) -> Result<FabricStart, String> {
+    ) -> Result<(Self, Ready, Started), String> {
+        let folder = private_folder()?;
         // A file name from `config/horizon_java/java-mods/` never names a path here.
-        let jar = self
-            .folder
-            .join(format!("0-{}", file.replace(['/', '\\'], "_")));
-        std::fs::write(&jar, bytes).map_err(|e| format!("{}: {e}", jar.display()))?;
-        let (reply, answer) = mpsc::channel();
-        self.jobs
-            .send(Job::Start {
-                jar,
-                facts: facts.to_owned(),
-                game_version: game_version.map(str::to_owned),
-                reply,
-            })
-            .map_err(|_| "the JVM owner thread is gone".to_owned())?;
-        answer
-            .recv()
-            .map_err(|_| "the JVM owner thread ended during the start".to_owned())?
+        let jar = folder.join(format!("0-{}", file.replace(['/', '\\'], "_")));
+        if let Err(e) = std::fs::write(&jar, bytes) {
+            let _ = std::fs::remove_dir_all(&folder);
+            return Err(format!("{}: {e}", jar.display()));
+        }
+        let launch = Launch {
+            jar,
+            facts: facts.to_owned(),
+            game_version: game_version.map(str::to_owned),
+        };
+        let (jobs, inbox) = mpsc::channel();
+        let (ready_tx, ready) = mpsc::channel();
+        let (started_tx, started) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("decaf-jvm".into())
+            .stack_size(OWNER_STACK)
+            .spawn(move || owner_main(config, launch, ready_tx, started_tx, inbox));
+        match thread {
+            Ok(thread) => Ok((
+                Self {
+                    jobs,
+                    thread: Some(thread),
+                    folder,
+                    wedged: false,
+                },
+                ready,
+                started,
+            )),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&folder);
+                Err(format!("owner thread: {e}"))
+            }
+        }
+    }
+
+    /// The owner thread reported that it ended before the JVM was up: join it and clean up.
+    fn ended(mut self) {
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.folder);
     }
 
     fn shutdown(mut self) -> Result<(), String> {
+        if self.wedged {
+            // Dropping the handle detaches the thread; the job channel closes with `self`.
+            drop(self.thread.take());
+            return Err(
+                "a start that exceeded its budget may still be running on the JVM's \
+                        owner thread; the JVM is left running until the process exits"
+                    .into(),
+            );
+        }
         let (reply, answer) = mpsc::channel();
-        let sent = self.jobs.send(Job::Shutdown { reply }).is_ok();
-        let result = if sent {
-            answer
-                .recv()
-                .unwrap_or_else(|_| Err("the JVM owner thread ended during shutdown".into()))
-        } else {
-            Err("the JVM owner thread is gone".into())
+        if self.jobs.send(Job::Shutdown { reply }).is_err() {
+            return Err("the JVM owner thread is gone".into());
+        }
+        let result = match answer.recv_timeout(SHUTDOWN_WAIT) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                drop(self.thread.take());
+                return Err(format!(
+                    "the JVM owner thread did not answer within {} s",
+                    SHUTDOWN_WAIT.as_secs()
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("the JVM owner thread ended during shutdown".into())
+            }
         };
         // A timed-out destroy returns too; the owner thread itself always ends.
         if let Some(thread) = self.thread.take() {
@@ -398,23 +572,58 @@ impl Owner {
     }
 }
 
-/// The owner thread: create the JVM, attach, then serve jobs until shutdown.
-fn owner_main(config: VmConfig, ready: Sender<Result<(), String>>, inbox: Receiver<Job>) {
+/// The pack the owner thread starts.
+struct Launch {
+    jar: PathBuf,
+    facts: PathBuf,
+    game_version: Option<String>,
+}
+
+/// The owner thread: prepare the pack with Decaf's resolver while no JVM exists, then create the
+/// JVM, attach, start the pack and serve jobs until shutdown.
+fn owner_main(
+    config: VmConfig,
+    launch: Launch,
+    ready: Sender<Result<(), String>>,
+    started: Sender<Result<FabricStart, String>>,
+    inbox: Receiver<Job>,
+) {
+    let jars = [launch.jar.display().to_string()];
+    let facts = launch.facts.display().to_string();
+    let fabric = FabricLaunch {
+        jars: &jars,
+        kind: "fabric",
+        facts: &facts,
+        game_version: launch.game_version.as_deref(),
+    };
+    // Before the JVM, on a thread HotSpot has not attached (`loader::fabric::prepare`): a pack the
+    // resolver refuses never starts one, and a panic here leaves no JVM behind.
+    let prepared = match crate::caught("the HotSpot resolver", || embed::prepare_fabric(&fabric)) {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(reason)) => {
+            let _ = ready.send(Err(reason));
+            return;
+        }
+        Err(panic) => {
+            let _ = ready.send(Err(format!("the resolver panicked: {panic}")));
+            return;
+        }
+    };
     let vm = match Vm::create(&config) {
         Ok(vm) => vm,
         Err(error) => {
-            let _ = ready.send(Err(error.to_string()));
+            let _ = ready.send(Err(format!("HotSpot did not start: {error}")));
             return;
         }
     };
     // Every bridge session and the attachment are dropped inside `serve`, on this thread.
-    match serve(&vm, &ready, &inbox) {
-        // Attaching or detaching failed. The first reaches `Owner::start`; after a detach failure
-        // the JVM is left running rather than destroyed with this thread still attached.
+    match serve(&vm, prepared, &facts, &ready, &started, &inbox) {
+        // Attaching or detaching failed. The first reaches the engine as a decline; after a
+        // detach failure the JVM is left running rather than destroyed with this thread attached.
         Err(error) => {
             let _ = ready.send(Err(error));
         }
-        // The engine went away without asking: the process is ending.
+        // The engine went away without asking: the process is ending, or the start was given up.
         Ok(None) => {}
         Ok(Some(reply)) => {
             // SAFETY: `serve` released every JNI reference this module made and detached this
@@ -430,11 +639,14 @@ fn owner_main(config: VmConfig, ready: Sender<Result<(), String>>, inbox: Receiv
     }
 }
 
-/// Serve jobs on the attached owner thread. `Ok(Some(reply))` is a shutdown request whose reply
-/// waits for `Vm::destroy`; `Ok(None)` means the job channel closed.
+/// Start the prepared pack on the attached owner thread, then serve jobs. `Ok(Some(reply))` is a
+/// shutdown request whose reply waits for `Vm::destroy`; `Ok(None)` means the job channel closed.
 fn serve(
     vm: &Vm,
+    prepared: embed::Prepared,
+    facts: &str,
     ready: &Sender<Result<(), String>>,
+    started: &Sender<Result<FabricStart, String>>,
     inbox: &Receiver<Job>,
 ) -> Result<Option<Sender<Result<(), String>>>, String> {
     let mut attachment = vm.attach().map_err(|e| e.to_string())?;
@@ -444,31 +656,20 @@ fn serve(
         // SAFETY: the environment and every reference derived from it stay on this thread and
         // inside this attachment's borrow.
         let mut env = unsafe { attachment.raw_env() };
-        loop {
-            match inbox.recv() {
-                Ok(Job::Start {
-                    jar,
-                    facts,
-                    game_version,
-                    reply,
-                }) => {
-                    let jars = [jar.display().to_string()];
-                    let facts = facts.display().to_string();
-                    let launch = FabricLaunch {
-                        jars: &jars,
-                        kind: "fabric",
-                        facts: &facts,
-                        game_version: game_version.as_deref(),
-                    };
-                    let started = embed::start_fabric(&mut env, &launch).map(|(start, session)| {
-                        sessions.push(session);
-                        start
-                    });
-                    let _ = reply.send(started);
-                }
-                Ok(Job::Shutdown { reply }) => break Some(reply),
-                Err(_) => break None,
-            }
+        // A panic in the start (Decaf's Rust, not the jar's Java) refuses the jar; this thread
+        // goes on serving, so shutdown still destroys the JVM.
+        let start = crate::caught("the HotSpot start", || {
+            embed::start_prepared(&mut env, prepared, facts)
+        })
+        .unwrap_or_else(|panic| Err(format!("the start panicked: {panic}")))
+        .map(|(start, session)| {
+            sessions.push(session);
+            start
+        });
+        let _ = started.send(start);
+        match inbox.recv() {
+            Ok(Job::Shutdown { reply }) => Some(reply),
+            Err(_) => None,
         }
     };
     // The installations release their global references while this thread is attached.
@@ -501,17 +702,22 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Write;
 
-    /// A jar holding only `fabric.mod.json` (and no classes): enough for the pack check.
-    fn fabric_jar(entrypoints: &str) -> Vec<u8> {
+    /// A jar holding only `fabric.mod.json` (and no classes), with `extra` JSON members after the
+    /// entrypoints: enough for the pack check and Decaf's resolver.
+    fn fabric_jar_with(entrypoints: &str, extra: &str) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
             .unwrap();
         write!(
             zip,
-            r#"{{"schemaVersion":1,"id":"probe","version":"1.0.0","entrypoints":{entrypoints}}}"#
+            r#"{{"schemaVersion":1,"id":"probe","version":"1.0.0","entrypoints":{entrypoints}{extra}}}"#
         )
         .unwrap();
         zip.finish().unwrap().into_inner()
+    }
+
+    fn fabric_jar(entrypoints: &str) -> Vec<u8> {
+        fabric_jar_with(entrypoints, "")
     }
 
     fn empty_jar() -> Vec<u8> {
@@ -519,6 +725,44 @@ mod tests {
         zip.start_file("a.txt", zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.finish().unwrap().into_inner()
+    }
+
+    /// A fake runtime image (a `release` file and nothing else: no JVM can start from it) and an
+    /// empty facts file, in a fresh folder the guard removes.
+    struct Scratch {
+        root: PathBuf,
+        home: String,
+        facts: String,
+    }
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("decaf-h10-{name}-{}", std::process::id()));
+            let home = root.join("jdk");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("release"), "JAVA_VERSION=\"25.0.5\"\n").unwrap();
+            let facts = root.join("facts.txt");
+            std::fs::write(&facts, "").unwrap();
+            Self {
+                home: home.to_str().unwrap().to_owned(),
+                facts: facts.to_str().unwrap().to_owned(),
+                root,
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<String, OsString> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), OsString::from(value)))
+            .collect()
     }
 
     #[test]
@@ -542,61 +786,168 @@ mod tests {
         );
     }
 
-    /// Every way the engine declines before any JVM exists, with the reason the log shows.
+    #[test]
+    fn decaf_engine_selects_auto_required_or_interpreter() {
+        let mode = |pairs: &[(&str, &str)]| {
+            let env = env_of(pairs);
+            mode_in(&|key| env.get(key).cloned())
+        };
+        assert_eq!(mode(&[]), Ok(Mode::Auto));
+        assert_eq!(mode(&[(ENGINE, "")]), Ok(Mode::Auto));
+        assert_eq!(mode(&[(ENGINE, "auto")]), Ok(Mode::Auto));
+        assert_eq!(mode(&[(ENGINE, "hotspot")]), Ok(Mode::Required));
+        assert_eq!(mode(&[(ENGINE, "interpreter")]), Ok(Mode::Interpreter));
+        assert!(
+            mode(&[(ENGINE, "jvm")])
+                .unwrap_err()
+                .contains("neither interpreter, hotspot nor auto")
+        );
+    }
+
+    /// Every way discovery fails before any JVM exists, with the reason the log shows. Reads only
+    /// the injected environment: the machine's `JAVA_HOME`, `PATH` and JVM options never matter.
     #[test]
     fn the_engine_declines_without_a_runtime_or_shims() {
-        let scratch = std::env::temp_dir().join(format!("decaf-h10-{}", std::process::id()));
-        let home = scratch.join("jdk");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("release"), "JAVA_VERSION=\"25.0.5\"\n").unwrap();
-        let facts = scratch.join("facts.txt");
-        std::fs::write(&facts, "").unwrap();
-        let declined = |pairs: &[(&str, &str)]| {
-            let env: BTreeMap<String, OsString> = pairs
-                .iter()
-                .map(|(key, value)| (key.to_string(), OsString::from(value)))
-                .collect();
-            match Config::discover_in(&|key| env.get(key).cloned()) {
-                Ok(_) => "taken".to_owned(),
-                Err(reason) => reason,
-            }
+        let scratch = Scratch::new("discover");
+        let discover = |pairs: &[(&str, &str)]| {
+            let env = env_of(pairs);
+            Config::discover_in(&|key| env.get(key).cloned())
         };
-        let home_text = home.to_str().unwrap();
-        let facts_text = facts.to_str().unwrap();
-        assert_eq!(
-            declined(&[(ENGINE, "interpreter")]),
-            "DECAF_ENGINE=interpreter"
-        );
-        assert!(declined(&[(ENGINE, "jvm")]).contains("neither interpreter, hotspot nor auto"));
+        let declined = |pairs: &[(&str, &str)]| match discover(pairs) {
+            Ok(_) => "taken".to_owned(),
+            Err(reason) => reason,
+        };
+        let (home, facts) = (scratch.home.as_str(), scratch.facts.as_str());
         assert!(declined(&[]).contains("no Java runtime configured"));
+        // An empty home is no home, and `java` on PATH is never asked.
+        assert!(declined(&[("DECAF_JAVA_HOME", "")]).contains("no Java runtime configured"));
         assert!(declined(&[("JAVA_HOME", "")]).contains("no Java runtime configured"));
+        let nowhere = scratch.root.join("nowhere");
         assert!(
-            declined(&[("JAVA_HOME", scratch.join("nowhere").to_str().unwrap())])
+            declined(&[("JAVA_HOME", nowhere.to_str().unwrap())])
                 .contains("is not a Java runtime image")
         );
-        assert!(declined(&[("DECAF_JAVA_HOME", home_text)]).contains("no generated shims"));
+        assert!(declined(&[("DECAF_JAVA_HOME", home)]).contains("no generated shims"));
         assert!(
-            declined(&[("JAVA_HOME", home_text), (CLASS_PATH, "shims.jar")])
-                .contains("no shim facts")
+            declined(&[("JAVA_HOME", home), (CLASS_PATH, "shims.jar")]).contains("no shim facts")
         );
+        let missing = scratch.root.join("missing.txt");
         assert!(
             declined(&[
-                ("JAVA_HOME", home_text),
+                ("JAVA_HOME", home),
                 (CLASS_PATH, "shims.jar"),
-                (FACTS, scratch.join("missing.txt").to_str().unwrap()),
+                (FACTS, missing.to_str().unwrap()),
             ])
             .contains("is not a file")
         );
+        let full = [
+            ("JAVA_HOME", home),
+            (CLASS_PATH, "shims.jar"),
+            (FACTS, facts),
+        ];
+        assert_eq!(declined(&full), "taken");
+        let unknown = [&full[..], &[(PROFILE, "turbo")]].concat();
+        assert!(declined(&unknown).contains("unknown DECAF_JVM_PROFILE"));
+
+        // The configuration is the injected one, with `-Xrs` last.
+        let config =
+            discover(&[&full[..], &[(PROFILE, "lowmem"), (OPTIONS, "-Xmx640m")]].concat()).unwrap();
+        assert_eq!(config.vm.java_home, PathBuf::from(home));
+        assert_eq!(config.vm.class_path, "shims.jar");
+        assert!(config.vm.options.iter().any(|o| o == "-Xss512k"));
+        assert!(config.vm.options.iter().any(|o| o == "-Xmx640m"));
+        assert_eq!(config.vm.options.last().map(String::as_str), Some("-Xrs"));
+        assert_eq!(discover(&full).unwrap().vm.options, ["-Xrs"]);
+    }
+
+    /// `DECAF_ENGINE=hotspot` refuses a pack HotSpot cannot take; `auto` hands it back.
+    #[test]
+    fn a_required_hotspot_refuses_instead_of_falling_back() {
+        let start = |pairs: &[(&str, &str)], files: Vec<JarFile>| {
+            let env = env_of(pairs);
+            let mut state = State::default();
+            let result = start_within(
+                &mut state,
+                files,
+                &[],
+                None,
+                &|key| env.get(key).cloned(),
+                Duration::from_secs(5),
+            );
+            (result, state)
+        };
+        let main = || vec![("a.jar".to_owned(), fabric_jar(r#"{"main":["probe.Main"]}"#))];
+
+        let (result, state) = start(&[], main());
+        let declined = result.expect_err("auto declines without a runtime");
+        assert_eq!(declined.files.len(), 1);
+        assert!(declined.reason.contains("no Java runtime configured"));
+        assert!(state.refused.is_empty() && state.jars.is_empty());
+
+        let (result, state) = start(&[(ENGINE, "hotspot")], main());
+        assert!(result.is_ok());
+        assert_eq!(state.refused.len(), 1);
+        let reason = state.refused[0].reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("DECAF_ENGINE=hotspot"), "{reason}");
+        assert!(reason.contains("no Java runtime configured"), "{reason}");
+
+        // Every jar of a pack it cannot take gets the refusal.
+        let two = [main(), vec![("b.jar".to_owned(), empty_jar())]].concat();
+        let (result, state) = start(&[(ENGINE, "hotspot")], two);
+        assert!(result.is_ok());
+        assert_eq!(state.refused.len(), 2);
+
+        let (result, _) = start(&[(ENGINE, "interpreter")], main());
         assert_eq!(
-            declined(&[
-                (ENGINE, "auto"),
-                ("JAVA_HOME", home_text),
-                (CLASS_PATH, "shims.jar"),
-                (FACTS, facts_text),
-            ]),
-            "taken"
+            result.err().map(|d| d.reason),
+            Some("DECAF_ENGINE=interpreter".into())
         );
-        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// Decaf's resolver runs before the JVM: a jar it refuses is declined under `auto` with the
+    /// resolver's reason, and no JVM is created (the fake runtime has none: an attempt would say
+    /// "HotSpot did not start").
+    #[test]
+    fn the_resolver_refuses_before_any_jvm() {
+        let scratch = Scratch::new("resolver");
+        let env = env_of(&[
+            ("JAVA_HOME", scratch.home.as_str()),
+            (CLASS_PATH, "shims.jar"),
+            (FACTS, scratch.facts.as_str()),
+        ]);
+        let declined = |bytes: Vec<u8>| {
+            let mut state = State::default();
+            let result = start_within(
+                &mut state,
+                vec![("probe.jar".into(), bytes)],
+                &[],
+                None,
+                &|key| env.get(key).cloned(),
+                Duration::from_secs(30),
+            );
+            assert!(state.refused.is_empty() && state.jars.is_empty());
+            result.expect_err("declined").reason
+        };
+        let missing = declined(fabric_jar_with(
+            r#"{"main":["probe.Main"]}"#,
+            r#","depends":{"no-such-mod":"*"}"#,
+        ));
+        assert!(missing.contains("no-such-mod"), "{missing}");
+        let client_only = declined(fabric_jar_with(
+            r#"{"main":["probe.Main"]}"#,
+            r#","environment":"client""#,
+        ));
+        // The pack check may see it first (no server-side entrypoint); either way, before the JVM.
+        assert!(
+            client_only.contains("no Fabric mod for this side")
+                || client_only.contains("no main or server entrypoint"),
+            "{client_only}"
+        );
+        for reason in [&missing, &client_only] {
+            assert!(!reason.contains("HotSpot did not start"), "{reason}");
+        }
+        assert!(OWNER.lock().unwrap().is_none());
+        assert!(runs_on_interpreter("probe.jar"));
     }
 
     #[test]
@@ -614,23 +965,48 @@ mod tests {
         serde_json::Value::Array(runtime::verdict::registration_facts(host))
     }
 
+    /// An input the JVM tests need; they are `#[ignore]`d, so being run means the inputs were meant
+    /// to be there: a missing one fails the test.
+    fn required(key: &str) -> OsString {
+        std::env::var_os(key).unwrap_or_else(|| {
+            panic!("{key} is unset (docs/hotspot/mod-integration.md, \"Smoke test\")")
+        })
+    }
+
+    /// The process's HotSpot configuration, or a failure naming what is missing.
+    fn configured() {
+        if let Err(reason) = Config::discover_in(&|key| std::env::var_os(key)) {
+            panic!("the HotSpot engine would decline: {reason}");
+        }
+    }
+
+    /// The handler `sigaction` reports for `signal`: the first word of glibc's 64-bit
+    /// `struct sigaction` (152 bytes) is `sa_handler`.
+    #[cfg(target_os = "linux")]
+    fn signal_handler(signal: i32) -> usize {
+        unsafe extern "C" {
+            fn sigaction(signal: i32, act: *const u8, old: *mut u8) -> i32;
+        }
+        let mut old = [0usize; 32];
+        // SAFETY: a query (no new action) into a buffer larger than the struct.
+        let rc = unsafe { sigaction(signal, std::ptr::null(), old.as_mut_ptr().cast()) };
+        assert_eq!(rc, 0);
+        old[0]
+    }
+
     /// H10's headless smoke test: the same Runes jar started by the interpreter engine and by the
     /// HotSpot engine, through `Engine::start_pack` as the content phase calls it. Needs the
     /// release jar and a configured runtime and shim set (docs/hotspot/mod-integration.md,
     /// "Smoke test"): `DECAF_RUNES_JAR`, `JAVA_HOME`, `DECAF_HOTSPOT_CP`, `DECAF_HOTSPOT_FACTS`.
+    /// Starts the process's one JVM: run it alone.
     #[test]
     #[ignore = "requires the Runes jar, a Java 25 runtime and generated shims"]
     fn runes_starts_on_hotspot_with_the_interpreters_registrations() {
-        let Some(path) = std::env::var_os("DECAF_RUNES_JAR") else {
-            eprintln!("skipped: DECAF_RUNES_JAR is unset");
-            return;
-        };
-        if let Err(reason) = Config::discover() {
-            eprintln!("skipped: the HotSpot engine would decline: {reason}");
-            return;
-        }
-        let bytes = std::fs::read(&path).unwrap();
+        let bytes = std::fs::read(required("DECAF_RUNES_JAR")).unwrap();
+        configured();
         let version = Some("26.3");
+        #[cfg(target_os = "linux")]
+        let shutdown_signals = [1, 2, 15].map(signal_handler);
 
         let mut interpreted = State::default();
         crate::engine::Interpreter
@@ -673,8 +1049,20 @@ mod tests {
         };
         assert_eq!(declared(on_hotspot), declared(interpreted));
         assert!(!declared(interpreted).is_empty());
+        // Owning no namespace, both report every block and item as skipped, the same way.
+        assert!(!interpreted.row.content_skipped.is_empty());
+        assert_eq!(
+            on_hotspot.row.content_skipped,
+            interpreted.row.content_skipped
+        );
+        // Hook registration is reported, with nothing bound on HotSpot.
+        eprintln!(
+            "game hooks on hotspot: {}",
+            on_hotspot.row.game_hooks.json()
+        );
+        assert_eq!(on_hotspot.row.game_hooks.bound, 0);
 
-        // The HotSpot start counts what it did not bind, so it can never read clean, and the
+        // Runes's blocks and items are withheld and counted, so it does not read clean, and the
         // content code keeps the jar's Java off the interpreter.
         assert_eq!(on_hotspot.row.verdict, "ran-hollow");
         assert!(on_hotspot.listeners.is_empty());
@@ -688,9 +1076,48 @@ mod tests {
         assert!(!runs_on_interpreter("runes-hotspot.jar"));
         assert!(runs_on_interpreter("runes-interpreter.jar"));
 
+        // `-Xrs`: the JVM left SIGHUP, SIGINT and SIGTERM as they were.
+        #[cfg(target_os = "linux")]
+        assert_eq!([1, 2, 15].map(signal_handler), shutdown_signals);
+
         // Shutdown goes through `Vm::destroy` on the owner thread and leaves nothing behind.
         shutdown();
         assert!(OWNER.lock().unwrap().is_none());
         shutdown();
+    }
+
+    /// A jar whose entrypoint never returns is refused once the budget runs out, and the game
+    /// thread gets control back; shutdown does not wait for the wedged JVM. Needs
+    /// `DECAF_SPIN_JAR`: a Fabric jar whose `main` entrypoint loops forever (the smoke test's
+    /// harness builds it). Starts the process's one JVM and leaves it spinning: run it alone.
+    #[test]
+    #[ignore = "requires a Java 25 runtime, generated shims and the spinning jar"]
+    fn an_entrypoint_that_never_returns_is_refused_at_the_budget() {
+        let bytes = std::fs::read(required("DECAF_SPIN_JAR")).unwrap();
+        configured();
+        let budget = Duration::from_secs(5);
+        let mut state = State::default();
+        let begun = Instant::now();
+        let result = start_within(
+            &mut state,
+            vec![("spin.jar".into(), bytes)],
+            &[],
+            Some("26.3"),
+            &|key| std::env::var_os(key),
+            budget,
+        );
+        let waited = begun.elapsed();
+        eprintln!("refused after {waited:?}");
+        assert!(result.is_ok(), "the pack is HotSpot's once it started");
+        assert!(waited < budget + Duration::from_secs(2), "{waited:?}");
+        assert!(state.jars.is_empty());
+        let reason = state.refused[0].reason.as_deref().unwrap_or_default();
+        eprintln!("{reason}");
+        assert!(reason.contains("exceeded its 5 s budget"), "{reason}");
+        assert!(!runs_on_interpreter("spin.jar"));
+        let begun = Instant::now();
+        shutdown();
+        assert!(begun.elapsed() < Duration::from_secs(1));
+        assert!(OWNER.lock().unwrap().is_none());
     }
 }

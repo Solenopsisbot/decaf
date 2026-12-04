@@ -54,12 +54,19 @@ interpreter:
 
 - it rewrites `crate::` and `decaf_hotspot::` to `crate::hotspot::`;
 - it rewrites `horizon_native_java::` to `crate::runtime::`;
-- it copies embedded data beside the code;
-- it drops unit-test modules, which run in the crate's own workspace.
+- it copies embedded data under `hotspot/data/`, at its path relative to the crate, so two files with
+  one name can't collide;
+- it drops unit-test modules, inline or in their own file (a `#[cfg(test)] mod x;` and its file),
+  which run in the crate's own workspace.
 
 Unlike `mod/src/runtime/`, the copy isn't committed (`.gitignore`). Several workstreams edit the
 crate every day, and the default build never reads the copy. `--check` compares the copy with the
-crate, the same way `vendor.py --check` does.
+crate, the same way `vendor.py --check` does, and `--self-test` checks the rewrite rules.
+
+CI's `mod-hotspot` job keeps the cfg path from rotting: it generates the copy, runs `--check` and
+`--self-test`, then clippy with `-D warnings` and the engine's unit tests under `--cfg decaf_hotspot`. It
+needs no JVM. It's non-blocking (`continue-on-error`) while HotSpot is a development build, like
+`mod-horizon`, and should become blocking when the mod ships HotSpot.
 
 For the shipped mod, the copy becomes committed like `src/runtime/`, and the cfg goes away. HotSpot is
 always compiled in, and the runtime switch below decides. Sunrise also has to accept the crate's
@@ -69,22 +76,46 @@ dependencies at that point (see Packaging).
 
 `engine::preference()` lists the engines, best first: `[HotSpot, Interpreter]` with the cfg. The content
 phase (`State::ensure_loaded_with`) hands the pack to each in turn. An engine either starts the whole
-pack or **declines** it before running any Java, and hands the files back untouched. The interpreter
-never declines.
+pack or **declines** it before any of the pack's Java runs on it, and hands the files back untouched.
+The interpreter never declines.
 
-HotSpot declines in this order, logging the reason:
+`DECAF_ENGINE` picks the mode:
 
-1. `DECAF_ENGINE=interpreter`. `hotspot`, `auto` or unset continue, and any other value declines.
-2. No runtime. The skeleton reads `DECAF_JAVA_HOME`, then `JAVA_HOME`, and requires a `release` file
-   there. It never asks `java` on `PATH`. The design adds steps 1 to 3 of vm.md's provisioning contract
-   in Rust: a bundled image, then `GAME_DATA/decaf/runtimes/<key>` with a validated marker, then a
-   verified download and jlink when downloads are allowed. An offline miss declines.
-3. No shims. The skeleton reads `DECAF_HOTSPOT_CP` (Decaf's runtime classes, the generated shim jar and
+| Value | Mode |
+|---|---|
+| unset, empty or `auto` | HotSpot when it can take the pack, else the interpreter |
+| `hotspot` | HotSpot or nothing. A pack HotSpot can't take is **refused**: one refused row per jar, `DECAF_ENGINE=hotspot, and HotSpot cannot run the pack: <reason>`, and an error in the log. The interpreter never runs it unasked |
+| `interpreter` | Never HotSpot |
+| anything else | Declines with the reason (a typo is logged, not guessed at) |
+
+A build without the cfg has no HotSpot engine. Asked for one (`DECAF_ENGINE=hotspot`), it logs a
+warning that the interpreter runs the pack; it doesn't refuse, because the release build has no way to
+honour the request at all.
+
+HotSpot gives up on a pack in this order. Under `auto` each is a decline with the reason; under
+`hotspot` each is the refusal above:
+
+1. No runtime. The skeleton reads `DECAF_JAVA_HOME`, then `JAVA_HOME`, and requires a `release` file
+   there. An empty value counts as unset. It never asks `java` on `PATH`. The design adds steps 1 to 3 of
+   vm.md's provisioning contract in Rust: a bundled image, then `GAME_DATA/decaf/runtimes/<key>` with a
+   validated marker, then a verified download and jlink when downloads are allowed. An offline miss
+   gives up.
+2. No shims. The skeleton reads `DECAF_HOTSPOT_CP` (Decaf's runtime classes, the generated shim jar and
    the game's libraries) and `DECAF_HOTSPOT_FACTS` (the facts that generated the shims). The design
    reads them from the install's shim cache (Packaging).
+3. A bad JVM profile. `DECAF_JVM_PROFILE` and `DECAF_JVM_OPTS` are read with the rest, through
+   `VmConfig::with_settings`. Nothing in the engine reads the process environment a second time.
 4. A pack the engine can't take yet. The skeleton takes exactly one Fabric jar with a `main` or `server`
    entrypoint.
-5. The JVM doesn't start (`Vm::create` fails). No Java has run, so the interpreter still can.
+5. **Decaf's resolver refuses the pack** (`embed::prepare_fabric`): a client-only mod on the server, a
+   missing dependency, no entrypoint for this side. This runs on the owner thread **before the JVM is
+   created**, so `auto` hands such a jar to the interpreter without ever starting a JVM.
+6. The JVM doesn't start (`Vm::create` fails).
+
+Steps 5 and 6 run Decaf's interpreter for the bootstrap injectors and config plugins `prepare` evaluates,
+against the host `prepare` seeds. A decline drops that host. The interpreter's models keep their state
+in the host and write no real files, so nothing of that run is left for the interpreter's own start to
+duplicate. None of the pack's Java has run on HotSpot.
 
 Each decline is one log line: `the hotspot engine declined the pack: <reason>`.
 
@@ -147,11 +178,37 @@ Rules:
 ## Threads
 
 **The JVM owner thread.** The engine starts one thread, `decaf-jvm`, with a 32 MiB native stack like the
-CLI's worker. HotSpot, JNI and the interpreter's callbacks (bootstrap Mixins and config plugins inside
-`loader::fabric::prepare`) share that stack. The thread creates the VM, attaches once, opens the bridge
-session (a thread-local installation on `hotspot`), and serves jobs from a channel. The content phase
-sends `Start` and blocks for the `FabricStart`. Creation is process-wide, so there is one owner per
-process.
+CLI's worker. In order, it:
+
+1. prepares the pack with Decaf's resolver (`embed::prepare_fabric`) while no JVM exists. The
+   interpreter's bootstrap injectors and config plugins run here, on a stack HotSpot hasn't claimed
+   (`loader::fabric::prepare` asks for this);
+2. creates the VM and attaches once;
+3. opens the bridge session (a thread-local installation on `hotspot`) and runs the entrypoints
+   (`embed::start_prepared`);
+4. serves jobs from a channel until `Shutdown`.
+
+The game thread waits for steps 1 and 2 (`ready`) and then step 3 (`started`), with one deadline for
+both. Creation is process-wide, so there is one owner per process.
+
+**The start budget.** The game thread waits at most `START_BUDGET`: the interpreter's per-jar
+`JAR_BUDGET` (30 s) for the jar's own code, plus 30 s for the resolver, JVM creation and class loading
+on a cold archive. Past it the jar is refused (`the start exceeded its 60 s budget …`) and the game goes
+on. The interpreter's budget is cooperative: it stops the jar between frames. HotSpot has no equivalent.
+Java offers no safe way to stop another thread (`Thread.stop` is gone), so the owner thread may keep
+running the jar's loop. The owner is then marked **wedged**:
+
+- no job is sent to it again;
+- `shutdown` returns at once with a warning and doesn't wait for it or destroy the JVM;
+- the jar's private folder stays (its class loader may still read it);
+- the cost is the core that thread spins on, until the process exits.
+
+A start that times out before the JVM is ready (step 1 or 2) is refused the same way, never declined:
+the bootstrap injectors may still be running on that thread.
+
+**Panics.** A Rust panic in step 1 (the resolver, Decaf's code) declines the pack with the panic's text,
+and no JVM exists. A panic in step 3 refuses the jar. The thread then goes on to serve jobs, so shutdown
+still drops the session and destroys the JVM. Both use the mod's `caught` (the mod unwinds on panic).
 
 **Game hooks after the start (design).** H2's session admits several attached threads under one session
 lock (bridge.md, "Native admission"). So:
@@ -171,6 +228,30 @@ places its guard pages there. Runes passed at `-Xss512k` on the release build (f
 Debug builds need the 4 MiB guard. H10's next step measures the Sunrise server thread's stack and sets
 `-Xss`.
 
+**Signals.** The embedded JVM starts with **`-Xrs`**. The engine adds it last, after the profile and
+`DECAF_JVM_OPTS`, so no earlier option turns it off.
+
+- **What it changes.** HotSpot installs no handlers for `SIGINT`, `SIGTERM`, `SIGHUP` or `SIGQUIT`.
+  Without `-Xrs`, a Ctrl-C or a systemd stop would run Java's shutdown hooks and `exit()` from a JVM
+  thread, behind Sunrise's back, before the world is saved. With it, those signals stay Sunrise's, and
+  the JVM stops through `shutdown` like everything else. `Signal.handle` for those signals also fails in
+  mod code, so a mod can't take them over. SIGQUIT thread dumps are off; `jcmd` still works.
+- **What it doesn't change.** HotSpot still installs `SIGSEGV`, `SIGBUS`, `SIGFPE` and `SIGILL`
+  handlers (and `SIGUSR2` on Linux for thread suspension). It needs them for implicit null checks,
+  safepoint polls and stack banging. Rust's standard library installs its stack-overflow handler for
+  `SIGSEGV` and `SIGBUS` at startup, before the JVM. HotSpot keeps that handler (signal chaining is on
+  by default) and calls it for a fault outside Java code. A guard-page hit on a Rust thread still ends
+  the process, but Rust's "has overflowed its stack" message may be lost: HotSpot's handler doesn't
+  run on the alternate signal stack. Not verified.
+- **No libjsig.** `libjsig` only matters for a handler installed *after* the JVM starts, and it only
+  works when preloaded (`LD_PRELOAD`) or linked ahead of libc. A mod loaded into Sunrise's process can
+  arrange neither, so the mod doesn't use it. The rule instead: after `Vm::create`, nothing in the
+  process may replace the handlers HotSpot needs. A library that does (a crash reporter, say) breaks
+  HotSpot at its first implicit null check: a crash, never a silent wrong answer. Whether anything in
+  the Sunrise game process installs such handlers late is an open question for the Sunrise side.
+- **Checked.** The Runes smoke test reads the `SIGHUP`, `SIGINT` and `SIGTERM` handlers before the start
+  and after it, and requires them to be unchanged.
+
 **Ticks.** One collection point per server tick:
 
 1. Sunrise's `ServerTickEvent` with phase Post closes the tick. All of the tick's Java dispatch,
@@ -185,7 +266,8 @@ tick's later listeners are still building.
 **Shutdown.** `engine_hotspot::shutdown()` runs on `client_stopping` (the client process ends there,
 after its integrated server) and on `server_stopped` when `dedicated` is true. It sends `Shutdown` to
 the owner. The owner drops the bridge sessions while still attached, which releases their global refs.
-It then detaches and calls `Vm::destroy`, which gives HotSpot five seconds.
+It then detaches and calls `Vm::destroy`, which gives HotSpot five seconds. The game thread waits at
+most 10 s for the answer, and not at all for a wedged owner.
 
 - `ShutdownTimeout` (a live non-daemon thread or a stuck hook) is logged: `HotSpot did not stop
   cleanly: …`. The game carries on and the JVM's library stays loaded. The CLI maps this to `_exit(124)`.
@@ -199,7 +281,7 @@ It then detaches and calls `Vm::destroy`, which gives HotSpot five seconds.
 **One content path.** Both engines leave a `LoadedJar` with a `StdHost`. `declare_blocks` and
 `declare_items` read `runtime::content::declarations(jar.host.registrations())` the same way for both. No
 HotSpot-specific content code exists. The skeleton passes the HotSpot start's host straight in:
-`embed::start_fabric` takes the host out of the bridge state after the entrypoints. The bridge's own
+`embed::start_prepared` takes the host out of the bridge state after the entrypoints. The bridge's own
 counts (its refusals, the constructors it counted, natives called outside the bridge context) move into
 the host first, as `bridge: hotspot: …`. The mod's verdict reads only the host.
 
@@ -218,8 +300,15 @@ would be a silent wrong answer. The later calls are:
 | Component types, attachment types | `declare_component_types`, `register_attachment_keys` | Skipped (`runs_on_interpreter`). Each type counted | Codecs run on the owning engine |
 | NeoForge loading stages, IMC | `run_loading_stage`, `ImcBus` | Not applicable (Fabric only) | H5b's lifecycle on HotSpot. The IMC bus spans one engine only (per-pack rule) |
 
-So a HotSpot jar in the skeleton is always `ran-hollow` or worse. It contributes its blocks and items,
-and the report says exactly what wasn't bound.
+So a HotSpot jar that recorded any of these is `ran-hollow` or worse. It contributes its blocks and
+items, and the report says exactly what wasn't bound. A jar that recorded none of them, and made no
+counted call, reads `ran-clean`. That's honest: nothing of it was left unbound. The row also carries
+what the interpreter's row carries at the start:
+
+- `content_skipped`: blocks and items in namespaces this mod doesn't own, from the same
+  `content::note_unowned_content` the interpreter's start calls;
+- `game_hooks`: the hook registration tally, with every hook a bound site would take reported as
+  `unbound`, because nothing is bound here.
 
 **Hosts stay with their session (design).** To fire a listener later, the HotSpot jar's host has to be
 back in a bridge session, because the models answer from it while Java runs. The next step keeps the
@@ -228,7 +317,7 @@ Content code reads registrations through an accessor that borrows the host from 
 it. The skeleton moves the host out because nothing runs after the start.
 
 **Several jars (design).** H5a's launcher puts a whole pack on one class loader with one seeded host.
-That's how real Fabric works, and it's what `start_fabric` already accepts (`jars: &[String]`). The mod's
+That's how real Fabric works, and it's what `FabricLaunch` already accepts (`jars: &[String]`). The mod's
 model is one host per jar (`LoadedJar`, one row per file). A multi-jar HotSpot pack needs the start to
 attribute registrations, listeners and counts to their providing mod. The host records the registering
 class; the launcher maps class to provider. Until then the skeleton declines any pack that isn't one
@@ -302,14 +391,27 @@ The in-game rig (`~/coding/hj-scratch/sunrise-run-main/run-3d34*.sh` and `ctl.py
 The smoke test is a **headless harness** instead. It drives the mod's engine API the way the content
 phase does: `Engine::start_pack` on the interpreter and on HotSpot, for the same Runes jar, in one
 process. The test is `engine_hotspot::tests::runes_starts_on_hotspot_with_the_interpreters_registrations`.
-It's ignored by default, and it skips with a message when its inputs are unset. It compares:
+It's ignored by default. Run with `--ignored` or `--include-ignored`, it **fails** when an input is
+missing or the engine would decline, naming what's missing. It compares:
 
 - H8's ordered registration facts (registry, id and declaration type), which must be equal and number 17;
 - the content declarations the mod would make (ids and block or item), which must be equal;
-- the HotSpot row: `ran-hollow`, no listeners bound, withheld bindings counted, and `runs_on_interpreter`
-  false.
+- `content_skipped` (no namespace is owned in the test), which must be non-empty and equal;
+- the HotSpot row: `ran-hollow`, no listeners bound, no game hook bound, withheld bindings counted, and
+  `runs_on_interpreter` false;
+- the `SIGHUP`, `SIGINT` and `SIGTERM` handlers, which must be the same before and after (`-Xrs`).
 
 It ends by calling `shutdown()` and checking the owner is gone.
+
+A second ignored test, `an_entrypoint_that_never_returns_is_refused_at_the_budget`, starts
+`DECAF_SPIN_JAR`: a one-class Fabric jar whose `main` entrypoint loops forever. The harness builds it with
+`javac` against the shims. With a 5 s budget, the test requires:
+
+- the jar is refused within the budget plus 2 s, with the budget in the reason;
+- the jar is kept off the interpreter;
+- `shutdown()` returns at once for the wedged owner.
+
+Each JVM test starts the process's one JVM, so each runs alone, in its own process.
 
 ```bash
 # agentbox, from the repository root; inputs as in fabric.md "Reproduction"
@@ -323,8 +425,9 @@ export DECAF_RUNES_JAR=$PWD/scratch/corpus/runes-fabric-1.3.2+26.3.jar
 export DECAF_JVM_OPTS='-XX:+UseSerialGC -Xmx640m' LD_LIBRARY_PATH=/opt/jdk25/lib/server
 python3 tools/vendor_hotspot.py
 RUSTFLAGS='--cfg decaf_hotspot' cargo test --manifest-path mod/Cargo.toml --lib --no-run
-unshare -rn mod/target/debug/deps/horizon_java_mod-<hash> engine_hotspot::tests::runes \
-  --include-ignored --nocapture
+bin=mod/target/debug/deps/horizon_java_mod-<hash>   # cargo prints it as "Executable unittests src/lib.rs"
+unshare -rn $bin engine_hotspot::tests::runes --include-ignored --nocapture
+DECAF_SPIN_JAR=$PWD/scratch/spin.jar unshare -rn $bin engine_hotspot::tests::an_entrypoint --include-ignored --nocapture
 ```
 
 Results are under "Skeleton results" below.
@@ -368,9 +471,30 @@ estimate for either engine.
 `cargo test --lib`: 942 passed, 0 failed, 6 ignored. That's the baseline's 941 passed and 6 ignored, plus
 `engine::tests::the_default_build_has_the_interpreter_alone`.
 
-**`--cfg decaf_hotspot`.** `vendor_hotspot.py --check` passes. rustfmt and clippy `-D warnings` are clean.
-`cargo test --lib`: 944 passed, 0 failed, 7 ignored. The three engine tests run; the Runes harness is the ignored
-one.
+**`--cfg decaf_hotspot`.** `vendor_hotspot.py --self-test` and `--check` pass. rustfmt and clippy `-D warnings`
+are clean. `cargo test --lib`: 947 passed, 0 failed, 8 ignored. The six engine unit tests run without a JVM:
+the pack check, `DECAF_ENGINE`'s modes, discovery from the injected environment only, the required mode's
+refusal, the resolver's refusal before any JVM, and the engine order. The two JVM tests are the ignored ones.
+
+### Follow-up round (`hotspot-mod-2`)
+
+Same sandbox and inputs. This run's machine was about twice as slow as the first round's: the mod's
+whole `cargo test --lib` took 824 s against 412 s. So compare times within a round only.
+
+- **Runes:** 3/3 passed, with every comparison above plus the new ones:
+  - `content_skipped` is equal and non-empty;
+  - the game-hook tally is all zero (Runes registers no game-class hooks);
+  - `SIGHUP`, `SIGINT` and `SIGTERM` are unchanged after the JVM started (`-Xrs`).
+
+  The 26 counted calls are the same as in the first round. Median of 3 for the whole process: 2.98 s wall
+  and 271,208 KiB max RSS (runs: 3.09, 2.91, 2.98 s; 273,772, 271,208, 270,396 KiB).
+- **Budget:** 3/3 passed. The spinning jar was refused after 5.000 s each time, and the game thread got
+  control back. The refusal reads `HotSpot: the start exceeded its 5 s budget in the entrypoints; the
+  jar's code may still be running on the JVM's owner thread`. `shutdown()` returned at once, and the test
+  process then exited normally with the Java thread still spinning. Median of 3: 5.06 s wall and
+  203,200 KiB max RSS.
+- **Missing inputs:** the Runes test, run with `--include-ignored` and without `DECAF_RUNES_JAR`, fails
+  (exit 101: `DECAF_RUNES_JAR is unset`).
 
 ## Files
 
@@ -379,6 +503,8 @@ one.
 | `mod/src/engine.rs` | H10 | `Engine`, `Interpreter`, `preference`, `runs_on_interpreter` |
 | `mod/src/engine_hotspot.rs` | H10 | The HotSpot engine, owner thread, shutdown, harness |
 | `tools/vendor_hotspot.py` | H10 | Generates `mod/src/hotspot/` |
-| `crates/decaf-hotspot/src/embed.rs` | H10 | `start_fabric`, `FabricStart`, `Session` |
+| `crates/decaf-hotspot/src/embed.rs` | H10 | `prepare_fabric`, `start_prepared` (`start_fabric` is both), `FabricStart`, `Session`; bridge use only in `open_session` and `take_host` |
+| `crates/decaf-hotspot/src/vm.rs` (`VmConfig::with_settings`) | H1, smallest hook | `from_env` without reading the process |
+| `.github/workflows/ci.yml` (`mod-hotspot`) | shared, new job | The cfg path, non-blocking |
 | `crates/decaf-hotspot/Cargo.toml`, `src/bin/launcher.rs`, `src/main.rs` (root declarations) | shared, smallest hook | The crate is a library, and the command is a three-line bin |
 | `mod/src/content.rs`, `mod/src/lib.rs`, `mod/Cargo.toml`, `.gitignore` | shared, smallest hook | The engine loop, three `runs_on_interpreter` filters, module declarations, shutdown calls, cfg dependencies |

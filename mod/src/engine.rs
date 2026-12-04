@@ -67,8 +67,17 @@ impl Engine for Interpreter {
 }
 
 /// The engines to try, best first. Without `--cfg decaf_hotspot` this is the interpreter alone, so
-/// the default build behaves exactly as it did before engines existed.
+/// the default build behaves exactly as it did before engines existed; asked for HotSpot there
+/// (`DECAF_ENGINE=hotspot`), it says it has none rather than ignore the request quietly.
 pub(crate) fn preference() -> Vec<Box<dyn Engine>> {
+    #[cfg(not(decaf_hotspot))]
+    if std::env::var_os("DECAF_ENGINE").is_some_and(|value| value.to_str() == Some("hotspot")) {
+        log::warn!(
+            "{}: DECAF_ENGINE=hotspot, but this build has no HotSpot engine (it is compiled \
+             with --cfg decaf_hotspot); the interpreter runs the pack",
+            crate::LOG
+        );
+    }
     vec![
         #[cfg(decaf_hotspot)]
         Box::new(crate::engine_hotspot::HotSpot),

@@ -342,23 +342,27 @@ impl State {
             jar.jar.declare_jar_component_defaults(&mut jar.host);
         }
         for jar in &mut self.jars {
-            let declarations = runtime::content::declarations(jar.host.registrations());
-            jar.row.content_skipped = unowned_counts(
-                owned,
-                declarations
-                    .iter()
-                    .map(|declaration| (declaration.id(), declaration.is_block())),
-            );
+            note_unowned_content(jar, owned);
         }
-        for jar in &self.jars {
-            for (namespace, (blocks, items)) in &jar.row.content_skipped {
-                log::info!(
-                    "{LOG}: {}: content: {blocks} block(s), {items} item(s) in namespace \
-                     {namespace} not declared: not owned by {MOD_ID}; run tools/bake.py",
-                    jar.row.file
-                );
-            }
-        }
+    }
+}
+
+/// Fill the jar's `content_skipped` with the blocks and items it declares in namespaces this mod
+/// does not own, and log each namespace. Both engines' starts end with it (`crate::engine`).
+pub(crate) fn note_unowned_content(jar: &mut LoadedJar, owned: &[String]) {
+    let declarations = runtime::content::declarations(jar.host.registrations());
+    jar.row.content_skipped = unowned_counts(
+        owned,
+        declarations
+            .iter()
+            .map(|declaration| (declaration.id(), declaration.is_block())),
+    );
+    for (namespace, (blocks, items)) in &jar.row.content_skipped {
+        log::info!(
+            "{LOG}: {}: content: {blocks} block(s), {items} item(s) in namespace \
+             {namespace} not declared: not owned by {MOD_ID}; run tools/bake.py",
+            jar.row.file
+        );
     }
 }
 
