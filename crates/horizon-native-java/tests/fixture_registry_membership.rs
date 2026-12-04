@@ -13,7 +13,8 @@
 //! The one row that stays exact is the register the host saw never join a
 //! bus: NeoForge only adds a register's entries through the listener
 //! `register(IEventBus)` installs, so they are not in the registry (Java
-//! `false`).
+//! `false`). A register the host saw escape to an omitted helper
+//! (`reachable_taint.rs`) may have joined one there, so its ids count too.
 
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
@@ -24,6 +25,7 @@ use javac_fixture::Fixture;
 
 const PROBE: &str = include_str!("fixtures/registry_membership/demo/Probe.java");
 const ORACLE: &str = include_str!("fixtures/registry_membership/java25.txt");
+const SERVER_ORACLE: &str = include_str!("fixtures/registry_membership/java25-neoforge-server.txt");
 
 const STUBS: &[(&str, &str)] = &[
     (
@@ -36,7 +38,7 @@ const STUBS: &[(&str, &str)] = &[
     ),
     (
         "net/minecraft/core/registries/Registries.java",
-        "package net.minecraft.core.registries; public final class Registries { public static final net.minecraft.resources.ResourceKey<net.minecraft.core.Registry<Object>> ITEM = null; }",
+        "package net.minecraft.core.registries; public final class Registries { public static final net.minecraft.resources.ResourceKey<net.minecraft.core.Registry<net.minecraft.world.item.Item>> ITEM = null; }",
     ),
     (
         "net/minecraft/core/RegistrationInfo.java",
@@ -74,6 +76,24 @@ const STUBS: &[(&str, &str)] = &[
         "net/neoforged/neoforge/registries/DeferredHolder.java",
         "package net.neoforged.neoforge.registries; public class DeferredHolder<R, T extends R> implements net.minecraft.core.Holder<R>, java.util.function.Supplier<T> { public R value() { throw new AssertionError(); } public T get() { throw new AssertionError(); } public boolean isBound() { throw new AssertionError(); } }",
     ),
+    (
+        "net/neoforged/bus/api/IEventBus.java",
+        "package net.neoforged.bus.api; public interface IEventBus {}",
+    ),
+    (
+        "net/neoforged/fml/javafmlmod/FMLJavaModLoadingContext.java",
+        "package net.neoforged.fml.javafmlmod; public final class FMLJavaModLoadingContext { public static net.neoforged.bus.api.IEventBus getModEventBus() { throw new AssertionError(); } }",
+    ),
+    (
+        // Another jar's helper, which this jar does not ship: the call is opaque
+        // to the host.
+        "compat/Escape.java",
+        "package compat; public final class Escape { public static void install(net.neoforged.neoforge.registries.DeferredRegister<?> register, net.neoforged.bus.api.IEventBus bus) { throw new AssertionError(); } }",
+    ),
+    (
+        "net/minecraft/world/item/Item.java",
+        "package net.minecraft.world.item; import net.minecraft.resources.ResourceKey; public class Item { public Item(Properties properties) {} public static class Properties { public Properties setId(ResourceKey<Item> key) { throw new AssertionError(); } } }",
+    ),
 ];
 
 fn fixture(name: &str) -> Fixture {
@@ -89,6 +109,15 @@ fn oracle(row: &str) -> &'static str {
         .lines()
         .find_map(|line| line.strip_prefix(prefix.as_str()))
         .unwrap_or_else(|| panic!("no oracle row {row}"))
+}
+
+/// Java's captured answer for a row of the NeoForge server oracle.
+fn server_oracle(row: &str) -> &'static str {
+    let prefix = format!("{row}=");
+    SERVER_ORACLE
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("no server oracle row {row}"))
 }
 
 /// The counted `containsKey` calls the host holds.
@@ -220,4 +249,41 @@ fn another_jars_registration_is_invisible_and_counted() {
     );
     assert_counted_contains(&fixture, &mut jar_a, "queryItemX");
     assert_counted_contains(&fixture, &mut jar_a, "queryEntity");
+}
+
+/// A register handed to an omitted helper (another jar's body, which the host
+/// never runs) may have been passed to `register(IEventBus)` there, so the
+/// host cannot answer `Unregistered` for its ids: membership counts. Java
+/// (`oracle/server/`, a NeoForge 26.3.0.101 server) answers `false` in the mod
+/// constructor and `true` after the registry step.
+#[test]
+fn an_escaped_register_is_counted() {
+    let fixture = fixture("registry-membership-escape");
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "escapeCompat",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .expect("escapeCompat");
+    // Before the registry step Java answers `false`; the escaped register is
+    // counted even there, because the helper may have joined it to a bus.
+    assert_eq!(server_oracle("construct"), "false");
+    assert_counted_contains(&fixture, &mut host, "queryEscape");
+    let _ = fixture.jar.run_loading_stage(
+        LoadingStage::CommonSetup,
+        &mut host,
+        &ExecutionBudget::UNBOUNDED,
+    );
+    // After the registry step Java answers `true`; the host counts it.
+    assert_eq!(server_oracle("server"), "true");
+    assert_counted_contains(&fixture, &mut host, "queryEscape");
+    // A vanilla id stays exact.
+    let before = host.unknown_host_call_count();
+    assert_eq!(fixture.text_on(&mut host, "stone"), server_oracle("stone"));
+    assert_eq!(host.unknown_host_call_count(), before);
 }

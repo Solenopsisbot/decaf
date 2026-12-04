@@ -792,14 +792,17 @@ impl crate::runtime::StdHost {
             })
             .map(|(serial, row)| (serial, row.register.as_str()))?;
         let on_bus = self.deferred_bus_registered.contains(register);
+        // A register the host saw handed to an opaque callee may have joined a
+        // bus outside its view (`reachable_taint.rs`), so no state of it is
+        // exact — not even the construction-time `Unregistered` (#721 review).
+        if self.deferred_bus_unknown.contains(register) {
+            return Some(DeferredState::Unknown);
+        }
         Some(match self.holder_binding {
             // Built-in registries are frozen until the `RegisterEvent`; no
             // register's entries are in yet.
             Binding::Construct => DeferredState::Unregistered,
             Binding::Registering => DeferredState::Unknown,
-            Binding::Bound if self.deferred_bus_unknown.contains(register) => {
-                DeferredState::Unknown
-            }
             // A Forge register's `register(IEventBus)` is not modelled: whether
             // its entries joined is unknown.
             Binding::Bound
@@ -819,6 +822,13 @@ impl crate::runtime::StdHost {
             // listener never runs, so the entry never joins the registry.
             Binding::Bound => DeferredState::Unregistered,
         })
+    }
+
+    /// A `DeferredRegister` an opaque callee can reach: it may have been
+    /// handed to `register(IEventBus)` outside the host's view, so nothing
+    /// about its entries' membership is exact (#721 review).
+    pub(crate) fn note_deferred_register_escape(&mut self, key: &str) {
+        self.deferred_bus_unknown.insert(key.to_owned());
     }
 
     /// `holder.get()`/`value()` once registration is done: the value the

@@ -9,6 +9,8 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.util.StringUtil;
+import net.minecraft.world.item.Item;
+import net.neoforged.fml.javafmlmod.FMLJavaModLoadingContext;
 import net.neoforged.neoforge.registries.DeferredRegister;
 
 /**
@@ -90,6 +92,26 @@ public final class Probe {
 
     public static String queryCompat() {
         return hasItem("compatmod", "gadget");
+    }
+
+    private static DeferredRegister ESCAPED;
+
+    /**
+     * The mod hands its register to another jar's helper — this jar does not
+     * ship `compat.Escape`. That helper's body is what calls
+     * `register(IEventBus)`, so the host never sees it, and it may have
+     * joined the register to a bus.
+     */
+    public static String escapeCompat() {
+        ESCAPED = DeferredRegister.create(Registries.ITEM, "escapemod");
+        ESCAPED.register("widget", () -> new Item(new Item.Properties()
+            .setId(ResourceKey.create(Registries.ITEM, id("escapemod", "widget")))));
+        compat.Escape.install(ESCAPED, FMLJavaModLoadingContext.getModEventBus());
+        return "ok";
+    }
+
+    public static String queryEscape() {
+        return hasItem("escapemod", "widget");
     }
 
     /** A vanilla id this host does hold: exact. */
