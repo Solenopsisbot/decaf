@@ -385,13 +385,19 @@ fn id_argument<'v>(registry: &str, value: &'v Value) -> Option<std::borrow::Cow<
     (key_registry == registry).then_some(std::borrow::Cow::Owned(id))
 }
 
-fn vanilla_value(registry: &str, id: &str) -> Option<Value> {
-    let known = match registry {
+/// Whether `id` is a vanilla block or item. `vanilla_value` answers `Some` for
+/// exactly these, so a caller that needs only that answer asks here and builds
+/// no handle (`containsKey` on the hot path).
+fn vanilla_block_or_item(registry: &str, id: &str) -> bool {
+    match registry {
         "minecraft:block" => crate::runtime::vanilla_blocks::is_vanilla_id(id),
         "minecraft:item" => crate::runtime::vanilla_items::is_vanilla_item_id(id),
         _ => false,
-    };
-    if known {
+    }
+}
+
+fn vanilla_value(registry: &str, id: &str) -> Option<Value> {
+    if vanilla_block_or_item(registry, id) {
         return Some(crate::runtime::game_object::server_value(format!(
             "game/{registry_family}/{id}",
             registry_family = match registry {
@@ -558,7 +564,7 @@ fn registry_call(
                 return Some(Ok(Value::Int(1)));
             }
             if matches!(registry, "minecraft:block" | "minecraft:item") {
-                if vanilla_value(registry, &id).is_some() {
+                if vanilla_block_or_item(registry, &id) {
                     return Some(Ok(Value::Int(1)));
                 }
                 return Some(host.unknown_host_call(r));
