@@ -119,11 +119,12 @@ public final class RewriteCache {
             // in resolution order. URLClassLoader follows those links, so their bytes decide rewrites.
             var closure = new ArrayList<Path>();
             var scans = new LinkedHashMap<Path, Scan>();
+            var absent = new LinkedHashSet<Path>();
             for (URL source : sources) {
                 if (!source.getProtocol().equals("file")) return;
                 Path path = Path.of(source.toURI()).toAbsolutePath().normalize();
                 if (!Files.isRegularFile(path)) return;
-                if (!closure(path, new LinkedHashSet<>(), closure, scans)) return;
+                if (!closure(path, new LinkedHashSet<>(), closure, scans, absent)) return;
             }
             var pack = new StringBuilder();
             var fingerprints = new LinkedHashMap<Path, String>();
@@ -132,6 +133,9 @@ public final class RewriteCache {
                 fingerprints.put(path, fingerprint);
                 pack.append('\n').append(fingerprint);
             }
+            // H9: a Class-Path entry with no file supplies no classes, and the cache's name says
+            // so: once that file exists the version, and so every file name, changes.
+            for (Path missing : absent) pack.append("\nabsent ").append(missing);
             var version = JDK + "\n" + transformer + "\n" + loader + "\n" + loaderType.getName() + "\n" +
                     ClassInputs.digest(Files.readAllBytes(facts)) + pack +
                     // H7: a weave changes the classes every rewrite reads, so a launch with another
@@ -204,8 +208,15 @@ public final class RewriteCache {
      * {@code URLClassLoader} follows it: relative to the jar's own URL, so only {@code file:} entries
      * that exist can be fingerprinted. Anything else makes the jar uncacheable, because its classes
      * would then be decided by bytes this cache cannot watch.
+     *
+     * <p>H9 (docs/hotspot/scale.md): an entry naming no file at all goes into {@code absent}
+     * instead. {@code URLClassPath} skips a jar it cannot open, so the entry supplies nothing.
+     * Two corpus mods (appleskin's {@code jankson-1.2.3.jar}, konkrete's {@code exp4j} and
+     * {@code asm} jars) name such jars, and treating them as unwatched bytes turned the cache
+     * off for every class of every pack that held either mod.
      */
-    private static boolean closure(Path path, Set<Path> seen, List<Path> closure, Map<Path, Scan> scans) {
+    private static boolean closure(Path path, Set<Path> seen, List<Path> closure, Map<Path, Scan> scans,
+            Set<Path> absent) {
         if (!seen.add(path)) return true;
         if (closure.size() == MAX_CLOSURE) return false;
         closure.add(path);
@@ -239,9 +250,13 @@ public final class RewriteCache {
             } catch (Exception notAFile) {
                 return false;
             }
+            if (Files.notExists(linked)) {
+                absent.add(linked);
+                continue;
+            }
             // A Class-Path entry may name a directory, whose classes this cache cannot fingerprint.
             if (!Files.isRegularFile(linked)) return false;
-            if (!closure(linked, seen, closure, scans)) return false;
+            if (!closure(linked, seen, closure, scans, absent)) return false;
         }
         return true;
     }
