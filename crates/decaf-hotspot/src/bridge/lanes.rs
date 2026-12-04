@@ -191,7 +191,8 @@ macro_rules! lane {
                     s.keep_model_arguments(env, &route, recv, &args, &answer)?;
                     answer
                 };
-                Ok(Produced::Value(answer, Arc::clone(&route.result)))
+                // The receiver arrives as its handle ID (0 for a static field).
+                Ok(super::produced(&route, id, Some(recv), answer))
             })
         }
     }

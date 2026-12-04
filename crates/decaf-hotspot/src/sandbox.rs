@@ -440,15 +440,23 @@ fn to_java<'l>(
             {
                 Ok(env.new_string(h.key())?.into())
             }
-            // #705: the model counted this call and holds no Java answer for it.
+            // #705: the model counted a call and holds no Java answer for it.
             // Refuse at return (docs/hotspot/README.md, "counted placeholders"),
-            // naming the call, rather than as an unsupported result.
+            // rather than as an unsupported result. The refusal names the counted
+            // call that produced the placeholder, as the interpreter's
+            // `UnknownValueUsed` does: its key is that call's `[owner, name,
+            // descriptor]`. It is this sandbox call itself when the model counted
+            // it, and an earlier call when the model answered with a value it had
+            // kept.
             Value::Host(h) if h.kind() == HostKind::UnknownValue => {
-                raise(
-                    env,
-                    call,
-                    NativeError::UnknownValueUsed { call: call.clone() },
-                );
+                let producer = serde_json::from_str::<[String; 3]>(h.key())
+                    .map(|[owner, name, descriptor]| MethodRef {
+                        owner,
+                        name,
+                        descriptor,
+                    })
+                    .unwrap_or_else(|_| call.clone());
+                raise(env, call, NativeError::UnknownValueUsed { call: producer });
                 Ok(JObject::null())
             }
             other => {
@@ -1271,11 +1279,16 @@ mod tests {
                         actual == Err(format!("decaf.rt.Refused: {}", refused_at(call)))
                             && refusals == [refused_at(call)]
                     }
+                    // The refusal names the counted call that produced the
+                    // placeholder, the one the interpreter's refusal names.
                     None if method == "outsideRead" => {
-                        actual.as_ref().is_err_and(|e| {
-                            e.contains("decaf.rt.Refused")
-                                && e.contains("unknown value from counted host call")
-                        }) && refusals.len() == 1
+                        let producer =
+                            format!("unknown value from counted host call {refused_by} was used");
+                        actual
+                            .as_ref()
+                            .is_err_and(|e| e.contains("decaf.rt.Refused") && e.contains(&producer))
+                            && refusals.len() == 1
+                            && refusals[0].contains(&producer)
                     }
                     None => actual == Ok(Some(expected.into())) && refusals.is_empty(),
                 };

@@ -48,6 +48,10 @@ pub(super) struct Route {
     pub(super) interface_model: Option<i32>,
     pub(super) interface_member: Option<(HostKind, MethodRef)>,
     registration_returns_value: bool,
+    /// The real member answers a `String` its receiver (or, for a static field, its class)
+    /// keeps in a field, so repeated reads are one Java object. The bridge encodes such an
+    /// answer once per receiver (`State::stored_string`).
+    pub(super) stored_string: bool,
 }
 
 /// What a route's model keeps of its arguments: listeners, consumers, deferred
@@ -235,6 +239,7 @@ impl Route {
                 && spec.member.name == "register"
                 && desc
                     == "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+            stored_string: stored_string(spec.kind, &spec.member),
             kind: spec.kind,
             member: spec.member,
             result_code: result.as_bytes()[0],
@@ -460,6 +465,30 @@ fn key_text(kind: RouteKind, owner: &str, name: &str, descriptor: &str) -> Membe
 
 fn key(kind: RouteKind, method: &MethodRef) -> MemberKey {
     key_text(kind, &method.owner, &method.name, &method.descriptor)
+}
+
+/// Accessors whose real body is `getfield; areturn` of a `String` field, so every call on one
+/// receiver answers the same object. Each was checked with `javap -c -p` on the 26.3 server jar.
+/// An accessor that builds its answer (`Identifier#toString`, `toLanguageKey`, `Component#getString`)
+/// answers a new `String` on each call, as the bridge already does, and is not listed.
+const STORED_STRING_ACCESSORS: &[(&str, &str)] = &[
+    ("net/minecraft/resources/Identifier", "getPath"),
+    ("net/minecraft/resources/Identifier", "getNamespace"),
+];
+
+/// Whether a route's answer is a `String` the real JVM keeps in a field (see
+/// `Route::stored_string`): a `String` field read, or a listed accessor.
+fn stored_string(kind: RouteKind, member: &MethodRef) -> bool {
+    match kind {
+        RouteKind::StaticField | RouteKind::InstanceField => {
+            member.descriptor == "Ljava/lang/String;"
+        }
+        RouteKind::Virtual => {
+            member.descriptor == "()Ljava/lang/String;"
+                && STORED_STRING_ACCESSORS.contains(&(member.owner.as_str(), member.name.as_str()))
+        }
+        RouteKind::Static => false,
+    }
 }
 
 #[cfg(test)]

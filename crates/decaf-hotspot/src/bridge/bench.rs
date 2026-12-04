@@ -116,6 +116,19 @@ fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<(Installation, JLongArray<'
             "(Lnet/neoforged/neoforge/attachment/IAttachmentCopyHandler;)Lnet/neoforged/neoforge/attachment/AttachmentType$Builder;",
             virtual_,
         ),
+        // A stored field's String (one object per receiver) and a built one (new each call).
+        route(
+            "net/minecraft/resources/Identifier",
+            "getPath",
+            "()Ljava/lang/String;",
+            virtual_,
+        ),
+        route(
+            "net/minecraft/resources/Identifier",
+            "toString",
+            "()Ljava/lang/String;",
+            virtual_,
+        ),
     ];
     let mut facts = Facts::default();
     // Return the Identifier through a Java stub the fixture can instantiate.
@@ -570,11 +583,16 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         let mut javac = Command::new("javac");
         javac.arg("--release").arg("25").arg("-d").arg(&out);
-        // Fixture stubs sit in their API's package, such as `net/minecraft/core`.
+        // Fixture stubs sit in their API's package, such as `net/minecraft/core`. H7's
+        // `decaf.rt.mixin.impl` compiles only against the Mixin jars, which this test does
+        // not load, so it is left out as `tests/neoforge/build.sh` leaves it out.
         fn java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
             for source in std::fs::read_dir(dir).unwrap() {
                 let path = source.unwrap().path();
                 if path.is_dir() {
+                    if path.ends_with("mixin/impl") {
+                        continue;
+                    }
                     java_sources(&path, out);
                 } else if path.extension().is_some_and(|ext| ext == "java") {
                     out.push(path);
@@ -686,6 +704,27 @@ mod tests {
                 with(|s| {
                     assert_eq!(s.backend.host().unknown_host_call_count(), 2);
                     assert_eq!(s.refusals.len(), 2);
+                    assert_eq!(s.stored_string_receivers(), 0);
+                });
+                // A stored field's String is one Java object per receiver, and leaves with
+                // the receiver's handle. The reads count nothing.
+                let receiver = env
+                    .call_static_method(PROBE, "storedStrings", "()J", &[])
+                    .and_then(|v| v.j())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                let start = Instant::now();
+                while with(|s| {
+                    s.handles.get(receiver).is_some() || s.stored_string_receivers() != 0
+                }) {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "a released receiver kept its stored Strings"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                with(|s| {
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 2);
+                    assert_eq!(s.refusals.len(), 2);
                 });
                 value_objects(env);
                 call(env, "checkInherited", "()V", &[]);
@@ -780,6 +819,11 @@ mod tests {
                             ("decaf/rt/ProtectedStub#getX()I", 1),
                             ("decaf/rt/ProtectedStub$Middle#getX()I", 1),
                         ],
+                        "{counts:?}"
+                    );
+                    // The cross-package call is counted under the mod class it named.
+                    assert!(
+                        counts.contains(&("probe/mod/CrossPackage#getX()I".into(), 1)),
                         "{counts:?}"
                     );
                 });
@@ -879,7 +923,9 @@ mod tests {
                     "{keys} keys of collected lambdas are still held"
                 );
                 // A sandbox native reached from a thread the bridge did not admit
-                // is a counted refusal, not an uncounted failure.
+                // is a counted refusal, not an uncounted failure, and it is counted
+                // once: under the outside-context count, which the verdicts add to
+                // the bridge's refusals, and not again as the `Refused` is built.
                 let (outside, refusals) =
                     with(|s| (super::super::outside_context_refusals(), s.refusals.len()));
                 let refused = env
@@ -891,13 +937,16 @@ mod tests {
                     "the foreign thread's console write was not refused"
                 );
                 with(|s| {
-                    assert!(
-                        super::super::outside_context_refusals() > outside,
-                        "the foreign thread's native was not refused"
+                    assert_eq!(
+                        super::super::outside_context_refusals(),
+                        outside + 1,
+                        "the foreign thread's native was not refused once"
                     );
-                    assert!(
-                        s.refusals.len() > refusals,
-                        "the foreign thread's refusal was not counted"
+                    assert_eq!(
+                        s.refusals.len(),
+                        refusals,
+                        "the foreign thread's refusal was counted twice: {:?}",
+                        &s.refusals[refusals..]
                     );
                 });
 

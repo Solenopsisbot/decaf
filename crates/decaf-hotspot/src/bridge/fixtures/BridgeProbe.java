@@ -18,6 +18,7 @@ import java.util.function.LongSupplier;
 public final class BridgeProbe {
     static final int POS = 0, REGISTRY = 1, BUS = 2, LIST = 3;
     static final int UNKNOWN_INT = 4, UNKNOWN_REF = 5, IDENTIFIER = 6;
+    static final int GET_PATH = 16, TO_STRING = 17;
 
     private record BlockPos(long handle) {
         int getX() { return (int) Bridge.invoke0(POS, handle); }
@@ -134,6 +135,15 @@ public final class BridgeProbe {
         ProtectedStub.lastRoute = -1;
         check(new ProtectedStub().getX() == 0 && ProtectedStub.lastRoute == ProtectedStub.ROUTE,
                 "a protected direct call changed route");
+        // The same inherited call from a mod class in another package, with that class's
+        // lookup: it links, and takes the alias route named for the mod's own class.
+        ProtectedStub.lastRoute = -1;
+        check(probe.mod.CrossPackage.callInherited() == 0, "an unmodelled protected member answered across packages");
+        check("linked".equals(SymbolicCall.lastLink),
+                "cross-package protected adapter fell back: " + SymbolicCall.lastLink);
+        check(ProtectedStub.lastRoute != -1 && ProtectedStub.lastRoute != ProtectedStub.ROUTE,
+                "cross-package protected call kept its declared route: " + ProtectedStub.lastRoute);
+        check(!SymbolicCall.parked(), "slot parked after a cross-package protected call");
     }
 
     /** How many identity entries and lambda keys the bridge's Java side still holds. */
@@ -320,6 +330,44 @@ public final class BridgeProbe {
         check(Bridge.linkHandle(b) != 0, "supplementary character");
         Reference.reachabilityFence(a);
         Reference.reachabilityFence(b);
+    }
+
+    /** The handle of the receiver {@link #storedStrings} read, once it is collected. */
+    private static long storedReceiver;
+
+    /**
+     * Read {@code Identifier.getPath} twice on one receiver, through a lane and the boxed
+     * path, and {@code toString} twice. On the JVM {@code getPath} is {@code getfield; areturn},
+     * so both reads are one object, and {@code toString} concatenates a new String on each
+     * call. Then let the receiver go, and answer its handle ID once it has been collected.
+     */
+    static long storedStrings() throws InterruptedException {
+        WeakReference<Object> receiver = storedStringReads();
+        for (int i = 0; i < 100 && receiver.get() != null; i++) {
+            System.gc();
+            Thread.sleep(10);
+        }
+        check(receiver.get() == null, "a kept String held its receiver alive");
+        return storedReceiver;
+    }
+
+    private static WeakReference<Object> storedStringReads() {
+        String namespace = "decaf", path = "probe";
+        Object id = Bridge.object2(IDENTIFIER, 0, Bridge.linkHandle(namespace), Bridge.linkHandle(path));
+        long handle = Bridge.linkHandle(id);
+        Object first = Bridge.object0(GET_PATH, handle);
+        check("probe".equals(first), "Identifier.getPath answered " + first);
+        check(Bridge.object0(GET_PATH, handle) == first, "two getPath reads on one receiver were two Strings");
+        check(Bridge.call(GET_PATH, id, new Object[0]) == first,
+                "the boxed getPath read was another String than the lane's");
+        Object text = Bridge.object0(TO_STRING, handle);
+        check("decaf:probe".equals(text), "Identifier.toString answered " + text);
+        Object again = Bridge.object0(TO_STRING, handle);
+        check(again != text && text.equals(again), "two toString calls were one String");
+        storedReceiver = handle;
+        Reference.reachabilityFence(namespace);
+        Reference.reachabilityFence(path);
+        return new WeakReference<>(id);
     }
 
     private record Collectable(WeakReference<Object> ref, long id) {}

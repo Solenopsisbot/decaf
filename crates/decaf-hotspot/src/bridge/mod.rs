@@ -97,6 +97,12 @@ pub struct State {
     upcalls: Vec<Option<Cached>>,
     pub refusals: Vec<String>,
     constructor_counts: BTreeMap<String, usize>,
+    /// The Java `String` each stored-field route last answered, by receiver handle (0 for a
+    /// static field) and route: `(route, text, string)`. A read that answers the same text
+    /// hands back the same object, as the field read does on the JVM. A receiver's entries
+    /// leave with its handle (`handle_released`), so the table stays as large as the live
+    /// receivers that were read.
+    stored_strings: HashMap<i64, Vec<(i32, String, GlobalRef)>>,
 }
 
 struct ModelPin {
@@ -439,6 +445,7 @@ impl State {
             upcalls: Vec::new(),
             refusals: Vec::new(),
             constructor_counts: BTreeMap::new(),
+            stored_strings: HashMap::new(),
         })
     }
 
@@ -636,8 +643,39 @@ impl State {
     /// A handle's value is gone: nothing crossed through it is live any more.
     fn handle_released(&mut self, id: i64) {
         self.live_lambdas.remove(&id);
+        self.stored_strings.remove(&id);
         self.attachment_handlers
             .retain(|(builder, _), _| *builder != id);
+    }
+
+    /// The Java `String` for a stored-field route's answer (`Route::stored_string`) on
+    /// `receiver` (a handle ID, or 0 for a static field): the object this route answered last
+    /// time on this receiver when the text is unchanged, otherwise a new one, kept for the next
+    /// read. On the JVM, reading one field twice gives one object.
+    fn stored_string<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        text: &str,
+        receiver: i64,
+        route: i32,
+    ) -> Result<JObject<'l>, Fail> {
+        let entries = self.stored_strings.entry(receiver).or_default();
+        if let Some((_, kept, object)) = entries.iter().find(|(r, _, _)| *r == route)
+            && kept == text
+        {
+            return Ok(env.new_local_ref(object.as_obj())?);
+        }
+        let object: JObject<'l> = env.new_string(text)?.into();
+        let global = env.new_global_ref(&object)?;
+        entries.retain(|(r, _, _)| *r != route);
+        entries.push((route, text.to_owned(), global));
+        Ok(object)
+    }
+
+    /// How many receivers have a stored-field `String` kept (`stored_string`).
+    #[cfg(test)]
+    pub fn stored_string_receivers(&self) -> usize {
+        self.stored_strings.len()
     }
 
     /// How many Java objects host models hold.
@@ -1464,7 +1502,14 @@ impl State {
                 self.keep_model_arguments(env, &route, receiver, &ids, &answer)?;
             }
         }
-        Ok(Produced::Value(answer, Arc::clone(&route.result)))
+        // A stored field's `String` keeps its identity per receiver; finding the receiver's
+        // handle is a reverse-index lookup, which only those routes pay for.
+        let stored = match (&receiver, route.stored_string) {
+            (_, false) => None,
+            (None, true) => Some(0),
+            (Some(value), true) => self.handles.id(value),
+        };
+        Ok(produced(&route, id, stored, answer))
     }
 
     /// `InterModComms.getMessages(key[, predicate])`. The queue is the host's
@@ -2038,7 +2083,28 @@ fn initialize_class(env: &mut JNIEnv, class: &str) -> Result<(), Fail> {
 pub(crate) enum Produced<'l> {
     /// The answer and its declared type, shared with the route.
     Value(Value, Arc<str>),
+    /// A stored field's `String` (`Route::stored_string`) read through route `route` on the
+    /// handle `receiver` (0 for a static field): encoded by `State::stored_string`.
+    Stored {
+        text: String,
+        receiver: i64,
+        route: i32,
+    },
     Imc(ImcRead<'l>),
+}
+
+/// A route's answer, ready to encode. `receiver` is the handle the call read (0 for a static
+/// field) when the route answers a stored field's `String` and the receiver has a handle; that
+/// answer is then encoded once per receiver, so repeated reads are one Java object.
+fn produced<'l>(route: &Route, id: i32, receiver: Option<i64>, answer: Value) -> Produced<'l> {
+    match (route.stored_string, receiver, answer) {
+        (true, Some(receiver), Value::Ref(Some(text))) => Produced::Stored {
+            text,
+            receiver,
+            route: id,
+        },
+        (_, _, answer) => Produced::Value(answer, Arc::clone(&route.result)),
+    }
 }
 
 /// An `InterModComms.getMessages` call. The queue is the host's; the
@@ -2134,6 +2200,21 @@ fn native_object<'l>(
     decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
         let (answer, ty) = match retrying(env, call) {
             Ok(Produced::Value(answer, ty)) => (answer, ty),
+            Ok(Produced::Stored {
+                text,
+                receiver,
+                route,
+            }) => {
+                return match retrying(env, |state, env| {
+                    state.stored_string(env, &text, receiver, route)
+                }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             // The predicate is mod code and may call into the bridge, so the
             // read finishes here with the state released.
             Ok(Produced::Imc(read)) => {
@@ -2320,7 +2401,12 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
 #[inline(never)]
 pub(crate) fn reject(env: &mut JNIEnv, fail: Fail) {
     if let Some(message) = context_refusal(&fail) {
+        // `context_refusal` counted this one under its own counter (outside the
+        // context, or re-entrant), which the verdicts add. The `Refused` it throws
+        // logs itself as it is built, and must not count it a second time.
+        ALREADY_COUNTED.set(true);
         let _ = env.throw_new("decaf/rt/Refused", message);
+        ALREADY_COUNTED.set(false);
     } else if !env.exception_check().unwrap_or(true) {
         let _ = env.throw_new(
             "java/lang/IllegalStateException",
