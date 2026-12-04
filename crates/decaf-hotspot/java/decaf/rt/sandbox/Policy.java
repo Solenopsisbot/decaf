@@ -2,7 +2,14 @@ package decaf.rt.sandbox;
 
 /** Classifies the symbolic member before HotSpot resolves or invokes it. */
 final class Policy {
-    enum Action { PASS, COUNT, REFUSE, MODEL, GUARD, INIT }
+    /**
+     * SELECT (H7 adversarial round, docs/hotspot/mixin.md) is never a {@link #direct} answer:
+     * {@link Rewrite} plans it for a call through a mod-declared abstract or interface method
+     * whose (name, descriptor) a JDK method gates ({@link GatedMembers}), and
+     * {@link Boundary} applies the selected JDK method's own action per receiver class.
+     * Appended, so the other ordinals in linked call sites keep their meaning.
+     */
+    enum Action { PASS, COUNT, REFUSE, MODEL, GUARD, INIT, SELECT }
 
     /** The tables a cold JVM must not build: javac turns each into a hash switch. */
     private static boolean fileModel(String name) {
@@ -356,11 +363,15 @@ final class Policy {
         }
         if (name.equals("parallelStream") && type.equals("()Ljava/util/stream/Stream;") &&
                 owner.startsWith("java/util/")) return Action.MODEL;
+        // H7 adversarial round: the trusted Mixin, MixinExtras and ASM jars (docs/hotspot/mixin.md).
+        if (LibraryPolicy.library(owner)) return LibraryPolicy.action(owner, name, type);
         if (!jdk(owner) || Audited.passes(owner, name, type)) return Action.PASS;
         return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
     }
 
     static boolean canGateMethods(String owner) {
+        // H7 adversarial round: a mod class may inherit a counted library method.
+        if (LibraryPolicy.library(owner)) return true;
         return jdk(owner) && (!Audited.purePackage(owner) ||
                 owner.startsWith("java/lang/invoke/") || owner.startsWith("java/lang/reflect/") ||
                 owner.startsWith("java/lang/ref/Cleaner") || owner.startsWith("java/lang/management/") ||
@@ -380,6 +391,14 @@ final class Policy {
                 || owner.startsWith("org/xml/sax/") || owner.startsWith("org/w3c/dom/")
                 || owner.startsWith("org/ietf/jgss/") || owner.startsWith("org/jcp/xml/dsig/")
                 || owner.startsWith("netscape/javascript/");
+    }
+
+    /**
+     * H7 adversarial round: an owner whose methods run as trusted code, never rewritten, so a
+     * call {@link Boundary} selects there keeps the site's policy instead of running directly.
+     */
+    static boolean trusted(String owner) {
+        return jdk(owner) || internal(owner) || LibraryPolicy.library(owner);
     }
 
     static boolean internal(String owner) {

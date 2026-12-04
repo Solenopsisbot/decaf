@@ -18,15 +18,16 @@ public final class Entrypoints {
     private static Object[] instances;
 
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
-            String[] weaveRefused, String[] weaveCounted, String side, String[] mixinRows, String[] rows) throws Exception {
+            String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
+            String[] rows) throws Exception {
         declarations = new Declaration[rows.length / 4];
         instances = new Object[declarations.length];
         for (int i = 0; i < declarations.length; i++) {
             int n = 4 * i;
             declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3]);
         }
-        var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted, side,
-                mixinRows);
+        var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
+                pluginCounted, side, mixinRows);
         Driver.loader = loader;
         Thread.currentThread().setContextClassLoader(loader);
         // H7: Mixin selects every config (and runs plugin onLoad) before the first mod class.

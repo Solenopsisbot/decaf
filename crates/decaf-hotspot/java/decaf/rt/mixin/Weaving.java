@@ -114,6 +114,17 @@ public interface Weaving {
     boolean mixinPackage(String name);
 
     /**
+     * H7 adversarial round: whether every config plugin gets exactly the calls Fabric's would,
+     * which holds when no mixin of any selected config was left to H5a ({@code left_to_h5a}
+     * is 0). A left-out mixin is never offered to its plugin's {@code shouldApplyMixin}, and
+     * every plugin's {@code acceptTargets} sees fewer targets, so state a plugin builds in those
+     * calls is not Fabric's. Collective's plugin initializes its {@code DuskConfig} classes from
+     * {@code shouldApplyMixin}. Only when this is true does the loader stop counting classes
+     * whose state an interpreted plugin set (docs/hotspot/mixin.md, "Plugin state").
+     */
+    boolean pluginsExact();
+
+    /**
      * Select every config now, as Fabric does before the first mod class loads: Mixin runs
      * each config plugin's {@code onLoad} here, in the mod loader, so a static a plugin sets
      * is the one the mod's own code later reads. Call it once the loader can weave, after
