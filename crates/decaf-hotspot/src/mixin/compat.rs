@@ -54,6 +54,39 @@ pub fn level(metadata: &Value) -> Option<i32> {
     Some(UNBOUNDED)
 }
 
+/// Whether `version` is newer than `than`, as Fabric orders versions, or `None` when either
+/// does not parse as a semantic version.
+pub fn newer(version: &str, than: &str) -> Option<bool> {
+    Some(Version::parse(version)?.cmp(&Version::parse(than)?) == Ordering::Greater)
+}
+
+/// Whether a dependency's version matcher (a string or an array of them) admits `version`,
+/// or `None` when Decaf cannot read the matcher or the version the way Fabric does.
+pub fn admits(matcher: &Value, version: &str) -> Option<bool> {
+    let version = Version::parse(version)?;
+    let above = |bound: &Option<(Version, bool)>| match bound {
+        None => true,
+        Some((min, inclusive)) => match version.cmp(min) {
+            Ordering::Greater => true,
+            Ordering::Equal => *inclusive,
+            Ordering::Less => false,
+        },
+    };
+    let below = |bound: &Option<(Version, bool)>| match bound {
+        None => true,
+        Some((max, inclusive)) => match version.cmp(max) {
+            Ordering::Less => true,
+            Ordering::Equal => *inclusive,
+            Ordering::Greater => false,
+        },
+    };
+    Some(
+        matcher_intervals(matcher)?
+            .iter()
+            .any(|interval| above(&interval.min) && below(&interval.max)),
+    )
+}
+
 /// A semantic version as Fabric compares it: numeric components (missing ones are 0),
 /// then the pre-release, where no pre-release ranks above any. Build metadata is ignored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,8 +387,25 @@ fn not(set: &[Interval]) -> Vec<Interval> {
 
 #[cfg(test)]
 mod tests {
-    use super::level;
+    use super::{admits, level, newer};
     use serde_json::json;
+
+    #[test]
+    fn matchers_admit_versions_like_fabric() {
+        assert_eq!(admits(&json!("*"), "0.5.4"), Some(true));
+        assert_eq!(admits(&json!(">=0.5.0"), "0.5.4"), Some(true));
+        assert_eq!(admits(&json!(">=0.9.0"), "0.5.4"), Some(false));
+        assert_eq!(admits(&json!("<0.5.4"), "0.5.4"), Some(false));
+        assert_eq!(admits(&json!("^0.5.0"), "0.5.4"), Some(true));
+        assert_eq!(admits(&json!("0.4.x"), "0.5.4"), Some(false));
+        assert_eq!(admits(&json!([">=0.9", "0.5.4"]), "0.5.4"), Some(true));
+        assert_eq!(admits(&json!(">=banana"), "0.5.4"), None);
+        assert_eq!(newer("0.9.0", "0.5.4"), Some(true));
+        assert_eq!(newer("0.5.4", "0.5.4"), Some(false));
+        assert_eq!(newer("0.5.4-beta.1", "0.5.4"), Some(false));
+        assert_eq!(newer("0.5.4+mc1.21", "0.5.4"), Some(false));
+        assert_eq!(newer("new", "0.5.4"), None);
+    }
 
     #[test]
     fn fabric_loader_0_19_3_table() {

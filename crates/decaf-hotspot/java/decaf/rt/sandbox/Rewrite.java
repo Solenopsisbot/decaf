@@ -60,6 +60,17 @@ public final class Rewrite {
         this.inputs = inputs;
     }
 
+    /**
+     * H7 (docs/hotspot/mixin.md): {@code type} (internal name) is defined from woven bytes,
+     * which {@link ClassInputs#woven} now answers. Forget its shape and every chain and site
+     * resolved through it: a class rewritten earlier may have read its jar bytes.
+     */
+    public void woven(String type) {
+        shapes.remove(type);
+        chains.values().removeIf(chain -> chain.inputs().contains(type));
+        sites.values().removeIf(resolution -> resolution.inputs().contains(type));
+    }
+
     public void validate(ClassModel model) {
         if (model.methods().stream().anyMatch(m -> (m.flags().flagsMask() & ClassFile.ACC_NATIVE) != 0)) {
             throw Bridge.refuse(model.thisClass().asInternalName() + "#native member");

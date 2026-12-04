@@ -71,7 +71,12 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub fn open(&self, env: &mut JNIEnv, facts: &JObject) -> Result<(), String> {
+    /// Open the mod loader in the JVM. H7: this also registers the weaver's counted-call
+    /// native first, and afterwards adds a failed Mixin open or config selection to
+    /// [`Plan::bootstrap_failures`], so every launcher that opens a plan stops before the
+    /// entrypoints the same way (docs/hotspot/mixin.md, "For launchers").
+    pub fn open(&mut self, env: &mut JNIEnv, facts: &JObject) -> Result<(), String> {
+        crate::mixin::register(env)?;
         let jars = crate::jstrings(env, &self.paths)?;
         let refused = crate::jstrings(env, &self.refused_classes)?;
         let counted = crate::jstrings(env, &self.counted_classes)?;
@@ -94,6 +99,8 @@ impl Plan {
             ],
         )
         .map_err(|_| crate::java_error(env))?;
+        self.bootstrap_failures
+            .extend(crate::mixin::start_failure(env)?);
         Ok(())
     }
 }

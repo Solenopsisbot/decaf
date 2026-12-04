@@ -38,12 +38,18 @@ import java.util.Set;
  *       A target no path supplies is skipped by Mixin with a warning, exactly as real Fabric
  *       does for an optional mod that is absent, so it does not block weaving.</li>
  *   <li><b>Left to H5a</b>: a target is a parent class (a shim, a game library, Fabric API's
- *       host-modelled implementation) or a game name ({@code net.minecraft.},
- *       {@code com.mojang.}) the shims lack. Mixin never sees the class. The interpreter's
- *       load decisions and Decaf's mixin-to-hook routing keep owning it, exactly as before H7.
- *       If such a mixin also targets a mod class, that mod class would run without part of
- *       its real weave: every load of it is counted.</li>
+ *       host-modelled implementation) or a game or loader name ({@code net.minecraft.},
+ *       {@code com.mojang.}, {@code net.fabricmc.}) no mod jar supplies. Mixin never sees the
+ *       class. The interpreter's load decisions and Decaf's mixin-to-hook routing keep owning
+ *       the game part, exactly as before H7. Every other class such a mixin targets would run
+ *       without part of its real weave, so every load of it counts: a mod class it also
+ *       targets, and a game library (Gson, Guava, fastutil, netty, JOML, LWJGL...) Knot would
+ *       weave but the parent loader defines here. If the config is {@code required}, a mod
+ *       target loaded before selection finished is refused, as Fabric fails it.</li>
  * </ul>
+ *
+ * <p>Ownership comes first: a class a mod jar supplies is a mod class even in a
+ * {@code net.minecraft} package.
  *
  * <p>The served document is the original with its {@code mixins}, {@code client} and
  * {@code server} lists reduced to the woven entries; every other key (package, plugin,
@@ -68,6 +74,12 @@ final class Configs {
     final List<Selected> selected = new ArrayList<>();
     /** Mod classes a mixin left out of the weave also targets: every load counts. */
     final Set<String> unwoven = new LinkedHashSet<>();
+    /** The subset of {@link #unwoven} a {@code required} config's left-out mixin targets. */
+    final Set<String> unwovenRequired = new LinkedHashSet<>();
+    /** Parent library classes (not shims, not the JDK or log4j) a left-out mixin targets. */
+    final Set<String> unwovenParents = new LinkedHashSet<>();
+    /** Every target of every mixin given to Mixin. */
+    final Set<String> keptTargets = new LinkedHashSet<>();
     int woven;
     int excluded;
     /** Every selected config's {@code package}, with a trailing dot. */
@@ -91,8 +103,15 @@ final class Configs {
      */
     void read(String[] rows) throws IOException {
         Map<String, String> owner = new LinkedHashMap<>();
+        URL extras = loader.getResource(MIXINEXTRAS_CONFIG);
+        boolean extrasAdded = extras == null;
         for (int i = 0; i + 3 < rows.length; i += 4) {
             String modId = rows[i], path = rows[i + 1];
+            // Fabric adds the builtin MixinExtras mod's config at its place in mod-id order.
+            if (!extrasAdded && modId.compareTo(MIXINEXTRAS_ID) > 0) {
+                addExtras(owner, extras);
+                extrasAdded = true;
+            }
             int compat = Integer.parseInt(rows[i + 2]);
             int jar = Integer.parseInt(rows[i + 3]);
             // The host supplies MixinExtras and adds its one config below. A copy a mod
@@ -106,10 +125,16 @@ final class Configs {
             URL url = jar >= 0 && jar < urls.length ? java.net.URI.create("jar:" + urls[jar] + "!/" + path).toURL() : loader.getResource(path);
             add(path, modId, compat, read(url, path));
         }
-        URL extras = loader.getResource(MIXINEXTRAS_CONFIG);
-        if (extras != null && !owner.containsKey(MIXINEXTRAS_CONFIG)) {
-            add(MIXINEXTRAS_CONFIG, MIXINEXTRAS_ID, MIXINEXTRAS_COMPAT, read(extras, MIXINEXTRAS_CONFIG));
+        if (!extrasAdded) addExtras(owner, extras);
+    }
+
+    private void addExtras(Map<String, String> owner, URL extras) throws IOException {
+        if (owner.putIfAbsent(MIXINEXTRAS_CONFIG, MIXINEXTRAS_ID) != null) {
+            throw new IllegalStateException(String.format(
+                    "Non-unique Mixin config name %s used by the mods %s and %s",
+                    MIXINEXTRAS_CONFIG, owner.get(MIXINEXTRAS_CONFIG), MIXINEXTRAS_ID));
         }
+        add(MIXINEXTRAS_CONFIG, MIXINEXTRAS_ID, MIXINEXTRAS_COMPAT, read(extras, MIXINEXTRAS_CONFIG));
     }
 
     private static JsonObject read(URL url, String path) throws IOException {
@@ -123,6 +148,7 @@ final class Configs {
         String pkg = config.has("package") && config.get("package").isJsonPrimitive()
                 ? config.get("package").getAsString() : "";
         if (!pkg.isEmpty()) packages.add(pkg + ".");
+        boolean required = config.get("required") instanceof JsonElement r && r.isJsonPrimitive() && r.getAsBoolean();
         int keptHere = 0, droppedHere = 0;
         for (String list : new String[] {"mixins", "client", "server"}) {
             if (!(config.get(list) instanceof JsonArray entries)) continue;
@@ -138,10 +164,14 @@ final class Configs {
                 // the compatibility level changes how Mixin applies injectors.
                 if (compat >= 0 && weaves(name, applies)) {
                     kept.add(entry);
-                    if (applies) keptHere++;
+                    if (applies) {
+                        keptHere++;
+                        List<String> targets = targets(name);
+                        if (targets != null) keptTargets.addAll(targets);
+                    }
                 } else if (applies) {
                     droppedHere++;
-                    unwovenTargets(name);
+                    unwovenTargets(name, required);
                 }
             }
             config.add(list, kept);
@@ -158,21 +188,49 @@ final class Configs {
         // Unreadable or not a @Mixin class: Mixin itself reports it, as on real Fabric.
         if (targets == null) return true;
         for (String target : targets) {
-            if (isGame(target) || owners.owner(target) == Weaving.PARENT) return false;
+            int owner = owners.owner(target);
+            if (owner == Weaving.MOD) continue;
+            if (isGame(target) || owner == Weaving.PARENT) return false;
         }
         return true;
     }
 
-    private void unwovenTargets(String name) {
+    private void unwovenTargets(String name, boolean required) {
         List<String> targets = targets(name);
         if (targets == null) return;
         for (String target : targets) {
-            if (!isGame(target) && owners.owner(target) == Weaving.MOD) unwoven.add(target);
+            int owner = owners.owner(target);
+            if (owner == Weaving.MOD) {
+                unwoven.add(target);
+                if (required) unwovenRequired.add(target);
+            } else if (owner == Weaving.PARENT && !isGame(target) && knotTransforms(target)) {
+                unwovenParents.add(target);
+            }
         }
     }
 
+    /**
+     * A game, game-engine or loader name: the shims and Decaf's host own these, so a mixin
+     * into one is H5a's (hooks, interface mixins, counts). Fabric API classes missing from the
+     * shims count here too, never as an absent optional mod.
+     */
     private static boolean isGame(String name) {
-        return name.startsWith("net.minecraft.") || name.startsWith("com.mojang.");
+        return name.startsWith("net.minecraft.") || name.startsWith("com.mojang.")
+                || name.startsWith("net.fabricmc.");
+    }
+
+    /**
+     * Whether Knot would hand this parent class to Mixin. It transforms every class it loads
+     * except the JDK's (the platform loader defines them) and log4j's; Mixin, ASM and
+     * MixinExtras are the weaver itself.
+     */
+    private static boolean knotTransforms(String name) {
+        for (String prefix : new String[] {"java.", "javax.", "jdk.", "sun.", "com.sun.",
+                "org.apache.logging.log4j.", "org.spongepowered.", "org.objectweb.asm.",
+                "com.llamalad7.mixinextras."}) {
+            if (name.startsWith(prefix)) return false;
+        }
+        return true;
     }
 
     private final Map<String, List<String>> targetCache = new LinkedHashMap<>();

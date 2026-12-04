@@ -218,7 +218,12 @@ public class ModClassLoader extends URLClassLoader {
         // and the Mixin build, none of which the jar's own fingerprint covers.
         String key = RewriteCache.key(url, null);
         byte[] woven = weave(name, bytes);
-        if (woven != bytes) key += "\nmixin " + ClassInputs.digest(woven);
+        if (woven != bytes) {
+            key += "\nmixin " + ClassInputs.digest(woven);
+            // H7: H6's hierarchy queries read the woven class, mixin-added supertypes included.
+            inputs.woven(name.replace('.', '/'), woven);
+            sandbox.woven(name.replace('.', '/'));
+        }
         bytes = transform(woven, key);
         transformNanos += System.nanoTime() - t0;
         return defineClass(name, bytes, 0, bytes.length);

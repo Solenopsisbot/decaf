@@ -164,6 +164,13 @@ final class FabricClassLoader extends ModClassLoader {
             counts.incrementAndGet(index);
             if (refuses[index]) throw new Refused("Mixin transformation of " + name + " failed");
         }
+        Class<?> type = select(name, resolve);
+        // H7: a class whose weave is uncertain counts on every load, a parent library's too.
+        if (weaving != null) weaving.loaded(name);
+        return type;
+    }
+
+    private Class<?> select(String name, boolean resolve) throws ClassNotFoundException {
         if (parentFirst(name)) return super.loadClass(name, resolve);
         synchronized (getClassLoadingLock(name)) {
             Class<?> type = findLoadedClass(name);

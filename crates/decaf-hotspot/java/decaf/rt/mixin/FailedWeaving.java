@@ -1,0 +1,59 @@
+package decaf.rt.mixin;
+
+import decaf.rt.Refused;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * H7: the weave of a launch whose Mixin could not be opened: a second Fabric launch in one
+ * JVM (Mixin is a JVM-wide singleton), two mods naming one config, an unreadable config, or
+ * an unregistered {@link Counted}. The launcher reports {@link #failure} as a bootstrap
+ * failure, so no entrypoint runs; a mod class that loads anyway is refused and counted.
+ */
+final class FailedWeaving implements Weaving {
+    private final String failure;
+    private final List<String> counts = new ArrayList<>();
+
+    FailedWeaving(String failure) {
+        this.failure = failure;
+    }
+
+    @Override
+    public synchronized byte[] weave(String name, byte[] bytes) {
+        counts.add(name);
+        throw new Refused("Mixin could not start before " + name + " loaded: " + failure);
+    }
+
+    @Override
+    public byte[] generate(String name) {
+        return null;
+    }
+
+    @Override
+    public void loaded(String name) {}
+
+    @Override
+    public synchronized String[] counts() {
+        return counts.toArray(String[]::new);
+    }
+
+    @Override
+    public String summary() {
+        return "{\"weaver\":null,\"failure\":\"" + failure.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replaceAll("[\\x00-\\x1f]", " ") + "\"}";
+    }
+
+    @Override
+    public boolean mixinPackage(String name) {
+        return false;
+    }
+
+    @Override
+    public void start() {}
+
+    @Override
+    public String failure() {
+        return failure;
+    }
+}

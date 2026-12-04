@@ -6,20 +6,51 @@
 //! counted calls:
 //!
 //! - [`config_rows`]: every selected mod's configs for this side, in Fabric's order, with
-//!   the mod id and its `fabric-compat` level ([`compat::level`]);
-//! - [`record_loads`]: one `Owner#<load>()V` per load of a mod class the weave left
-//!   incomplete (a mixin that also targets a game class stays with H5a's guards), and per
-//!   failed transformation (Mixin rejected the weave; the class load was refused).
+//!   the mod id and its `fabric-compat` level ([`compat::level`]); it refuses a mod set in
+//!   which Fabric would run another MixinExtras than the host's;
+//! - [`register`]: the counted-call total the weaver reads around selection and each weave;
+//! - [`start_failure`]: why Mixin could not open or select, as a bootstrap failure;
+//! - [`record_loads`]: one `Owner#<load>()V` per load of a class whose weave is uncertain
+//!   (see `MixinWeaver`), and per failed transformation (Mixin rejected the weave; the class
+//!   load was refused).
+//!
+//! `loader::fabric::Plan::open` calls [`register`] and [`start_failure`] itself, so every
+//! launcher that opens a plan (`loader::run`, H10's embedded launch) gets both.
 //!
 //! Game (shim) targets are not woven: they keep H5a's counted loads and Decaf's
 //! mixin-to-hook routing, unchanged.
 pub mod compat;
 
 use horizon_native_java::{Host, MethodRef};
-use jni::JNIEnv;
-use jni::objects::{JObjectArray, JString};
+use jni::objects::{JClass, JObjectArray, JString};
+use jni::{JNIEnv, NativeMethod};
 use serde_json::Value;
+use std::ffi::c_void;
 use std::io::Read;
+
+/// The MixinExtras the host runs: the copy Fabric Loader 0.19.3 bundles as the builtin mod
+/// `mixinextras` (`scripts/fetch_mixin.sh` pins its jar).
+pub const MIXINEXTRAS_VERSION: &str = "0.5.4";
+
+/// Register `decaf.rt.mixin.Counted`'s native. The weaver calls it once while opening and
+/// fails closed (a recorded launch failure) when it is missing.
+pub fn register(env: &mut JNIEnv) -> Result<(), String> {
+    env.register_native_methods(
+        "decaf/rt/mixin/Counted",
+        &[NativeMethod {
+            name: "total".into(),
+            sig: "()J".into(),
+            fn_ptr: counted_total as *mut c_void,
+        }],
+    )
+    .map_err(|e| format!("RegisterNatives (mixin): {e}"))
+}
+
+extern "system" fn counted_total(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
+    decaf_hotspot::native::boundary(&mut env, -1, |_| {
+        crate::bridge::with(|s| s.unknown_count() as i64)
+    })
+}
 
 /// The four strings per config that `decaf.rt.mixin.Weaving.open` takes: mod id, config
 /// path, `fabric-compat` (or -1 when Decaf cannot compute Fabric's level) and the jar's
@@ -37,12 +68,46 @@ pub fn config_rows(
         let Some(id) = metadata.get("id").and_then(Value::as_str) else {
             continue;
         };
+        mixinextras_matches(path, id, &metadata)?;
         let compat = compat::level(&metadata).unwrap_or(-1);
         for config in side_configs(&metadata, client) {
             rows.extend([id.to_owned(), config, compat.to_string(), index.to_string()]);
         }
     }
     Ok(rows)
+}
+
+/// Refuse a mod set in which Fabric would run another MixinExtras than the host's.
+///
+/// Fabric resolves `mixinextras` like any mod id: a mod that nests a newer copy replaces the
+/// builtin one, and a mod that depends on a range without the builtin version selects a
+/// copy in that range or fails. The host's MixinExtras is fixed on the parent class path
+/// when the JVM starts, and H10's embedded launch shares that JVM, so Decaf cannot swap the
+/// copy per mod set; it refuses the launch instead of running 0.5.4 silently.
+fn mixinextras_matches(path: &str, id: &str, metadata: &Value) -> Result<(), String> {
+    if id == "mixinextras" {
+        let version = metadata
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if compat::newer(version, MIXINEXTRAS_VERSION) != Some(false) {
+            return Err(format!(
+                "{path}: Fabric would run the bundled MixinExtras {version} (the newest copy \
+                 wins); Decaf runs only MixinExtras {MIXINEXTRAS_VERSION}"
+            ));
+        }
+    }
+    if let Some(matcher) = metadata
+        .get("depends")
+        .and_then(|deps| deps.get("mixinextras"))
+        && compat::admits(matcher, MIXINEXTRAS_VERSION) != Some(true)
+    {
+        return Err(format!(
+            "{path}: mod {id} depends on mixinextras {matcher}, which Decaf's MixinExtras \
+             {MIXINEXTRAS_VERSION} does not satisfy"
+        ));
+    }
+    Ok(())
 }
 
 /// `LoaderModMetadata.getMixinConfigs(env)`: a string entry applies on both sides; an
@@ -179,8 +244,22 @@ fn strings(env: &mut JNIEnv, method: &str) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::side_configs;
+    use super::{mixinextras_matches, side_configs};
     use serde_json::json;
+
+    #[test]
+    fn only_the_hosts_mixinextras_runs() {
+        let check =
+            |id: &str, metadata: serde_json::Value| mixinextras_matches("m.jar", id, &metadata);
+        assert!(check("mixinextras", json!({"version": "0.5.4"})).is_ok());
+        assert!(check("mixinextras", json!({"version": "0.4.1"})).is_ok());
+        assert!(check("mixinextras", json!({"version": "0.9.0"})).is_err());
+        assert!(check("mixinextras", json!({"version": "${version}"})).is_err());
+        assert!(check("user", json!({"depends": {"mixinextras": ">=0.3.5"}})).is_ok());
+        assert!(check("user", json!({"depends": {"mixinextras": ">=0.9.0"}})).is_err());
+        assert!(check("user", json!({"depends": {"mixinextras": 5}})).is_err());
+        assert!(check("user", json!({"depends": {"fabricloader": ">=0.15"}})).is_ok());
+    }
 
     #[test]
     fn configs_follow_fabric_environment_entries() {

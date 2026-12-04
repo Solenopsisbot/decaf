@@ -44,9 +44,17 @@ public interface Weaving {
     byte[] generate(String name);
 
     /**
-     * Classes whose load Decaf counts as unknown, one entry per load: mod classes a selected
-     * mixin targets but this weave leaves out, and classes whose transformation failed.
-     * The launcher counts each as {@code Owner#<load>()V}.
+     * Called by the mod loader after every {@code loadClass} that answered a class, the
+     * parent's included. Counts the load if the class's weave is uncertain: a mod class a
+     * left-out mixin also targets, a game library Knot would weave but Decaf cannot, or a
+     * class whose weave followed a counted call.
+     */
+    void loaded(String name);
+
+    /**
+     * Classes whose load Decaf counts as unknown, one entry per load: see {@link #loaded},
+     * plus classes whose transformation failed or that loaded before selection where Fabric
+     * fails. The launcher counts each as {@code Owner#<load>()V}.
      */
     String[] counts();
 
@@ -68,11 +76,17 @@ public interface Weaving {
      */
     void start();
 
-    /** Why {@link #start} failed, or null; once set, every {@link #weave} refuses. */
+    /**
+     * Why opening or {@link #start} failed, or null; once set, every {@link #weave} refuses.
+     * {@code loader::fabric::Plan::open} reports it as a bootstrap failure, so no entrypoint
+     * runs (docs/hotspot/mixin.md, "Failure model").
+     */
     String failure();
 
     /**
-     * Start Mixin for this mod set, or return null when the Mixin libraries are absent.
+     * Start Mixin for this mod set, or return null when the Mixin libraries are absent. A
+     * failure to open (see {@link FailedWeaving}) answers a weaving whose {@link #failure}
+     * says why; this method does not throw.
      *
      * @param loader the mod class loader: Mixin reads class bytes and resources through it
      *     and loads config plugins with it
@@ -94,11 +108,21 @@ public interface Weaving {
             return (Weaving) impl.getMethod("open", ClassLoader.class, Owners.class, String.class, String[].class)
                     .invoke(null, loader, owners, side, rows);
         } catch (InvocationTargetException e) {
-            if (e.getCause() instanceof RuntimeException runtime) throw runtime;
-            if (e.getCause() instanceof Error error) throw error;
-            throw new IllegalStateException(e.getCause());
-        } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException(e);
+            return new FailedWeaving(describe(e.getCause()));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            return new FailedWeaving(describe(e));
         }
+    }
+
+    /** The exception chain in one line: Mixin wraps the reason in one or two errors. */
+    static String describe(Throwable t) {
+        var out = new StringBuilder();
+        java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (Throwable at = t; at != null && seen.add(at); at = at.getCause()) {
+            if (out.length() > 0) out.append(" <- ");
+            out.append(at.getClass().getName());
+            if (at.getMessage() != null) out.append(": ").append(at.getMessage());
+        }
+        return out.length() > 2000 ? out.substring(0, 2000) : out.toString();
     }
 }

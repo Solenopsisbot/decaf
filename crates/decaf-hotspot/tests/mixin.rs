@@ -873,3 +873,796 @@ public class KeepMixin { /** @author d @reason t */ @Overwrite public static int
     let calls = direct["unknown_host_calls"].to_string();
     assert!(calls.contains("demo/mixin/KeepMixin#<load>()V"), "{direct}");
 }
+
+// H7 review round: each of these started as a reviewer's probe of a silent wrong answer.
+
+const PLUGIN_TEMPLATE: &str = r#"package demo;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class Plug implements IMixinConfigPlugin {
+    public void onLoad(String mixinPackage) { ONLOAD }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { SHOULD }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#;
+
+/// A config plugin with this `onLoad` body and `shouldApplyMixin` body.
+fn plugin(on_load: &str, should_apply: &str) -> String {
+    PLUGIN_TEMPLATE
+        .replace("ONLOAD", on_load)
+        .replace("SHOULD", should_apply)
+}
+
+const COUNT_TARGET: &str =
+    "package demo; public class Target { public static int count() { return 5; } }";
+
+/// The entrypoint reports what it saw by failing with it: `observed(report)` reads it back.
+const OBSERVE: &str = r#"package demo; public class Observe { public static void run() {
+    throw new AssertionError("OBSERVED count=" + Target.count());
+} }"#;
+
+/// `count()` answers 42 once woven.
+const COUNT_MIXIN: &str = r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(demo.Target.class)
+public class OnlyMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#;
+
+/// The text after `OBSERVED ` in the report's failures, or "" when no entrypoint ran.
+fn observed(report: &Value) -> String {
+    let failed = report["failed"].to_string();
+    failed
+        .split("OBSERVED ")
+        .nth(1)
+        .and_then(|rest| rest.split(" (at ").next())
+        .map(|seen| seen.split(['"', '\\']).next().unwrap_or("").to_owned())
+        .unwrap_or_default()
+}
+
+fn counted(report: &Value, class: &str) -> bool {
+    report["unknown_host_calls"]
+        .to_string()
+        .contains(&format!("{class}#<load>()V"))
+}
+
+/// A plugin's `onLoad` loads a mod class that a left-out mixin (it also targets a game
+/// class) targets. Fabric fails a `required` config with `MixinTargetAlreadyLoadedException`;
+/// Decaf refuses the load, and the launch stops before any entrypoint. Without `required`,
+/// Fabric runs the class unwoven, which Decaf cannot know is the same: every load counts.
+#[test]
+fn early_load_of_a_left_out_target_refuses_when_required() {
+    let work = work("early-left");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        (
+            "demo/Plug.java",
+            &plugin("demo.Target.count();", "return true;"),
+        ),
+        (
+            "demo/mixin/BothMixin.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(value = demo.Target.class, targets = "net.minecraft.server.MinecraftServer")
+public class BothMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true, require = 0)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+        ),
+    ]);
+    for required in [true, false] {
+        let config = format!(
+            r#"{{"required":{required},"package":"demo.mixin","plugin":"demo.Plug","mixins":["BothMixin"]}}"#
+        );
+        let jar = rt.jar(
+            &format!("early-{required}.jar"),
+            json!({"id":"early","version":"1","mixins":["early.mixins.json"],
+                   "entrypoints":{"main":["demo.Observe::run"]}}),
+            &[
+                "demo/Target",
+                "demo/Observe",
+                "demo/Plug",
+                "demo/mixin/BothMixin",
+            ],
+            vec![("early.mixins.json", config.into_bytes())],
+        );
+        let report = rt.launch(&[&jar], "main", true, "");
+        assert!(counted(&report, "demo/Target"), "{report}");
+        if required {
+            assert_eq!(report["verdict"], "refused", "{report}");
+            let failed = report["failed"].to_string();
+            assert!(
+                failed.contains("mixin config selection")
+                    && failed.contains("MixinTargetAlreadyLoadedException"),
+                "{report}"
+            );
+            assert_eq!(observed(&report), "", "{report}");
+        } else {
+            assert_eq!(observed(&report), "count=5", "{report}");
+        }
+    }
+}
+
+/// The same early load of a target Mixin itself weaves: Mixin's own check answers, as on
+/// Fabric (a `required` config stops the launch; otherwise Mixin skips the loaded target).
+#[test]
+fn early_load_of_a_woven_target_follows_mixin() {
+    let work = work("early-woven");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        (
+            "demo/Plug.java",
+            &plugin("demo.Target.count();", "return true;"),
+        ),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ]);
+    for required in [true, false] {
+        let config = format!(
+            r#"{{"required":{required},"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin"]}}"#
+        );
+        let jar = rt.jar(
+            &format!("early-{required}.jar"),
+            json!({"id":"early","version":"1","mixins":["early.mixins.json"],
+                   "entrypoints":{"main":["demo.Observe::run"]}}),
+            &[
+                "demo/Target",
+                "demo/Observe",
+                "demo/Plug",
+                "demo/mixin/OnlyMixin",
+            ],
+            vec![("early.mixins.json", config.into_bytes())],
+        );
+        let report = rt.launch(&[&jar], "main", true, "");
+        eprintln!("early woven required={required}: {report}");
+        if required {
+            assert_eq!(report["verdict"], "refused", "{report}");
+            assert!(
+                report["failed"]
+                    .to_string()
+                    .contains("mixin config selection"),
+                "{report}"
+            );
+            assert_eq!(observed(&report), "", "{report}");
+        } else {
+            assert_eq!(observed(&report), "count=5", "{report}");
+        }
+    }
+}
+
+/// A mixin into a game library the parent loader supplies (Gson). Knot would weave it;
+/// here the parent defines it, so the mixin is left out, the class is counted once when
+/// selection ends and again on every load through the mod loader, never run silently.
+#[test]
+fn library_target_is_counted() {
+    let work = work("library");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "lib/mixin/GsonMixin.java",
+            r#"package lib.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(com.google.gson.JsonPrimitive.class)
+public class GsonMixin {
+    @Inject(method = "getAsString", at = @At("HEAD"), cancellable = true)
+    private void woven(CallbackInfoReturnable<String> cir) { cir.setReturnValue("woven"); }
+}"#,
+        ),
+        (
+            "lib/Use.java",
+            r#"package lib; public class Use { public static void run() {
+    throw new AssertionError("OBSERVED gson=" + new com.google.gson.JsonPrimitive("plain").getAsString());
+} }"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "lib.jar",
+        json!({"id":"libmix","version":"1","mixins":["lib.mixins.json"],"entrypoints":{"main":["lib.Use::run"]}}),
+        &["lib/Use", "lib/mixin/GsonMixin"],
+        vec![(
+            "lib.mixins.json",
+            br#"{"required":true,"package":"lib.mixin","mixins":["GsonMixin"]}"#.to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_eq!(report["mixin"]["left_to_h5a"], 1, "{report}");
+    assert_eq!(
+        report["mixin"]["unwoven_library_targets"],
+        json!(["com.google.gson.JsonPrimitive"]),
+        "{report}"
+    );
+    assert!(
+        counted(&report, "com/google/gson/JsonPrimitive"),
+        "{report}"
+    );
+    assert_eq!(observed(&report), "gson=plain", "{report}");
+}
+
+/// A class a mod jar supplies is the mod's even in a `net.minecraft` package: Mixin weaves it.
+#[test]
+fn mod_class_in_a_game_package_weaves() {
+    let work = work("mcpkg");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "net/minecraft/decafprobe/Owned.java",
+            "package net.minecraft.decafprobe; public class Owned { public static int count() { return 5; } }",
+        ),
+        (
+            "own/mixin/OwnedMixin.java",
+            r#"package own.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(net.minecraft.decafprobe.Owned.class)
+public class OwnedMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+        ),
+        (
+            "own/Use.java",
+            r#"package own; public class Use { public static void run() {
+    throw new AssertionError("OBSERVED owned=" + net.minecraft.decafprobe.Owned.count());
+} }"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "mcpkg.jar",
+        json!({"id":"mcpkg","version":"1","mixins":["own.mixins.json"],"entrypoints":{"main":["own.Use::run"]}}),
+        &[
+            "net/minecraft/decafprobe/Owned",
+            "own/Use",
+            "own/mixin/OwnedMixin",
+        ],
+        vec![(
+            "own.mixins.json",
+            br#"{"required":true,"package":"own.mixin","mixins":["OwnedMixin"]}"#.to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_eq!(report["mixin"]["left_to_h5a"], 0, "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    assert_eq!(observed(&report), "owned=42", "{report}");
+}
+
+/// A Fabric API class the shims lack is the game's, never an absent optional mod: the
+/// mixin stays with H5a and the mod class it also targets counts on load.
+#[test]
+fn missing_fabric_api_target_is_left_to_h5a() {
+    let work = work("fapi");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        (
+            "demo/mixin/ApiMixin.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(value = demo.Target.class, targets = "net.fabricmc.fabric.impl.decafprobe.Missing")
+public class ApiMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true, require = 0)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "fapi.jar",
+        json!({"id":"fapi","version":"1","mixins":["fapi.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
+        &["demo/Target", "demo/Observe", "demo/mixin/ApiMixin"],
+        vec![(
+            "fapi.mixins.json",
+            br#"{"package":"demo.mixin","mixins":["ApiMixin"]}"#.to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_eq!(report["mixin"]["left_to_h5a"], 1, "{report}");
+    assert!(counted(&report, "demo/Target"), "{report}");
+    assert_eq!(observed(&report), "count=5", "{report}");
+}
+
+/// A mod nests a newer MixinExtras. Fabric resolves `mixinextras` like any mod id, so the
+/// newest copy would run; the host runs only 0.5.4, so the launch is refused.
+#[test]
+fn bundled_newer_mixinextras_refuses() {
+    let work = work("mixinextras");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let fake = work.0.join("fakemx");
+    fs::create_dir_all(&fake).unwrap();
+    let src = write(
+        &work
+            .0
+            .join("fakesrc/com/llamalad7/mixinextras/MixinExtrasBootstrap.java"),
+        "package com.llamalad7.mixinextras; public class MixinExtrasBootstrap { public static String getVersion() { return \"0.9.0-probe\"; } public static void init() {} }",
+    );
+    javac(&[], &[src], &fake);
+    let fake_jar = jar(
+        json!({"schemaVersion":1,"id":"mixinextras","version":"0.9.0","provides":["com_github_llamalad7_mixinextras"]}),
+        vec![(
+            "com/llamalad7/mixinextras/MixinExtrasBootstrap.class",
+            fs::read(fake.join("com/llamalad7/mixinextras/MixinExtrasBootstrap.class")).unwrap(),
+        )],
+    );
+    rt.compile(&[(
+        "mx/Use.java",
+        r#"package mx; public class Use { public static void run() {
+    throw new AssertionError("OBSERVED mixinextras=" + com.llamalad7.mixinextras.MixinExtrasBootstrap.getVersion());
+} }"#,
+    )]);
+    for depends in [">=0.9.0", "*"] {
+        let modjar = rt.jar(
+            &format!("mx-{}.jar", depends.len()),
+            json!({"id":"mxuser","version":"1","depends":{"mixinextras":depends},
+                   "jars":[{"file":"META-INF/jars/mixinextras-fabric-0.9.0.jar"}],
+                   "mixins":["mx.mixins.json"],"entrypoints":{"main":["mx.Use::run"]}}),
+            &["mx/Use"],
+            vec![
+                (
+                    "mx.mixins.json",
+                    br#"{"required":true,"package":"mx.mixin","mixins":[]}"#.to_vec(),
+                ),
+                (
+                    "META-INF/jars/mixinextras-fabric-0.9.0.jar",
+                    fake_jar.clone(),
+                ),
+            ],
+        );
+        let report = rt.launch(&[&modjar], "main", true, "");
+        assert_eq!(report["verdict"], "refused", "{report}");
+        assert!(report.to_string().contains("MixinExtras 0.5.4"), "{report}");
+        assert_eq!(observed(&report), "", "{report}");
+    }
+}
+
+/// Fabric adds the builtin MixinExtras config at its place in mod-id order, not last.
+#[test]
+fn mixinextras_config_takes_its_mod_id_place() {
+    let work = work("order-mx");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+    ]);
+    let target = rt.jar(
+        "target.jar",
+        json!({"id":"target","version":"1","entrypoints":{"main":["demo.Observe::run"]}}),
+        &["demo/Target", "demo/Observe"],
+        vec![],
+    );
+    let mut jars = vec![target];
+    for id in ["aaa", "zzz"] {
+        let config = format!("{id}.mixins.json");
+        jars.push(rt.jar(
+            &format!("{id}.jar"),
+            json!({"id":id,"version":"1","mixins":[config.clone()]}),
+            &[],
+            vec![(
+                config.as_str(),
+                format!(r#"{{"package":"{id}.mixin","mixins":[]}}"#).into_bytes(),
+            )],
+        ));
+    }
+    let paths: Vec<&Path> = jars.iter().map(PathBuf::as_path).collect();
+    let report = rt.launch(&paths, "main", true, "");
+    assert_eq!(
+        report["mixin"]["config_order"],
+        json!(["aaa", "mixinextras", "zzz"]),
+        "{report}"
+    );
+}
+
+/// Only the mixin jar changes between launches that share one rewrite cache: each launch
+/// must run its own weave.
+#[test]
+fn rewrite_cache_follows_the_mixin_jar() {
+    let work = work("cache-mixin");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+    ]);
+    let target = rt.jar(
+        "target.jar",
+        json!({"id":"target","version":"1","entrypoints":{"main":["demo.Observe::run"]}}),
+        &["demo/Target", "demo/Observe"],
+        vec![],
+    );
+    let cache = work.0.join("rewrite-cache");
+    let opts = format!("-Ddecaf.rewrite.cache={}", cache.display());
+    for value in [42, 43, 42] {
+        let dir = work.0.join(format!("mx{value}"));
+        fs::create_dir_all(&dir).unwrap();
+        let src = write(
+            &work.0.join(format!("src{value}/m/mixin/V.java")),
+            &format!(
+                r#"package m.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(demo.Target.class)
+public class V {{
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) {{ cir.setReturnValue({value}); }}
+}}"#
+            ),
+        );
+        let mut cp: Vec<&Path> = rt.libs.iter().map(PathBuf::as_path).collect();
+        cp.push(&rt.fixture);
+        javac(&["-cp", &class_path(&cp)], &[src], &dir);
+        let mixjar = work.0.join(format!("mix{value}.jar"));
+        fs::write(
+            &mixjar,
+            jar(
+                json!({"id":"mixer","version":"1","depends":{"target":"*"},"mixins":["m.mixins.json"]}),
+                vec![
+                    ("m/mixin/V.class", fs::read(dir.join("m/mixin/V.class")).unwrap()),
+                    (
+                        "m.mixins.json",
+                        br#"{"required":true,"package":"m.mixin","mixins":["V"]}"#.to_vec(),
+                    ),
+                ],
+            ),
+        )
+        .unwrap();
+        let report = rt.launch(&[&target, &mixjar], "main", true, &opts);
+        assert_eq!(observed(&report), format!("count={value}"), "{report}");
+        assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    }
+}
+
+/// A mixin makes a mod class implement `Collection`, and merged code calls
+/// `this.parallelStream()`. H6's rewrite must treat it like a class whose own bytes
+/// implement `Collection`: both run the same way.
+#[test]
+fn h6_sees_the_woven_hierarchy() {
+    let work = work("h6-hierarchy");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "demo/Bag.java",
+            r#"package demo;
+public class Bag {
+    public static String SEEN = "unset";
+    public java.util.List<String> items = new java.util.ArrayList<>();
+    public Bag() { for (int i = 0; i < 20000; i++) items.add("x" + i); }
+    public void run() {}
+}"#,
+        ),
+        (
+            "demo/Bag2.java",
+            r#"package demo;
+public class Bag2 extends java.util.AbstractList<String> {
+    public static String SEEN = "unset";
+    public String get(int i) { return "x" + i; }
+    public int size() { return 20000; }
+    public void run() {
+        java.util.Set<String> names = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        this.parallelStream().forEach(s -> names.add(Thread.currentThread().getName()));
+        SEEN = new java.util.TreeSet<>(names).toString();
+    }
+}"#,
+        ),
+        (
+            "demo/mixin/BagMixin.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(demo.Bag.class)
+public abstract class BagMixin implements java.util.Collection<String> {
+    @Shadow public java.util.List<String> items;
+    public int size() { return items.size(); }
+    public boolean isEmpty() { return items.isEmpty(); }
+    public boolean contains(Object o) { return items.contains(o); }
+    public java.util.Iterator<String> iterator() { return items.iterator(); }
+    public Object[] toArray() { return items.toArray(); }
+    public <T> T[] toArray(T[] a) { return items.toArray(a); }
+    public boolean add(String s) { return items.add(s); }
+    public boolean remove(Object o) { return items.remove(o); }
+    public boolean containsAll(java.util.Collection<?> c) { return items.containsAll(c); }
+    public boolean addAll(java.util.Collection<? extends String> c) { return items.addAll(c); }
+    public boolean removeAll(java.util.Collection<?> c) { return items.removeAll(c); }
+    public boolean retainAll(java.util.Collection<?> c) { return items.retainAll(c); }
+    public void clear() { items.clear(); }
+    @Inject(method = "run", at = @At("HEAD"))
+    private void probe(CallbackInfo ci) {
+        java.util.Set<String> names = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        this.parallelStream().forEach(s -> names.add(Thread.currentThread().getName()));
+        demo.Bag.SEEN = new java.util.TreeSet<>(names).toString();
+    }
+}"#,
+        ),
+        (
+            "demo/Use.java",
+            r#"package demo; public class Use { public static void run() {
+    new Bag().run(); new Bag2().run();
+    throw new AssertionError("OBSERVED woven=" + Bag.SEEN + " plain=" + Bag2.SEEN);
+} }"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "par.jar",
+        json!({"id":"par","version":"1","mixins":["par.mixins.json"],"entrypoints":{"main":["demo.Use::run"]}}),
+        &["demo/Bag", "demo/Bag2", "demo/Use", "demo/mixin/BagMixin"],
+        vec![(
+            "par.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","mixins":["BagMixin"]}"#.to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    let seen = observed(&report);
+    let (woven, plain) = seen
+        .strip_prefix("woven=")
+        .and_then(|rest| rest.split_once(" plain="))
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(woven, plain, "{report}");
+}
+
+/// A handler body Mixin merges into a mod class passes H6 like the mod's own code: its
+/// file read gets the same sandbox answer as the same read in the class itself.
+#[test]
+fn injected_body_is_sandboxed_like_mod_code() {
+    let work = work("sandboxed");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let read = r#"try (var in = new java.io.FileInputStream("/etc/hostname")) { return in.read(); } catch (java.io.IOException e) { return -2; }"#;
+    rt.compile(&[
+        (
+            "demo/Target.java",
+            &format!(
+                "package demo; public class Target {{ public static int count() {{ return 5; }} public static int own() {{ {read} }} }}"
+            ),
+        ),
+        (
+            "demo/Observe.java",
+            r#"package demo; public class Observe {
+    public static void woven() { throw new AssertionError("OBSERVED " + Target.count()); }
+    public static void own() { throw new AssertionError("OBSERVED " + Target.own()); }
+}"#,
+        ),
+        (
+            "demo/mixin/FileMixin.java",
+            &format!(
+                r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(demo.Target.class)
+public class FileMixin {{
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) {{ cir.setReturnValue(read()); }}
+    private static int read() {{ {read} }}
+}}"#
+            ),
+        ),
+    ]);
+    let jar = rt.jar(
+        "sbx.jar",
+        json!({"id":"sbx","version":"1","mixins":["sbx.mixins.json"],
+               "entrypoints":{"woven":["demo.Observe::woven"],"own":["demo.Observe::own"]}}),
+        &["demo/Target", "demo/Observe", "demo/mixin/FileMixin"],
+        vec![(
+            "sbx.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","mixins":["FileMixin"]}"#.to_vec(),
+        )],
+    );
+    let woven = rt.launch(&[&jar], "woven", true, "");
+    let own = rt.launch(&[&jar], "own", true, "");
+    assert_eq!(woven["mixin"]["woven_classes"], 1, "{woven}");
+    assert_eq!(
+        woven["bridge_refusals"], own["bridge_refusals"],
+        "{woven}\n{own}"
+    );
+    assert_eq!(
+        woven["unknown_host_calls"], own["unknown_host_calls"],
+        "{woven}\n{own}"
+    );
+    assert_eq!(observed(&woven), observed(&own), "{woven}\n{own}");
+    // Whatever the sandbox answers, it is not the real file.
+    assert_ne!(
+        woven["bridge_refusals"].to_string() + &woven["unknown_host_calls"].to_string(),
+        "[][]",
+        "{woven}"
+    );
+}
+
+/// A plugin's `shouldApplyMixin` decides from a counted call's placeholder: which mixins
+/// apply is unknown, so every class a kept mixin targets counts on every load.
+#[test]
+fn plugin_decision_from_a_counted_call_counts_the_targets() {
+    let work = work("placeholder");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        (
+            "demo/Plug.java",
+            &plugin(
+                "",
+                r#"return Integer.getInteger("java.specification.version") != null;"#,
+            ),
+        ),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ]);
+    let jar = rt.jar(
+        "cp.jar",
+        json!({"id":"cp","version":"1","mixins":["cp.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
+        &["demo/Target", "demo/Observe", "demo/Plug", "demo/mixin/OnlyMixin"],
+        vec![(
+            "cp.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin"]}"#
+                .to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_eq!(report["mixin"]["selection_counted"], true, "{report}");
+    assert!(counted(&report, "demo/Target"), "{report}");
+}
+
+/// Two mods inject HEAD into one method: the order the jars are given in must not change
+/// the result (Fabric adds configs in mod-id order, then Mixin sorts by priority).
+#[test]
+fn cross_mod_injection_order_ignores_jar_order() {
+    let work = work("order");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let mut sources = vec![
+        (
+            "demo/Target.java".to_string(),
+            r#"package demo; public class Target {
+    public static final java.util.List<String> LOG = new java.util.ArrayList<>();
+    public static void work() { LOG.add("body"); } }"#
+                .to_string(),
+        ),
+        (
+            "demo/Use.java".to_string(),
+            r#"package demo; public class Use { public static void run() {
+    Target.work(); throw new AssertionError("OBSERVED order=" + Target.LOG); } }"#
+                .to_string(),
+        ),
+    ];
+    let mods = [("aaa", 1000), ("zzz", 1000), ("mmm", 900), ("bbb", 1100)];
+    for (id, priority) in mods {
+        sources.push((
+            format!("{id}/mixin/H.java"),
+            format!(
+                r#"package {id}.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(value = demo.Target.class, priority = {priority})
+public class H {{
+    @Inject(method = "work", at = @At("HEAD"))
+    private static void h(CallbackInfo ci) {{ demo.Target.LOG.add("{id}@{priority}"); }}
+}}"#
+            ),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    rt.compile(&refs);
+    let target = rt.jar(
+        "target.jar",
+        json!({"id":"target","version":"1","entrypoints":{"main":["demo.Use::run"]}}),
+        &["demo/Target", "demo/Use"],
+        vec![],
+    );
+    let jars: Vec<PathBuf> = mods
+        .iter()
+        .map(|(id, _)| {
+            let config = format!("{id}.mixins.json");
+            let class = format!("{id}/mixin/H");
+            rt.jar(
+                &format!("{id}.jar"),
+                json!({"id": id, "version":"1","depends":{"target":"*"},"mixins":[config.clone()]}),
+                &[class.as_str()],
+                vec![(
+                    config.as_str(),
+                    format!(r#"{{"required":true,"package":"{id}.mixin","mixins":["H"]}}"#)
+                        .into_bytes(),
+                )],
+            )
+        })
+        .collect();
+    let forward: Vec<&Path> = std::iter::once(target.as_path())
+        .chain(jars.iter().map(PathBuf::as_path))
+        .collect();
+    let reverse: Vec<&Path> = jars
+        .iter()
+        .rev()
+        .map(PathBuf::as_path)
+        .chain(std::iter::once(target.as_path()))
+        .collect();
+    let first = rt.launch(&forward, "main", true, "");
+    let second = rt.launch(&reverse, "main", true, "");
+    eprintln!("order: {}", observed(&first));
+    assert!(observed(&first).starts_with("order=["), "{first}");
+    assert_eq!(observed(&first), observed(&second), "{first}\n{second}");
+}
+
+/// A broken `@Shadow`: a `required` config fails the class (refused and counted), and
+/// without `required` Mixin logs and skips the mixin, exactly as on Fabric.
+#[test]
+fn broken_shadow_follows_required() {
+    let work = work("shadow");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        (
+            "demo/mixin/Bad.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(demo.Target.class)
+public class Bad {
+    @Shadow private static int missing;
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(missing + 42); }
+}"#,
+        ),
+    ]);
+    for required in [false, true] {
+        let config =
+            format!(r#"{{"required":{required},"package":"demo.mixin","mixins":["Bad"]}}"#);
+        let jar = rt.jar(
+            &format!("shadow-{required}.jar"),
+            json!({"id":"shadow","version":"1","mixins":["shadow.mixins.json"],
+                   "entrypoints":{"main":["demo.Observe::run"]}}),
+            &["demo/Target", "demo/Observe", "demo/mixin/Bad"],
+            vec![("shadow.mixins.json", config.into_bytes())],
+        );
+        let report = rt.launch(&[&jar], "main", true, "");
+        eprintln!("shadow required={required}: {report}");
+        if required {
+            assert_eq!(report["verdict"], "refused", "{report}");
+            assert!(counted(&report, "demo/Target"), "{report}");
+        } else {
+            assert_eq!(observed(&report), "count=5", "{report}");
+            assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+        }
+    }
+}

@@ -17,6 +17,12 @@ public final class ClassInputs {
     static final String PLATFORM = "platform";
     private final Function<String, URL> resource;
     private final ConcurrentHashMap<String, String> hashes = new ConcurrentHashMap<>();
+    /**
+     * H7 (docs/hotspot/mixin.md): the woven bytes of classes Mixin changed, by internal name.
+     * Hierarchy queries must see the class the loader defines, including interfaces a mixin
+     * adds, not its jar resource.
+     */
+    private final ConcurrentHashMap<String, byte[]> woven = new ConcurrentHashMap<>();
     private final ThreadLocal<Set<String>> recording = new ThreadLocal<>();
     private RewriteCache cache;
     /** Dependency values the cache file name already covers; see {@link RewriteCache}. */
@@ -78,8 +84,20 @@ public final class ClassInputs {
 
     static String platformKey(String owner) { return "^" + owner; }
 
+    /**
+     * H7: {@code owner} is defined from these woven bytes. Later reads answer them, and its
+     * fingerprint becomes their digest, so a cached rewrite that read the woven hierarchy is
+     * keyed by it. Call before the class's own rewrite.
+     */
+    public void woven(String owner, byte[] bytes) {
+        woven.put(owner, bytes);
+        hashes.put(owner, "mixin:" + digest(bytes));
+    }
+
     public byte[] bytes(String owner) {
         depend(owner);
+        byte[] wovenBytes = woven.get(owner);
+        if (wovenBytes != null) return wovenBytes;
         URL url = resource.apply(owner + ".class");
         if (url == null) return null;
         try (var in = open(url)) {

@@ -90,8 +90,17 @@ reflectively:
    - a string entry applies on both sides;
    - an object entry applies on the side its `environment` names.
 
-   The host's MixinExtras config, `mixinextras.init.mixins.json`, is added last. On Fabric, MixinExtras is a builtin
-   mod. Its plugin calls `MixinExtrasBootstrap.init()`.
+   The host's MixinExtras config, `mixinextras.init.mixins.json`, is added at the place of its mod id,
+   `mixinextras`, in that order: after `lithium`, before `sodium`. On Fabric, MixinExtras is a builtin mod, so it
+   sorts like any other. Its plugin calls `MixinExtrasBootstrap.init()`.
+
+   **Only MixinExtras 0.5.4.** Fabric resolves `mixinextras` like any mod id, so a mod that nests a newer copy
+   replaces the builtin one, and a `depends` range without 0.5.4 selects another copy or fails. The host's copy is
+   fixed on the parent class path when the JVM starts, and the embedded launch (H10) shares that JVM, so Decaf
+   cannot swap it per mod set. `mixin::config_rows` refuses the launch instead: a selected `mixinextras` newer than
+   0.5.4 (or with a version Decaf cannot parse), or any mod whose `depends.mixinextras` does not admit 0.5.4. The
+   reason names the version Fabric would run. A nested copy at or below 0.5.4 is the case Fabric resolves to the
+   builtin 0.5.4, so it runs.
 4. **Decoration.** Each config gets `fabric-modId` and `fabric-compat`, as Fabric's decorator sets them.
    `src/mixin/compat.rs` computes `fabric-compat` with Fabric Loader 0.19.3's `FabricMixinVersions` table and its
    version-interval algebra:
@@ -102,8 +111,8 @@ reflectively:
    | ≥ 0.18.4 | 17000 |
    | ≥ 0.17.3 | 16005 |
    | ≥ 0.16.0 | 14000 |
-   | ≥ 0.12.0-, or no dependency | 10000 |
-   | older | 9002 |
+   | ≥ 0.12.0- | 10000 |
+   | older, or no lower bound (no `fabricloader` dependency, `*`, `<0.20`) | 9002 |
 
    The minimum is taken from the `depends` interval AND NOT the `breaks` interval.
    - **Unknown level.** If Decaf cannot compute the level, the config weaves nothing. All its mixins are left to
@@ -114,6 +123,28 @@ reflectively:
 6. **Selection.** `Entrypoints.open` calls `start()` once the loader exists. `start()` transforms a probe class no
    config names. Mixin then selects and prepares every config, so plugin `onLoad` runs before the first mod class
    loads, as on Fabric.
+
+Mixin is a JVM-wide singleton. A second open in the same JVM (a second Fabric launch, two mods naming one config
+path, an unreadable config) does not throw: `Weaving.open` answers a `FailedWeaving` whose failure becomes a
+bootstrap failure, and whose every weave refuses and counts.
+
+### For launchers (H10)
+
+Every launcher that runs Fabric mods with Mixin goes through `loader::fabric::Plan::open(&mut self, env, facts)`.
+It does the whole H7 handshake itself:
+1. `crate::mixin::register(env)` registers `decaf.rt.mixin.Counted.total`, the counted-call total the weaver
+   reads (below). The weaver calls it once while opening, so a launcher that skipped it fails closed;
+2. `Entrypoints.open` builds the loader, opens Mixin and runs selection;
+3. `crate::mixin::start_failure(env)` is pushed onto `plan.bootstrap_failures`: a failed open (a second launch in
+   the JVM included) or a failed selection.
+
+So a launcher only has to do what it already does: call `plan.open`, then take `plan.bootstrap_failures` and run no
+entrypoint when it is non-empty. `loader::run` does exactly that. H10's `embed.rs::start_fabric` (on `hotspot-mod`)
+already takes `bootstrap_failures` after `plan.open` from a `mut` plan, so it gets the Mixin handshake with no
+change: it needs no call of its own to `register` or `start_failure`. A second `start_fabric` in one JVM gets a
+recorded bootstrap failure ("Mixin is already running for another mod set in this JVM"), not a crash. Afterwards,
+`fabric::record_refused_loads` (which calls `crate::mixin::record_loads`) counts the weave's loads, and
+`crate::mixin::summary(env)` gives the report's `mixin` object.
 
 ### Load path
 
@@ -147,6 +178,12 @@ of a mixin class.
 
 Real Fabric crashes at that point. Decaf refuses and counts instead, and never defines the unwoven class.
 
+**Early loads.** A plugin's `onLoad` can load a mod class before selection finishes. Mixin checks the targets of
+the mixins it was given itself (a `required` config fails with `MixinTargetAlreadyLoadedException`, as on Fabric).
+For a mixin Decaf left out of the weave (next section), `MixinWeaver` does the same: a target of a `required`
+config loaded before selection finished is refused and counted, which fails selection; any other such target loads
+unwoven and counts on every load.
+
 Config selection can fail too: a plugin's `onLoad` may throw, or may hit a host answer HotSpot refuses. On the
 corpus, CrashAssistant's plugin reads `FabricLoader.getLaunchArguments`, a counted `String[]` that H2's placeholder
 decision refuses at return. The plugin and Mixin's state are then unknown, so:
@@ -164,17 +201,34 @@ counter around selection and around every weave:
 - a refusal during selection fails selection, as above;
 - a refusal during one class's weave refuses and counts that class.
 
+**Counted calls inside the weave.** A plugin can also decide from a counted call's neutral placeholder without any
+refusal: a `shouldApplyMixin` that returns `Integer.getInteger(…) != null`. Only `Integer#getInteger` would be
+counted, while the weave it decided is the real uncertainty. `MixinWeaver` reads the bridge's counted-call total
+(`decaf.rt.mixin.Counted.total`) around selection and around each weave:
+- if selection grew it (`selection_counted` in the report), every target of every mixin Mixin was given becomes
+  uncertain;
+- if one class's weave grew it (a `preApply`/`postApply` or a class initializer it ran), that class becomes
+  uncertain.
+
+**Uncertain classes** count on every load: `FabricClassLoader.loadClass` calls `Weaving.loaded(name)` after every
+load it answers, parent-first ones included. A class that was already loaded when it became uncertain counts once
+then. The set holds:
+- mod classes a left-out mixin also targets (`unwoven_targets`);
+- game library classes a left-out mixin targets (`unwoven_library_targets`, see "Target classes"). These count once
+  when selection ends too, since the library can use the class without any mod loading it;
+- the counted-call cases above.
+
 ### Fabric fidelity
 
 | Matches Fabric Loader 0.19.3 | Differs, and how it is handled |
 |---|---|
 | Mixin, ASM and MixinExtras versions and bytes | Only mixins whose targets are all mod (or absent) classes reach Mixin. Each config is served with its `mixins`/`client`/`server` lists filtered (`Configs.java`). Everything else in the config is unchanged: package, plugin, refmap, priority, `required`, injector defaults. **Consequence:** a plugin's `acceptTargets` sees the reduced target set. |
-| Config order, `fabric-modId`, `fabric-compat` | A mixin that targets a mod class *and* a game class is left to H5a. Every load of its mod target counts (`unwoven_targets`). |
+| Config order, `fabric-modId`, `fabric-compat` | A mixin that targets a mod class *and* a game class is left to H5a. Every load of its mod target counts (`unwoven_targets`); a `required` config's target loaded during selection is refused, as Fabric fails it. A mixin into a game library (Gson, Guava, fastutil, netty, JOML, LWJGL) is left out too, and its target counts (`unwoven_library_targets`): phase 2b. |
 | Side selection of configs and of `client`/`server` lists | A plugin's `getMixins()` extras bypass the filter. A game target there is inert: no game class is ever defined by the mod loader. |
-| Builtin MixinExtras 0.5.4 config, compat 10000 | A mod that bundles a newer MixinExtras gets the host's 0.5.4. This is not detected yet: open item. |
+| Builtin MixinExtras 0.5.4 config at its mod-id place, compat 10000 | A mod set in which Fabric would resolve another MixinExtras (a newer nested copy, a `depends` range without 0.5.4) is refused before the JVM starts. |
 | Plugin `onLoad` before the first mod class | Plugins run in the JVM. The interpreter still runs them too, for its own checks. Any host calls they make are seen twice. |
 | No refmap remapper | Fabric installs `MixinIntermediaryDevRemapper` only in development, so there is nothing to match. |
-| — | H6's stack-map hierarchy is read from raw class resources. An interface or superclass a mixin adds is invisible to it. A frame that depends on one would fail verification (a refusal, not a guess). |
+| — | H6's hierarchy reads (`ClassInputs.bytes`) answer a woven class's woven bytes from the moment it is woven, before its own rewrite, so code a mixin merges into `this` is classified with the interfaces the mixin adds (`h6_sees_the_woven_hierarchy`: a `parallelStream()` on a mixin-added `Collection` is modelled and counted like the same call in a plain `Collection`). The woven class's fingerprint becomes its woven digest, so a cached rewrite that read it is keyed by the weave. A class rewritten *before* its supertype is woven still sees the raw supertype (open item). |
 | — | Woven classes are rewoven on every launch. Only H6's rewrite of the woven bytes is cached. |
 
 When sponge-mixin is absent, nothing changes: the H5a lists (`weave_refused`, `weave_counted`) apply as before.
@@ -193,20 +247,33 @@ H5a's other refusals and counts still apply in both cases:
 
 Corpus census of the 60 corpus jars (40 Fabric and 20 NeoForge, nested jars included). The tool is
 `scratch/census/MixinCensus.java`, not committed. 59 jars declare mixins: 127 configs and 2,539 mixin classes. A
-class with targets in several categories counts once per category.
+class with targets in several categories counts once per category. The census classifies in the same order as
+`Configs.java` (below); the review round aligned the two, which moved one class out of "absent" into "game
+library".
 
 | Target | Mixin classes | Phase 1 |
 |---|---|---|
 | Own jar (root or nested) | 9 | **woven** |
 | Another mod (cross-mod, #714) | 50 | **woven** |
-| A mod not in the set (optional integration) | 43 | Mixin skips the target with a warning, as on Fabric |
-| Fabric/NeoForge loader or API implementation (host-modelled, parent) | 10 | left to H5a |
+| A mod not in the set (optional integration) | 42 | Mixin skips the target with a warning, as on Fabric |
+| A game library the parent supplies (FancyMenu's `MixinSDLMouse` on LWJGL) | 1 | left out, target counted (phase 2b) |
+| Fabric/NeoForge loader or API implementation, present or not (architectury, modernregsyncfix, moreculling, swinginglanterns, Bookshelf, Jade, lithostitched) | 10 | left to H5a |
 | Game, common/server (`net.minecraft.*`, `com.mojang.*`) | 1,262 | left to H5a + hook tier |
 | Game, client other than GUI | 836 | left to H5a + hook tier |
 | Game, client GUI (`net.minecraft.client.gui.*`) | 318 | left to H5a + hook tier |
 | Game, menus (`net.minecraft.world.inventory.*`, `*Menu`) | 12 | left to H5a + hook tier |
 
-Phase 1 weaves 102 mixin classes, 4% of the corpus, in 26 jars. That small share is expected: the corpus is mostly
+**Classification order** (`Configs.java`), per target of a mixin class:
+1. **Ownership first.** A class a mod jar supplies is a mod class, even in a `net.minecraft` package.
+2. **Game and loader names** (`net.minecraft.`, `com.mojang.`, `net.fabricmc.`) are the host's. A Fabric API class
+   the shims lack is not an absent optional mod: the mixin stays with H5a.
+3. **Parent classes** (shims, game libraries) are left to H5a. For a game library Knot would weave (everything but the
+   JDK and log4j), the target counts: phase 2b.
+4. **Absent** names are skipped by Mixin with a warning, as on Fabric for an optional integration.
+
+Phase 1 weaves 101 mixin classes, 4% of the corpus, in 25 jars. Before the review round the code also handed Mixin the
+mixins that name a Fabric API class the shims lack (7 corpus mixins, by the review's count), taking those names for
+absent optional mods; they are left to H5a now. That small share is expected: the corpus is mostly
 game mixins. Phase 1's value is that mod targets are now **exact** instead of refused or counted, and that #714
 becomes a correct answer. Grade movement on H8 is limited for the same reason (see
 [Corpus parity](#corpus-parity)).
@@ -250,6 +317,18 @@ The swap works per component, only where a selected mod's mixin targets it:
 This duplicates game logic for each swapped class, so it scales badly if used widely. It is the java-mods design,
 kept per component. Corpus pressure is 12 menu-targeting and 318 GUI-targeting mixin classes. The GUI targets are
 client-side and wait on Decaf's client path.
+
+### 2b. Game libraries (phase 2b)
+
+Knot hands every class it loads to Mixin except the JDK's and log4j's, so on Fabric a mixin into Gson, Guava,
+fastutil, netty, JOML or LWJGL weaves. FancyMenu's `MixinSDLMouse` (LWJGL) is a corpus example. Decaf's parent
+loader defines those classes, so phase 1 leaves the mixin out and counts the target (`unwoven_library_targets`):
+once at selection, and on every load through the mod loader.
+
+Phase 2b weaves them: define the game libraries a selected mixin targets in a child loader that runs the weave,
+the way the mod loader does, and keep the rest parent-first. The cost is a second copy of each woven library's
+classes, and a library type identity split between the host's copy and the woven one wherever both are reachable,
+so the woven copy must be the only one the mod set and the shims see.
 
 ### 3. Count or refuse
 
@@ -302,6 +381,9 @@ two variants:
   `@ModifyArg`, `@Redirect`) and an `@Accessor`. Every fourth mod also injects into the previous mod's target.
   That gives 449 mixins in 201 configs (the host's MixinExtras config included), and 200 woven classes.
 
+These numbers are from phase 1 at f92b86905. The review round adds two native counter reads per woven class and a
+set lookup per `loadClass`; it was not re-measured.
+
 Setup:
 - agentbox standard-4 (4 vCPU), release build;
 - `-XX:+UseSerialGC -XX:+UseCompactObjectHeaders -Xmx640m`;
@@ -347,20 +429,22 @@ How to read the numbers:
 
 ## Corpus parity
 
-H8's board covers the 40 Fabric corpus jars, 3 runs each, with `tools/hotspot_parity.py --agentbox` in a private
-sandbox. The NeoForge half was left out: on `origin/hotspot` its HotSpot reports lack `schema_version` and stop the
-tool. That is pre-existing, and H8's to fix.
+H8's full board: 70 jars (40 Fabric, 20 NeoForge, 10 NeoForge oracle), 3 runs each, `tools/hotspot_parity.py
+--agentbox` in a private sandbox. The baseline is the branch's base, `origin/hotspot` 4dc8aef40 (H6's startup work
+and H3's static-field guard), run the same way the same day.
 
-| Grade | `origin/hotspot` 3abc65f73 | this branch |
+| Grade | `origin/hotspot` 4dc8aef40 | this branch |
 |---|---|---|
-| MATCH | 14 | 13 |
+| MATCH | 23 | 22 |
 | HOTSPOT_BETTER | 0 | 0 |
-| HOTSPOT_UNVERIFIED | 5 | 5 |
-| HOTSPOT_WORSE | 6 | 7 |
+| HOTSPOT_UNVERIFIED | 9 | 9 |
+| HOTSPOT_WORSE | 9 | 10 |
 | NOT_REACHED | 2 | 2 |
-| DIVERGENT | 13 | 13 |
+| DIVERGENT | 26 | 26 |
+| INTERPRETER_CENSUS_BUG | 1 | 1 |
 
-One grade moved, and three other HotSpot answers changed without a grade change:
+All movement is in the Fabric half; no NeoForge or oracle jar changed (Mixin does not run there yet). One grade
+moved, and two other HotSpot answers changed without a grade change:
 
 - **CrashAssistant: MATCH → HOTSPOT_WORSE.** Its config plugin's `onLoad` now runs in the JVM, as on Fabric, and
   reads `FabricLoader.getLaunchArguments`. That is a counted `String[]`, which H2's placeholder decision refuses at
@@ -368,11 +452,7 @@ One grade moved, and three other HotSpot answers changed without a grade change:
   the plugin, counted the call and continued.
   - The HotSpot answer is honest: Decaf has no array to give.
   - The grade returns when H2 answers or models `getLaunchArguments`.
-  - The interpreter still runs the plugin as well, so its two host calls are counted twice (open item).
-- **Collective (NOT_REACHED).** It now has 4 counted calls instead of 7. Its two plugins initialize `DuskConfig`
-  classes once, in the JVM, so H5a's three second-initialization load counts are gone. This is the plugin row of
-  the parity table on a real jar. The plugin lives inside its own mixin package, which is how the mixin-package
-  rule above was found.
+  - The interpreter still runs the plugin as well, so its `System#setProperty` is counted twice (open item).
 - **entityculling (HOTSPOT_WORSE).** Its `DebugScreenEntriesAccessor` targets a game GUI class, so Mixin is not
   given it.
   - Before, the direct load was allowed and the unwoven invoker body threw `AssertionError`.
@@ -381,6 +461,13 @@ One grade moved, and three other HotSpot answers changed without a grade change:
 - **sodium (DIVERGENT).** Its plugin's `onLoad` reads its config file. H6 refuses `FileInputStream` for mod code, so
   selection fails there instead of at the later Fabric API entrypoint. H6 has no answer yet for config-file reads
   from plugins; the interpreter models them.
+
+The review round's fixes (early-load refusal, library targets, `net.fabricmc` classification, counted-call deltas,
+MixinExtras resolution, woven hierarchy for H6) moved no corpus answer: each corpus jar they touch stops earlier for
+another reason. Lithium (`depends mixinextras >=0.5.5`) would now be refused for its MixinExtras range, but Decaf's
+resolver already refuses it first; FancyMenu's `MixinSDLMouse` (LWJGL) is the corpus's one library target, and
+FancyMenu stops before its entrypoint. Collective, which moved on the earlier 3abc65f73 board, now stops at H3's
+counted static field read on both sides.
 
 No jar moved to HOTSPOT_BETTER. As the census predicts, the corpus's mod-class mixins sit in jars whose launches stop
 for other reasons first: game-target counts, shim gaps and H2 refusals. The parity cells above stay pinned by
@@ -400,10 +487,13 @@ GlitchCore and Biomes O' Plenty need this: their mixins target their own classes
 - **Phase 2.** Hook carriers for hook-routable game mixins, and accessor/invoker mixins on shim instances.
 - **Phase 3.** Component swap for menus, behind H10.
 - **NeoForge weaving** (above).
-- **Bundled MixinExtras.** Detect a mod-bundled MixinExtras newer than 0.5.4. It should refuse or count rather than
-  run on the older host copy.
-- **H6 hierarchy.** H6's hierarchy resolver should see mixin-added supertypes, for example by resolving through the
-  loader's woven definitions.
+- **Phase 2b.** Weave mixins into parent-loaded game libraries (Gson, LWJGL…), above.
+- **Newer MixinExtras.** A mod set that resolves a newer MixinExtras is refused today. Running it needs the
+  selected copy on the parent class path, chosen before the JVM starts, which the shared-JVM embedded launch rules
+  out for now.
+- **H6 hierarchy, early readers.** A class rewritten before a class it queries is woven reads that class's raw
+  bytes, so it misses mixin-added supertypes. Closing it needs the weave's effect on the hierarchy before the
+  target loads (Mixin's `ClassInfo` of the kept mixins' interfaces, or weaving targets eagerly).
 - **Interpreted plugins.** Stop running config plugins on the interpreter once HotSpot owns them. Today their host
   calls are seen twice.
 - **Config-file reads in plugins.** Plugins that read their config file in `onLoad` (sodium) need H6 to answer
