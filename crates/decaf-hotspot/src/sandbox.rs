@@ -670,14 +670,16 @@ mod tests {
             .map_err(|_| crate::java_error(&mut env))
             .unwrap();
         let cache_root = env.new_string(scratch.0.to_str().unwrap()).unwrap();
-        env.call_static_method(
-            "decaf/rt/CacheProbe",
-            "check",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&cache_root)],
-        )
-        .map_err(|_| crate::java_error(&mut env))
-        .unwrap();
+        for probe in ["check", "classPath"] {
+            env.call_static_method(
+                "decaf/rt/CacheProbe",
+                probe,
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&cache_root)],
+            )
+            .map_err(|_| crate::java_error(&mut env))
+            .unwrap();
+        }
         let setting = env.new_string("decaf.rewrite.cache").unwrap();
         let off = env.new_string("off").unwrap();
         env.call_static_method(

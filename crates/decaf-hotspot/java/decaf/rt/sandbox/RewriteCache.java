@@ -1,15 +1,14 @@
 package decaf.rt.sandbox;
 
 import decaf.rt.ModClassLoader;
-import java.io.ByteArrayInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,8 +18,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -40,6 +39,10 @@ public final class RewriteCache {
     private static final long MAX_FILE_BYTES = 64L * 1024 * 1024;
     private static final long MAX_CACHE_BYTES = 512L * 1024 * 1024;
     private static final long PART_LIFETIME_MS = 60 * 60 * 1000;
+    /** Entries of a jar plus everything its manifest Class-Path names, in traversal order. */
+    private static final int MAX_CLOSURE = 256;
+    /** Payload layout of one cache file. A reader of another format falls back to rewriting. */
+    private static final int FORMAT = 0x48433602;
     private static final byte[] UNCHANGED = new byte[0];
     private static final Set<JarCache> DIRTY = ConcurrentHashMap.newKeySet();
 
@@ -108,31 +111,150 @@ public final class RewriteCache {
             Path directory = root == null
                     ? Path.of(System.getProperty("user.home"), ".cache", "decaf", "hotspot", "rewrites")
                     : Path.of(root);
-            var pack = new StringBuilder();
-            var fingerprints = new LinkedHashMap<Path, String>();
+            // The classpath closure: each supplied jar, then the jars its manifest Class-Path names,
+            // in resolution order. URLClassLoader follows those links, so their bytes decide rewrites.
+            var closure = new ArrayList<Path>();
+            var scans = new LinkedHashMap<Path, Scan>();
             for (URL source : sources) {
                 if (!source.getProtocol().equals("file")) return;
                 Path path = Path.of(source.toURI()).toAbsolutePath().normalize();
                 if (!Files.isRegularFile(path)) return;
-                String fingerprint = jarDigest(path);
-                if (fingerprint == null) return;
+                if (!closure(path, new LinkedHashSet<>(), closure, scans)) return;
+            }
+            var pack = new StringBuilder();
+            var fingerprints = new LinkedHashMap<Path, String>();
+            for (Path path : closure) {
+                String fingerprint = scans.get(path).fingerprint;
                 fingerprints.put(path, fingerprint);
                 pack.append('\n').append(fingerprint);
-                for (String entry : classEntries(path)) localClasses.putIfAbsent(entry, null);
             }
-            var factsHash = ClassInputs.digest(Files.readAllBytes(facts));
-            var version = JDK + "\n" + transformer + "\n" + loader + "\n" +
-                    loaderType.getName() + "\n" + factsHash + pack;
+            var version = JDK + "\n" + transformer + "\n" + loader + "\n" + loaderType.getName() + "\n" +
+                    ClassInputs.digest(Files.readAllBytes(facts)) + pack;
             inputs.localJars(this);
+            // Dependencies that this version string already names never need per-entry validation:
+            // the cache file they belong to changes name with the JDK, the jars or the transformer.
+            inputs.implied(implied(fingerprints.values()));
             for (var source : fingerprints.entrySet()) {
                 String key = hash(version + "\n" + source.getValue());
                 var cache = new JarCache(directory.resolve(key + ".jarcache"), inputs, source.getValue());
                 jars.put(source.getKey(), cache);
-                localClasses.replaceAll((entry, known) -> known == null ? cache : known);
+            }
+            // Resolution order is the closure order: an earlier jar's class shadows a later one.
+            for (Path path : closure) {
+                JarCache cache = jars.get(path);
+                for (String entry : scans.get(path).classes) localClasses.putIfAbsent(entry, cache);
             }
         } catch (Exception unavailable) {
             jars.clear();
         }
+    }
+
+    /** One jar pass: fingerprint, class entries, and the manifest's Class-Path tokens. */
+    private record Scan(String fingerprint, List<String> classes, List<String> classPath) {}
+
+    private static Scan scan(Path path) throws IOException {
+        try (var jar = new JarFile(path.toFile(), false)) {
+            var manifest = jar.getManifest();
+            var classPath = manifest == null ? "" : manifest.getMainAttributes().getValue("Class-Path");
+            var names = new CRC32();
+            long hash = Files.size(path);
+            var classes = new ArrayList<String>();
+            for (var entries = jar.entries(); entries.hasMoreElements();) {
+                var entry = entries.nextElement();
+                String name = entry.getName();
+                names.update(name.getBytes(StandardCharsets.UTF_8));
+                hash = hash * 31 + entry.getCrc();
+                hash = hash * 31 + entry.getSize();
+                if (name.endsWith(".class")) {
+                    classes.add(name.substring(0, name.length() - ".class".length()));
+                }
+            }
+            return new Scan(hex(hash) + hex(names.getValue()), classes,
+                    classPath == null ? List.of() : tokens(classPath));
+        }
+    }
+
+    /** Whitespace-separated Class-Path tokens, as {@code URLClassPath} splits them. */
+    private static List<String> tokens(String text) {
+        var out = new ArrayList<String>();
+        int at = 0;
+        while (at < text.length()) {
+            while (at < text.length() && blank(text.charAt(at))) at++;
+            int end = at;
+            while (end < text.length() && !blank(text.charAt(end))) end++;
+            if (end > at) out.add(text.substring(at, end));
+            at = end;
+        }
+        return out;
+    }
+
+    private static boolean blank(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+    }
+
+    /**
+     * Append {@code path} and the jars its Class-Path names. A jar is followed the way
+     * {@code URLClassLoader} follows it: relative to the jar's own URL, so only {@code file:} entries
+     * that exist can be fingerprinted. Anything else makes the jar uncacheable, because its classes
+     * would then be decided by bytes this cache cannot watch.
+     */
+    private static boolean closure(Path path, Set<Path> seen, List<Path> closure, Map<Path, Scan> scans) {
+        if (!seen.add(path)) return true;
+        if (closure.size() == MAX_CLOSURE) return false;
+        closure.add(path);
+        Scan scan;
+        try {
+            scan = scan(path);
+        } catch (IOException unreadable) {
+            return false;
+        }
+        scans.put(path, scan);
+        List<String> classPath = scan.classPath();
+        if (classPath.isEmpty()) return true;
+        URL base;
+        try {
+            base = path.toUri().toURL();
+        } catch (MalformedURLException impossible) {
+            return false;
+        }
+        for (String entry : classPath) {
+            URL resolved;
+            try {
+                resolved = resolve(base, entry);
+            } catch (MalformedURLException malformed) {
+                return false;
+            }
+            // URLClassPath ignores an entry that names another scheme; it cannot supply classes.
+            if (resolved == null) continue;
+            Path linked;
+            try {
+                linked = Path.of(resolved.toURI()).toAbsolutePath().normalize();
+            } catch (Exception notAFile) {
+                return false;
+            }
+            // A Class-Path entry may name a directory, whose classes this cache cannot fingerprint.
+            if (!Files.isRegularFile(linked)) return false;
+            if (!closure(linked, seen, closure, scans)) return false;
+        }
+        return true;
+    }
+
+    /** Exactly {@code URLClassPath}'s file resolution, so this cache follows the loader's links. */
+    @SuppressWarnings("deprecation")
+    private static URL resolve(URL base, String entry) throws MalformedURLException {
+        URL resolved = new URL(base, entry);
+        // A ':' may be a scheme or a Windows drive letter. Another scheme's URL is ignored.
+        if (entry.indexOf(':') >= 0 && !resolved.getProtocol().equalsIgnoreCase("file")) return null;
+        return resolved;
+    }
+
+    /** Dependency values that the cache file name already covers. */
+    private static Set<String> implied(Iterable<String> fingerprints) {
+        var implied = new java.util.HashSet<String>();
+        implied.add(ClassInputs.PLATFORM);
+        implied.add("local");
+        for (String fingerprint : fingerprints) implied.add("mod:" + fingerprint);
+        return implied;
     }
 
     /**
@@ -214,60 +336,59 @@ public final class RewriteCache {
         return end < 0 ? "" : text.substring("jar:".length(), end);
     }
 
-    private static List<String> classEntries(Path path) throws IOException {
-        try (var jar = new JarFile(path.toFile(), false)) {
-            return jar.stream().map(ZipEntry::getName).filter(n -> n.endsWith(".class"))
-                    .map(n -> n.substring(0, n.length() - ".class".length())).toList();
-        }
-    }
-
-    /** Entry names, CRCs and sizes. A change detector for the jar, not a security control. */
-    private static String jarDigest(Path path) throws IOException {
-        try (var jar = new JarFile(path.toFile(), false)) {
-            // URLClassLoader follows this path outside the explicit, fingerprinted jar set.
-            var manifest = jar.getManifest();
-            if (manifest != null && manifest.getMainAttributes().getValue("Class-Path") != null) return null;
-            var names = new CRC32();
-            long hash = Files.size(path);
-            for (var entries = jar.entries(); entries.hasMoreElements();) {
-                var entry = entries.nextElement();
-                names.update(entry.getName().getBytes(StandardCharsets.UTF_8));
-                hash = hash * 31 + entry.getCrc();
-                hash = hash * 31 + entry.getSize();
-            }
-            return HexFormat.of().toHexDigits(hash) + HexFormat.of().toHexDigits(names.getValue());
-        }
-    }
-
-    /** A change detector, not a security control: CRC32 has a native path in a fresh JVM, SHA-256 does not. */
+    /** A change detector, not a security control: CRC32 has a native path in a fresh JVM. */
     private static byte[] checksum(byte[] bytes) {
-        long value = new CRC32() {{ update(bytes); }}.getValue();
+        long value = ClassInputs.crc(bytes);
         return new byte[] {(byte) (value >>> 24), (byte) (value >>> 16), (byte) (value >>> 8), (byte) value};
     }
 
     /** Hash the shipped implementation, including nested classes and generated bridge code. */
     private static String artifactDigest(Path path) throws IOException {
-        var digest = ClassInputs.sha256();
+        long digest = Files.size(path);
+        var entries = new CRC32();
         if (Files.isDirectory(path)) {
             try (var files = Files.walk(path.resolve("decaf/rt"))) {
                 for (Path file : files.filter(p -> p.toString().endsWith(".class")).sorted().toList()) {
-                    digest.update(path.relativize(file).toString().getBytes(StandardCharsets.UTF_8));
-                    digest.update(checksum(Files.readAllBytes(file)));
+                    entries.update(path.relativize(file).toString().getBytes(StandardCharsets.UTF_8));
+                    digest = digest * 31 + ClassInputs.crc(Files.readAllBytes(file));
                 }
             }
         } else {
             try (var jar = new JarFile(path.toFile(), false)) {
                 for (var entry : jar.stream().filter(e ->
                         e.getName().startsWith("decaf/rt/") && e.getName().endsWith(".class"))
-                        .sorted(Comparator.comparing(e -> e.getName())).toList()) {
-                    digest.update(entry.getName().getBytes(StandardCharsets.UTF_8));
-                    try (var stream = jar.getInputStream(entry)) {
-                        digest.update(checksum(stream.readAllBytes()));
-                    }
+                        .sorted(Comparator.comparing(ZipEntry::getName)).toList()) {
+                    entries.update(entry.getName().getBytes(StandardCharsets.UTF_8));
+                    digest = digest * 31 + entry.getCrc();
                 }
             }
         }
-        return HexFormat.of().formatHex(digest.digest());
+        return hex(digest) + hex(entries.getValue());
+    }
+
+    /** A 64-bit change detector as hex. */
+    private static String hex(long value) {
+        var text = new char[16];
+        for (int i = 15; i >= 0; i--) {
+            text[i] = "0123456789abcdef".charAt((int) (value & 0xF));
+            value >>>= 4;
+        }
+        return new String(text);
+    }
+
+    private static void bytes(DataOutputStream out, String text) throws IOException {
+        byte[] encoded = text.getBytes(StandardCharsets.UTF_8);
+        out.writeShort(encoded.length);
+        out.write(encoded);
+    }
+
+    private static int intAt(byte[] bytes, int at) {
+        return (bytes[at] & 0xFF) << 24 | (bytes[at + 1] & 0xFF) << 16 | (bytes[at + 2] & 0xFF) << 8
+                | (bytes[at + 3] & 0xFF);
+    }
+
+    private static int shortAt(byte[] bytes, int at) {
+        return (bytes[at] & 0xFF) << 8 | (bytes[at + 1] & 0xFF);
     }
 
     private static long trailer(byte[] bytes, int at) {
@@ -276,8 +397,9 @@ public final class RewriteCache {
         return value;
     }
 
+    /** The cache file name: SHA-256, because two different inputs must never share executable bytes. */
     private static String hash(String text) {
-        return ClassInputs.digest(text.getBytes(StandardCharsets.UTF_8));
+        return Sha256.hex(text);
     }
 
     public static final class JarCache {
@@ -307,36 +429,53 @@ public final class RewriteCache {
         private void read() {
             try {
                 long size = Files.size(file);
-                if (size < 8 || size > MAX_FILE_BYTES) return;
+                if (size < 12 || size > MAX_FILE_BYTES) return;
                 byte[] bytes = Files.readAllBytes(file);
                 int length = bytes.length - 8;
                 if (length < 0 || bytes.length != size) return;
                 var checksum = new CRC32();
                 checksum.update(bytes, 0, length);
                 if (checksum.getValue() != trailer(bytes, length)) return;
-                try (var in = new DataInputStream(new ByteArrayInputStream(bytes, 0, length))) {
-                    int deps = in.readInt();
-                    if (deps < 0 || deps > MAX_CLASSES) return;
-                    var validated = new HashMap<String, String>();
-                    for (int i = 0; i < deps; i++) {
-                        String name = in.readUTF();
-                        String expected = in.readUTF();
-                        if (!expected.equals(inputs.hash(name))) return;
-                        validated.put(name, expected);
-                    }
-                    int count = in.readInt();
-                    if (count < 0 || count > MAX_CLASSES) return;
-                    var decoded = new HashMap<String, byte[]>();
-                    for (int i = 0; i < count; i++) {
-                        String key = in.readUTF();
-                        int sizeOfClass = in.readInt();
-                        if (sizeOfClass < 0 || sizeOfClass > MAX_CLASS_BYTES || sizeOfClass > in.available()) return;
-                        decoded.put(key, sizeOfClass == 0 ? UNCHANGED : in.readNBytes(sizeOfClass));
-                    }
-                    if (in.available() != 0) return;
-                    entries.putAll(decoded);
-                    dependencies.putAll(validated);
+                // A flat payload read in place: DataInputStream.readUTF decodes a character at a
+                // time, which costs milliseconds before the JIT has compiled it.
+                int at = 0;
+                if (intAt(bytes, at) != FORMAT) return;
+                at += 4;
+                int deps = intAt(bytes, at);
+                at += 4;
+                if (deps < 0 || deps > MAX_CLASSES) return;
+                var validated = new HashMap<String, String>();
+                for (int i = 0; i < deps; i++) {
+                    int nameLength = shortAt(bytes, at);
+                    at += 2;
+                    if (nameLength < 0 || at + nameLength > length) return;
+                    String name = new String(bytes, at, nameLength, StandardCharsets.UTF_8);
+                    at += nameLength;
+                    int valueLength = shortAt(bytes, at);
+                    at += 2;
+                    if (valueLength < 0 || at + valueLength > length) return;
+                    String expected = new String(bytes, at, valueLength, StandardCharsets.UTF_8);
+                    at += valueLength;
+                    if (!expected.equals(inputs.hash(name))) return;
+                    validated.put(name, expected);
                 }
+                int count = intAt(bytes, at);
+                at += 4;
+                if (count < 0 || count > MAX_CLASSES) return;
+                for (int i = 0; i < count; i++) {
+                    int keyLength = shortAt(bytes, at);
+                    at += 2;
+                    if (keyLength < 0 || at + keyLength > length) return;
+                    String key = new String(bytes, at, keyLength, StandardCharsets.UTF_8);
+                    at += keyLength;
+                    int sizeOfClass = intAt(bytes, at);
+                    at += 4;
+                    if (sizeOfClass < 0 || sizeOfClass > MAX_CLASS_BYTES || at + sizeOfClass > length) return;
+                    entries.put(key, sizeOfClass == 0 ? UNCHANGED : Arrays.copyOfRange(bytes, at, at + sizeOfClass));
+                    at += sizeOfClass;
+                }
+                if (at != length) return;
+                dependencies.putAll(validated);
                 touch(file);
             } catch (IOException | UncheckedIOException ignored) {
                 // Missing, damaged and unreadable entries fall back to rewriting.
@@ -348,7 +487,7 @@ public final class RewriteCache {
             try {
                 for (String name : names) {
                     String value = inputs.hash(name);
-                    if (!value.equals(ClassInputs.PLATFORM)) dependencies.putIfAbsent(name, value);
+                    if (!inputs.impliedValue(value)) dependencies.putIfAbsent(name, value);
                 }
                 entries.put(key, bytes == original ? UNCHANGED : bytes);
                 dirty = true;
@@ -369,14 +508,15 @@ public final class RewriteCache {
                     try (var stream = new BufferedOutputStream(Files.newOutputStream(temp))) {
                         var checksum = new CRC32();
                         var out = new DataOutputStream(new CheckedOutputStream(stream, checksum));
+                        out.writeInt(FORMAT);
                         out.writeInt(dependencies.size());
                         for (var pair : dependencies.entrySet()) {
-                            out.writeUTF(pair.getKey());
-                            out.writeUTF(pair.getValue());
+                            bytes(out, pair.getKey());
+                            bytes(out, pair.getValue());
                         }
                         out.writeInt(entries.size());
                         for (var pair : entries.entrySet()) {
-                            out.writeUTF(pair.getKey());
+                            bytes(out, pair.getKey());
                             out.writeInt(pair.getValue().length);
                             out.write(pair.getValue());
                         }

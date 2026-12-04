@@ -27,5 +27,13 @@ public final class CacheTrainer {
                 System.out.printf("Loaded %d/%d classes from %s%n", loaded, classes.size(), input);
             }
         }
+        // H6: warm the sandbox's first-mod path into the archive. Training only loads classes;
+        // no mod runs and no sandbox native is called. A failure keeps the archive usable.
+        try {
+            Class.forName("decaf.rt.sandbox.ArchiveWarmup", true, loader)
+                    .getMethod("load").invoke(null);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            System.err.println("Skipping sandbox archive warmup: " + e);
+        }
     }
 }

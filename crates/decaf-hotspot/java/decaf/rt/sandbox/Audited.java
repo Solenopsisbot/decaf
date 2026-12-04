@@ -1,17 +1,27 @@
 package decaf.rt.sandbox;
 
-import java.util.Set;
-
 /** Packages whose in-memory operations may run on the JDK, after Policy's capability gates. */
 final class Audited {
-    private static final Set<String> MEMORY_IO = Set.of(
-            "InputStream", "OutputStream", "Reader", "Writer", "ByteArrayInputStream",
-            "ByteArrayOutputStream", "StringReader", "StringWriter", "BufferedReader", "BufferedWriter",
-            "BufferedInputStream", "BufferedOutputStream", "InputStreamReader", "OutputStreamWriter",
-            "DataInputStream", "DataOutputStream", "PrintStream", "PrintWriter", "Closeable",
-            "FilterInputStream", "FilterOutputStream", "FilterReader", "FilterWriter", "DataInput", "DataOutput");
-    private static final Set<String> HEAP_BUFFERS = Set.of("Buffer", "ByteBuffer", "CharBuffer", "ShortBuffer",
-            "IntBuffer", "LongBuffer", "FloatBuffer", "DoubleBuffer", "ByteOrder");
+    /** The tables a cold JVM must not build: javac turns each into a hash switch. */
+    private static boolean memoryIo(String name) {
+        return switch (name) {
+            case "InputStream", "OutputStream", "Reader", "Writer", "ByteArrayInputStream",
+                    "ByteArrayOutputStream", "StringReader", "StringWriter", "BufferedReader",
+                    "BufferedWriter", "BufferedInputStream", "BufferedOutputStream",
+                    "InputStreamReader", "OutputStreamWriter", "DataInputStream", "DataOutputStream",
+                    "PrintStream", "PrintWriter", "Closeable", "FilterInputStream", "FilterOutputStream",
+                    "FilterReader", "FilterWriter", "DataInput", "DataOutput" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean heapBuffer(String name) {
+        return switch (name) {
+            case "Buffer", "ByteBuffer", "CharBuffer", "ShortBuffer", "IntBuffer", "LongBuffer",
+                    "FloatBuffer", "DoubleBuffer", "ByteOrder" -> true;
+            default -> false;
+        };
+    }
 
     private Audited() {}
 
@@ -30,11 +40,11 @@ final class Audited {
 
     static boolean passes(String owner, String name, String desc) {
         if (owner.startsWith("java/io/")) {
-            return MEMORY_IO.contains(owner.substring(8));
+            return memoryIo(owner.substring(8));
         }
         if (owner.startsWith("java/nio/")) {
             // Heap buffers only. Direct buffers and mapping APIs are outside this family.
-            return HEAP_BUFFERS.contains(owner.substring(9)) && !name.equals("allocateDirect");
+            return heapBuffer(owner.substring(9)) && !name.equals("allocateDirect");
         }
         return purePackage(owner);
     }
