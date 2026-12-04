@@ -4,6 +4,7 @@
 //! belong to that same runtime. There is no JVM or JNI dependency here.
 
 use super::*;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How the shim accesses a member. A constructor returns the initialized object
@@ -68,8 +69,35 @@ struct Route {
     access: Access,
     arguments: usize,
     method: MethodRef,
-    site: ClassFile,
+    /// The site's class name, `horizon/jdk/CallSite$Host<table>_<index>`.
+    site_name: Box<str>,
+    /// H9 (docs/hotspot/scale.md): the decoded call site, parsed the first time the
+    /// general path runs this route. [`Routes::bind`] still builds the site's bytes, so
+    /// a member it refuses is the same member, but keeping every parsed site cost a
+    /// Fabric pack ~270 MiB and ~1.3 s at start for H3's ~170 000 members, few of which
+    /// a pack ever calls.
+    site: OnceLock<ClassFile>,
     fast: Option<DirectModel>,
+}
+
+impl Route {
+    /// The route's decoded call site, built on first use. The same bytes [`Routes::bind`]
+    /// checked, so they parse unless the parser itself regressed; that error is the call's.
+    fn site(&self) -> Result<&ClassFile, NativeError> {
+        if let Some(site) = self.site.get() {
+            return Ok(site);
+        }
+        let m = &self.method;
+        let (bytes, _) = jdk_call::build_site(
+            &self.site_name,
+            self.access.site(),
+            &m.owner,
+            &m.name,
+            &m.descriptor,
+        )?;
+        let site = ClassFile::parse(&bytes)?;
+        Ok(self.site.get_or_init(|| site))
+    }
 }
 
 /// A dense, immutable-during-execution table of resolved members.
@@ -129,14 +157,15 @@ impl Routes {
         };
         // Mixin's refused constant-pool entries are cached by frame class name.
         let name = format!("horizon/jdk/CallSite$Host{}_{}", id.table, index);
-        let (bytes, _) = jdk_call::build_site(
+        // Built here so a member the site cannot express is refused at bind time, as
+        // before; parsed only when the general path first needs it (`Route::site`).
+        jdk_call::build_site(
             &name,
             access.site(),
             &method.owner,
             &method.name,
             descriptor,
         )?;
-        let site = ClassFile::parse(&bytes)?;
         let arguments = match access {
             Access::PutField | Access::PutStatic => 1,
             Access::GetField | Access::GetStatic => 0,
@@ -147,7 +176,8 @@ impl Routes {
             access,
             arguments,
             method,
-            site,
+            site_name: name.into_boxed_str(),
+            site: OnceLock::new(),
         });
         Ok(id)
     }
@@ -698,7 +728,7 @@ impl HostContext<'_, '_> {
         args: &[Value],
     ) -> Result<Value, NativeError> {
         let m = &route.method;
-        let file = &route.site;
+        let file = route.site()?;
         let allocated;
         let receiver = if route.access == Access::Constructor && receiver.is_none() {
             rt.ensure_initialized(&m.owner)?;
