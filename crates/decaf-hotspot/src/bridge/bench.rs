@@ -1,0 +1,1032 @@
+//! The Rust half of the Java bridge fixture and crossing benchmark.
+use super::{Fail, Installation, RouteKind, RouteSpec, State, access, install, lanes, with};
+use crate::facts::{Facts, Shim};
+use horizon_native_java::{Host, HostKind, HostRef, MethodRef, StdHost, Value, posted_event};
+use jni::JNIEnv;
+use jni::objects::{JClass, JDoubleArray, JLongArray, JObject, JStaticMethodID, JValue};
+use jni::sys::{jdoubleArray, jint};
+use serde_json::{Value as Json, json};
+
+const PROBE: &str = "decaf/rt/BridgeProbe";
+const FORGE_BUS: &str = "net/minecraftforge/eventbus/api/IEventBus";
+
+fn route(owner: &str, name: &str, descriptor: &str, kind: RouteKind) -> RouteSpec {
+    RouteSpec {
+        kind,
+        member: MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        },
+    }
+}
+
+fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<(Installation, JLongArray<'local>), String> {
+    let mut host = StdHost::with_counted_history();
+    let list = host
+        .invoke(
+            &route(
+                "java/util/Collections",
+                "singletonList",
+                "(Ljava/lang/Object;)Ljava/util/List;",
+                RouteKind::Static,
+            )
+            .member,
+            &[Value::Ref(None)],
+        )
+        .map_err(|e| e.to_string())?;
+    let virtual_ = RouteKind::Virtual;
+    let table = [
+        route("net/minecraft/core/BlockPos", "getX", "()I", virtual_),
+        route(
+            "net/minecraft/core/Registry",
+            "containsKey",
+            "(Lnet/minecraft/resources/Identifier;)Z",
+            virtual_,
+        ),
+        route(
+            FORGE_BUS,
+            "post",
+            "(Lnet/minecraftforge/eventbus/api/Event;)Z",
+            virtual_,
+        ),
+        route("java/util/List", "size", "()I", virtual_),
+        route(
+            "net/minecraft/server/level/ServerLevel",
+            "missingInt",
+            "()I",
+            RouteKind::Static,
+        ),
+        route(
+            "net/minecraft/server/level/ServerLevel",
+            "missingReference",
+            "()Ljava/util/List;",
+            RouteKind::Static,
+        ),
+        route(
+            "net/minecraft/resources/Identifier",
+            "fromNamespaceAndPath",
+            "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+            RouteKind::Static,
+        ),
+        route("probe/ExternalChild", "<init>", "()V", RouteKind::Virtual),
+        // Read by the `EnvType` fixture's initializer while the state is borrowed.
+        route(
+            "probe/External",
+            "unknownStatic",
+            "Ljava/lang/Object;",
+            RouteKind::StaticField,
+        ),
+        // The declaration behind the inherited-call benchmark's lane stub. A mod's
+        // `BlockPos.getX()` aliases it to the answered route in row 0.
+        route("net/minecraft/core/Vec3i", "getX", "()I", virtual_),
+        // A static declaration an inherited call aliases; nothing models it.
+        route(
+            "net/minecraft/core/Vec3i",
+            "staticX",
+            "()I",
+            RouteKind::Static,
+        ),
+        // A registration whose model keeps its listener, and the call that gives it back.
+        route(
+            "net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents",
+            "register",
+            "(Ljava/util/function/Consumer;)V",
+            RouteKind::Static,
+        ),
+        route(
+            "net/neoforged/bus/api/IEventBus",
+            "unregister",
+            "(Ljava/lang/Object;)V",
+            RouteKind::Virtual,
+        ),
+        // A game model the fixture calls from Rust through the session.
+        route(
+            "net/minecraft/network/chat/Component",
+            "literal",
+            "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+            RouteKind::Static,
+        ),
+        // A protected declaration an inherited call aliases (`ProtectedStub`).
+        route("decaf/rt/ProtectedStub", "getX", "()I", virtual_),
+        // NeoForge's attachment builder keeps a handler, and replaces it on a later call.
+        route(
+            "net/neoforged/neoforge/attachment/AttachmentType$Builder",
+            "copyHandler",
+            "(Lnet/neoforged/neoforge/attachment/IAttachmentCopyHandler;)Lnet/neoforged/neoforge/attachment/AttachmentType$Builder;",
+            virtual_,
+        ),
+        // A stored field's String (one object per receiver) and a built one (new each call).
+        route(
+            "net/minecraft/resources/Identifier",
+            "getPath",
+            "()Ljava/lang/String;",
+            virtual_,
+        ),
+        route(
+            "net/minecraft/resources/Identifier",
+            "toString",
+            "()Ljava/lang/String;",
+            virtual_,
+        ),
+    ];
+    let mut facts = Facts::default();
+    // Return the Identifier through a Java stub the fixture can instantiate.
+    facts
+        .classes
+        .insert("net/minecraft/resources/Identifier".into(), Shim::default());
+    facts.classes.insert(
+        "net/minecraft/network/chat/MutableComponent".into(),
+        Shim::default(),
+    );
+    facts.classes.insert(
+        "net/fabricmc/api/EnvType".into(),
+        Shim {
+            is_enum: true,
+            constants: vec!["CLIENT".into(), "SERVER".into()],
+            ..Shim::default()
+        },
+    );
+    let mut state = State::try_new(host, facts)?.with_routes(table)?;
+    state.backend.host_only = false;
+    let handle = |kind, name| Value::Host(HostRef::new(kind, name));
+    let values = [
+        handle(HostKind::GameValue, "block-pos/7,2,3"),
+        handle(HostKind::Registry, "2minecraft:entity_type"),
+        handle(HostKind::Identifier, "minecraft:pig"),
+        Value::Ref(Some(FORGE_BUS.into())),
+        posted_event("bridge-probe", true),
+        list,
+        // The receiver that overrides the lane stub, a block position like the first.
+        handle(HostKind::GameValue, "block-pos/7,2,3"),
+    ];
+    let mut ids = [0; 7];
+    for (i, value) in values.into_iter().enumerate() {
+        let obj = env
+            .call_static_method(
+                PROBE,
+                "root",
+                "(I)Ljava/lang/Object;",
+                &[JValue::Int(i as i32)],
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| e.to_string())?;
+        ids[i] = state
+            .adopt(env, &obj, value)
+            .map_err(|_| "adopt fixture operand")?;
+    }
+    // The session lives as long as the fixture holds its installation.
+    let installation = install(state);
+    let out = env
+        .new_long_array(ids.len() as i32)
+        .map_err(|e| e.to_string())?;
+    env.set_long_array_region(&out, 0, &ids)
+        .map_err(|e| e.to_string())?;
+    Ok((installation, out))
+}
+
+// The benchmark lanes return int/boolean answers. Status values outside
+// that range cross FFM as data, and Java throws after the downcall returns.
+const FFM_PANIC: i64 = i64::MIN;
+const FFM_REFUSED: i64 = i64::MIN + 1;
+
+fn ffi_boundary(run: impl FnOnce() -> Result<i64, Fail>) -> i64 {
+    match decaf_hotspot::native::catch(run) {
+        Some(Ok(answer)) => answer,
+        Some(Err(fail)) => {
+            super::context_refusal(&fail);
+            FFM_REFUSED
+        }
+        None => FFM_PANIC,
+    }
+}
+
+fn ffi_crossing(run: impl FnOnce() -> Result<i64, Fail>) -> i64 {
+    ffi_boundary(|| {
+        super::check_thread()?;
+        super::check_active()?;
+        run()
+    })
+}
+
+extern "C" fn empty() -> i64 {
+    ffi_crossing(|| Ok(0))
+}
+
+fn ffi_invoke<const N: usize>(route: i32, recv: i64, args: [i64; N]) -> i64 {
+    ffi_boundary(|| {
+        let answer = access(|s| lanes::invoke(s, None, route, recv, args))?;
+        Ok(i64::from(i32::try_from(answer).map_err(|_| {
+            Fail::Refuse("expected an int or boolean benchmark result".into())
+        })?))
+    })
+}
+
+extern "C" fn ffi0(route: i32, recv: i64) -> i64 {
+    ffi_invoke(route, recv, [])
+}
+
+extern "C" fn ffi1(route: i32, recv: i64, arg: i64) -> i64 {
+    ffi_invoke(route, recv, [arg])
+}
+
+extern "C" fn upcall(stub: Option<extern "C" fn() -> i64>) -> i64 {
+    ffi_crossing(|| match stub {
+        Some(stub) => Ok(stub()),
+        None => Err(Fail::Refuse("missing FFM upcall stub".into())),
+    })
+}
+
+fn ffi_addresses() -> [i64; 4] {
+    [
+        empty as *const () as i64,
+        ffi0 as *const () as i64,
+        ffi1 as *const () as i64,
+        upcall as *const () as i64,
+    ]
+}
+
+/// `BridgeProbe.upcallLoop`: nanoseconds of one native-to-Java upcall, by name
+/// and with a class and method ID found once.
+extern "system" fn upcall_loop(
+    mut env: JNIEnv,
+    _class: JClass,
+    object: JObject,
+    n: jint,
+) -> jdoubleArray {
+    let run =
+        |env: &mut JNIEnv, n: i32, by_name: bool, cached: Option<(JClass, JStaticMethodID)>| {
+            let start = std::time::Instant::now();
+            let mut sink = 0i64;
+            for _ in 0..n {
+                sink += if by_name {
+                    env.call_static_method(
+                        "decaf/rt/Bridge",
+                        "describe",
+                        "(Ljava/lang/Object;)J",
+                        &[JValue::Object(&object)],
+                    )
+                    .ok()
+                    .and_then(|v| v.j().ok())
+                    .unwrap_or(0)
+                } else {
+                    let (class, method) = cached.as_ref().expect("cached method");
+                    // SAFETY: the ID is `describe` on `Bridge`, called with its exact argument type.
+                    let value = unsafe {
+                        env.call_static_method_unchecked(
+                            class,
+                            *method,
+                            jni::signature::ReturnType::Primitive(jni::signature::Primitive::Long),
+                            &[JValue::Object(&object).as_jni()],
+                        )
+                    };
+                    value.ok().and_then(|v| v.j().ok()).unwrap_or(0)
+                };
+            }
+            std::hint::black_box(sink);
+            start.elapsed().as_nanos() as f64 / f64::from(n)
+        };
+    let named = run(&mut env, n, true, None);
+    let class = env.find_class("decaf/rt/Bridge").expect("Bridge");
+    let method = env
+        .get_static_method_id(&class, "describe", "(Ljava/lang/Object;)J")
+        .expect("describe");
+    let cached = run(&mut env, n, false, Some((class, method)));
+    let out = env.new_double_array(3).expect("double array").into_raw();
+    // SAFETY: `out` is a fresh double array of length 3 and `env` is attached.
+    unsafe {
+        (**env.get_raw())
+            .SetDoubleArrayRegion
+            .expect("SetDoubleArrayRegion")(
+            env.get_raw(),
+            out,
+            0,
+            3,
+            [named, cached, f64::from(n)].as_ptr(),
+        );
+    }
+    out
+}
+
+pub(crate) fn measure(env: &mut JNIEnv, iterations: i32) -> Result<Json, String> {
+    let (_session, ids) = setup(env)?;
+    let addresses = ffi_addresses();
+    let fn_addrs = env
+        .new_long_array(addresses.len() as i32)
+        .map_err(|e| e.to_string())?;
+    env.set_long_array_region(&fn_addrs, 0, &addresses)
+        .map_err(|e| e.to_string())?;
+    let out = env
+        .call_static_method(
+            PROBE,
+            "measure",
+            "([J[JI)[D",
+            &[
+                JValue::Object(&ids),
+                JValue::Object(&fn_addrs),
+                JValue::Int(iterations),
+            ],
+        )
+        .map_err(|_| crate::java_error(env))?
+        .l()
+        .map_err(|e| e.to_string())?;
+    let mut times = [0.0; 12];
+    env.get_double_array_region(JDoubleArray::from(out), 0, &mut times)
+        .map_err(|e| e.to_string())?;
+    env.register_native_methods(
+        PROBE,
+        &[super::native(
+            "upcallLoop",
+            "(Ljava/lang/Object;I)[D",
+            upcall_loop as *mut std::ffi::c_void,
+        )],
+    )
+    .map_err(|e| format!("{e}: {}", crate::java_error(env)))?;
+    let upcall = env
+        .call_static_method(
+            PROBE,
+            "upcallLoop",
+            "(Ljava/lang/Object;I)[D",
+            &[JValue::Object(&ids), JValue::Int(200_000)],
+        )
+        .map_err(|_| crate::java_error(env))?
+        .l()
+        .map_err(|e| format!("{e}: {}", crate::java_error(env)))?;
+    let mut upcall_times = [0.0; 3];
+    env.get_double_array_region(JDoubleArray::from(upcall), 0, &mut upcall_times)
+        .map_err(|e| format!("{e}: {}", crate::java_error(env)))?;
+    let inherited = env
+        .call_static_method(
+            PROBE,
+            "measureInherited",
+            "([JI)[D",
+            &[JValue::Object(&ids), JValue::Int(iterations)],
+        )
+        .map_err(|_| crate::java_error(env))?
+        .l()
+        .map_err(|e| e.to_string())?;
+    let mut inherited_times = [0.0; 4];
+    env.get_double_array_region(JDoubleArray::from(inherited), 0, &mut inherited_times)
+        .map_err(|e| e.to_string())?;
+    Ok(with(|s| {
+        json!({
+            "iterations": iterations,
+            "cases": ["empty", "BlockPos.getX", "Registry.containsKey", "IEventBus.post", "List.size"],
+            "jni_ns": &times[0..5], "ffm_ns": &times[5..10],
+            "ffm_critical_empty_ns": times[10], "ffm_upcall_round_trip_empty_ns": times[11],
+            "inherited_cases": ["cached handle", "lane stub called directly",
+                "lane stub through the linked adapter", "lane stub through the legacy adapter"],
+            "inherited_ns": inherited_times,
+            "upcall_cases": ["Bridge.describe by name", "Bridge.describe with a cached method ID"],
+            "upcall_ns": &upcall_times[0..2],
+            "host_calls": s.backend.host_calls,
+            "counted": s.backend.host().unknown_host_call_count(),
+            "posted": s.backend.host().posted_event_count(),
+        })
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::retrying;
+    use super::*;
+    /// Route 13 of the fixture table: `Component.literal`, a game model.
+    const COMPONENT: i32 = 13;
+    /// Route 15 of the fixture table: an attachment builder's `copyHandler`.
+    const COPY_HANDLER: i32 = 15;
+    use horizon_native_java::{optional_present, optional_wrap};
+    use jni::objects::JObject;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::Barrier;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    extern "system" fn panic_in_jni(mut env: JNIEnv, _class: jni::objects::JClass) {
+        super::super::crossing(&mut env, (), || panic!("bridge JNI fixture"));
+    }
+
+    extern "C" fn panic_in_ffi() -> i64 {
+        ffi_crossing(|| panic!("bridge FFM fixture"))
+    }
+
+    fn value_objects(env: &mut JNIEnv) {
+        let same = |env: &JNIEnv, a: &JObject, b: &JObject| {
+            assert!(env.is_same_object(a, b).unwrap());
+        };
+        let call = |env: &mut JNIEnv, method, signature, args: &[JValue]| {
+            if env
+                .call_static_method(PROBE, method, signature, args)
+                .is_err()
+            {
+                panic!("{}", crate::java_error(env));
+            }
+        };
+        // Encoding may have to let a class initializer run, so it borrows per call.
+        fn encode<'l>(env: &mut JNIEnv<'l>, value: Value, ty: &str) -> Result<JObject<'l>, Fail> {
+            retrying(env, |s, env| s.encode_value(env, value.clone(), ty))
+        }
+        let unproven = Value::Host(HostRef::new(HostKind::GameValue, "block-pos/7,2,3"));
+        assert!(matches!(
+            encode(env, unproven, "Ljava/lang/Object;"),
+            Err(Fail::Refuse(message)) if message.contains("unresolved host identity")
+        ));
+        // #705: a counted call's placeholder never crosses as a Java object, and
+        // refusing it counts nothing more.
+        let counted = with(|s| s.backend.host().unknown_host_call_count());
+        let producer = r#"["example/Source","spec","()Ljava/lang/Object;"]"#;
+        let placeholder = Value::Host(HostRef::new(HostKind::UnknownValue, producer));
+        // The refusal names the producer as the interpreter's `UnknownValueUsed` does.
+        let producer = "example/Source#spec()Ljava/lang/Object;";
+        for ty in ["Ljava/lang/Object;", "Ljava/util/List;"] {
+            assert!(matches!(
+                encode(env, placeholder.clone(), ty),
+                Err(Fail::Placeholder(key)) if key == producer
+            ));
+        }
+        assert!(matches!(
+            encode(env, optional_wrap(placeholder), "Ljava/util/Optional;"),
+            Err(Fail::Placeholder(key)) if key == producer
+        ));
+        assert_eq!(
+            with(|s| s.backend.host().unknown_host_call_count()),
+            counted
+        );
+        let id = Value::Host(HostRef::new(HostKind::Identifier, "decaf:held"));
+        let optional = optional_wrap(id.clone());
+        let optional_class = "Ljava/util/Optional;";
+        let obj = encode(env, optional.clone(), optional_class).ok().unwrap();
+        let alias = encode(env, optional.clone(), optional_class).ok().unwrap();
+        same(env, &obj, &alias);
+        let payload = env
+            .call_method(&obj, "get", "()Ljava/lang/Object;", &[])
+            .unwrap()
+            .l()
+            .unwrap();
+        let decoded = with(|state| {
+            state
+                .decode_value(env, &payload, "Ljava/lang/Object;")
+                .ok()
+                .unwrap()
+        });
+        assert!(
+            matches!((&id, decoded), (Value::Host(original), Value::Host(received)) if original.same_object(&received) == Some(true))
+        );
+        let from_java = env
+            .call_static_method(
+                "java/util/Optional",
+                "of",
+                "(Ljava/lang/Object;)Ljava/util/Optional;",
+                &[JValue::Object(&payload)],
+            )
+            .unwrap()
+            .l()
+            .unwrap();
+        let decoded = with(|state| {
+            state
+                .decode_value(env, &from_java, optional_class)
+                .ok()
+                .unwrap()
+        });
+        assert_eq!(optional_present(&decoded), Some(id));
+        let back = encode(env, decoded, optional_class).ok().unwrap();
+        same(env, &from_java, &back);
+        assert!(!env.is_same_object(&obj, &back).unwrap());
+
+        let path = Value::Host(HostRef::new(HostKind::Path, "/horizon/game"));
+        let path_obj = encode(env, path.clone(), "Ljava/nio/file/Path;")
+            .ok()
+            .unwrap();
+        let alias = encode(env, path.clone(), "Ljava/lang/Object;")
+            .ok()
+            .unwrap();
+        same(env, &path_obj, &alias);
+        let decoded = with(|state| {
+            state
+                .decode_value(env, &path_obj, "Ljava/nio/file/Path;")
+                .ok()
+                .unwrap()
+        });
+        assert!(
+            matches!((path, decoded), (Value::Host(original), Value::Host(received)) if original.same_object(&received) == Some(true))
+        );
+
+        // A game model through the session: the component it allocates crosses
+        // back as its shim.
+        let component =
+            with(|state| state.model_call(COMPONENT, &[Value::Ref(Some("probe".into()))])).unwrap();
+        let value = encode(
+            env,
+            component.clone(),
+            "Lnet/minecraft/network/chat/Component;",
+        )
+        .ok()
+        .unwrap();
+        assert!(
+            env.is_instance_of(&value, "net/minecraft/network/chat/MutableComponent")
+                .unwrap()
+        );
+        let alias = encode(env, component, "Ljava/lang/Object;").ok().unwrap();
+        same(env, &value, &alias);
+
+        // A shim class initializer that calls a native runs while the state is free.
+        // `EnvType` has not been initialized in this JVM yet, so reading its constant
+        // gives the state back first. The initializer reads an unmodelled static field:
+        // counted, and its placeholder is refused to the initializer (#705).
+        let server = with(|state| {
+            state
+                .enum_constant("net/fabricmc/api/EnvType", "SERVER")
+                .ok()
+                .unwrap()
+        });
+        let value = encode(env, server, "Ljava/lang/Object;").ok().unwrap();
+        let actual = env
+            .get_static_field(
+                "net/fabricmc/api/EnvType",
+                "SERVER",
+                "Lnet/fabricmc/api/EnvType;",
+            )
+            .unwrap()
+            .l()
+            .unwrap();
+        same(env, &actual, &value);
+        call(env, "checkInitializerAdmitted", "()V", &[]);
+        with(|s| assert_eq!(s.backend.host().unknown_host_call_count(), 3));
+        assert_eq!(super::super::reentrant_refusals(), 0);
+    }
+
+    #[test]
+    fn typed_calls_and_vm_shutdown_on_attached_threads() {
+        // A process holds one HotSpot VM, and since H10 this test shares its binary with
+        // `vm.rs`'s lifecycle tests. It runs in a child process of its own, as H6's does.
+        if std::env::var_os("DECAF_BRIDGE_TEST_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "bridge::bench::tests::typed_calls_and_vm_shutdown_on_attached_threads",
+                    "--nocapture",
+                ])
+                .env("DECAF_BRIDGE_TEST_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let out = crate_dir.join(format!("../../scratch/bridge-test-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let mut javac = Command::new("javac");
+        javac.arg("--release").arg("25").arg("-d").arg(&out);
+        // Fixture stubs sit in their API's package, such as `net/minecraft/core`. H7's
+        // `decaf.rt.mixin.impl` compiles only against the Mixin jars, which this test does
+        // not load, so it is left out as `tests/neoforge/build.sh` leaves it out.
+        fn java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+            for source in std::fs::read_dir(dir).unwrap() {
+                let path = source.unwrap().path();
+                if path.is_dir() {
+                    if path.ends_with("mixin/impl") {
+                        continue;
+                    }
+                    java_sources(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "java") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        for dir in ["java/decaf/rt", "src/bridge/fixtures"] {
+            java_sources(&crate_dir.join(dir), &mut sources);
+        }
+        for path in &sources {
+            javac.arg(path);
+        }
+        assert!(javac.status().unwrap().success());
+        use decaf_hotspot::vm::{Vm, VmConfig};
+        let mut config = VmConfig::from_env(out.to_str().unwrap()).unwrap();
+        config
+            .options
+            .push("--enable-native-access=ALL-UNNAMED".into());
+        let vm = Vm::create(&config).unwrap();
+        let vm_ref = &vm;
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: the scope and test release every reference before detaching.
+        let mut env = unsafe { attachment.raw_env() };
+        let call = |env: &mut JNIEnv, method, signature, args: &[JValue]| {
+            if env
+                .call_static_method(PROBE, method, signature, args)
+                .is_err()
+            {
+                panic!("{}", crate::java_error(env));
+            }
+        };
+        let result = thread::scope(|threads| {
+            super::super::scope(&mut env, |env| {
+                // `Refused` logs itself through the sandbox's natives.
+                crate::sandbox::register(env)?;
+                let (_session, ids) = setup(env)?;
+                let ids = env.new_global_ref(ids).unwrap();
+                // The call runs once. Only encoding its answer is retried while the
+                // carrier's initializer runs, so the model's side effect happens once.
+                let before = with(|s| s.backend.host_calls);
+                let component = env
+                    .call_static_method(PROBE, "componentOnce", "()Ljava/lang/Object;", &[])
+                    .map_err(|_| crate::java_error(env))?
+                    .l()
+                    .map_err(|e| e.to_string())?;
+                assert!(
+                    env.is_instance_of(&component, "net/minecraft/network/chat/MutableComponent")
+                        .unwrap()
+                );
+                env.delete_local_ref(component).unwrap();
+                with(|s| {
+                    assert_eq!(
+                        s.backend.host_calls,
+                        before + 1,
+                        "a call whose answer needed a class initializer ran twice"
+                    )
+                });
+                let barrier = Barrier::new(4);
+                thread::scope(|scope| {
+                    for _ in 0..4 {
+                        scope.spawn(|| {
+                            super::super::with_thread(|| {
+                                let mut worker = vm.attach().unwrap();
+                                // SAFETY: this worker retains no references past its attachment.
+                                let mut env = unsafe { worker.raw_env() };
+                                barrier.wait();
+                                call(
+                                    &mut env,
+                                    "answers",
+                                    "([JI)V",
+                                    &[JValue::Object(ids.as_obj()), JValue::Int(2000)],
+                                );
+                                worker.detach().unwrap();
+                            })
+                        });
+                    }
+                });
+                with(|s| {
+                    // Four answers on each of four workers, 2,000 times, and the
+                    // component call that ran once.
+                    assert_eq!(s.backend.host_calls, 32_001);
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 0);
+                    assert_eq!(s.backend.host().posted_event_count(), 8_000);
+                });
+                with(|s| s.backend.host_only = true);
+                call(env, "counted", "()V", &[]);
+                with(|s| {
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 2);
+                    assert!(
+                        s.refusals.is_empty(),
+                        "counted references are already counted in StdHost"
+                    );
+                });
+                let old_id = env
+                    .call_static_method(PROBE, "awaitCollection", "()J", &[])
+                    .and_then(|v| v.j())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                let start = Instant::now();
+                while with(|s| s.handles.get(old_id).is_some()) {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "cleaner retained the Rust value"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                call(env, "reuse", "(J)V", &[JValue::Long(old_id)]);
+                call(env, "cachedStrings", "()V", &[]);
+                with(|s| {
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 2);
+                    assert_eq!(s.refusals.len(), 2);
+                    assert_eq!(s.stored_string_receivers(), 0);
+                });
+                // A stored field's String is one Java object per receiver, and leaves with
+                // the receiver's handle. The reads count nothing.
+                let receiver = env
+                    .call_static_method(PROBE, "storedStrings", "()J", &[])
+                    .and_then(|v| v.j())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                let start = Instant::now();
+                while with(|s| {
+                    s.handles.get(receiver).is_some() || s.stored_string_receivers() != 0
+                }) {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "a released receiver kept its stored Strings"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                with(|s| {
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 2);
+                    assert_eq!(s.refusals.len(), 2);
+                });
+                value_objects(env);
+                call(env, "checkInherited", "()V", &[]);
+                with(|s| {
+                    // The static inherited call was counted once, under its symbolic
+                    // owner rather than the declaration's.
+                    assert!(
+                        s.unknown_calls()
+                            .contains(&("net/minecraft/core/BlockPos#staticX()I".into(), 1))
+                    );
+                    assert!(
+                        !s.unknown_calls()
+                            .iter()
+                            .any(|(site, _)| site.starts_with("net/minecraft/core/Vec3i#"))
+                    );
+                });
+                call(env, "registerListener", "()V", &[]);
+                with(|s| {
+                    assert_eq!(s.model_pin_count(), 1, "the listener was not pinned");
+                });
+                let listener = env
+                    .call_static_method(PROBE, "registeredListener", "()J", &[])
+                    .unwrap()
+                    .j()
+                    .unwrap();
+                // The pin is the registered object, and pinning it again changes nothing.
+                let same = with(|s| {
+                    let pinned = s.pinned_object(listener)?;
+                    let object = super::super::object_for_id(env, listener).ok()?;
+                    let same = env.is_same_object(pinned.as_obj(), &object).ok()?;
+                    env.delete_local_ref(object).ok()?;
+                    Some(same)
+                })
+                .ok_or_else(|| "no pin for the registered listener".to_owned())?;
+                assert!(same, "the pin is not the registered object");
+                with(|s| {
+                    s.retain_for_model(env, listener).unwrap();
+                    assert_eq!(s.model_pin_count(), 1);
+                    assert!(s.release_for_model(listener));
+                    assert!(!s.release_for_model(listener));
+                });
+                // Released by hand, the object lives on as an ordinary handle.
+                call(
+                    env,
+                    "listenerStillAnswers",
+                    "(J)V",
+                    &[JValue::Long(listener)],
+                );
+                call(env, "registerListener", "()V", &[]);
+                with(|s| assert_eq!(s.model_pin_count(), 1));
+                // The second registration made a new object, with a new handle.
+                let again = env
+                    .call_static_method(PROBE, "registeredListener", "()J", &[])
+                    .unwrap()
+                    .j()
+                    .unwrap();
+                assert_ne!(again, listener);
+                call(env, "unregisterListener", "(J)V", &[JValue::Long(again)]);
+                with(|s| {
+                    assert_eq!(s.model_pin_count(), 0, "unregister did not release");
+                    assert!(s.pinned_object(again).is_none());
+                });
+                call(
+                    env,
+                    "checkLinkedRoutes",
+                    "([J)V",
+                    &[JValue::Object(ids.as_obj())],
+                );
+                with(|s| {
+                    assert!(
+                        s.unknown_calls()
+                            .contains(&("probe/ExternalChild#<init>()V".into(), 1))
+                    );
+                    // The two `counted` reads, the initializer's read, the static inherited
+                    // call, the two registrations and the constructor. The bus answers
+                    // `unregister`, so it counts nothing.
+                    assert_eq!(s.unknown_count(), 7, "{:?}", s.unknown_calls());
+                });
+                // A protected method inherited from a superclass takes the alias route
+                // too: it is counted under the owner the mod named, and once under its
+                // declaration for the direct call. The override counts nothing.
+                call(env, "checkProtectedInherited", "()V", &[]);
+                with(|s| {
+                    let counts = s.unknown_calls();
+                    assert_eq!(
+                        counts
+                            .iter()
+                            .filter(|(site, _)| site.starts_with("decaf/rt/ProtectedStub"))
+                            .map(|(site, count)| (site.as_str(), *count))
+                            .collect::<Vec<_>>(),
+                        [
+                            ("decaf/rt/ProtectedStub#getX()I", 1),
+                            ("decaf/rt/ProtectedStub$Middle#getX()I", 1),
+                        ],
+                        "{counts:?}"
+                    );
+                    // The cross-package call is counted under the mod class it named.
+                    assert!(
+                        counts.contains(&("probe/mod/CrossPackage#getX()I".into(), 1)),
+                        "{counts:?}"
+                    );
+                });
+                // NeoForge's attachment builder keeps one handler of each kind. A call
+                // that stores another handler releases the one it kept before.
+                let fresh = |env: &mut JNIEnv| -> i64 {
+                    env.call_static_method(PROBE, "freshObject", "()J", &[])
+                        .and_then(|value| value.j())
+                        .unwrap_or_else(|_| panic!("{}", crate::java_error(env)))
+                };
+                let handler_route = with(|s| Arc::clone(s.route(COPY_HANDLER).unwrap()));
+                let (builder, first, second) = (fresh(env), fresh(env), fresh(env));
+                let store = |env: &mut JNIEnv, handler: i64| {
+                    with(|s| {
+                        s.keep_model_arguments(
+                            env,
+                            &handler_route,
+                            builder,
+                            &[handler],
+                            &Value::Void,
+                        )
+                    })
+                    .unwrap();
+                };
+                store(env, first);
+                assert_eq!(with(|s| s.model_pin_count()), 1);
+                store(env, first);
+                assert_eq!(
+                    with(|s| s.model_pin_count()),
+                    1,
+                    "storing the same handler again pinned it twice"
+                );
+                store(env, second);
+                with(|s| {
+                    assert!(
+                        s.pinned_object(first).is_none(),
+                        "the replaced handler is still pinned"
+                    );
+                    assert!(
+                        s.pinned_object(second).is_some(),
+                        "the new handler is not pinned"
+                    );
+                    assert_eq!(s.model_pin_count(), 1);
+                });
+                store(env, first);
+                with(|s| {
+                    assert!(s.pinned_object(second).is_none());
+                    assert!(s.pinned_object(first).is_some());
+                    assert_eq!(s.model_pin_count(), 1);
+                });
+                // Lambdas a mod crosses are given back when the JVM collects them:
+                // neither side's table grows with the number crossed.
+                let crossed = with(|s| s.lambdas_crossed());
+                let entries = env
+                    .call_static_method(PROBE, "identityEntries", "()I", &[])
+                    .and_then(|value| value.i())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                call(
+                    env,
+                    "crossLambdas",
+                    "(II)V",
+                    &[JValue::Int(20_000), JValue::Int(100)],
+                );
+                with(|s| {
+                    assert_eq!(s.lambdas_crossed(), crossed + 20_000);
+                    // The hundred the fixture holds are live; the rest may have
+                    // been collected and released already.
+                    assert!(
+                        s.live_lambdas() >= 100,
+                        "{} crossed lambdas are live",
+                        s.live_lambdas()
+                    );
+                });
+                call(env, "dropHeldLambdas", "()V", &[]);
+                let released = env
+                    .call_static_method(PROBE, "awaitEntries", "(I)Z", &[JValue::Int(entries)])
+                    .and_then(|value| value.z())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                assert!(
+                    released,
+                    "the reaper did not release the collected lambdas' handles"
+                );
+                let keys = env
+                    .call_static_method(PROBE, "freshLambdaKeys", "()I", &[])
+                    .and_then(|value| value.i())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                with(|s| {
+                    assert!(
+                        s.live_lambdas() <= 64,
+                        "{} of the collected lambdas are still live",
+                        s.live_lambdas()
+                    );
+                    assert_eq!(s.lambdas_crossed(), crossed + 20_000);
+                });
+                assert!(
+                    keys <= 64,
+                    "{keys} keys of collected lambdas are still held"
+                );
+                // A sandbox native reached from a thread the bridge did not admit
+                // is a counted refusal, not an uncounted failure, and it is counted
+                // once: under the outside-context count, which the verdicts add to
+                // the bridge's refusals, and not again as the `Refused` is built.
+                let (outside, refusals) =
+                    with(|s| (super::super::outside_context_refusals(), s.refusals.len()));
+                let refused = env
+                    .call_static_method(PROBE, "consoleOnForeignThread", "()Z", &[])
+                    .and_then(|value| value.z())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                assert!(
+                    refused,
+                    "the foreign thread's console write was not refused"
+                );
+                with(|s| {
+                    assert_eq!(
+                        super::super::outside_context_refusals(),
+                        outside + 1,
+                        "the foreign thread's native was not refused once"
+                    );
+                    assert_eq!(
+                        s.refusals.len(),
+                        refusals,
+                        "the foreign thread's refusal was counted twice: {:?}",
+                        &s.refusals[refusals..]
+                    );
+                });
+
+                let addresses = ffi_addresses();
+                let ffi_probe = env.new_long_array(addresses.len() as i32).unwrap();
+                env.set_long_array_region(&ffi_probe, 0, &addresses)
+                    .unwrap();
+                env.register_native_methods(
+                    PROBE,
+                    &[super::super::native(
+                        "panicInJni",
+                        "()V",
+                        panic_in_jni as *mut std::ffi::c_void,
+                    )],
+                )
+                .unwrap();
+                call(
+                    env,
+                    "checkPanicBoundary",
+                    "(J[J)V",
+                    &[
+                        JValue::Long(panic_in_ffi as *const () as i64),
+                        JValue::Object(&ffi_probe),
+                    ],
+                );
+                call(
+                    env,
+                    "checkUnadmitted",
+                    "([J)V",
+                    &[JValue::Object(ids.as_obj())],
+                );
+                assert_eq!(thread::spawn(|| empty()).join().unwrap(), FFM_REFUSED);
+
+                let root = env
+                    .call_static_method(PROBE, "shutdownRoot", "()Ljava/lang/Object;", &[])
+                    .and_then(|v| v.l())
+                    .unwrap();
+                // A model pin is a JNI global root: it survives a collection while
+                // the bridge is open and goes when the bridge closes.
+                let pin = with(|s| {
+                    let value =
+                        Value::Host(HostRef::new(HostKind::JarObject, "probe/ShutdownRoot#1"));
+                    let id = s.adopt(env, &root, value)?;
+                    s.retain_for_model(env, id)?;
+                    s.lambda_crossed("shutdown fixture", id);
+                    s.model_object("shutdown fixture").ok_or(Fail::Jni)
+                })
+                .unwrap();
+                // A global ref and the local ref are different handles for one object.
+                assert!(env.is_same_object(pin.as_obj(), &root).unwrap());
+                drop(pin);
+                env.delete_local_ref(root).unwrap();
+                call(env, "checkShutdownRootAlive", "()V", &[]);
+                threads.spawn(move || {
+                    super::super::with_thread(|| {
+                        let mut worker = vm_ref.attach().unwrap();
+                        // SAFETY: the callback and its JNI argument end before detaching.
+                        let mut env = unsafe { worker.raw_env() };
+                        call(
+                            &mut env,
+                            "callUntilShutdown",
+                            "([J)V",
+                            &[JValue::Object(ids.as_obj())],
+                        );
+                        drop(ids);
+                        worker.detach().unwrap();
+                    })
+                });
+                call(env, "waitForShutdownCaller", "()V", &[]);
+                Err::<(), _>("fixture early return".to_owned())
+            })
+        });
+        assert_eq!(result.unwrap_err(), "fixture early return");
+        assert!(super::super::is_quiesced());
+        call(&mut env, "checkShutdown", "()V", &[]);
+        assert!(super::super::outside_context_refusals() >= 2);
+        attachment.detach().unwrap();
+        // SAFETY: cleanup joined the reaper and the fixture joined its caller.
+        // All JNI references and all Rust worker attachments have been released.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+}

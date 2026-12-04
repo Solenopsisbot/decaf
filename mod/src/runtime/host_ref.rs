@@ -712,6 +712,10 @@ pub enum HostKind {
     InteractionItemContext,
     /// Opaque reference returned by a counted host call. Key encodes its MethodRef.
     UnknownValue,
+    /// One of the modelled 26.3 `MapColor` constants.
+    MapColor,
+    /// One of NeoForge's four public `PermissionType` constants.
+    NeoForgePermissionType,
 }
 
 /// How a kind's Java class follows from its key.
@@ -3169,6 +3173,20 @@ const KINDS: &[KindInfo] = &[
         canonical: never_canonical,
         methods: &crate::runtime::UNKNOWN_VALUE_METHODS,
     },
+    KindInfo {
+        kind: HostKind::MapColor,
+        tag: "mapcolor",
+        class: ClassRule::Fixed(crate::runtime::bootstrap_constants::MAP_COLOR),
+        canonical: always_canonical,
+        methods: &crate::runtime::game_object::IDENTITY_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::NeoForgePermissionType,
+        tag: "nfperm",
+        class: ClassRule::Fixed(crate::runtime::bootstrap_constants::PERMISSION_TYPE),
+        canonical: always_canonical,
+        methods: &crate::runtime::game_object::IDENTITY_METHODS,
+    },
 ];
 
 impl HostKind {
@@ -3341,24 +3359,29 @@ impl HostRef {
         }
     }
 
+    /// Known Java supertypes when the model leaves the runtime class opaque.
+    pub fn declared_types(&self) -> &'static [&'static str] {
+        match self.kind.info().class {
+            ClassRule::Unknown { declared } => declared(&self.key),
+            _ => &[],
+        }
+    }
+
     /// Whether two handles equal to this one are the same object.
     pub fn canonical(&self) -> bool {
         (self.kind.info().canonical)(&self.key)
     }
 
-    /// `self == other` as the JVM compares references, where it is known:
-    /// different values are different objects; equal values of a canonical
-    /// kind, or a handle and its own clone (one construction flowing to both
-    /// sides), are one object. `None` for two equal handles of a kind that
-    /// is not canonical from different constructions: maybe two objects,
-    /// maybe one Java object a model wrapped twice. The caller counts it.
     /// Which construction this handle came from: two handles with one key and different
     /// origins may be two objects (`host_map_entry.rs` keeps each one's own state by it).
-    pub(crate) fn origin(&self) -> u64 {
+    pub fn origin(&self) -> u64 {
         self.origin
     }
 
-    pub(crate) fn same_object(&self, other: &HostRef) -> Option<bool> {
+    /// JVM reference equality where the model can determine it. A handle and its
+    /// clone share an origin. Canonical handles can also agree across origins.
+    /// Equal noncanonical handles from different constructions may not have known identity.
+    pub fn same_object(&self, other: &HostRef) -> Option<bool> {
         if self.kind == HostKind::ShapeProbe || other.kind == HostKind::ShapeProbe {
             return None;
         }

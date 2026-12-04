@@ -608,8 +608,13 @@ public final class Probe {
         logger.warning("h6-jul-capture");
         new IllegalStateException("h6-stack-capture").printStackTrace();
         var record = new java.util.logging.LogRecord(java.util.logging.Level.WARNING, "hidden time");
-        return Boolean.toString(record.getInstant() == null &&
-                new java.util.logging.SimpleFormatter().format(record) == null);
+        return Boolean.toString(record.getInstant() == null);
+    }
+
+    /** The formatter reads the record's clock, so the sandbox counts it on its own. */
+    public static String julFormat() {
+        var record = new java.util.logging.LogRecord(java.util.logging.Level.WARNING, "hidden time");
+        return Boolean.toString(new java.util.logging.SimpleFormatter().format(record) == null);
     }
 
     private static class HotExecutor implements java.util.concurrent.Executor {

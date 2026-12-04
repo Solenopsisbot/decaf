@@ -380,7 +380,7 @@ pub fn record_refused_loads(env: &mut JNIEnv, plan: &Plan) -> Result<(), String>
                 descriptor: "()V".into(),
             };
             for _ in 0..count {
-                s.host
+                s.host()
                     .unknown_operand_call(&call)
                     .map_err(|e| e.to_string())?;
             }
@@ -423,7 +423,7 @@ pub fn record_missing_loads(env: &mut JNIEnv) -> Result<(), String> {
                 name: "<load>".into(),
                 descriptor: "()V".into(),
             };
-            s.host
+            s.host()
                 .unknown_operand_call(&call)
                 .map_err(|e| e.to_string())?;
         }

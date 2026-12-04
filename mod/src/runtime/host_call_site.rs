@@ -119,6 +119,54 @@ impl<H: Host> Runtime<'_, H> {
 }
 
 impl StdHost {
+    /// Invoke a linked instance call from an embedded JVM. These concrete
+    /// registry, Forge bus and list models own their exact receiver shapes
+    /// without an active game, menu, placement or render context. Everything
+    /// else retains the regular host dispatch order.
+    pub fn invoke_linked_instance(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let linked = self.level_clock_answer(r, receiver, args).or_else(|| {
+            // The models below only read registry/list rows or append to the
+            // separate posted-events log, so none consumes this call ordinal.
+            (self.game_event.is_none()
+                && self.client.frame.is_none()
+                && self.menu_states.is_empty()
+                && self.placement_contexts.is_empty()
+                && self.render_objects.is_empty())
+            .then(|| self.common_instance_answer(r, receiver, args))
+            .flatten()
+        });
+        if let Some(answer) = linked {
+            self.record(r, Some(receiver), args);
+            return answer;
+        }
+        self.invoke_instance(r, receiver, args)
+    }
+
+    /// A level's clock while an event fires: the facade's time for that level,
+    /// which is the answer `invoke_instance` reaches through `game_event_call`.
+    /// It reads the firing alone, so it is valid while the firing is active.
+    fn level_clock_answer(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        if !matches!(r.name.as_str(), "getGameTime" | "getDayTime")
+            || r.descriptor != "()J"
+            || !args.is_empty()
+            || !matches!(receiver, Value::Host(level) if level.kind() == HostKind::GameLevel)
+            || self.game_event.is_none()
+        {
+            return None;
+        }
+        self.game_event_call(r, receiver, args)
+    }
+
     /// Only a concrete list with its own storage can answer from this row.
     /// Views, detached sublists and invalidated collections keep their dispatch.
     fn plain_list_size(&self, list: &HostRef) -> Option<i32> {
@@ -194,5 +242,160 @@ impl StdHost {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::events::{EventContext, EventFacade, EventFiring, FacadeLevel, GameEvent};
+    use std::sync::Arc;
+
+    #[test]
+    fn linked_level_clock_is_the_general_paths_answer_in_every_firing_state() {
+        let dimension = "minecraft:overworld";
+        let mut host = StdHost::new();
+        let level = StdHost::server_level_handle(dimension);
+        for (name, game_time, day_time) in [("getGameTime", 11, 13), ("getDayTime", 17, 19)] {
+            let member = MethodRef {
+                owner: "net/minecraft/server/level/ServerLevel".into(),
+                name: name.into(),
+                descriptor: "()J".into(),
+            };
+            let both = |host: &mut StdHost| {
+                let general = format!("{:?}", host.invoke_instance(&member, &level, &[]));
+                let linked = format!("{:?}", host.invoke_linked_instance(&member, &level, &[]));
+                (general, linked)
+            };
+            // Without a firing the linked call takes the general path.
+            let (general, linked) = both(&mut host);
+            assert_eq!(general, linked, "{name} without a firing");
+            // A firing that names the level: the linked call reads its clock, and so
+            // does the general path.
+            let level_fact = FacadeLevel {
+                id: dimension.into(),
+                game_time,
+                day_time,
+                ..FacadeLevel::default()
+            };
+            host.set_game_event_firing(Some(EventFiring::new(
+                GameEvent::LevelTickStart,
+                Arc::new(EventFacade {
+                    levels: vec![level_fact],
+                    ..EventFacade::default()
+                }),
+                EventContext::default(),
+            )));
+            let expected = if name == "getGameTime" {
+                game_time
+            } else {
+                day_time
+            };
+            assert_eq!(
+                format!("{:?}", host.invoke_linked_instance(&member, &level, &[])),
+                format!("{:?}", Ok::<_, NativeError>(Value::Long(expected))),
+                "{name} in a firing"
+            );
+            let (general, linked) = both(&mut host);
+            assert_eq!(general, linked, "{name} in a firing");
+            // A firing that does not name the level answers the same as the general path.
+            host.set_game_event_firing(Some(EventFiring::new(
+                GameEvent::LevelTickStart,
+                Arc::new(EventFacade::default()),
+                EventContext::default(),
+            )));
+            let (general, linked) = both(&mut host);
+            assert_eq!(general, linked, "{name} in a firing without the level");
+            host.set_game_event_firing(None);
+        }
+    }
+
+    /// The rows `invoke_linked_instance` answers itself (a registry's `containsKey`, the Forge
+    /// bus's `post` and a plain list's `size`) give `invoke_instance`'s answers, and leave the
+    /// host as it does: the same recorded calls, counted calls and posted events.
+    #[test]
+    fn linked_common_rows_are_the_general_paths_answer() {
+        let member = |owner: &str, name: &str, descriptor: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        const FORGE_BUS: &str = "net/minecraftforge/eventbus/api/IEventBus";
+        let contains = member(
+            "net/minecraft/core/Registry",
+            "containsKey",
+            "(Lnet/minecraft/resources/Identifier;)Z",
+        );
+        let post = member(
+            FORGE_BUS,
+            "post",
+            "(Lnet/minecraftforge/eventbus/api/Event;)Z",
+        );
+        let size = member("java/util/List", "size", "()I");
+        let singleton = member(
+            "java/util/Collections",
+            "singletonList",
+            "(Ljava/lang/Object;)Ljava/util/List;",
+        );
+        // Two hosts built the same way: one takes the general path, one the linked rows.
+        let build = || {
+            let mut host = StdHost::with_counted_history();
+            let list = host.invoke(&singleton, &[Value::Ref(None)]).unwrap();
+            (host, list)
+        };
+        let (mut general, list) = build();
+        let (mut linked, linked_list) = build();
+        assert_eq!(list, linked_list);
+        let entity_types = crate::runtime::host_registry::registry("minecraft:entity_type");
+        let blocks = crate::runtime::host_registry::registry("minecraft:block");
+        let id = |path: &str| vec![crate::runtime::host_ids::identifier("minecraft", path)];
+        let bus = Value::Ref(Some(FORGE_BUS.into()));
+        let cases = [
+            (&contains, &entity_types, id("pig")),
+            (&contains, &entity_types, id("no_such_mob")),
+            (&contains, &blocks, id("stone")),
+            (&contains, &blocks, id("no_such_block")),
+            (
+                &post,
+                &bus,
+                vec![crate::runtime::host_events::posted_event("linked", false)],
+            ),
+            (
+                &post,
+                &bus,
+                vec![crate::runtime::host_events::posted_event("linked", true)],
+            ),
+            (&size, &list, Vec::new()),
+        ];
+        let mut answers = Vec::new();
+        for (member, receiver, args) in &cases {
+            let expected = format!("{:?}", general.invoke_instance(member, receiver, args));
+            let actual = format!(
+                "{:?}",
+                linked.invoke_linked_instance(member, receiver, args)
+            );
+            assert_eq!(
+                actual, expected,
+                "{}#{} {args:?}",
+                member.owner, member.name
+            );
+            answers.push(actual);
+        }
+        // The vanilla ids and the list answer; an id outside the vanilla tables is counted
+        // on both paths, never answered false.
+        let int = |value| format!("{:?}", Ok::<_, NativeError>(Value::Int(value)));
+        assert_eq!(answers[0], int(1));
+        assert_eq!(answers[2], int(1));
+        assert_eq!(answers[6], int(1));
+        assert_eq!(
+            linked.unknown_host_call_count(),
+            2,
+            "{:?}",
+            linked.unknown_host_calls()
+        );
+        assert_eq!(linked.calls(), general.calls());
+        assert_eq!(linked.unknown_host_calls(), general.unknown_host_calls());
+        assert_eq!(linked.posted_event_count(), general.posted_event_count());
+        assert_eq!(linked.posted_event_count(), 2);
     }
 }

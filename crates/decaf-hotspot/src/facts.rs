@@ -17,6 +17,8 @@ pub struct Member {
 pub struct Shim {
     pub needs_adapter: bool,
     pub is_enum: bool,
+    /// Declared with `ACC_INTERFACE`: a method on it is an interface call.
+    pub is_interface: bool,
     /// Enum constants in declaration order (real fields of the generated enum).
     pub constants: Vec<String>,
 }
@@ -51,6 +53,7 @@ impl Facts {
                         Shim {
                             needs_adapter: f & ACC_INTERFACE != 0
                                 || (full_surface && f & ACC_ABSTRACT != 0),
+                            is_interface: f & ACC_INTERFACE != 0,
                             is_enum: f & ACC_ENUM != 0 && p[3] == "java/lang/Enum",
                             constants: Vec::new(),
                         },

@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! decaf-hotspot bare
-//! decaf-hotspot run --facts F --cp CP [--facts-json] --kind fabric|fabric-client|STAGES|neoforge [--bench-listener S]
+//! decaf-hotspot run --facts F --cp CP --kind fabric|fabric-client|STAGES|neoforge [--facts-json] [--bench-listener S]
 //!     [--crossings] [--tick-loop TICKS,CALLS,KIB,RETAIN,RING] JAR
 //! decaf-hotspot copies --facts F --cp CP --n N JAR...
 //! ```
@@ -33,10 +33,9 @@ mod sandbox;
 
 use decaf_hotspot::vm::{Vm, VmConfig, VmError};
 use horizon_native_java::{StdHost, Value};
+use jni::JNIEnv;
 use jni::objects::{JObject, JObjectArray, JValue};
-use jni::{JNIEnv, NativeMethod};
 use serde_json::json;
-use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -64,9 +63,9 @@ struct Args {
     facts: String,
     cp: String,
     kind: String,
+    facts_json: bool,
     bench_listener: Option<String>,
     crossings: bool,
-    facts_json: bool,
     tick_loop: Option<Vec<i32>>,
     n: i32,
     jars: Vec<String>,
@@ -81,10 +80,10 @@ fn parse_args() -> Args {
         report_file: None,
         facts: String::new(),
         cp: String::new(),
-        kind: "fabric".into(),
+        kind: "main".into(),
+        facts_json: false,
         bench_listener: None,
         crossings: false,
-        facts_json: false,
         tick_loop: None,
         n: 1,
         jars: Vec::new(),
@@ -112,6 +111,15 @@ fn parse_args() -> Args {
     a
 }
 
+/// Register the natives of the bridge and of the sandbox, and admit the calling
+/// thread, for a fixture that drives Java itself. A session opened through
+/// `bridge::scope` registers the bridge itself.
+#[cfg(test)]
+fn register(env: &mut JNIEnv) -> Result<(), String> {
+    bridge::register(env)?;
+    sandbox::register(env)
+}
+
 /// Keep the owner in the command dispatcher so every return path reaches shutdown.
 fn create_vm<'a>(owner: &'a mut Option<Vm>, cp: &str) -> Result<(&'a Vm, f64), String> {
     let config = VmConfig::from_env(cp).map_err(|e| e.to_string())?;
@@ -120,54 +128,26 @@ fn create_vm<'a>(owner: &'a mut Option<Vm>, cp: &str) -> Result<(&'a Vm, f64), S
     Ok((vm, ms(t)))
 }
 
-fn register(env: &mut JNIEnv) -> Result<(), String> {
-    let n = |name: &str, sig: &str, f: *mut c_void| NativeMethod {
-        name: name.into(),
-        sig: sig.into(),
-        fn_ptr: f,
-    };
-    let methods = [
-        n(
-            "call",
-            "(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
-            bridge::call as *mut c_void,
-        ),
-        n(
-            "callNamed",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
-            bridge::call_named as *mut c_void,
-        ),
-        n(
-            "getStatic",
-            "(I)Ljava/lang/Object;",
-            bridge::get_static as *mut c_void,
-        ),
-        n(
-            "getField",
-            "(ILjava/lang/Object;)Ljava/lang/Object;",
-            bridge::get_field as *mut c_void,
-        ),
-        n(
-            "refuse",
-            "(Ljava/lang/String;)Ldecaf/rt/Refused;",
-            bridge::refuse as *mut c_void,
-        ),
-        n(
-            "alias",
-            "(ILjava/lang/String;)I",
-            bridge::alias as *mut c_void,
-        ),
-        n(
-            "refuseConstructor",
-            "(ILjava/lang/String;)Ldecaf/rt/Refused;",
-            bridge::refuse_constructor as *mut c_void,
-        ),
-        n("nop", "()V", bridge::nop as *mut c_void),
-        n("hot", "(J)J", bridge::hot as *mut c_void),
-    ];
-    env.register_native_methods("decaf/rt/Bridge", &methods)
-        .map_err(|e| format!("RegisterNatives: {e}"))?;
-    sandbox::register(env)
+fn attached<T>(vm: &Vm, run: impl FnOnce(&mut JNIEnv) -> Result<T, String>) -> Result<T, String> {
+    let mut attachment = vm.attach().map_err(|e| e.to_string())?;
+    // SAFETY: the command keeps its JNI handles within this attachment.
+    let result = run(&mut unsafe { attachment.raw_env() });
+    if let Err(e) = attachment.detach() {
+        eprintln!("Decaf: {e}");
+        std::process::exit(1);
+    }
+    result
+}
+
+fn with_bridge<T>(
+    vm: &Vm,
+    run: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
+) -> Result<T, String> {
+    attached(vm, |env| {
+        // `Refused` logs itself through the sandbox's natives.
+        sandbox::register(env)?;
+        bridge::scope(env, run)
+    })
 }
 
 /// A pending Java exception as text (and cleared).
@@ -207,7 +187,7 @@ fn extract_nested(jar: &Path, out: &Path, found: &mut Vec<String>) -> Result<(),
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
         if name.starts_with("META-INF/jars/") && name.ends_with(".jar") {
             std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
             let path = out.join(name.rsplit('/').next().unwrap_or("nested.jar"));
@@ -251,6 +231,8 @@ fn driver() -> u8 {
     let mut owner = None;
     let result = match args.cmd.as_str() {
         "bare" => bare(&args, &mut owner),
+        "bridge-bench" => create_vm(&mut owner, &args.cp)
+            .and_then(|(vm, _)| with_bridge(vm, |env| bridge::bench::measure(env, args.n))),
         "run" if args.kind.starts_with("neoforge") => loader::neoforge::run(&args, &mut owner),
         "run" if !args.links.is_empty() => Err("--link requires --kind neoforge".into()),
         "run" => loader::run(&args, &mut owner),
@@ -269,11 +251,18 @@ fn driver() -> u8 {
     }
     drop(output);
     if let Some(vm) = owner {
-        // SAFETY: command-owned JNI refs and workers have finished. Hooks enter the
-        // guarded native boundary on Java-managed threads.
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        if !bridge::is_quiesced() {
+            eprintln!("Decaf: bridge shutdown incomplete");
+            std::process::exit(1);
+        }
+        // SAFETY: all command attachments have left scope. The bridge's
+        // references and reaper have been released. Late Java hooks can only
+        // receive a refusal from the closed native gate.
         if let Err(e) = unsafe { vm.destroy() } {
             if matches!(e, VmError::ShutdownTimeout) {
-                // Even a single stderr write can block. The report is already flushed.
+                // The report is already flushed. Shutdown hooks may still be blocked.
                 unsafe extern "C" {
                     fn _exit(status: i32) -> !;
                 }
@@ -290,76 +279,67 @@ fn bare(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String
     let before = rss();
     let (vm, create_ms) = create_vm(owner, &args.cp)?;
     let after = rss();
-    let mut attachment = vm.attach().map_err(|e| e.to_string())?;
-    // SAFETY: this driver retains no independent VM handles or environments.
-    let mut env = unsafe { attachment.raw_env() };
-    let t = Instant::now();
-    if args.facts_json {
-        let report = parity::warm(args, Some(&mut env))?;
-        attachment.detach().map_err(|e| e.to_string())?;
-        return Ok(report);
-    }
-    env.find_class("java/util/ArrayList")
-        .map_err(|e| e.to_string())?;
-    let report = json!({
-        "status": "ok", "cmd": "bare", "jvm_create_ms": create_ms, "first_find_class_ms": ms(t),
-        "rss_before_kib": before.0, "rss_after_create_kib": after.0, "hwm_kib": rss().1,
-    });
-    attachment.detach().map_err(|e| e.to_string())?;
-    Ok(report)
+    attached(vm, |env| {
+        let t = Instant::now();
+        if args.facts_json {
+            return parity::warm(args, Some(env));
+        }
+        env.find_class("java/util/ArrayList")
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "status": "ok", "cmd": "bare", "jvm_create_ms": create_ms, "first_find_class_ms": ms(t),
+            "rss_before_kib": before.0, "rss_after_create_kib": after.0, "hwm_kib": rss().1,
+        }))
+    })
 }
 
 fn copies(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
     let (vm, create_ms) = create_vm(owner, &args.cp)?;
-    let mut attachment = vm.attach().map_err(|e| e.to_string())?;
-    // SAFETY: this driver retains no independent VM handles or environments.
-    let mut env = unsafe { attachment.raw_env() };
-    register(&mut env)?;
-    let facts = facts::Facts::read(&args.facts)?;
-    let bridge_installation = bridge::install(bridge::State::new(
-        StdHost::new().with_environment_type("SERVER"),
-        facts,
-    ));
-    let rss0 = rss();
-    let jars = jstrings(&mut env, &args.jars)?;
-    let facts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
-    let t = Instant::now();
-    let out = env
-        .call_static_method(
-            "decaf/rt/Driver",
-            "loadCopies",
-            "([Ljava/lang/String;Ljava/lang/String;I)[J",
-            &[
-                JValue::Object(&jars),
-                JValue::Object(&facts),
-                JValue::Int(args.n),
-            ],
-        )
-        .map_err(|_| java_error(&mut env))?
-        .l()
-        .map_err(|e| e.to_string())?;
-    let load_ms = ms(t);
-    let rss1 = rss();
-    let mut counts = [0i64; 3];
-    env.get_long_array_region(jni::objects::JLongArray::from(out), 0, &mut counts)
-        .map_err(|e| e.to_string())?;
-    let metaspace = env
-        .call_static_method("decaf/rt/Driver", "metaspaceUsed", "()J", &[])
-        .and_then(|v| v.j())
-        .map_err(|e| format!("{e}: {}", java_error(&mut env)))?;
-    let heap = env
-        .call_static_method("decaf/rt/Driver", "heapUsedAfterGc", "()J", &[])
-        .and_then(|v| v.j())
-        .map_err(|e| format!("{e}: {}", java_error(&mut env)))?;
-    let report = json!({
-        "status": "ok", "cmd": "copies", "n": args.n, "jvm_create_ms": create_ms,
-        "classes_loaded": counts[0], "classes_failed": counts[1], "class_bytes": counts[2],
-        "load_link_ms": load_ms, "rss_before_kib": rss0.0, "rss_after_kib": rss1.0, "hwm_kib": rss1.1,
-        "metaspace_used_bytes": metaspace, "heap_used_after_gc_bytes": heap,
-    });
-    drop(bridge_installation);
-    attachment.detach().map_err(|e| e.to_string())?;
-    Ok(report)
+    with_bridge(vm, |env| {
+        sandbox::register(env)?;
+        let facts = facts::Facts::read(&args.facts)?;
+        let _session = bridge::install(bridge::State::try_new(
+            StdHost::new().with_environment_type("SERVER"),
+            facts,
+        )?);
+        let rss0 = rss();
+        let jars = jstrings(env, &args.jars)?;
+        let facts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
+        let t = Instant::now();
+        let out = env
+            .call_static_method(
+                "decaf/rt/Driver",
+                "loadCopies",
+                "([Ljava/lang/String;Ljava/lang/String;I)[J",
+                &[
+                    JValue::Object(&jars),
+                    JValue::Object(&facts),
+                    JValue::Int(args.n),
+                ],
+            )
+            .map_err(|_| java_error(env))?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let load_ms = ms(t);
+        let rss1 = rss();
+        let mut counts = [0i64; 3];
+        env.get_long_array_region(jni::objects::JLongArray::from(out), 0, &mut counts)
+            .map_err(|e| e.to_string())?;
+        let metaspace = env
+            .call_static_method("decaf/rt/Driver", "metaspaceUsed", "()J", &[])
+            .and_then(|v| v.j())
+            .map_err(|e| format!("{e}: {}", java_error(env)))?;
+        let heap = env
+            .call_static_method("decaf/rt/Driver", "heapUsedAfterGc", "()J", &[])
+            .and_then(|v| v.j())
+            .map_err(|e| format!("{e}: {}", java_error(env)))?;
+        Ok(json!({
+            "status": "ok", "cmd": "copies", "n": args.n, "jvm_create_ms": create_ms,
+            "classes_loaded": counts[0], "classes_failed": counts[1], "class_bytes": counts[2],
+            "load_link_ms": load_ms, "rss_before_kib": rss0.0, "rss_after_kib": rss1.0, "hwm_kib": rss1.1,
+            "metaspace_used_bytes": metaspace, "heap_used_after_gc_bytes": heap,
+        }))
+    })
 }
 
 /// A mod's tick listener on warm HotSpot, the way `docs/spikes/embedded-jvm.md` §3b timed
@@ -371,36 +351,88 @@ fn tick_bench(
     substr: &str,
     tick_loop: Option<&[i32]>,
 ) -> Result<serde_json::Value, String> {
-    let listener = bridge::with(|s| {
-        s.lambdas
-            .iter()
-            .find(|(k, _)| k.contains(substr))
-            .map(|(k, g)| (k.clone(), g.clone()))
-    })
-    .ok_or_else(|| format!("no lambda crossed matching {substr}"))?;
-    // The level the listener gets. StdHost's own overworld handle (`server_level_handle`)
-    // does not model `getGameTime` and the runtime door refuses it, which ends the listener;
-    // an unmodelled level handle makes that one call a counted unknown answering `0L`, as an
-    // unmodelled call does in Decaf. The bench therefore times the listener plus one counted
-    // host call per firing.
-    let level_value = Value::Host(horizon_native_java::HostRef::new(
-        horizon_native_java::HostKind::JarObject,
-        "net/minecraft/server/level/ServerLevel#900000000",
-    ));
-    let level =
-        bridge::with(|s| s.java_for(env, level_value, "Lnet/minecraft/server/level/ServerLevel;"))
-            .ok_or("no ServerLevel shim")?;
-    let invoker = env
-        .call_static_method(
+    let counted_tick = std::env::var_os("DECAF_COUNTED_TICK").is_some();
+    let level_value = if counted_tick {
+        // Reproduce the spike's unmodelled receiver and counted long result.
+        Value::Host(horizon_native_java::HostRef::new(
+            horizon_native_java::HostKind::JarObject,
+            "net/minecraft/server/level/ServerLevel#900000000",
+        ))
+    } else {
+        use horizon_native_java::events::{
+            EventContext, EventFacade, EventFiring, FacadeLevel, GameEvent,
+        };
+        use std::sync::Arc;
+        let dimension = "minecraft:overworld";
+        let facade = EventFacade {
+            levels: vec![FacadeLevel {
+                id: dimension.into(),
+                game_time: 1,
+                day_time: 1,
+                ..FacadeLevel::default()
+            }],
+            ..EventFacade::default()
+        };
+        let context = EventContext {
+            level: Some(dimension.into()),
+            ..EventContext::default()
+        };
+        let firing = EventFiring::new(GameEvent::LevelTickStart, Arc::new(facade), context);
+        bridge::with(|s| s.backend.host().set_game_event_firing(Some(firing)));
+        StdHost::server_level_handle(dimension)
+    };
+    let level = bridge::java_for(env, level_value, "Lnet/minecraft/server/level/ServerLevel;")
+        .ok_or("no ServerLevel shim")?;
+    if !counted_tick {
+        let actual = env
+            .call_method(level.as_obj(), "getGameTime", "()J", &[])
+            .map_err(|_| java_error(env))?
+            .j()
+            .map_err(|e| e.to_string())?;
+        if actual != 1 {
+            return Err(format!("event facade game time was {actual}, expected 1"));
+        }
+    }
+    let (listener_name, listener_source, invoker) =
+        if let Some((owner, name)) = substr.split_once('#') {
+            let owner = env.new_string(owner).map_err(|e| e.to_string())?;
+            let name = env.new_string(name).map_err(|e| e.to_string())?;
+            let invoker = env.call_static_method(
             "decaf/rt/Driver",
-            "invoker",
-            "(Ljava/lang/Object;)Ljava/util/function/Consumer;",
-            &[JValue::Object(listener.1.as_obj())],
+            "staticTickInvoker",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)Ljava/util/function/Consumer;",
+            &[JValue::Object(&owner), JValue::Object(&name), JValue::Object(level.as_obj())],
+        ).map_err(|_| java_error(env))?.l().map_err(|e| e.to_string())?;
+            (substr.to_owned(), "direct_mod_method", invoker)
+        } else {
+            let listener = bridge::with(|s| s.model_object(substr)).ok_or_else(|| {
+                // Name what did cross, so a caller can pick the listener it meant.
+                let crossed = bridge::with(|s| {
+                    s.live_lambda_keys()
+                        .take(40)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                });
+                format!("no pinned lambda crossed matching {substr}; crossed: {crossed:?}")
+            })?;
+            let invoker = env
+                .call_static_method(
+                    "decaf/rt/Driver",
+                    "invoker",
+                    "(Ljava/lang/Object;)Ljava/util/function/Consumer;",
+                    &[JValue::Object(listener.as_obj())],
+                )
+                .map_err(|_| java_error(env))?
+                .l()
+                .map_err(|e| e.to_string())?;
+            (substr.to_owned(), "registered_listener", invoker)
+        };
+    let (calls0, unknown0) = bridge::with(|s| {
+        (
+            s.backend.host_calls,
+            s.backend.host().unknown_host_call_count(),
         )
-        .map_err(|_| java_error(env))?
-        .l()
-        .map_err(|e| e.to_string())?;
-    let (calls0, unknown0) = bridge::with(|s| (s.host_calls, s.host.unknown_host_call_count()));
+    });
     let out = env
         .call_static_method(
             "decaf/rt/Driver",
@@ -422,7 +454,12 @@ fn tick_bench(
         .map_err(|e| e.to_string())?;
     let mut rounds: Vec<f64> = v[1..].iter().map(|&ns| ns as f64 / 100_000.0).collect();
     rounds.sort_by(f64::total_cmp);
-    let (calls1, unknown1) = bridge::with(|s| (s.host_calls, s.host.unknown_host_call_count()));
+    let (calls1, unknown1) = bridge::with(|s| {
+        (
+            s.backend.host_calls,
+            s.backend.host().unknown_host_call_count(),
+        )
+    });
     let java_calls = 1000 + 50_000 + 7 * 100_000;
 
     // Fired from Rust: the per-tick shape inside Sunrise (Rust → Java → mod code).
@@ -461,21 +498,72 @@ fn tick_bench(
         .collect::<Result<_, _>>()?;
     from_rust.sort_by(f64::total_cmp);
 
+    // The shape a server has: one fired tick, then the model session's tick boundary.
+    let tick = |env: &mut JNIEnv| -> Result<(), String> {
+        fire(env, 1)?;
+        bridge::collection_point()
+    };
+    for _ in 0..10_000 {
+        tick(env)?;
+    }
+    let start = Instant::now();
+    for _ in 0..10_000 {
+        tick(env)?;
+    }
+    let boundary = start.elapsed().as_nanos() as f64 / 10_000.0;
+
     // One full shim call (two String arguments in, an Identifier value out) per get().
-    let shim_ns = shim_call_ns(env)?;
+    let shim_ns = shim_call_ns(env).unwrap_or(-1.0);
+    // The listener's one host call alone, and which adapter its site linked to.
+    let link = |env: &mut JNIEnv| -> Result<String, String> {
+        let text = env
+            .call_static_method("decaf/rt/Driver", "lastLink", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            .map_err(|e| e.to_string())?;
+        let text: String = env
+            .get_string((&text).into())
+            .map_err(|e| e.to_string())?
+            .into();
+        Ok(text)
+    };
+    let link_after_listener = link(env)?;
+    let clocks = env
+        .call_static_method(
+            "decaf/rt/Driver",
+            "clock",
+            "(Ljava/lang/Object;I)[D",
+            &[JValue::Object(level.as_obj()), JValue::Int(200_000)],
+        )
+        .and_then(|v| v.l())
+        .map_err(|_| java_error(env))?;
+    let mut clock_ns = [0.0; 7];
+    env.get_double_array_region(jni::objects::JDoubleArray::from(clocks), 0, &mut clock_ns)
+        .map_err(|e| e.to_string())?;
+    let clock_link = link(env)?;
 
     let mut out = json!({
-        "listener": listener.0,
+        "listener": listener_name,
+        "listener_source": listener_source,
+        "level_clock": if counted_tick { "counted" } else { "event_facade" },
         "cold_ms_per_1000": v[0] as f64 / 1e6,
         "warm_ns_per_call_median": rounds[3],
         "warm_ns_per_call_min_max": [rounds[0], rounds[6]],
         "host_calls_per_listener_call": (calls1 - calls0) as f64 / java_calls as f64,
         "unknown_calls_during_bench": unknown1 - unknown0,
         "fired_from_rust_ns_per_call_median": from_rust[3],
+        "fired_from_rust_with_tick_boundary_ns_per_call": boundary,
         "shim_static_call_2_strings_ns": shim_ns,
+        "clock_call_ns": {
+            "through_the_adapter": clock_ns[0],
+            "stub_called_directly": clock_ns[1],
+            "native_with_cached_handle_declared_route": clock_ns[2],
+            "native_with_cached_handle_alias_route": clock_ns[3],
+            "boxed_native_with_a_cached_argument_array": clock_ns[4],
+        },
+        "listener_last_link": link_after_listener,
+        "clock_last_link": clock_link,
     });
     if let Some(&[ticks, calls, kib, retain, ring]) = tick_loop {
-        // Match the timemillis decorator in unified GC logs, excluding the warmup.
         let epoch_ms = || {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -508,7 +596,8 @@ fn tick_bench(
         ns.sort_unstable();
         let pct = |p: f64| ns[((ns.len() as f64 - 1.0) * p) as usize] as f64 / 1e6;
         out["tick_loop"] = json!({
-            "epoch_ms": [start_ms, end_ms], "ticks": ticks, "listener_calls_per_tick": calls, "garbage_kib_per_tick": kib,
+            "epoch_ms": [start_ms, end_ms],
+            "ticks": ticks, "listener_calls_per_tick": calls, "garbage_kib_per_tick": kib,
             "tick_ms_p50": pct(0.5), "tick_ms_p99": pct(0.99), "tick_ms_max": pct(1.0),
         });
     }

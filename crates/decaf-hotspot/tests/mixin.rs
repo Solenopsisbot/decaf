@@ -1501,11 +1501,56 @@ public class FileMixin {{
     );
 }
 
-/// A plugin's `shouldApplyMixin` decides from a counted call's placeholder: which mixins
-/// apply is unknown, so every class a kept mixin targets counts on every load.
+/// A plugin's `shouldApplyMixin` decides from a counted call: which mixins apply is unknown,
+/// so every class a kept mixin targets counts on every load.
+///
+/// The decision reads the clock: `new Date()` is counted and `getTime()` answers the counted
+/// neutral 0, a primitive the plugin can compare. (It used to compare `Integer.getInteger`'s
+/// counted `null`; since #705 a counted reference result is a placeholder that is refused where
+/// it crosses to Java, which `plugin_decision_from_a_placeholder_refuses_the_selection` checks.)
 #[test]
 fn plugin_decision_from_a_counted_call_counts_the_targets() {
     let work = work("placeholder");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        (
+            "demo/Plug.java",
+            &plugin("", r#"return new java.util.Date().getTime() != 0;"#),
+        ),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ]);
+    let jar = rt.jar(
+        "cp.jar",
+        json!({"id":"cp","version":"1","mixins":["cp.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
+        &["demo/Target", "demo/Observe", "demo/Plug", "demo/mixin/OnlyMixin"],
+        vec![(
+            "cp.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin"]}"#
+                .to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_eq!(report["mixin"]["selection_counted"], true, "{report}");
+    assert!(
+        report["unknown_host_calls"]
+            .to_string()
+            .contains("java/util/Date#<init>()V"),
+        "{report}"
+    );
+    assert!(counted(&report, "demo/Target"), "{report}");
+}
+
+/// A plugin's `shouldApplyMixin` reads a counted reference call: `Integer.getInteger` answers
+/// a #705 placeholder, which the sandbox refuses where it would reach the plugin, naming the
+/// call (the interpreter refuses the same call at the plugin's `!= null`). Mixin's selection
+/// is then unknown, so the launch stops there, before any entrypoint, and weaves nothing.
+#[test]
+fn plugin_decision_from_a_placeholder_refuses_the_selection() {
+    let work = work("placeholder-refused");
     let Some(rt) = Runtime::new(&work) else {
         return;
     };
@@ -1532,8 +1577,23 @@ fn plugin_decision_from_a_counted_call_counts_the_targets() {
         )],
     );
     let report = rt.launch(&[&jar], "main", true, "");
-    assert_eq!(report["mixin"]["selection_counted"], true, "{report}");
-    assert!(counted(&report, "demo/Target"), "{report}");
+    const CALL: &str = "java/lang/Integer#getInteger(Ljava/lang/String;)Ljava/lang/Integer;";
+    let refusal = format!("{CALL}: unknown value from counted host call {CALL} was used");
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert_eq!(
+        report["failed"],
+        json!([format!(
+            "mixin config selection: decaf.rt.Refused: {refusal}"
+        )]),
+        "{report}"
+    );
+    assert_eq!(report["bridge_refusals"], json!([refusal]), "{report}");
+    assert!(
+        report["unknown_host_calls"].to_string().contains(CALL),
+        "{report}"
+    );
+    assert_eq!(report["mixin"]["woven_classes"], 0, "{report}");
+    assert_eq!(observed(&report), "", "{report}");
 }
 
 /// Two mods inject HEAD into one method: the order the jars are given in must not change

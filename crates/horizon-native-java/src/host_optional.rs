@@ -107,7 +107,7 @@ fn empty_chain_depth(handle: &HostRef) -> Option<usize> {
 
 /// The value a present optional holds, `None` when it is empty or no
 /// optional at all.
-pub(crate) fn optional_present(value: &Value) -> Option<Value> {
+pub fn optional_present(value: &Value) -> Option<Value> {
     match value {
         Value::Host(host) if host.kind() == HostKind::Optional => held(host),
         _ => None,
@@ -122,7 +122,7 @@ pub(crate) fn optional_payload(value: &Value) -> Option<Value> {
 /// `Optional.ofNullable(value)`: the empty optional for `null`, otherwise an
 /// optional holding the value as it is (a `String`, a box, another
 /// optional), never read as an optional itself.
-pub(crate) fn optional_wrap(value: Value) -> Value {
+pub fn optional_wrap(value: Value) -> Value {
     match value {
         Value::Ref(None) | Value::Void => empty_optional(),
         Value::Host(inner) if inner.kind() == HostKind::Optional => {

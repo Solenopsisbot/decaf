@@ -297,4 +297,73 @@ public final class Driver {
         sink = Arrays.hashCode(ring);
         return out;
     }
+    /** Initialize a metadata-selected subscriber on its owning VM. */
+    public static void initialize(String internal) throws ClassNotFoundException {
+        Class.forName(internal.replace('/', '.'), true, loader);
+    }
+    /**
+     * The listener's own host call on its receiver: {@code ServerLevel.getGameTime()},
+     * reached three ways: through the inherited-call adapter, and through the native with a
+     * cached handle on the declared route and on its alias. Nanoseconds per call.
+     */
+    public static double[] clock(Object level, int n) throws Throwable {
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        long handle = Bridge.linkHandle(level);
+        int declared = Bridge.declaredRoute("net/minecraft/world/level/LevelAccessor", "getGameTime", "()J");
+        int alias = Bridge.alias(declared, "net/minecraft/server/level/ServerLevel");
+        Class<?> receiver = level.getClass();
+        MethodHandle original = lookup.findVirtual(receiver, "getGameTime", MethodType.methodType(long.class));
+        MethodType type = MethodType.methodType(long.class, receiver);
+        MethodHandle call = SymbolicCall.bootstrap(lookup, "getGameTime", type, original,
+                "net/minecraft/server/level/ServerLevel").dynamicInvoker()
+                .asType(MethodType.methodType(long.class, Object.class));
+        MethodHandle direct = lookup.findVirtual(receiver, "getGameTime", MethodType.methodType(long.class))
+                .asType(MethodType.methodType(long.class, Object.class));
+        // Each variant has its own loop, so a call site sees one method handle.
+        Object[] none = new Object[0];
+        long[] out = new long[5];
+        for (int i = 0; i < n / 4; i++) sink += (long) call.invokeExact(level);
+        long t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) sink += (long) call.invokeExact(level);
+        out[0] = System.nanoTime() - t0;
+        for (int i = 0; i < n / 4; i++) sink += (long) direct.invokeExact(level);
+        t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) sink += (long) direct.invokeExact(level);
+        out[1] = System.nanoTime() - t0;
+        for (int i = 0; i < n / 4; i++) sink += Bridge.invoke0(declared, handle);
+        t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) sink += Bridge.invoke0(declared, handle);
+        out[2] = System.nanoTime() - t0;
+        for (int i = 0; i < n / 4; i++) sink += Bridge.invoke0(alias, handle);
+        t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) sink += Bridge.invoke0(alias, handle);
+        out[3] = System.nanoTime() - t0;
+        for (int i = 0; i < n / 4; i++) sink += Bridge.unJ(Bridge.call(declared, level, none));
+        t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) sink += Bridge.unJ(Bridge.call(declared, level, none));
+        out[4] = System.nanoTime() - t0;
+        return new double[] {(double) out[0] / n, (double) out[1] / n, (double) out[2] / n, (double) out[3] / n,
+                (double) out[4] / n, declared, alias};
+    }
+    /** The adapter the most recent inherited call site linked to. */
+    public static String lastLink() {
+        return SymbolicCall.lastLink;
+    }
+    /** Bind one actual mod method for a callback benchmark independent of loader registration. */
+    public static Consumer<Object> staticTickInvoker(String owner, String name, Object argument)
+            throws ReflectiveOperationException {
+        Class<?> type = Class.forName(owner.replace('/', '.'), false, loader);
+        MethodHandle callback = MethodHandles.privateLookupIn(type, MethodHandles.lookup())
+                .findStatic(type, name, MethodType.methodType(void.class, argument.getClass()))
+                .asType(MethodType.methodType(void.class, Object.class));
+        return value -> {
+            try {
+                callback.invokeExact(value);
+            } catch (RuntimeException | Error e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new IllegalStateException("tick callback threw", t);
+            }
+        };
+    }
 }

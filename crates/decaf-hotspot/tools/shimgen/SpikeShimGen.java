@@ -467,8 +467,21 @@ final class SpikeShimGen {
         MethodTypeDesc mt = MethodTypeDesc.ofDescriptor(m.desc);
         boolean instance = (flags & ACC_STATIC) == 0;
         cb.withMethodBody(m.name, mt, flags, code -> {
-            dispatch(code, m.id, instance, mt, instance ? 1 : 0);
-            unbox(code, mt.returnType());
+            String result = mt.returnType().descriptorString();
+            if (mt.parameterCount() == 0 && switch (result) {
+                case "Z", "B", "C", "S", "I", "J" -> true;
+                default -> false;
+            }) {
+                code.loadConstant(m.id);
+                if (instance) code.aload(0);
+                else code.aconst_null();
+                code.invokestatic(BRIDGE, "invoke0", MethodTypeDesc.of(CD_long, CD_int, CD_Object));
+                if (result.equals("J")) code.lreturn();
+                else code.l2i().ireturn();
+            } else {
+                dispatch(code, m.id, instance, mt, instance ? 1 : 0);
+                unbox(code, mt.returnType());
+            }
         });
     }
 

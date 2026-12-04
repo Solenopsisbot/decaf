@@ -72,18 +72,33 @@ extern "system" fn log_refusal(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString
     });
 }
 
+/// Borrow the bridge state for a sandbox native. Mod code can reach one from a
+/// thread the bridge did not admit, such as a JDK thread that runs a callback.
+/// That thread gets the refusal every other native gives it, counted; failing
+/// there would be an uncounted `InternalError`.
+fn with_state<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) -> Option<R> {
+    match bridge::try_with(f) {
+        Ok(value) => Some(value),
+        Err(fail) => {
+            bridge::reject(env, fail);
+            None
+        }
+    }
+}
+
 extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
-    native::boundary(&mut env, 0, |_| bridge::with(|s| s.refusals.len() as i32))
+    native::boundary(&mut env, 0, |env| {
+        with_state(env, |s| s.refusals.len() as i32).unwrap_or(0)
+    })
 }
 
 extern "system" fn refusal_at(mut env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
     native::boundary(&mut env, std::ptr::null_mut(), |env| {
-        bridge::with(|s| {
-            s.refusals
-                .get(index as usize)
-                .and_then(|text| env.new_string(text).ok())
+        let text = with_state(env, |s| s.refusals.get(index as usize).cloned()).flatten();
+        text.map_or(std::ptr::null_mut(), |text| {
+            env.new_string(text)
+                .map_or(std::ptr::null_mut(), JString::into_raw)
         })
-        .map_or(std::ptr::null_mut(), JString::into_raw)
     })
 }
 
@@ -104,7 +119,9 @@ extern "system" fn write_console<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, text: J
     native::boundary(&mut env, (), |env| {
         if let Ok(text) = env.get_string(&text) {
             let text = String::from(text);
-            bridge::with(|s| s.host.write_console(&text));
+            // The refusal reaches the mod's write, as it would from any
+            // native on a thread the bridge did not admit.
+            let _ = with_state(env, |s| s.host().write_console(&text));
         }
     })
 }
@@ -120,7 +137,16 @@ extern "system" fn count<'l>(
         let Ok(call) = member(env, owner, name, desc) else {
             return 0;
         };
-        match bridge::with(|s| s.host.unknown_operand_call(&call)) {
+        let Some(answer) = with_state(env, |s| s.host().unknown_operand_call(&call)) else {
+            return 0;
+        };
+        match answer {
+            // #705: the session's host answers a counted reference call with its
+            // placeholder. No Java object stands for it until the placeholder
+            // redesign, so the shape is `PLACEHOLDER` and `Boundary.counted` refuses
+            // rather than answer `null`, which JDK 25 would not. A caller that only
+            // counts (a Java-side model that answers for itself) ignores the shape.
+            Ok(Value::Host(handle)) if handle.kind() == HostKind::UnknownValue => -1,
             Ok(Value::Host(handle)) if handle.kind() == HostKind::UnknownArray => 4,
             Ok(Value::Host(handle)) if handle.kind() == HostKind::Collection => {
                 match handle.class() {
@@ -161,7 +187,9 @@ extern "system" fn model<'l>(
                 env.delete_local_ref(arg)?;
                 values.push(Value::Ref(value));
             }
-            let answer = bridge::with(|s| answer(&mut s.host, &call, values));
+            let Some(answer) = with_state(env, |s| answer(s.host(), &call, values)) else {
+                return Ok(JObject::null());
+            };
             match answer {
                 Ok(answer) => to_java(env, &call, answer),
                 Err(e) => {
@@ -412,15 +440,23 @@ fn to_java<'l>(
             {
                 Ok(env.new_string(h.key())?.into())
             }
-            // #705: the model counted this call and holds no Java answer for it.
+            // #705: the model counted a call and holds no Java answer for it.
             // Refuse at return (docs/hotspot/README.md, "counted placeholders"),
-            // naming the call, rather than as an unsupported result.
+            // rather than as an unsupported result. The refusal names the counted
+            // call that produced the placeholder, as the interpreter's
+            // `UnknownValueUsed` does: its key is that call's `[owner, name,
+            // descriptor]`. It is this sandbox call itself when the model counted
+            // it, and an earlier call when the model answered with a value it had
+            // kept.
             Value::Host(h) if h.kind() == HostKind::UnknownValue => {
-                raise(
-                    env,
-                    call,
-                    NativeError::UnknownValueUsed { call: call.clone() },
-                );
+                let producer = serde_json::from_str::<[String; 3]>(h.key())
+                    .map(|[owner, name, descriptor]| MethodRef {
+                        owner,
+                        name,
+                        descriptor,
+                    })
+                    .unwrap_or_else(|_| call.clone());
+                raise(env, call, NativeError::UnknownValueUsed { call: producer });
                 Ok(JObject::null())
             }
             other => {
@@ -834,7 +870,7 @@ mod tests {
         ] {
             let before = interpreter.unknown_host_calls();
             let (counted, refusal_count) =
-                bridge::with(|s| (s.host.unknown_host_calls(), s.refusals.len()));
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
             let actual = hotspot(&mut env, &extra, method);
             let baseline = jar.invoke_method_with_args(
                 "sandboxprobe/Extra",
@@ -847,7 +883,7 @@ mod tests {
             let interpreter_counts = delta(&before, interpreter.unknown_host_calls());
             let (hotspot_counts, refusals) = bridge::with(|s| {
                 (
-                    delta(&counted, s.host.unknown_host_calls()),
+                    delta(&counted, s.host().unknown_host_calls()),
                     s.refusals[refusal_count..].to_vec(),
                 )
             });
@@ -902,101 +938,186 @@ mod tests {
         }
         // Probes whose interpreter answer became a refusal with #705, and the
         // counted call each refusal names. See the comment in the loop below.
-        const REFUSED_SINCE_705: &[(&str, &str)] = &[
+        // Each probe the interpreter refuses since #705, the call it refuses, and
+        // what HotSpot does. `None`: HotSpot answers from a Java-side model (or,
+        // for `outsideRead`, refuses through the model native, checked below).
+        // `Some(call)`: since the rebase onto #705 (2026-12-04) the session's host
+        // answers the counted call with its placeholder and `Boundary.counted`
+        // refuses it at return, where it used to answer H6's neutral null. That is
+        // the interpreter's own call, or an earlier counted call in the same chain
+        // (`http`, `reflectedTime`, `reflectFiles`) whose placeholder the
+        // interpreter carries until a later use.
+        const REFUSED_SINCE_705: &[(&str, &str, Option<&str>)] = &[
             (
                 "url",
                 "java/net/URL#openConnection()Ljava/net/URLConnection;",
+                Some("java/net/URL#openConnection()Ljava/net/URLConnection;"),
             ),
             (
                 "http",
                 "java/net/http/HttpClient#send(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;",
+                Some(
+                    "java/net/http/HttpResponse$BodyHandlers#discarding()Ljava/net/http/HttpResponse$BodyHandler;",
+                ),
             ),
             (
                 "dns",
                 "java/net/InetAddress#getByName(Ljava/lang/String;)Ljava/net/InetAddress;",
+                Some("java/net/InetAddress#getByName(Ljava/lang/String;)Ljava/net/InetAddress;"),
             ),
             (
                 "customConnection",
                 "java/net/URLConnection#getInputStream()Ljava/io/InputStream;",
+                Some("java/net/URLConnection#getInputStream()Ljava/io/InputStream;"),
             ),
             (
                 "outsideRead",
                 "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                None,
             ),
             (
                 "async",
                 "java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+                Some(
+                    "java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+                ),
             ),
-            ("time", "java/time/Instant#now()Ljava/time/Instant;"),
+            (
+                "time",
+                "java/time/Instant#now()Ljava/time/Instant;",
+                Some("java/time/Instant#now()Ljava/time/Instant;"),
+            ),
             (
                 "random",
                 "java/security/SecureRandom#getInstanceStrong()Ljava/security/SecureRandom;",
+                Some("java/security/SecureRandom#getInstanceStrong()Ljava/security/SecureRandom;"),
             ),
             (
                 "localLookup",
                 "java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;",
+                Some("java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;"),
             ),
             (
                 "getInteger",
                 "java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;",
+                Some("java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;"),
             ),
             (
                 "localDate",
                 "java/time/LocalDate#now()Ljava/time/LocalDate;",
+                Some("java/time/LocalDate#now()Ljava/time/LocalDate;"),
             ),
             (
                 "commonPool",
                 "java/util/concurrent/ForkJoinPool#commonPool()Ljava/util/concurrent/ForkJoinPool;",
+                Some(
+                    "java/util/concurrent/ForkJoinPool#commonPool()Ljava/util/concurrent/ForkJoinPool;",
+                ),
             ),
             (
                 "stackTraces",
                 "java/lang/Thread#getAllStackTraces()Ljava/util/Map;",
+                Some("java/lang/Thread#getAllStackTraces()Ljava/util/Map;"),
             ),
             (
                 "calendar",
                 "java/util/Calendar#getInstance()Ljava/util/Calendar;",
+                Some("java/util/Calendar#getInstance()Ljava/util/Calendar;"),
             ),
             (
                 "poolQueue",
                 "java/util/concurrent/ThreadPoolExecutor#getQueue()Ljava/util/concurrent/BlockingQueue;",
+                Some(
+                    "java/util/concurrent/ThreadPoolExecutor#getQueue()Ljava/util/concurrent/BlockingQueue;",
+                ),
             ),
             (
                 "fileAbsolute",
                 "java/io/File#getAbsoluteFile()Ljava/io/File;",
+                Some("java/io/File#getAbsoluteFile()Ljava/io/File;"),
             ),
             (
                 "reflectedProcess",
                 "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                Some(
+                    "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                ),
             ),
             (
                 "reflectedTime",
                 "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
+                Some(
+                    "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                ),
             ),
             (
                 "reflectFiles",
                 "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
+                Some(
+                    "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                ),
             ),
             (
                 "fileLatin",
                 "java/nio/file/Files#readString(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+                None,
             ),
             (
                 "defaultBeansEvent",
                 "java/beans/EventHandler#create(Ljava/lang/Class;Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
+                Some(
+                    "java/beans/EventHandler#create(Ljava/lang/Class;Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
+                ),
             ),
             (
                 "defaultXmlFactory",
                 "javax/xml/parsers/DocumentBuilderFactory#newInstance()Ljavax/xml/parsers/DocumentBuilderFactory;",
+                Some(
+                    "javax/xml/parsers/DocumentBuilderFactory#newInstance()Ljavax/xml/parsers/DocumentBuilderFactory;",
+                ),
             ),
             (
                 "defaultCleaner",
                 "java/lang/ref/Cleaner#create(Ljava/util/concurrent/ThreadFactory;)Ljava/lang/ref/Cleaner;",
+                Some(
+                    "java/lang/ref/Cleaner#create(Ljava/util/concurrent/ThreadFactory;)Ljava/lang/ref/Cleaner;",
+                ),
             ),
             (
                 "defaultPreferences",
                 "java/util/prefs/Preferences#userRoot()Ljava/util/prefs/Preferences;",
+                Some("java/util/prefs/Preferences#userRoot()Ljava/util/prefs/Preferences;"),
             ),
         ];
+        // Probes the interpreter answers while it carries a counted call's
+        // placeholder it never uses. HotSpot cannot hand Java an object for the
+        // placeholder, so it refuses at that call's return instead (#705, until
+        // the placeholder redesign). Both count the same call.
+        const REFUSED_AT_RETURN: &[(&str, &str)] = &[
+            (
+                "process",
+                "java/lang/ProcessBuilder#start()Ljava/lang/Process;",
+            ),
+            (
+                "reflectiveExec",
+                "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+            ),
+            (
+                "define",
+                "java/lang/invoke/MethodHandles$Lookup#defineClass([B)Ljava/lang/Class;",
+            ),
+            (
+                "propertySetter",
+                "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            ),
+            (
+                "reflectThread",
+                "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+            ),
+        ];
+        // The message `Boundary.counted` refuses a counted call's placeholder with.
+        let refused_at =
+            |call: &str| format!("{call}: unknown value from counted host call {call} was used");
         let mut differences = Vec::new();
         for (method, expected) in [
             ("localService", "pack provider"),
@@ -1085,7 +1206,7 @@ mod tests {
         ] {
             let before = interpreter.unknown_host_calls();
             let (counted, refused) =
-                bridge::with(|s| (s.host.unknown_host_calls(), s.refusals.len()));
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
             let actual = hotspot(&mut env, &class, method);
             let reference =
                 jar.invoke_method_with_args(CLASS, method, DESC, None, &[], &mut interpreter);
@@ -1110,7 +1231,7 @@ mod tests {
             }
             let (hotspot_counts, refusals) = bridge::with(|s| {
                 (
-                    delta(&counted, s.host.unknown_host_calls()),
+                    delta(&counted, s.host().unknown_host_calls()),
                     s.refusals[refused..].to_vec(),
                 )
             });
@@ -1135,22 +1256,47 @@ mod tests {
             // the next H2/H6 wave. Both runtimes must still count the same calls.
             // `outsideRead` reaches the model's own unknown value, which HotSpot now
             // refuses at return too.
-            if let Some(&(_, refused_by)) = REFUSED_SINCE_705.iter().find(|(m, _)| *m == method) {
+            if let Some(&(_, call)) = REFUSED_AT_RETURN.iter().find(|(m, _)| *m == method) {
+                if actual != Err(format!("decaf.rt.Refused: {}", refused_at(call)))
+                    || refusals != [refused_at(call)]
+                    || !matches!(&reference, Ok(Value::Ref(Some(text))) if text == expected)
+                    || hotspot_counts != interpreter_counts
+                    || hotspot_counts != [(call.to_owned(), 1)]
+                {
+                    differences.push(format!("{method} (HotSpot refuses {call} at return): HotSpot {actual:?}, calls {hotspot_counts:?}, refusals {refusals:?}. Interpreter {reference:?}, calls {interpreter_counts:?}"));
+                }
+                continue;
+            }
+            if let Some(&(_, refused_by, hotspot_refuses)) =
+                REFUSED_SINCE_705.iter().find(|(m, ..)| *m == method)
+            {
                 let refusal_named = |error: &NativeError| {
                     matches!(error, NativeError::UnknownValueUsed { call }
                         if format!("{}#{}{}", call.owner, call.name, call.descriptor) == refused_by)
                 };
-                let hotspot_ok = if method == "outsideRead" {
-                    actual.as_ref().is_err_and(|e| {
-                        e.contains("decaf.rt.Refused")
-                            && e.contains("unknown value from counted host call")
-                    }) && refusals.len() == 1
-                } else {
-                    actual == Ok(Some(expected.into())) && refusals.is_empty()
+                let hotspot_ok = match hotspot_refuses {
+                    Some(call) => {
+                        actual == Err(format!("decaf.rt.Refused: {}", refused_at(call)))
+                            && refusals == [refused_at(call)]
+                    }
+                    // The refusal names the counted call that produced the
+                    // placeholder, the one the interpreter's refusal names.
+                    None if method == "outsideRead" => {
+                        let producer =
+                            format!("unknown value from counted host call {refused_by} was used");
+                        actual
+                            .as_ref()
+                            .is_err_and(|e| e.contains("decaf.rt.Refused") && e.contains(&producer))
+                            && refusals.len() == 1
+                            && refusals[0].contains(&producer)
+                    }
+                    None => actual == Ok(Some(expected.into())) && refusals.is_empty(),
                 };
-                // A refusal at `String.valueOf` is itself an operand count.
+                // Where HotSpot refuses at an earlier call of the chain, the
+                // interpreter goes on to the call it refuses, which it counts: the
+                // operand count of `String.valueOf`, or `HttpClient#send`.
                 let mut expected_counts = hotspot_counts.clone();
-                if refused_by.starts_with("java/lang/String#valueOf") {
+                if hotspot_refuses.is_some_and(|call| call != refused_by) {
                     expected_counts.push((refused_by.to_owned(), 1));
                     expected_counts.sort();
                 }
@@ -1224,7 +1370,7 @@ mod tests {
         }
 
         assert_eq!(
-            bridge::with(|s| s.host.take_stdout()),
+            bridge::with(|s| s.host().take_stdout()),
             interpreter.take_stdout()
         );
         for (name, counted) in [
@@ -1235,7 +1381,7 @@ mod tests {
             ),
         ] {
             let before = interpreter.unknown_host_calls();
-            let hotspot_before = bridge::with(|s| s.host.unknown_host_calls());
+            let hotspot_before = bridge::with(|s| s.host().unknown_host_calls());
             assert_eq!(hotspot(&mut env, &class, name), Ok(Some("false".into())));
             // Re-measured after merging main's #705: the interpreter's counted
             // `getDefault()` is an unknown value, and the probe's `== null` check
@@ -1254,38 +1400,65 @@ mod tests {
             );
             assert_eq!(
                 hotspot_before,
-                bridge::with(|s| s.host.unknown_host_calls())
+                bridge::with(|s| s.host().unknown_host_calls())
             );
         }
-        let before = bridge::with(|s| s.host.unknown_host_calls());
+        let before = bridge::with(|s| s.host().unknown_host_calls());
         assert_eq!(
             hotspot(&mut env, &class, "pureRoundFour"),
             Ok(Some("true".into()))
         );
-        assert_eq!(before, bridge::with(|s| s.host.unknown_host_calls()));
+        assert_eq!(before, bridge::with(|s| s.host().unknown_host_calls()));
+        // A mod's own `ScheduledThreadPoolExecutor` must not run the task, so
+        // `schedule` is counted. JDK 25 answers a `ScheduledFuture`, never null.
+        // Since #705 (rebased 2026-12-04) the session's host answers the counted
+        // call with its placeholder, and `Boundary.counted` refuses it, naming the
+        // call, where it used to answer null and the probe printed "true".
+        let schedule = "java/util/concurrent/ScheduledExecutorService#schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;";
+        let refusals = bridge::with(|s| s.refusals.len());
         assert_eq!(
             hotspot(&mut env, &class, "parkedScheduler"),
-            Ok(Some("true".into()))
+            Err(format!(
+                "decaf.rt.Refused: {schedule}: unknown value from counted host call {schedule} was used"
+            ))
         );
+        assert_eq!(bridge::with(|s| s.refusals.len()), refusals + 1);
         assert_eq!(
-            delta(&before, bridge::with(|s| s.host.unknown_host_calls())),
-            [("java/util/concurrent/ScheduledExecutorService#schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;".into(), 1)]
+            delta(&before, bridge::with(|s| s.host().unknown_host_calls())),
+            [(schedule.into(), 1)]
         );
-        let before = bridge::with(|s| s.host.unknown_host_calls());
-        assert_eq!(hotspot(&mut env, &class, "jul"), Ok(Some("true".into())));
-        let console = bridge::with(|s| s.host.take_stdout());
+        // The logger's output is captured, and the record's clock and the
+        // formatter are counted. JDK 25 answers neither with null. Since #705 each
+        // counted reference answer is refused, naming its call, where the probes
+        // used to see null and print "true"; the formatter has its own probe so the
+        // first refusal does not hide it.
+        let refused = |call: &str| {
+            Err(format!(
+                "decaf.rt.Refused: {call}: unknown value from counted host call {call} was used"
+            ))
+        };
+        let instant = "java/util/logging/LogRecord#getInstant()Ljava/time/Instant;";
+        let format = "java/util/logging/SimpleFormatter#format(Ljava/util/logging/LogRecord;)Ljava/lang/String;";
+        let before = bridge::with(|s| s.host().unknown_host_calls());
+        assert_eq!(hotspot(&mut env, &class, "jul"), refused(instant));
+        let console = bridge::with(|s| s.host().take_stdout());
         assert!(console.contains("WARNING: h6-jul-capture"), "{console:?}");
         assert!(
             console.contains("IllegalStateException: h6-stack-capture"),
             "{console:?}"
         );
         assert_eq!(
-            delta(&before, bridge::with(|s| s.host.unknown_host_calls())),
+            delta(&before, bridge::with(|s| s.host().unknown_host_calls())),
             [
                 ("java/util/logging/LogManager#reset()V".into(), 1),
-                ("java/util/logging/LogRecord#getInstant()Ljava/time/Instant;".into(), 1),
-                ("java/util/logging/SimpleFormatter#format(Ljava/util/logging/LogRecord;)Ljava/lang/String;".into(), 1),
+                (instant.into(), 1),
             ]
+        );
+        let before = bridge::with(|s| s.host().unknown_host_calls());
+        assert_eq!(hotspot(&mut env, &class, "julFormat"), refused(format));
+        assert_eq!(
+            delta(&before, bridge::with(|s| s.host().unknown_host_calls())),
+            [(format.into(), 1)]
         );
         let before = bridge::with(|s| s.refusals.len());
         let failure = env.call_static_method(

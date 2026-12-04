@@ -3,7 +3,7 @@
 //!
 //! This is the whole of `decaf-hotspot run --kind neoforge[-client]`: `main.rs` only dispatches
 //! to it, so Fabric and H1 runs keep their own path.
-use crate::{Args, bridge, facts, facts::split_method, java_error};
+use crate::{Args, bridge, facts, facts::split_method, java_error, sandbox};
 use horizon_native_java::{
     Host, MethodRef, NativeJar, StdHost, Value, events::ListenerCallback,
     neoforge_bus::BusListener, neoforge_imc::set_active, neoforge_lifecycle::LoadingStage,
@@ -78,95 +78,111 @@ pub fn run(
     let mut attachment = vm.attach().map_err(|e| e.to_string())?;
     // SAFETY: this loader retains no independent VM handles or environments.
     let mut env = unsafe { attachment.raw_env() };
-    crate::register(&mut env)?;
-    let installation = bridge::install(bridge::State::new(host, facts));
+    // H6's natives. The bridge registers its own when the session opens.
+    sandbox::register(&mut env)?;
+    // One bridge session for the whole load. Mod code that calls back into
+    // the bridge during a native borrows the state only after it is released.
+    let report = bridge::scope(&mut env, |env| -> Result<serde_json::Value, String> {
+        let mut state = bridge::State::try_new(host, facts)?;
+        // The bridge classifies this jar's event subscribers itself, and
+        // answers for objects the JVM allocates from its shim classes.
+        state.set_neoforge_jar(Arc::clone(&jar));
+        let _session = bridge::install(state);
 
-    let t = Instant::now();
-    let jjars = crate::jstrings(&mut env, &paths.paths)?;
-    let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
-    env.call_static_method(
-        "decaf/rt/Driver",
-        "open",
-        "([Ljava/lang/String;Ljava/lang/String;)V",
-        &[JValue::Object(&jjars), JValue::Object(&jfacts)],
-    )
-    .map_err(|_| java_error(&mut env))?;
+        let t = Instant::now();
+        let jjars = crate::jstrings(env, &paths.paths)?;
+        let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
+        env.call_static_method(
+            "decaf/rt/Driver",
+            "open",
+            "([Ljava/lang/String;Ljava/lang/String;)V",
+            &[JValue::Object(&jjars), JValue::Object(&jfacts)],
+        )
+        .map_err(|_| java_error(env))?;
 
-    bridge::with(|s| s.set_neoforge_jar(jar.clone()));
-    let (ran, phases, failures) = load(&mut env, &jar, &entrypoints, server)?;
-    let entry_ms = crate::ms(t);
-    let rss_after_entry = crate::rss();
-    let transformed = env
-        .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
-        .and_then(|l| l.l())
-        .and_then(|l| env.get_field(&l, "transformed", "I"))
-        .and_then(|v| v.i())
-        .map_err(|e| format!("{e}: {}", java_error(&mut env)))?;
-    // A class the JVM could not load counts once per failed lookup, also when mod code
-    // caught the error. Same record and same `<load>` key as the Fabric launcher.
-    crate::loader::fabric::record_missing_loads(&mut env)?;
+        let (ran, phases) = load(env, &jar, &entrypoints, server)?;
+        let entry_ms = crate::ms(t);
+        let rss_after_entry = crate::rss();
+        let transformed = env
+            .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
+            .and_then(|l| l.l())
+            .and_then(|l| env.get_field(&l, "transformed", "I"))
+            .and_then(|v| v.i())
+            .map_err(|e| format!("{e}: {}", java_error(env)))?;
+        // A class the JVM could not load counts once per failed lookup, also when mod code
+        // caught the error. Same record and same `<load>` key as the Fabric launcher.
+        crate::loader::fabric::record_missing_loads(env)?;
 
-    if args.facts_json {
-        // The census: the phases this loader ran, named as the interpreter names them.
+        let failures: Vec<String> = phases
+            .iter()
+            .filter_map(|phase| phase["failures"].as_array())
+            .flatten()
+            .filter_map(|failure| failure.as_str())
+            .map(str::to_owned)
+            .collect();
+        if args.facts_json {
+            // The census: the phases this loader ran, in the interpreter's terms.
+            return Ok(bridge::with(|s| {
+                crate::parity::neoforge_facts_json(s, &jar, server, ran, &failures, phases, started)
+            }));
+        }
         let report = bridge::with(|s| {
-            crate::parity::neoforge_facts_json(s, &jar, server, ran, &failures, phases, started)
-        });
-        drop(installation);
-        attachment.detach().map_err(|e| e.to_string())?;
-        return Ok(report);
-    }
-
-    let report = bridge::with(|s| {
-        let outside = bridge::outside_context_refusals();
-        let unknown_calls = s.unknown_calls();
-        let unknown_count = s.unknown_count();
-        let counted = unknown_count + s.refusals.len() + outside;
-        let listeners = s.host.game_listeners(&jar, server);
-        serde_json::json!({
-            "status": "ok",
-            "runtime": "hotspot",
-            "kind": args.kind,
-            "entrypoints": entrypoints.iter().map(|e| &e.class).collect::<Vec<_>>(),
-            "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), counted),
-            "failed": failures,
-            "host_calls": s.host_calls,
-            "unknown_host_call_count": unknown_count,
-            "unknown_host_calls": unknown_calls,
-            "bridge_refusals": s.refusals,
-            "outside_context_refusals": outside,
-            "registrations": horizon_native_java::verdict::registration_facts(&s.host),
-            "listeners": s.host.listener_registrations().count(),
-            "game_listeners": serde_json::json!({
-                "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
-                    *m.entry(l.event.name().to_owned()).or_default() += 1; m
+            let outside = bridge::outside_context_refusals();
+            let reentrant = bridge::reentrant_refusals();
+            let unknown_calls = s.unknown_calls();
+            let unknown_count = s.unknown_count();
+            let counted = unknown_count + s.refusals.len() + outside + reentrant;
+            let listeners = s.backend.host().game_listeners(&jar, server);
+            serde_json::json!({
+                "status": "ok",
+                "runtime": "hotspot",
+                "kind": args.kind,
+                "entrypoints": entrypoints.iter().map(|e| &e.class).collect::<Vec<_>>(),
+                "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), counted),
+                "failed": failures,
+                "host_calls": s.backend.host_calls,
+                "unknown_host_call_count": unknown_count,
+                "unknown_host_calls": unknown_calls,
+                "bridge_refusals": s.refusals,
+                "outside_context_refusals": outside,
+                "reentrant_bridge_refusals": reentrant,
+                "registrations": horizon_native_java::verdict::registration_facts(s.backend.host()),
+                "listeners": s.backend.host().listener_registrations().count(),
+                "game_listeners": serde_json::json!({
+                    "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
+                        *m.entry(l.event.name().to_owned()).or_default() += 1; m
+                    }),
+                    "unsupported": listeners.unsupported,
                 }),
-                "unsupported": listeners.unsupported,
-            }),
-            "lambdas_crossed": s.lambdas.len(),
-            "timing": {
-                "seed_ms": seed_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,
-                "total_ms": crate::ms(started), "classes_transformed": transformed,
-            },
-            "rss_kib": {
-                "start": rss_start, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,
-                "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
-            },
-        })
-    });
-    drop(installation);
+                "lambdas_crossed": s.lambdas_crossed(),
+                "lambdas_live": s.live_lambdas(),
+                "model_pins": s.model_pin_count(),
+                "timing": {
+                    "seed_ms": seed_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,
+                    "total_ms": crate::ms(started), "classes_transformed": transformed,
+                },
+                "rss_kib": {
+                    "start": rss_start, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,
+                    "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
+                },
+            })
+        });
+        Ok(report)
+    })?;
     attachment.detach().map_err(|e| e.to_string())?;
     Ok(report)
 }
 
 /// Constructs each entry class, then runs the lifecycle stages for the containers that succeeded.
-/// Each phase is recorded as it ends, as the interpreter's census records it.
+/// Each phase is recorded as it ends.
 fn load(
     env: &mut JNIEnv,
     jar: &NativeJar,
     entrypoints: &[horizon_native_java::Entrypoint],
     server: bool,
-) -> Result<(usize, Vec<serde_json::Value>, Vec<String>), String> {
+) -> Result<(usize, Vec<serde_json::Value>), String> {
     let mut ran = 0;
+    let mut phases = Vec::new();
     let mut failures = Vec::new();
     let mut failed_classes = Vec::new();
     for entry in entrypoints {
@@ -178,23 +194,15 @@ fn load(
             }
         }
     }
-    let mut phases = vec![phase(jar, server, "entrypoints", failures)];
+    phases.push(phase(jar, server, "entrypoints", failures));
     if ran > 0 {
         phases.extend(finish(env, jar, server, &failed_classes));
     }
-    // The verdict and the reason name every failure, in the order the phases ran.
-    let failures = phases
-        .iter()
-        .filter_map(|phase| phase["failures"].as_array())
-        .flatten()
-        .filter_map(|failure| failure.as_str())
-        .map(str::to_owned)
-        .collect();
-    Ok((ran, phases, failures))
+    Ok((ran, phases))
 }
 
-/// One phase as the census records it, once it has run: what failed in it, and
-/// the host's registrations and listeners as they stood at its end.
+/// One lifecycle phase as the census records it, once it has run: what failed
+/// in it, and the host's registrations and listeners as they stood at its end.
 fn phase(jar: &NativeJar, server: bool, stage: &str, failures: Vec<String>) -> serde_json::Value {
     bridge::with(|s| crate::parity::phase_json(s, jar, server, stage, failures))
 }
@@ -208,9 +216,9 @@ fn local_frame(
 }
 
 fn active<T>(id: Option<&str>, run: impl FnOnce() -> T) -> T {
-    let previous = bridge::with(|state| set_active(&mut state.host, id));
+    let previous = bridge::with(|state| set_active(state.backend.host(), id));
     let result = run();
-    bridge::with(|state| set_active(&mut state.host, previous.as_deref()));
+    bridge::with(|state| set_active(state.backend.host(), previous.as_deref()));
     result
 }
 
@@ -220,13 +228,13 @@ fn refuse(message: String) -> String {
 }
 
 fn java<'l>(env: &mut JNIEnv<'l>, value: Value, ty: &str) -> Result<JObject<'l>, String> {
-    let object = bridge::with(|state| state.java_for(env, value, ty))
+    let object = bridge::java_for(env, value, ty)
         .ok_or_else(|| refuse(format!("cannot materialize {ty}: {}", java_error(env))))?;
     env.new_local_ref(object).map_err(|e| e.to_string())
 }
 
 fn retained(value: &Value) -> Result<GlobalRef, String> {
-    bridge::with(|state| state.retained_object(value))
+    bridge::with(|state| state.pinned_object_for(value))
         .ok_or_else(|| refuse(format!("NeoForge callback object unavailable: {value:?}")))
 }
 
@@ -259,7 +267,7 @@ pub fn construct(
                     container = java(env, container_value, CONTAINER)?;
                 } else {
                     let value = bridge::with(|s| {
-                        s.host.invoke_instance(
+                        s.backend.host().invoke_instance(
                             &MethodRef {
                                 owner: "net/neoforged/fml/ModContainer".into(),
                                 name: "getEventBus".into(),
@@ -275,7 +283,7 @@ pub fn construct(
             }
             DIST => {
                 let value = bridge::with(|s| {
-                    s.host.get_static(&MethodRef {
+                    s.backend.host().get_static(&MethodRef {
                         owner: "net/neoforged/api/distmarker/Dist".into(),
                         name: if server { "DEDICATED_SERVER" } else { "CLIENT" }.into(),
                         descriptor: DIST.into(),
@@ -308,7 +316,7 @@ fn inject(env: &mut JNIEnv, jar: &NativeJar, id: &str, server: bool) -> Result<(
             .map_err(|_| java_error(env))?;
             Ok(())
         })?;
-        bridge::with(|state| jar.register_initialized_subscriber(&mut state.host, &class, id))
+        bridge::with(|state| jar.register_initialized_subscriber(state.backend.host(), &class, id))
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -353,7 +361,7 @@ fn post(
     priority: Option<u8>,
 ) -> Result<(), String> {
     let class = stage.event(server);
-    let listeners = bridge::with(|s| jar.posted_listeners(&s.host, class, id, priority));
+    let listeners = bridge::with(|s| jar.posted_listeners(s.backend.host(), class, id, priority));
     if listeners.is_empty() {
         return Ok(());
     }
@@ -377,9 +385,9 @@ fn post(
 }
 
 fn run_work(env: &mut JNIEnv, jar: &NativeJar, errors: &mut Vec<String>) {
-    let tasks = bridge::with(|s| s.host.take_neoforge_deferred_work());
+    let tasks = bridge::with(|s| s.backend.host().take_neoforge_deferred_work());
     for task in tasks {
-        if bridge::with(|s| jar.deferred_callback(&mut s.host, &task)).is_none() {
+        if bridge::with(|s| jar.deferred_callback(s.backend.host(), &task)).is_none() {
             continue;
         }
         let run = active(Some(&task.container), || {
@@ -399,91 +407,8 @@ fn run_work(env: &mut JNIEnv, jar: &NativeJar, errors: &mut Vec<String>) {
     }
 }
 
-pub fn register_listener(
-    jar: &NativeJar,
-    host: &mut horizon_native_java::StdHost,
-    r: &MethodRef,
-    receiver: Option<&Value>,
-    args: &[Value],
-) -> Option<Result<Value, horizon_native_java::NativeError>> {
-    if r.owner != "net/neoforged/bus/api/IEventBus"
-        || !matches!(r.name.as_str(), "register" | "unregister" | "addListener")
-    {
-        return None;
-    }
-    Some(jar.invoke_virtual_with_args(
-        &r.owner,
-        &r.name,
-        &r.descriptor,
-        receiver?.clone(),
-        args,
-        host,
-    ))
-}
-
-pub enum CallResult<'l> {
-    Returned(JObject<'l>),
-    ImcRead(ImcRead),
-}
-
-pub fn message_read<'l>(
-    state: &mut bridge::State,
-    env: &mut JNIEnv<'l>,
-    r: &MethodRef,
-    values: &[Value],
-) -> Result<Option<CallResult<'l>>, bridge::Fail> {
-    if r.owner != "net/neoforged/fml/InterModComms"
-        || r.name != "getMessages"
-        || !matches!(
-            r.descriptor.as_str(),
-            "(Ljava/lang/String;)Ljava/util/stream/Stream;"
-                | "(Ljava/lang/String;Ljava/util/function/Predicate;)Ljava/util/stream/Stream;"
-        )
-    {
-        return Ok(None);
-    }
-    let Some(Value::Ref(Some(id))) = values.first() else {
-        return Ok(None);
-    };
-    if values.get(1) == Some(&Value::Ref(None)) {
-        // Decaf counts the null predicate and leaves the queue in place.
-        state.invoke(r, None, values)?;
-        let empty = env
-            .call_static_method(
-                "java/util/stream/Stream",
-                "empty",
-                "()Ljava/util/stream/Stream;",
-                &[],
-            )?
-            .l()?;
-        return Ok(Some(CallResult::Returned(empty)));
-    }
-    state.host_calls += 1;
-    Ok(Some(CallResult::ImcRead(ImcRead::new(
-        state,
-        id,
-        values.get(1),
-    )?)))
-}
-
-/// Operations whose host model saves a Java callback beyond the registering JNI frame.
-pub fn holds_callback(method: &MethodRef) -> bool {
-    let owner = method.owner.as_str();
-    match method.name.as_str() {
-        "register" => {
-            owner == "net/neoforged/bus/api/IEventBus"
-                || (owner.starts_with("net/neoforged/neoforge/registries/DeferredRegister")
-                    && method.descriptor.contains("Ljava/util/function/"))
-        }
-        "addListener" => owner == "net/neoforged/bus/api/IEventBus",
-        "enqueueWork" => owner.starts_with("net/neoforged/fml/event/lifecycle/"),
-        "sendTo" => owner == "net/neoforged/fml/InterModComms",
-        _ => false,
-    }
-}
-
 fn register_attachments(env: &mut JNIEnv, failures: &mut Vec<String>) {
-    for entry in bridge::with(|s| s.host.take_attachment_registrations()) {
+    for entry in bridge::with(|s| s.backend.host().take_attachment_registrations()) {
         let result = retained(&entry.supplier).and_then(|supplier| {
             let object = match env
                 .call_static_method(
@@ -517,11 +442,11 @@ fn register_attachments(env: &mut JNIEnv, failures: &mut Vec<String>) {
                 .and_then(|v| v.j())
                 .map_err(|_| java_error(env))?;
             env.delete_local_ref(object).map_err(|e| e.to_string())?;
-            bridge::with(|state| state.retained_value(id))
+            bridge::with(|state| state.adopted_value(id))
         });
         let id = entry.id.clone();
         if let Err(why) =
-            result.and_then(|value| bridge::with(|s| entry.bind(&mut s.host, Some(value))))
+            result.and_then(|value| bridge::with(|s| entry.bind(s.backend.host(), Some(value))))
         {
             eprintln!("attachment type {id} not registered: {why}");
         }
@@ -578,7 +503,7 @@ pub fn finish(
         // Listeners and work registered in an earlier frame are only retained, not reachable
         // from the JVM. A collection here proves they survive until their stage runs.
         let _ = env.call_static_method("java/lang/System", "gc", "()V", &[]);
-        bridge::with(|s| stage.begin(&mut s.host));
+        bridge::with(|s| stage.begin(s.backend.host()));
         let priorities: &[Option<u8>] = if stage == LoadingStage::NetworkSetup {
             &[Some(0), Some(1), Some(2), Some(3), Some(4)]
         } else {
@@ -603,82 +528,6 @@ pub fn finish(
         phases.push(phase(jar, server, &format!("lifecycle.{stage:?}"), errors));
     }
     phases
-}
-
-/// The host owns the IMC queue. Its predicate and the Stream returned to a mod run on the JVM.
-/// Splitting the two steps lets a predicate call back into the bridge while the queue is open.
-pub struct ImcRead {
-    bus: horizon_native_java::neoforge_imc::ImcHandle,
-    receiver: String,
-    predicate: Option<GlobalRef>,
-}
-
-impl ImcRead {
-    pub fn new(
-        state: &mut bridge::State,
-        receiver: &str,
-        predicate: Option<&Value>,
-    ) -> Result<Self, bridge::Fail> {
-        let predicate = predicate
-            .map(|value| {
-                state
-                    .retained_object(value)
-                    .ok_or_else(|| bridge::Fail::Refuse("IMC predicate has no JVM object".into()))
-            })
-            .transpose()?;
-        let (bus, _) = state
-            .host
-            .neoforge_imc()
-            .expect("StdHost has an IMC handle");
-        Ok(Self {
-            bus: bus.clone(),
-            receiver: receiver.to_owned(),
-            predicate,
-        })
-    }
-
-    pub fn stream<'l>(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, bridge::Fail> {
-        let mut taken = Vec::new();
-        for (id, method) in self.bus.pending(&self.receiver) {
-            if let Some(predicate) = &self.predicate {
-                let matches = env.with_local_frame(2, |env| {
-                    let name = match method {
-                        Some(name) => JObject::from(env.new_string(name)?),
-                        None => JObject::null(),
-                    };
-                    env.call_method(
-                        predicate.as_obj(),
-                        "test",
-                        "(Ljava/lang/Object;)Z",
-                        &[(&name).into()],
-                    )?
-                    .z()
-                })?;
-                if !matches {
-                    continue;
-                }
-            }
-            taken.push(id);
-        }
-        let messages = self.bus.take_messages(&self.receiver, &taken);
-        let array =
-            env.new_object_array(messages.len() as i32, "java/lang/Object", JObject::null())?;
-        for (index, value) in messages.into_iter().enumerate() {
-            let object = bridge::with(|state| {
-                state.encode_value(env, value, "Lnet/neoforged/fml/InterModComms$IMCMessage;")
-            })?;
-            env.set_object_array_element(&array, index as i32, &object)?;
-            env.delete_local_ref(object)?;
-        }
-        Ok(env
-            .call_static_method(
-                "java/util/Arrays",
-                "stream",
-                "([Ljava/lang/Object;)Ljava/util/stream/Stream;",
-                &[(&array).into()],
-            )?
-            .l()?)
-    }
 }
 
 /// Staged files live until the VM finishes with its class path. ZIP member names are used

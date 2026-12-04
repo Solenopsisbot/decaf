@@ -1,0 +1,11 @@
+blockPosCodec=true,true
+loaderConfigDir=true,config
+loaderGameDir=true,game
+loaderInstance=true
+mapColorIce=5,10526975
+mapColorSame=true,true
+mapColorWater=12,4210943
+permissionBoolean=boolean,java.lang.Boolean
+permissionComponent=component,net.minecraft.network.chat.Component
+permissionInteger=integer,java.lang.Integer
+permissionString=string,java.lang.String

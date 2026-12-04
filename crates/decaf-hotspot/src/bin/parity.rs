@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 pub(super) fn facts_json(
-    state: &State,
+    state: &mut State,
     jar: &NativeJar,
     server: bool,
     ran: usize,
@@ -14,8 +14,8 @@ pub(super) fn facts_json(
     bootstrap: Option<Value>,
     start: Instant,
 ) -> Value {
-    let registrations = verdict::registration_facts(&state.host);
-    let events = verdict::event_facts(&state.host, jar, server);
+    let registrations = verdict::registration_facts(state.backend.host());
+    let events = verdict::event_facts(state.backend.host(), jar, server);
     // The Fabric loader reports the interpreted bootstrap as its own phase. A
     // throwing bootstrap callback prevents entrypoints, which then never ran.
     let mut phases = Vec::new();
@@ -42,7 +42,7 @@ pub(super) fn facts_json(
 /// and computes content defaults, which this loader does not. Every other phase
 /// it names as missing only when it did not run it, as the interpreter does.
 pub(super) fn neoforge_facts_json(
-    state: &State,
+    state: &mut State,
     jar: &NativeJar,
     server: bool,
     ran: usize,
@@ -70,27 +70,25 @@ pub(super) fn neoforge_facts_json(
     census(state, jar, server, ran, failures, phases, missing, start)
 }
 
-/// One lifecycle phase as the interpreter records it: what failed in it, and
-/// the host's registrations and listeners as they stood when it ended.
+/// One lifecycle phase as the census records it: what failed in it, and the
+/// host's registrations and listeners as they stood when it ended.
 pub(super) fn phase_json(
-    state: &State,
+    state: &mut State,
     jar: &NativeJar,
     server: bool,
     stage: &str,
     failures: Vec<String>,
 ) -> Value {
-    json!({
-        "stage": stage, "failures": failures,
-        "registrations": verdict::registration_facts(&state.host),
-        "events": verdict::event_facts(&state.host, jar, server),
-    })
+    let registrations = verdict::registration_facts(state.backend.host());
+    let events = verdict::event_facts(state.backend.host(), jar, server);
+    json!({"stage": stage, "failures": failures, "registrations": registrations, "events": events})
 }
 
-/// The report both loaders publish: the phases they ran, then the verdict, the
-/// counted calls and the host's final state.
+/// The report both loaders publish: the phases they ran, then the verdict,
+/// the counted calls and the host's final state.
 #[allow(clippy::too_many_arguments, reason = "one field per reported fact")]
 fn census(
-    state: &State,
+    state: &mut State,
     jar: &NativeJar,
     server: bool,
     ran: usize,
@@ -101,7 +99,11 @@ fn census(
 ) -> Value {
     let counted: std::collections::BTreeMap<_, _> = state.unknown_calls().into_iter().collect();
     let outside = super::bridge::outside_context_refusals();
-    let n = state.unknown_count() + state.refusals.len() + outside;
+    // A re-entrant call refused by the bridge is counted too.
+    let n = state.unknown_count()
+        + state.refusals.len()
+        + outside
+        + super::bridge::reentrant_refusals();
     let label = verdict::verdict(ran, failures.len(), n);
     let reason = if !failures.is_empty() {
         Some(failures.join("\n"))
@@ -112,8 +114,9 @@ fn census(
     } else {
         None
     };
-    let registrations = verdict::registration_facts(&state.host);
-    let events = verdict::event_facts(&state.host, jar, server);
+    // The route-table bridge keeps the host in its backend.
+    let registrations = verdict::registration_facts(state.backend.host());
+    let events = verdict::event_facts(state.backend.host(), jar, server);
     json!({
         "schema_version": 2, "phases": phases,
         "bridge_diagnostics": state.refusals, "outside_context_refusals": outside,

@@ -481,7 +481,7 @@ pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
     if matches!(
         (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),
         (
-            "net/minecraft/resources/Identifier",
+            "net/minecraft/resources/Identifier" | "net/minecraft/core/BlockPos",
             "CODEC",
             "Lcom/mojang/serialization/Codec;"
         ) | (

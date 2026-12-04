@@ -198,7 +198,10 @@ fn neoforge_lifecycle_matches_the_interpreter() {
         "the caught refusal is still counted\n{supplier}"
     );
 
-    // The shim-object routing hook is NeoForge-only: a Fabric run keeps its own path.
+    // An object the mod allocated from a shim class is answered by the model session in a
+    // NeoForge run, and a config builder is in any run. The interpreter's own Fabric census
+    // answers `new ModConfigSpec$Builder().comment(..)` without counting a call, and so does
+    // HotSpot. (The first bridge counted this call in a Fabric run.)
     let fabric = report(
         Command::new(hotspot)
             .current_dir(work)
@@ -206,16 +209,19 @@ fn neoforge_lifecycle_matches_the_interpreter() {
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/neoforge/facts.txt"))
             .args(["--cp", "runtime:shims", "fabric.jar"]),
     );
-    assert!(
-        fabric["unknown_host_calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row[0]
-                .as_str()
-                .is_some_and(|key| key.contains("ModConfigSpec$Builder#comment"))),
-        "{fabric}"
+    let native_fabric = report(
+        Command::new(interpreter_binary(Path::new(env!("CARGO_MANIFEST_DIR"))))
+            .current_dir(work)
+            .args(["--json", "fabric.jar", "main"]),
     );
+    for (side, run) in [("HotSpot", &fabric), ("interpreter", &native_fabric)] {
+        assert_eq!(run["verdict"], "ran-clean", "{side}: {run}");
+        assert_eq!(
+            run["unknown_host_calls"],
+            Value::Array(vec![]),
+            "{side}: {run}"
+        );
+    }
 
     // The parity harness asks for `--facts-json`. A NeoForge run must answer in
     // the interpreter's census schema: the phases it ran, by the interpreter's
