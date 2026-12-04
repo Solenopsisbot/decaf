@@ -2,7 +2,8 @@
 //! Set DECAF_BRIDGE_CORPUS to the directory layout in docs/hotspot/bridge.md.
 
 use horizon_native_java::{
-    BootstrapUnit, ExecutionBudget, NativeJar, StdHost, neoforge_lifecycle::LoadingStage,
+    BootstrapUnit, ExecutionBudget, MethodRef, NativeError, NativeJar, StdHost,
+    neoforge_lifecycle::LoadingStage,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -62,7 +63,11 @@ fn report(command: &mut Command) -> Value {
     json
 }
 
-fn interpreter_entrypoints(path: &Path, stages: &[&str]) -> (NativeJar, StdHost, usize) {
+/// The interpreter's run of a jar's entrypoints: the jar, its host, how many
+/// entrypoints ran, and each one that failed with its error.
+type Entrypoints = (NativeJar, StdHost, usize, Vec<(String, NativeError)>);
+
+fn interpreter_entrypoints(path: &Path, stages: &[&str]) -> Entrypoints {
     // The decoded interpreter frames need the same native stack as the CLI worker.
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -82,6 +87,7 @@ fn interpreter_entrypoints(path: &Path, stages: &[&str]) -> (NativeJar, StdHost,
                 );
                 assert!(failures.is_empty(), "{failures:?}");
                 let mut ran = 0;
+                let mut failed = Vec::new();
                 for &stage in stages {
                     for entry in jar.discover_entrypoints_on(stage, "SERVER") {
                         assert!(
@@ -90,12 +96,13 @@ fn interpreter_entrypoints(path: &Path, stages: &[&str]) -> (NativeJar, StdHost,
                             entry.class,
                             entry.adapter
                         );
-                        jar.execute(&entry.class, entry.method.as_deref(), stage, &mut host)
-                            .unwrap();
-                        ran += 1;
+                        match jar.execute(&entry.class, entry.method.as_deref(), stage, &mut host) {
+                            Ok(_) => ran += 1,
+                            Err(error) => failed.push((entry.class.clone(), error)),
+                        }
                     }
                 }
-                (jar, host, ran)
+                (jar, host, ran, failed)
             })
             .unwrap()
             .join()
@@ -117,7 +124,8 @@ fn runes_matches_all_interpreter_registrations_in_order() {
     let Some(corpus) = Corpus::load() else { return };
     let path = corpus.dir.join("jars/runes-fabric-1.3.2+26.3.jar");
     let hotspot = corpus.hotspot(&path, "fabric", "fabric");
-    let (_, oracle, _) = interpreter_entrypoints(&path, &["main", "server"]);
+    let (_, oracle, _, failed) = interpreter_entrypoints(&path, &["main", "server"]);
+    assert!(failed.is_empty(), "{failed:?}");
     // The driver reports registrations with the interpreter's own fact function.
     let rows = horizon_native_java::verdict::registration_facts(&oracle);
     assert_eq!(rows.len(), 17, "{rows:?}");
@@ -126,21 +134,70 @@ fn runes_matches_all_interpreter_registrations_in_order() {
     assert_eq!(hotspot["bridge_refusals"], json!([]), "{hotspot}");
 }
 
+/// Collective's main entrypoint checks for updates over `URL#openConnection`.
+/// Both runtimes count that call, and since #705 both refuse to use its
+/// placeholder (the interpreter with `UnknownValueUsed`, HotSpot's sandbox at
+/// the call's return), so the entrypoint stops at the same call on both. The
+/// listeners it registered before that are the same.
 #[test]
 fn collective_matches_the_interpreters_fabric_entrypoint_listeners() {
     let Some(corpus) = Corpus::load() else { return };
     let path = corpus.dir.join("jars/collective-26.3.0-8.88.jar");
-    let hotspot = corpus.hotspot(&path, "fabric", "fabric");
-    assert_eq!(hotspot["failed"], json!([]), "{hotspot}");
-    assert_eq!(hotspot["bridge_refusals"], json!([]), "{hotspot}");
-
     // The standalone interpreter CLI also injects FML subscribers in this
     // universal jar. Compare on both runtimes at the end of the Fabric stages.
-    let (jar, host, ran) = interpreter_entrypoints(&path, &["main", "server"]);
+    let (jar, host, ran, failed) = interpreter_entrypoints(&path, &["main", "server"]);
+    let open = MethodRef {
+        owner: "java/net/URL".into(),
+        name: "openConnection".into(),
+        descriptor: "()Ljava/net/URLConnection;".into(),
+    };
+    assert!(
+        matches!(failed.as_slice(), [(class, NativeError::UnknownValueUsed { call })]
+            if class == "com.natamus.collective.CollectiveFabric" && *call == open),
+        "{failed:?}"
+    );
+    let refusal = "java/net/URL#openConnection()Ljava/net/URLConnection;: unknown value from counted host call java/net/URL#openConnection()Ljava/net/URLConnection; was used";
+    let hotspot = corpus.hotspot(&path, "fabric", "fabric");
+    assert_eq!(
+        hotspot["failed"],
+        json!([format!(
+            "main com.natamus.collective.CollectiveFabric: {refusal}"
+        )]),
+        "{hotspot}"
+    );
+    assert_eq!(hotspot["bridge_refusals"], json!([refusal]), "{hotspot}");
     assert_eq!(
         hotspot["verdict"],
-        horizon_native_java::verdict::verdict(ran, 0, host.unknown_host_call_count())
+        horizon_native_java::verdict::verdict(ran, failed.len(), host.unknown_host_call_count())
     );
+    // The same counted calls, up to and including the refused one. HotSpot's
+    // Fabric loader also counts each class it refused to load (`<load>`, H5a's
+    // `record_refused_loads`), which the interpreter has no loader to count.
+    let counted: BTreeMap<String, usize> = host.unknown_host_calls().into_iter().collect();
+    let mut hotspot_counted: BTreeMap<String, usize> = hotspot["unknown_host_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row[0].as_str().unwrap().to_owned(),
+                row[1].as_u64().unwrap() as usize,
+            )
+        })
+        .collect();
+    let loads: Vec<String> = hotspot_counted
+        .extract_if(.., |site, _| site.ends_with("#<load>()V"))
+        .map(|(site, count)| format!("{site} x{count}"))
+        .collect();
+    assert_eq!(
+        loads,
+        [
+            "com/natamus/collective_common_fabric/config/DuskConfigMigration#<load>()V x1",
+            "com/natamus/collective_common_fabric/config/DuskConfigMod#<load>()V x1",
+            "com/natamus/collective_common_fabric/config/DuskConfigModToggles#<load>()V x1",
+        ]
+    );
+    assert_eq!(hotspot_counted, counted, "{hotspot}");
     assert!(host.registrations().is_empty());
     assert_eq!(hotspot["registrations"], json!([]), "{hotspot}");
 
@@ -157,7 +214,8 @@ fn natures_compass_matches_interpreter_subscribers_and_counts() {
         .join("jars/NaturesCompass-26.3-3.3.1-neoforge.jar");
     let hotspot = corpus.hotspot(&path, "neoforge", "neoforge");
     assert_eq!(hotspot["failed"], json!([]), "{hotspot}");
-    let (jar, mut host, ran) = interpreter_entrypoints(&path, &["neoforge"]);
+    let (jar, mut host, ran, failed) = interpreter_entrypoints(&path, &["neoforge"]);
+    assert!(failed.is_empty(), "{failed:?}");
     let budget = ExecutionBudget::UNBOUNDED;
     assert!(
         jar.inject_event_subscribers(&mut host, &budget, &[])

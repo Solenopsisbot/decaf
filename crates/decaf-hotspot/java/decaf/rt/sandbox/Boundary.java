@@ -59,7 +59,18 @@ public final class Boundary {
 
     private Boundary() {}
 
+    /**
+     * Counts a call the sandbox does not let through and answers the shape of its
+     * neutral result: 1 a list, 2 a set, 3 a map, 4 an array, 0 nothing modelled,
+     * or {@link #PLACEHOLDER}. A caller that answers for itself ignores the shape.
+     */
     static native int count(String owner, String name, String desc);
+
+    /**
+     * The host answered the counted call with a placeholder (#705): a reference
+     * no Java object stands for. Its use is refused, as the interpreter refuses it.
+     */
+    static final int PLACEHOLDER = -1;
     private static native void writeConsole(String text);
 
     private static byte[] vfsClass() throws java.io.IOException {
@@ -490,6 +501,10 @@ public final class Boundary {
 
     static Object counted(String owner, String name, String desc, Class<?> result) {
         int shape = count(owner, name, desc);
+        if (shape == PLACEHOLDER && !result.isPrimitive()) {
+            String call = owner + "#" + name + desc;
+            throw new decaf.rt.Refused(call + ": unknown value from counted host call " + call + " was used");
+        }
         if (shape == 4 && result.isArray()) return Array.newInstance(result.getComponentType(), 0);
         if (shape == 1) {
             if (result.isAssignableFrom(ArrayList.class)) return new ArrayList<>();

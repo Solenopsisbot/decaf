@@ -52,7 +52,10 @@ MEMBER = re.compile(rf"{OWNER}#(?:{IDENT}|<init>|<clinit>)\((?:{TYPE})*\)(?:V|{T
 # #705: using a counted placeholder's value is refused, naming the counted call.
 # The interpreter reports it bare; the bridge prefixes the call site that tried
 # to use the value. Both name the same member and the same refusal kind.
-UNKNOWN_VALUE = re.compile(rf"unknown value from counted host call (?P<member>{MEMBER.pattern}) was used")
+# A counted static field read names its field the same way, `Owner#NAMEType;`.
+FIELD = re.compile(rf"{OWNER}#{IDENT}{TYPE}")
+UNKNOWN_VALUE = re.compile(
+    rf"unknown value from counted host call (?P<member>{MEMBER.pattern}|{FIELD.pattern}) was used")
 
 
 def split_counts(histogram, bridge):
@@ -783,6 +786,13 @@ def self_test():
     assert stop_identity(stop("lifecycle.Construct",
                               f"main demo.Mod: unknown value from counted host call {codec} was used")
                           ) != stop_identity(native_stop)
+    # A counted static field's placeholder is the same stop on both sides: the
+    # bridge refuses it at the read, the interpreter at its first use.
+    field = "net/minecraft/world/level/block/Blocks#COPPER_LANTERNLnet/minecraft/world/level/block/WeatheringCopperCollection;"
+    native_field = stop("entrypoints", f"main demo.Mod: unknown value from counted host call {field} was used")
+    bridge_field = stop("entrypoints", f"main demo.Mod: {field}: unknown value from counted host call {field} was used")
+    assert stop_identity(native_field) == stop_identity(bridge_field)
+    assert stop_identity(native_field)[-1] == field
     # A refusal that is not a counted-placeholder one keeps its raw detail.
     assert unknown_value_refusal(stop("entrypoints", "main X: java.lang.AssertionError: boom")) is None
     assert stop_identity(early["stops"][0]) != stop_identity(native_stop)

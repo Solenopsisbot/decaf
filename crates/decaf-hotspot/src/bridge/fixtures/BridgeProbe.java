@@ -254,11 +254,18 @@ public final class BridgeProbe {
                 "constructor refusal lost its provenance");
     }
 
-    /** `EnvType`'s initializer called a native while Rust held the bridge for it. */
+    /**
+     * `EnvType`'s initializer called a native while Rust held the bridge for it.
+     * The native was admitted: it read the static, which the host counts, and
+     * refused the counted placeholder (#705) for that call. A native that was not
+     * admitted refuses as `Reentrant` or `WrongThread` without reaching the host.
+     */
     static void checkInitializerAdmitted() {
-        check(net.fabricmc.api.EnvType.initializerAdmitted,
-                "initializer native refused: " + net.fabricmc.api.EnvType.initializerAnswer);
-        check(net.fabricmc.api.EnvType.initializerAnswer == null, "counted null placeholder did not cross");
+        Object answer = net.fabricmc.api.EnvType.initializerAnswer;
+        check(answer instanceof Refused refusal
+                        && refusal.getMessage().contains(
+                                "unknown value from counted host call probe/External#unknownStatic"),
+                "initializer native was not admitted: " + answer);
     }
 
     /** Routes 11 and 12 of the Rust fixture's table. */

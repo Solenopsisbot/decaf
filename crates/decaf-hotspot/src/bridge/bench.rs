@@ -419,6 +419,27 @@ mod tests {
             encode(env, unproven, "Ljava/lang/Object;"),
             Err(Fail::Refuse(message)) if message.contains("unresolved host identity")
         ));
+        // #705: a counted call's placeholder never crosses as a Java object, and
+        // refusing it counts nothing more.
+        let counted = with(|s| s.backend.host().unknown_host_call_count());
+        let producer = r#"["example/Source","spec","()Ljava/lang/Object;"]"#;
+        let placeholder = Value::Host(HostRef::new(HostKind::UnknownValue, producer));
+        // The refusal names the producer as the interpreter's `UnknownValueUsed` does.
+        let producer = "example/Source#spec()Ljava/lang/Object;";
+        for ty in ["Ljava/lang/Object;", "Ljava/util/List;"] {
+            assert!(matches!(
+                encode(env, placeholder.clone(), ty),
+                Err(Fail::Placeholder(key)) if key == producer
+            ));
+        }
+        assert!(matches!(
+            encode(env, optional_wrap(placeholder), "Ljava/util/Optional;"),
+            Err(Fail::Placeholder(key)) if key == producer
+        ));
+        assert_eq!(
+            with(|s| s.backend.host().unknown_host_call_count()),
+            counted
+        );
         let id = Value::Host(HostRef::new(HostKind::Identifier, "decaf:held"));
         let optional = optional_wrap(id.clone());
         let optional_class = "Ljava/util/Optional;";
@@ -499,7 +520,7 @@ mod tests {
         // A shim class initializer that calls a native runs while the state is free.
         // `EnvType` has not been initialized in this JVM yet, so reading its constant
         // gives the state back first. The initializer reads an unmodelled static field:
-        // counted, and its neutral answer crosses as Java null.
+        // counted, and its placeholder is refused to the initializer (#705).
         let server = with(|state| {
             state
                 .enum_constant("net/fabricmc/api/EnvType", "SERVER")

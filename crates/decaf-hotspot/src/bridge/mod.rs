@@ -45,6 +45,10 @@ pub enum Fail {
     Refuse(String),
     /// The host already counted a reference result which must remain opaque.
     Counted,
+    /// A counted call's placeholder (#705, `HostKind::UnknownValue`) reached
+    /// the boundary. It holds the producing call as `owner#name descriptor`;
+    /// that call is already counted.
+    Placeholder(String),
     Reentrant,
     WrongThread,
     Inactive,
@@ -1118,6 +1122,15 @@ impl State {
         value: Value,
         ty: &str,
     ) -> Result<JObject<'l>, Fail> {
+        // #705: a counted call's placeholder has no Java answer. Until the
+        // placeholder redesign (docs/hotspot/README.md) no Java object stands for
+        // it, so every route that would hand one to Java refuses here, the one
+        // choke point for host values going out.
+        if let Value::Host(handle) = &value
+            && handle.kind() == HostKind::UnknownValue
+        {
+            return Err(Fail::Placeholder(placeholder_member(handle.key())));
+        }
         let value = match value {
             Value::Boxed(b) if ty.len() == 1 => match b {
                 Boxed::Boolean(z) => Value::Int(i32::from(z)),
@@ -1752,10 +1765,25 @@ impl Backend {
             && before != self.host().unknown_host_call_count()
             && !route.returns_registered_object(answer, args)
         {
-            // An unknown reference call answers `null` in the interpreter unless it
-            // models a neutral value. Java `null` is observable exactly as that
-            // `null`; a modelled placeholder (a collection, a codec) has JVM-side
-            // identity the interpreter answers through its models, so it stays opaque.
+            // #705, step for step as the interpreter's `finish_host_call`. A value that is
+            // already a placeholder keeps its own call. Otherwise, when a reference-producing
+            // call was counted during this one, the interpreter answers that call's
+            // placeholder, `null` included, and refuses it at its first use. No Java object
+            // stands for a placeholder, so it is refused here, naming the same call.
+            if let Value::Host(handle) = answer
+                && handle.kind() == HostKind::UnknownValue
+            {
+                return Err(Fail::Placeholder(placeholder_member(handle.key())));
+            }
+            if let Some(call) = self.host().counted_reference_call_since(before) {
+                return Err(Fail::Placeholder(format!(
+                    "{}#{}{}",
+                    call.owner, call.name, call.descriptor
+                )));
+            }
+            // Only a primitive or `void` call was counted. Java `null` is observable exactly
+            // as that `null`; a modelled value (a collection, a codec) has JVM-side identity
+            // the interpreter answers through its models, so it stays opaque.
             if matches!(answer, Value::Ref(None)) {
                 return result;
             }
@@ -2148,7 +2176,7 @@ pub fn java_for(env: &mut JNIEnv<'_>, value: Value, ty: &str) -> Option<GlobalRe
 #[inline(never)]
 fn native_failure(env: &mut JNIEnv, fail: Fail, site: impl FnOnce(&State) -> String) {
     match fail {
-        Fail::Counted | Fail::Throw { .. } | Fail::Refuse(_) => {
+        Fail::Counted | Fail::Placeholder(_) | Fail::Throw { .. } | Fail::Refuse(_) => {
             // The call may have failed just before shutdown drained the
             // session. Consult the route only while admitted, and build the
             // exception afterwards: `Refused` logs itself through a native,
@@ -2174,9 +2202,25 @@ enum Pending {
     },
 }
 
+/// The counted call a placeholder's key names (`["owner","name","descriptor"]`,
+/// as the interpreter writes it), printed as `owner#namedescriptor`.
+fn placeholder_member(key: &str) -> String {
+    match serde_json::from_str::<[String; 3]>(key) {
+        Ok([owner, name, descriptor]) => format!("{owner}#{name}{descriptor}"),
+        // Not a key the interpreter wrote: name it as it is.
+        Err(_) => key.to_owned(),
+    }
+}
+
 fn pending(state: &State, fail: &Fail, site: impl FnOnce(&State) -> String) -> Pending {
     match fail {
         Fail::Counted => Pending::Counted(format!("counted opaque result: {}", site(state))),
+        // The interpreter's `UnknownValueUsed` text, after the call site that
+        // received the value. The parity harness matches a stop by this member.
+        Fail::Placeholder(call) => Pending::Counted(format!(
+            "{}: unknown value from counted host call {call} was used",
+            site(state)
+        )),
         Fail::Throw { class, message } => Pending::Throw {
             class: class.clone(),
             message: message.clone().unwrap_or_default(),
