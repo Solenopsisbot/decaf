@@ -49,6 +49,10 @@ IDENT = r"[A-Za-z_$][\w$]*"
 OWNER = rf"{IDENT}(?:/{IDENT})*"
 TYPE = rf"\[*(?:[BCDFIJSZ]|L{OWNER};)"
 MEMBER = re.compile(rf"{OWNER}#(?:{IDENT}|<init>|<clinit>)\((?:{TYPE})*\)(?:V|{TYPE})")
+# #705: using a counted placeholder's value is refused, naming the counted call.
+# The interpreter reports it bare; the bridge prefixes the call site that tried
+# to use the value. Both name the same member and the same refusal kind.
+UNKNOWN_VALUE = re.compile(rf"unknown value from counted host call (?P<member>{MEMBER.pattern}) was used")
 
 
 def split_counts(histogram, bridge):
@@ -118,9 +122,28 @@ def stop(stage, detail):
 def stop_identity(failure):
     if failure is None:
         return None
+    # #705: a counted placeholder's value is unusable, and both runtimes refuse.
+    # The interpreter names the counted member directly; the bridge prefixes the
+    # call site whose receiver or argument was that value. Only the stage, the
+    # counted member and the refusal kind identify the stop.
+    if refusal := unknown_value_refusal(failure):
+        return refusal
     identity = tuple(failure.get(k) for k in ("stage", "site", "error_class", "entry", "message", "causes"))
     opaque = not failure["site"] or failure["error_class"] == "OpaqueRefusal"
     return identity + (failure["detail"] if opaque else None,)
+
+
+def unknown_value_refusal(failure):
+    """`(stage, kind, member)` for a counted-placeholder refusal, else None.
+
+    The interpreter names the counted call and nothing else; the bridge prefixes
+    the call site whose receiver or argument was the placeholder. Neither prefix
+    is portable, so the identity is the stage, the refusal kind and the member.
+    """
+    match = UNKNOWN_VALUE.search(failure.get("detail") or "")
+    if not match:
+        return None
+    return (failure.get("stage"), "Refused", "UnknownValueUsed", match[1])
 
 
 def output_delta(a, b):
@@ -740,6 +763,43 @@ def self_test():
     rows = [{"class": "DIVERGENT", "kind": "main", "jar": jar, "hotspot": hs} for jar in ("b.jar", "a.jar")]
     assert root_causes(rows) == [{"cause": "Unavailable class T", "owner": "H5a", "count": 2,
                                   "jars": ["a.jar", "b.jar"]}]
+    # #705: both sides refuse the same counted placeholder, and only the stop text
+    # differs (shogi's shape). The bridge names the call site that tried to use
+    # the value; the interpreter names the counted call and nothing else.
+    codec = "net/minecraft/network/codec/ByteBufCodecs#lenientJson(I)Lnet/minecraft/network/codec/StreamCodec;"
+    native_stop = stop("entrypoints",
+                       f"main demo.Mod: unknown value from counted host call {codec} was used")
+    bridge_stop = stop("entrypoints",
+                       f"main demo.Mod: net/minecraft/network/codec/StreamCodec#cast()Lnet/minecraft/network/codec/StreamCodec;"
+                       f": host: unknown value from counted host call {codec} was used")
+    assert (native_stop["site"], bridge_stop["site"]) == ("demo.Mod", "demo.Mod")
+    assert stop_identity(native_stop) == stop_identity(bridge_stop)
+    assert stop_identity(native_stop)[-1] == codec
+    # A different counted member or a different stage is still a different stop.
+    other_codec = codec.replace("lenientJson(I)", "registry(Lnet/minecraft/resources/ResourceKey;)")
+    assert stop_identity(stop("entrypoints",
+                              f"main demo.Mod: unknown value from counted host call {other_codec} was used")
+                          ) != stop_identity(native_stop)
+    assert stop_identity(stop("lifecycle.Construct",
+                              f"main demo.Mod: unknown value from counted host call {codec} was used")
+                          ) != stop_identity(native_stop)
+    # A refusal that is not a counted-placeholder one keeps its raw detail.
+    assert unknown_value_refusal(stop("entrypoints", "main X: java.lang.AssertionError: boom")) is None
+    assert stop_identity(early["stops"][0]) != stop_identity(native_stop)
+    # Two repetitions whose only difference is the call-site prefix are not unstable.
+    variants = [dict(early, reason=detail, stops=[stop("entrypoints", detail)],
+                     phases=[{"stage": "entrypoints", "failures": [detail]}])
+                for detail in (native_stop["detail"], bridge_stop["detail"])]
+    assert "sample_variants" not in summarize(variants)
+    # Refused on both sides at the same member, with equal concrete output: MATCH.
+    both = dict(left, verdict="refused", stops=[native_stop], counted_calls={codec: 1})
+    graded = diff(both, dict(both, stops=[bridge_stop]))
+    assert graded["class"] == "MATCH", graded
+    assert graded["matched"] == "refusal"
+    # A count the other side never made stays visible on a refused match, never dropped.
+    residual = diff(both, dict(both, stops=[bridge_stop], unpaired_counts={"x: host: nope": 1}))
+    assert residual["class"] == "MATCH", residual
+    assert residual["residual_counts"]["unpaired_counts"]["hotspot_diagnostics"] == {"x: host: nope": 1}
     print("parity self-test passed")
 
 

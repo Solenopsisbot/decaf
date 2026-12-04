@@ -14,19 +14,6 @@ pub(super) fn facts_json(
     bootstrap: Option<Value>,
     start: Instant,
 ) -> Value {
-    let counted: std::collections::BTreeMap<_, _> = state.unknown_calls().into_iter().collect();
-    let outside = super::bridge::outside_context_refusals();
-    let n = state.unknown_count() + state.refusals.len() + outside;
-    let label = verdict::verdict(ran, failures.len(), n);
-    let reason = if !failures.is_empty() {
-        Some(failures.join("\n"))
-    } else if ran == 0 {
-        Some("no entrypoint".into())
-    } else if n > 0 {
-        Some(format!("{n} counted calls"))
-    } else {
-        None
-    };
     let registrations = verdict::registration_facts(&state.host);
     let events = verdict::event_facts(&state.host, jar, server);
     // The Fabric loader reports the interpreted bootstrap as its own phase. A
@@ -47,6 +34,86 @@ pub(super) fn facts_json(
         missing.push(format!("lifecycle.{stage:?}"));
     }
     missing.push("content_defaults".into());
+    census(state, jar, server, ran, failures, phases, missing, start)
+}
+
+/// The facts of a NeoForge load. The loader names the phases it ran (see
+/// [`phase_json`]); the census it is compared with also runs a mixin bootstrap
+/// and computes content defaults, which this loader does not. Every other phase
+/// it names as missing only when it did not run it, as the interpreter does.
+pub(super) fn neoforge_facts_json(
+    state: &State,
+    jar: &NativeJar,
+    server: bool,
+    ran: usize,
+    failures: &[String],
+    phases: Vec<Value>,
+    start: Instant,
+) -> Value {
+    let ran_phases: Vec<&str> = phases.iter().filter_map(|p| p["stage"].as_str()).collect();
+    let mut census_phases = vec![
+        "bootstrap_mixins",
+        "entrypoints",
+        "inject_event_subscribers",
+    ];
+    let lifecycle: Vec<String> = horizon_native_java::neoforge_lifecycle::LoadingStage::ALL
+        .iter()
+        .map(|stage| format!("lifecycle.{stage:?}"))
+        .collect();
+    census_phases.extend(lifecycle.iter().map(String::as_str));
+    census_phases.push("content_defaults");
+    let missing = census_phases
+        .iter()
+        .filter(|stage| !ran_phases.contains(*stage))
+        .map(|stage| (*stage).to_owned())
+        .collect();
+    census(state, jar, server, ran, failures, phases, missing, start)
+}
+
+/// One lifecycle phase as the interpreter records it: what failed in it, and
+/// the host's registrations and listeners as they stood when it ended.
+pub(super) fn phase_json(
+    state: &State,
+    jar: &NativeJar,
+    server: bool,
+    stage: &str,
+    failures: Vec<String>,
+) -> Value {
+    json!({
+        "stage": stage, "failures": failures,
+        "registrations": verdict::registration_facts(&state.host),
+        "events": verdict::event_facts(&state.host, jar, server),
+    })
+}
+
+/// The report both loaders publish: the phases they ran, then the verdict, the
+/// counted calls and the host's final state.
+#[allow(clippy::too_many_arguments, reason = "one field per reported fact")]
+fn census(
+    state: &State,
+    jar: &NativeJar,
+    server: bool,
+    ran: usize,
+    failures: &[String],
+    phases: Vec<Value>,
+    missing: Vec<String>,
+    start: Instant,
+) -> Value {
+    let counted: std::collections::BTreeMap<_, _> = state.unknown_calls().into_iter().collect();
+    let outside = super::bridge::outside_context_refusals();
+    let n = state.unknown_count() + state.refusals.len() + outside;
+    let label = verdict::verdict(ran, failures.len(), n);
+    let reason = if !failures.is_empty() {
+        Some(failures.join("\n"))
+    } else if ran == 0 {
+        Some("no entrypoint".into())
+    } else if n > 0 {
+        Some(format!("{n} counted calls"))
+    } else {
+        None
+    };
+    let registrations = verdict::registration_facts(&state.host);
+    let events = verdict::event_facts(&state.host, jar, server);
     json!({
         "schema_version": 2, "phases": phases,
         "bridge_diagnostics": state.refusals, "outside_context_refusals": outside,
