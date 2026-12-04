@@ -128,7 +128,7 @@ public final class GuardProbe {
         return before + "," + found + "," + after;
     }
 
-    /** #696: a registry id outside the vanilla tables is counted, never `false`. */
+    /** #696: an id a registry without complete contents lacks is counted, never `false`. */
     public static int unknownRegistryIds(int count, Registry registry, Identifier key) {
         int found = 0;
         for (int i = 0; i < count; i++) if (registry.containsKey(key)) found++;

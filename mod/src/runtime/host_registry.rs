@@ -476,6 +476,24 @@ fn unbound_value(registry: &str, location: &str) -> NativeError {
     }
 }
 
+/// What a `DeferredRegister` row says about one id being in its registry now.
+///
+/// The register records its entries as holder rows while the mod is
+/// constructed; NeoForge adds them to the registry at the `RegisterEvent`,
+/// which this runtime runs as a whole step ([`Binding`]). A
+/// `containsKey`/`get`/`getOptional` for such an id is exact only while that
+/// step has a known outcome for the id (#721).
+#[derive(Clone, Debug)]
+pub(crate) enum DeferredState {
+    /// The registry step ran: the registry holds the entry, with this value.
+    Registered(Value),
+    /// Mod construction: no `RegisterEvent` has fired, so the registry does
+    /// not hold the entry yet.
+    Unregistered,
+    /// Some registries' events have fired, and which is not modelled.
+    Unknown,
+}
+
 /// What a holder call asks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ask {
@@ -747,6 +765,30 @@ impl crate::runtime::StdHost {
             // model.
             Binding::Registering => self.unknown_host_call(r),
         }
+    }
+
+    /// What a `DeferredRegister` row says about one id being in its registry
+    /// now: [`DeferredState`].
+    pub(crate) fn deferred_register_state(
+        &self,
+        registry: &str,
+        id: &str,
+    ) -> Option<DeferredState> {
+        let serial = self.holder_rows.iter().rposition(|row| {
+            row.id.as_ref().is_some_and(|(key, row_id)| {
+                row_id == id && crate::runtime::host_ids::registry_name(key).as_deref() == Some(registry)
+            })
+        })?;
+        Some(match self.holder_binding {
+            Binding::Construct => DeferredState::Unregistered,
+            Binding::Registering => DeferredState::Unknown,
+            Binding::Bound => DeferredState::Registered(
+                self.holders
+                    .get(&serial)
+                    .cloned()
+                    .unwrap_or_else(|| registered(serial)),
+            ),
+        })
     }
 
     /// `holder.get()`/`value()` once registration is done: the value the

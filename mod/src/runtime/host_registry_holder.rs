@@ -365,18 +365,6 @@ pub(crate) fn static_call(
     Some(answer.map_or_else(|| host.unknown_host_call(r), Ok))
 }
 
-fn observed_holder(host: &StdHost, registry: &Value, id: &str) -> Option<Value> {
-    let registry_id = crate::runtime::host_registry::registry_id(registry)?;
-    let entry = host.observed_registry_entry(registry_id, id)?;
-    Some(holder(
-        host_ids::registry_key_of(registry_id),
-        host_ids::identifier_of_text(id),
-        entry.value.clone(),
-        true,
-        false,
-    ))
-}
-
 fn id_argument<'v>(registry: &str, value: &'v Value) -> Option<std::borrow::Cow<'v, str>> {
     if let Some(id) = host_ids::identifier_key(value) {
         return Some(std::borrow::Cow::Borrowed(id));
@@ -407,6 +395,95 @@ fn vanilla_value(registry: &str, id: &str) -> Option<Value> {
     None
 }
 
+/// Whether the host holds every entry id of `registry`: an id the model does
+/// not hold is Java's "not in the registry" only when the registry's
+/// contents are complete.
+///
+/// Java answers `containsKey`/`get`/`getOptional` for an id the host does not
+/// hold. Such an answer is exact only when the host knows the registry's
+/// complete contents: its captured vanilla table (an id in neither that table
+/// nor the run's registrations really is absent) or a registry the jar built
+/// itself (`StdHost::jar_registries`, which holds only what the jar
+/// registered). Otherwise "absent from the model" is not "absent from the
+/// registry", and the call is counted (#721, #696's rule).
+///
+/// `vanilla_blocks::FIELDS` is only the 878 `Blocks` constants, not the
+/// block registry's 1,286 entries (the 408 dyed blocks are registered from
+/// another class), so `minecraft:block` is not complete.
+fn vanilla_contents_complete(registry: &str) -> bool {
+    match registry {
+        // `vanilla_item_ids_java25.txt`: the complete
+        // `BuiltInRegistries.ITEM.keySet()` of 26.3 (1,658 entries), captured
+        // on Java 25.
+        "minecraft:item" => true,
+        // `vanilla_entity_types::ENTITY_TYPES`: the complete 26.3
+        // `BuiltInRegistries.ENTITY_TYPE` key set (161 entries), captured from
+        // the real server jar.
+        "minecraft:entity_type" => true,
+        _ => false,
+    }
+}
+
+fn contents_complete(host: &StdHost, registry: &str) -> bool {
+    host.jar_registries.contains(registry) || vanilla_contents_complete(registry)
+}
+
+/// One registry lookup's membership answer.
+enum Entry {
+    /// The host holds the entry, with this value.
+    Present(Value),
+    /// The host holds the entry as one of the game's own, so `get` answers the
+    /// game's bound holder for it.
+    PresentVanilla(Value),
+    /// The registry's contents are known completely and lack the id.
+    Absent,
+    /// The host does not hold every entry of the registry.
+    Unknown,
+}
+
+/// What `registry` holds for `id` (#721): the run's observed registrations
+/// first (a mod-registered id answers exactly), then the captured vanilla
+/// table, then a `DeferredRegister` row (whose entry is in the registry only
+/// after the registry step), and otherwise `Absent` exactly only when the
+/// registry's contents are complete.
+fn registry_entry(host: &StdHost, registry: &str, id: &str) -> Entry {
+    if let Some(entry) = host.observed_registry_entry(registry, id) {
+        return Entry::Present(entry.value.clone());
+    }
+    if let Some(value) = vanilla_value(registry, id) {
+        return Entry::PresentVanilla(value);
+    }
+    if let Some(state) = host.deferred_register_state(registry, id) {
+        return match state {
+            crate::runtime::host_registry::DeferredState::Registered(value) => Entry::Present(value),
+            crate::runtime::host_registry::DeferredState::Unregistered => Entry::Absent,
+            crate::runtime::host_registry::DeferredState::Unknown => Entry::Unknown,
+        };
+    }
+    if contents_complete(host, registry) {
+        Entry::Absent
+    } else {
+        Entry::Unknown
+    }
+}
+
+/// The holder `get` answers for an entry the host holds. A vanilla entry is
+/// the game's own bound holder; every other one is the registration this run
+/// saw.
+fn entry_holder(registry: &str, id: &str, value: Value, vanilla_entry: bool) -> Value {
+    if vanilla_entry {
+        vanilla(registry, id, value)
+    } else {
+        holder(
+            host_ids::registry_key_of(registry),
+            host_ids::identifier_of_text(id),
+            value,
+            true,
+            false,
+        )
+    }
+}
+
 fn vanilla_value_id<'a>(registry: &str, value: &'a Value) -> Option<&'a str> {
     let marker = crate::runtime::game_object::handle_key(value)?;
     let prefix = match registry {
@@ -433,27 +510,29 @@ fn registry_call(
             let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
-            let reference = observed_holder(host, receiver, &id).or_else(|| {
-                vanilla_value(registry, &id).map(|value| vanilla(registry, &id, value))
-            });
-            Some(reference.map_or_else(
-                || host.unknown_host_call(r),
-                |reference| Ok(crate::runtime::host_optional::optional_wrap(reference)),
-            ))
+            Some(match registry_entry(host, registry, &id) {
+                Entry::Present(value) => Ok(crate::runtime::host_optional::optional_wrap(entry_holder(
+                    registry, &id, value, false,
+                ))),
+                Entry::PresentVanilla(value) => Ok(crate::runtime::host_optional::optional_wrap(
+                    entry_holder(registry, &id, value, true),
+                )),
+                Entry::Absent => Ok(crate::runtime::host_optional::empty_optional()),
+                Entry::Unknown => host.unknown_host_call(r),
+            })
         }
         ("getOptional", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
         | ("getOptional", "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;") => {
             let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
-            let value = host
-                .observed_registry_entry(registry, &id)
-                .map(|entry| entry.value.clone())
-                .or_else(|| vanilla_value(registry, &id));
-            Some(value.map_or_else(
-                || host.unknown_host_call(r),
-                |value| Ok(crate::runtime::host_optional::optional_wrap(value)),
-            ))
+            Some(match registry_entry(host, registry, &id) {
+                Entry::Present(value) | Entry::PresentVanilla(value) => {
+                    Ok(crate::runtime::host_optional::optional_wrap(value))
+                }
+                Entry::Absent => Ok(crate::runtime::host_optional::empty_optional()),
+                Entry::Unknown => host.unknown_host_call(r),
+            })
         }
         ("wrapAsHolder", "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;") => {
             let Some(value) = args.first() else {
@@ -554,24 +633,11 @@ fn registry_call(
             let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
-            if host.observed_registry_entry(registry, &id).is_some() {
-                return Some(Ok(Value::Int(1)));
-            }
-            if matches!(registry, "minecraft:block" | "minecraft:item") {
-                if vanilla_value(registry, &id).is_some() {
-                    return Some(Ok(Value::Int(1)));
-                }
-                return Some(host.unknown_host_call(r));
-            }
-            // `handle(id).is_some()` without building the handle (#696's rule: an
-            // entity type outside the vanilla table is counted, never answered false).
-            if registry == "minecraft:entity_type" {
-                if crate::runtime::vanilla_entity_types::ENTITY_TYPES.contains(&id.as_ref()) {
-                    return Some(Ok(Value::Int(1)));
-                }
-                return Some(host.unknown_host_call(r));
-            }
-            Some(host.unknown_host_call(r))
+            Some(match registry_entry(host, registry, &id) {
+                Entry::Present(_) | Entry::PresentVanilla(_) => Ok(Value::Int(1)),
+                Entry::Absent => Ok(Value::Int(0)),
+                Entry::Unknown => host.unknown_host_call(r),
+            })
         }
         _ => None,
     }
