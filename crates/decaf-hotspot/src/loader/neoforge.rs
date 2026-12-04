@@ -126,7 +126,7 @@ pub fn run(
                 crate::parity::neoforge_facts_json(s, &jar, server, ran, &failures, phases, started)
             }));
         }
-        let report = bridge::with(|s| {
+        let mut report = bridge::with(|s| {
             let outside = bridge::outside_context_refusals();
             let reentrant = bridge::reentrant_refusals();
             let unknown_calls = s.unknown_calls();
@@ -167,6 +167,8 @@ pub fn run(
                 },
             })
         });
+        // H9 (docs/hotspot/scale.md): class-loading phases and memory pools, read last.
+        report["scale"] = crate::scale::snapshot(env)?;
         Ok(report)
     })?;
     attachment.detach().map_err(|e| e.to_string())?;

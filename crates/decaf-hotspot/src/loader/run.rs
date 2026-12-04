@@ -71,11 +71,15 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         let _session = bridge::install(bridge::State::try_new(host, facts)?);
 
         let t = Instant::now();
+        let (mut open_ms, mut rss_after_open) = (0.0, (0, 0));
         let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));
         let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
         if let Some(plan) = &mut fabric {
             // H7: opening also records a failed Mixin selection as a bootstrap failure.
             plan.open(env, &jfacts)?;
+            // H9: the loader and Mixin's selection, before any entrypoint runs.
+            open_ms = ms(t);
+            rss_after_open = rss();
         } else {
             let mut paths = vec![path.display().to_string()];
             extract_nested(&path, &nested_dir, &mut paths)?;
@@ -165,6 +169,9 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                 "kind": args.kind,
                 "entrypoints": entrypoints.iter().map(|(_, e)| &e.class).collect::<Vec<_>>(),
                 "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), counted),
+                // H9: false when a bootstrap failure (resolution, Mixin selection) stopped
+                // every entrypoint; the pack harness keeps only mods that leave it true.
+                "booted": booted,
                 "failed": failures,
                 "host_calls": s.backend.host_calls,
                 "unknown_host_call_count": s.unknown_count(),
@@ -185,11 +192,11 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                 "model_pins": s.model_pin_count(),
                 "timing": {
                     "seed_ms": seed_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,
-                    "total_ms": ms(t_all), "classes_transformed": transformed,
+                    "open_ms": open_ms, "total_ms": ms(t_all), "classes_transformed": transformed,
                 },
                 "rss_kib": {
                     "start": rss_start.0, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,
-                    "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
+                    "after_open": rss_after_open.0, "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
                 },
             })
         });
@@ -204,6 +211,9 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             let _ = std::fs::remove_dir_all(&nested_dir);
         }
 
+        // H9 (docs/hotspot/scale.md): phases and memory pools, after every field above is read
+        // (DECAF_SCALE_GC collects, which clears weak references).
+        report["scale"] = crate::scale::snapshot(env)?;
         if let Some(substr) = &args.bench_listener {
             report["tick_bench"] = tick_bench(env, substr, args.tick_loop.as_deref())
                 .unwrap_or_else(|e| json!({"error": e}));

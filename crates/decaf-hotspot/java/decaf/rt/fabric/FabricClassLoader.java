@@ -3,6 +3,7 @@ package decaf.rt.fabric;
 import decaf.rt.ModClassLoader;
 import decaf.rt.sandbox.Rewrite;
 import decaf.rt.Refused;
+import decaf.rt.Scale;
 import decaf.rt.mixin.Weaving;
 import java.io.IOException;
 import java.net.URL;
@@ -55,12 +56,18 @@ final class FabricClassLoader extends ModClassLoader {
         refuses = new boolean[total];
         // H7 (docs/hotspot/mixin.md): no config, no Mixin, and no startup cost. Opening reads
         // configs and class bytes but loads no mod class: selection waits for start().
+        // H9 (docs/hotspot/scale.md): reading the configs is the MIXIN_OPEN phase.
+        Scale.begin();
+        try {
         weaving = mixinRows.length == 0 ? null : Weaving.open(this, new Weaving.Owners() {
             @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
             @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
             @Override public long countedLoads() { return COUNTED_LOADS.get()[0]; }
             @Override public void reselected(java.util.Map<String, String> kept) { weaveReselected(kept); }
         }, side, mixinRows);
+        } finally {
+            Scale.end(Scale.MIXIN_OPEN);
+        }
         // H7: until startWeaving, plugins may still choose which mixins apply.
         if (weaving != null) weaveSelecting();
         int[] start = new int[lists.length];
@@ -170,6 +177,17 @@ final class FabricClassLoader extends ModClassLoader {
 
     @Override
     protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        // H9: this loader's own lookup (guards, the resource search) is LOOKUP; the parent's
+        // load and findClass are timed inside it and charged to their own phases.
+        Scale.begin();
+        try {
+            return lookUp(name, resolve);
+        } finally {
+            Scale.end(Scale.LOOKUP);
+        }
+    }
+
+    private Class<?> lookUp(String name, boolean resolve) throws ClassNotFoundException {
         Integer index = refused.get(name);
         // H7: with the real Mixin running, a mixin package is Mixin's to enforce, as on Knot.
         // H5a's model of it would refuse the plugin loads Mixin itself makes there.
@@ -207,10 +225,13 @@ final class FabricClassLoader extends ModClassLoader {
      * it will apply. That happens even when selection fails: every later weave refuses then.
      */
     void startWeaving() {
+        // H9: Mixin's boot and selection are the MIXIN_SELECT phase.
+        Scale.begin();
         try {
             weaving.start();
         } finally {
             weaveTargets(weaving.keptTargets());
+            Scale.end(Scale.MIXIN_SELECT);
         }
     }
 }

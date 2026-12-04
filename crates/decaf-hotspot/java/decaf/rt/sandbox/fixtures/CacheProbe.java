@@ -140,9 +140,28 @@ public final class CacheProbe {
             if (!Arrays.equals(caller, transform(mod, facts, caller, 1))) {
                 throw new AssertionError("cached class-path pass-through");
             }
-            // A Class-Path entry this cache cannot fingerprint keeps the jar uncacheable.
+            // H9: a Class-Path entry that names no file supplies no classes (URLClassLoader skips
+            // it), so the jar stays cacheable and the entry's absence is part of the key.
             makeJar(dep, null, "cacheprobe/Base.class", inherited);
             makeJar(mod, "dep.jar missing.jar", "cacheprobe/Caller.class", caller);
+            if (!Arrays.equals(initial, transform(mod, facts, caller, 0))) {
+                throw new AssertionError("absent class-path entry must rewrite");
+            }
+            if (!Arrays.equals(initial, transform(mod, facts, caller, 1))) {
+                throw new AssertionError("absent class-path entry must cache");
+            }
+            // Once that file exists, its bytes can decide a rewrite: the old entries no longer apply.
+            byte[] unused = classFile.build(ClassDesc.of("cacheprobe.Unused"), cb -> {});
+            makeJar(root.resolve("missing.jar"), null, "cacheprobe/Unused.class", unused);
+            if (!Arrays.equals(initial, transform(mod, facts, caller, 0))) {
+                throw new AssertionError("a class-path entry that appears must miss");
+            }
+            if (!Arrays.equals(initial, transform(mod, facts, caller, 1))) {
+                throw new AssertionError("the appeared class-path entry must cache");
+            }
+            // A Class-Path entry this cache cannot fingerprint, a directory, keeps the jar uncacheable.
+            Files.createDirectory(root.resolve("linked"));
+            makeJar(mod, "dep.jar linked/", "cacheprobe/Caller.class", caller);
             if (!Arrays.equals(initial, transform(mod, facts, caller, 0))) {
                 throw new AssertionError("unresolvable class-path entry must rewrite");
             }

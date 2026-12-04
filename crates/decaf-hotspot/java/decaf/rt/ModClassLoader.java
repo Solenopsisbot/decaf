@@ -101,6 +101,11 @@ public class ModClassLoader extends URLClassLoader {
      */
     protected ModClassLoader(String[] jars, String facts, ClassLoader parent, String cacheContext) throws IOException {
         super(urls(jars), parent);
+        // H9 (docs/hotspot/scale.md): the constructor's own time, rewrite-cache jar scans and the
+        // facts parse, is the LOADER phase.
+        Scale.begin();
+        // The body keeps its indentation so this hook stays a small diff for H5a/H6/H7.
+        try {
         inputs.childFirst(this::childFirst);
         // H7 adversarial round 2: a library name this loader defines from a mod jar, or a shim
         // of the game's, is not the parent's library (docs/hotspot/sandbox.md, "Game libraries").
@@ -159,6 +164,9 @@ public class ModClassLoader extends URLClassLoader {
         }
         fullFields = null;
         shims = parsed == null ? new HashMap<>() : parsed;
+        } finally {
+            Scale.end(Scale.LOADER);
+        }
     }
 
     static URL[] urls(String[] jars) throws IOException {
@@ -189,13 +197,20 @@ public class ModClassLoader extends URLClassLoader {
      */
     @Override
     protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        // H9: a parent's class, a local one found through the parent-first order, or none.
+        int phase = Scale.MISSING;
+        Scale.begin();
         try {
-            return super.loadClass(name, resolve);
+            Class<?> type = super.loadClass(name, resolve);
+            phase = type.getClassLoader() == this ? Scale.LOOKUP : Scale.PARENT;
+            return type;
         } catch (ClassNotFoundException e) {
             synchronized (missing) {
                 if (missing.size() < 65_536) missing.add(name);
             }
             throw e;
+        } finally {
+            Scale.end(phase);
         }
     }
 
@@ -208,14 +223,24 @@ public class ModClassLoader extends URLClassLoader {
 
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
+        // H9: findClass's own time is READ; the weave, the rewrite and the define are timed apart.
+        Scale.begin();
+        try {
+            return find(name);
+        } finally {
+            Scale.end(Scale.READ);
+        }
+    }
+
+    private Class<?> find(String name) throws ClassNotFoundException {
         String path = name.replace('.', '/') + ".class";
         URL url = findResource(path);
         if (url == null) {
             // H7 (docs/hotspot/mixin.md): a class Mixin generates has no resource.
             byte[] generated = generateClass(name);
             if (generated == null) throw new ClassNotFoundException(name);
-            generated = transform(generated);
-            return defineClass(name, generated, 0, generated.length);
+            generated = timedTransform(generated);
+            return timedDefine(name, generated);
         }
         byte[] bytes;
         try (InputStream in = ClassInputs.open(url)) {
@@ -228,16 +253,47 @@ public class ModClassLoader extends URLClassLoader {
         // is keyed by the woven bytes too: they reflect every config, mixin, plugin answer
         // and the Mixin build, none of which the jar's own fingerprint covers.
         String key = RewriteCache.key(url, null);
-        byte[] woven = weave(name, bytes);
+        byte[] woven;
+        Scale.begin();
+        try {
+            woven = weave(name, bytes);
+        } finally {
+            Scale.end(Scale.WEAVE);
+        }
         if (woven != bytes) {
             key += "\nmixin " + ClassInputs.digest(woven);
             // H7: H6's hierarchy queries read the woven class, mixin-added supertypes included.
             inputs.woven(name.replace('.', '/'), woven);
             sandbox.woven(name.replace('.', '/'));
         }
-        bytes = transform(woven, key);
+        Scale.begin();
+        try {
+            bytes = transform(woven, key);
+        } finally {
+            Scale.end(Scale.REWRITE);
+        }
         transformNanos += System.nanoTime() - t0;
-        return defineClass(name, bytes, 0, bytes.length);
+        return timedDefine(name, bytes);
+    }
+
+    /** H9: {@link #transform(byte[])} as the REWRITE phase. */
+    private byte[] timedTransform(byte[] bytes) {
+        Scale.begin();
+        try {
+            return transform(bytes);
+        } finally {
+            Scale.end(Scale.REWRITE);
+        }
+    }
+
+    /** H9: {@code defineClass} as the DEFINE phase; superclasses it loads are charged to their own phases. */
+    private Class<?> timedDefine(String name, byte[] bytes) {
+        Scale.begin();
+        try {
+            return defineClass(name, bytes, 0, bytes.length);
+        } finally {
+            Scale.end(Scale.DEFINE);
+        }
     }
 
     /**
