@@ -602,6 +602,36 @@ mod tests {
         (scratch, classes, facts, jar)
     }
 
+    /// A class that both the parent class path and a mod jar hold is loaded from the parent, so
+    /// the rewrite cache must follow the parent's copy and invalidate when that copy changes.
+    /// `RewriteCache` fingerprints a parent jar once per JVM, so each phase runs in its own
+    /// process with the right copy already on the class path.
+    fn parent_cache_probe(scratch: &Path, classes: &Path) {
+        let root = scratch.join("parent-probe");
+        let setting = format!("-Ddecaf.rewrite.cache={}", root.join("cache").display());
+        let with_parent = std::env::join_paths([classes, &root.join("parent.jar")]).unwrap();
+        let scratch = scratch.to_str().unwrap();
+        for (phase, class_path) in [
+            ("prepare", classes.as_os_str()),
+            ("run", with_parent.as_os_str()),
+            ("change", classes.as_os_str()),
+            ("verify", with_parent.as_os_str()),
+        ] {
+            tool(
+                "java",
+                &[
+                    &setting,
+                    "-cp",
+                    class_path.to_str().unwrap(),
+                    "decaf.rt.CacheProbe",
+                    "parent",
+                    scratch,
+                    phase,
+                ],
+            );
+        }
+    }
+
     fn seeded(jar: &NativeJar) -> StdHost {
         jar.try_seed_host(
             StdHost::new()
@@ -680,6 +710,7 @@ mod tests {
             .map_err(|_| crate::java_error(&mut env))
             .unwrap();
         }
+        parent_cache_probe(&scratch.0, &classes);
         let setting = env.new_string("decaf.rewrite.cache").unwrap();
         let off = env.new_string("off").unwrap();
         env.call_static_method(

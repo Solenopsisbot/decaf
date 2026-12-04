@@ -139,10 +139,16 @@ next build. A test recompiles `Policy` with one action changed and expects a mis
 **Dependencies.** Each entry records the class resources the decision read. Platform classes need
 no per-class hashing: the JDK build is part of the file name. Classes of a local jar use that jar's
 fingerprint, and classes of a trusted parent jar, such as shims, use that jar's CRC32 and size,
-computed once per JVM. Only a class from a directory classpath entry is hashed on its own.
-Dependencies whose fingerprint the file name already contains are not recorded: the JDK build, the
-jar set and the transformer decide the file name, so the whole file changes with them. An absent
-class and a parent jar are still checked per entry, because neither is part of the name.
+computed once per JVM. Which jar a name belongs to follows the loader's lookup order: where a parent
+jar and a mod jar both hold the class, the JVM loads the parent's copy for a parent-first name, and
+the mod's copy only where the loader is child-first (`FabricClassLoader`'s delegation policy). A
+dependency therefore names whichever copy the rewrite read, and the shim superclass walk records the
+same thing. The fast path that answers a local jar from memory is used only for a child-first name;
+a parent-first name asks the loader, so a class that exists on both sides cannot hide a changed
+parent copy. Only a class from a directory classpath entry is hashed on its own. Dependencies whose
+fingerprint the file name already contains are not recorded: the JDK build, the jar set and the
+transformer decide the file name, so the whole file changes with them. An absent class and a parent
+jar are still checked per entry, because neither is part of the name.
 
 **Integrity and size.** A file starts with its payload format, ends with a CRC32 of its payload and
 is published by an atomic rename. Its payload is checked before use. Missing, damaged and
@@ -212,6 +218,11 @@ The differential test replays 60 extra review probes: **39 match the interpreter
 HotSpot-better**, with none gated. HotSpot-better means the JDK or model returns an exact usable
 answer with no count where the interpreter counts or approximates. The former `julLogger` probe
 was the one gated case; it now returns a real logger.
+
+The rewrite-cache probes cover a class that a mod jar and the parent class path both supply: the
+cold rewrite follows the parent's copy, a warm loader hits, and replacing the parent copy makes the
+next run miss and produce the new rewrite. The probe runs one phase per JVM because a parent jar is
+fingerprinted once per JVM.
 
 The static sweep of 40 Fabric and 20 NeoForge jars now finds **8,240 gated symbolic JDK invoke sites**
 across 699 members (re-measured in the 2026-12-04 review, identical before and after the startup

@@ -7,6 +7,7 @@ import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
+import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -56,6 +57,10 @@ public final class CacheProbe {
 
     /** Run in fresh JVMs with the original and a recompiled Policy on the classpath. */
     public static void main(String[] args) throws Exception {
+        if (args[0].equals("parent")) {
+            parent(args[1], args[2]);
+            return;
+        }
         Path root = Path.of(args[0]);
         Path mod = root.resolve("clock.jar");
         Path facts = root.resolve("clock-facts");
@@ -148,6 +153,83 @@ public final class CacheProbe {
             if (old == null) System.clearProperty("decaf.rewrite.cache");
             else System.setProperty("decaf.rewrite.cache", old);
         }
+    }
+
+    /**
+     * A class the mod jar and the parent class path both hold. The loader is parent-first, so
+     * the JVM loads the parent's copy: the rewrite must follow the parent's shape, and a change
+     * to the parent copy must invalidate the entry even though the mod jar did not change.
+     *
+     * Run in fresh JVMs, one phase each: the parent jar is on the class path when the JVM starts,
+     * and {@link RewriteCache#parentFingerprint} is computed once per JVM, so a change inside one
+     * JVM would not be observable (and cannot happen in production either).
+     */
+    public static void parent(String scratch, String phase) throws Exception {
+        Path root = Path.of(scratch, "parent-probe");
+        Path mod = root.resolve("mod.jar");
+        Path parent = root.resolve("parent.jar");
+        Path facts = root.resolve("facts");
+        Path cache = root.resolve("cache");
+        ClassDesc base = ClassDesc.of("cacheprobe.Base");
+        var classFile = ClassFile.of();
+        byte[] caller = classFile.build(ClassDesc.of("cacheprobe.Caller"), cb -> cb
+                .withMethodBody("call", MethodTypeDesc.of(CD_boolean, base), ClassFile.ACC_STATIC,
+                        code -> code.aload(0).invokevirtual(base, "exists",
+                                MethodTypeDesc.of(CD_boolean)).ireturn()));
+        switch (phase) {
+            case "prepare" -> {
+                Files.createDirectories(root);
+                Files.writeString(facts, "");
+                // The mod copy declares exists; the parent copy inherits File.exists.
+                makeJar(mod, "cacheprobe/Base.class", classFile.build(base, cb -> cb
+                        .withMethodBody("exists", MethodTypeDesc.of(CD_boolean), ClassFile.ACC_PUBLIC,
+                                code -> code.iconst_1().ireturn())));
+                makeJar(parent, "cacheprobe/Base.class",
+                        classFile.build(base, cb -> cb.withSuperclass(ClassDesc.of("java.io.File"))));
+            }
+            case "run" -> {
+                parentVisible();
+                String old = System.setProperty("decaf.rewrite.cache", cache.toString());
+                try {
+                    byte[] initial = transform(mod, facts, caller, 0);
+                    if (Arrays.equals(initial, caller)) throw new AssertionError("parent supertype must decide");
+                    if (!Arrays.equals(initial, transform(mod, facts, caller, 1))) {
+                        throw new AssertionError("unchanged parent copy must cache");
+                    }
+                } finally {
+                    restore(old);
+                }
+            }
+            case "change" -> makeJar(parent, "cacheprobe/Base.class", classFile.build(base, cb -> cb
+                    .withMethodBody("exists", MethodTypeDesc.of(CD_boolean), ClassFile.ACC_PUBLIC,
+                            code -> code.iconst_1().ireturn())));
+            case "verify" -> {
+                parentVisible();
+                String old = System.setProperty("decaf.rewrite.cache", cache.toString());
+                try {
+                    // The parent copy now declares exists, so the call is not gated.
+                    if (!Arrays.equals(caller, transform(mod, facts, caller, 0))) {
+                        throw new AssertionError("changed parent copy must miss");
+                    }
+                } finally {
+                    restore(old);
+                }
+            }
+            default -> throw new IllegalArgumentException(phase);
+        }
+    }
+
+    /** The probe JVM must put the parent jar on the application class path, not just the mod jar. */
+    private static void parentVisible() {
+        URL visible = CacheProbe.class.getClassLoader().getResource("cacheprobe/Base.class");
+        if (visible == null || !visible.toExternalForm().contains("parent.jar")) {
+            throw new AssertionError("parent copy not on the class path: " + visible);
+        }
+    }
+
+    private static void restore(String old) {
+        if (old == null) System.clearProperty("decaf.rewrite.cache");
+        else System.setProperty("decaf.rewrite.cache", old);
     }
 
     private static byte[] transform(Path mod, Path facts, byte[] caller, int hits) throws Exception {

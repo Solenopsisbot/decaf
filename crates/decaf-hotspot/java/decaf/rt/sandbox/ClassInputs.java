@@ -8,6 +8,7 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.zip.CRC32;
 import java.util.zip.CRC32C;
 
@@ -20,6 +21,12 @@ public final class ClassInputs {
     private RewriteCache cache;
     /** Dependency values the cache file name already covers; see {@link RewriteCache}. */
     private Set<String> implied = Set.of();
+    /**
+     * Whether the loader searches its own jars before its parent for an internal name. A
+     * parent-first loader must ask the parent even when a local jar also holds the class,
+     * because the JVM loads the parent's copy. Defaults to parent-first.
+     */
+    private Predicate<String> childFirst = name -> false;
 
     public ClassInputs(Function<String, URL> resource) {
         this.resource = resource;
@@ -28,6 +35,9 @@ public final class ClassInputs {
     public boolean tracking() { return recording.get() != null; }
 
     void localJars(RewriteCache cache) { this.cache = cache; }
+
+    /** The loader's delegation order: true where it finds {@code internalName} in its own jars first. */
+    public void childFirst(Predicate<String> policy) { this.childFirst = policy; }
 
     void implied(Set<String> values) { this.implied = values; }
 
@@ -56,7 +66,15 @@ public final class ClassInputs {
         if (names != null) names.addAll(owners);
     }
 
-    public void dependLocal(String owner) { depend("@" + owner); }
+    /**
+     * A dependency on a class the loader resolved through its own jars. Only a child-first
+     * name is answered by the jar set in the file name; a parent-first copy must be
+     * fingerprinted, because the parent's bytes are what the rewrite read.
+     */
+    public void dependLocal(String owner) {
+        if (childFirst.test(owner)) depend("@" + owner);
+        else depend(owner);
+    }
 
     static String platformKey(String owner) { return "^" + owner; }
 
@@ -77,10 +95,13 @@ public final class ClassInputs {
         return hashes.computeIfAbsent(key, name -> {
             if (name.startsWith("^")) return PLATFORM;
             if (name.startsWith("@")) return "local";
-            // Answer from memory first: a class of a local jar, or of the JDK build named in the version.
-            // Each lookup would otherwise ask every loader and the jimage reader before JIT work.
-            String local = cache == null ? null : cache.localFingerprint(name);
-            if (local != null) return "mod:" + local;
+            // Answer from memory only when the loader would load this name from a local jar:
+            // a class the parent and a mod jar both hold is loaded from the parent's copy,
+            // so a parent-first name must be resolved through the loader's real lookup.
+            if (cache != null) {
+                String local = cache.localFingerprint(name);
+                if (local != null && childFirst.test(name)) return "mod:" + local;
+            }
             if (Policy.jdk(name)) return PLATFORM;
             URL url = resource.apply(name + ".class");
             if (url == null) return "-";

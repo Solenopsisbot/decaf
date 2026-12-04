@@ -93,6 +93,7 @@ public class ModClassLoader extends URLClassLoader {
 
     public ModClassLoader(String[] jars, String facts, ClassLoader parent) throws IOException {
         super(urls(jars), parent);
+        inputs.childFirst(this::childFirst);
         Boundary.initializeLogging();
         rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass());
         // Facts are scanned in place: a cold JVM must not load BufferedReader or the regex engine
@@ -153,6 +154,16 @@ public class ModClassLoader extends URLClassLoader {
         URL[] out = new URL[jars.length];
         for (int i = 0; i < jars.length; i++) out[i] = Path.of(jars[i]).toUri().toURL();
         return out;
+    }
+
+    /**
+     * Whether {@link #loadClass} and {@link #getResource} find {@code name} in this loader's
+     * own jars before asking the parent. This loader is parent-first, as {@code URLClassLoader}
+     * is; a loader that delegates to its own jars first overrides this. The rewrite cache
+     * fingerprints a dependency from whichever copy this order selects.
+     */
+    protected boolean childFirst(String name) {
+        return false;
     }
 
     /** Binary names this loader was asked for and no path supplies, in lookup order. */
