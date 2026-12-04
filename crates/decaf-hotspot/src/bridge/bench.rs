@@ -545,6 +545,26 @@ mod tests {
 
     #[test]
     fn typed_calls_and_vm_shutdown_on_attached_threads() {
+        // A process holds one HotSpot VM, and since H10 this test shares its binary with
+        // `vm.rs`'s lifecycle tests. It runs in a child process of its own, as H6's does.
+        if std::env::var_os("DECAF_BRIDGE_TEST_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "bridge::bench::tests::typed_calls_and_vm_shutdown_on_attached_threads",
+                    "--nocapture",
+                ])
+                .env("DECAF_BRIDGE_TEST_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let out = crate_dir.join(format!("../../scratch/bridge-test-{}", std::process::id()));
         std::fs::create_dir_all(&out).unwrap();

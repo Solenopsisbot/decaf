@@ -13,21 +13,24 @@
 //! * the host comes back in [`FabricStart`], with every bridge refusal and every constructor the
 //!   bridge counted on its own side moved into the host's counted calls, so the embedder's
 //!   verdict (which reads `StdHost::unknown_host_call_count`) sees them;
-//! * the [`Session`] keeps the bridge installation and the mod class path's private archive
-//!   copies alive until the embedder drops it, on the same attached thread, before destroying the
-//!   VM.
+//! * the bridge session opens and closes inside [`start_prepared`], through `bridge::scope` as
+//!   `loader::run` does; the [`Session`] keeps only the mod class path's private archive copies,
+//!   until the embedder drops it.
 //!
-//! **Coordination with H2.** `hotspot-bridge` replaces `bridge::install` with `bridge::scope`,
-//! moves native registration into the bridge and makes `State::host` a method. Every bridge use
-//! of this module is in two functions, `open_session` and `take_host`, so that port touches
-//! nothing else here. **H7.** Mixin's launch handshake is inside `Plan::open`, and a failed open
+//! **The bridge session ends with the start.** The host leaves the bridge's model session
+//! (`bridge::close_with_host`) once the entrypoints have run, and the session then closes: the
+//! JNI global references it held for model-kept Java objects (listeners, lambdas, deferred
+//! work) are released on the calling thread, and any native a mod's own thread calls after that
+//! refuses. Every bridge use of this module is in two functions: `in_session` opens the session
+//! around the launch's body and closes it, and `take_host` moves the bridge's own counts into the
+//! host on the way out. **H7.** Mixin's launch handshake is inside `Plan::open`, and a failed open
 //! or selection arrives in `bootstrap_failures`, which [`start_prepared`] already honours.
 //!
-//! **What the embedder may not do yet.** The bridge state keeps the Java objects a model holds
-//! (listeners, lambdas, deferred work), but the host they belong to moves out to the embedder.
-//! Firing a recorded listener later therefore needs the host to go back into a session on the
-//! owner thread; until that exists (H10's next step) an embedder must not run anything the start
-//! recorded on Decaf's interpreter, because the Java side of those objects lives in this VM.
+//! **What the embedder may not do yet.** The host records listeners and deferred work whose Java
+//! side lives in this VM, and the session that could reach them has closed. Firing a recorded
+//! listener later needs the host to go back into a session on the owner thread; until that
+//! exists (H10's next step) an embedder must not run anything the start recorded on Decaf's
+//! interpreter.
 
 use crate::{bridge, facts, loader::fabric};
 use horizon_native_java::{NativeJar, StdHost};
@@ -69,12 +72,11 @@ pub struct FabricStart {
     pub nested_entrypoints: bool,
 }
 
-/// The bridge installation and the class path's private archive copies of one launch.
+/// The class path's private archive copies of one launch. The bridge session itself has closed
+/// by the time [`start_prepared`] returns.
 ///
-/// Drop it on the thread that called [`start_fabric`], while that thread is still attached, and
-/// before `Vm::destroy`: the installation releases JNI global references when dropped.
+/// Drop it before `Vm::destroy`: the mod class loader reads its jars from these copies.
 pub struct Session {
-    _installation: bridge::Installation,
     _plan: fabric::Plan,
 }
 
@@ -131,7 +133,7 @@ pub fn start_fabric(
 /// failed): nothing of the result is usable. Entrypoint failures are not errors; they are in
 /// [`FabricStart::failures`].
 ///
-/// Call it once per VM: it registers the bridge and sandbox natives.
+/// It registers H6's sandbox natives; the bridge registers its own each time its session opens.
 pub fn start_prepared(
     env: &mut JNIEnv<'_>,
     prepared: Prepared,
@@ -145,40 +147,41 @@ pub fn start_prepared(
         facts: read,
     } = prepared;
     let entries = std::mem::take(&mut plan.entries);
-    let installation = open_session(env, host, read)?;
-    let jfacts = env.new_string(facts).map_err(|e| e.to_string())?;
-    plan.open(env, &jfacts)?;
+    let ((ran, failures), host, host_calls, bridge_counted) = in_session(env, host, read, |env| {
+        let jfacts = env.new_string(facts).map_err(|e| e.to_string())?;
+        plan.open(env, &jfacts)?;
 
-    let mut ran = 0;
-    let mut failures = std::mem::take(&mut plan.bootstrap_failures);
-    let booted = failures.is_empty();
-    for (index, (kind, entry)) in entries.iter().enumerate().filter(|_| booted) {
-        if let Some(reason) = plan.entry_failures.get(&index) {
-            failures.push(format!("{kind} {}: {reason}", entry.class));
-            continue;
-        }
-        if let Some(adapter) = &entry.adapter {
-            failures.push(format!("{}: adapter {adapter} not supported", entry.class));
-            continue;
-        }
-        let class = env.new_string(&entry.class).map_err(|e| e.to_string())?;
-        let outcome = fabric::invoke(env, &class, entry, kind, plan.slots[index]);
-        match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
-            Ok(thrown) if thrown.is_null() => ran += 1,
-            Ok(thrown) => {
-                let text: String = env
-                    .get_string((&thrown).into())
-                    .map(Into::into)
-                    .unwrap_or_default();
-                failures.push(format!("{kind} {}: {text}", entry.class));
+        let mut ran = 0;
+        let mut failures = std::mem::take(&mut plan.bootstrap_failures);
+        let booted = failures.is_empty();
+        for (index, (kind, entry)) in entries.iter().enumerate().filter(|_| booted) {
+            if let Some(reason) = plan.entry_failures.get(&index) {
+                failures.push(format!("{kind} {}: {reason}", entry.class));
+                continue;
             }
-            Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
+            if let Some(adapter) = &entry.adapter {
+                failures.push(format!("{}: adapter {adapter} not supported", entry.class));
+                continue;
+            }
+            let class = env.new_string(&entry.class).map_err(|e| e.to_string())?;
+            let outcome = fabric::invoke(env, &class, entry, kind, plan.slots[index]);
+            match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
+                Ok(thrown) if thrown.is_null() => ran += 1,
+                Ok(thrown) => {
+                    let text: String = env
+                        .get_string((&thrown).into())
+                        .map(Into::into)
+                        .unwrap_or_default();
+                    failures.push(format!("{kind} {}: {text}", entry.class));
+                }
+                Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
+            }
         }
-    }
-    fabric::record_refused_loads(env, &plan)?;
-    fabric::record_missing_loads(env)?;
+        fabric::record_refused_loads(env, &plan)?;
+        fabric::record_missing_loads(env)?;
+        Ok((ran, failures))
+    })?;
 
-    let (host, host_calls, bridge_counted) = take_host();
     let start = FabricStart {
         jar,
         host,
@@ -192,55 +195,63 @@ pub fn start_prepared(
         bridge_counted,
         nested_entrypoints: plan.nested_entrypoints,
     };
-    Ok((
-        start,
-        Session {
-            _installation: installation,
-            _plan: plan,
-        },
-    ))
+    Ok((start, Session { _plan: plan }))
 }
 
-/// Register the natives and install the bridge session over `host`. One of the two bridge uses
-/// of this module (H2 ports it to `bridge::scope`).
-fn open_session(
-    env: &mut JNIEnv<'_>,
+/// Run `body` in one bridge session over `host`, then close the session and take the host back
+/// out of it: `(body's answer, host, host calls, calls moved)`. One of the two bridge uses of
+/// this module.
+///
+/// H6's sandbox natives are registered first; the bridge registers its own as the session
+/// opens (`bridge::scope`). The session closes before this returns, whether `body` succeeded or
+/// not, so nothing a mod's thread calls later reaches the host.
+fn in_session<'l, T>(
+    env: &mut JNIEnv<'l>,
     host: StdHost,
     facts: facts::Facts,
-) -> Result<bridge::Installation, String> {
-    crate::register(env)?;
-    Ok(bridge::install(bridge::State::new(host, facts)))
+    body: impl FnOnce(&mut JNIEnv<'l>) -> Result<T, String>,
+) -> Result<(T, StdHost, u64, usize), String> {
+    crate::sandbox::register(env)?;
+    bridge::scope(env, |env| {
+        let _installation = bridge::install(bridge::State::try_new(host, facts)?);
+        let answer = body(env)?;
+        let ((host_calls, moved), host) = bridge::close_with_host(take_host)?;
+        Ok((answer, host, host_calls, moved))
+    })
 }
 
-/// Take the host out of the bridge session, with everything the bridge counted on its own side
-/// moved into it: `(host, host calls, calls moved)`. The other bridge use of this module.
-fn take_host() -> (StdHost, u64, usize) {
-    bridge::with(|state| {
-        // The CLI's verdict adds the bridge's refusals and its constructor counts to the
-        // host's count. The embedder reads the host alone, so they move into it here, each
-        // under its own key: `bridge: hotspot: <what the bridge counted>`.
-        let host_keys: std::collections::BTreeMap<_, _> =
-            state.host.unknown_host_calls().into_iter().collect();
-        let mut extra: Vec<String> = Vec::new();
-        for (key, count) in state.unknown_calls() {
-            let in_host = host_keys.get(&key).copied().unwrap_or(0);
-            extra.extend(std::iter::repeat_n(key, count.saturating_sub(in_host)));
-        }
-        extra.extend(state.refusals.iter().cloned());
-        let outside = bridge::outside_context_refusals();
-        extra.extend(std::iter::repeat_n(
-            "native call outside the bridge context".to_owned(),
-            outside,
-        ));
-        for what in &extra {
-            state
-                .host
-                .note_unknown_game_hook(&format!("hotspot: {what}"));
-        }
-        (
-            std::mem::take(&mut state.host),
-            state.host_calls,
-            extra.len(),
-        )
-    })
+/// Move everything the bridge counted on its own side into the session's host, before it leaves
+/// the session: `(host calls, calls moved)`. The other bridge use of this module.
+fn take_host(state: &mut bridge::State) -> (u64, usize) {
+    // The CLI's verdict adds the bridge's refusals, its constructor counts and the natives it
+    // refused outside a call or re-entrantly to the host's count. The embedder reads the host
+    // alone, so they move into it here, each under its own key: `bridge: hotspot: <what the
+    // bridge counted>`.
+    let host_keys: std::collections::BTreeMap<_, _> = state
+        .backend
+        .host()
+        .unknown_host_calls()
+        .into_iter()
+        .collect();
+    let mut extra: Vec<String> = Vec::new();
+    for (key, count) in state.unknown_calls() {
+        let in_host = host_keys.get(&key).copied().unwrap_or(0);
+        extra.extend(std::iter::repeat_n(key, count.saturating_sub(in_host)));
+    }
+    extra.extend(state.refusals.iter().cloned());
+    extra.extend(std::iter::repeat_n(
+        "native call outside the bridge context".to_owned(),
+        bridge::outside_context_refusals(),
+    ));
+    extra.extend(std::iter::repeat_n(
+        "re-entrant bridge call".to_owned(),
+        bridge::reentrant_refusals(),
+    ));
+    for what in &extra {
+        state
+            .backend
+            .host()
+            .note_unknown_game_hook(&format!("hotspot: {what}"));
+    }
+    (state.backend.host_calls, extra.len())
 }
