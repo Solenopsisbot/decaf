@@ -99,6 +99,12 @@ final class FabricClassLoader extends ModClassLoader {
         return super.getResource(name);
     }
 
+    // The rewrite cache fingerprints the copy this loader would define, not just a local one.
+    @Override
+    protected boolean childFirst(String name) {
+        return !parentFirst(name.replace('/', '.'));
+    }
+
     @Override
     protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
         Integer index = refused.get(name);
