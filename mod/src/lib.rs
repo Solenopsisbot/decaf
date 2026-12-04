@@ -343,8 +343,16 @@ mod attachments;
 mod block_use;
 mod client;
 mod content;
+mod engine;
+#[cfg(decaf_hotspot)]
+mod engine_hotspot;
 pub mod game_dispatch;
 mod game_hooks;
+/// Decaf-on-HotSpot (`crates/decaf-hotspot`), compiled into this crate against [`runtime`] by
+/// `tools/vendor_hotspot.py` for a HotSpot development build (`--cfg decaf_hotspot`,
+/// docs/hotspot/mod-integration.md). Generated and not committed; the default build never reads it.
+#[cfg(decaf_hotspot)]
+mod hotspot;
 mod item_parts;
 mod level_random;
 mod live_menu;
@@ -918,6 +926,11 @@ impl Hooks for HorizonJava {
         // The server, its levels, players, mobs and connections are gone: the next world's
         // are new objects, whose Mixin state starts from their constructors.
         game_hooks::forget_world(&mut self.lock());
+        // A dedicated server's process ends with its server: stop the JVM, bounded.
+        #[cfg(decaf_hotspot)]
+        if event.dedicated {
+            engine_hotspot::shutdown();
+        }
     }
 
     /// One jar changed its commands (`Commands::refresh_commands`): the Java registrations cannot
@@ -1968,6 +1981,9 @@ impl Hooks for HorizonJava {
     /// report before dropping the resident per-jar hosts.
     fn client_stopping(&self, host: &mut dyn ClientHost, _event: &mut ClientStoppingEvent) {
         self.on_client_stopping(host);
+        // The client's process ends here, after its integrated server stopped.
+        #[cfg(decaf_hotspot)]
+        engine_hotspot::shutdown();
     }
 }
 

@@ -13,6 +13,15 @@
 //! JVM options come from `DECAF_JVM_OPTS` (space separated). Pass --report-file PATH for a dedicated JSON
 //! report. By default the CLI prints the report to stdout alongside Java output.
 
+// H10: this file is the library root (`Cargo.toml` `[lib]`), and `src/bin/launcher.rs` only calls
+// [`main`]. `decaf_hotspot::` paths below and in the modules keep working through the alias.
+extern crate self as decaf_hotspot;
+mod archive;
+pub mod embed;
+mod file_digest;
+pub mod native;
+pub mod vm;
+
 mod bridge;
 mod facts;
 mod loader;
@@ -210,7 +219,9 @@ fn extract_nested(jar: &Path, out: &Path, found: &mut Vec<String>) -> Result<(),
     Ok(())
 }
 
-fn main() -> std::process::ExitCode {
+/// The `decaf-hotspot` command (`src/bin/launcher.rs`).
+#[doc(hidden)]
+pub fn main() -> std::process::ExitCode {
     // JNI, HotSpot and debug interpreter callbacks share this native stack.
     let status = std::thread::Builder::new()
         .name("decaf-jvm".to_owned())
