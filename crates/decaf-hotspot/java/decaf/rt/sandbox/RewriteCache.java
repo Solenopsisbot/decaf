@@ -397,7 +397,7 @@ public final class RewriteCache {
         return value;
     }
 
-    /** The cache file name: SHA-256, because two different inputs must never share executable bytes. */
+    /** The cache file name: SHA-256 of a version string built from change-detecting (CRC) fingerprints. */
     private static String hash(String text) {
         return Sha256.hex(text);
     }
@@ -462,6 +462,9 @@ public final class RewriteCache {
                 int count = intAt(bytes, at);
                 at += 4;
                 if (count < 0 || count > MAX_CLASSES) return;
+                // Decode into a local map: a file that fails any later check (including the
+                // final length check) must contribute nothing, not the entries read so far.
+                var decoded = new HashMap<String, byte[]>();
                 for (int i = 0; i < count; i++) {
                     int keyLength = shortAt(bytes, at);
                     at += 2;
@@ -471,10 +474,11 @@ public final class RewriteCache {
                     int sizeOfClass = intAt(bytes, at);
                     at += 4;
                     if (sizeOfClass < 0 || sizeOfClass > MAX_CLASS_BYTES || at + sizeOfClass > length) return;
-                    entries.put(key, sizeOfClass == 0 ? UNCHANGED : Arrays.copyOfRange(bytes, at, at + sizeOfClass));
+                    decoded.put(key, sizeOfClass == 0 ? UNCHANGED : Arrays.copyOfRange(bytes, at, at + sizeOfClass));
                     at += sizeOfClass;
                 }
                 if (at != length) return;
+                entries.putAll(decoded);
                 dependencies.putAll(validated);
                 touch(file);
             } catch (IOException | UncheckedIOException ignored) {

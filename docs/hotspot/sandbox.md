@@ -152,8 +152,9 @@ when the directory exceeds 512 MiB the least recently used files are evicted.
 The default path is `~/.cache/decaf/hotspot/rewrites`. Set `-Ddecaf.rewrite.cache=/path` to choose
 a trusted local directory or `-Ddecaf.rewrite.cache=off` to disable it. The cache stores executable
 bytecode and must be writable only by the trusted launcher user. The fingerprints of mod and parent
-jars are change detectors, not security controls. The file name keeps SHA-256, because two
-different jars must never share a cache file; it is computed by `Sha256`, a small implementation in
+jars are change detectors, not security controls. The file name is a SHA-256 of a version string
+built from those CRC fingerprints, so it too is change detection, not collision resistance against
+crafted jars. It is computed by `Sha256`, a small implementation in
 this package, because `MessageDigest` costs 15–33 ms in a fresh JVM (the JCA provider framework
 loads the security properties and the provider classes) and the name is needed before the first mod
 class is rewritten. Everything that only needs change detection uses `CRC32`/`CRC32C`, which have a
@@ -212,8 +213,9 @@ HotSpot-better**, with none gated. HotSpot-better means the JDK or model returns
 answer with no count where the interpreter counts or approximates. The former `julLogger` probe
 was the one gated case; it now returns a real logger.
 
-The static sweep of 40 Fabric and 20 NeoForge jars found **11,541 gated symbolic JDK invoke sites**
-at the previous revision. The review reported 16,279 at the member-list revision and 6,866 before
+The static sweep of 40 Fabric and 20 NeoForge jars now finds **8,240 gated symbolic JDK invoke sites**
+across 699 members (re-measured in the 2026-12-04 review, identical before and after the startup
+work). It found 11,541 at an earlier revision. The review reported 16,279 at the member-list revision and 6,866 before
 count-by-default. That count includes 3,971 modeled calls, 3,745 counted calls, 3,092 refused
 sites, 668 guarded calls and 65 initialization replacements. It is a static count. It excludes
 nested jars, inherited calls named on mod classes, dynamic targets and execution frequency. The

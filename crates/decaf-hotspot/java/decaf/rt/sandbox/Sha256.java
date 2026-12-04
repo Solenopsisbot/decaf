@@ -5,8 +5,9 @@ import java.nio.charset.StandardCharsets;
 /**
  * SHA-256 for the rewrite cache's file names.
  *
- * <p>The cache file name must be collision resistant: two different jars or two different transformer
- * builds must never share one file, because the payload is executable bytecode. {@code MessageDigest}
+ * <p>The cache file name hashes the cache's version string. That string is built from CRC32/CRC32C
+ * fingerprints, so the name detects accidental changes but is not collision resistant against
+ * crafted inputs: the cache directory must be writable only by the trusted launcher user. {@code MessageDigest}
  * costs 15-33 ms in a fresh JVM (the JCA provider framework loads the security properties and the
  * provider classes), and the file name is needed before the first mod class is rewritten. This
  * implementation hashes the same bytes to the same digest without touching {@code java.security}, so
