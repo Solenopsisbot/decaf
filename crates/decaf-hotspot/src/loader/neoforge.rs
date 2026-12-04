@@ -33,6 +33,22 @@ pub fn run(
     let jar = Arc::new(NativeJar::from_path(&path).map_err(|e| format!("load: {e}"))?);
     let entrypoints = jar.discover_entrypoints_on("neoforge", side);
     if entrypoints.is_empty() {
+        if args.facts_json {
+            // The same census a Fabric load publishes when it refuses before the VM:
+            // a discovered stage with nothing to run (`normalize` names the stop).
+            return Ok(serde_json::json!({
+                "schema_version": 2, "verdict": "refused", "reason": "no entrypoint",
+                "phases": [], "registrations": [], "counted_calls": {},
+                "events": {"events": {}, "unsupported": {}},
+                "missing_phases": [
+                    "bootstrap_mixins", "entrypoints", "inject_event_subscribers",
+                    "lifecycle.Construct", "lifecycle.CommonSetup", "lifecycle.SidedSetup",
+                    "lifecycle.EnqueueImc", "lifecycle.ProcessImc", "lifecycle.LoadComplete",
+                    "lifecycle.NetworkSetup", "content_defaults",
+                ],
+                "timings_ms": {"wall": crate::ms(started)}, "peak_rss_kib": crate::rss().1,
+            }));
+        }
         return Ok(serde_json::json!({
             "status": "error", "stage": "discover", "kind": args.kind, "error": "no entrypoint",
         }));
@@ -77,7 +93,7 @@ pub fn run(
     .map_err(|_| java_error(&mut env))?;
 
     bridge::with(|s| s.set_neoforge_jar(jar.clone()));
-    let (ran, failures) = load(&mut env, &jar, &entrypoints, server)?;
+    let (ran, phases, failures) = load(&mut env, &jar, &entrypoints, server)?;
     let entry_ms = crate::ms(t);
     let rss_after_entry = crate::rss();
     let transformed = env
@@ -89,6 +105,16 @@ pub fn run(
     // A class the JVM could not load counts once per failed lookup, also when mod code
     // caught the error. Same record and same `<load>` key as the Fabric launcher.
     crate::loader::fabric::record_missing_loads(&mut env)?;
+
+    if args.facts_json {
+        // The census: the phases this loader ran, named as the interpreter names them.
+        let report = bridge::with(|s| {
+            crate::parity::neoforge_facts_json(s, &jar, server, ran, &failures, phases, started)
+        });
+        drop(installation);
+        attachment.detach().map_err(|e| e.to_string())?;
+        return Ok(report);
+    }
 
     let report = bridge::with(|s| {
         let outside = bridge::outside_context_refusals();
@@ -133,12 +159,13 @@ pub fn run(
 }
 
 /// Constructs each entry class, then runs the lifecycle stages for the containers that succeeded.
+/// Each phase is recorded as it ends, as the interpreter's census records it.
 fn load(
     env: &mut JNIEnv,
     jar: &NativeJar,
     entrypoints: &[horizon_native_java::Entrypoint],
     server: bool,
-) -> Result<(usize, Vec<String>), String> {
+) -> Result<(usize, Vec<serde_json::Value>, Vec<String>), String> {
     let mut ran = 0;
     let mut failures = Vec::new();
     let mut failed_classes = Vec::new();
@@ -151,10 +178,25 @@ fn load(
             }
         }
     }
+    let mut phases = vec![phase(jar, server, "entrypoints", failures)];
     if ran > 0 {
-        failures.extend(finish(env, jar, server, &failed_classes));
+        phases.extend(finish(env, jar, server, &failed_classes));
     }
-    Ok((ran, failures))
+    // The verdict and the reason name every failure, in the order the phases ran.
+    let failures = phases
+        .iter()
+        .filter_map(|phase| phase["failures"].as_array())
+        .flatten()
+        .filter_map(|failure| failure.as_str())
+        .map(str::to_owned)
+        .collect();
+    Ok((ran, phases, failures))
+}
+
+/// One phase as the census records it, once it has run: what failed in it, and
+/// the host's registrations and listeners as they stood at its end.
+fn phase(jar: &NativeJar, server: bool, stage: &str, failures: Vec<String>) -> serde_json::Value {
+    bridge::with(|s| crate::parity::phase_json(s, jar, server, stage, failures))
 }
 
 fn local_frame(
@@ -510,9 +552,15 @@ fn rethrow(env: &mut JNIEnv) -> Result<(String, bool), String> {
     Ok((java_error(env), guard))
 }
 
-pub fn finish(env: &mut JNIEnv, jar: &NativeJar, server: bool, failed: &[String]) -> Vec<String> {
-    let mut errors = Vec::new();
+pub fn finish(
+    env: &mut JNIEnv,
+    jar: &NativeJar,
+    server: bool,
+    failed: &[String],
+) -> Vec<serde_json::Value> {
     let ids = jar.neoforge_container_ids();
+    let mut phases = Vec::new();
+    let mut errors = Vec::new();
     for id in &ids {
         if failed
             .iter()
@@ -524,22 +572,24 @@ pub fn finish(env: &mut JNIEnv, jar: &NativeJar, server: bool, failed: &[String]
             errors.push(format!("{id}: @EventBusSubscriber injection: {e}"));
         }
     }
+    phases.push(phase(jar, server, "inject_event_subscribers", errors));
     for stage in LoadingStage::ALL {
+        let mut errors = Vec::new();
         // Listeners and work registered in an earlier frame are only retained, not reachable
         // from the JVM. A collection here proves they survive until their stage runs.
         let _ = env.call_static_method("java/lang/System", "gc", "()V", &[]);
         bridge::with(|s| stage.begin(&mut s.host));
-        let phases: &[Option<u8>] = if stage == LoadingStage::NetworkSetup {
+        let priorities: &[Option<u8>] = if stage == LoadingStage::NetworkSetup {
             &[Some(0), Some(1), Some(2), Some(3), Some(4)]
         } else {
             &[None]
         };
-        'phases: for &phase in phases {
+        'priorities: for &priority in priorities {
             for id in &ids {
-                if let Err(e) = post(env, jar, stage, id, server, phase) {
+                if let Err(e) = post(env, jar, stage, id, server, priority) {
                     errors.push(format!("{}: {id}: {e}", stage.name()));
-                    if phase.is_some() {
-                        break 'phases;
+                    if priority.is_some() {
+                        break 'priorities;
                     }
                 }
             }
@@ -549,8 +599,10 @@ pub fn finish(env: &mut JNIEnv, jar: &NativeJar, server: bool, failed: &[String]
             // mod/src/content.rs logs a supplier failure and keeps loading. Its holder remains unbound.
             register_attachments(env, &mut errors);
         }
+        // The census names each lifecycle stage this way.
+        phases.push(phase(jar, server, &format!("lifecycle.{stage:?}"), errors));
     }
-    errors
+    phases
 }
 
 /// The host owns the IMC queue. Its predicate and the Stream returned to a mod run on the JVM.

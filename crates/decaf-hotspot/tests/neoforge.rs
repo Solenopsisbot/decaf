@@ -216,6 +216,68 @@ fn neoforge_lifecycle_matches_the_interpreter() {
                 .is_some_and(|key| key.contains("ModConfigSpec$Builder#comment"))),
         "{fabric}"
     );
+
+    // The parity harness asks for `--facts-json`. A NeoForge run must answer in
+    // the interpreter's census schema: the phases it ran, by the interpreter's
+    // names, and the ones it does not run reported as missing.
+    let census = facts(hotspot, work, "example.jar");
+    assert_eq!(census["schema_version"], 2, "{census}");
+    // A jar with no NeoForge entrypoint refuses at discovery, in the same census.
+    let none = facts(hotspot, work, "fabric.jar");
+    assert_eq!(none["schema_version"], 2, "{none}");
+    assert_eq!(none["verdict"], "refused", "{none}");
+    assert_eq!(none["reason"], "no entrypoint", "{none}");
+    assert_eq!(none["phases"], serde_json::json!([]), "{none}");
+    assert_eq!(
+        none["missing_phases"].as_array().unwrap().len(),
+        11,
+        "{none}"
+    );
+    let stages: Vec<&str> = census["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["stage"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "entrypoints",
+            "inject_event_subscribers",
+            "lifecycle.Construct",
+            "lifecycle.CommonSetup",
+            "lifecycle.SidedSetup",
+            "lifecycle.EnqueueImc",
+            "lifecycle.ProcessImc",
+            "lifecycle.LoadComplete",
+            "lifecycle.NetworkSetup"
+        ],
+        "{census}"
+    );
+    // Every phase records what failed in it, plus the host's state at its end.
+    for phase in census["phases"].as_array().unwrap() {
+        assert!(phase["failures"].is_array(), "{census}");
+        assert!(phase["registrations"].is_array(), "{census}");
+        assert!(phase["events"].is_object(), "{census}");
+    }
+    // The two phases a NeoForge load never runs are the only ones missing.
+    assert_eq!(
+        census["missing_phases"],
+        serde_json::json!(["bootstrap_mixins", "content_defaults"]),
+        "{census}"
+    );
+    // The census and the legacy report agree on everything they both report.
+    assert_eq!(census["verdict"], hs["verdict"], "{census}\n{hs}");
+    assert_eq!(
+        census["registrations"], hs["registrations"],
+        "{census}\n{hs}"
+    );
+    assert_eq!(census["events"], hs["game_listeners"], "{census}\n{hs}");
+    assert_eq!(
+        census["phases"][0]["failures"],
+        serde_json::json!([]),
+        "{census}"
+    );
 }
 
 fn build() -> tempfile::TempDir {
@@ -246,6 +308,19 @@ fn hotspot_report(hotspot: &Path, work: &Path, extra: &[&str], jar: &str) -> Val
         .args(extra)
         .arg(jar);
     report(&mut command)
+}
+
+/// The census (`--facts-json`) the parity harness reads, not the legacy report.
+fn facts(hotspot: &Path, work: &Path, jar: &str) -> Value {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    report(
+        Command::new(hotspot)
+            .current_dir(work)
+            .args(["run", "--kind", "neoforge", "--facts-json", "--facts"])
+            .arg(root.join("tests/neoforge/facts.txt"))
+            .args(["--cp", "runtime:shims"])
+            .arg(jar),
+    )
 }
 
 fn interpreter_report(work: &Path, jar: &str) -> Value {
