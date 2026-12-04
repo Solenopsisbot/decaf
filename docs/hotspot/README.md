@@ -44,6 +44,7 @@ in your report.
 | H5b | NeoForge loading: mod constructor injection, mod and game event buses, registry events, configs | `src/loader/neoforge.rs`, `java/decaf/rt/neoforge/`, `docs/hotspot/neoforge.md` |
 | H6 | Sandbox and honesty: JDK I/O, network, processes, `System.exit`, threads and executors, reflection into shims, `Unsafe`, all COUNTED or denied | `src/sandbox.rs`, `java/decaf/rt/sandbox/`, `docs/hotspot/sandbox.md` |
 | H8 | Parity harness: every corpus jar run on the interpreter and on HotSpot, comparing registrations, verdicts and counted calls | `tools/hotspot_parity.py`, `src/bin/parity.rs`, `docs/hotspot/parity.md` |
+| H9 | Memory and startup at pack scale: the 10–200 mod harness, phase timers, measured cuts | `tools/hotspot_pack_bench.py`, `tools/scale/`, `src/scale.rs`, `java/decaf/rt/Scale.java`, `docs/hotspot/scale.md` |
 
 Later waves: H7 Mixin on HotSpot (mod and shim targets, plus vanilla targets through Decaf's mixin→hook routing), H9
 memory and startup at 200 mods, H10 wiring into `mod/` behind `--cfg decaf_hotspot` (Sunrise refuses Cargo features in a

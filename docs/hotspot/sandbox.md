@@ -135,9 +135,12 @@ fingerprint. A class is an entry in that file, keyed by its entry name. A jar wh
 `Class-Path` names other jars is cacheable too: the resolved entries are part of the jar set, each
 one is fingerprinted in the file name, and a class from a linked jar is cached in that jar's own
 file. Only an entry the cache cannot watch keeps the jar uncacheable, such as a directory
-classpath entry, a missing file or a non-`file:` URL, because those classes would then be decided
+classpath entry, an unreadable jar or a non-`file:` URL, because those classes would then be decided
 by bytes no fingerprint covers. `URLClassPath` ignores a `Class-Path` entry that names another
-scheme; this cache does the same.
+scheme; this cache does the same. It also skips an entry that names no file at all, so that entry
+supplies no classes: the cache records the missing path in its version (H9, `docs/hotspot/scale.md`),
+and every file name changes once that file exists. Before this, appleskin's `jankson-1.2.3.jar` and
+konkrete's `exp4j` and `asm` entries switched the cache off for every pack that held either mod.
 
 **Transformer version.** The cache version is derived from the compiled classes that shape the
 rewrite: `decaf.rt.sandbox.*`, `ModClassLoader`, `ShimFields` and `Lambdas`, with everything else

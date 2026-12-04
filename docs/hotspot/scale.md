@@ -1,0 +1,443 @@
+# H9: memory and startup at pack scale
+
+**At 200 mods, one Decaf-on-HotSpot launch now takes 20–22 s and ends at 1.10–1.14 GiB RSS,
+down from 28–30 s and 1.42–1.43 GiB.** The interpreter does the same 200 mods in 28 s and 751 MiB.
+Each extra mod costs 2.4–2.8 MiB and ~100 ms on HotSpot, against 3.66 MiB and 167 ms on the
+interpreter. But HotSpot starts from a much higher floor (548 MiB at 10 mods, against the
+interpreter's 53 MiB), so it still uses more memory than the interpreter at every pack size measured. Three of H10's four
+targets are missed:
+
+| H10 target at 200 mods | Measured (lowmem, standard-4, median of 3) | |
+|---|---|---|
+| Warm JVM start 30 ms | 18–24 ms without an archive, 37–49 ms with CDS or AOT | met without an archive |
+| Under 2 MiB per mod | 2.41–2.80 MiB/mod (50 → 200) | **missed** |
+| About 440 MiB total | 1,103–1,143 MiB RSS after entrypoints | **missed** |
+| Pack start under 10 s | 19.9–22.2 s | **missed** |
+
+Two cuts landed (below). Neither changes an answer: H8's parity board is identical before and after,
+70 of 70 jars. The two biggest costs left are not in the JVM at all:
+
+- **Resolve** is H5a's `fabric::prepare`. It parses every mod into the interpreter's `NativeJar`,
+  seeds an interpreter host with the whole pack, and runs Fabric's entrypoint checks on it. That takes
+  14 s of the 22 s at 200 mods, and part of it grows quadratically.
+- **The Rust side** carries all of the marginal memory: the interpreter host that resolve builds
+  grows ~3 MiB per mod. On top of that there is a fixed ~265 MiB for H2's bridge tables over H3's full
+  facts.
+
+The JVM itself adds only 0.12 MiB of metaspace and 0.2–0.3 MiB of live heap per mod.
+
+
+## How it is measured
+
+`tools/hotspot_pack_bench.py --agentbox --profile` does everything below in one standard-4 agentbox (4 vCPU, 12 GiB)
+and pulls `scratch/results/scale.json` and `scratch/results/scale-profile.tgz`.
+
+**The real launch path.** Every point is one `decaf-hotspot run --kind fabric --facts F --cp CP JAR...` process under
+`unshare -rn`, dedicated-server side: H5a's resolver (`fabric::prepare`, which seeds the interpreter host that H4's
+models run on), one JVM, H5a's single `FabricClassLoader` for the whole pack, H6's rewrite and policy, H7's Mixin
+(selection and weave), H2's bridge with H4's model session, then every `main` and `server` entrypoint. The shims and
+facts are H3's pinned full Fabric surface (`decaf-hotspot-shims/70d9b323f/fabric.tgz`, the inputs H8's parity board
+uses): 186 458 fact rows, 169 174 bridge routes.
+
+**The profile.** H1's `lowmem` (`DECAF_JVM_PROFILE=lowmem`: SerialGC, compact object headers, `-Xms16m -Xmx512m
+-Xss512k`, `ReservedCodeCacheSize=48m`, C1 only). Archives are H1's `DECAF_ARCHIVE_MODE=cds|aot`, trained by an
+unmeasured priming launch of the same pack; `none` runs without one.
+
+**Rewrite cache.** One fixed directory (`-Ddecaf.rewrite.cache=DIR`, since the archive key covers JVM flags): emptied
+before each `cold` run, which then fills it; the `warm` run right after reuses it.
+
+**What is recorded.**
+
+| Field | Source |
+|---|---|
+| Total, resolve, JVM create, loader open, entrypoints | `decaf-hotspot run`'s `timing` (`seed_ms` is resolve; `open_ms` is new: `FabricClassLoader` plus Mixin) |
+| Shim (parent) loads, own lookups and reads, weave, rewrite, define, Mixin open and select | `decaf.rt.Scale`, new: per-phase exclusive nanoseconds, nested phases subtracted, so the columns add up |
+| Mod code, link, init | entrypoint time outside every class-loading phase |
+| RSS after entrypoints, peak RSS | `/proc/self/status` in the report; peak is the child's `ru_maxrss` from `wait4` |
+| Heap after GC, metaspace, code cache, heap committed | `decaf.rt.Scale.report()` (the JVM's memory pool beans), after `System.gc()` (`DECAF_SCALE_GC=1`) |
+| malloc in use | glibc `mallinfo2`: Rust's allocations plus HotSpot's own C heap |
+
+`decaf-hotspot run` writes this as a new `scale` object in its ordinary report. The `--facts-json` census that H8's
+board reads is untouched.
+
+**The pack.** Each of the 40 Fabric corpus jars is launched alone first. Real Fabric stops a whole launch when one mod
+is refused before its entrypoints (a missing dependency, a client-only mod on a server, a failed Mixin selection), so
+only jars that boot alone can be in a pack that boots. The rest are added greedily in name order, in repeated passes so
+a dependency may come later, keeping a jar only if the pack still launches with it. 23 jars survive: BedrockSkins,
+CustomPlayerModels, Jade, NoChatRestrictions, PatPat, StringDupersReturn, appleskin, architectury, armor-stand-poses,
+baguettelib, clientsort, collective, e4mc, jei, konkrete, locator-heads, mcwifipnp, modernregsyncfix,
+naturally_trimmed, runes, shogi, swinginglanterns, takeitout. The other 17 are client-only, need a mod the corpus
+lacks (cloth-config, fzzy_config, mixinextras, fabric-resource-loader-v0, melody), declare no entrypoint, or fail
+bootstrap.
+
+**Replicas.** 100 and 200 mods repeat the base set, but every replica is a distinct mod.
+`crates/decaf-hotspot/tools/scale/Relocate.java` moves every class a jar defines under `decaf_r<k>/` with ASM's
+`ClassRemapper` (descriptors, signatures, frames, annotations, and string constants naming an own class, such as a
+`Class.forName` argument or a Mixin target). The script then gives the mod id and `provides` the suffix `_r<k>`, and
+renames and rewrites the Mixin configs, refmaps, entrypoints and service files to match. Signature files are dropped,
+and nested jars stay shared libraries, as in a real pack. A byte-identical copy would measure nothing: one class loader
+serves the whole pack and the first jar wins every class name, so a copy's classes would never be loaded, rewritten or
+woven. Identical config paths would also refuse the launch.
+
+**Interpreter comparison.** The same pack manifests run through `pack-memory-slope shared` (the harness behind
+`docs/pack-memory.md`: one shared host, first root seeded, the rest linked, then bootstrap and server entrypoints).
+Its RSS is sampled when the entrypoints are done.
+
+## Results
+
+Box: agentbox standard-4. Three repetitions of every point; cells are medians. Before means `50f640871`
+(`origin/hotspot` at `3ba8bcdbd` plus the harness, no cuts). After means `c740ce674` (the two cuts).
+Both ran at the same time in two sandboxes.
+
+**Noise.** The 1-minute load average stayed between 1.0 and 1.4 on 4 vCPUs. Other agents' sandboxes
+were running on the same service throughout. RSS is steady: min to max is under 0.5 MiB at every
+point. Wall time is not:
+
+| N | min–max total s (after, no archive, cold) |
+|---:|---|
+| 10 | 3.10–3.26 |
+| 50 | 6.21–7.14 |
+| 100 | 9.81–10.68 |
+| 200 | 21.53–23.02 |
+
+The ranges run from 5% to 15%, so a time difference under ~10% between two cells is not a result.
+
+### Before and after the cuts (no archive, cold cache)
+
+| N | Before total s | After total s | Before RSS after entry MiB | After RSS after entry MiB | Before peak MiB | After peak MiB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 8.31 | 3.24 | 875 | 548 | 885 | 561 |
+| 50 | 12.82 | 6.48 | 1,060 | 723 | 1,061 | 724 |
+| 100 | 17.11 | 10.45 | 1,195 | 901 | 1,195 | 901 |
+| 200 | 28.43 | 22.24 | 1,434 | 1,143 | 1,436 | 1,143 |
+
+Counts are identical in all 72 runs before and all 72 after: every mode, every repetition. These
+are the entrypoints run, the counted host calls, the failed entrypoints, the bridge refusals, the
+registrations, the classes the mods define, and the shim classes the JVM loads:
+
+| N | entrypoints | counted | failed | refusals | registrations | mod classes defined | shim and parent loads |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 12 | 13 | 5 | 3 | 1 | 187 | 269 |
+| 50 | 62 | 66 | 25 | 16 | 34 | 1,119 | 452 |
+| 100 | 124 | 126 | 49 | 29 | 67 | 2,026 | 452 |
+| 200 | 244 | 245 | 98 | 56 | 131 | 3,862 | 452 |
+
+Every launch reports `ran-partial`, because some entrypoints fail (98 of 244 at 200 mods).
+Mixin wove no class in any pack. The base set's applying mixins all target game classes, which Decaf
+leaves to H5a (`docs/hotspot/mixin.md`), so the weave phase is lookups only.
+
+### After the cuts, every mode
+
+Times are in ms. "Loader + Mixin select" is `open_ms`: `FabricClassLoader` construction, `RewriteCache`
+setup, and Mixin's boot and selection.
+
+| N | Archive / cache | Total ms | Resolve | JVM create | Loader + Mixin select | Entrypoints | RSS after entry MiB | Peak RSS MiB | Heap after GC MiB | Metaspace MiB | Code cache MiB |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | aot/cold | 3253 | 361 | 39 | 496 | 1513 | 552.2 | 557.3 | 19.7 | 21.6 | 5.3 |
+| 10 | aot/warm | 2909 | 352 | 40 | 455 | 1248 | 534.8 | 551.2 | 14.0 | 21.4 | 4.6 |
+| 10 | cds/cold | 3321 | 378 | 43 | 499 | 1511 | 552.0 | 557.1 | 19.7 | 21.6 | 5.3 |
+| 10 | cds/warm | 3035 | 375 | 40 | 494 | 1266 | 534.5 | 550.9 | 14.0 | 21.4 | 4.6 |
+| 10 | none/cold | 3238 | 364 | 18 | 457 | 1503 | 547.8 | 561.0 | 20.1 | 12.2 | 5.2 |
+| 10 | none/warm | 2968 | 371 | 20 | 451 | 1284 | 538.6 | 554.7 | 14.3 | 12.0 | 4.6 |
+| 50 | aot/cold | 6790 | 2149 | 39 | 617 | 3161 | 746.2 | 746.2 | 39.0 | 30.6 | 5.1 |
+| 50 | aot/warm | 5941 | 2221 | 37 | 586 | 2331 | 741.9 | 741.9 | 28.9 | 30.5 | 5.5 |
+| 50 | cds/cold | 6566 | 2099 | 38 | 611 | 3033 | 746.1 | 746.4 | 39.0 | 30.6 | 5.1 |
+| 50 | cds/warm | 6377 | 2189 | 41 | 668 | 2617 | 741.8 | 741.7 | 28.8 | 30.5 | 5.5 |
+| 50 | none/cold | 6482 | 2000 | 18 | 601 | 3166 | 723.2 | 723.6 | 39.2 | 20.6 | 5.1 |
+| 50 | none/warm | 5893 | 2041 | 18 | 572 | 2455 | 710.3 | 710.8 | 29.1 | 20.6 | 6.0 |
+| 100 | aot/cold | 11120 | 4996 | 39 | 807 | 4457 | 872.3 | 872.3 | 55.8 | 36.3 | 6.1 |
+| 100 | aot/warm | 9461 | 4780 | 41 | 801 | 3106 | 864.5 | 864.6 | 39.6 | 36.2 | 5.9 |
+| 100 | cds/cold | 10644 | 4884 | 40 | 788 | 4132 | 871.7 | 871.6 | 55.8 | 36.3 | 6.1 |
+| 100 | cds/warm | 9422 | 4885 | 42 | 753 | 3098 | 864.5 | 864.4 | 39.6 | 36.2 | 6.4 |
+| 100 | none/cold | 10449 | 4863 | 19 | 736 | 3897 | 901.1 | 901.4 | 56.0 | 26.4 | 6.1 |
+| 100 | none/warm | 9366 | 4696 | 22 | 757 | 3188 | 875.6 | 875.8 | 40.0 | 26.3 | 5.9 |
+| 200 | aot/cold | 21964 | 13956 | 49 | 1029 | 6370 | 1114.2 | 1114.3 | 89.5 | 47.9 | 7.2 |
+| 200 | aot/warm | 20467 | 14274 | 47 | 1027 | 4324 | 1103.7 | 1103.8 | 61.6 | 47.8 | 7.0 |
+| 200 | cds/cold | 22179 | 13815 | 45 | 1030 | 6460 | 1114.1 | 1114.3 | 89.5 | 47.9 | 6.7 |
+| 200 | cds/warm | 20649 | 14252 | 48 | 1092 | 4452 | 1103.5 | 1103.5 | 61.6 | 47.8 | 7.0 |
+| 200 | none/cold | 22239 | 14012 | 24 | 992 | 6461 | 1142.6 | 1142.6 | 89.7 | 38.0 | 6.6 |
+| 200 | none/warm | 19942 | 13851 | 24 | 992 | 4373 | 1118.4 | 1118.4 | 62.0 | 37.9 | 7.0 |
+
+Entrypoint time by phase, exclusive (ms). "Mod code, link, init" is entrypoint time outside every
+class-loading hook: mod bytecode, linking, verification, `<clinit>`, and host calls through H2 into
+H4's models.
+
+| N | Archive / cache | Shim + parent loads | Lookup + read | Weave | Rewrite | Define | Mixin select | Loader | Mod code, link, init |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | aot/cold | 43 | 21 | 5 | 297 | 16 | 236 | 160 | 1135 |
+| 10 | aot/warm | 38 | 18 | 5 | 78 | 14 | 210 | 158 | 1096 |
+| 10 | cds/cold | 44 | 22 | 5 | 304 | 43 | 243 | 165 | 1092 |
+| 10 | cds/warm | 40 | 19 | 5 | 83 | 14 | 236 | 157 | 1100 |
+| 10 | none/cold | 43 | 21 | 6 | 321 | 16 | 214 | 157 | 1095 |
+| 10 | none/warm | 38 | 20 | 5 | 81 | 13 | 217 | 156 | 1128 |
+| 50 | aot/cold | 71 | 92 | 21 | 811 | 97 | 325 | 185 | 2070 |
+| 50 | aot/warm | 58 | 89 | 16 | 263 | 76 | 301 | 184 | 1835 |
+| 50 | cds/cold | 65 | 92 | 19 | 756 | 93 | 329 | 178 | 2009 |
+| 50 | cds/warm | 69 | 96 | 18 | 293 | 88 | 352 | 195 | 2054 |
+| 50 | none/cold | 68 | 105 | 19 | 852 | 91 | 321 | 177 | 2033 |
+| 50 | none/warm | 62 | 95 | 17 | 278 | 77 | 309 | 171 | 1924 |
+| 100 | aot/cold | 76 | 193 | 41 | 1328 | 185 | 452 | 219 | 2630 |
+| 100 | aot/warm | 65 | 187 | 34 | 304 | 190 | 458 | 217 | 2372 |
+| 100 | cds/cold | 70 | 186 | 38 | 1244 | 166 | 430 | 227 | 2443 |
+| 100 | cds/warm | 66 | 177 | 35 | 316 | 198 | 419 | 210 | 2304 |
+| 100 | none/cold | 62 | 195 | 36 | 1190 | 221 | 409 | 212 | 2211 |
+| 100 | none/warm | 68 | 196 | 37 | 343 | 184 | 425 | 208 | 2360 |
+| 200 | aot/cold | 73 | 420 | 99 | 2217 | 343 | 599 | 259 | 3182 |
+| 200 | aot/warm | 67 | 394 | 89 | 333 | 387 | 598 | 264 | 3054 |
+| 200 | cds/cold | 74 | 371 | 102 | 2216 | 340 | 602 | 280 | 3375 |
+| 200 | cds/warm | 71 | 413 | 92 | 347 | 317 | 637 | 273 | 3183 |
+| 200 | none/cold | 68 | 388 | 102 | 2251 | 515 | 583 | 257 | 3124 |
+| 200 | none/warm | 63 | 420 | 91 | 352 | 267 | 563 | 248 | 3168 |
+
+### Marginal cost per mod, 50 → 200
+
+| Engine / mode | RSS after entry MiB/mod | Peak RSS MiB/mod | Total ms/mod | Metaspace MiB/mod | Heap after GC MiB/mod |
+|---|---:|---:|---:|---:|---:|
+| HotSpot aot/cold | 2.45 | 2.45 | 101.2 | 0.12 | 0.34 |
+| HotSpot aot/warm | 2.41 | 2.41 | 96.8 | 0.12 | 0.22 |
+| HotSpot cds/cold | 2.45 | 2.45 | 104.1 | 0.12 | 0.34 |
+| HotSpot cds/warm | 2.41 | 2.41 | 95.1 | 0.12 | 0.22 |
+| HotSpot none/cold | 2.80 | 2.79 | 105.0 | 0.12 | 0.34 |
+| HotSpot none/warm | 2.72 | 2.72 | 93.7 | 0.12 | 0.22 |
+| Interpreter (shared host) | 3.66 | 3.67 | 166.9 | – | – |
+
+Before the cuts, the HotSpot rows were 2.44–2.49 MiB/mod and 104–118 ms/mod. The cuts lowered the
+floor; the slope stayed between 2.4 and 2.8 MiB/mod. The no-archive slope did rise, from 2.49 to
+2.80 MiB/mod, and two things moved it. First, malloc rose by 0.25 MiB/mod: call sites now parse when a mod first uses
+them, so they count per mod instead of in the floor. Second, SerialGC's committed heap at 50 mods was
+already 185 MiB after the cut, against 82 MiB before, because the heap expands at different points.
+
+Where the 2.8 MiB/mod goes (no archive, cold, after): malloc takes 2.12 MiB/mod, committed heap 0.13
+(live heap 0.34), and metaspace 0.12. Probes inside `fabric::prepare` (one run each, below) show the
+interpreter host that resolve builds growing 2.99 MiB/mod, from 225 MiB at 50 mods to 673 MiB at 200.
+That is all of the marginal: the Rust host H5a seeds and H4's models run on.
+
+The interpreter on the same manifests (`pack-memory-slope shared`, median of 3):
+
+| N | Interpreter final RSS MiB | Peak RSS MiB | Total ms | counts |
+|---:|---:|---:|---:|---|
+| 10 | 53.3 | 53.3 | 272 | [10, 0, 1, 8, 4, 0, 621, 621, 28] |
+| 50 | 201.5 | 202.4 | 3100 | [50, 0, 1, 31, 29, 0, 4993, 4993, 177] |
+| 100 | 361.0 | 362.4 | 8966 | [100, 0, 1, 56, 66, 0, 7094, 7094, 441] |
+| 200 | 750.6 | 752.8 | 28130 | [200, 0, 1, 101, 141, 0, 11270, 11270, 1019] |
+
+The counts column is the interpreter's own census line. It counts differently from HotSpot's
+report, so no cell compares the two; H8's board does that per jar.
+
+### Archives
+
+CDS and AOT archives do not pay for themselves on this path yet:
+
+- JVM create takes 37–49 ms with either archive against 18–24 ms without one. Why it is slower was
+  not isolated.
+- Metaspace is 9–10 MiB higher with an archive.
+- RSS after entrypoints is 25–30 MiB lower at 200 mods (1,103–1,114 against 1,118–1,143), mostly
+  because SerialGC committed less heap in those runs (176–181 MiB against 188–205).
+- Total time is the same within noise at every N.
+
+H10's 30 ms warm start is met without an archive. Shim classes are not archived: only 269–452 of them
+load at all (the JVM loads shims lazily, and the count stops growing past 50 mods), so archiving
+H3's full surface would map far more than a pack uses.
+
+### Rewrite cache, cold and warm
+
+After the fix, a warm launch hits the rewrite cache for every class the pack transforms: 180 hits at
+10 mods, 907 at 50, 1,787 at 100 and 3,576 at 200. Rewrite time at 200 mods falls from 2.25 s cold to
+0.35 s warm. Before, every pack had 0 hits and 0 cache files (see the cut below), so rewrite cost
+2.1 s at 200 mods on every launch.
+
+## Where the time and memory go (profiles)
+
+The top three costs at 200 mods after the cuts, by wall time and RSS:
+
+### 1. Resolve: `fabric::prepare` (H5a), 14.0 s of 22.2 s
+
+Temporary probes (not committed) split it, one run each, no archive, cache off:
+
+| Step | 50 mods | 100 mods | 200 mods | RSS at 200 |
+|---|---:|---:|---:|---:|
+| `NativeJar::from_path` per root jar (parse every class) | 1,047 ms | 1,955 ms | 3,748 ms | 524 MiB |
+| nested jars (JiJ) | 93 | 189 | 367 | 546 |
+| dependency graph | 1 | 2 | 4 | 546 |
+| `seed_selected_fabric` (link every jar into one host) | 465 | 951 | 1,994 | 591 |
+| entrypoint index, load decisions, Mixin plans | 60 | 138 | 349 | 610 |
+| bootstrap injectors | 30 | 69 | 160 | 619 |
+| **`check_fabric_entrypoint` for every entrypoint** | **358** | **1,760** | **6,740** | 673 |
+| static state, Mixin config rows | 32 | 63 | 128 | 673 |
+| **total** | 2,086 | 5,128 | 13,491 | |
+
+The entrypoint checks grow quadratically: 4.9× from 50 to 100 mods and 3.8× from 100 to 200. Each
+call runs `prepare_config_plugins_for_entrypoint` and then `with_persistent_runtime`. That builds a
+fresh `Runtime` over the whole linked pack (`RuntimeMixinState::from_jar`, whose caches start empty),
+adopts the resident heap, and persists class state and heap again afterwards. All of that is
+per-call work that grows with the pack. Parsing is linear at ~19 ms and ~1.6 MiB per mod: the
+interpreter's full `NativeJar` view of every mod. It stays resident because the seeded host is the
+one H4's models answer from.
+
+### 2. Rust-side memory: the interpreter host plus H2's tables over H3's facts
+
+At 200 mods RSS is 1,143 MiB. HotSpot's NMT summary (profile run, no archive, warm) accounts for 286 MB
+committed: Java heap 204 MB (live heap after GC is 62–90 MiB; lowmem's SerialGC does not give
+committed heap back), metaspace 29 MB, class space 12 MB, code 11 MB, CDS 15 MB and symbols 8 MB.
+Everything else is malloc (773 MiB in use):
+
+- **The interpreter host** that resolve builds: ~620 MiB at 200 mods, 3 MiB per mod. This is the
+  whole marginal cost per mod.
+- **H2's bridge state over H3's full facts**, fixed per process. It was measured with temporary
+  probes (one run each, the same jar):
+
+  | Step | Time | RSS growth |
+  |---|---:|---:|
+  | Parse `facts.txt` (186,458 rows) | – | ≈ +43 MiB (RSS when the bridge starts, against the spike facts) |
+  | `Routes::from_table` (169,174 routes: `MethodRef`, parameter list and a member-key map each) | 364–379 ms | +157 MiB |
+  | `bind_models` into H4's `Routes` (H4 keeps its own `MethodRef` copy) | 441–445 ms (was 1,328) | +64 MiB (was +266) |
+
+  With H2's small spike facts (2,539 routes), the same steps take 18 ms and +7 MiB.
+
+### 3. Entrypoints: 6.5 s cold, 4.4 s warm at 200 mods
+
+- **Mod code, link, init: 3.1 s.**
+- **Rewrite: 2.25 s cold, 0.35 s warm.** That is 0.58 ms per class cold; a warm launch reads the
+  cache.
+- **Loader and Mixin: 1.0 s.** JFR (profile run, 200 mods, 1,035 Java samples) puts 28% of samples
+  in `FabricClassLoader.<init>`: Mixin's config read and select (`Weaving.open` 14%), and
+  `RewriteCache.<init>` (7%), which scans every jar's entries and Class-Path closure.
+- **Lookups and defines: 0.4–0.5 s each.** JFR puts **21% of Java samples in
+  `URLClassPath.findResource`**, 10% in `ZipUtils.CENNAM` alone. Every class and resource lookup
+  walks the pack's 200+ jars in order until one has the entry, so a pack of N jars pays O(N) zip
+  lookups per name. That is a second quadratic term, which an index from entry name to first jar
+  would remove.
+
+The JFR profile itself was 63% `Entrypoints.invoke`, 42% `ClassLoader.loadClass`, 17% `transform`
+(H6), 11% `MixinTransformer.couldTransformClass` and 11% `Lambdas.metafactory`.
+
+**heaptrack did not work here.** Under `unshare -rn` with an embedded JVM it reached 12 GiB at 10 mods
+and wrote only a partial trace, and at 200 mods it wrote an empty one. Memory was attributed with
+`mallinfo2`, NMT and RSS probes instead, and CPU with Debian's `perf` (user-space call graphs;
+`perf_event_paranoid` is 2).
+
+## What was cut
+
+### 1. H4's call sites parse on first use (`crates/horizon-native-java/src/hotspot_api.rs`)
+
+`Routes::bind` built and parsed a decoded call-site class for every member the bridge binds. With
+H3's full Fabric surface, that is 164,072 sites per launch, whatever the pack. Now `bind` still
+builds each site's bytes, so a member a site cannot express is refused at bind time exactly as
+before. The parsed `ClassFile` is made the first time the general path runs that route
+(`Route::site`, a `OnceLock`), so only the routes a pack actually reaches through that path are parsed.
+
+To show that the deferral cannot move a refusal, a one-off check parsed every site over the whole
+table: all 164,072 parse.
+
+| | Bind step | RSS growth | Whole launch, 10 mods |
+|---|---:|---:|---:|
+| Before | 1,328 ms | +266 MiB | 8.31 s, 875 MiB |
+| After | 441–445 ms | +64 MiB | 3.24 s, 548 MiB |
+
+The bind saving is about 0.9 s and 200 MiB. The rest of the 5 s is in the entrypoints: mod-code time
+fell from 4.95 s to 1.10 s at 10 mods and from 9.0 s to 3.1 s at 200. `perf` on the 10-mod pack (one
+run each) shows where it went:
+
+- **Before:** 7,156 samples (~14 s of CPU). The bridge's handle reaper thread took 35% of all
+  samples, spinning in `bridge::release` on the session lock (spin, then `sched_yield`). The main
+  thread spent ~17% of all samples in the process-wide constant-pool interner: `pool_text::intern`,
+  and hashbrown `reserve_rehash`, `insert` and `shrink_to`.
+- **After:** 2,214 samples (~4.4 s of CPU). The reaper and the interner are both gone from the
+  profile.
+
+The likely mechanism: the 164,072 parsed sites kept their constant-pool text in that interner for
+the life of the process, including each site's own class name, which is unique per site. Every later
+intern then worked against the bigger table and its sweeps. Why that made the reaper spin longer was not isolated. The
+spin waits for host calls that hold the session lock, so slower host calls mean a longer spin. The
+measured result stands either way. The reaper's design remains an open item (below).
+
+### 2. The rewrite cache works for packs with an absent Class-Path jar (`RewriteCache.java`, H6)
+
+A jar whose manifest `Class-Path` named a file that does not exist turned H6's rewrite cache off for
+the whole loader. Two base-set mods do this:
+
+- appleskin's `Class-Path: jankson-1.2.3.jar`
+- konkrete's `exp4j` and `asm` jars
+
+appleskin is seventh in the base set, so every pack measured held it and had 0 cache files and
+0 hits.
+`URLClassPath` skips an entry it cannot open, so such an entry supplies no classes. The cache now
+records the missing path in its version string (`absent <path>`), so all its file names change if
+that file ever appears. A directory entry, an unreadable jar and a non-`file:` URL still disable the
+cache, as before. `CacheProbe.classPath` covers all three: an absent entry caches, the entry appearing
+misses, and a directory stays uncached. It fails on the old code with "cache hits 0 != 1".
+
+Effect: warm launches now hit for every transformed class (3,576 hits at 200 mods), and rewrite time
+at 200 mods falls from 2.1 s to 0.35 s.
+
+### Checked and not cut
+
+- **Lazy shim loading.** It already happens: shim and parent loads stop at 452 classes past 50 mods,
+  and metaspace grows only 0.12 MiB per mod.
+- **Sharing the rewrite-cache digest work.** `RewriteCache.<init>` is 7% of Java samples at 200 mods.
+  It scans each jar's entries once and hashes the facts once per loader. Sharing the scan with
+  `URLClassPath` would mean the same index item 4 below needs.
+- **Mixin selection.** It takes 0.2–0.6 s from 10 to 200 mods, with no weave (every applying mixin
+  targets the game). It is linear and no single cost dominates.
+- **Duplicate jar bytes.** These are real but not cheap to remove. The interpreter's `NativeJar` holds
+  every mod's classes (items 2 and 3 below) while the JVM reads the same jars through `URLClassPath`. The
+  Rust copy is what H4's models and H5a's decisions read, so it cannot be dropped after resolve.
+- **Archive coverage.** See Archives above: an archive costs more start time than it saves on this
+  path.
+
+## Parity identity
+
+H8's board (`tools/hotspot_parity.py --agentbox`, H3's pinned shims) was run on `50f640871` (before)
+and on `c740ce674` (after). The diff ignores only wall times, peak RSS and the warm-load samples;
+everything else (grades, verdicts, stops, counted calls, registrations, events, first difference,
+root causes, shim hash) is compared:
+
+```
+$ python3 tools/hotspot_pack_bench.py parity-diff before/parity.json after/parity.json
+70 / 70 jars, 0 differences; counts {"MATCH": 23, "HOTSPOT_BETTER": 0, "HOTSPOT_UNVERIFIED": 9,
+"HOTSPOT_WORSE": 11, "NOT_REACHED": 3, "DIVERGENT": 23, "INTERPRETER_CENSUS_BUG": 1,
+"PROCESS_FAILURE": 0, "UNSTABLE": 0}
+```
+
+The pack runs agree as well: every count above is identical in all 144 runs.
+
+## What remains, ranked by cost at 200 mods
+
+| # | Cost | Size at 200 mods | Owner | What would cut it |
+|---:|---|---|---|---|
+| 1 | `check_fabric_entrypoint`, quadratic | 6.7 s (50: 0.36 s) | H5a / interpreter (`mixin_class_loading.rs`, `with_persistent_runtime`) | Run all of a pack's checks in one persistent runtime, or keep `RuntimeMixinState` and the persisted state across calls instead of rebuilding them per entrypoint |
+| 2 | The interpreter host resolve builds | ~620 MiB, 3 MiB/mod (the whole marginal) | H5a / H4 | Seed H4's model host from only what the models read, not every mod's parsed classes; or drop parsed method bodies the JVM runs instead |
+| 3 | `NativeJar::from_path` for every mod | 3.7 s, 19 ms/mod | H5a | Parse only metadata and the classes resolve's decisions read; the JVM loads the rest |
+| 4 | `URLClassPath` lookups walk every jar | 21% of Java samples; lookups 0.4 s plus share of open | H5a (`ModClassLoader`) | An entry-name → first-jar index (`RewriteCache` already scans every entry) with `URLClassLoader`'s exact resolution order |
+| 5 | H2's route table over H3's full facts | ~265 MiB, ~0.75 s, fixed | H2 / H2b (`bridge/routes.rs`) | Build a `Route` the first time its id is called (shims call by id, so the table can stay index-complete as compact fact rows); share one `MethodRef` between H2's and H4's tables |
+| 6 | `seed_selected_fabric` | 2.0 s | H5a | Linear; part of item 2 |
+| 7 | Rewrite, cold | 2.25 s (0.35 s warm) | H6 | Already cached; a first launch pays it once |
+| 8 | Committed Java heap | 176–205 MiB for 62–90 MiB live | H1 (`lowmem`) | `-XX:MaxHeapFreeRatio`/`MinHeapFreeRatio`, or a `System.gc()` plus shrink after entrypoints |
+| 9 | Handle reaper spins on the session lock | up to a core while a host call holds the lock (35% of CPU samples at 10 mods before cut 1) | H2 / H2b (`bridge/mod.rs` `Locked`) | Park the reaper (or batch releases to the owner thread's next native call) instead of spinning: the lock's "a fraction of a microsecond" holds a whole model call |
+| 10 | Mixin open and select | 0.6 s plus config reads | H7 | Linear; nothing dominant |
+
+### Open items for other workstreams
+
+- **NeoForge has no multi-mod path.** H5b's `neoforge.rs` runs one root jar (plus `--link` siblings)
+  and the bridge's `set_neoforge_jar` takes one jar, so a NeoForge pack cannot be loaded into one JVM
+  yet. Every number here is Fabric. Measuring NeoForge needs a multi-root loader first (H5b with H2).
+- **H1's `scripts/runtime/test_cli.py` cannot compile its fixture** on `hotspot`: it builds only
+  `java/decaf/rt/*.java`, and `Refused`, `ModClassLoader` and `ShimFields` import
+  `decaf.rt.sandbox`. With `DECAF_HOTSPOT_BIN` set, its CLI test class errors in `setUpClass`;
+without it, those tests skip. This
+  predates H9: the same imports are on `origin/hotspot`.
+- Items 1–5 and 9 above.
+
+## Reproduce
+
+```
+python3 tools/hotspot_pack_bench.py --agentbox --profile            # about an hour, sandbox decaf-hs-scale
+python3 tools/hotspot_pack_bench.py table scratch/results/scale.json
+python3 tools/hotspot_pack_bench.py parity-diff BEFORE/parity.json AFTER/parity.json
+```
+
+`--sizes`, `--reps` and `--archives` narrow a run (for example `--sizes 10,50 --reps 1 --archives none`). The harness builds through `crates/decaf-hotspot/scripts/build.sh`, fetches the Fabric
+corpus and H3's pinned shims from agentbox storage, and writes replicas, per-run reports and a log
+under `scratch/scale-run/`. One full report per size is kept as `report-<n>-none-warm.json`. Nothing
+it writes is committed.
+
