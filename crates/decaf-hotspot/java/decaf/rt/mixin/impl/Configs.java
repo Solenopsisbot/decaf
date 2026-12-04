@@ -78,8 +78,8 @@ final class Configs {
     final Set<String> unwovenRequired = new LinkedHashSet<>();
     /** Parent library classes (not shims, not the JDK or log4j) a left-out mixin targets. */
     final Set<String> unwovenParents = new LinkedHashSet<>();
-    /** Every target of every mixin given to Mixin. */
-    final Set<String> keptTargets = new LinkedHashSet<>();
+    /** Every target of every mixin given to Mixin, with the mixins that target it. */
+    final Map<String, java.util.TreeSet<String>> keptBy = new LinkedHashMap<>();
     int woven;
     int excluded;
     /** Every selected config's {@code package}, with a trailing dot. */
@@ -167,7 +167,11 @@ final class Configs {
                     if (applies) {
                         keptHere++;
                         List<String> targets = targets(name);
-                        if (targets != null) keptTargets.addAll(targets);
+                        if (targets != null) {
+                            for (String target : targets) {
+                                keptBy.computeIfAbsent(target, t -> new java.util.TreeSet<>()).add(name);
+                            }
+                        }
                     }
                 } else if (applies) {
                     droppedHere++;

@@ -125,7 +125,51 @@ public final class MixinWeaver implements Weaving {
         gotoPhase.invoke(null, MixinEnvironment.Phase.INIT);
         gotoPhase.invoke(null, MixinEnvironment.Phase.DEFAULT);
         if (Service.transformer == null) throw new IllegalStateException("Mixin offered no transformer");
+        pinSession(side, rows);
         return new MixinWeaver(configs);
+    }
+
+    /**
+     * Mixin draws a random session id ({@code UUID.randomUUID()} in {@code MixinProcessor}'s
+     * constructor) and writes it into every weave: the names it gives conflicting
+     * {@code @Unique} members and mixin lambdas ({@code md<id>$...}) and every
+     * {@code @MixinMerged(sessionId)}. So the same weave gives different bytes on every
+     * launch, and H6's rewrite cache, which keys a woven class by its woven bytes, would
+     * never hit for one. Replace the id with one derived from the side and the selected
+     * config rows. One fixed draw of a random value is a draw Fabric could have made; nothing
+     * outside Mixin can depend on its value. The processor hands the id to the accessor
+     * coprocessor in its constructor, so that copy is replaced too.
+     */
+    private static void pinSession(String side, String[] rows) throws ReflectiveOperationException {
+        String id = java.util.UUID.nameUUIDFromBytes(
+                        ("decaf mixin session\n" + side + "\n" + String.join("\0", rows))
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .toString();
+        Field processorField = Service.transformer.getClass().getDeclaredField("processor");
+        processorField.setAccessible(true);
+        Object processor = processorField.get(Service.transformer);
+        Field session = processor.getClass().getDeclaredField("sessionId");
+        session.setAccessible(true);
+        session.set(processor, id);
+        Field coprocessorsField = processor.getClass().getDeclaredField("coprocessors");
+        coprocessorsField.setAccessible(true);
+        int copies = 0;
+        for (Object coprocessor : (List<?>) coprocessorsField.get(processor)) {
+            for (Class<?> c = coprocessor.getClass(); c != null; c = c.getSuperclass()) {
+                Field copy;
+                try {
+                    copy = c.getDeclaredField("sessionId");
+                } catch (NoSuchFieldException e) {
+                    continue;
+                }
+                copy.setAccessible(true);
+                copy.set(coprocessor, id);
+                copies++;
+            }
+        }
+        // The accessor coprocessor is the one copy in this Mixin; a different Mixin that
+        // keeps none, or more, would leave a random id behind, so stop rather than guess.
+        if (copies != 1) throw new IllegalStateException("Mixin keeps " + copies + " copies of its session id, expected 1");
     }
 
     /**
@@ -164,7 +208,7 @@ public final class MixinWeaver implements Weaving {
             // A plugin decided from a counted placeholder: which mixins apply is unknown, so
             // every class any of them targets is. Loads made before now are counted once.
             selectionCounted = true;
-            for (String target : configs.keptTargets) {
+            for (String target : configs.keptBy.keySet()) {
                 if (uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
             }
         }
@@ -227,6 +271,15 @@ public final class MixinWeaver implements Weaving {
         // The weave ran a counted call, or selection did and this class is woven: the bytes
         // may differ from Fabric's. loaded() counts this load and every later one.
         if (Counted.total() != counted || (selectionCounted && out != bytes)) uncertain.add(name);
+        return out;
+    }
+
+    @Override
+    public Map<String, String> keptTargets() {
+        Map<String, String> out = new HashMap<>();
+        configs.keptBy.forEach((target, mixins) -> out.put(target,
+                decaf.rt.sandbox.ClassInputs.digest(String.join("\n", mixins)
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8))));
         return out;
     }
 

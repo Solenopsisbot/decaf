@@ -267,6 +267,16 @@ public final class Rewrite {
 
         Chain chain = chains.computeIfAbsent(owner, this::chain);
         dependencies.addAll(chain.inputs);
+        // H7 (docs/hotspot/mixin.md): a call this hierarchy does not declare, through a class a
+        // selected mixin targets, may reach a method the weave adds, including a JDK default
+        // method of an interface the mixin adds. This rewrite may run before that class is
+        // woven, so the site goes through the boundary, which counts it if the woven receiver
+        // inherits a JDK method there and runs it directly otherwise.
+        if (member.kind == 0 && chain.inputs.stream().anyMatch(inputs::keptTarget)
+                && declaration(owner, key, new HashSet<>(), dependencies).isEmpty()) {
+            return new Resolution(new Site(owner, name, descriptor, Action.COUNT, member.kind),
+                    Set.copyOf(dependencies));
+        }
         boolean monitor = name.equals("wait") || name.equals("notify") || name.equals("notifyAll");
         if (monitor || chain.gatedOwners.stream().anyMatch(parent ->
                 Policy.direct(parent, name, descriptor) != Action.PASS)) {

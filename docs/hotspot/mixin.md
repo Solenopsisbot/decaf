@@ -98,7 +98,8 @@ reflectively:
    replaces the builtin one, and a `depends` range without 0.5.4 selects another copy or fails. The host's copy is
    fixed on the parent class path when the JVM starts, and the embedded launch (H10) shares that JVM, so Decaf
    cannot swap it per mod set. `mixin::config_rows` refuses the launch instead: a selected `mixinextras` newer than
-   0.5.4 (or with a version Decaf cannot parse), or any mod whose `depends.mixinextras` does not admit 0.5.4. The
+   0.5.4 (or with a version Decaf cannot parse), any mod whose `depends.mixinextras` does not admit 0.5.4, or any
+   mod whose `breaks.mixinextras` does (`mixinextras_breaks_range_refuses`). The
    reason names the version Fabric would run. A nested copy at or below 0.5.4 is the case Fabric resolves to the
    builtin 0.5.4, so it runs.
 4. **Decoration.** Each config gets `fabric-modId` and `fabric-compat`, as Fabric's decorator sets them.
@@ -159,12 +160,24 @@ target.
 
 - **Generated classes.** Some classes have no resource, for example `org.spongepowered.asm.synthetic.*` argument
   carriers. These come from `generateClass` and are then rewritten the same way.
-- **Rewrite cache key.** The key of a woven class is `RewriteCache.key(url) + "\nmixin " + sha256(woven bytes)`.
-  - The jar fingerprint covers the jar alone.
-  - The woven-bytes digest also covers every config and mixin, each plugin's answers and the Mixin build.
-  - A cached rewrite of a woven class is therefore never served for unwoven bytes, and the reverse.
-  - `tests/mixin.rs` `rewrite_cache_key_includes_the_weave` pins this. It runs the same jar and cache directory with
-    Mixin, without Mixin, and with Mixin again.
+- **Rewrite cache.** A weave changes the bytes every rewrite reads, not only the woven class's own, so the cache
+  covers it in three places:
+  - **The file name** (`RewriteCache`'s version string) includes the weave context, `Weaving.context`: the side, the
+    Mixin, MixinExtras and ASM jars on the parent class path, and a digest of the selected config rows. A launch
+    without Mixin, or on the other side of a client-only mixin, reads and writes another file
+    (`rewrite_cache_never_serves_another_weave`). With no config selected the context is empty, as before H7.
+  - **A woven class's own entry** is keyed `RewriteCache.key(url) + "\nmixin " + ClassInputs.digest(woven bytes)`, so
+    a cached rewrite of a woven class is never served for unwoven bytes, and the reverse
+    (`rewrite_cache_key_includes_the_weave`). Mixin draws a random session id per launch and writes it into woven
+    bytes (`md<id>$` names for renamed `@Unique` members and mixin lambdas, `@MixinMerged(sessionId)`), which made this
+    key miss on every launch. `MixinWeaver.pinSession` replaces it, in the processor and its accessor coprocessor, with
+    a UUID derived from the side and the selected rows, so the same weave gives the same bytes and warm launches hit
+    (`warm_launches_hit_for_a_jar_whose_rewrites_read_a_weave`). One fixed draw is a value Fabric could have drawn.
+  - **A dependency on a mixin target.** Every target of a mixin given to Mixin (`Weaving.keptTargets`) is recorded as
+    `kept:<its fingerprint>:<digest of the mixins targeting it>`, never as implied by the jar fingerprint. The value is
+    the same before and after the class is woven, so validation needs no weave and warm launches hit
+    (`warm_launches_hit_for_a_jar_whose_rewrites_read_a_weave`); if a shim change moves a mixin out of the weave,
+    the value changes and the entry is dropped.
 - **Mixin's own classes.** The parent loader supplies `org.spongepowered.` and `com.llamalad7.mixinextras.`. The
   prefixes are parent-first, so a mod's bundled copy never shadows the running weaver.
 
@@ -228,7 +241,7 @@ then. The set holds:
 | Builtin MixinExtras 0.5.4 config at its mod-id place, compat 10000 | A mod set in which Fabric would resolve another MixinExtras (a newer nested copy, a `depends` range without 0.5.4) is refused before the JVM starts. |
 | Plugin `onLoad` before the first mod class | Plugins run in the JVM. The interpreter still runs them too, for its own checks. Any host calls they make are seen twice. |
 | No refmap remapper | Fabric installs `MixinIntermediaryDevRemapper` only in development, so there is nothing to match. |
-| — | H6's hierarchy reads (`ClassInputs.bytes`) answer a woven class's woven bytes from the moment it is woven, before its own rewrite, so code a mixin merges into `this` is classified with the interfaces the mixin adds (`h6_sees_the_woven_hierarchy`: a `parallelStream()` on a mixin-added `Collection` is modelled and counted like the same call in a plain `Collection`). The woven class's fingerprint becomes its woven digest, so a cached rewrite that read it is keyed by the weave. A class rewritten *before* its supertype is woven still sees the raw supertype (open item). |
+| — | H6's hierarchy reads (`ClassInputs.bytes`) answer a woven class's woven bytes from the moment it is woven, before its own rewrite, and `Rewrite` forgets what it resolved through the raw class. Code a mixin merges into `this` is classified with the interfaces the mixin adds (`h6_sees_the_woven_hierarchy`: a `parallelStream()` on a mixin-added `Collection` is modelled and counted like the same call in a plain `Collection`). A class rewritten *before* its mixin target is woven fails closed: a virtual call that the hierarchy it read does not declare, through a mixin target, becomes a boundary site with plan COUNT. At run time the site re-resolves on the woven receiver: a JDK method there (the mixin-added `Collection`'s `parallelStream`) is counted, a mod method runs directly (`reader_rewritten_before_its_mixin_target_fails_closed`). |
 | — | Woven classes are rewoven on every launch. Only H6's rewrite of the woven bytes is cached. |
 
 When sponge-mixin is absent, nothing changes: the H5a lists (`weave_refused`, `weave_counted`) apply as before.
@@ -369,6 +382,16 @@ this branch.
 - `mixin_with_a_game_target_is_left_to_h5a_and_counted`;
 - `rewrite_cache_key_includes_the_weave`.
 
+The review rounds added one test per finding: early loads (`early_load_of_a_left_out_target_refuses_when_required`,
+`early_load_of_a_woven_target_follows_mixin`), `library_target_is_counted`, `mod_class_in_a_game_package_weaves`,
+`missing_fabric_api_target_is_left_to_h5a`, MixinExtras (`bundled_newer_mixinextras_refuses`,
+`mixinextras_config_takes_its_mod_id_place`, `mixinextras_breaks_range_refuses`),
+`plugin_decision_from_a_counted_call_counts_the_targets`, `cross_mod_injection_order_ignores_jar_order`,
+`broken_shadow_follows_required`, `injected_body_is_sandboxed_like_mod_code`, and the cache and hierarchy set
+(`rewrite_cache_follows_the_mixin_jar`, `rewrite_cache_never_serves_another_weave`,
+`warm_launches_hit_for_a_jar_whose_rewrites_read_a_weave`, `h6_sees_the_woven_hierarchy`,
+`reader_rewritten_before_its_mixin_target_fails_closed`).
+
 `tests/fabric_entrypoints.rs` still pins the H5a answers without Mixin, including #714's interpreter answer.
 
 ## Memory and startup at 200 mods
@@ -491,9 +514,11 @@ GlitchCore and Biomes O' Plenty need this: their mixins target their own classes
 - **Newer MixinExtras.** A mod set that resolves a newer MixinExtras is refused today. Running it needs the
   selected copy on the parent class path, chosen before the JVM starts, which the shared-JVM embedded launch rules
   out for now.
-- **H6 hierarchy, early readers.** A class rewritten before a class it queries is woven reads that class's raw
-  bytes, so it misses mixin-added supertypes. Closing it needs the weave's effect on the hierarchy before the
-  target loads (Mixin's `ClassInfo` of the kept mixins' interfaces, or weaving targets eagerly).
+- **H6 hierarchy, early readers.** A class rewritten before a mixin target it calls is woven counts a call that the
+  woven class would answer from a JDK default method, where the same reader rewritten later models it. Both are
+  honest; making the early one exact needs the weave's effect on the hierarchy before the target loads (Mixin's
+  `ClassInfo` of the kept mixins' interfaces, or weaving targets eagerly). The cache may serve either rewrite to a
+  launch with the same weave context.
 - **Interpreted plugins.** Stop running config plugins on the interpreter once HotSpot owns them. Today their host
   calls are seen twice.
 - **Config-file reads in plugins.** Plugins that read their config file in `onLoad` (sodium) need H6 to answer

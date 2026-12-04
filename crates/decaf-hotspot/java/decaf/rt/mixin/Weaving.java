@@ -1,6 +1,8 @@
 package decaf.rt.mixin;
 
 import java.lang.reflect.InvocationTargetException;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
 
 /**
  * H7: load-time Mixin weaving for mod classes on HotSpot (docs/hotspot/mixin.md).
@@ -57,6 +59,33 @@ public interface Weaving {
      * fails. The launcher counts each as {@code Owner#<load>()V}.
      */
     String[] counts();
+
+    /**
+     * Every class a mixin given to Mixin targets (binary names), each with a digest of the
+     * mixin classes that target it. The rewrite cache keys a rewrite that read such a class by
+     * this value, which does not depend on whether the class was woven yet.
+     */
+    Map<String, String> keptTargets();
+
+    /**
+     * What decides a weave besides the jars: the side, the Mixin and MixinExtras builds on
+     * the parent class path, and the selected config rows. It names the rewrite cache file, so
+     * a launch without Mixin, or on the other side, never reads a rewrite made against another
+     * weave. Empty when no config is selected: nothing is woven, as without Mixin.
+     */
+    static String context(String side, String[] rows) {
+        if (rows.length == 0) return "";
+        ClassLoader parent = Weaving.class.getClassLoader();
+        var text = new StringBuilder("mixin\n").append(side).append('\n')
+                .append(decaf.rt.sandbox.RewriteCache.libraryFingerprint(
+                        parent.getResource("org/spongepowered/asm/mixin/Mixins.class"))).append('\n')
+                .append(decaf.rt.sandbox.RewriteCache.libraryFingerprint(
+                        parent.getResource("com/llamalad7/mixinextras/MixinExtrasBootstrap.class"))).append('\n')
+                .append(decaf.rt.sandbox.RewriteCache.libraryFingerprint(
+                        parent.getResource("org/objectweb/asm/ClassVisitor.class"))).append('\n');
+        for (String row : rows) text.append(row).append('\u0000');
+        return decaf.rt.sandbox.ClassInputs.digest(text.toString().getBytes(StandardCharsets.UTF_8));
+    }
 
     /** A one-line JSON summary for the launcher's report. */
     String summary();

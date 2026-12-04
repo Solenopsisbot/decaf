@@ -1666,3 +1666,297 @@ public class Bad {
         }
     }
 }
+
+// H7 re-check: the rewrite cache and H6's hierarchy against a weave.
+
+/// The rewrite cache files in `dir`, with their inodes: a file a launch rewrote gets a new one.
+fn cache_files(dir: &Path) -> Vec<(String, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out: Vec<(String, u64)> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".jarcache"))
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        e.metadata().unwrap().ino(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// The recorded dependencies and entry keys of every rewrite cache file in `dir`
+/// (`RewriteCache.JarCache.flush`'s layout), for failure messages.
+fn cache_contents(dir: &Path) -> String {
+    let mut out = String::new();
+    for (name, _) in cache_files(dir) {
+        let bytes = fs::read(dir.join(&name)).unwrap();
+        let int = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let short = |at: usize| u16::from_be_bytes(bytes[at..at + 2].try_into().unwrap()) as usize;
+        let mut at = 4;
+        let deps = int(at);
+        at += 4;
+        out += &format!("{name}:\n");
+        for _ in 0..deps {
+            let n = short(at);
+            let key = String::from_utf8_lossy(&bytes[at + 2..at + 2 + n]).into_owned();
+            at += 2 + n;
+            let v = short(at);
+            let value = String::from_utf8_lossy(&bytes[at + 2..at + 2 + v]).into_owned();
+            at += 2 + v;
+            out += &format!("  dep {key} = {value}\n");
+        }
+        let count = int(at);
+        at += 4;
+        for _ in 0..count {
+            let n = short(at);
+            let key = String::from_utf8_lossy(&bytes[at + 2..at + 2 + n]).into_owned();
+            at += 2 + n;
+            let size = int(at);
+            at += 4 + size;
+            out += &format!("  entry {} ({size} bytes)\n", key.replace('\n', " | "));
+        }
+    }
+    out
+}
+
+/// A jar whose `demo.Bag` becomes a `Collection` only through a mixin, and whose `demo.Use`
+/// calls `bag.parallelStream()` on it (compiled against an interface-injected `Bag`, as Loom
+/// does). Entrypoint `a` constructs a `Bag` first, so it is woven before `Use` is rewritten;
+/// `b` loads `Use` first. `client_only` puts the mixin in the config's `client` list.
+fn collection_jar(rt: &Runtime, work: &Work, client_only: bool) -> PathBuf {
+    rt.compile(&[
+        (
+            "demo/Bag.java",
+            r#"package demo;
+public class Bag {
+    public java.util.List<String> items = new java.util.ArrayList<>();
+    public Bag() { for (int i = 0; i < 20000; i++) items.add("x" + i); }
+}"#,
+        ),
+        (
+            "demo/mixin/BagMixin.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.*;
+@Mixin(demo.Bag.class)
+public abstract class BagMixin implements java.util.Collection<String> {
+    @Shadow public java.util.List<String> items;
+    public int size() { return items.size(); }
+    public boolean isEmpty() { return items.isEmpty(); }
+    public boolean contains(Object o) { return items.contains(o); }
+    public java.util.Iterator<String> iterator() { return items.iterator(); }
+    public Object[] toArray() { return items.toArray(); }
+    public <T> T[] toArray(T[] a) { return items.toArray(a); }
+    public boolean add(String s) { return items.add(s); }
+    public boolean remove(Object o) { return items.remove(o); }
+    public boolean containsAll(java.util.Collection<?> c) { return items.containsAll(c); }
+    public boolean addAll(java.util.Collection<? extends String> c) { return items.addAll(c); }
+    public boolean removeAll(java.util.Collection<?> c) { return items.removeAll(c); }
+    public boolean retainAll(java.util.Collection<?> c) { return items.retainAll(c); }
+    public void clear() { items.clear(); }
+}"#,
+        ),
+    ]);
+    let stub_src = work.0.join("stubsrc");
+    let stub_out = work.0.join("stubout");
+    fs::create_dir_all(&stub_out).unwrap();
+    let files = vec![
+        write(
+            &stub_src.join("demo/Bag.java"),
+            "package demo; public class Bag extends java.util.AbstractCollection<String> { public Bag() {} public java.util.Iterator<String> iterator() { return null; } public int size() { return 0; } }",
+        ),
+        write(
+            &stub_src.join("demo/Use.java"),
+            r#"package demo; public class Use {
+    public static void prepare() {}
+    public static String go(Bag b) {
+        if (!(((Object) b) instanceof java.util.Collection)) return "not-collection";
+        java.util.Set<String> names = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        b.parallelStream().forEach(s -> names.add(Thread.currentThread().getName()));
+        return new java.util.TreeSet<>(names).toString();
+    }
+}"#,
+        ),
+        write(
+            &stub_src.join("demo/StartA.java"),
+            r#"package demo; public class StartA { public static void run() {
+    throw new AssertionError("OBSERVED " + Use.go(new Bag()));
+} }"#,
+        ),
+        write(
+            &stub_src.join("demo/StartB.java"),
+            r#"package demo; public class StartB { public static void run() {
+    Use.prepare();
+    throw new AssertionError("OBSERVED " + Use.go(new Bag()));
+} }"#,
+        ),
+    ];
+    javac(&[], &files, &stub_out);
+    let list = if client_only { "client" } else { "mixins" };
+    let config = format!(r#"{{"required":true,"package":"demo.mixin","{list}":["BagMixin"]}}"#);
+    let mut entries: Vec<(String, Vec<u8>)> = ["demo/Use", "demo/StartA", "demo/StartB"]
+        .iter()
+        .map(|c| {
+            (
+                format!("{c}.class"),
+                fs::read(stub_out.join(format!("{c}.class"))).unwrap(),
+            )
+        })
+        .collect();
+    entries.push(rt.class("demo/Bag"));
+    entries.push(rt.class("demo/mixin/BagMixin"));
+    entries.push(("par.mixins.json".into(), config.into_bytes()));
+    let files: Vec<(&str, Vec<u8>)> = entries
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.clone()))
+        .collect();
+    let path = work.0.join(format!("collection-{client_only}.jar"));
+    fs::write(
+        &path,
+        jar(
+            json!({"id":"par","version":"1","mixins":["par.mixins.json"],
+                   "entrypoints":{"a":["demo.StartA::run"],"b":["demo.StartB::run"]}}),
+            files,
+        ),
+    )
+    .unwrap();
+    path
+}
+
+/// The answer a launch gave for `bag.parallelStream()`: real worker threads are the silent
+/// wrong answer (the interpreter models the stream sequentially and counts it).
+fn assert_stream_not_real(report: &Value) {
+    assert!(
+        !report["failed"].to_string().contains("ForkJoinPool"),
+        "{report}"
+    );
+    assert_ne!(report["unknown_host_calls"], json!([]), "{report}");
+}
+
+/// A cache primed by a launch without the weave (the server side of a client-only mixin, or
+/// H5a without Mixin) is never served to a launch with it: the weave context names the file.
+#[test]
+fn rewrite_cache_never_serves_another_weave() {
+    let work = work("stale-weave");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let client_only = collection_jar(&rt, &work, true);
+    let cache = work.0.join("cache-side");
+    let opts = format!("-Ddecaf.rewrite.cache={}", cache.display());
+    rt.launch(&[&client_only], "a", true, &opts);
+    let primed = cache_files(&cache);
+    let client = rt.launch(&[&client_only], "a,client", true, &opts);
+    assert_stream_not_real(&client);
+    assert!(
+        cache_files(&cache).len() > primed.len(),
+        "the client launch wrote no file of its own"
+    );
+    let fresh = rt.launch(
+        &[&client_only],
+        "a,client",
+        true,
+        "-Ddecaf.rewrite.cache=off",
+    );
+    assert_eq!(observed(&client), observed(&fresh), "{client}\n{fresh}");
+
+    let both = collection_jar(&rt, &work, false);
+    let cache = work.0.join("cache-mixin");
+    let opts = format!("-Ddecaf.rewrite.cache={}", cache.display());
+    rt.launch(&[&both], "a", false, &opts);
+    let woven = rt.launch(&[&both], "a", true, &opts);
+    assert_stream_not_real(&woven);
+    let fresh = rt.launch(&[&both], "a", true, "-Ddecaf.rewrite.cache=off");
+    assert_eq!(observed(&woven), observed(&fresh), "{woven}\n{fresh}");
+}
+
+/// A jar whose rewrites read a mixin target still hits the cache on warm launches: the
+/// target's recorded value names its weave and is the same before the class is woven.
+#[test]
+fn warm_launches_hit_for_a_jar_whose_rewrites_read_a_weave() {
+    let work = work("warm-weave");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let jar = collection_jar(&rt, &work, false);
+    let cache = work.0.join("cache");
+    let opts = format!("-Ddecaf.rewrite.cache={}", cache.display());
+    let first = rt.launch(&[&jar], "a", true, &opts);
+    let written = cache_files(&cache);
+    assert!(!written.is_empty(), "nothing cached: {first}");
+    let contents = cache_contents(&cache);
+    for _ in 0..2 {
+        let warm = rt.launch(&[&jar], "a", true, &opts);
+        assert_eq!(observed(&warm), observed(&first), "{warm}\n{first}");
+        assert_eq!(
+            cache_files(&cache),
+            written,
+            "a warm launch rewrote the cache file.\nbefore:\n{contents}\nafter:\n{}",
+            cache_contents(&cache)
+        );
+    }
+}
+
+/// A reader rewritten before its mixin target is woven reads the raw target, where the
+/// method the mixin's interface supplies does not resolve. H6 fails closed: the call is
+/// counted, never run as a real parallel stream.
+#[test]
+fn reader_rewritten_before_its_mixin_target_fails_closed() {
+    let work = work("reader-first");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let jar = collection_jar(&rt, &work, false);
+    let off = "-Ddecaf.rewrite.cache=off";
+    let reader_first = rt.launch(&[&jar], "b", true, off);
+    assert_stream_not_real(&reader_first);
+    let target_first = rt.launch(&[&jar], "a", true, off);
+    assert_stream_not_real(&target_first);
+}
+
+/// A mod that `breaks` the builtin MixinExtras version makes Fabric select another copy (or
+/// fail); Decaf runs only the builtin one, so the launch is refused.
+#[test]
+fn mixinextras_breaks_range_refuses() {
+    let work = work("mx-breaks");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "mx/Use.java",
+        r#"package mx; public class Use { public static void run() {
+    throw new AssertionError("OBSERVED ran");
+} }"#,
+    )]);
+    let nested = jar(
+        json!({"schemaVersion":1,"id":"mixinextras","version":"0.4.1"}),
+        vec![],
+    );
+    let modjar = rt.jar(
+        "mx-breaks.jar",
+        json!({"id":"mxuser","version":"1","depends":{"mixinextras":"*"},
+               "breaks":{"mixinextras":">=0.5.0"},
+               "jars":[{"file":"META-INF/jars/mixinextras-fabric-0.4.1.jar"}],
+               "mixins":["mx.mixins.json"],"entrypoints":{"main":["mx.Use::run"]}}),
+        &["mx/Use"],
+        vec![
+            (
+                "mx.mixins.json",
+                br#"{"required":true,"package":"mx.mixin","mixins":[]}"#.to_vec(),
+            ),
+            ("META-INF/jars/mixinextras-fabric-0.4.1.jar", nested),
+        ],
+    );
+    let report = rt.launch(&[&modjar], "main", true, "");
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert!(
+        report.to_string().contains("breaks mixinextras"),
+        "{report}"
+    );
+    assert_eq!(observed(&report), "", "{report}");
+}

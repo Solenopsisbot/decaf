@@ -34,6 +34,11 @@ final class FailedWeaving implements Weaving {
     public void loaded(String name) {}
 
     @Override
+    public java.util.Map<String, String> keptTargets() {
+        return java.util.Map.of();
+    }
+
+    @Override
     public synchronized String[] counts() {
         return counts.toArray(String[]::new);
     }

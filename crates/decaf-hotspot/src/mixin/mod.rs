@@ -80,8 +80,8 @@ pub fn config_rows(
 /// Refuse a mod set in which Fabric would run another MixinExtras than the host's.
 ///
 /// Fabric resolves `mixinextras` like any mod id: a mod that nests a newer copy replaces the
-/// builtin one, and a mod that depends on a range without the builtin version selects a
-/// copy in that range or fails. The host's MixinExtras is fixed on the parent class path
+/// builtin one, and a mod whose `depends` range leaves the builtin version out, or whose
+/// `breaks` range takes it in, selects another copy or fails. The host's MixinExtras is fixed on the parent class path
 /// when the JVM starts, and H10's embedded launch shares that JVM, so Decaf cannot swap the
 /// copy per mod set; it refuses the launch instead of running 0.5.4 silently.
 fn mixinextras_matches(path: &str, id: &str, metadata: &Value) -> Result<(), String> {
@@ -97,15 +97,15 @@ fn mixinextras_matches(path: &str, id: &str, metadata: &Value) -> Result<(), Str
             ));
         }
     }
-    if let Some(matcher) = metadata
-        .get("depends")
-        .and_then(|deps| deps.get("mixinextras"))
-        && compat::admits(matcher, MIXINEXTRAS_VERSION) != Some(true)
-    {
-        return Err(format!(
-            "{path}: mod {id} depends on mixinextras {matcher}, which Decaf's MixinExtras \
-             {MIXINEXTRAS_VERSION} does not satisfy"
-        ));
+    for (key, wanted) in [("depends", true), ("breaks", false)] {
+        if let Some(matcher) = metadata.get(key).and_then(|deps| deps.get("mixinextras"))
+            && compat::admits(matcher, MIXINEXTRAS_VERSION) != Some(wanted)
+        {
+            return Err(format!(
+                "{path}: mod {id} {key} mixinextras {matcher}, so Fabric would not run the \
+                 builtin MixinExtras {MIXINEXTRAS_VERSION}, the only one Decaf runs"
+            ));
+        }
     }
     Ok(())
 }
@@ -259,6 +259,9 @@ mod tests {
         assert!(check("user", json!({"depends": {"mixinextras": ">=0.9.0"}})).is_err());
         assert!(check("user", json!({"depends": {"mixinextras": 5}})).is_err());
         assert!(check("user", json!({"depends": {"fabricloader": ">=0.15"}})).is_ok());
+        assert!(check("user", json!({"breaks": {"mixinextras": ">=0.5.0"}})).is_err());
+        assert!(check("user", json!({"breaks": {"mixinextras": "<0.5.0"}})).is_ok());
+        assert!(check("user", json!({"breaks": {"mixinextras": ">=banana"}})).is_err());
     }
 
     #[test]

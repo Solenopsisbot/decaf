@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.URL;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
@@ -23,6 +24,13 @@ public final class ClassInputs {
      * adds, not its jar resource.
      */
     private final ConcurrentHashMap<String, byte[]> woven = new ConcurrentHashMap<>();
+    /**
+     * H7: classes a selected mixin targets (internal name), each with a digest of the mixins
+     * that target it. Their fingerprint is never implied by the cache file name: it names the
+     * weave too, and is the same before and after the class is woven, so a rewrite that read
+     * it validates in any load order.
+     */
+    private volatile Map<String, String> kept = Map.of();
     private final ThreadLocal<Set<String>> recording = new ThreadLocal<>();
     private RewriteCache cache;
     /** Dependency values the cache file name already covers; see {@link RewriteCache}. */
@@ -78,20 +86,35 @@ public final class ClassInputs {
      * fingerprinted, because the parent's bytes are what the rewrite read.
      */
     public void dependLocal(String owner) {
-        if (childFirst.test(owner)) depend("@" + owner);
+        // H7: a mixin target's bytes are not the jar's, so its dependency is always recorded.
+        if (childFirst.test(owner) && !kept.containsKey(owner)) depend("@" + owner);
         else depend(owner);
     }
 
     static String platformKey(String owner) { return "^" + owner; }
 
     /**
-     * H7: {@code owner} is defined from these woven bytes. Later reads answer them, and its
-     * fingerprint becomes their digest, so a cached rewrite that read the woven hierarchy is
-     * keyed by it. Call before the class's own rewrite.
+     * H7: {@code owner} is defined from these woven bytes; later reads answer them. Its
+     * fingerprint stays the {@link #kept} value. Call before the class's own rewrite.
      */
     public void woven(String owner, byte[] bytes) {
         woven.put(owner, bytes);
-        hashes.put(owner, "mixin:" + digest(bytes));
+    }
+
+    /** H7: the selected weave's targets (internal names), each with a digest of its mixins. */
+    public void kept(Map<String, String> targets) {
+        this.kept = Map.copyOf(targets);
+    }
+
+    /** H7: whether a selected mixin targets {@code owner}, an internal name. */
+    public boolean keptTarget(String owner) {
+        return kept.containsKey(owner);
+    }
+
+    /** {@code base} for most classes; for a mixin target, a value that also names its weave. */
+    private String weaveValue(String owner, String base) {
+        String weave = kept.get(owner);
+        return weave == null ? base : "kept:" + base + ":" + weave;
     }
 
     public byte[] bytes(String owner) {
@@ -102,7 +125,7 @@ public final class ClassInputs {
         if (url == null) return null;
         try (var in = open(url)) {
             byte[] bytes = in.readAllBytes();
-            if (tracking()) hashes.putIfAbsent(owner, fingerprint(url, bytes));
+            if (tracking()) hashes.putIfAbsent(owner, weaveValue(owner, fingerprint(url, bytes)));
             return bytes;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -110,21 +133,23 @@ public final class ClassInputs {
     }
 
     String hash(String key) {
-        return hashes.computeIfAbsent(key, name -> {
-            if (name.startsWith("^")) return PLATFORM;
-            if (name.startsWith("@")) return "local";
-            // Answer from memory only when the loader would load this name from a local jar:
-            // a class the parent and a mod jar both hold is loaded from the parent's copy,
-            // so a parent-first name must be resolved through the loader's real lookup.
-            if (cache != null) {
-                String local = cache.localFingerprint(name);
-                if (local != null && childFirst.test(name)) return "mod:" + local;
-            }
-            if (Policy.jdk(name)) return PLATFORM;
-            URL url = resource.apply(name + ".class");
-            if (url == null) return "-";
-            return fingerprint(url, null);
-        });
+        return hashes.computeIfAbsent(key, name -> weaveValue(name, baseHash(name)));
+    }
+
+    private String baseHash(String name) {
+        if (name.startsWith("^")) return PLATFORM;
+        if (name.startsWith("@")) return "local";
+        // Answer from memory only when the loader would load this name from a local jar:
+        // a class the parent and a mod jar both hold is loaded from the parent's copy,
+        // so a parent-first name must be resolved through the loader's real lookup.
+        if (cache != null) {
+            String local = cache.localFingerprint(name);
+            if (local != null && childFirst.test(name)) return "mod:" + local;
+        }
+        if (Policy.jdk(name)) return PLATFORM;
+        URL url = resource.apply(name + ".class");
+        if (url == null) return "-";
+        return fingerprint(url, null);
     }
 
     private String fingerprint(URL url, byte[] bytes) {

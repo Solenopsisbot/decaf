@@ -100,7 +100,11 @@ public final class RewriteCache {
     private final Map<String, JarCache> localClasses = new HashMap<>();
     private final ClassInputs inputs;
 
-    public RewriteCache(ClassInputs inputs, Path facts, URL[] sources, Class<?> loaderType) {
+    /**
+     * @param context what else decides a rewrite and is not in the jars, the facts or the
+     *     transformer: H7's weave context (side, Mixin build, selected configs), or empty
+     */
+    public RewriteCache(ClassInputs inputs, Path facts, URL[] sources, Class<?> loaderType, String context) {
         this.inputs = inputs;
         String root = System.getProperty("decaf.rewrite.cache");
         if (root != null && (root.isBlank() || root.equals("off")) || sources.length == 0) return;
@@ -129,7 +133,10 @@ public final class RewriteCache {
                 pack.append('\n').append(fingerprint);
             }
             var version = JDK + "\n" + transformer + "\n" + loader + "\n" + loaderType.getName() + "\n" +
-                    ClassInputs.digest(Files.readAllBytes(facts)) + pack;
+                    ClassInputs.digest(Files.readAllBytes(facts)) + pack +
+                    // H7: a weave changes the classes every rewrite reads, so a launch with another
+                    // side, Mixin build or config selection writes another file.
+                    (context.isEmpty() ? "" : "\nweave\n" + context);
             inputs.localJars(this);
             // Dependencies that this version string already names never need per-entry validation:
             // the cache file they belong to changes name with the JDK, the jars or the transformer.
@@ -291,6 +298,13 @@ public final class RewriteCache {
     String localFingerprint(String owner) {
         JarCache cache = localClasses.get(owner);
         return cache == null ? null : cache.fingerprint;
+    }
+
+    /** H7: the fingerprint of the parent jar or directory a resource comes from, for the weave context. */
+    public static String libraryFingerprint(URL resource) {
+        if (resource == null) return "absent";
+        String jar = parentFingerprint(resource);
+        return jar != null ? jar : resource.toExternalForm();
     }
 
     /** The fingerprint of a class in a parent jar: the jar's CRC32 and size; null for anything else. */

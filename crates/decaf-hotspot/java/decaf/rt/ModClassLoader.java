@@ -92,10 +92,18 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     public ModClassLoader(String[] jars, String facts, ClassLoader parent) throws IOException {
+        this(jars, facts, parent, "");
+    }
+
+    /**
+     * @param cacheContext H7: the weave context ({@code decaf.rt.mixin.Weaving#context}), which
+     *     names the rewrite cache file alongside the jars and facts; empty without a weave
+     */
+    protected ModClassLoader(String[] jars, String facts, ClassLoader parent, String cacheContext) throws IOException {
         super(urls(jars), parent);
         inputs.childFirst(this::childFirst);
         Boundary.initializeLogging();
-        rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass());
+        rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass(), cacheContext);
         // Facts are scanned in place: a cold JVM must not load BufferedReader or the regex engine
         // (String.split compiles a Pattern) on the way to the first mod.
         byte[] raw = Files.readAllBytes(Path.of(facts));
@@ -227,6 +235,17 @@ public class ModClassLoader extends URLClassLoader {
         bytes = transform(woven, key);
         transformNanos += System.nanoTime() - t0;
         return defineClass(name, bytes, 0, bytes.length);
+    }
+
+    /**
+     * H7: the classes the selected mixins target (binary names), each with a digest of the
+     * mixins that target it. The rewrite cache records them by that value, never as implied by
+     * the jar, and H6 fails closed on a call it cannot resolve through one (see Rewrite).
+     */
+    protected void weaveTargets(java.util.Map<String, String> targets) {
+        var internal = new java.util.HashMap<String, String>();
+        targets.forEach((name, mixins) -> internal.put(name.replace('.', '/'), mixins));
+        inputs.kept(internal);
     }
 
     /**

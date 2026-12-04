@@ -39,7 +39,8 @@ final class FabricClassLoader extends ModClassLoader {
      */
     FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
             String[] weaveCounted, String side, String[] mixinRows) throws IOException {
-        super(jars, facts, FabricClassLoader.class.getClassLoader());
+        // H7: the weave context names the rewrite cache file (docs/hotspot/mixin.md, "Load path").
+        super(jars, facts, FabricClassLoader.class.getClassLoader(), Weaving.context(side, mixinRows));
         String[][] lists = {refused, counted, weaveRefused, weaveCounted};
         int total = 0;
         for (String[] list : lists) total += list.length;
@@ -51,6 +52,7 @@ final class FabricClassLoader extends ModClassLoader {
             @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
             @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
         }, side, mixinRows);
+        if (weaving != null) weaveTargets(weaving.keptTargets());
         int[] start = new int[lists.length];
         for (int l = 0, at = 0; l < lists.length; at += lists[l].length, l++) start[l] = at;
         // A class on a refused list wins over the same class on a counted one.
