@@ -100,7 +100,11 @@ def main():
         stage = Path(tmp)
         classes = stage / 'classes'
         runtime = here.parents[1] / 'java/decaf/rt'
-        subprocess.run(['javac', '--release', '25', '-d', classes, *sorted(runtime.rglob('*.java')),
+        # H7's decaf.rt.mixin.impl compiles only against the Mixin jars, and generating shims
+        # does not use it, so it is left out as tests/neoforge/build.sh leaves it out.
+        sources = [p for p in sorted(runtime.rglob('*.java'))
+                   if 'mixin/impl' not in p.relative_to(runtime).as_posix()]
+        subprocess.run(['javac', '--release', '25', '-d', classes, *sources,
                         *sorted(here.glob('*.java'))], check=True)
         inputs, origins = [], []
         for path in args.api:
