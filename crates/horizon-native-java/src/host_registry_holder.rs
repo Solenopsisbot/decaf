@@ -564,6 +564,11 @@ fn registry_call(
                 return Some(Ok(Value::Int(1)));
             }
             if matches!(registry, "minecraft:block" | "minecraft:item") {
+                // H2 (decaf-hotspot's bridge) answers this without building the entry's
+                // handle. #723 (registry entries, on `main`) reworks this lookup: when the two
+                // meet, this no-handle check must stay inside #723's `Entry::PresentVanilla`
+                // case, so an id #723 finds removed or replaced is not answered from the
+                // vanilla table.
                 if vanilla_block_or_item(registry, &id) {
                     return Some(Ok(Value::Int(1)));
                 }

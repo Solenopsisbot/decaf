@@ -309,4 +309,93 @@ mod tests {
             host.set_game_event_firing(None);
         }
     }
+
+    /// The rows `invoke_linked_instance` answers itself (a registry's `containsKey`, the Forge
+    /// bus's `post` and a plain list's `size`) give `invoke_instance`'s answers, and leave the
+    /// host as it does: the same recorded calls, counted calls and posted events.
+    #[test]
+    fn linked_common_rows_are_the_general_paths_answer() {
+        let member = |owner: &str, name: &str, descriptor: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        const FORGE_BUS: &str = "net/minecraftforge/eventbus/api/IEventBus";
+        let contains = member(
+            "net/minecraft/core/Registry",
+            "containsKey",
+            "(Lnet/minecraft/resources/Identifier;)Z",
+        );
+        let post = member(
+            FORGE_BUS,
+            "post",
+            "(Lnet/minecraftforge/eventbus/api/Event;)Z",
+        );
+        let size = member("java/util/List", "size", "()I");
+        let singleton = member(
+            "java/util/Collections",
+            "singletonList",
+            "(Ljava/lang/Object;)Ljava/util/List;",
+        );
+        // Two hosts built the same way: one takes the general path, one the linked rows.
+        let build = || {
+            let mut host = StdHost::with_counted_history();
+            let list = host.invoke(&singleton, &[Value::Ref(None)]).unwrap();
+            (host, list)
+        };
+        let (mut general, list) = build();
+        let (mut linked, linked_list) = build();
+        assert_eq!(list, linked_list);
+        let entity_types = crate::runtime::host_registry::registry("minecraft:entity_type");
+        let blocks = crate::runtime::host_registry::registry("minecraft:block");
+        let id = |path: &str| vec![crate::runtime::host_ids::identifier("minecraft", path)];
+        let bus = Value::Ref(Some(FORGE_BUS.into()));
+        let cases = [
+            (&contains, &entity_types, id("pig")),
+            (&contains, &entity_types, id("no_such_mob")),
+            (&contains, &blocks, id("stone")),
+            (&contains, &blocks, id("no_such_block")),
+            (
+                &post,
+                &bus,
+                vec![crate::runtime::host_events::posted_event("linked", false)],
+            ),
+            (
+                &post,
+                &bus,
+                vec![crate::runtime::host_events::posted_event("linked", true)],
+            ),
+            (&size, &list, Vec::new()),
+        ];
+        let mut answers = Vec::new();
+        for (member, receiver, args) in &cases {
+            let expected = format!("{:?}", general.invoke_instance(member, receiver, args));
+            let actual = format!(
+                "{:?}",
+                linked.invoke_linked_instance(member, receiver, args)
+            );
+            assert_eq!(
+                actual, expected,
+                "{}#{} {args:?}",
+                member.owner, member.name
+            );
+            answers.push(actual);
+        }
+        // The vanilla ids and the list answer; an id outside the vanilla tables is counted
+        // on both paths, never answered false.
+        let int = |value| format!("{:?}", Ok::<_, NativeError>(Value::Int(value)));
+        assert_eq!(answers[0], int(1));
+        assert_eq!(answers[2], int(1));
+        assert_eq!(answers[6], int(1));
+        assert_eq!(
+            linked.unknown_host_call_count(),
+            2,
+            "{:?}",
+            linked.unknown_host_calls()
+        );
+        assert_eq!(linked.calls(), general.calls());
+        assert_eq!(linked.unknown_host_calls(), general.unknown_host_calls());
+        assert_eq!(linked.posted_event_count(), general.posted_event_count());
+        assert_eq!(linked.posted_event_count(), 2);
+    }
 }
