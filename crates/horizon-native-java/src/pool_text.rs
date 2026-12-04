@@ -143,6 +143,13 @@ pub(crate) fn intern(mut text: String) -> PoolText {
     PoolText(TEXT.intern(text))
 }
 
+/// Scale-2 (docs/hotspot/scale.md): release now the interned text no live pool holds, which
+/// the table otherwise keeps until it next doubles. For an embedder that has just dropped most
+/// of the classes it parsed (`LinkedClassTable::make_dormant`); no answer changes.
+pub fn release_unused() {
+    TEXT.sweep();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

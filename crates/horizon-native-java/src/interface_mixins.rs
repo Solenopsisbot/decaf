@@ -253,8 +253,10 @@ pub(crate) enum FinalStaticPut {
 
 /// Detailed member breakdown of one `@Mixin` class.
 #[derive(Debug, Clone)]
-struct MixinClassDetails {
+pub(crate) struct MixinClassDetails {
     mixin: String,
+    /// The class's own superclass, where [`finish_superclass_chain`] starts.
+    super_name: String,
     targets: Vec<String>,
     is_interface: bool,
     interfaces: Vec<String>,
@@ -321,6 +323,41 @@ pub(crate) struct RuntimeMixinIndex {
 
 /// The table [`RuntimeMixinIndex::meta`] values are interned through.
 static MIXIN_META: crate::interner::Interner<MixinClassMeta> = crate::interner::Interner::new();
+
+/// What a linked Mixin class's [`MixinClassMeta`] depends on besides the class itself: the
+/// superclass walk and the targets it is active for as an interface injection. Two
+/// runtimes that agree on these build equal metadata ([`RuntimeMixinIndex::register_linked`]).
+#[derive(PartialEq, Eq)]
+struct LinkedMetaKey {
+    chain_fields: BTreeSet<(String, String)>,
+    extends_game_class: bool,
+    active_interface_targets: BTreeSet<String>,
+}
+
+/// Scale-2 (docs/hotspot/scale.md): the interned metadata each linked Mixin class was given,
+/// by class name and [`LinkedMetaKey`], kept in the linked class table and cleared with its
+/// other caches. Every primary jar's runtime index registers every linked Mixin class; this
+/// lets the 2nd to Nth registration reuse the `Arc` interning would hand back anyway, instead
+/// of cloning the class's details and hashing them into [`MIXIN_META`] again. A cache: an
+/// empty one answers the same.
+#[derive(Default)]
+pub(crate) struct LinkedMetaMemo(
+    std::sync::Mutex<
+        crate::fx_hash::FxHashMap<String, Vec<(LinkedMetaKey, std::sync::Arc<MixinClassMeta>)>>,
+    >,
+);
+
+impl Clone for LinkedMetaMemo {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for LinkedMetaMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkedMetaMemo")
+    }
+}
 
 /// Non-private, non-static methods declared by `java/lang/Object`.
 const JAVA_OBJECT_METHODS: &[(&str, &str)] = &[
@@ -731,7 +768,18 @@ pub(crate) struct FailedTarget {
 
 /// Key for sharing immutable per-`(jar, side, linked_classes, host_precedence)` runtime
 /// caches across invocations on the same [`NativeJar`].
-pub(crate) type RuntimeCacheKey = (MixinSide, u64, crate::class_precedence::HostClassPrecedence);
+///
+/// The last element is whether a config plugin is running
+/// ([`crate::mixin_plugins::running_config_plugins`]). While one runs, every runtime sees
+/// the same fixed inputs instead of the jar's own (no plugin answers, no failed required
+/// targets), so its cache is a different function of the same key: it gets its own slot,
+/// shared by every invocation of that plugin mode, and never mixes with the ordinary one.
+pub(crate) type RuntimeCacheKey = (
+    MixinSide,
+    u64,
+    crate::class_precedence::HostClassPrecedence,
+    bool,
+);
 
 /// Maximum distinct `(side, linked_table, host_precedence)` caches kept per [`NativeJar`].
 const MAX_RUNTIME_CACHES_PER_JAR: usize = 32;
@@ -959,11 +1007,15 @@ impl RuntimeMixinState {
     /// Build state for a real `NativeJar` invocation pinned to an explicit physical side,
     /// sharing immutable per-jar caches when the host's class-precedence rule is cacheable.
     pub(crate) fn from_jar_side_host<H: Host>(jar: &NativeJar, side: MixinSide, host: &H) -> Self {
-        let cache = if crate::mixin_plugins::running_config_plugins() {
-            std::sync::Arc::new(SharedRuntimeCache::default())
-        } else if let Some(precedence) = host.class_precedence_key() {
+        // A config plugin's invocations used to start from an empty cache each, so every
+        // one rebuilt the Mixin index over the whole linked pack: with a plugin per mod,
+        // quadratic in the pack (docs/hotspot/scale.md, scale-2). They now share one cache
+        // in the plugin-mode slot of the key.
+        let cache = if let Some(precedence) = host.class_precedence_key() {
             let linked_id = host.linked_class_table().map_or(0, |t| t.cache_id());
-            jar.meta_cache.runtime_cache((side, linked_id, precedence))
+            let plugins = crate::mixin_plugins::running_config_plugins();
+            jar.meta_cache
+                .runtime_cache((side, linked_id, precedence, plugins))
         } else {
             std::sync::Arc::new(SharedRuntimeCache::default())
         };
@@ -1227,6 +1279,17 @@ fn inspect_mixin_class<'a>(
     class: &ClassFile,
     lookup: impl Fn(&str) -> Option<&'a ClassFile>,
 ) -> Option<MixinClassDetails> {
+    let mut details = inspect_mixin_class_own(class)?;
+    finish_superclass_chain(&mut details, lookup);
+    Some(details)
+}
+
+/// The part of [`inspect_mixin_class`] that reads `class` alone: everything but the fields
+/// its superclass chain declares and whether that chain ends in a game class, which depend
+/// on where the caller resolves a superclass. It is a function of the class file only, so a
+/// linked table computes it once per linked `@Mixin` class
+/// ([`crate::LinkedClassTable::mixin_class_details`]) instead of once per runtime index.
+pub(crate) fn inspect_mixin_class_own(class: &ClassFile) -> Option<MixinClassDetails> {
     let targets = class_targets(class);
     if targets.is_empty() {
         return None;
@@ -1334,27 +1397,15 @@ fn inspect_mixin_class<'a>(
         && init_writes_added_field(class, &added_instance_fields);
 
     let mut declared_chain_fields = BTreeSet::new();
-    let mut exit = class.super_name.clone();
     for field in &class.fields {
         declared_chain_fields.insert((field.name.to_string(), field.descriptor.to_string()));
     }
-    for _ in 0..crate::MAX_SUPERCLASS_WALK {
-        let Some(super_file) = lookup(&exit) else {
-            break;
-        };
-        for field in &super_file.fields {
-            declared_chain_fields.insert((field.name.to_string(), field.descriptor.to_string()));
-        }
-        if super_file.super_name.is_empty() || super_file.super_name == exit {
-            exit.clear();
-            break;
-        }
-        exit = super_file.super_name.clone();
-    }
-    let extends_game_class = lookup(&exit).is_none() && is_game_class(&exit);
+    // Set by `finish_superclass_chain`.
+    let extends_game_class = false;
 
     Some(MixinClassDetails {
         mixin: class.name.clone(),
+        super_name: class.super_name.clone(),
         targets,
         is_interface,
         interfaces,
@@ -1371,6 +1422,44 @@ fn inspect_mixin_class<'a>(
         declared_chain_fields,
         invalid,
     })
+}
+
+/// The superclass half of [`inspect_mixin_class`]: add the fields every superclass `lookup`
+/// resolves declares to `details.declared_chain_fields`, and record whether the chain leaves
+/// the resolvable classes at a game class.
+fn finish_superclass_chain<'a>(
+    details: &mut MixinClassDetails,
+    lookup: impl Fn(&str) -> Option<&'a ClassFile>,
+) {
+    let (fields, extends_game_class) = superclass_chain(&details.super_name, lookup);
+    details.declared_chain_fields.extend(fields);
+    details.extends_game_class = extends_game_class;
+}
+
+/// The fields every superclass from `super_name` that `lookup` resolves declares, and whether
+/// the chain leaves the resolvable classes at a game class: the part of a Mixin class's
+/// details that depends on the runtime asking ([`finish_superclass_chain`]).
+fn superclass_chain<'a>(
+    super_name: &str,
+    lookup: impl Fn(&str) -> Option<&'a ClassFile>,
+) -> (BTreeSet<(String, String)>, bool) {
+    let mut fields = BTreeSet::new();
+    let mut exit = super_name.to_owned();
+    for _ in 0..crate::MAX_SUPERCLASS_WALK {
+        let Some(super_file) = lookup(&exit) else {
+            break;
+        };
+        for field in &super_file.fields {
+            fields.insert((field.name.to_string(), field.descriptor.to_string()));
+        }
+        if super_file.super_name.is_empty() || super_file.super_name == exit {
+            exit.clear();
+            break;
+        }
+        exit = super_file.super_name.clone();
+    }
+    let extends_game_class = lookup(&exit).is_none() && is_game_class(&exit);
+    (fields, extends_game_class)
 }
 
 /// Whether any constructor (`<init>`) of `class` executes `putfield` (`0xb5`) targeting
@@ -1952,6 +2041,14 @@ impl<H: Host> Runtime<'_, H> {
                 );
             }
 
+            // Only a linked class that carries `@Mixin` can register below: a name whose
+            // linked class has none either resolves to the primary jar's class (seen in
+            // step 1) or to that same linked class, which registers nothing, and no later
+            // step looks at it again. Walking just those names keeps this build linear in
+            // the pack's Mixin classes rather than in all of its classes (scale-2).
+            let annotated = self.linked.mixin_class_details();
+            let memo = self.linked.linked_meta_memo();
+
             // 2. Linked jar classes (gated by each linked jar's own mixin configs and plugins).
             if let Some(side) = self.mixin_index.side {
                 for set in self.linked.mixin_config_sets() {
@@ -1959,19 +2056,23 @@ impl<H: Host> Runtime<'_, H> {
                         MixinSide::Server => &set.server_plugins,
                         MixinSide::Client => &set.client_plugins,
                     };
-                    for class_name in &set.classes {
+                    for class_name in set.classes.iter().filter(|n| annotated.contains_key(*n)) {
                         if !seen_mixins.insert(class_name.clone()) {
                             continue;
                         }
-                        let Some(class) = self.class(class_name) else {
+                        // `self.class` would resolve it: not the primary's (seen in step 1),
+                        // so the linked class, unless the host models that name. Asked
+                        // without parsing it, which a dormant linked class would need.
+                        if !self.has_class(class_name) {
                             continue;
-                        };
+                        }
                         let reg = MixinRegistration {
                             is_primary: false,
                             primary_has_no_configs: false,
                         };
-                        index.register_class(
-                            class,
+                        index.register_linked(
+                            annotated[class_name].as_ref(),
+                            memo,
                             reg,
                             |target| {
                                 mixin_config_gate_with_plugins(
@@ -1993,11 +2094,8 @@ impl<H: Host> Runtime<'_, H> {
 
             // Also record non-config-listed linked mixin classes' shadow metadata so
             // calling/reading them cannot silently bypass `@Shadow` checks.
-            for (class_name, class) in self.linked.all_classes() {
+            for (class_name, own) in annotated {
                 if !seen_mixins.insert(class_name.clone()) {
-                    continue;
-                }
-                if mixin_annotations(class).is_empty() {
                     continue;
                 }
                 let reg = MixinRegistration {
@@ -2005,8 +2103,9 @@ impl<H: Host> Runtime<'_, H> {
                     primary_has_no_configs: false,
                 };
                 let unconfigured = !self.mixin_index.require_config;
-                index.register_class(
-                    class,
+                index.register_linked(
+                    own.as_ref(),
+                    memo,
                     reg,
                     |_target| unconfigured,
                     |target| self.classes.contains_key(target),
@@ -3230,6 +3329,93 @@ impl RuntimeMixinIndex {
         let Some(details) = inspect_mixin_class(class, lookup) else {
             return;
         };
+        self.register_details(details, reg, config_active_for_target, is_jar_local);
+    }
+
+    /// [`Self::register_class`] for a linked class whose own details the linked table
+    /// already holds ([`crate::LinkedClassTable::mixin_class_details`]): only the
+    /// superclass walk, which depends on this runtime's class resolution, runs here.
+    fn register_linked<'a>(
+        &mut self,
+        own: Option<&std::sync::Arc<MixinClassDetails>>,
+        memo: &LinkedMetaMemo,
+        reg: MixinRegistration,
+        config_active_for_target: impl Fn(&str) -> bool,
+        is_jar_local: impl Fn(&str) -> bool,
+        lookup: impl Fn(&str) -> Option<&'a ClassFile>,
+    ) {
+        let Some(own) = own else {
+            return;
+        };
+        let (chain_fields, extends_game_class) = superclass_chain(&own.super_name, lookup);
+        let active_interface_targets = self.place(own, reg, config_active_for_target, is_jar_local);
+        let key = LinkedMetaKey {
+            chain_fields,
+            extends_game_class,
+            active_interface_targets,
+        };
+        // The same value `register_details` would intern for `own` finished by this walk.
+        let mut memo = memo.0.lock().unwrap_or_else(|p| p.into_inner());
+        let known = memo.entry(own.mixin.clone()).or_default();
+        let meta = match known.iter().find(|(k, _)| *k == key) {
+            Some((_, meta)) => std::sync::Arc::clone(meta),
+            None => {
+                let mut declared_chain_fields = own.declared_chain_fields.clone();
+                declared_chain_fields.extend(key.chain_fields.iter().cloned());
+                let meta = MIXIN_META.intern(MixinClassMeta {
+                    targets: own.targets.clone(),
+                    active_interface_targets: key.active_interface_targets.clone(),
+                    added_instance_fields: own.added_instance_fields.clone(),
+                    shadow_fields: own.shadow_fields.clone(),
+                    static_shadow_fields: own.static_shadow_fields.clone(),
+                    shadow_methods: own.shadow_methods.clone(),
+                    has_initializer: own.has_initializer,
+                    extends_game_class: key.extends_game_class,
+                    declared_chain_fields,
+                    invalid: own.invalid.clone(),
+                });
+                known.push((key, std::sync::Arc::clone(&meta)));
+                meta
+            }
+        };
+        self.meta.insert(own.mixin.clone(), meta);
+    }
+
+    fn register_details(
+        &mut self,
+        details: MixinClassDetails,
+        reg: MixinRegistration,
+        config_active_for_target: impl Fn(&str) -> bool,
+        is_jar_local: impl Fn(&str) -> bool,
+    ) {
+        let active_interface_targets =
+            self.place(&details, reg, config_active_for_target, is_jar_local);
+        self.meta.insert(
+            details.mixin,
+            MIXIN_META.intern(MixinClassMeta {
+                targets: details.targets,
+                active_interface_targets,
+                added_instance_fields: details.added_instance_fields,
+                shadow_fields: details.shadow_fields,
+                static_shadow_fields: details.static_shadow_fields,
+                shadow_methods: details.shadow_methods,
+                has_initializer: details.has_initializer,
+                extends_game_class: details.extends_game_class,
+                declared_chain_fields: details.declared_chain_fields,
+                invalid: details.invalid,
+            }),
+        );
+    }
+
+    /// Enter `details`' class under each target it is active for ([`Self::by_target`],
+    /// [`Self::interface_by_target`]); answers the targets it injects interfaces into.
+    fn place(
+        &mut self,
+        details: &MixinClassDetails,
+        reg: MixinRegistration,
+        config_active_for_target: impl Fn(&str) -> bool,
+        is_jar_local: impl Fn(&str) -> bool,
+    ) -> BTreeSet<String> {
         let is_interface_injection = !details.is_interface && !details.interfaces.is_empty();
         let mut active_interface_targets = BTreeSet::new();
         // A class real Mixin rejects (`InvalidMixinException`) is applied to no target:
@@ -3288,21 +3474,7 @@ impl RuntimeMixinIndex {
                     });
             }
         }
-        self.meta.insert(
-            details.mixin,
-            MIXIN_META.intern(MixinClassMeta {
-                targets: details.targets,
-                active_interface_targets,
-                added_instance_fields: details.added_instance_fields,
-                shadow_fields: details.shadow_fields,
-                static_shadow_fields: details.static_shadow_fields,
-                shadow_methods: details.shadow_methods,
-                has_initializer: details.has_initializer,
-                extends_game_class: details.extends_game_class,
-                declared_chain_fields: details.declared_chain_fields,
-                invalid: details.invalid,
-            }),
-        );
+        active_interface_targets
     }
 }
 

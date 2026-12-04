@@ -5982,6 +5982,12 @@ impl StdHost {
         self
     }
 
+    /// Scale-2: [`LinkedClassTable::make_dormant`] on this host's linked classes. Call it when
+    /// the interpreter's own work over the pack is done and another engine runs the bytecode.
+    pub fn make_linked_classes_dormant(&mut self) -> usize {
+        Arc::make_mut(&mut self.linked_classes).make_dormant()
+    }
+
     /// Link the classes of another jar so this jar's symbols resolve against
     /// them.
     ///
@@ -21933,6 +21939,11 @@ struct PoolRefCache {
 /// and on-demand attribute readers never re-parse the constant pool.
 #[derive(Debug, Clone, Default)]
 struct ClassParsedMeta {
+    /// Scale-2: these values are exactly what [`ClassFile::parse_backed`] makes of
+    /// [`ClassBody::raw`], so parsing `raw` again gives them back
+    /// ([`ClassFile::dormant`]). False for a hand-built body and once a body is changed
+    /// through `DerefMut`.
+    reparsable: bool,
     access_flags: Option<u16>,
     interfaces: Vec<String>,
     /// Byte offset in [`ClassFile::raw`] immediately following the constant pool.
@@ -21986,7 +21997,10 @@ impl std::ops::DerefMut for ClassFile {
     /// when every clone was a deep copy. Only hand-built classes in tests
     /// mutate a parsed class.
     fn deref_mut(&mut self) -> &mut ClassBody {
-        Arc::make_mut(&mut self.0)
+        let body = Arc::make_mut(&mut self.0);
+        // The caller may change it: no longer what parsing `raw` gives.
+        body.meta.reparsable = false;
+        body
     }
 }
 
@@ -22116,6 +22130,7 @@ impl ClassFile {
                 annotations,
                 raw,
                 meta: ClassParsedMeta {
+                    reparsable: true,
                     access_flags: Some(access),
                     interfaces,
                     pool_end,
@@ -22125,6 +22140,23 @@ impl ClassFile {
             .into(),
             warnings,
         ))
+    }
+
+    /// Scale-2: the bytes this class can be parsed back from, when its values are exactly
+    /// what parsing them gave ([`ClassParsedMeta::reparsable`]). A holder that keeps only
+    /// these and calls [`Self::revive`] on first use answers every read as before.
+    pub(crate) fn dormant(&self) -> Option<Arc<JarBytes>> {
+        self.meta.reparsable.then(|| Arc::clone(&self.raw))
+    }
+
+    /// Parse a [`Self::dormant`] class again: the same parser over the same bytes, which
+    /// parsed when the jar loaded. The kept bytes are checked against their CRC-32 and length
+    /// when they inflate ([`JarBytes`]), so a failure here is a broken invariant.
+    pub(crate) fn revive(raw: &Arc<JarBytes>) -> Self {
+        LINKED_CLASS_REVIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self::parse_backed(raw.bytes(), Arc::clone(raw))
+            .expect("a class that parsed when its jar loaded parses again from the same bytes")
+            .0
     }
 
     /// Re-encode this class file.
@@ -22979,7 +23011,7 @@ pub struct LinkedClassTable {
     metadata_only: bool,
     /// Every linked class in class-path order: the first jar that declares a
     /// name keeps it, which is the precedence a JVM class path applies.
-    classes: BTreeMap<String, ClassFile>,
+    classes: BTreeMap<String, LinkedClass>,
     /// The class names each jar declared, kept so a jar stays a named row
     /// even when every class it holds is shadowed by an earlier jar.
     jars: BTreeMap<String, BTreeSet<String>>,
@@ -23000,7 +23032,59 @@ pub struct LinkedClassTable {
     mixin_configs: Vec<LinkedMixinConfigSet>,
     /// Monotonic identity bumped on every mutation; `0` for an empty table.
     cache_id: u64,
+    /// The names in [`Self::classes`] whose class carries a `@Mixin` annotation, each with
+    /// what the class says of itself as a mixin (`None` when it names no target), computed
+    /// on first use and cleared by every mutation ([`Self::bump_cache_id`]). The runtime
+    /// Mixin index walks these instead of every linked class and reuses the details, where
+    /// it used to inspect every linked mixin again for each primary jar (scale-2).
+    mixin_annotated: std::sync::OnceLock<Arc<LinkedMixinDetails>>,
+    /// The metadata the runtime Mixin indexes built for these classes, shared by every
+    /// primary jar's index and cleared by every mutation (scale-2).
+    linked_meta: interface_mixins::LinkedMetaMemo,
 }
+
+pub use pool_text::release_unused as release_unused_pool_text;
+
+/// Scale-2: how many dormant linked classes were parsed again ([`ClassFile::revive`]).
+static LINKED_CLASS_REVIVALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many linked classes [`LinkedClassTable::make_dormant`] put to sleep were parsed again
+/// because something read them, process-wide. For pack measurements (docs/hotspot/scale.md).
+pub fn linked_class_revivals() -> u64 {
+    LINKED_CLASS_REVIVALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One class of a [`LinkedClassTable`]: parsed, or (scale-2, [`LinkedClassTable::make_dormant`])
+/// only the bytes it was parsed from, parsed again the first time it is read.
+#[derive(Debug, Clone)]
+struct LinkedClass {
+    parsed: std::sync::OnceLock<ClassFile>,
+    /// Set only while `parsed` may be empty.
+    raw: Option<Arc<JarBytes>>,
+}
+
+impl LinkedClass {
+    fn parsed(class: ClassFile) -> Self {
+        Self {
+            parsed: std::sync::OnceLock::from(class),
+            raw: None,
+        }
+    }
+
+    fn get(&self) -> &ClassFile {
+        self.parsed.get_or_init(|| {
+            ClassFile::revive(
+                self.raw
+                    .as_ref()
+                    .expect("a linked class is parsed or keeps its bytes"),
+            )
+        })
+    }
+}
+
+/// [`LinkedClassTable::mixin_class_details`]: linked `@Mixin` class name to its own details.
+pub(crate) type LinkedMixinDetails =
+    BTreeMap<String, Option<Arc<interface_mixins::MixinClassDetails>>>;
 
 static NEXT_LINKED_TABLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -23178,7 +23262,9 @@ impl LinkedClassTable {
         for (name, class) in table {
             // An earlier jar's class keeps the name; later jars only add what
             // the class path has not resolved yet.
-            self.classes.entry(name).or_insert(class);
+            self.classes
+                .entry(name)
+                .or_insert_with(|| LinkedClass::parsed(class));
         }
         self.bump_cache_id();
         Ok(added)
@@ -23189,21 +23275,76 @@ impl LinkedClassTable {
     }
 
     pub(crate) fn bump_cache_id(&mut self) {
+        self.mixin_annotated = std::sync::OnceLock::new();
+        self.linked_meta = interface_mixins::LinkedMetaMemo::default();
         self.cache_id = next_linked_table_id();
     }
 
     /// Resolve one class by its internal name, or `None` when no linked jar
     /// declares it.
     pub fn get(&self, name: &str) -> Option<&ClassFile> {
-        self.classes.get(name)
+        self.classes.get(name).map(LinkedClass::get)
+    }
+
+    /// Scale-2 (docs/hotspot/scale.md): drop the parsed form of every linked class that can
+    /// be parsed back from the bytes it keeps ([`ClassFile::dormant`]), keeping those bytes.
+    /// A later [`Self::get`] parses the class again, with the same parser over the same
+    /// bytes, so every answer stays the same; a class nobody reads again costs only its
+    /// bytes. The table's classes and identity do not change, so its caches stay valid.
+    ///
+    /// For an embedder that runs the linked bytecode elsewhere (Decaf-on-HotSpot, where the
+    /// JVM runs mod code) and keeps the table for the few classes the interpreter may still
+    /// read. Answers how many classes went dormant.
+    pub fn make_dormant(&mut self) -> usize {
+        // The Mixin index reads every linked class's annotations: take them now, while parsed.
+        let _ = self.mixin_class_details();
+        let mut slept = 0;
+        for entry in self.classes.values_mut() {
+            let Some(raw) = entry.parsed.get().and_then(ClassFile::dormant) else {
+                continue;
+            };
+            *entry = LinkedClass {
+                parsed: std::sync::OnceLock::new(),
+                raw: Some(raw),
+            };
+            slept += 1;
+        }
+        slept
+    }
+
+    /// See [`interface_mixins::LinkedMetaMemo`].
+    pub(crate) fn linked_meta_memo(&self) -> &interface_mixins::LinkedMetaMemo {
+        &self.linked_meta
     }
 
     pub(crate) fn mixin_config_sets(&self) -> &[LinkedMixinConfigSet] {
         &self.mixin_configs
     }
 
-    pub(crate) fn all_classes(&self) -> &BTreeMap<String, ClassFile> {
-        &self.classes
+    /// The linked class names whose (first-wins) class has a `@Mixin` annotation, in name
+    /// order, each with [`interface_mixins::inspect_mixin_class_own`] of that class: the
+    /// only linked classes the runtime Mixin index can register.
+    pub(crate) fn mixin_class_details(&self) -> &LinkedMixinDetails {
+        self.mixin_annotated.get_or_init(|| {
+            Arc::new(
+                self.classes
+                    .iter()
+                    .map(|(name, entry)| (name, entry.get()))
+                    .filter(|(_, class)| {
+                        class
+                            .annotations
+                            .iter()
+                            .any(|a| a.descriptor == MIXIN_ANNOTATION_DESCRIPTOR)
+                    })
+                    .map(|(name, class)| {
+                        (
+                            name.clone(),
+                            interface_mixins::inspect_mixin_class_own(class).map(Arc::new),
+                        )
+                    })
+                    .collect(),
+            )
+        })
     }
 
     /// Whether any linked jar declares `name`.

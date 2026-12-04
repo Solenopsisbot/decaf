@@ -64,6 +64,21 @@ impl<T: Eq + Hash> Interner<T> {
         table.set.insert(Arc::clone(&fresh));
         fresh
     }
+
+    /// Drop now every entry only the table still holds, as the next growth sweep would, and
+    /// give back the table's spare capacity. Interning answers the same afterwards: a value
+    /// nobody holds is interned afresh the next time it comes.
+    pub(crate) fn sweep(&self) {
+        let mut guard = self
+            .table
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(table) = guard.as_mut() {
+            table.set.retain(|held| Arc::strong_count(held) > 1);
+            table.set.shrink_to_fit();
+            table.sweep_at = (table.set.len() * 2).max(MIN_SWEEP);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -92,5 +107,20 @@ mod tests {
         let set = &guard.as_ref().unwrap().set;
         assert!(set.len() < MIN_SWEEP * 2, "dropped values were swept");
         assert!(set.contains(&kept), "a held value is never swept");
+    }
+
+    #[test]
+    fn an_explicit_sweep_keeps_exactly_the_held_values() {
+        static TABLE: Interner<u32> = Interner::new();
+        let kept = TABLE.intern(7);
+        drop(TABLE.intern(8));
+        TABLE.sweep();
+        {
+            let guard = TABLE.table.lock().unwrap();
+            let set = &guard.as_ref().unwrap().set;
+            assert_eq!(set.len(), 1);
+            assert!(set.contains(&kept));
+        }
+        assert!(Arc::ptr_eq(&kept, &TABLE.intern(7)));
     }
 }
