@@ -71,10 +71,36 @@ pub struct Plan {
     pub nested_entrypoints: bool,
     pub bootstrap_failures: Vec<String>,
     pub entry_failures: BTreeMap<usize, String>,
+    /// Resolve's steps, timed (`timing.resolve_steps` in the report).
+    pub steps: crate::scale::Steps,
+    /// Linked classes resolve left dormant (`StdHost::make_linked_classes_dormant`).
+    pub dormant: usize,
     _archives: Archives,
 }
 
 impl Plan {
+    /// Everything resolve decided, for comparing two builds (`DECAF_RESOLVE_ONLY`): the class
+    /// path, entrypoints and slots, the five guard lists, the Mixin rows and both failure
+    /// lists. Identical JSON means the JVM is handed the identical launch.
+    pub fn decisions_json(&self) -> Value {
+        json!({
+            "paths": self.paths.len(),
+            "entries": self.entries.iter().map(|(k, e)| format!("{k} {} {:?} {:?}", e.class, e.method, e.adapter)).collect::<Vec<_>>(),
+            "slots": self.slots,
+            "configs": self.configs,
+            "refused_classes": self.refused_classes,
+            "counted_classes": self.counted_classes,
+            "weave_refused": self.weave_refused,
+            "weave_counted": self.weave_counted,
+            "plugin_counted": self.plugin_counted,
+            "mixin_rows": self.mixin_rows,
+            "query_entries": self.query_entries,
+            "nested_entrypoints": self.nested_entrypoints,
+            "bootstrap_failures": self.bootstrap_failures,
+            "entry_failures": self.entry_failures,
+        })
+    }
+
     /// Open the mod loader in the JVM. H7: this also registers the weaver's counted-call
     /// native first, and afterwards adds a failed Mixin open or config selection to
     /// [`Plan::bootstrap_failures`], so every launcher that opens a plan stops before the
@@ -127,16 +153,64 @@ pub fn stages(kind: &str) -> (bool, Vec<&str>) {
     (client, kind.split(',').collect())
 }
 
+/// Scale-2: `NativeJar::from_path` for every root, on all cores, in `paths` order. Parsing
+/// runs no mod code and shares only the interpreter's thread-safe text interner, so each jar
+/// is what a sequential parse gives; the caller still meets the results in order, so the
+/// error it reports is the first one in `paths`, as before.
+fn parse_roots(paths: &[String]) -> Vec<Result<NativeJar, String>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    // `DECAF_RESOLVE_THREADS` caps the workers (1 parses on this thread's pace, one at a time).
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = std::env::var("DECAF_RESOLVE_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(cores)
+        .min(paths.len())
+        .max(1);
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<NativeJar, String>>>> =
+        paths.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            // Class parsing recurses through annotation values: the launcher's own stack, not
+            // a default 2 MiB worker's.
+            std::thread::Builder::new()
+                .name("decaf-parse".into())
+                .stack_size(32 << 20)
+                .spawn_scoped(scope, || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = paths.get(i) else { break };
+                        let jar = NativeJar::from_path(Path::new(path))
+                            .map_err(|e| format!("{path}: {e}"));
+                        *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(jar);
+                    }
+                })
+                .expect("spawn a parse worker");
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+                .expect("every root parsed")
+        })
+        .collect()
+}
+
 pub fn prepare(
     paths: &[String],
     kind: &str,
     game_classes: &[&str],
 ) -> Result<(NativeJar, StdHost, Plan), String> {
+    let mut steps = crate::scale::Steps::default();
     let (client, stages) = stages(kind);
     let side = if client { "CLIENT" } else { "SERVER" };
     let mut roots = Vec::new();
-    for path in paths {
-        let jar = NativeJar::from_path(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+    for (path, jar) in paths.iter().zip(parse_roots(paths)) {
+        let jar = jar?;
         if !jar.has_fabric_metadata() {
             return Err(format!("{path}: no fabric.mod.json"));
         }
@@ -144,6 +218,7 @@ pub fn prepare(
             roots.push((path.as_str(), jar));
         }
     }
+    steps.mark("parse");
     let (root_paths, root_jars): (Vec<_>, Vec<_>) = roots.into_iter().unzip();
     let primary = root_jars.first().ok_or("no Fabric mod for this side")?;
     let archives = Archives::new()?;
@@ -157,6 +232,7 @@ pub fn prepare(
         origins.push(origin);
         providers.push(Cow::Owned(jar));
     }
+    steps.mark("nested");
     let mut nodes = providers
         .iter()
         .enumerate()
@@ -185,6 +261,7 @@ pub fn prepare(
             missing.join(", ")
         ));
     }
+    steps.mark("graph");
     let links: Vec<_> = providers
         .iter()
         .enumerate()
@@ -195,6 +272,7 @@ pub fn prepare(
         StdHost::with_counted_history().with_environment_type(side),
         &links,
     )?;
+    steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();
     let mut weave_refused = BTreeSet::new();
@@ -290,6 +368,7 @@ pub fn prepare(
     if declarations.is_empty() {
         return Err(format!("no {kind} entrypoint"));
     }
+    steps.mark("decisions");
     let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {
             runner: primary,
@@ -302,6 +381,7 @@ pub fn prepare(
     // the checks add came from interpreted config plugins, which the real Mixin reruns in
     // the JVM itself (see `plugin_counted`).
     let bootstrap_state = host.persistent_class_state_shared().1;
+    steps.mark("bootstrap");
     let mut entries = Vec::new();
     let mut entry_failures = BTreeMap::new();
     // Evaluate Decaf's config plugins and load decisions on the declaring jar, on the
@@ -315,6 +395,7 @@ pub fn prepare(
         }
         entries.push((stage.to_owned(), entry));
     }
+    steps.mark("entrypoint_checks");
     // The interpreter owns these static values: the bootstrap injectors above and the
     // config plugins an entrypoint check runs both set them on the same host. Count a
     // Java load that can initialize a second copy until bootstrap itself runs on the JVM.
@@ -330,6 +411,14 @@ pub fn prepare(
     counted_classes.retain(|name| !refused_classes.contains(name));
     // H7: Fabric adds configs in `getModsInternal()` order, which is mod-id order here.
     let mixin_rows = crate::mixin::config_rows(&urls, nodes.iter().map(|(i, _)| *i), client)?;
+    steps.mark("state_and_rows");
+    // Scale-2 (docs/hotspot/scale.md): the interpreter's work over the whole pack is done; from
+    // here the JVM runs mod code, and the host's linked classes serve only what H4's models
+    // still read. Keep each class's bytes and drop its parsed form: a class read again is
+    // parsed again from the same bytes, so no answer changes. With the providers dropped
+    // below, this frees most of what resolve parsed.
+    let dormant = host.make_linked_classes_dormant();
+    steps.mark("dormant");
     Ok((
         root_jars.into_iter().next().unwrap(),
         host,
@@ -349,6 +438,8 @@ pub fn prepare(
             nested_entrypoints,
             bootstrap_failures,
             entry_failures,
+            steps,
+            dormant,
             _archives: archives,
         },
     ))

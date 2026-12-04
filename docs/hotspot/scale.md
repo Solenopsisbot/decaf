@@ -1,5 +1,11 @@
 # H9: memory and startup at pack scale
 
+> **Scale-2 update ([below](#scale-2-resolve-the-host-it-leaves-and-class-lookup)).** On the same
+> base, a 200-mod launch now takes 12.1 s (was 23.6 s) and ends at 965 MiB (was 1,045 MiB) RSS
+> after entrypoints. Resolve fell from 14.3 s to 4.4 s (no archive, cold, medians of 3). No answer
+> changed: resolve's decisions, every pack count and H8's board are identical. The H9 text below
+> keeps H9's own numbers.
+
 **At 200 mods, one Decaf-on-HotSpot launch now takes 20–22 s and ends at 1.10–1.14 GiB RSS,
 down from 28–30 s and 1.42–1.43 GiB.** The interpreter does the same 200 mods in 28 s and 751 MiB.
 Each extra mod costs 2.4–2.8 MiB and ~100 ms on HotSpot, against 3.66 MiB and 167 ms on the
@@ -389,6 +395,7 @@ at 200 mods falls from 2.1 s to 0.35 s.
 - **Duplicate jar bytes.** These are real but not cheap to remove. The interpreter's `NativeJar` holds
   every mod's classes (items 2 and 3 below) while the JVM reads the same jars through `URLClassPath`. The
   Rust copy is what H4's models and H5a's decisions read, so it cannot be dropped after resolve.
+  (Scale-2 drops its parsed form after resolve and keeps the bytes; see below.)
 - **Archive coverage.** See Archives above: an archive costs more start time than it saves on this
   path.
 
@@ -412,10 +419,10 @@ The pack runs agree as well: every count above is identical in all 144 runs.
 
 | # | Cost | Size at 200 mods | Owner | What would cut it |
 |---:|---|---|---|---|
-| 1 | `check_fabric_entrypoint`, quadratic | 6.7 s (50: 0.36 s) | H5a / interpreter (`mixin_class_loading.rs`, `with_persistent_runtime`) | Run all of a pack's checks in one persistent runtime, or keep `RuntimeMixinState` and the persisted state across calls instead of rebuilding them per entrypoint |
-| 2 | The interpreter host resolve builds | ~620 MiB, 3 MiB/mod (the whole marginal) | H5a / H4 | Seed H4's model host from only what the models read, not every mod's parsed classes; or drop parsed method bodies the JVM runs instead |
-| 3 | `NativeJar::from_path` for every mod | 3.7 s, 19 ms/mod | H5a | Parse only metadata and the classes resolve's decisions read; the JVM loads the rest |
-| 4 | `URLClassPath` lookups walk every jar | 21% of Java samples; lookups 0.4 s plus share of open | H5a (`ModClassLoader`) | An entry-name → first-jar index (`RewriteCache` already scans every entry) with `URLClassLoader`'s exact resolution order |
+| 1 | `check_fabric_entrypoint`, quadratic | 6.7 s (50: 0.36 s) | H5a / interpreter (`mixin_class_loading.rs`, `with_persistent_runtime`) | Run all of a pack's checks in one persistent runtime, or keep `RuntimeMixinState` and the persisted state across calls instead of rebuilding them per entrypoint. **Scale-2:** one cache per primary, `@Mixin` names only, a per-table memo; 7.6 → 1.5 s, still one index per primary |
+| 2 | The interpreter host resolve builds | ~620 MiB, 3 MiB/mod (the whole marginal) | H5a / H4 | Seed H4's model host from only what the models read, not every mod's parsed classes; or drop parsed method bodies the JVM runs instead. **Scale-2:** linked classes go dormant after resolve (bytes kept, reparsed on read), unused pool text swept; live heap at resolve end 473 → 205 MB |
+| 3 | `NativeJar::from_path` for every mod | 3.7 s, 19 ms/mod | H5a | Parse only metadata and the classes resolve's decisions read; the JVM loads the rest. **Scale-2:** parsed on all cores, 4.5 → 1.5 s |
+| 4 | `URLClassPath` lookups walk every jar | 21% of Java samples; lookups 0.4 s plus share of open | H5a (`ModClassLoader`) | An entry-name → first-jar index (`RewriteCache` already scans every entry) with `URLClassLoader`'s exact resolution order. **Scale-2:** `JarIndex`, package → jars in `URLClassPath`'s order, 0 mismatches under `=check` |
 | 5 | H2's route table over H3's full facts | ~265 MiB, ~0.75 s, fixed | H2 / H2b (`bridge/routes.rs`) | Build a `Route` the first time its id is called (shims call by id, so the table can stay index-complete as compact fact rows); share one `MethodRef` between H2's and H4's tables |
 | 6 | `seed_selected_fabric` | 2.0 s | H5a | Linear; part of item 2 |
 | 7 | Rewrite, cold | 2.25 s (0.35 s warm) | H6 | Already cached; a first launch pays it once |
@@ -433,6 +440,202 @@ The pack runs agree as well: every count above is identical in all 144 runs.
   described above.
 - Items 1–5 and 9 above.
 
+## Scale-2: resolve, the host it leaves, and class lookup
+
+Scale-2 (branch `hotspot-scale-2`) takes items 1–4 of the table above. No answer changes: every
+decision resolve makes, every count in the pack runs and H8's board are identical before and after
+(see Identity below).
+
+### Before and after
+
+Box: agentbox standard-4. Before is `origin/hotspot` at `c5fba4a23` (H2b and H1 merged); after is
+the same base plus scale-2. Both ran at the same time in two sandboxes, three repetitions each, and cells are medians.
+`lowmem` profile, no archive.
+
+| N | Total s | Resolve s | Class lookups and reads s | Entrypoints s | RSS after entrypoints MiB | Peak RSS MiB | malloc in use MiB |
+|---:|---|---|---|---|---|---|---|
+| 10 | 3.26 → **3.00** | 0.36 → **0.25** | 0.03 → **0.02** | 1.59 → **1.46** | 551 → **549** | 564 → **562** | 341 → **328** |
+| 50 | 7.39 → **5.57** | 2.27 → **1.02** | 0.12 → **0.10** | 3.53 → **3.05** | 654 → **631** | 693 → **685** | 450 → **380** |
+| 100 | 11.65 → **7.26** | 5.14 → **1.86** | 0.23 → **0.17** | 4.83 → **3.90** | 778 → **730** | 815 → **783** | 555 → **419** |
+| 200 | 23.61 → **12.05** | 14.30 → **4.37** | 0.47 → **0.32** | 7.43 → **5.99** | 1,045 → **965** | 1,045 → **965** | 775 → **510** |
+
+Total min–max, no archive, cold (s): 10: 3.26–3.35 → 2.96–3.01; 50: 7.30–7.43 → 5.34–5.57; 100: 11.29–12.22 → 7.25–7.40; 200: 22.51–23.76 → 11.91–12.23. The 1-minute load average was 1.0–1.3 in the before sandbox and 1.3–1.8 in the after one, which also ran the `=check` launches below.
+
+Every other mode, before → after:
+
+| N | Mode | Total s | RSS after entrypoints MiB |
+|---:|---|---|---|
+| 10 | none/warm | 3.06 → 2.72 | 542 → 540 |
+| 10 | cds/cold | 3.42 → 3.04 | 481 → 463 |
+| 10 | cds/warm | 3.20 → 2.73 | 456 → 454 |
+| 10 | aot/cold | 3.40 → 2.99 | 465 → 463 |
+| 10 | aot/warm | 3.14 → 2.72 | 456 → 454 |
+| 50 | none/warm | 6.51 → 4.84 | 639 → 615 |
+| 50 | cds/cold | 7.30 → 5.57 | 638 → 613 |
+| 50 | cds/warm | 6.61 → 4.94 | 626 → 602 |
+| 50 | aot/cold | 7.41 → 5.56 | 638 → 614 |
+| 50 | aot/warm | 6.72 → 4.95 | 627 → 583 |
+| 100 | none/warm | 10.42 → 6.27 | 760 → 712 |
+| 100 | cds/cold | 11.87 → 7.49 | 777 → 713 |
+| 100 | cds/warm | 10.27 → 6.29 | 756 → 689 |
+| 100 | aot/cold | 11.89 → 7.37 | 777 → 712 |
+| 100 | aot/warm | 10.38 → 6.36 | 756 → 708 |
+| 200 | none/warm | 21.06 → 10.18 | 1,004 → 922 |
+| 200 | cds/cold | 23.92 → 12.33 | 1,042 → 961 |
+| 200 | cds/warm | 20.50 → 10.21 | 1,001 → 919 |
+| 200 | aot/cold | 24.13 → 12.17 | 1,034 → 961 |
+| 200 | aot/warm | 21.12 → 10.06 | 1,001 → 919 |
+
+### Resolve, step by step
+
+`DECAF_RESOLVE_ONLY=1` stops `decaf-hotspot run` right after resolve and prints `resolve_steps`
+(wall time and malloc in use after each step of `fabric::prepare`, now in every report's `timing`).
+`DECAF_RESOLVE_DECISIONS=PATH` writes everything resolve decided: entrypoints, slots, configs, the
+five guard lists, Mixin rows, query entries, nested entrypoints, bootstrap and entry failures, the
+host's counted calls and registrations. Before is the same binary with the interpreter changes
+reversed and the roots parsed serially, built side by side in one sandbox on `dbd47637c` (H2b; H1's
+later heap sizing does not reach resolve), no JVM profile; three repetitions, medians, ms:
+
+| Step | 10 before | 10 after | 50 before | 50 after | 100 before | 100 after | 200 before | 200 after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `NativeJar::from_path` per root (parse) | 226 | 102 | 1,123 | 411 | 2,200 | 748 | 4,526 | 1,538 |
+| nested jars (JiJ) | 1 | 1 | 98 | 95 | 198 | 179 | 421 | 398 |
+| dependency graph | 0 | 0 | 1 | 1 | 2 | 2 | 4 | 3 |
+| `seed_selected_fabric` | 25 | 23 | 476 | 211 | 1,004 | 422 | 2,202 | 952 |
+| load decisions, Mixin plans | 11 | 11 | 62 | 57 | 144 | 135 | 379 | 385 |
+| bootstrap injectors | 5 | 5 | 33 | 24 | 72 | 52 | 184 | 140 |
+| **`check_fabric_entrypoint`, every entrypoint** | 12 | 5 | 402 | 83 | 1,868 | 371 | 7,557 | 1,534 |
+| static state, Mixin config rows | 12 | 13 | 48 | 45 | 89 | 86 | 177 | 165 |
+| `make_dormant` (before: the same mark, nothing to do) | 0 | 0 | 0 | 1 | 2 | 3 | 6 | 5 |
+| **resolve total** | **416** | **300** | **2,342** | **1,156** | **5,734** | **2,398** | **15,795** | **5,816** |
+| RSS after resolve, MiB | 92 | 89 | 206 | 182 | 316 | 268 | 547 | 453 |
+| malloc in use after resolve, MiB | 80 | 67 | 186 | 107 | 282 | 141 | 485 | 211 |
+| peak RSS (HWM), MiB | 93 | 95 | 219 | 223 | 354 | 358 | 657 | 665 |
+| linked classes dormant | – | 2,476 | – | 15,227 | – | 28,670 | – | 56,641 |
+
+The decisions file is byte-identical before and after at every size and in every repetition.
+
+### What was cut
+
+**1. The entrypoint checks stopped re-indexing the pack (`interface_mixins.rs`, `lib.rs`).** The
+quadratic was the runtime Mixin index (`RuntimeMixinIndex`), not the persistent runtime itself.
+Every primary jar builds one, and each build walked every class of the linked pack, inspected every
+`@Mixin` class's annotations again (inflating and parsing them) and interned a fresh copy of its
+metadata. Config-plugin runtimes did not even share that: each plugin invocation started from an
+empty cache. `perf` put 40% of resolve's CPU in it. Now:
+
+- plugin runtimes share one cache slot per primary jar (`RuntimeCacheKey` gained a plugin-mode flag);
+- the linked table computes, once, which of its classes carry `@Mixin` and what each says of itself
+  (`LinkedClassTable::mixin_class_details`), and the index walks only those names;
+- the part that depends on the asking runtime (the superclass walk, the interface-injection targets)
+  is the key of a per-table memo (`LinkedMetaMemo`) holding the interned metadata, so the second to
+  Nth primary reuse it instead of cloning and re-interning.
+
+Each index still holds what it held before, built from the same values; the walk is still one pass
+per primary over the pack's Mixin classes, so the step is not linear yet, just about five times cheaper
+at 200 mods.
+
+**2. Root jars parse on all cores (`fabric.rs`, `parse_roots`).** `NativeJar::from_path` runs no
+mod code and shares only the thread-safe text interner, so each jar is what a serial parse gives.
+Results are met in path order, so the error reported is still the first one. `DECAF_RESOLVE_THREADS`
+caps the workers.
+
+**3. The host resolve leaves keeps bytes, not parsed classes (`lib.rs`, `pool_text.rs`, `run.rs`).**
+heaptrack at the end of a 200-mod resolve (`DECAF_RESOLVE_ONLY`, requested bytes still live; before on
+`b16195ffe`, after on `dbd47637c`, and neither base change reaches resolve):
+
+| Owner | Before MB | After MB |
+|---|---:|---:|
+| Constant pools (`read_pool`) | 138.4 | 1.4 |
+| Kept class bytes, deflated (`JarBytes::from_entry`, #717) | 97.2 | 97.2 |
+| No interpreter frame (facts, the launcher) | 42.9 | 42.9 |
+| Methods (`read_methods`) | 39.8 | 0.4 |
+| Decoded text (`modified_utf8::decode`) | 30.5 | 0.4 |
+| Text interner table | 19.7 | 0.6 |
+| Inflated class bytes cached by reads | 14.0 | 14.0 |
+| `ClassBody` (`from`) | 13.7 | 0.1 |
+| Annotations (`read_annotation_at`) | 10.5 | 0.1 |
+| Plain (stored) entry bytes | 9.4 | 9.4 |
+| **Total live** | **473.0** | **205.4** |
+
+Once resolve's work over the pack is done the JVM runs the mods, so `fabric::prepare` puts the
+linked classes to sleep (`LinkedClassTable::make_dormant`). Each class that #717's parser can parse
+back from its kept bytes (`ClassParsedMeta::reparsable`: set by `parse_backed`, cleared by any
+mutable borrow) drops its parsed form and keeps the bytes. A later read parses it again
+(`ClassFile::revive`) with the same parser over the same bytes, so the answer cannot change; the
+table's identity and caches stay. At 200 mods 56,641 classes go dormant. None is read again
+during resolve, and 130 are revived in the whole launch, when H4's models read them (1 at 10 mods;
+`linked_dormant` and `linked_revived` in the report's `timing`). The parsed providers
+are dropped as before. Their constant-pool text then lived on in the interner's table until it
+next doubled, so `release_unused_pool_text` sweeps it, and `malloc_trim` hands the pages back.
+
+**4. A package index for the mod loader (`JarIndex.java`, `ModClassLoader.findResource`).**
+`URLClassLoader` asks every jar of the pack in turn, so a pack of N jars paid O(N) zip lookups per
+class and resource. `decaf.rt.JarIndex` maps each package to the jars holding entries in it, and
+asks only those, in order, through a `URLClassLoader` over that one jar. The URL is therefore the
+JDK's own: `JarLoader`'s, multi-release and path encoding included. The order is `URLClassPath`'s:
+the given URLs, with each jar's manifest `Class-Path` expanded right after it (same tokens, same rule
+for another scheme), opened URLs deduplicated as `URLUtil.urlNoFragString` does, absent files
+skipped. A directory entry, a multi-release jar's `META-INF/versions/N/` copy and a name plus `/` are
+covered. Anything it cannot follow exactly turns it off for that loader: a non-`file:` URL, a
+directory, an unreadable jar, a malformed `Class-Path`, an `addURL` after construction.
+`-Ddecaf.loader.index=off` disables it; `=check` asks both and prints any `decaf-index MISMATCH`.
+`FabricClassLoader` inherits it. H6's rule holds: the fingerprint still names the copy loaded,
+because the URL the index returns is the one `URLClassLoader` returns.
+
+- `tests/jar_index.rs` runs `IndexProbe`, which writes crafted jars (Class-Path chains with an
+  absent jar, another scheme, a cycle and a duplicate; directory entries; a multi-release jar with a
+  versioned-only class; one name in several jars), and compares both answers for every entry name,
+  its slash-less and de-versioned forms and names no jar has, under 7 orders. With
+  `DECAF_INDEX_CORPUS` (the 40-jar Fabric corpus) it adds the corpus in both orders: 9 class paths,
+  83,024 lookups, identical.
+- A whole 200-mod launch under `=check` compared all 27,517 lookups, with 0 mismatches.
+
+### Identity
+
+- **Resolve decisions:** byte-identical at 10/50/100/200 mods, all three repetitions.
+- **Pack runs:** all 144 runs (72 before, 72 after: four sizes, three archive modes, cold and warm,
+  three repetitions) agree on every count the harness records: entrypoints run, counted host calls,
+  failed entrypoints, bridge refusals, registrations, classes the mods define, shim and parent loads,
+  classes rewritten, rewrite-cache hits and the verdict. At 200 mods: 244 entrypoints, 308 counted,
+  89 failed, 36 refusals, 131 registrations, 4,085 mod classes, 465 parent loads. The interpreter
+  comparison's (`pack-memory-slope`) counts are identical too.
+- **H8's board:** `tools/hotspot_parity.py --agentbox` on `c5fba4a23` and on scale-2, in two sandboxes at the same time:
+
+  ```
+  $ python3 tools/hotspot_pack_bench.py parity-diff before/parity.json after/parity.json
+  70 / 70 jars, 0 differences; counts {"MATCH": 27, "HOTSPOT_BETTER": 0, "HOTSPOT_UNVERIFIED": 9,
+  "HOTSPOT_WORSE": 11, "NOT_REACHED": 4, "DIVERGENT": 18, "INTERPRETER_CENSUS_BUG": 1,
+  "PROCESS_FAILURE": 0, "UNSTABLE": 0}
+  ```
+
+  The same diff on `dbd47637c` (before H1) was also 70 / 70, 0 differences.
+
+### Not cut, and what remains
+
+- **One malloc arena.** Much of the memory resolve frees does not leave RSS, because glibc gives
+  every allocating thread its own arena (up to 8 per core): resolve's parse workers, then each of
+  HotSpot's threads, and memory one arena frees serves only that arena. One arena (a `lowmem` default
+  that set `M_ARENA_MAX=1` at start, the same as glibc's `MALLOC_ARENA_MAX=1`) cut RSS after
+  entrypoints at 200 mods from 1,064 to 916 MiB in the harness, malloc in use unchanged (509–510 MiB).
+  But it serialises the host and every HotSpot thread on one malloc lock: total 12.6 → 24.0 s at 200
+  mods and 3.1 → 5.2 s at 10 (resolve 4.6 → 9.8 s, entrypoints 6.3 → 11.1 s; both on `dbd47637c`, no
+  archive, cold, medians of 3). So that default was dropped; set `MALLOC_ARENA_MAX=1` where memory
+  matters more than start time. `mallopt` after resolve does nothing: glibc fixes the limit when it
+  makes the first thread arena.
+- **The entrypoint checks are cheaper, not linear.** Each primary still builds its own index over
+  the pack's Mixin classes (1.5 s at 200 mods). A shared linked part that each primary only overlays
+  would make it linear. Its order (primary mixins first in `by_target`) makes that a change to the
+  index's query side.
+- **Kept class bytes, 120 MB at 200 mods.** #717's `JarBytes` hold each class deflated (97 MB),
+  plus the inflated copy of every class something read (14 MB). The JVM reads the same jars, so
+  re-reading from the jar file on revival would drop them, but only with a check that the file is
+  unchanged.
+- **Peak RSS during resolve is unchanged** (~665 MiB at 200 mods, resolve-only): the parsed pack
+  still exists until the checks finish.
+- **H2's route table (~265 MiB) and the handle reaper** (items 5 and 9) are untouched here: they
+  were H2b's while scale-2 ran, and are now the largest fixed costs.
+
 ## Reproduce
 
 ```
@@ -440,6 +643,12 @@ python3 tools/hotspot_pack_bench.py --agentbox --profile            # about an h
 python3 tools/hotspot_pack_bench.py table scratch/results/scale.json
 python3 tools/hotspot_pack_bench.py parity-diff BEFORE/parity.json AFTER/parity.json
 ```
+
+Scale-2's resolve split and decision identity need no harness: run `decaf-hotspot run` on a pack
+manifest with `DECAF_RESOLVE_ONLY=1` (stop after resolve, print `resolve_steps`, RSS, malloc and the
+dormant and revived counts) and `DECAF_RESOLVE_DECISIONS=PATH`, once per build, and `cmp` the two
+decision files. `DECAF_JVM_OPTS=-Ddecaf.loader.index=check` makes a full launch compare every
+`JarIndex` answer with `URLClassLoader`'s (`scale.loader_index` in the report).
 
 `--sizes`, `--reps` and `--archives` narrow a run (for example `--sizes 10,50 --reps 1 --archives none`). The harness builds through `crates/decaf-hotspot/scripts/build.sh`, fetches the Fabric
 corpus and H3's pinned shims from agentbox storage, and writes replicas, per-run reports and a log

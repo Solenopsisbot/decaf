@@ -51,8 +51,38 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                "registrations": horizon_native_java::verdict::registration_facts(&host),
                "events": horizon_native_java::verdict::event_facts(&host, &jar, server)})
     });
+    // Scale-2: resolve dropped the providers it parsed and left the linked classes dormant.
+    // Their constant-pool text is only in the interner's table now: release it, then give the
+    // freed pages back.
+    horizon_native_java::release_unused_pool_text();
+    crate::scale::trim_malloc();
     let entrypoints = std::mem::take(&mut fabric.as_mut().expect("fabric plan").entries);
     let seed_ms = ms(t);
+    // H9/scale-2: `DECAF_RESOLVE_ONLY=1` stops here, with the resolved jar, host and plan still
+    // alive, so a heap profiler run on the process sees what resolve leaves resident. No JVM
+    // is created.
+    if std::env::var_os("DECAF_RESOLVE_ONLY").is_some() {
+        let plan = fabric.as_ref().expect("fabric plan");
+        let report = json!({"status": "resolved", "entrypoints": entrypoints.len(),
+            "entry_failures": plan.entry_failures.len(), "seed_ms": seed_ms,
+            "resolve_steps": plan.steps.json(), "rss_kib": rss().0, "hwm_kib": rss().1,
+            "dormant": plan.dormant, "revived": horizon_native_java::linked_class_revivals(),
+            "malloc_bytes": crate::scale::malloc_in_use()});
+        println!("{report}");
+        if let Some(path) = std::env::var_os("DECAF_RESOLVE_DECISIONS") {
+            // The host's own counts so far (bootstrap, checks) and the plan, for diffing.
+            let mut decisions = plan.decisions_json();
+            decisions["host_counted"] = json!(host.unknown_host_call_count());
+            decisions["host_calls"] = json!(format!("{:?}", host.unknown_host_calls()));
+            decisions["registrations"] =
+                json!(horizon_native_java::verdict::registration_facts(&host));
+            let _ = std::fs::write(
+                path,
+                serde_json::to_string_pretty(&decisions).unwrap_or_default(),
+            );
+        }
+        std::process::exit(0);
+    }
     // The bridge takes the jar by shared reference.
     let jar = std::sync::Arc::new(jar);
     let facts = facts?;
@@ -193,6 +223,10 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                 "timing": {
                     "seed_ms": seed_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,
                     "open_ms": open_ms, "total_ms": ms(t_all), "classes_transformed": transformed,
+                    "resolve_steps": fabric.as_ref().map(|p| p.steps.json()),
+                    // Scale-2: classes resolve left dormant, and how many were parsed again.
+                    "linked_dormant": fabric.as_ref().map(|p| p.dormant),
+                    "linked_revived": horizon_native_java::linked_class_revivals(),
                 },
                 "rss_kib": {
                     "start": rss_start.0, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,

@@ -83,6 +83,8 @@ public class ModClassLoader extends URLClassLoader {
             return ModClassLoader.this.findResources(name);
         }
     };
+    /** Scale-2: package to jars, so a lookup asks only the jars that can answer (null: off). */
+    private final JarIndex index;
     public int cacheHits;
     public int transformed;
     public long transformNanos;
@@ -106,6 +108,8 @@ public class ModClassLoader extends URLClassLoader {
         Scale.begin();
         // The body keeps its indentation so this hook stays a small diff for H5a/H6/H7.
         try {
+        // Before anything below looks a class up through this loader.
+        index = JarIndex.of(super.getURLs());
         inputs.childFirst(this::childFirst);
         // H7 adversarial round 2: a library name this loader defines from a mod jar, or a shim
         // of the game's, is not the parent's library (docs/hotspot/sandbox.md, "Game libraries").
@@ -378,7 +382,47 @@ public class ModClassLoader extends URLClassLoader {
 
     @Override public void close() throws IOException {
         rewriteCache.flush();
+        if (index != null) index.close();
         super.close();
+    }
+
+    /**
+     * Scale-2: {@code URLClassLoader.findResource} asks every jar in class path order until one
+     * has the entry. {@link JarIndex} asks only the jars holding the name's package, and its
+     * URL comes from the JDK for the same jar (see there), so the answer is the same.
+     */
+    @Override
+    public URL findResource(String name) {
+        JarIndex index = this.index;
+        if (index == null) return super.findResource(name);
+        if (JarIndex.checking()) return index.check(name, super.findResource(name));
+        URL url = index.find(name);
+        return url == JarIndex.UNKNOWN ? super.findResource(name) : url;
+    }
+
+    /**
+     * Scale-2: the index was built for the URLs the constructor was given. A URL added later
+     * would change {@code URLClassPath}'s order, so the index steps aside for good. (Nothing
+     * adds one today; this keeps the answer exact if something does.)
+     */
+    @Override
+    protected void addURL(URL url) {
+        if (index != null) {
+            try {
+                index.close();
+            } catch (IOException ignored) {
+                // Its single-jar loaders failed to close; lookups already bypass it.
+            }
+        }
+        super.addURL(url);
+    }
+
+    /**
+     * Scale-2: {@link JarIndex}'s answers given, answers compared ({@code check} mode),
+     * mismatches, jars and packages; null without an index.
+     */
+    public long[] indexStats() {
+        return index == null ? null : index.stats();
     }
 
     private byte[] rewriteClass(byte[] bytes) {
