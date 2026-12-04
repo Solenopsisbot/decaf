@@ -89,22 +89,24 @@ Some uses look at a reference without calling a method the placeholder can overr
 
 | Jar | Classes rewritten, cold (guarded / unguarded) | Cold ms (guarded / unguarded) | Warm ms (guarded / unguarded) |
 |---|---|---|---|
-| BedrockSkins 2.2.0 | 18 / 15 | 631 / 666 | 550 / 561 |
-| CrashAssistant 1.11.14 | 1 / 1 | 494 / 495 | 491 / 496 |
-| CustomPlayerModels 0.6.27f | 41 / 21 | 5,449 / 5,453 | 5,365 / 5,536 |
-| JEI 31.14.0.72 (Fabric) | 38 / 26 | 748 / 759 | 815 / 764 |
-| Runes 1.3.2 | 17 / 16 | 2,932 / 2,873 | 2,981 / 2,927 |
-| FancyMenu 3.9.14 (NeoForge) | 29 / 12 | 649 / 623 | 487 / 492 |
-| Xaero's Minimap 26.6.2 (NeoForge) | 127 / 61 | 927 / 865 | 760 / 701 |
+| BedrockSkins 2.2.0 | 19 / 15 | 621 / 548 | 556 / 544 |
+| CrashAssistant 1.11.14 | 1 / 1 | 465 / 463 | 483 / 465 |
+| CustomPlayerModels 0.6.27f | 43 / 22 | 5,096 / 4,913 | 5,014 / 4,779 |
+| JEI 31.14.0.72 (Fabric) | 39 / 26 | 739 / 706 | 801 / 778 |
+| Runes 1.3.2 | 17 / 16 | 2,803 / 2,755 | 2,673 / 2,722 |
+| FancyMenu 3.9.14 (NeoForge) | 29 / 12 | 619 / 566 | 457 / 473 |
+| Xaero's Minimap 26.6.2 (NeoForge) | 130 / 62 | 860 / 748 | 698 / 631 |
 
-The guard rewrites 1 to 2.8 times as many classes. The largest cold cost is Xaero's Minimap, +62 ms (+7%) for 66 more classes. Every other difference is within run-to-run noise, in both directions. The warm column is noise too: a filled cache serves the rewritten bytes for either setting. **Cost while running.** The H2 review's loop runs 300M iterations of a null check, a `checkcast` and a reference `==` on ordinary objects, about 900M guarded uses. Measured on agentbox standard-4 with `decaf-hotspot run` (debug build, `-Ddecaf.rewrite.cache=off`), median of 3 `load_and_entry_ms`:
+Measured again after the H2 review's guard extensions (2026-12-04, on `3ba8bcdbd` plus this branch). The extensions rewrite few more classes than the first round's guard (Xaero's Minimap 127 to 130); most classes that call `toString` or `Objects` methods already had a cast or a null check. The guard rewrites 1 to 2.6 times as many classes as no guard. The largest cold costs are Xaero's Minimap, +112 ms (+15%) for 68 more classes, CustomPlayerModels, +183 ms (+4%), and BedrockSkins, +73 ms (+13%); the first round measured Xaero's at +62 ms, so run-to-run spread is tens of milliseconds. Iris and Fabric FancyMenu are refused before timing on both settings. A warm run still rewrites the classes the cache cannot keep (Xaero's 80 / 29), so its column carries part of the cold cost.
+
+**Cost while running.** The H2 review's loop runs 300M iterations of a null check, a `checkcast` and a reference `==` on ordinary objects, about 900M guarded uses. Measured on agentbox standard-4 with `decaf-hotspot run` (debug build, `-Ddecaf.rewrite.cache=off`), median of 3 `load_and_entry_ms`:
 
 | Guard | Unguarded | Guarded, no final shim placeholder | Guarded, one final shim placeholder exists |
 |---|---|---|---|
 | `instanceof Placeholder` only (the first round's test) | 297 | 349 | 370 |
 | `isPlaceholder` with marks (this round) | 279 | 363 | 407 |
 
-The two rows ran in separate launches; the unguarded column shows the run-to-run spread. The marks add about 14 ms with no final shim placeholder and 37 ms with one, on about 900M uses: at most 0.04 ns per guarded use. Everything else is the `instanceof` guard itself. The test for a marked class is a call site whose target is a chain of `Class.isInstance` on constant classes, so the JIT compiles it to class compares and deoptimises when a class is added. A volatile array of the marked classes cost about 0.7 ns per iteration instead, and was dropped.
+The last column runs a second jar whose entrypoint first takes one final shim placeholder; the first row's guard ignores it. The two rows ran in separate launches; the unguarded column shows the run-to-run spread. The marks add about 14 ms with no final shim placeholder and 37 ms with one, on about 900M uses: at most 0.04 ns per guarded use. Everything else is the `instanceof` guard itself. The test for a marked class is a call site whose target is a chain of `Class.isInstance` on constant classes, so the JIT compiles it to class compares and deoptimises when a class is added. A volatile array of the marked classes cost about 0.7 ns per iteration instead, and was dropped.
 
 
 #### Known gaps
@@ -572,6 +574,10 @@ Of the jars this round was asked about:
 - **CrashAssistant** stays WORSE. Its Mixin plugin drops `System.setProperty`'s `String`, which has no placeholder ("Known gaps").
 
 Of the 19 still DIVERGENT, a placeholder's use is the interpreter's first stop in 18 (GlitchCore is the other). HotSpot stops first on something else in 12 of them: H5a's "no entrypoint" (bannerpoint, entity_model_features, fancymenu, lithium, sodium-extra), H6's file refusals (PatPat, sodium, both Xaero's mods), H5b's class loading (visualworkbench, TerraBlender's initializer) and GlitchCore's own exception. It stops first at an earlier placeholder use in five: lithostitched and Balm, where a codec or registry the interpreter models is counted on HotSpot; PuzzlesLib, where the guard refuses a `checkcast` of a supplier's placeholder; and e4mc on both loaders, which writes to H6's counted `Files#newOutputStream`. Jade on NeoForge stops at a `CompletableFuture` that has no shim class. jei refuses at the same `Charset#newEncoder` and differs in one subscription, as before.
+
+#### After the H2 review (2026-12-04)
+
+The same payload, rebased onto `hotspot` `3ba8bcdbd` (H7-2), with the review's fixes. MATCH 26, HOTSPOT_UNVERIFIED 10, HOTSPOT_WORSE 11, NOT_REACHED 3, DIVERGENT 19, INTERPRETER_CENSUS_BUG 1. One jar changed grade from the table above: `fabric/architectury` went from MATCH to UNVERIFIED. Its only difference is a HotSpot count of `dev/architectury/plugin/fabric/ArchitecturyMixinPlugin#<load>()V`. That is H7-2's rule that a config plugin's interpreted state stays counted while any of its mixins is left to H5a (`d97292a08`; mixin.md, "Plugin state"; Architectury targets a Fabric API class), not a placeholder change. Runes is unchanged: WORSE, the same `monitorenter` refusal and the same five route gaps, and the mod's Runes harness passes 3 of 3.
 
 ### Earlier boards
 
