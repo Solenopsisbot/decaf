@@ -114,15 +114,17 @@ public interface Weaving {
     boolean mixinPackage(String name);
 
     /**
-     * H7 adversarial round: whether every config plugin gets exactly the calls Fabric's would,
-     * which holds when no mixin of any selected config was left to H5a ({@code left_to_h5a}
-     * is 0). A left-out mixin is never offered to its plugin's {@code shouldApplyMixin}, and
-     * every plugin's {@code acceptTargets} sees fewer targets, so state a plugin builds in those
-     * calls is not Fabric's. Collective's plugin initializes its {@code DuskConfig} classes from
-     * {@code shouldApplyMixin}. Only when this is true does the loader stop counting classes
-     * whose state an interpreted plugin set (docs/hotspot/mixin.md, "Plugin state").
+     * H7 adversarial rounds: whether the static state of {@code name} (binary name), which an
+     * interpreted config plugin set, is the JVM's exact answer now that the JVM reran the
+     * plugins. A mixin left to H5a is never offered to its plugin's {@code shouldApplyMixin},
+     * and every plugin's {@code acceptTargets} sees fewer targets, so state a plugin builds in
+     * those calls is not Fabric's: Collective's plugin initializes its {@code DuskConfig}
+     * classes from {@code shouldApplyMixin}. Round 2: this is decided per plugin, not for the
+     * whole weave (a left-out mixin in one mod counted every mod's plugin state, which moved
+     * architectury and CPM off their parity rows). The loader stops counting the class's
+     * loads only when this is true (docs/hotspot/mixin.md, "Plugin state").
      */
-    boolean pluginsExact();
+    boolean pluginExact(String name);
 
     /**
      * Select every config now, as Fabric does before the first mod class loads: Mixin runs

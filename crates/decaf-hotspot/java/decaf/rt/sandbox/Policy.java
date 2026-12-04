@@ -363,7 +363,7 @@ final class Policy {
         }
         if (name.equals("parallelStream") && type.equals("()Ljava/util/stream/Stream;") &&
                 owner.startsWith("java/util/")) return Action.MODEL;
-        // H7 adversarial round: the trusted Mixin, MixinExtras and ASM jars (docs/hotspot/mixin.md).
+        // H7 adversarial rounds: the parent's libraries (docs/hotspot/sandbox.md, "Game libraries").
         if (LibraryPolicy.library(owner)) return LibraryPolicy.action(owner, name, type);
         if (!jdk(owner) || Audited.passes(owner, name, type)) return Action.PASS;
         return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
@@ -385,9 +385,10 @@ final class Policy {
                 named(owner) || Audited.throwable(owner));
     }
 
+    // H7 adversarial round 2: JNA (com/sun/jna) is a game library, not the JDK (LibraryPolicy).
     static boolean jdk(String owner) {
         return owner.startsWith("java/") || owner.startsWith("javax/") || owner.startsWith("jdk/")
-                || owner.startsWith("sun/") || owner.startsWith("com/sun/")
+                || owner.startsWith("sun/") || owner.startsWith("com/sun/") && !owner.startsWith("com/sun/jna/")
                 || owner.startsWith("org/xml/sax/") || owner.startsWith("org/w3c/dom/")
                 || owner.startsWith("org/ietf/jgss/") || owner.startsWith("org/jcp/xml/dsig/")
                 || owner.startsWith("netscape/javascript/");

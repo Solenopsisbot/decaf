@@ -469,14 +469,94 @@ public final class MixinWeaver implements Weaving {
         return counts.toArray(String[]::new);
     }
 
+    /** Each config plugin's jar, and whether its plugins got Fabric's calls; built once. */
+    private volatile Map<String, Boolean> pluginJars;
+
     /**
-     * H7 adversarial round: no applying mixin of any selected config was left to H5a, so each
-     * plugin sees Fabric's {@code shouldApplyMixin} calls and target sets (see
-     * {@link Weaving#pluginsExact}). {@link Configs#excluded} is fixed once the rows are read.
+     * H7 adversarial round 2 ({@link Weaving#pluginExact}). A config's plugin got exactly
+     * Fabric's calls when none of the config's own applying mixins was left to H5a, and its
+     * {@code acceptTargets} either does nothing or saw every target (no config anywhere left
+     * one out). Plugin state is attributed by jar: a class is exact when every plugin in its
+     * jar is. A class in a jar with no plugin was set by another jar's plugin, so it is exact
+     * only when every plugin is. A plugin that sets state in another plugin's jar is the
+     * residual (docs). {@link Configs#excluded} is fixed once the rows are read.
+     *
+     * <p>A class with no static state is exact whatever its plugin saw: there is nothing a
+     * plugin call could have set (architectury's own {@code ArchitecturyMixinPlugin}, whose
+     * jar leaves mixins to H5a).
      */
     @Override
-    public boolean pluginsExact() {
-        return configs.excluded == 0;
+    public boolean pluginExact(String name) {
+        if (stateless(name)) return true;
+        Map<String, Boolean> jars = pluginJars;
+        if (jars == null) pluginJars = jars = pluginJars();
+        Boolean exact = jars.get(jar(name.replace('.', '/') + ".class"));
+        return exact != null ? exact : !jars.containsValue(false);
+    }
+
+    private Map<String, Boolean> pluginJars() {
+        Map<String, Boolean> result = new HashMap<>();
+        for (Configs.Selected config : configs.selected) {
+            String plugin = plugin(config.document());
+            if (plugin == null) continue;
+            boolean exact = config.excluded() == 0 && (configs.excluded == 0 || ignoresTargets(plugin));
+            result.merge(jar(plugin.replace('.', '/') + ".class"), exact, Boolean::logicalAnd);
+        }
+        return result;
+    }
+
+    private static String plugin(byte[] document) {
+        try {
+            var config = com.google.gson.JsonParser.parseString(new String(document, java.nio.charset.StandardCharsets.UTF_8));
+            var plugin = config.isJsonObject() ? config.getAsJsonObject().get("plugin") : null;
+            return plugin != null && plugin.isJsonPrimitive() && !plugin.getAsString().isEmpty() ? plugin.getAsString() : null;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** The class path root (jar or directory URL) the mod loader reads {@code path} from, or "". */
+    private static String jar(String path) {
+        var url = Service.loader == null ? null : Service.loader.getResource(path);
+        if (url == null) return "";
+        String text = url.toString();
+        return text.endsWith(path) ? text.substring(0, text.length() - path.length()) : text;
+    }
+
+    /**
+     * Whether class {@code name} (binary name) has no static state: no static field and no
+     * static initializer. Its load then means only that the class exists, which is the same
+     * in the JVM as under Fabric. Unreadable classes are assumed to have state.
+     */
+    private static boolean stateless(String name) {
+        // Decaf's own names are refused (and logged) by classBytes; none is plugin state.
+        if (name.startsWith("decaf.") || name.startsWith("decaf/")) return false;
+        try {
+            var model = ClassFile.of().parse(Service.classBytes(name));
+            return model.fields().stream().noneMatch(f -> f.flags().has(java.lang.reflect.AccessFlag.STATIC))
+                    && model.methods().stream().noneMatch(m -> m.methodName().equalsString("<clinit>"));
+        } catch (Exception | LinkageError e) {
+            return false;
+        }
+    }
+
+    /** Whether the plugin class declares an {@code acceptTargets} whose body only returns. */
+    private static boolean ignoresTargets(String plugin) {
+        try {
+            var model = ClassFile.of().parse(Service.classBytes(plugin));
+            for (var method : model.methods()) {
+                if (!method.methodName().equalsString("acceptTargets")
+                        || !method.methodType().equalsString("(Ljava/util/Set;Ljava/util/Set;)V")) continue;
+                var code = method.code();
+                if (code.isEmpty()) return false;
+                return code.get().elementStream().filter(e -> e instanceof java.lang.classfile.Instruction)
+                        .map(e -> ((java.lang.classfile.Instruction) e).opcode())
+                        .allMatch(op -> op == java.lang.classfile.Opcode.RETURN);
+            }
+        } catch (Exception | LinkageError e) {
+            // Unreadable: assume it reads its targets.
+        }
+        return false;
     }
 
     @Override

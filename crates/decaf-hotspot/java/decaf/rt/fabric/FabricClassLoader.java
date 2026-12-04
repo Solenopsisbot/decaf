@@ -40,7 +40,7 @@ final class FabricClassLoader extends ModClassLoader {
      *     (H7 adversarial round: Collective's {@code DuskConfig} classes)
      * @param mixinRows {@link Weaving#open}'s rows; when the real Mixin runs, it weaves those
      *     classes itself, so the two weave lists are not applied. It also reruns the plugins, so
-     *     a plugin-state load counts only while {@link Weaving#pluginsExact} is false. The
+     *     a plugin-state load counts only while {@link Weaving#pluginExact} is false. The
      *     counts array keeps all five lists in order: refused, counted, weaveRefused,
      *     weaveCounted, pluginCounted.
      */
@@ -176,7 +176,7 @@ final class FabricClassLoader extends ModClassLoader {
         if (index != null && weaving != null && weaving.mixinPackage(name)) index = null;
         // H7 adversarial round: the JVM's plugins ran exactly as Fabric's, so their state is
         // the JVM's own answer (docs/hotspot/mixin.md, "Plugin state").
-        if (index != null && index >= pluginStart && weaving != null && weaving.pluginsExact()) index = null;
+        if (index != null && index >= pluginStart && weaving != null && weaving.pluginExact(name)) index = null;
         if (index != null) {
             counts.incrementAndGet(index);
             COUNTED_LOADS.get()[0]++;

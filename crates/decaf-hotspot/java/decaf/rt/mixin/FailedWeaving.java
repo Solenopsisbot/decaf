@@ -45,7 +45,7 @@ final class FailedWeaving implements Weaving {
 
     /** Mixin never selected, so no plugin ran in the JVM (H7 adversarial round). */
     @Override
-    public boolean pluginsExact() {
+    public boolean pluginExact(String name) {
         return false;
     }
 

@@ -20,8 +20,13 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadFactory;
@@ -330,7 +335,7 @@ public final class Boundary {
          * directly. Kind 3 builds the per-member site without a second selection.
          */
         private MethodHandle select(Class<?> receiver) {
-            Method method = java.lang.reflect.Proxy.isProxyClass(receiver) ? null : selected(receiver, name, desc);
+            Method method = java.lang.reflect.Proxy.isProxyClass(receiver) ? null : published(selected(receiver, name, desc));
             String declaring = method == null ? "" : internal(method.getDeclaringClass());
             try {
                 MethodHandle target = selectDirect;
@@ -539,6 +544,52 @@ public final class Boundary {
         };
     }
 
+    /**
+     * The method the JVM selects for {@code name desc} on a receiver of class {@code owner}
+     * (JVMS 5.4.6): the first declaration up the class chain, else the one non-abstract
+     * method among the maximally specific superinterface methods.
+     *
+     * <p>H7 adversarial round 2: this took the first {@code getMethods()} match, which can be
+     * a mod interface's abstract redeclaration instead of the JDK default the JVM runs. With
+     * {@code class OrderBag implements PS, Collection}, where {@code PS} declares an abstract
+     * {@code parallelStream()}, the boundary saw {@code PS}'s method (mod code, run directly)
+     * while the JVM ran {@code Collection.parallelStream}: a real ForkJoin with no count.
+     * Where the JVM would throw instead (two non-abstract candidates), a gated one is
+     * returned, so the boundary applies its policy rather than run the call as written.
+     */
+    /**
+     * H7 adversarial round 2: the declaration whose policy a selected {@code method} gets.
+     * Decaf's runtime implements library and JDK interfaces for mods (the Mixin service a
+     * mod reaches through {@code MixinService.getService()}), and a {@code decaf/rt} owner
+     * itself always refuses. So a method Decaf declares answers with the policy of the
+     * library or JDK method it implements, the one the mod's call names: a SELECT site on
+     * {@code IMixinService#getBytecodeProvider} that reaches Decaf's {@code Service} passes,
+     * as the direct call did. A Decaf method that implements nothing outside Decaf keeps
+     * its own (refusing) declaration.
+     */
+    private static Method published(Method method) {
+        if (method == null || !internal(method.getDeclaringClass()).startsWith("decaf/")) return method;
+        String desc = descriptor(method);
+        Set<Class<?>> seen = new HashSet<>();
+        Deque<Class<?>> queue = new ArrayDeque<>(List.of(method.getDeclaringClass()));
+        while (!queue.isEmpty()) {
+            Class<?> type = queue.poll();
+            if (!seen.add(type)) continue;
+            if (!internal(type).startsWith("decaf/")) {
+                for (Method candidate : type.getDeclaredMethods()) {
+                    int modifiers = candidate.getModifiers();
+                    if (!Modifier.isStatic(modifiers) && !Modifier.isPrivate(modifiers)
+                            && candidate.getName().equals(method.getName()) && descriptor(candidate).equals(desc)) {
+                        return candidate;
+                    }
+                }
+            }
+            if (type.getSuperclass() != null) queue.add(type.getSuperclass());
+            queue.addAll(List.of(type.getInterfaces()));
+        }
+        return method;
+    }
+
     private static Method selected(Class<?> owner, String name, String desc) {
         for (Class<?> type = owner; type != null; type = type.getSuperclass()) {
             for (Method method : type.getDeclaredMethods()) {
@@ -546,11 +597,33 @@ public final class Boundary {
                         method.getName().equals(name) && descriptor(method).equals(desc)) return method;
             }
         }
-        for (Method method : owner.getMethods()) {
-            if (!Modifier.isStatic(method.getModifiers()) && method.getName().equals(name) &&
-                    descriptor(method).equals(desc)) return method;
+        List<Method> candidates = new ArrayList<>();
+        Set<Class<?>> seen = new HashSet<>();
+        Deque<Class<?>> queue = new ArrayDeque<>();
+        for (Class<?> type = owner; type != null; type = type.getSuperclass()) queue.addAll(List.of(type.getInterfaces()));
+        while (!queue.isEmpty()) {
+            Class<?> iface = queue.poll();
+            if (!seen.add(iface)) continue;
+            for (Method method : iface.getDeclaredMethods()) {
+                if (!Modifier.isPrivate(method.getModifiers()) && !Modifier.isStatic(method.getModifiers()) &&
+                        method.getName().equals(name) && descriptor(method).equals(desc)) candidates.add(method);
+            }
+            queue.addAll(List.of(iface.getInterfaces()));
         }
-        return null;
+        // Maximally specific: no other candidate is declared in a subinterface of this one's.
+        List<Method> concrete = new ArrayList<>();
+        for (Method method : candidates) {
+            Class<?> declaring = method.getDeclaringClass();
+            boolean shadowed = candidates.stream().anyMatch(other -> other.getDeclaringClass() != declaring &&
+                    declaring.isAssignableFrom(other.getDeclaringClass()));
+            if (!shadowed && !Modifier.isAbstract(method.getModifiers())) concrete.add(method);
+        }
+        if (concrete.size() > 1) {
+            for (Method method : concrete) {
+                if (Policy.trusted(internal(method.getDeclaringClass())) && memberAction(method) != Action.PASS) return method;
+            }
+        }
+        return concrete.isEmpty() ? null : concrete.get(0);
     }
 
     private static Action action(Class<?> owner, String member, String descriptor) {

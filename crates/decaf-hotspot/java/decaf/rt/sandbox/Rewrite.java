@@ -35,6 +35,15 @@ import decaf.rt.sandbox.Policy.Action;
 
 /** A pass over each mod class, before definition and after any mod bytecode transformers. */
 public final class Rewrite {
+    /**
+     * H7 adversarial round 2: the mod loader names the classes it defines itself or models
+     * (a mod jar's copy of a library, a game shim), which are never parent library classes.
+     * See {@link LibraryPolicy#library}.
+     */
+    public static void localClasses(java.util.function.Predicate<String> loader) {
+        LibraryPolicy.modCopies(loader);
+    }
+
     private static final ClassDesc BOUNDARY = ClassDesc.of("decaf.rt.sandbox.Boundary");
     private static final ClassDesc BRIDGE = ClassDesc.of("decaf.rt.Bridge");
     private static final DirectMethodHandleDesc LINK = MethodHandleDesc.ofMethod(
@@ -271,6 +280,13 @@ public final class Rewrite {
         String owner = member.owner, name = member.name, descriptor = member.descriptor;
         Action action = Policy.direct(owner, name, descriptor);
         Site site = new Site(owner, name, descriptor, action, member.kind);
+        // H7 adversarial round 2: a JDK interface member Policy passes that an extendable JDK
+        // class selects to a gated one: Future f = new RecursiveTask<>() {...}; f.get(300, ms)
+        // blocked for real (GatedMembers#interfaceSelects). The receiver's class decides.
+        if (action == Action.PASS && member.kind == 0 && Policy.jdk(owner)
+                && GatedMembers.interfaceSelects(owner, name, descriptor)) {
+            return new Resolution(new Site(owner, name, descriptor, Action.SELECT, 0), Set.of());
+        }
         if (action != Action.PASS || name.equals("<init>") || owner.startsWith("[") || Policy.jdk(owner)) {
             return new Resolution(site, Set.of());
         }

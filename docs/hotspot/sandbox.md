@@ -180,9 +180,91 @@ tables, the jar and manifest readers, the resource-lookup path, the CRC and file
 classfile API and the `java.util.logging` classes. Training only loads; nothing is initialized that
 could install a handler or call a sandbox native.
 
+## Game libraries
+
+The parent class path serves the game's libraries (Guava, Gson, fastutil, JOML, netty, log4j, LWJGL, oshi, JNA and
+the rest) to mods. Their code is never rewritten, so before H7's second adversarial round a call into one ran as
+trusted code. Guava's `Files.write` and commons-io's `FileUtils.writeStringToFile` created host files, a Guava
+`MoreExecutors` decorator ran a real worker thread, and oshi spawned a process, all with no count.
+
+`LibraryPolicy` now classifies every parent-first library family by package prefix, and `Policy` consults it like
+a JDK owner. A mod call reaches the boundary the same way a JDK call does: direct sites, constructors, method
+references, and SELECT sites through a mod type (`class DuckMatrix extends Matrix4f`) whose selected declaration
+is a library's. Five kinds:
+- **MIXIN**: sponge-mixin, MixinExtras and ASM, the hand-written rules of the first round (mixin.md, "The
+  mod-facing Mixin API").
+- **REFUSE**: raw memory and native code, `org.lwjgl.system` (`MemoryUtil`), oshi (its `util.tuples` pass) and
+  JNA. No count can describe what they did.
+- **COUNT**: libraries for the host. Guava `io` and `util.concurrent`, commons-io, netty except its buffers,
+  log4j `core` (the appenders), the rest of `org.apache` but commons-lang3, the rest of LWJGL, and the real game's
+  libraries the harness has no jars for (authlib, Jackson, ICU, jopt-simple, lz4 and so on). Every member counts;
+  every constructor refuses, since a constructor has no value to count.
+- **TAINT**: in-memory libraries with a few members that reach the host. Guava's other packages, Gson, fastutil,
+  JOML, slf4j, the log4j API, netty buffers, commons-lang3, brigadier, DataFixerUpper, Mojang serialization and
+  night-config. `LibraryMembers` lists the members that count or refuse, and everything else in an analysed
+  package passes. A TAINT package the generator never saw counts.
+- **PASS**: annotations (errorprone, j2objc, jcip, checkerframework, jspecify).
+
+Blanket PASS was wrong for some of the families the brief named pure, so they are TAINT, member by member.
+fastutil has file IO in `it.unimi.dsi.fastutil.io` and parallel sorts on the ForkJoin pool. JOML has
+absolute-address `*FromAddress` methods (refused). Guava's `cache` takes executors (`CacheLoader.asyncReloading`,
+`RemovalListeners.asynchronous`), and `collect` has Java-serialization members.
+
+A name is only a library while the parent defines it. A mod that bundles its own copy of a non-parent-first package
+(night-config or Jackson on Fabric) runs that copy as rewritten mod code: `ModClassLoader` registers
+`definesItself` through `Rewrite.localClasses`. Only one mod loader per JVM is supported, which is all Decaf runs.
+
+**The generator.** `fixtures/LibraryGen.java` builds `LibraryMembers` from the jars on JDK 25. It is a taint
+analysis over the libraries' bytecode:
+- edges are static and special calls (exact), virtual and interface calls (symbolic owner), and the method
+  handles of `invokedynamic` sites;
+- sinks are JDK members whose `Policy.direct` action is not PASS, calls into COUNT and REFUSE families and into
+  unanalysed TAINT packages, and members that take an `Executor` (except inside Guava `util.concurrent`, which is
+  COUNT as a whole);
+- a class with a tainted override that a caller cannot see (a hidden instance subclass) taints that class's
+  constructors, to a fixpoint;
+- a member reaching a REFUSE sink refuses, otherwise it counts; a tainted constructor always refuses.
+
+Some sinks are harmless or out of a mod's reach, and the generator excludes them with a reason in the code:
+environment and clock reads, `Random`, `Charset` identity and the coders, `printStackTrace`, the self-interrupt
+idiom, `PrivilegedAction#run`, Guava's internal executor and proxy use, the slf4j and log4j provider bootstrap,
+fixed-target reflection (log4j `StackLocator`, slf4j `SubstituteLogger` and the like), IO through a caller-supplied
+stream or channel, Gson's reflective binding, and `Unsafe` on an object with an offset. Static initializers are not
+analysed (they run once, at the library's first use, for the host as well); `LibraryGen --list` prints them as
+`CLINIT` lines.
+
+From the harness's pinned jars it gates a little over 2,000 members. The corpus's mods use three of them, all real
+effects: night-config's `GenericBuilder#build` (BetterF3, NeoForge's configs), netty's
+`Unpooled#wrappedBuffer(ByteBuffer)` (refused, e4mc) and fastutil's `IntArrays#stabilize` (sodium). `new Gson()`,
+`GsonBuilder#create`, `ImmutableList.of`, `CacheBuilder#build`, `IntArrayList`, `RecordCodecBuilder`,
+`LoggerFactory.getLogger`, `LogManager.getLogger`, `new Matrix4f` and `Unpooled.buffer` all pass.
+
+`scripts/fetch_gamelibs.sh` (sourced by `fetch_inputs.sh`) fetches oshi, JNA and LWJGL by pinned SHA-256 for the
+checks:
+- `library_policy_covers_the_parent_libraries` runs `LibraryGen --check`, which fails when the committed table
+  differs from the jars, and `--coverage`, which fails when a package of a parent jar or a prefix in
+  `FabricClassLoader`'s parent-first list has no family.
+- `parent_library_calls_are_gated` drives Guava, commons-io, executor, oshi, `MemoryUtil`, JNA, method-reference
+  and duck-type calls from a mod and checks each counts or refuses with no host file, plus the pure calls that
+  must pass with no unknown host call.
+
+`GatedGen` reads the same jars (`--lib`), so a library class a mod can extend adds its gated members to
+`GatedMembers`. That includes the non-PASS members of Mixin, MixinExtras and ASM's extendable classes.
+
+Remaining gaps:
+- The tables come from the harness's pinned library versions. A real game's different version of a TAINT library
+  is classified by the old table; a library family the harness lacks counts whole.
+- A parent class outside every family passes. The coverage test guards the harness's jars only.
+- Static initializers run unchecked, once. Gson's built-in `InetAddress` adapter resolves a name in
+  `fromJson(…, InetAddress.class)`; netty's and log4j's bootstrap read properties and files.
+- Library reads of the environment and clock, and library console output, are not counted.
+- Gson can construct any class with a no-argument constructor, mod or JDK. Constructing a gated JDK class that way
+  runs its constructor unchecked.
+
 ## Scope and remaining gaps
 
-- The pass covers classes defined by `ModClassLoader`. Parent-loaded libraries, JDK internal calls and
+- The pass covers classes defined by `ModClassLoader`. Calls into parent-loaded libraries are gated
+  ("Game libraries" above), but what their code does inside an ungated member, JDK internal calls and
   code transformed or generated outside that loader can perform operations that never visit these
   guards. The launcher supplies trusted jars only on the parent classpath. Any future Mixin or
   alternate-loader path must run the policy after its last bytecode transformation. The product

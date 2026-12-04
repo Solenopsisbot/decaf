@@ -132,10 +132,28 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
      * H7 adversarial round: Decaf's runtime shares the parent class path with Mixin, but a mod
      * reaching it through Mixin's service (a resource read, a class load) is refused, as H6
      * refuses a mod's direct use of {@code decaf.rt}.
+     *
+     * <p>Round 2: the check reads the name the way a class path does, so
+     * {@code getClassNode("java/../decaf/rt/Bridge")}, {@code "./decaf/..."}, {@code "/decaf/..."}
+     * and backslashes no longer slip past it. A directory entry on the class path resolves
+     * {@code ..} through the file system.
      */
-    private static void refuseDecaf(String name, String what) {
-        String path = name.replace('.', '/');
-        if (path.startsWith("decaf/")) throw decaf.rt.Bridge.refuse("Mixin service " + what + " " + name);
+    static void refuseDecaf(String name, String what) {
+        String path = normalized(name).replace('.', '/');
+        if (path.equals("decaf") || path.startsWith("decaf/")) {
+            throw decaf.rt.Bridge.refuse("Mixin service " + what + " " + name);
+        }
+    }
+
+    /** {@code name} with backslashes as slashes and its empty, {@code .} and {@code ..} segments resolved. */
+    static String normalized(String name) {
+        java.util.ArrayDeque<String> segments = new java.util.ArrayDeque<>();
+        for (String segment : name.replace('\\', '/').split("/")) {
+            if (segment.isEmpty() || segment.equals(".")) continue;
+            if (segment.equals("..")) segments.pollLast();
+            else segments.addLast(segment);
+        }
+        return String.join("/", segments) + (name.endsWith("/") ? "/" : "");
     }
 
     @Override public String getSideName() { return side; }
