@@ -5,3 +5,5 @@ mkdir -p scratch
 curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot-spike/libs.tgz" | tar xz -C scratch
 # H7: the Mixin runtime (sponge-mixin, ASM, MixinExtras), pinned by SHA-256.
 . crates/decaf-hotspot/scripts/fetch_mixin.sh scratch/libs
+# H7 adversarial round 2: oshi, JNA and LWJGL core for the library-policy tests, pinned too.
+. crates/decaf-hotspot/scripts/fetch_gamelibs.sh scratch/gamelibs

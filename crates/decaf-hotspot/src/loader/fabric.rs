@@ -59,8 +59,8 @@ pub struct Plan {
     weave_refused: Vec<String>,
     weave_counted: Vec<String>,
     /// H7: classes whose static state only an interpreted config plugin set. With the real
-    /// Mixin the JVM reruns the plugins, but their loads stay counted unless Mixin gives every
-    /// plugin exactly Fabric's calls (`Weaving.pluginsExact`): a mixin left to H5a is never
+    /// Mixin the JVM reruns the plugins, but a load stays counted unless Mixin gave the plugins
+    /// of its jar exactly Fabric's calls (`Weaving.pluginExact`): a mixin left to H5a is never
     /// offered to its plugin's `shouldApplyMixin` (Collective's `DuskConfig` classes).
     plugin_counted: Vec<String>,
     /// H7: `decaf.rt.mixin.Weaving.open`'s config rows (`crate::mixin::config_rows`).

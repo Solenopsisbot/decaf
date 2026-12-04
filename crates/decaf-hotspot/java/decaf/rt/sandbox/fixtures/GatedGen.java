@@ -19,6 +19,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /**
  * H7 adversarial round (docs/hotspot/mixin.md, "Dispatch through a mod interface"): writes
@@ -32,17 +34,30 @@ import java.util.stream.Stream;
  * may inherit public methods from a package-private one) and asks {@code Policy.direct} about
  * the declaring class, which is the class {@code Boundary} asks about at run time.
  *
- * <p>Usage: {@code java -cp <runtime classes> decaf.rt.sandbox.GatedGen <out.java>} writes
- * the source; {@code ... GatedGen --check} exits 1 and lists the pairs the committed
- * {@link GatedMembers} misses on this JDK (the test runs this); {@code --list} prints the
- * pairs and {@code --why <name+desc>} the JDK classes that gate one. Regenerate on the JDK the
- * runtime ships with (25): another release has other members.
+ * <p>H7 adversarial round 2: the parent's library jars, given with {@code --lib <jar>}, join
+ * the walk (a mod can extend {@code AbstractExecutionThreadService} as it extends
+ * {@code Thread}), and a second table holds the JDK interface members an extendable JDK class
+ * selects to a gated member ({@link #interfacePairs}).
+ *
+ * <p>Usage: {@code java -cp <runtime classes> decaf.rt.sandbox.GatedGen <out.java> --lib <jar>...}
+ * writes the source; {@code ... GatedGen --check --lib <jar>...} exits 1 and lists the pairs the
+ * committed {@link GatedMembers} misses on this JDK (the test runs this); {@code --list} prints
+ * the pairs and {@code --why <name+desc>} the classes that gate one. Regenerate on the JDK the
+ * runtime ships with (25) and the library jars of {@code scripts/fetch_inputs.sh}: another
+ * release has other members.
  */
 public final class GatedGen {
     private record Type(String name, String superclass, List<String> interfaces, boolean extendable,
-            List<String[]> concrete) {}
+            List<String[]> concrete, List<String[]> declared, List<String> constructors) {}
 
     public static void main(String[] args) throws IOException {
+        String mode = null, why = null;
+        List<String> libs = new ArrayList<>();
+        for (int i = 0; i < args.length; i++) {
+            if (args[i].equals("--lib")) libs.add(args[++i]);
+            else if (args[i].equals("--why")) { mode = "--why"; why = args[++i]; }
+            else mode = args[i];
+        }
         // A mod (unnamed module) reaches only packages a system module exports to everyone.
         Set<String> exported = new HashSet<>();
         for (var module : ModuleFinder.ofSystem().findAll()) {
@@ -61,10 +76,26 @@ public final class GatedGen {
                 types.put(name, type(model, exported.contains(slash < 0 ? "" : name.substring(0, slash))));
             }
         }
+        // H7 adversarial round 2: the parent's libraries, whose classes a mod can extend too.
+        for (String lib : libs) {
+            try (var zip = new ZipInputStream(Files.newInputStream(Path.of(lib)))) {
+                for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
+                    if (!e.getName().endsWith(".class") || e.getName().startsWith("META-INF/")
+                            || e.getName().endsWith("module-info.class")) continue;
+                    ClassModel model = ClassFile.of().parse(zip.readAllBytes());
+                    String name = model.thisClass().asInternalName();
+                    if (LibraryPolicy.library(name)) types.putIfAbsent(name, type(model, true));
+                }
+            }
+        }
         TreeMap<String, TreeSet<String>> gated = new TreeMap<>();
         Map<String, Boolean> visited = new HashMap<>();
         for (Type type : types.values()) {
             if (!type.extendable) continue;
+            // A library class no mod can build adds nothing: a mod subclass's super() call
+            // refuses (netty's and Mixin's internals, whose constructors count or refuse).
+            // (An extendable class has a public or protected constructor; an interface none.)
+            if (LibraryPolicy.library(type.name) && !type.constructors.isEmpty() && !buildable(type)) continue;
             List<String> queue = new ArrayList<>(List.of(type.name));
             for (int i = 0; i < queue.size(); i++) {
                 Type ancestor = types.get(queue.get(i));
@@ -78,22 +109,27 @@ public final class GatedGen {
                 }
             }
         }
-        if (args.length == 2 && args[0].equals("--why")) {
+        TreeMap<String, String> interfaces = interfacePairs(types);
+        if ("--why".equals(mode)) {
             for (Type type : types.values()) {
                 for (String[] method : type.concrete) {
-                    if ((method[0] + method[1]).equals(args[1]) && visited.containsKey(type.name) &&
+                    if ((method[0] + method[1]).equals(why) && visited.containsKey(type.name) &&
                             Policy.direct(type.name, method[0], method[1]) != Policy.Action.PASS) {
                         System.out.println(type.name + " " + Policy.direct(type.name, method[0], method[1]));
                     }
                 }
             }
+            for (var entry : interfaces.entrySet()) {
+                if (entry.getKey().endsWith("#" + why)) System.out.println(entry.getKey() + " selects " + entry.getValue());
+            }
             return;
         }
-        if (args.length == 1 && args[0].equals("--list")) {
+        if ("--list".equals(mode)) {
             gated.forEach((name, descs) -> descs.forEach(desc -> System.out.println(name + desc)));
+            interfaces.forEach((pair, reason) -> System.out.println("interface " + pair + " selects " + reason));
             return;
         }
-        if (args.length == 1 && args[0].equals("--check")) {
+        if ("--check".equals(mode)) {
             int missing = 0;
             for (var entry : gated.entrySet()) {
                 for (String desc : entry.getValue()) {
@@ -103,12 +139,114 @@ public final class GatedGen {
                     }
                 }
             }
+            for (String pair : interfaces.keySet()) {
+                int hash = pair.indexOf('#'), paren = pair.indexOf('(');
+                if (!GatedMembers.interfaceSelects(pair.substring(0, hash), pair.substring(hash + 1, paren),
+                        pair.substring(paren))) {
+                    System.out.println("missing interface " + pair);
+                    missing++;
+                }
+            }
             int pairs = gated.values().stream().mapToInt(TreeSet::size).sum();
-            System.out.println(pairs + " gated pairs on " + System.getProperty("java.runtime.version")
-                    + ", " + missing + " missing");
+            System.out.println(pairs + " gated pairs and " + interfaces.size() + " interface pairs on "
+                    + System.getProperty("java.runtime.version") + " with " + libs.size() + " library jars, "
+                    + missing + " missing");
             System.exit(missing == 0 ? 0 : 1);
         }
-        Files.writeString(Path.of(args[0]), source(gated));
+        Files.writeString(Path.of(mode), source(gated, interfaces, libs.size()));
+    }
+
+    /**
+     * H7 adversarial round 2 (item 3): the JDK interface members Policy passes that an
+     * extendable JDK class implementing the interface selects to a gated member. A call site
+     * whose owner is the JDK interface links PASS ({@code Rewrite} decides JDK owners by the
+     * symbolic owner), so {@code Future f = new RecursiveTask<>() {...}; f.get(300, ms)} blocked
+     * for real while {@code task.get(300, ms)} counted. Those sites become SELECT. Keyed
+     * {@code interface#name+desc}, valued with the class and member the JVM selects.
+     */
+    private static TreeMap<String, String> interfacePairs(Map<String, Type> types) {
+        TreeMap<String, String> result = new TreeMap<>();
+        for (Type type : types.values()) {
+            // Only a class a mod can subclass and build yields a receiver no gated call made (a
+            // JMX list whose constructors refuse never does). Rewrite refuses every constructor
+            // call but PASS and INIT, so a COUNT constructor (Mixin's shaded libraries) is no
+            // way in either.
+            if (!type.extendable || !buildable(type)) continue;
+            Set<String> seen = new HashSet<>();
+            List<String> queue = new ArrayList<>();
+            for (String t = type.name; t != null && types.containsKey(t); t = types.get(t).superclass) {
+                queue.addAll(types.get(t).interfaces);
+            }
+            for (int i = 0; i < queue.size(); i++) {
+                Type iface = types.get(queue.get(i));
+                if (iface == null || !seen.add(iface.name)) continue;
+                queue.addAll(iface.interfaces);
+                if (!Policy.jdk(iface.name)) continue;
+                for (String[] method : iface.declared) {
+                    if (Policy.direct(iface.name, method[0], method[1]) != Policy.Action.PASS) continue;
+                    String selected = select(types, type.name, method[0], method[1]);
+                    if (selected != null && Policy.direct(selected, method[0], method[1]) != Policy.Action.PASS) {
+                        result.putIfAbsent(iface.name + "#" + method[0] + method[1], type.name + " -> " + selected
+                                + " " + Policy.direct(selected, method[0], method[1]));
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * The declaring class of the method the JVM selects for {@code name desc} on an instance
+     * of {@code owner} (JVMS 5.4.6), or null for an abstract one: the class chain first, then
+     * the one non-abstract maximally specific superinterface method (any, if several).
+     */
+    private static String select(Map<String, Type> types, String owner, String name, String desc) {
+        List<String> interfaces = new ArrayList<>();
+        for (String t = owner; t != null && types.containsKey(t); t = types.get(t).superclass) {
+            Type type = types.get(t);
+            if (has(type.declared, name, desc)) return has(type.concrete, name, desc) ? t : null;
+            interfaces.addAll(type.interfaces);
+        }
+        List<String> candidates = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < interfaces.size(); i++) {
+            Type iface = types.get(interfaces.get(i));
+            if (iface == null || !seen.add(iface.name)) continue;
+            if (has(iface.declared, name, desc)) candidates.add(iface.name);
+            interfaces.addAll(iface.interfaces);
+        }
+        for (String candidate : candidates) {
+            boolean shadowed = candidates.stream().anyMatch(other -> !other.equals(candidate)
+                    && extendsInterface(types, other, candidate));
+            if (!shadowed && has(types.get(candidate).concrete, name, desc)) return candidate;
+        }
+        return null;
+    }
+
+    private static boolean extendsInterface(Map<String, Type> types, String sub, String sup) {
+        Type type = types.get(sub);
+        if (type == null) return false;
+        for (String parent : type.interfaces) {
+            if (parent.equals(sup) || extendsInterface(types, parent, sup)) return true;
+        }
+        return false;
+    }
+
+    private static boolean has(List<String[]> methods, String name, String desc) {
+        for (String[] m : methods) if (m[0].equals(name) && m[1].equals(desc)) return true;
+        return false;
+    }
+
+    /**
+     * Whether a mod can build an instance of class {@code type} or of a subclass: it has a
+     * public or protected constructor that {@code Rewrite} lets run (every constructor call
+     * but PASS and INIT refuses). An interface has none.
+     */
+    private static boolean buildable(Type type) {
+        return type.constructors.stream().anyMatch(desc -> {
+            Policy.Action action = Policy.direct(type.name, "<init>", desc);
+            return action == Policy.Action.PASS || action == Policy.Action.INIT;
+        });
     }
 
     private static Type type(ClassModel model, boolean exported) {
@@ -120,15 +258,23 @@ public final class GatedGen {
         boolean extendable = isPublic && !sealed && (isInterface ||
                 !model.flags().has(AccessFlag.FINAL) && constructible);
         List<String[]> concrete = new ArrayList<>();
+        List<String[]> declared = new ArrayList<>();
+        List<String> constructors = new ArrayList<>();
         model.methods().forEach(m -> {
             var flags = m.flags();
-            if (flags.has(AccessFlag.STATIC) || flags.has(AccessFlag.PRIVATE) || flags.has(AccessFlag.ABSTRACT)
+            if (m.methodName().equalsString("<init>") && (flags.has(AccessFlag.PUBLIC) || flags.has(AccessFlag.PROTECTED))) {
+                constructors.add(m.methodType().stringValue());
+            }
+            if (flags.has(AccessFlag.STATIC) || flags.has(AccessFlag.PRIVATE)
                     || m.methodName().stringValue().startsWith("<")) return;
-            concrete.add(new String[] { m.methodName().stringValue(), m.methodType().stringValue() });
+            String[] member = { m.methodName().stringValue(), m.methodType().stringValue() };
+            declared.add(member);
+            if (!flags.has(AccessFlag.ABSTRACT)) concrete.add(member);
         });
         Optional<String> superclass = model.superclass().map(c -> c.asInternalName());
         return new Type(model.thisClass().asInternalName(), superclass.orElse(null),
-                model.interfaces().stream().map(c -> c.asInternalName()).toList(), extendable, concrete);
+                model.interfaces().stream().map(c -> c.asInternalName()).toList(), extendable, concrete, declared,
+                constructors);
     }
 
     /**
@@ -138,24 +284,34 @@ public final class GatedGen {
      * on first use. A hash collision only links an ordinary call as a SELECT site, which then
      * runs it directly: slower, never wrong. {@code --list} prints the pairs themselves.
      */
-    private static String source(TreeMap<String, TreeSet<String>> gated) {
+    private static String source(TreeMap<String, TreeSet<String>> gated, TreeMap<String, String> interfaces, int libs) {
         TreeSet<Integer> hashes = new TreeSet<>();
         gated.forEach((name, descs) -> descs.forEach(desc -> hashes.add(GatedMembers.hash(name, desc))));
+        TreeSet<Integer> interfaceHashes = new TreeSet<>();
+        for (String pair : interfaces.keySet()) {
+            int hash = pair.indexOf('#'), paren = pair.indexOf('(');
+            interfaceHashes.add(GatedMembers.hash(pair.substring(0, hash), pair.substring(hash + 1, paren),
+                    pair.substring(paren)));
+        }
         int pairs = gated.values().stream().mapToInt(TreeSet::size).sum();
         var out = new StringBuilder();
         out.append("package decaf.rt.sandbox;\n\n");
         out.append("import java.util.Arrays;\n\n");
         out.append("/**\n");
         out.append(" * GENERATED by fixtures/GatedGen.java on ").append(System.getProperty("java.runtime.version"))
-                .append(": do not edit.\n");
+                .append(" with ").append(libs).append(" library jars: do not edit.\n");
         out.append(" * ").append(pairs).append(" pairs, ").append(gated.size()).append(" names, ")
-                .append(hashes.size()).append(" distinct hashes.\n");
+                .append(hashes.size()).append(" distinct hashes; ").append(interfaces.size())
+                .append(" interface members.\n");
         out.append(" *\n");
-        out.append(" * <p>H7 adversarial round (docs/hotspot/mixin.md): the (name, descriptor) pairs of concrete\n");
-        out.append(" * JDK instance methods that a mod type can inherit and that {@link Policy#direct} does not\n");
-        out.append(" * PASS. A call through a mod-declared abstract or interface method with one of these\n");
-        out.append(" * pairs may select the JDK method, so {@link Rewrite} links it as a SELECT site. Print\n");
-        out.append(" * the pairs with {@code java -cp <runtime classes> decaf.rt.sandbox.GatedGen --list}.\n");
+        out.append(" * <p>H7 adversarial rounds (docs/hotspot/mixin.md): the (name, descriptor) pairs of concrete\n");
+        out.append(" * JDK and parent-library instance methods that a mod type can inherit and that\n");
+        out.append(" * {@link Policy#direct} does not PASS. A call through a mod-declared abstract or interface\n");
+        out.append(" * method with one of these pairs may select such a method, so {@link Rewrite} links it as a\n");
+        out.append(" * SELECT site. {@link #interfaceSelects} holds the JDK interface members Policy passes that\n");
+        out.append(" * an extendable JDK class selects to a gated member ({@code Future#get} on a\n");
+        out.append(" * {@code ForkJoinTask}). Print both with\n");
+        out.append(" * {@code java -cp <runtime classes> decaf.rt.sandbox.GatedGen --list --lib <jar>...}.\n");
         out.append(" */\n");
         out.append("final class GatedMembers {\n");
         out.append("    private GatedMembers() {}\n\n");
@@ -163,29 +319,20 @@ public final class GatedGen {
         out.append("    static int hash(String name, String desc) {\n");
         out.append("        return name.hashCode() * 31 + desc.hashCode();\n");
         out.append("    }\n\n");
+        out.append("    static int hash(String owner, String name, String desc) {\n");
+        out.append("        return owner.hashCode() * 961 + hash(name, desc);\n");
+        out.append("    }\n\n");
         out.append("    static boolean gated(String name, String desc) {\n");
         out.append("        return Arrays.binarySearch(Table.HASHES, hash(name, desc)) >= 0;\n");
         out.append("    }\n\n");
+        out.append("    /** Whether a call on the JDK interface {@code owner} may select a gated JDK member. */\n");
+        out.append("    static boolean interfaceSelects(String owner, String name, String desc) {\n");
+        out.append("        return Arrays.binarySearch(Table.INTERFACES, hash(owner, name, desc)) >= 0;\n");
+        out.append("    }\n\n");
         out.append("    /** A holder: a class that never meets a candidate call never builds the table. */\n");
         out.append("    private static final class Table {\n");
-        out.append("        static final int[] HASHES = unpack(").append(hashes.size()).append(",\n");
-        var chunk = new StringBuilder();
-        int inChunk = 0;
-        List<String> chunks = new ArrayList<>();
-        for (int hash : hashes) {
-            // 16 ints a line, joined with + (javac folds constant concatenation): readable diffs.
-            if (inChunk > 0 && inChunk % 16 == 0) chunk.append("\" +\n                \"");
-            chunk.append(literal((char) (hash >>> 16))).append(literal((char) hash));
-            if (++inChunk == 4096) {
-                chunks.add(chunk.toString());
-                chunk.setLength(0);
-                inChunk = 0;
-            }
-        }
-        if (inChunk > 0) chunks.add(chunk.toString());
-        for (int i = 0; i < chunks.size(); i++) {
-            out.append("                \"").append(chunks.get(i)).append('"').append(i + 1 < chunks.size() ? ",\n" : ");\n");
-        }
+        table(out, "HASHES", hashes);
+        table(out, "INTERFACES", interfaceHashes);
         out.append("\n");
         out.append("        private static int[] unpack(int size, String... parts) {\n");
         out.append("            int[] table = new int[size];\n");
@@ -200,6 +347,26 @@ public final class GatedGen {
         out.append("    }\n");
         out.append("}\n");
         return out.toString();
+    }
+
+    private static void table(StringBuilder out, String name, TreeSet<Integer> hashes) {
+        out.append("        static final int[] ").append(name).append(" = unpack(").append(hashes.size());
+        var chunk = new StringBuilder();
+        int inChunk = 0;
+        List<String> chunks = new ArrayList<>();
+        for (int hash : hashes) {
+            // 16 ints a line, joined with + (javac folds constant concatenation): readable diffs.
+            if (inChunk > 0 && inChunk % 16 == 0) chunk.append("\" +\n                \"");
+            chunk.append(literal((char) (hash >>> 16))).append(literal((char) hash));
+            if (++inChunk == 4096) {
+                chunks.add(chunk.toString());
+                chunk.setLength(0);
+                inChunk = 0;
+            }
+        }
+        if (inChunk > 0) chunks.add(chunk.toString());
+        for (String c : chunks) out.append(",\n                \"").append(c).append('"');
+        out.append(");\n");
     }
 
     /**

@@ -151,11 +151,17 @@ impl Runtime {
 
     /// Compile fixture sources (`path`, text) against sponge-mixin into `fixture`.
     fn compile(&self, sources: &[(&str, &str)]) {
+        self.compile_with(sources, &[]);
+    }
+
+    /// [`Runtime::compile`] against the game libraries `extra` too.
+    fn compile_with(&self, sources: &[(&str, &str)], extra: &[PathBuf]) {
         let files: Vec<PathBuf> = sources
             .iter()
             .map(|(path, text)| write(&self.work.join("src").join(path), text))
             .collect();
         let mut cp: Vec<&Path> = self.libs.iter().map(PathBuf::as_path).collect();
+        cp.extend(extra.iter().map(PathBuf::as_path));
         cp.push(&self.fixture);
         let cp = class_path(&cp);
         javac(&["-cp", &cp], &files, &self.fixture);
@@ -216,12 +222,32 @@ impl Runtime {
                     .map(PathBuf::as_path),
             );
         }
+        self.run(cwd, jars, stage, &parent, opts)
+    }
+
+    /// H7 adversarial round 2: [`Runtime::launch_in`] with Mixin and the game libraries
+    /// `extra` on the parent class path, as the real launcher serves them.
+    fn launch_with(
+        &self,
+        cwd: &Path,
+        jars: &[&Path],
+        stage: &str,
+        extra: &[PathBuf],
+        opts: &str,
+    ) -> Value {
+        let mut parent = vec![self.classes.as_path()];
+        parent.extend(self.libs.iter().map(PathBuf::as_path));
+        parent.extend(extra.iter().map(PathBuf::as_path));
+        self.run(cwd, jars, stage, &parent, opts)
+    }
+
+    fn run(&self, cwd: &Path, jars: &[&Path], stage: &str, parent: &[&Path], opts: &str) -> Value {
         let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
             .current_dir(cwd)
             .env("TMPDIR", &self.tmp)
             .env("DECAF_JVM_OPTS", opts)
             .args(["run", "--kind", stage, "--cp"])
-            .arg(class_path(&parent))
+            .arg(class_path(parent))
             .arg("--facts")
             .arg(&self.facts)
             .args(jars)
@@ -3211,32 +3237,689 @@ fn duck_interface_parallel_stream_is_modelled() {
 }
 
 /// `GatedMembers` (generated) holds every (name, descriptor) pair `GatedGen` derives from
-/// H6's policy over the running JDK's inheritable methods. A policy change that gates a new
-/// JDK method fails here until the set is regenerated (see `fixtures/GatedGen.java`).
+/// H6's policy over the running JDK's inheritable methods and, since the second adversarial
+/// round, the parent libraries' (`--lib`), plus the JDK interface members an extendable JDK
+/// class selects to a gated one. A policy change that gates a new member fails here until the
+/// set is regenerated (see `fixtures/GatedGen.java`).
 #[test]
 fn gated_members_cover_the_running_jdk() {
     let work = work("gated");
-    let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
-    let sources: Vec<PathBuf> = ["", "sandbox"]
-        .into_iter()
-        .flat_map(|dir| fs::read_dir(rt.join(dir)).unwrap())
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
-        .chain([rt.join("sandbox/fixtures/GatedGen.java")])
-        .collect();
-    let out = work.0.join("classes");
-    fs::create_dir_all(&out).unwrap();
-    javac(&[], &sources, &out);
-    let check = Command::new("java")
+    let Some(libs) = mixin_libs() else {
+        return;
+    };
+    let out = generator_classes(&work, &libs, "GatedGen");
+    let mut check = Command::new("java");
+    check
         .arg("-cp")
         .arg(&out)
-        .args(["decaf.rt.sandbox.GatedGen", "--check"])
-        .output()
-        .unwrap();
+        .args(["decaf.rt.sandbox.GatedGen", "--check"]);
+    for jar in parent_library_jars(&libs) {
+        check.arg("--lib").arg(jar);
+    }
+    let check = check.output().unwrap();
     assert!(
         check.status.success(),
         "{}{}",
         String::from_utf8_lossy(&check.stdout),
         String::from_utf8_lossy(&check.stderr)
     );
+}
+
+/// The runtime classes plus one generator from `sandbox/fixtures`, compiled into `work`.
+fn generator_classes(work: &Work, libs: &[PathBuf], generator: &str) -> PathBuf {
+    let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
+    let sources: Vec<PathBuf> = ["", "sandbox"]
+        .into_iter()
+        .flat_map(|dir| fs::read_dir(rt.join(dir)).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
+        .chain([rt.join(format!("sandbox/fixtures/{generator}.java"))])
+        .collect();
+    let out = work.0.join(format!("classes-{generator}"));
+    fs::create_dir_all(&out).unwrap();
+    let cp = class_path(&libs.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+    javac(&["-cp", &cp], &sources, &out);
+    out
+}
+
+/// H7 adversarial round 2: every jar of the parent's library directory (`scratch/libs`: the
+/// game libraries of libs.tgz, the Mixin runtime and Gson), the input of both generators.
+fn parent_library_jars(libs: &[PathBuf]) -> Vec<PathBuf> {
+    let dir = libs[0].parent().unwrap();
+    let mut jars: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jar"))
+        .collect();
+    jars.sort();
+    jars
+}
+
+/// H7 adversarial round 2: the game libraries besides Mixin and Gson that the tests put on
+/// the parent class path: libs.tgz's (Guava, commons-io, JOML, fastutil, netty, ...) and
+/// `scripts/fetch_gamelibs.sh`'s oshi, JNA and LWJGL core (`DECAF_GAME_LIBS` names another
+/// directory), or `None` (with a note) when they were not fetched.
+fn game_libs(libs: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let fetched = std::env::var_os("DECAF_GAME_LIBS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/gamelibs"));
+    let mut jars: Vec<PathBuf> = parent_library_jars(libs)
+        .into_iter()
+        .filter(|p| !libs.contains(p))
+        .chain(
+            fs::read_dir(&fetched)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "jar")),
+        )
+        .collect();
+    jars.sort();
+    let named = |prefix: &str| {
+        jars.iter().any(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix))
+        })
+    };
+    let wanted = [
+        "guava-",
+        "commons-io-",
+        "joml-",
+        "fastutil-",
+        "oshi-core-",
+        "jna-",
+        "lwjgl-",
+    ];
+    if !wanted.iter().all(|prefix| named(prefix)) {
+        let note = format!(
+            "library-policy tests skipped: no game libraries (run scripts/fetch_inputs.sh; {})",
+            fetched.display()
+        );
+        assert!(std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(), "{note}");
+        eprintln!("{note}");
+        return None;
+    }
+    Some(jars)
+}
+
+/// `LibraryMembers` (generated) is `LibraryGen`'s analysis of the parent libraries, and
+/// `LibraryPolicy` has a family for every package of every parent jar and every parent-first
+/// prefix of Fabric's loader. A library added to the parent, or a new parent-first prefix,
+/// fails here until it is classified (docs/hotspot/sandbox.md, "Game libraries").
+#[test]
+fn library_policy_covers_the_parent_libraries() {
+    let work = work("library-tables");
+    let Some(libs) = mixin_libs() else {
+        return;
+    };
+    let Some(extra) = game_libs(&libs) else {
+        return;
+    };
+    let out = generator_classes(&work, &libs, "LibraryGen");
+    let run = |args: &mut Command| {
+        let output = args.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let mut check = Command::new("java");
+    check
+        .args(["-Xss64m", "-cp"])
+        .arg(&out)
+        .args(["decaf.rt.sandbox.LibraryGen", "--check"])
+        .args(parent_library_jars(&libs));
+    run(&mut check);
+    // The parent-first prefixes, read from the loader's source.
+    let loader = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt/fabric/FabricClassLoader.java"),
+    )
+    .unwrap();
+    let body = loader
+        .split("private static boolean parentFirst(String name)")
+        .nth(1)
+        .unwrap()
+        .split("\n    }")
+        .next()
+        .unwrap();
+    let prefixes: Vec<&str> = body
+        .split("name.startsWith(\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap())
+        .collect();
+    assert!(prefixes.contains(&"io.netty."), "{prefixes:?}");
+    let mut coverage = Command::new("java");
+    coverage
+        .arg("-cp")
+        .arg(&out)
+        .args(["decaf.rt.sandbox.LibraryGen", "--coverage"]);
+    for prefix in prefixes {
+        coverage.args(["--prefix", prefix]);
+    }
+    coverage.args(parent_library_jars(&libs)).args(&extra);
+    run(&mut coverage);
+}
+
+const LIBRARY_SOURCES: &[(&str, &str)] = &[
+    (
+        "demo/Addr.java",
+        "package demo; public interface Addr { org.joml.Matrix4f setFromAddress(long address); }",
+    ),
+    (
+        "demo/DuckMatrix.java",
+        "package demo; public class DuckMatrix extends org.joml.Matrix4f implements Addr {}",
+    ),
+    (
+        "demo/IoOp.java",
+        "package demo; public interface IoOp { void run(java.io.File f) throws Exception; }",
+    ),
+    (
+        "demo/Libs.java",
+        r#"package demo;
+import java.io.File;
+import java.util.concurrent.*;
+public class Libs {
+    static void out(String s) { throw new AssertionError("OBSERVED " + s); }
+    public static void guava() throws Exception {
+        com.google.common.io.Files.write(new byte[] {120}, new File("guava.txt"));
+        out("guava=returned");
+    }
+    public static void commonsIo() throws Exception {
+        org.apache.commons.io.FileUtils.writeStringToFile(new File("cio.txt"), "x", java.nio.charset.StandardCharsets.UTF_8);
+        out("cio=returned");
+    }
+    public static void reference() throws Exception {
+        IoOp touch = org.apache.commons.io.FileUtils::touch;
+        touch.run(new File("ref.txt"));
+        out("ref=returned");
+    }
+    @SuppressWarnings("deprecation")
+    public static void constructor() throws Exception {
+        new org.apache.commons.io.output.FileWriterWithEncoding(new File("ctor.txt"), "UTF-8").close();
+        out("ctor=returned");
+    }
+    public static void executor() throws Exception {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<Runnable>());
+        var decorated = com.google.common.util.concurrent.MoreExecutors.listeningDecorator(pool);
+        out("thread=" + decorated.submit(() -> Thread.currentThread().getName()).get());
+    }
+    public static void oshi() throws Exception {
+        oshi.util.ExecutingCommand.runNative("touch oshi.txt");
+        out("oshi=returned");
+    }
+    public static void memory() { out("memory=" + org.lwjgl.system.MemoryUtil.nmemAlloc(16)); }
+    public static void jna() { new com.sun.jna.Memory(8); out("jna=returned"); }
+    public static void duck() { ((Addr) new DuckMatrix()).setFromAddress(0L); out("duck=returned"); }
+    public static void pure() {
+        var list = com.google.common.collect.ImmutableList.of("a", "b");
+        int[] sorted = {3, 1, 2};
+        it.unimi.dsi.fastutil.ints.IntArrays.quickSort(sorted);
+        var ints = it.unimi.dsi.fastutil.ints.IntArrayList.wrap(sorted);
+        String json = new com.google.gson.Gson().toJson(java.util.Map.of("k", 1));
+        float m30 = new org.joml.Matrix4f().translate(1, 2, 3).m30();
+        out("pure=" + list + ints + json.length() + m30);
+    }
+}"#,
+    ),
+];
+
+/// H7 adversarial round 2: the parent's game libraries run as trusted code, so before this
+/// round a mod's call into one ran with no policy: Guava's `Files.write` and commons-io's
+/// `writeStringToFile` created host files, a Guava-decorated `ThreadPoolExecutor` ran a real
+/// worker thread, and oshi spawned a process. Every library family now has a policy: file
+/// and executor libraries count (constructors refuse), raw memory and native code refuse,
+/// and the in-memory libraries pass except the members `LibraryGen` finds reaching the host.
+/// Method references, constructors and a call through a mod interface (SELECT) get the same
+/// policy as a direct call, and the host's working directory stays empty.
+#[test]
+fn parent_library_calls_are_gated() {
+    let work = work("libraries");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    rt.compile_with(LIBRARY_SOURCES, &extra);
+    let stages = [
+        "guava",
+        "commonsIo",
+        "reference",
+        "constructor",
+        "executor",
+        "oshi",
+        "memory",
+        "jna",
+        "duck",
+        "pure",
+    ];
+    let entrypoints: serde_json::Map<String, Value> = stages
+        .iter()
+        .map(|s| (s.to_string(), json!([format!("demo.Libs::{s}")])))
+        .collect();
+    let jar = rt.jar(
+        "libs.jar",
+        json!({"id":"libs","version":"1","entrypoints":entrypoints}),
+        &["demo/Addr", "demo/DuckMatrix", "demo/IoOp", "demo/Libs"],
+        vec![],
+    );
+    for (stage, seen, member) in [
+        (
+            "guava",
+            "guava=returned",
+            "com/google/common/io/Files#write([BLjava/io/File;)V",
+        ),
+        (
+            "commonsIo",
+            "cio=returned",
+            "org/apache/commons/io/FileUtils#writeStringToFile(Ljava/io/File;Ljava/lang/String;Ljava/nio/charset/Charset;)V",
+        ),
+        (
+            "reference",
+            "ref=returned",
+            "org/apache/commons/io/FileUtils#touch(Ljava/io/File;)V",
+        ),
+    ] {
+        let cwd = work.0.join(format!("cwd-{stage}"));
+        fs::create_dir_all(&cwd).unwrap();
+        let report = rt.launch_with(&cwd, &[&jar], stage, &extra, "");
+        assert_eq!(observed(&report), seen, "{stage}: {report}");
+        assert!(
+            report["unknown_host_calls"].to_string().contains(member),
+            "{stage}: {report}"
+        );
+        assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
+    }
+    for (stage, member) in [
+        (
+            "constructor",
+            "org/apache/commons/io/output/FileWriterWithEncoding#<init>(Ljava/io/File;Ljava/lang/String;)V",
+        ),
+        (
+            "executor",
+            "com/google/common/util/concurrent/MoreExecutors#listeningDecorator",
+        ),
+        (
+            "oshi",
+            "oshi/util/ExecutingCommand#runNative(Ljava/lang/String;)Ljava/util/List;",
+        ),
+        ("memory", "org/lwjgl/system/MemoryUtil#nmemAlloc(J)J"),
+        ("jna", "com/sun/jna/Memory#<init>(J)V"),
+        (
+            "duck",
+            "org/joml/Matrix4f#setFromAddress(J)Lorg/joml/Matrix4f;",
+        ),
+    ] {
+        let cwd = work.0.join(format!("cwd-{stage}"));
+        fs::create_dir_all(&cwd).unwrap();
+        let report = rt.launch_with(&cwd, &[&jar], stage, &extra, "");
+        assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert!(report.to_string().contains(member), "{stage}: {report}");
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+        assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
+    }
+    let cwd = work.0.join("cwd-pure");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "pure", &extra, "");
+    assert_eq!(observed(&report), "pure=[a, b][1, 2, 3]71.0", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+}
+
+const SELECTION_SOURCES: &[(&str, &str)] = &[
+    ("demo/PS.java", "package demo; public interface PS {}"),
+    (
+        "demo/OrderBag.java",
+        r#"package demo;
+public class OrderBag implements PS, java.util.Collection<String> {
+    final java.util.ArrayList<String> items = new java.util.ArrayList<>();
+    public OrderBag() { for (int i = 0; i < 20000; i++) items.add("x" + i); }
+    public int size() { return items.size(); }
+    public boolean isEmpty() { return items.isEmpty(); }
+    public boolean contains(Object o) { return items.contains(o); }
+    public java.util.Iterator<String> iterator() { return items.iterator(); }
+    public Object[] toArray() { return items.toArray(); }
+    public <T> T[] toArray(T[] a) { return items.toArray(a); }
+    public boolean add(String s) { return items.add(s); }
+    public boolean remove(Object o) { return items.remove(o); }
+    public boolean containsAll(java.util.Collection<?> c) { return items.containsAll(c); }
+    public boolean addAll(java.util.Collection<? extends String> c) { return items.addAll(c); }
+    public boolean removeAll(java.util.Collection<?> c) { return items.removeAll(c); }
+    public boolean retainAll(java.util.Collection<?> c) { return items.retainAll(c); }
+    public void clear() { items.clear(); }
+    public java.util.Spliterator<String> spliterator() { return items.spliterator(); }
+}"#,
+    ),
+    (
+        "demo/Task.java",
+        r#"package demo; public class Task extends java.util.concurrent.RecursiveTask<String> {
+    protected String compute() { return "ran"; }
+}"#,
+    ),
+    (
+        "demo/Select.java",
+        r#"package demo;
+import java.util.concurrent.*;
+public class Select {
+    static void out(String s) { throw new AssertionError("OBSERVED " + s); }
+    public static void future() throws Exception {
+        Future<String> f = new Task();
+        out("iface=" + f.get(300, TimeUnit.MILLISECONDS));
+    }
+    public static void futureRef() throws Exception {
+        Future<String> f = new Task();
+        Callable<String> get = f::get;
+        out("ref=" + get.call());
+    }
+    public static void futureDirect() throws Exception {
+        out("direct=" + new Task().get(300, TimeUnit.MILLISECONDS));
+    }
+}"#,
+    ),
+];
+
+/// H7 adversarial round 2, the JVM's selection. `OrderBag implements PS, Collection` was
+/// compiled while `PS` was empty, then `PS` gained an abstract `parallelStream()`. The JVM
+/// runs `Collection`'s default (the one non-abstract maximally specific method); the
+/// boundary took the first `getMethods()` match, `PS`'s abstract one, ran the call as mod
+/// code and a real ForkJoin ran with no count. It now selects as the JVM does.
+#[test]
+fn selection_follows_the_jvm_past_an_abstract_redeclaration() {
+    let work = work("select-order");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(SELECTION_SOURCES);
+    rt.compile(&[
+        (
+            "demo/PS.java",
+            "package demo; public interface PS { java.util.stream.Stream<String> parallelStream(); }",
+        ),
+        (
+            "demo/Order.java",
+            r#"package demo;
+public class Order {
+    public static void order() {
+        java.util.Set<String> names = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        ((PS) new OrderBag()).parallelStream().forEach(x -> names.add(Thread.currentThread().getName()));
+        throw new AssertionError("OBSERVED order=" + names.stream().anyMatch(n -> n.contains("ForkJoin")));
+    }
+}"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "select.jar",
+        json!({"id":"select","version":"1","entrypoints":{"order":["demo.Order::order"]}}),
+        &["demo/PS", "demo/OrderBag", "demo/Order"],
+        vec![],
+    );
+    let report = rt.launch(&[&jar], "order", false, "");
+    assert_eq!(observed(&report), "order=false", "{report}");
+    assert_stream_not_real(&report);
+}
+
+/// H7 adversarial round 2: a call whose owner is a JDK interface Policy passes linked PASS,
+/// so `Future f = new RecursiveTask<>() {...}; f.get(300, ms)` really blocked, while
+/// `task.get(300, ms)` counted. `GatedMembers.interfaceSelects` lists such interface members
+/// (`Future`'s on `ForkJoinTask`); those sites, and method references to them, select per
+/// receiver and get `ForkJoinTask.get`'s policy. A counted reference answer refuses (#705).
+#[test]
+fn jdk_interface_calls_get_the_selected_class_policy() {
+    let work = work("select-future");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(SELECTION_SOURCES);
+    let stages = ["future", "futureRef", "futureDirect"];
+    let entrypoints: serde_json::Map<String, Value> = stages
+        .iter()
+        .map(|s| (s.to_string(), json!([format!("demo.Select::{s}")])))
+        .collect();
+    let jar = rt.jar(
+        "future.jar",
+        json!({"id":"future","version":"1","entrypoints":entrypoints}),
+        &["demo/PS", "demo/OrderBag", "demo/Task", "demo/Select"],
+        vec![],
+    );
+    for (stage, member) in [
+        (
+            "future",
+            "java/util/concurrent/ForkJoinTask#get(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;",
+        ),
+        (
+            "futureRef",
+            "java/util/concurrent/ForkJoinTask#get()Ljava/lang/Object;",
+        ),
+        (
+            "futureDirect",
+            "java/util/concurrent/ForkJoinTask#get(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;",
+        ),
+    ] {
+        let report = rt.launch(&[&jar], stage, false, "");
+        assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert!(
+            report["unknown_host_calls"].to_string().contains(member),
+            "{stage}: {report}"
+        );
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
+}
+
+/// H7 adversarial round 2: the Mixin service refuses Decaf's classes by name, and now reads
+/// the name as a class path would: `java/../decaf/...`, `./decaf/...`, `/decaf/...` and
+/// backslashes are Decaf's classes too.
+#[test]
+fn mixin_service_refuses_decaf_under_any_spelling() {
+    let work = work("service-names");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    // A config, so Decaf boots Mixin with its own service; without one `MixinService` looks
+    // for LaunchWrapper's.
+    rt.compile(&[
+        (
+            "demo/Plain.java",
+            "package demo; public class Plain { public static int v() { return 1; } }",
+        ),
+        (
+            "demo/mixin/PlainMixin.java",
+            r#"package demo.mixin;
+@org.spongepowered.asm.mixin.Mixin(demo.Plain.class)
+public class PlainMixin {}"#,
+        ),
+        (
+            "demo/Names.java",
+            r#"package demo;
+public class Names {
+    static void read(String name) throws Exception {
+        var provider = org.spongepowered.asm.service.MixinService.getService().getBytecodeProvider();
+        throw new AssertionError("OBSERVED read=" + provider.getClassNode(name).name);
+    }
+    public static void parent() throws Exception { read("java/../decaf/rt/Bridge"); }
+    public static void dot() throws Exception { read("./decaf/rt/Bridge"); }
+    public static void root() throws Exception { read("/decaf/rt/Bridge"); }
+    public static void backslash() throws Exception { read("decaf\\rt\\Bridge"); }
+}"#,
+        ),
+    ]);
+    let stages = ["parent", "dot", "root", "backslash"];
+    let entrypoints: serde_json::Map<String, Value> = stages
+        .iter()
+        .map(|s| (s.to_string(), json!([format!("demo.Names::{s}")])))
+        .collect();
+    let jar = rt.jar(
+        "names.jar",
+        json!({"id":"names","version":"1","mixins":["names.mixins.json"],"entrypoints":entrypoints}),
+        &["demo/Names", "demo/Plain", "demo/mixin/PlainMixin"],
+        vec![(
+            "names.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","mixins":["PlainMixin"]}"#.to_vec(),
+        )],
+    );
+    for stage in stages {
+        let report = rt.launch(&[&jar], stage, true, "");
+        assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert!(
+            report.to_string().contains("Mixin service class bytes"),
+            "{stage}: {report}"
+        );
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
+}
+
+/// H7 adversarial round 2: plugin state is exact per plugin, not for the whole weave. Mod
+/// `statedemo`'s plugin sets `State` and none of its config's mixins is left to H5a; mod
+/// `otherdemo`'s config leaves a game mixin to H5a. Before, that one left-out mixin counted
+/// every plugin's state (architectury and CPM left their parity rows). `State` is now exact,
+/// unless `statedemo`'s plugin reads `acceptTargets`, whose other-target set is then smaller
+/// than Fabric's. `otherdemo`'s own plugin class stays exact while it has no static state
+/// (architectury's), and counts once it has a field its calls could set.
+#[test]
+fn plugin_state_is_exact_per_plugin() {
+    let work = work("plugin-state-per-jar");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let sources = |accept: &str, other_state: &str| {
+        vec![
+            (
+                "demo/State.java".to_string(),
+                "package demo; public class State { public static String LOADED; public static int TARGETS = -1; }".to_string(),
+            ),
+            (
+                "demo/Target.java".to_string(),
+                COUNT_TARGET.to_string(),
+            ),
+            (
+                "demo/Main.java".to_string(),
+                r#"package demo;
+public class Main {
+    public static void run() {
+        if (!"loaded demo.mixin".equals(State.LOADED)) throw new AssertionError("onLoad: " + State.LOADED);
+        throw new AssertionError("OBSERVED count=" + Target.count());
+    }
+}"#
+                .to_string(),
+            ),
+            (
+                "demo/SeePlugin.java".to_string(),
+                format!(
+                    r#"package demo;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class SeePlugin implements IMixinConfigPlugin {{
+    public void onLoad(String mixinPackage) {{ State.LOADED = "loaded " + mixinPackage; }}
+    public String getRefMapperConfig() {{ return null; }}
+    public boolean shouldApplyMixin(String target, String mixin) {{ return true; }}
+    public void acceptTargets(Set<String> mine, Set<String> others) {{ {accept} }}
+    public List<String> getMixins() {{ return null; }}
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {{}}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {{}}
+}}"#
+                ),
+            ),
+            ("demo/mixin/OnlyMixin.java".to_string(), COUNT_MIXIN.to_string()),
+            (
+                "other/OtherPlugin.java".to_string(),
+                format!(
+                    r#"package other;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class OtherPlugin implements IMixinConfigPlugin {{
+    {other_state}
+    public void onLoad(String mixinPackage) {{}}
+    public String getRefMapperConfig() {{ return null; }}
+    public boolean shouldApplyMixin(String target, String mixin) {{ return true; }}
+    public void acceptTargets(Set<String> mine, Set<String> others) {{}}
+    public List<String> getMixins() {{ return null; }}
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {{}}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {{}}
+}}"#
+                ),
+            ),
+            (
+                "other/Thing.java".to_string(),
+                "package other; public class Thing { public static void run() {} }".to_string(),
+            ),
+            (
+                "other/mixin/ThingMixin.java".to_string(),
+                "package other.mixin; @org.spongepowered.asm.mixin.Mixin(other.Thing.class) public class ThingMixin {}"
+                    .to_string(),
+            ),
+            (
+                "other/mixin/GameMixin.java".to_string(),
+                r#"package other.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+@Mixin(targets = "net.minecraft.server.MinecraftServer")
+public class GameMixin {}"#
+                    .to_string(),
+            ),
+        ]
+    };
+    // `otherdemo`'s own plugin is offered no mixin at all on HotSpot. With no static state
+    // its load is exact anyway (architectury's plugin); with a field it may set, it counts.
+    for (accept, exact, other_state) in [
+        ("", true, ""),
+        (
+            "State.TARGETS = others.size();",
+            false,
+            "public static int SEEN; static { SEEN = 1; }",
+        ),
+    ] {
+        let owned = sources(accept, other_state);
+        let borrowed: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        rt.compile(&borrowed);
+        let state = rt.jar(
+            "state.jar",
+            json!({"id":"statedemo","version":"1","mixins":["state.mixins.json"],
+                   "entrypoints":{"main":["demo.Main::run"]}}),
+            &[
+                "demo/State",
+                "demo/Target",
+                "demo/Main",
+                "demo/SeePlugin",
+                "demo/mixin/OnlyMixin",
+            ],
+            vec![(
+                "state.mixins.json",
+                br#"{"package":"demo.mixin","plugin":"demo.SeePlugin","mixins":["OnlyMixin"]}"#
+                    .to_vec(),
+            )],
+        );
+        let other = rt.jar(
+            "other.jar",
+            // An entrypoint, so the interpreter's check runs this plugin (and lists its state).
+            json!({"id":"otherdemo","version":"1","mixins":["other.mixins.json"],
+                   "entrypoints":{"main":["other.Thing::run"]}}),
+            &[
+                "other/OtherPlugin",
+                "other/Thing",
+                "other/mixin/ThingMixin",
+                "other/mixin/GameMixin",
+            ],
+            vec![(
+                "other.mixins.json",
+                br#"{"package":"other.mixin","plugin":"other.OtherPlugin","mixins":["ThingMixin","GameMixin"]}"#
+                    .to_vec(),
+            )],
+        );
+        let report = rt.launch(&[&state, &other], "main", true, "");
+        assert_eq!(observed(&report), "count=42", "{accept}: {report}");
+        assert_eq!(report["mixin"]["left_to_h5a"], 1, "{accept}: {report}");
+        assert_eq!(!counted(&report, "demo/State"), exact, "{accept}: {report}");
+        assert_eq!(
+            !counted(&report, "other/OtherPlugin"),
+            other_state.is_empty(),
+            "{other_state}: {report}"
+        );
+    }
 }

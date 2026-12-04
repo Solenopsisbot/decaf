@@ -277,7 +277,7 @@ then. The set holds:
 | Config order, `fabric-modId`, `fabric-compat` | A mixin that targets a mod class *and* a game class is left to H5a. Every load of its mod target counts (`unwoven_targets`); a `required` config's target loaded during selection is refused, as Fabric fails it. A mixin into a game library (Gson, Guava, fastutil, netty, JOML, LWJGL) is left out too, and its target counts (`unwoven_library_targets`): phase 2b. |
 | Side selection of configs and of `client`/`server` lists | A plugin's `getMixins()` extras bypass the filter. Their mod targets are kept targets. A game target there is inert: no game class is ever defined by the mod loader. When such a mixin also targets a game or library class, Decaf weaves only its mod targets, so those count on every load, and a library target Knot would weave counts once. |
 | Builtin MixinExtras 0.5.4 config at its mod-id place, compat 10000 | A mod set in which Fabric would resolve another MixinExtras (a newer nested copy, a `depends` range without 0.5.4) is refused before the JVM starts. |
-| Plugin `onLoad` before the first mod class | Plugins run in the JVM. The interpreter still runs them too, for its own checks. Any host calls they make are seen twice. A plugin is offered only the kept mixins, so state the interpreter's plugins set stays counted while any mixin is left to H5a ("Plugin state" below). |
+| Plugin `onLoad` before the first mod class | Plugins run in the JVM. The interpreter still runs them too, for its own checks. Any host calls they make are seen twice. A plugin is offered only the kept mixins, so state the interpreter's plugins set stays counted while a mixin of that plugin's jar is left to H5a, or its `acceptTargets` missed a target ("Plugin state" below). |
 | No refmap remapper | Fabric installs `MixinIntermediaryDevRemapper` only in development, so there is nothing to match. |
 | — | A method reference H6 sends through the boundary (`b::parallelStream`) gets a forwarder whose captured parameters are the call site's captured types. LambdaMetafactory requires them exactly, and the handle's owner may be a supertype (`Collection`), with or without a mixin (`method_references_to_a_mixin_added_default_count`, `bound_method_reference_to_an_inherited_method_links`). |
 | — | H6's hierarchy reads (`ClassInputs.bytes`) answer a woven class's woven bytes from the moment it is woven, before its own rewrite, and `Rewrite` forgets what it resolved through the raw class. Code a mixin merges into `this` is classified with the interfaces the mixin adds (`h6_sees_the_woven_hierarchy`: a `parallelStream()` on a mixin-added `Collection` is modelled and counted like the same call in a plain `Collection`). A class rewritten *before* its mixin target is woven fails closed: a non-static call (virtual, interface or `invokespecial`) that the hierarchy it read does not declare, through a mixin target, becomes a boundary site with plan COUNT. At run time the site selects on the woven classes: a virtual site on each receiver class, an `invokespecial` or a final receiver type once at link time. A JDK method there (the mixin-added `Collection`'s `parallelStream`, or `super.parallelStream()` in a subclass) is counted; a mod method runs directly (`reader_rewritten_before_its_mixin_target_fails_closed`, `invokespecial_to_a_mixin_added_default_counts`). |
@@ -295,10 +295,18 @@ plugin's `acceptTargets` sees fewer targets. Collective's plugin calls `FabricBu
 `DuskConfigModToggles` during selection on Fabric. Every Collective mixin targets the game, so on HotSpot nothing
 asks the plugin, and those classes first initialize from the entrypoint instead.
 
-So a plugin-state load is uncounted only while `Weaving.pluginsExact()` holds, which needs no applying mixin of
-any config left to H5a (`left_to_h5a` is 0). Otherwise every such load counts, with or without Mixin. The rule is
-global and conservative. A state class that only `onLoad` sets, which the JVM does rerun, still counts in a mod set
-with any left-out mixin, and in practice that is nearly every one.
+So a plugin-state load is uncounted only while `Weaving.pluginExact(name)` holds for the loaded class
+(adversarial round 2; `plugin_state_is_exact_per_plugin`). Plugin state is attributed by jar, because a plugin
+sets state in its own mod. A config's plugin got exactly Fabric's calls when:
+- none of that config's own applying mixins was left to H5a, so `shouldApplyMixin` saw them all; and
+- no config anywhere left a mixin out (`left_to_h5a` is 0), or the plugin's `acceptTargets` body is a bare
+  `return`, so the targets it missed changed nothing.
+
+A plugin jar is exact when every config whose plugin it holds is. A class in a jar with no plugin is exact only
+when every plugin jar is, since another mod's plugin may have set it. A class with no static field and no static
+initializer is always exact: no plugin call could have set anything in it (architectury's own
+`ArchitecturyMixinPlugin`, in a jar that leaves mixins to H5a). Otherwise the load counts, with or without Mixin. The first rule, global, counted every plugin-state load in a mod set with any left-out mixin (nearly every
+one), which turned architectury's MATCH into UNVERIFIED and CustomPlayerModels' clean run hollow.
 
 A plugin-state class the JVM loads during selection counts too. Like any counted load there, it also counts the
 kept targets (`a_counted_load_during_selection_counts_the_targets`): a plugin whose state is uncertain makes
@@ -375,7 +383,9 @@ initializing them, through the app loader, exactly as on Fabric.
 runtime shares the parent class path with Mixin. Before this round `getResourceAsStream("decaf/rt/Bridge.class")`
 returned the bytes and `findAgentClass("decaf.rt.sandbox.Boundary", true)` initialized the class. Decaf's `Service`
 now:
-- refuses `decaf/` names in `getResourceAsStream`, in class-byte reads (`getClassNode`) and in `findAgentClass`;
+- refuses `decaf/` names in `getResourceAsStream`, in class-byte reads (`getClassNode`) and in `findAgentClass`.
+  It normalizes the name first (dots and backslashes to `/`, `.` and empty segments dropped, `..` popped), so
+  `java/../decaf/…`, `/decaf/…` and `decaf\rt\…` are refused too (`mixin_service_refuses_decaf_under_any_spelling`);
 - answers a non-class resource from a config document, else from the mods' own jars (a refmap), else from Decaf's
   host (`Boundary.hostResource`). That is exactly what a mod's own `getResourceAsStream` gets from H6's model, so
   game assets and data match. It never answers from the parent class path. Class files are read as `classBytes`
@@ -405,10 +415,38 @@ Per receiver class, the boundary finds the method Java selects (`Boundary.select
 Up to four receiver classes get exact-class guards. Past them, one shared, inlinable direct target covers every
 receiver class that runs the call directly.
 
+**JVM selection** (adversarial round 2; `selection_follows_the_jvm_past_an_abstract_redeclaration`).
+`Boundary.selected` follows JVMS 5.4.6: the superclass chain wins; otherwise the call selects the one
+non-abstract method among the maximally specific superinterface methods. The first version took the first interface declaration it met, abstract or not. With
+`class OrderBag implements PS, Collection<String>`, where the mod's unrelated `interface PS` declares an abstract
+`Stream parallelStream()` (compiled after `OrderBag`), it found `PS`'s declaration, a mod method, and ran the call
+directly. The JVM selects `Collection.parallelStream`'s default, so a real ForkJoin ran on the common pool with no
+count. Now abstract candidates are skipped, and one shadowed by a subinterface's declaration is not maximally
+specific. When the selected method is Decaf's own (the Mixin service a mod reaches through
+`MixinService.getService()`), the call gets the policy of the library or JDK method it implements, the one the call
+names, since a `decaf/rt` owner always refuses. If the JVM would see several (an
+`IncompatibleClassChangeError`), a gated one among them gets its action.
+
+**Calls owned by a JDK interface** (adversarial round 2; `jdk_interface_calls_get_the_selected_class_policy`).
+`Future f = new RecursiveTask<>() {…}; f.get(300, MILLISECONDS)` names `Future#get`, which the policy passes, and
+ran `ForkJoinTask.get` on the common pool. A JDK owner never selected, because the site is direct at a JDK member.
+`GatedGen` now also emits the pairs where a JDK interface member passes but a constructible, extendable JDK class
+implementing it selects a gated declaration (`INTERFACES`). Only those call sites become SELECT
+(`GatedMembers.interfaceSelects`), in calls and method references; every other JDK-interface call stays direct.
+On JDK 25 that is 12 pairs: eight on `Future` (via `ForkJoinTask`), `Closeable#close` (via `Socket`),
+`AutoCloseable#close` (via `ThreadPoolExecutor`'s guarded `ExecutorService.close`), `Comparable#compareTo` (via
+`Date`) and `Iterable#iterator` (via `SQLException`). A class counts only when a mod can build it or a subclass
+(a constructor that passes), as in the library rule below. An object a mod never builds but gets from a PASS
+factory, typed as a JDK interface, still runs the interface call directly.
+
 `GatedMembers` is generated by `fixtures/GatedGen.java` on JDK 25. It walks every class in `jrt:/` without loading
 any and covers each JDK type a mod can extend or implement: a public interface, or a public non-final, non-sealed
 class with a public or protected constructor, in a package exported to everyone. From each such type and all its
 supertypes it takes the concrete, non-private instance methods whose declaring class `Policy.direct` does not PASS.
+With `--lib <jar>` (adversarial round 2) it covers the parent's game libraries too (sandbox.md, "Game libraries"),
+including Mixin, MixinExtras and ASM, but only a library class a mod can build: one with a public or protected
+constructor that passes. `Rewrite` refuses every other constructor call, so a mod subclass of netty's or Mixin's
+internals never exists, and their members would only add SELECT sites (about 1,600 more pairs).
 
 The set is stored as a sorted table of name/descriptor hashes packed into string constants (57 KB of class file;
 a string switch over the pairs compiled to 867 KB). A collision only makes an ordinary call a SELECT site that

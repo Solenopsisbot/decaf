@@ -102,6 +102,9 @@ public class ModClassLoader extends URLClassLoader {
     protected ModClassLoader(String[] jars, String facts, ClassLoader parent, String cacheContext) throws IOException {
         super(urls(jars), parent);
         inputs.childFirst(this::childFirst);
+        // H7 adversarial round 2: a library name this loader defines from a mod jar, or a shim
+        // of the game's, is not the parent's library (docs/hotspot/sandbox.md, "Game libraries").
+        Rewrite.localClasses(this::definesItself);
         Boundary.initializeLogging();
         rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass(), cacheContext);
         // Facts are scanned in place: a cold JVM must not load BufferedReader or the regex engine
@@ -384,6 +387,23 @@ public class ModClassLoader extends URLClassLoader {
             }
         }
         return methods;
+    }
+
+    private final java.util.concurrent.ConcurrentHashMap<String, Boolean> definesItself =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * H7 adversarial round 2: whether {@code internalName} is not a class of the parent's
+     * libraries: a shim, or a class {@link #loadClass} would define from a mod jar (a bundled
+     * copy of a library the parent does not serve first).
+     */
+    private boolean definesItself(String internalName) {
+        return definesItself.computeIfAbsent(internalName, name -> {
+            if (shims.containsKey(name)) return true;
+            String path = name + ".class";
+            if (childFirst(name)) return findResource(path) != null;
+            return getParent().getResource(path) == null && findResource(path) != null;
+        });
     }
 
     public boolean isShim(String name) {
