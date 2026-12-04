@@ -6,7 +6,8 @@ set -e
 SPIKE=crates/decaf-hotspot
 OUT=scratch/build; rm -rf $OUT; mkdir -p $OUT/classes
 LIBS=$(ls scratch/libs/*.jar | tr '\n' ':')
-find "$SPIKE/java" -name '*.java' -not -path '*/fixtures/*' -print0 | xargs -0 javac --release 25 -d "$OUT/classes" "$SPIKE"/tools/shimgen/*.java
+# H7: decaf.rt.mixin.impl compiles against the Mixin jars fetch_mixin.sh put in scratch/libs.
+find "$SPIKE/java" -name '*.java' -not -path '*/fixtures/*' -print0 | xargs -0 javac --release 25 -cp "$LIBS" -d "$OUT/classes" "$SPIKE"/tools/shimgen/*.java
 for side in fabric neoforge; do
   java -cp $OUT/classes:$LIBS decaf.rt.ShimGen $SPIKE/facts/$side.txt $OUT/shims-$side
   (cd $OUT/shims-$side && jar cf ../shims-$side.jar .)

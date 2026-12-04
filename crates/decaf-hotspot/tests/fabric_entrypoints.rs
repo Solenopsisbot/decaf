@@ -80,7 +80,7 @@ fn runtime(work: &Work) -> Runtime {
     // The runtime compiles as scripts/build.sh does: the loader, H6's sandbox package and
     // the Fabric entrypoints, with the sandbox's own probe fixtures left out.
     let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
-    let mut sources: Vec<PathBuf> = ["", "sandbox", "fabric"]
+    let mut sources: Vec<PathBuf> = ["", "sandbox", "fabric", "mixin"]
         .into_iter()
         .flat_map(|dir| fs::read_dir(rt.join(dir)).unwrap())
         .map(|entry| entry.unwrap().path())

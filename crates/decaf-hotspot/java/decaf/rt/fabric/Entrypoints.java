@@ -17,15 +17,46 @@ public final class Entrypoints {
     private static Declaration[] declarations;
     private static Object[] instances;
 
-    public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted, String[] rows) throws Exception {
+    public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
+            String[] weaveRefused, String[] weaveCounted, String side, String[] mixinRows, String[] rows) throws Exception {
         declarations = new Declaration[rows.length / 4];
         instances = new Object[declarations.length];
         for (int i = 0; i < declarations.length; i++) {
             int n = 4 * i;
             declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3]);
         }
-        Driver.loader = new FabricClassLoader(jars, facts, refusedClasses, counted);
-        Thread.currentThread().setContextClassLoader(Driver.loader);
+        var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted, side,
+                mixinRows);
+        Driver.loader = loader;
+        Thread.currentThread().setContextClassLoader(loader);
+        // H7: Mixin selects every config (and runs plugin onLoad) before the first mod class.
+        // A plugin that fails (a refused host answer, an exception) stops the launch like a
+        // failed bootstrap: mixinFailure() reports it and no entrypoint runs.
+        if (loader.weaving != null) {
+            try {
+                loader.weaving.start();
+            } catch (Throwable t) {
+                // Recorded by the weaver; nothing else to do here.
+            }
+        }
+    }
+
+    /** H7: why Mixin's config selection failed, or null (docs/hotspot/mixin.md, "Failure model"). */
+    public static String mixinFailure() {
+        var weaving = ((FabricClassLoader) Driver.loader).weaving;
+        return weaving == null ? null : weaving.failure();
+    }
+
+    /** H7: classes whose load the Mixin weave counts, one entry per load (docs/hotspot/mixin.md). */
+    public static String[] mixinCounts() {
+        var weaving = ((FabricClassLoader) Driver.loader).weaving;
+        return weaving == null ? new String[0] : weaving.counts();
+    }
+
+    /** H7: the weave's JSON summary, or null when the real Mixin does not run. */
+    public static String mixinSummary() {
+        var weaving = ((FabricClassLoader) Driver.loader).weaving;
+        return weaving == null ? null : weaving.summary();
     }
 
     public static int[] refusedCounts() {

@@ -89,6 +89,10 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         .as_mut()
         .map(|p| std::mem::take(&mut p.bootstrap_failures))
         .unwrap_or_default();
+    // H7: a failed Mixin config selection stops the launch like a failed bootstrap.
+    if fabric.is_some() {
+        failures.extend(crate::mixin::start_failure(&mut env)?);
+    }
     let booted = failures.is_empty();
     for (index, (kind, entry)) in entrypoints.iter().enumerate().filter(|_| booted) {
         if let Some(reason) = fabric
@@ -186,6 +190,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     if let Some(plan) = &fabric {
         report["nested_entrypoints"] = json!(plan.nested_entrypoints);
         report["mixin_configs"] = json!(plan.configs);
+        // H7: what the real Mixin wove, or null when it did not run.
+        report["mixin"] = crate::mixin::summary(&mut env)?.into();
         report["entrypoint_stages"] =
             json!(entrypoints.iter().map(|(kind, _)| kind).collect::<Vec<_>>());
     } else {

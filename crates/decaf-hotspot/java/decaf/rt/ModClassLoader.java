@@ -199,7 +199,13 @@ public class ModClassLoader extends URLClassLoader {
     protected Class<?> findClass(String name) throws ClassNotFoundException {
         String path = name.replace('.', '/') + ".class";
         URL url = findResource(path);
-        if (url == null) throw new ClassNotFoundException(name);
+        if (url == null) {
+            // H7 (docs/hotspot/mixin.md): a class Mixin generates has no resource.
+            byte[] generated = generateClass(name);
+            if (generated == null) throw new ClassNotFoundException(name);
+            generated = transform(generated);
+            return defineClass(name, generated, 0, generated.length);
+        }
         byte[] bytes;
         try (InputStream in = ClassInputs.open(url)) {
             bytes = in.readAllBytes();
@@ -207,9 +213,28 @@ public class ModClassLoader extends URLClassLoader {
             throw new ClassNotFoundException(name, e);
         }
         long t0 = System.nanoTime();
-        bytes = transform(bytes, RewriteCache.key(url, null));
+        // H7: weave first, then H6's rewrite of the woven bytes. A woven class's cache entry
+        // is keyed by the woven bytes too: they reflect every config, mixin, plugin answer
+        // and the Mixin build, none of which the jar's own fingerprint covers.
+        String key = RewriteCache.key(url, null);
+        byte[] woven = weave(name, bytes);
+        if (woven != bytes) key += "\nmixin " + ClassInputs.digest(woven);
+        bytes = transform(woven, key);
         transformNanos += System.nanoTime() - t0;
         return defineClass(name, bytes, 0, bytes.length);
+    }
+
+    /**
+     * H7: the class Mixin makes of {@code bytes}, or {@code bytes} itself when nothing
+     * targets it. This loader applies no mixins; {@code FabricClassLoader} does.
+     */
+    protected byte[] weave(String name, byte[] bytes) {
+        return bytes;
+    }
+
+    /** H7: the bytes of a class Mixin generates (no resource supplies it), or null. */
+    protected byte[] generateClass(String name) {
+        return null;
     }
 
     byte[] transform(byte[] bytes) {

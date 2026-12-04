@@ -25,6 +25,8 @@ pub mod vm;
 mod bridge;
 mod facts;
 mod loader;
+/// H7: Mixin on HotSpot (docs/hotspot/mixin.md).
+mod mixin;
 #[path = "bin/parity.rs"]
 mod parity;
 mod sandbox;
