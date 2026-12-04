@@ -333,14 +333,10 @@ pub fn run_bootstrap_injectors(
             && owners_by_target[&entry.plan.target.owner].len() == 1
     });
     for entry in counted {
-        *units[entry.unit]
-            .host
-            .unknown_host_calls
-            .entry(format!(
-                "{}#{}",
-                entry.plan.target.owner, entry.plan.target.name
-            ))
-            .or_default() += 1;
+        units[entry.unit].host.unknown_host_calls.count(format!(
+            "{}#{}",
+            entry.plan.target.owner, entry.plan.target.name
+        ));
     }
     // The global finish order; stable, so one class's callbacks keep Mixin's apply order and one
     // mod's callbacks on several hosts run in unit order.
@@ -377,14 +373,10 @@ pub fn run_bootstrap_injectors(
             return vec![format!("{site}: {error}")];
         }
         if frozen && built_in_registrations(unit.host) > built_in_rows {
-            *unit
-                .host
-                .unknown_host_calls
-                .entry(format!(
-                    "{}#{} <registration after BuiltInRegistries.freeze()>",
-                    entry.plan.target.owner, entry.plan.target.name
-                ))
-                .or_default() += 1;
+            unit.host.unknown_host_calls.count(format!(
+                "{}#{} <registration after BuiltInRegistries.freeze()>",
+                entry.plan.target.owner, entry.plan.target.name
+            ));
         }
     }
     Vec::new()

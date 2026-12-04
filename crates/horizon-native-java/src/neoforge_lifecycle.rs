@@ -202,13 +202,10 @@ impl StdHost {
 /// named `PayloadRegistrar#<direction> (<why>)`.
 pub(crate) fn count_unrouted_payloads(host: &mut StdHost, why: &str) {
     for registration in &host.payload_registrations {
-        *host
-            .unknown_host_calls
-            .entry(format!(
-                "net/neoforged/neoforge/network/registration/PayloadRegistrar#{} ({why})",
-                registration.direction
-            ))
-            .or_default() += 1;
+        host.unknown_host_calls.count(format!(
+            "net/neoforged/neoforge/network/registration/PayloadRegistrar#{} ({why})",
+            registration.direction
+        ));
     }
 }
 
@@ -341,12 +338,9 @@ impl NativeJar {
                 } else {
                     "Runnable"
                 };
-                *host
-                    .unknown_host_calls
-                    .entry(format!(
-                        "net/neoforged/fml/DeferredWorkQueue#runTasks()V (a {kind} the runtime cannot run)"
-                    ))
-                    .or_default() += 1;
+                host.unknown_host_calls.count(format!(
+                    "net/neoforged/fml/DeferredWorkQueue#runTasks()V (a {kind} the runtime cannot run)"
+                ));
                 continue;
             };
             let container = &task.container;

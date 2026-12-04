@@ -3079,7 +3079,7 @@ impl StdHost {
 
     pub(crate) fn refuse_client_sound_call(&mut self, r: &MethodRef) -> NativeError {
         let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
-        *self.unknown_host_calls.entry(key).or_default() += 1;
+        self.unknown_host_calls.count(key);
         NativeError::UnknownHostCall(r.clone())
     }
 }
