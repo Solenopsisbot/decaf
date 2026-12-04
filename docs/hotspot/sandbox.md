@@ -70,6 +70,14 @@ The loader resolves declared members before inheriting a JDK rule. Ordinary mod 
 targets. Protected direct invocations link through a typed `invokedynamic` site. A virtual site caches
 the resolved target by receiver class. Frequently seen mod or trusted-library overrides get a direct
 typed target so repeated calls avoid reflection, boxing and the bridge.
+H7 adversarial round (details in `mixin.md`, "The sandbox around Mixin"): a call through a mod-declared
+abstract or interface method selects its target in the receiver's class, which may be a JDK method
+(`class W extends Thread implements Startable`, then `((Startable) w).start()`). When some gated JDK
+method has that name and descriptor (`GatedMembers`, generated from this policy by
+`fixtures/GatedGen.java`), the call links as a SELECT site, which gives each receiver class the
+selected JDK method's own action. The trusted parent libraries (sponge-mixin, MixinExtras, ASM) have
+their own rules in `LibraryPolicy`, and the boundary never runs a library method directly where it
+would not run a JDK one.
 The classfile pass keeps line numbers. It drops local-variable tables in rewritten methods because
 a refused constructor can make their slots unreachable. The loader routes method references through synthetic forwarders when necessary, preserving
 the original target and bytecode offset in Decaf's lambda keys. Ordinary lambda bodies are transformed

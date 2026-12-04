@@ -39,6 +39,7 @@ public final class Boundary {
         static final MethodHandle EXACT_RECEIVER;
         static final MethodHandle RECEIVER_TARGET;
         static final MethodHandle REFLECTION_PASSES;
+        static final MethodHandle RUNS_DIRECT;
 
         static {
             try {
@@ -51,6 +52,8 @@ public final class Boundary {
                         MethodType.methodType(MethodHandle.class, Object.class));
                 REFLECTION_PASSES = lookup.findVirtual(Site.class, "reflectionPasses",
                         MethodType.methodType(boolean.class, Member.class, Object.class));
+                RUNS_DIRECT = lookup.findVirtual(Site.class, "runsDirect",
+                        MethodType.methodType(boolean.class, Object.class));
             } catch (ReflectiveOperationException e) {
                 throw new ExceptionInInitializerError(e);
             }
@@ -71,6 +74,16 @@ public final class Boundary {
      * no Java object stands for. Its use is refused, as the interpreter refuses it.
      */
     static final int PLACEHOLDER = -1;
+
+    /**
+     * H7 adversarial round (docs/hotspot/mixin.md): count a host effect that trusted library
+     * code would have had and Decaf skipped. {@code decaf.rt.mixin.impl.MixinFiles} compiles
+     * calls to this into Mixin's redefined file-writing methods.
+     */
+    public static void countTrusted(String owner, String name, String desc) {
+        count(owner, name, desc);
+    }
+
     private static native void writeConsole(String text);
 
     private static byte[] vfsClass() throws java.io.IOException {
@@ -154,6 +167,16 @@ public final class Boundary {
 
     static native Object model(String owner, String name, String desc, String[] args);
 
+    /**
+     * H7 adversarial round (docs/hotspot/mixin.md): the resource Decaf's host answers for
+     * {@code path}, as a mod's {@code ClassLoader.getResourceAsStream} gets it ({@link Models}),
+     * for Mixin's service. Null when the host has none.
+     */
+    public static byte[] hostResource(String path) {
+        return (byte[]) model("java/lang/ClassLoader", "getSystemResourceAsStream",
+                "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});
+    }
+
     public static CallSite link(MethodHandles.Lookup caller, String ignored, MethodType type,
             String owner, String name, String desc, int action, int kind) throws ReflectiveOperationException {
         Action plan = Action.values()[action];
@@ -167,7 +190,8 @@ public final class Boundary {
                 default -> caller.findVirtual(type.parameterType(0), name, memberType);
             }).asFixedArity();
         }
-        if (plan == Action.COUNT && !Policy.jdk(owner) && !Policy.internal(owner) &&
+        // H7 adversarial round: trusted() also keeps library owners (Mixin, ASM) counted.
+        if (plan == Action.COUNT && !Policy.trusted(owner) &&
                 (kind == 2 || kind == 0 && Modifier.isFinal(type.parameterType(0).getModifiers()))) {
             MethodHandle direct = woven(caller, declaring, name, desc, memberType, type, kind);
             if (direct != null) return new ConstantCallSite(direct);
@@ -194,8 +218,7 @@ public final class Boundary {
                 !declaring.isInterface() && declaring.isAssignableFrom(caller.lookupClass())
                         ? caller.lookupClass().getSuperclass() : declaring;
         Method method = start == null ? null : selected(start, name, desc);
-        if (method == null || Policy.jdk(internal(method.getDeclaringClass())) ||
-                Policy.internal(internal(method.getDeclaringClass()))) return null;
+        if (method == null || Policy.trusted(internal(method.getDeclaringClass()))) return null;
         try {
             MethodHandle target = kind == 2
                     ? caller.findSpecial(declaring, name, memberType, caller.lookupClass())
@@ -216,17 +239,19 @@ public final class Boundary {
         final Action plan;
         final boolean isStatic, isVirtual;
         final MethodHandle original, originalArray, slow;
+        /** SELECT only: the call as written, shared by every receiver that runs it directly. */
+        final MethodHandle selectDirect;
         final Class<?> result;
         final MethodType type, memberType;
         final CallSite callSite;
         private final ClassValue<MethodHandle> targets = new ClassValue<>() {
             @Override protected MethodHandle computeValue(Class<?> receiver) {
-                if (Policy.jdk(internal(receiver)) || Policy.internal(internal(receiver))) {
+                if (plan == Action.SELECT) return select(receiver);
+                if (Policy.trusted(internal(receiver))) {
                     return slow;
                 }
                 Method method = selected(receiver, name, desc);
-                if (method == null || Policy.jdk(internal(method.getDeclaringClass())) ||
-                        Policy.internal(internal(method.getDeclaringClass()))) return slow;
+                if (method == null || Policy.trusted(internal(method.getDeclaringClass()))) return slow;
                 try {
                     MethodHandle target = original != null ? original :
                             lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity();
@@ -246,7 +271,8 @@ public final class Boundary {
         private int guards;
 
         Site(MethodHandles.Lookup lookup, String owner, String name, String desc, Action plan,
-                int kind, MethodHandle original, MethodType type, MethodType memberType) {
+                int kind, MethodHandle original, MethodType type, MethodType memberType)
+                throws ReflectiveOperationException {
             this.lookup = lookup;
             this.owner = owner;
             this.name = name;
@@ -258,14 +284,25 @@ public final class Boundary {
             this.type = type;
             this.memberType = memberType;
             isStatic = kind == 1;
-            isVirtual = kind == 0 && !Modifier.isFinal(type.parameterType(0).getModifiers());
+            // A SELECT site always selects per receiver class, even through a final type.
+            isVirtual = kind == 0 && (plan == Action.SELECT || !Modifier.isFinal(type.parameterType(0).getModifiers()));
             result = type.returnType();
             slow = Handles.DISPATCH.bindTo(this).asCollector(Object[].class, type.parameterCount()).asType(type);
+            selectDirect = plan == Action.SELECT
+                    ? lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity().asType(type) : null;
             if (isVirtual) {
                 MethodHandle selector = Handles.RECEIVER_TARGET.bindTo(this)
                         .asType(MethodType.methodType(MethodHandle.class, type.parameterType(0)));
-                callSite = new java.lang.invoke.MutableCallSite(
-                        MethodHandles.foldArguments(MethodHandles.exactInvoker(type), selector));
+                MethodHandle fallback = MethodHandles.foldArguments(MethodHandles.exactInvoker(type), selector);
+                if (plan == Action.SELECT) {
+                    // Past the exact-class guards (a megamorphic site), a receiver that runs the
+                    // call directly still gets one constant, inlinable target; only a receiver
+                    // whose selection is a gated JDK method pays for the invoker.
+                    MethodHandle test = Handles.RUNS_DIRECT.bindTo(this)
+                            .asType(MethodType.methodType(boolean.class, type.parameterType(0)));
+                    fallback = MethodHandles.guardWithTest(test, selectDirect, fallback);
+                }
+                callSite = new java.lang.invoke.MutableCallSite(fallback);
             } else if (plan == Action.GUARD && (owner.equals("java/lang/reflect/Field") && name.equals("get") ||
                     owner.equals("java/lang/reflect/Method") && name.equals("invoke"))) {
                 MethodHandle test = Handles.REFLECTION_PASSES.bindTo(this)
@@ -278,6 +315,41 @@ public final class Boundary {
 
         private MethodHandle receiverTarget(Object receiver) {
             return targets.get(receiver.getClass());
+        }
+
+        private boolean runsDirect(Object receiver) {
+            return targets.get(receiver.getClass()) == selectDirect;
+        }
+
+        /**
+         * H7 adversarial round (docs/hotspot/mixin.md, "Dispatch through a mod interface"): the
+         * target of a SELECT site for one receiver class. Java selects the method the receiver
+         * class inherits; when the JDK declares it, the call gets that member's own policy, as
+         * if the mod had called it on the JDK class: a counted {@code Thread.start}, a modelled
+         * {@code File.exists}. A mod method, a PASS JDK method and a proxy's handler run
+         * directly. Kind 3 builds the per-member site without a second selection.
+         */
+        private MethodHandle select(Class<?> receiver) {
+            Method method = java.lang.reflect.Proxy.isProxyClass(receiver) ? null : selected(receiver, name, desc);
+            String declaring = method == null ? "" : internal(method.getDeclaringClass());
+            try {
+                MethodHandle target = selectDirect;
+                if (Policy.trusted(declaring)) {
+                    Action action = memberAction(method);
+                    if (action != Action.PASS) {
+                        MethodHandle original = action == Action.GUARD
+                                ? lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity() : null;
+                        target = new Site(lookup, declaring, name, desc, action, 3, original, type, memberType)
+                                .callSite.getTarget();
+                    }
+                }
+                install(receiver, target);
+                return target;
+            } catch (ReflectiveOperationException e) {
+                // The original instruction linked against this same member, so this cannot
+                // happen for verified code; never fall back to running it unchecked.
+                throw new IncompatibleClassChangeError(owner + "#" + name + desc + ": " + e);
+            }
         }
 
         private synchronized void install(Class<?> receiver, MethodHandle target) {
@@ -296,7 +368,7 @@ public final class Boundary {
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
                 case MODEL -> Models.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args);
                 case GUARD -> guarded(args);
-                case PASS, INIT -> throw new AssertionError("unclassified sandbox site");
+                case PASS, INIT, SELECT -> throw new AssertionError("unclassified sandbox site");
             };
         }
 

@@ -123,6 +123,8 @@ public final class MixinWeaver implements Weaving {
         System.setProperty("mixin.service", Service.class.getName());
         System.setProperty("mixin.bootstrapService", ServiceBootstrap.class.getName());
         installPropertyService();
+        // H7 adversarial round: before anything can load Mixin's exporter (docs/hotspot/mixin.md).
+        MixinFiles.install(MixinBootstrap.class.getClassLoader());
         MixinBootstrap.init();
 
         Map<String, Configs.Selected> byName = new HashMap<>();
@@ -465,6 +467,16 @@ public final class MixinWeaver implements Weaving {
     @Override
     public synchronized String[] counts() {
         return counts.toArray(String[]::new);
+    }
+
+    /**
+     * H7 adversarial round: no applying mixin of any selected config was left to H5a, so each
+     * plugin sees Fabric's {@code shouldApplyMixin} calls and target sets (see
+     * {@link Weaving#pluginsExact}). {@link Configs#excluded} is fixed once the rows are read.
+     */
+    @Override
+    public boolean pluginsExact() {
+        return configs.excluded == 0;
     }
 
     @Override

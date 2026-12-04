@@ -49,7 +49,13 @@ public final class Rewrite {
     private final ConcurrentHashMap<String, Chain> chains = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Member, Resolution> sites = new ConcurrentHashMap<>();
 
-    private record Shape(String superclass, List<String> interfaces, Set<String> methods) {}
+    /**
+     * H7 adversarial round: {@code selecting} holds the declarations a call selects again in
+     * the receiver's class (abstract methods and interface defaults; not private or static
+     * interface methods, which run as resolved). It feeds {@link #selects}.
+     */
+    private record Shape(String superclass, List<String> interfaces, Set<String> methods,
+            Set<String> selecting) {}
     private record Chain(Set<String> gatedOwners, Set<String> inputs) {}
     private record Member(String owner, String name, String descriptor, int kind) {}
     private record Resolution(Site site, Set<String> inputs) {}
@@ -271,7 +277,10 @@ public final class Rewrite {
         Set<String> dependencies = new HashSet<>();
         Shape own = shape(owner, dependencies);
         String key = name + descriptor;
-        if (own.methods.contains(key)) return new Resolution(site, Set.copyOf(dependencies));
+        if (own.methods.contains(key)) {
+            if (selects(member, owner, key, dependencies)) site = new Site(owner, name, descriptor, Action.SELECT, 0);
+            return new Resolution(site, Set.copyOf(dependencies));
+        }
 
         Chain chain = chains.computeIfAbsent(owner, this::chain);
         dependencies.addAll(chain.inputs);
@@ -297,7 +306,28 @@ public final class Rewrite {
                 if (inherited != Action.PASS) site = new Site(declared, name, descriptor, inherited, member.kind);
             }
         }
+        if (site.action == Action.PASS && member.kind == 0 && GatedMembers.gated(name, descriptor) &&
+                selects(member, declaration(owner, key, new HashSet<>(), dependencies), key, dependencies)) {
+            site = new Site(owner, name, descriptor, Action.SELECT, 0);
+        }
         return new Resolution(site, Set.copyOf(dependencies));
+    }
+
+    /**
+     * H7 adversarial round (docs/hotspot/mixin.md, "Dispatch through a mod interface"): a
+     * virtual or interface call whose owner is a mod type resolves to {@code declared}. If
+     * that declaration is abstract or an interface method, Java selects the method from the
+     * receiver's class, and {@code class W extends Thread implements Startable} makes
+     * {@code ((Startable) w).start()} select {@code Thread.start}: the JDK method runs with no
+     * site of its own, Mixin or not. When some JDK method with this name and descriptor is
+     * gated ({@link GatedMembers}), link a SELECT site, which applies the selected method's
+     * own policy per receiver class. Every other call through the declaration stays PASS.
+     */
+    private boolean selects(Member member, String declared, String key, Set<String> dependencies) {
+        if (member.kind != 0 || declared.isEmpty() || !GatedMembers.gated(member.name, member.descriptor)) {
+            return false;
+        }
+        return shape(declared, dependencies).selecting.contains(key);
     }
 
     private Chain chain(String owner) {
@@ -352,7 +382,7 @@ public final class Rewrite {
 
     private Shape readShape(String type) {
         byte[] bytes = inputs.bytes(type);
-        if (bytes == null) return new Shape(null, List.of(), Set.of());
+        if (bytes == null) return new Shape(null, List.of(), Set.of(), Set.of());
         return parseShape(bytes);
     }
 
@@ -360,8 +390,17 @@ public final class Rewrite {
         ClassModel model = ClassFile.of().parse(bytes);
         List<String> interfaces = model.interfaces().stream().map(c -> c.asInternalName()).toList();
         Set<String> methods = new HashSet<>();
-        model.methods().forEach(m -> methods.add(m.methodName().stringValue() + m.methodType().stringValue()));
-        return new Shape(model.superclass().map(c -> c.asInternalName()).orElse(null), interfaces, methods);
+        Set<String> selecting = new HashSet<>();
+        boolean isInterface = (model.flags().flagsMask() & ClassFile.ACC_INTERFACE) != 0;
+        model.methods().forEach(m -> {
+            String key = m.methodName().stringValue() + m.methodType().stringValue();
+            methods.add(key);
+            int flags = m.flags().flagsMask();
+            if ((flags & ClassFile.ACC_ABSTRACT) != 0 || isInterface &&
+                    (flags & (ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC)) == 0) selecting.add(key);
+        });
+        return new Shape(model.superclass().map(c -> c.asInternalName()).orElse(null), interfaces, methods,
+                selecting);
     }
 
     private static boolean executorCast(TypeCheckInstruction t) {
