@@ -11,13 +11,22 @@ import static java.lang.constant.ConstantDescs.CD_String;
 import java.lang.classfile.ClassFile;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.CallSite;
+import java.lang.invoke.ConstantCallSite;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.invoke.MutableCallSite;
+import java.lang.invoke.StringConcatException;
+import java.lang.invoke.StringConcatFactory;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.runtime.SwitchBootstraps;
 import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -41,7 +50,11 @@ import java.util.Set;
  *       interpreter's {@code UnknownValueUsed} text, which H8's harness pairs by member.
  *   <li>A <b>final concrete shim class</b>: the shim class itself, allocated without running a
  *       constructor. Every method on it is a bridge stub, and the bridge refuses a placeholder
- *       receiver or argument. Its inherited {@code Object} methods answer (a known gap).
+ *       receiver or argument. It cannot implement {@link Placeholder}, so it is marked instead
+ *       ({@link #mark}): a weak identity table, consulted only for objects of a final shim
+ *       class that has had a placeholder. The guard below asks {@link #isPlaceholder}, which
+ *       answers for both kinds. Its inherited {@code Object} methods are guarded at mod
+ *       code's call sites, like {@code getClass()} on every placeholder.
  *   <li>Anything else (a primitive, an array, {@code String}, a box, an enum, any other final
  *       or sealed class, a concrete JDK or library class, an abstract JDK or library class that
  *       keeps state or has methods a placeholder cannot override): no placeholder. The caller
@@ -54,10 +67,13 @@ import java.util.Set;
  * object no constructor initialized, which is a guess.
  *
  * <p>What the JVM answers without asking the object (null checks, {@code ==}, {@code
- * getClass()}, {@code instanceof}, {@code checkcast}, {@code synchronized}) is not a use the
- * placeholder sees. In mod code H6's rewrite refuses all of these but {@code getClass()},
- * through {@link #checked} and {@link #same}. JDK and library code is not rewritten; there the
- * producing call is already counted, so the verdict is never clean.
+ * getClass()}, {@code instanceof}, {@code checkcast}, {@code synchronized}, a typed
+ * {@code aastore}, {@code String.valueOf} and {@code append} (javac's concatenation), pattern
+ * switches, {@code System.identityHashCode}, {@code Objects}' null checks) is not a use the placeholder
+ * sees. In mod code H6's rewrite refuses all of these through {@link #checked}, {@link #check},
+ * {@link #same}, {@link #store}, {@link #arraycopy} and the bootstraps below. JDK and library
+ * code is not rewritten; there the producing call is already counted, so the verdict is never
+ * clean (docs/hotspot/bridge.md, "Known gaps").
  */
 public final class Placeholders {
     private Placeholders() {}
@@ -145,6 +161,8 @@ public final class Placeholders {
             if (plan.key != null) {
                 plan.key.set(placeholder, key);
                 plan.call.set(placeholder, call);
+            } else {
+                mark(placeholder, call);
             }
             return placeholder;
         } catch (Throwable unavailable) {
@@ -175,6 +193,103 @@ public final class Placeholders {
         }
     }
 
+    // ---- marking a final shim placeholder ------------------------------------------------
+
+    /**
+     * Whether an object's class is a final shim class that has had a placeholder: a handful at
+     * most. The test is the constant target of a call site, a chain of {@code Class.isInstance}
+     * on constant classes, which the JIT folds into the guard as plain class compares and
+     * deoptimises when {@link #mark} adds a class. Until a final shim placeholder exists the
+     * guard costs nothing beyond its {@code instanceof}. An object of any other class never
+     * touches {@link #MARKS}. (A volatile array of the classes cost the review's 300M-iteration
+     * guard loop about 0.7 ns per iteration.)
+     */
+    private static final MutableCallSite OF_MARKED_CLASS = new MutableCallSite(
+            MethodHandles.dropArguments(MethodHandles.constant(boolean.class, false), 0, Object.class));
+    private static final MethodHandle OF_MARKED_CLASS_NOW = OF_MARKED_CLASS.dynamicInvoker();
+    /** The classes {@link #OF_MARKED_CLASS} tests, under {@link #MARKS}' lock. */
+    private static final java.util.List<Class<?>> MARKED_CLASSES = new java.util.ArrayList<>();
+    private static final MethodHandle IS_INSTANCE = isInstance();
+
+    private static MethodHandle isInstance() {
+        try {
+            return MethodHandles.lookup().findVirtual(Class.class, "isInstance",
+                    MethodType.methodType(boolean.class, Object.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static boolean ofMarkedClass(Object object) {
+        try {
+            return (boolean) OF_MARKED_CLASS_NOW.invokeExact(object);
+        } catch (Throwable impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    /** Final shim placeholders, weakly, by identity, to the call that produced each. */
+    private static final HashMap<Mark, String> MARKS = new HashMap<>();
+    private static final ReferenceQueue<Object> UNMARKED = new ReferenceQueue<>();
+
+    /** A weak identity key: {@link #MARKS} must never call a shim's own equals or hashCode. */
+    private static final class Mark extends WeakReference<Object> {
+        private final int hash;
+
+        Mark(Object object, ReferenceQueue<Object> queue) {
+            super(object, queue);
+            hash = System.identityHashCode(object);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (other == this) return true;
+            if (!(other instanceof Mark mark)) return false;
+            Object referent = get();
+            return referent != null && referent == mark.get();
+        }
+    }
+
+    /** {@link #make}: {@code placeholder} is a final shim class allocated as itself. */
+    private static void mark(Object placeholder, String call) {
+        synchronized (MARKS) {
+            for (Object gone; (gone = UNMARKED.poll()) != null; ) MARKS.remove(gone);
+            MARKS.put(new Mark(placeholder, UNMARKED), call);
+            Class<?> type = placeholder.getClass();
+            if (MARKED_CLASSES.contains(type)) return;
+            MARKED_CLASSES.add(type);
+            MethodHandle yes = MethodHandles.dropArguments(MethodHandles.constant(boolean.class, true), 0, Object.class);
+            MethodHandle test = MethodHandles.dropArguments(MethodHandles.constant(boolean.class, false), 0, Object.class);
+            for (Class<?> c : MARKED_CLASSES) test = MethodHandles.guardWithTest(IS_INSTANCE.bindTo(c), yes, test);
+            OF_MARKED_CLASS.setTarget(test);
+            MutableCallSite.syncAll(new MutableCallSite[] {OF_MARKED_CLASS});
+        }
+    }
+
+    /** The call that produced a marked final shim placeholder, or null for any other object. */
+    private static String markedCall(Object object) {
+        if (!ofMarkedClass(object)) return null;
+        synchronized (MARKS) {
+            return MARKS.get(new Mark(object, null));
+        }
+    }
+
+    /**
+     * Whether {@code object} is a placeholder of either kind: a generated class, or a marked
+     * final shim. H6's {@code Boundary} asks this of a receiver before a gated JDK member runs.
+     */
+    public static boolean isPlaceholder(Object object) {
+        if (object instanceof Placeholder) return true;
+        // The class test first, inline: the table lookup is the slow path, for objects of a
+        // marked class only.
+        return object != null && ofMarkedClass(object) && markedCall(object) != null;
+    }
+
     // ---- using one ------------------------------------------------------------------------
 
     /**
@@ -194,8 +309,101 @@ public final class Placeholders {
      * placeholder, whose use is refused.
      */
     public static Object checked(Object operand, String site) {
-        if (operand instanceof Placeholder) throw used(operand, site);
+        if (isPlaceholder(operand)) throw used(operand, site);
         return operand;
+    }
+
+    /**
+     * H6's rewrite calls this on a copy of a call's operand before mod code's call observes it
+     * without asking the object: {@code getClass}, {@code toString}, {@code hashCode} and
+     * {@code equals} through {@code Object} (a final shim placeholder inherits them, and no
+     * placeholder can override {@code getClass}), {@code System.identityHashCode}, and the
+     * {@code java.util.Objects} null checks, equality and hashes, which javac also inserts for
+     * a bound method reference.
+     */
+    public static void check(Object operand, String site) {
+        if (isPlaceholder(operand)) throw used(operand, site);
+    }
+
+    /**
+     * H6's rewrite replaces mod code's {@code aastore} with this. The interpreter refuses an
+     * unknown value stored into an array whose component is not {@code Object} (it checks the
+     * store against the component), after the null and bounds checks, and keeps it in an
+     * {@code Object[]}, as a collection keeps it.
+     */
+    public static void store(Object[] array, int index, Object value) {
+        if (value != null && array != null && array.getClass() != Object[].class && isPlaceholder(value)) {
+            @SuppressWarnings("unused") Object bounds = array[index];
+            throw used(value, "aastore " + internal(array.getClass().getComponentType()));
+        }
+        array[index] = value;
+    }
+
+    /**
+     * H6's rewrite replaces mod code's {@code System.arraycopy} with this: a placeholder copied
+     * into an array whose component is not {@code Object} is refused, as by the interpreter's
+     * {@code arraycopy}. A copy {@code System.arraycopy} rejects (bounds, types) is left to it.
+     */
+    public static void arraycopy(Object src, int srcPos, Object dest, int destPos, int length) {
+        if (src instanceof Object[] from && dest instanceof Object[] to && dest.getClass() != Object[].class
+                && srcPos >= 0 && destPos >= 0 && length > 0
+                && length <= from.length - srcPos && length <= to.length - destPos) {
+            for (int i = srcPos; i < srcPos + length; i++) {
+                if (isPlaceholder(from[i])) throw used(from[i], "java/lang/System#arraycopy");
+            }
+        }
+        System.arraycopy(src, srcPos, dest, destPos, length);
+    }
+
+    /**
+     * H6's rewrite links mod code's string concatenation through these instead of
+     * {@code StringConcatFactory}: the JDK's own concatenation, with every reference operand
+     * that could be a placeholder checked first (the interpreter refuses an unknown operand of
+     * a concatenation). A {@code String} operand never is one.
+     */
+    public static CallSite makeConcatWithConstants(MethodHandles.Lookup lookup, String name, MethodType type,
+            String recipe, Object... constants) throws StringConcatException {
+        return guarded(StringConcatFactory.makeConcatWithConstants(lookup, name, type, recipe, constants),
+                type, "concat", type.parameterCount());
+    }
+
+    public static CallSite makeConcat(MethodHandles.Lookup lookup, String name, MethodType type)
+            throws StringConcatException {
+        return guarded(StringConcatFactory.makeConcat(lookup, name, type), type, "concat", type.parameterCount());
+    }
+
+    /**
+     * H6's rewrite links mod code's pattern {@code switch} through this instead of
+     * {@code SwitchBootstraps.typeSwitch}: the selector is checked first. A switch with
+     * named bindings casts the selector and the cast is guarded; an unnamed or a type-only
+     * pattern ({@code case Spec _}) is not cast, so the selector is checked here.
+     */
+    public static CallSite typeSwitch(MethodHandles.Lookup lookup, String name, MethodType type, Object... labels) {
+        return guarded(SwitchBootstraps.typeSwitch(lookup, name, type, labels), type, "typeSwitch", 1);
+    }
+
+    private static final MethodHandle CHECKED_HANDLE = checkedHandle();
+
+    private static MethodHandle checkedHandle() {
+        try {
+            return MethodHandles.lookup().findStatic(Placeholders.class, "checked",
+                    MethodType.methodType(Object.class, Object.class, String.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /** {@code site}'s target with its first {@code count} reference operands checked. */
+    private static CallSite guarded(CallSite site, MethodType type, String use, int count) {
+        MethodHandle target = site.getTarget();
+        for (int i = 0; i < count && i < type.parameterCount(); i++) {
+            Class<?> operand = type.parameterType(i);
+            if (operand.isPrimitive() || operand == String.class) continue;
+            MethodHandle check = MethodHandles.insertArguments(CHECKED_HANDLE, 1, use)
+                    .asType(MethodType.methodType(operand, operand));
+            target = MethodHandles.filterArguments(target, i, check);
+        }
+        return new ConstantCallSite(target);
     }
 
     /**
@@ -204,8 +412,8 @@ public final class Placeholders {
      * which the interpreter refuses to compare (the left operand's call is named first).
      */
     public static boolean same(Object left, Object right) {
-        if (left instanceof Placeholder) throw used(left, "==");
-        if (right instanceof Placeholder) throw used(right, "==");
+        if (isPlaceholder(left)) throw used(left, "==");
+        if (isPlaceholder(right)) throw used(right, "==");
         return left == right;
     }
 
@@ -230,7 +438,10 @@ public final class Placeholders {
 
     private static String callOf(Object self) {
         Field[] fields = self == null ? null : FIELDS.get(self.getClass());
-        if (fields == null) return "<unnamed>";
+        if (fields == null) {
+            String marked = self == null ? null : markedCall(self);
+            return marked == null ? "<unnamed>" : marked;
+        }
         try {
             return (String) fields[1].get(self);
         } catch (IllegalAccessException e) {

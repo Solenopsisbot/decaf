@@ -2936,8 +2936,12 @@ fn mixin_api_for_mods_is_gated() {
     );
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
 
-    // A counted member that answers a reference is refused at its return (#705), as every
-    // counted host call is: Decaf has no object to hand back.
+    // A counted member that answers a reference: H2 hands back a placeholder of its
+    // declared type (`IClassProvider` an interface, `InputStream` an abstract class with no
+    // state, `Object`), and the stage refuses at its first use, `String.valueOf` in the
+    // probe's concatenation, naming the member. That refusal is raised for the stage guard,
+    // not logged as a second count: the call was counted when it returned. (Before H2's
+    // placeholders each was refused at its return, and that refusal logged.)
     for (stage, member) in [
         ("provider", "IMixinService#getClassProvider"),
         ("resource", "IMixinService#getResourceAsStream"),
@@ -2945,12 +2949,16 @@ fn mixin_api_for_mods_is_gated() {
     ] {
         let report = rt.launch(&[&jar], stage, true, "");
         assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        let counted = report["unknown_host_calls"].as_array().unwrap();
         assert!(
-            report["unknown_host_calls"].to_string().contains(member),
+            counted.len() == 1 && counted[0][0].as_str().unwrap().contains(member),
             "{stage}: {report}"
         );
+        assert_eq!(report["bridge_refusals"], json!([]), "{stage}: {report}");
+        let failed = report["failed"].to_string();
         assert!(
-            report["bridge_refusals"].to_string().contains(member),
+            failed.contains("java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;: unknown value from counted host call ")
+                && failed.contains(&format!("{member}(")),
             "{stage}: {report}"
         );
         assert_eq!(observed(&report), "", "{stage}: {report}");

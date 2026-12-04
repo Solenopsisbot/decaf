@@ -38,6 +38,12 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "(Ljava/lang/String;)V".into(),
                 fn_ptr: log_refusal as *mut c_void,
             },
+            // H2: a refusal the host already counted, seen by stage guards only.
+            NativeMethod {
+                name: "logRaised".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: log_raised as *mut c_void,
+            },
             NativeMethod {
                 name: "refusalAt".into(),
                 sig: "(I)Ljava/lang/String;".into(),
@@ -72,6 +78,14 @@ extern "system" fn log_refusal(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString
     });
 }
 
+extern "system" fn log_raised(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString<'_>) {
+    native::boundary(&mut env, (), |env| {
+        if let Ok(text) = env.get_string(&what) {
+            bridge::log_raised(text.into());
+        }
+    });
+}
+
 /// Borrow the bridge state for a sandbox native. Mod code can reach one from a
 /// thread the bridge did not admit, such as a JDK thread that runs a callback.
 /// That thread gets the refusal every other native gives it, counted; failing
@@ -88,13 +102,13 @@ fn with_state<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) 
 
 extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
     native::boundary(&mut env, 0, |env| {
-        with_state(env, |s| s.refusals.len() as i32).unwrap_or(0)
+        with_state(env, |s| s.raised.len() as i32).unwrap_or(0)
     })
 }
 
 extern "system" fn refusal_at(mut env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
     native::boundary(&mut env, std::ptr::null_mut(), |env| {
-        let text = with_state(env, |s| s.refusals.get(index as usize).cloned()).flatten();
+        let text = with_state(env, |s| s.raised.get(index as usize).cloned()).flatten();
         text.map_or(std::ptr::null_mut(), |text| {
             env.new_string(text)
                 .map_or(std::ptr::null_mut(), JString::into_raw)
@@ -1100,8 +1114,10 @@ mod tests {
         // `BodyHandlers#discarding`'s return; its placeholder now reaches `send`
         // and HotSpot refuses `send`'s answer, the interpreter's own call.
         // `reflectedTime` and `reflectFiles` still stop one call before the
-        // interpreter: `String.valueOf` is the JDK's, which calls `toString` on the
-        // placeholder, where the interpreter counts `String#valueOf` and refuses it.
+        // interpreter: H2's guard refuses the placeholder at the probe's
+        // `String.valueOf` call site, where the interpreter counts `String#valueOf`
+        // and refuses its answer. (Before the guard covered `String.valueOf`, the
+        // JDK's `valueOf` called the placeholder's `toString`, the site then.)
         const REFUSED_AT_USE: &[(&str, &str)] = &[
             ("http", "ifnonnull"),
             ("customConnection", "ifnonnull"),
@@ -1110,11 +1126,11 @@ mod tests {
             ("reflectedProcess", "ifnonnull"),
             (
                 "reflectedTime",
-                "java/lang/Object#toString()Ljava/lang/String;",
+                "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
             ),
             (
                 "reflectFiles",
-                "java/lang/Object#toString()Ljava/lang/String;",
+                "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
             ),
             ("defaultBeansEvent", "ifnonnull"),
             ("defaultPreferences", "ifnonnull"),
@@ -1448,10 +1464,12 @@ mod tests {
         // probe a `ScheduledFuture` placeholder, and H2's load-time guard refuses
         // the probe's `== null` on it (`ifnonnull`), naming the call, as the
         // interpreter refuses that null check. The call was counted at its return,
-        // so the use is not logged as a second refusal. (Before the redesign
-        // `Boundary.counted` refused at return and logged that refusal.)
+        // so the verdict does not count the use a second time (`refusals`), but
+        // the refusal is raised where stage guards look (`raised`), one entry, as
+        // before the redesign, when `Boundary.counted` refused at return and
+        // logged that refusal.
         let schedule = "java/util/concurrent/ScheduledExecutorService#schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;";
-        let refusals = bridge::with(|s| s.refusals.len());
+        let (refusals, raised) = bridge::with(|s| (s.refusals.len(), s.raised.len()));
         assert_eq!(
             hotspot(&mut env, &class, "parkedScheduler"),
             Err(format!(
@@ -1459,6 +1477,12 @@ mod tests {
             ))
         );
         assert_eq!(bridge::with(|s| s.refusals.len()), refusals);
+        assert_eq!(
+            bridge::with(|s| s.raised[raised..].to_vec()),
+            [format!(
+                "ifnonnull: unknown value from counted host call {schedule} was used"
+            )]
+        );
         assert_eq!(
             delta(&before, bridge::with(|s| s.host().unknown_host_calls())),
             [(schedule.into(), 1)]

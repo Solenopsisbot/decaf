@@ -415,6 +415,19 @@ mod tests {
         ffi_crossing(|| panic!("bridge FFM fixture"))
     }
 
+    /// `decaf.rt.Placeholders.isPlaceholder`: either kind of placeholder (H2).
+    fn is_placeholder(env: &mut JNIEnv, object: &JObject) -> bool {
+        env.call_static_method(
+            "decaf/rt/Placeholders",
+            "isPlaceholder",
+            "(Ljava/lang/Object;)Z",
+            &[JValue::Object(object)],
+        )
+        .unwrap()
+        .z()
+        .unwrap()
+    }
+
     fn value_objects(env: &mut JNIEnv) {
         let same = |env: &JNIEnv, a: &JObject, b: &JObject| {
             assert!(env.is_same_object(a, b).unwrap());
@@ -508,8 +521,10 @@ mod tests {
         );
         assert_eq!(with(|s| s.backend.host_calls), routed);
         // A final concrete shim class: the class itself, allocated without its
-        // constructor and bound to the placeholder, so every native refuses it. It is no
-        // `Placeholder`: its inherited `Object` methods answer (a known gap).
+        // constructor and bound to the placeholder, so every native refuses it. It cannot
+        // implement `Placeholder`, so it is marked: `Placeholders.isPlaceholder` answers
+        // for it, and the load-time guard refuses its use naming the producer. (Before
+        // the H2 review it was unmarked and the guard let it through.)
         let component = encode(
             env,
             placeholder.clone(),
@@ -525,6 +540,32 @@ mod tests {
             !env.is_instance_of(&component, "decaf/rt/Placeholder")
                 .unwrap()
         );
+        assert!(is_placeholder(env, &component));
+        let (before_refusals, before_raised) = with(|s| (s.refusals.len(), s.raised.len()));
+        let site = env.new_string("ifnonnull").unwrap();
+        assert!(
+            env.call_static_method(
+                "decaf/rt/Placeholders",
+                "checked",
+                "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&component), JValue::Object(&site)],
+            )
+            .is_err()
+        );
+        let thrown = env.exception_occurred().unwrap();
+        env.exception_clear().unwrap();
+        assert!(env.is_instance_of(&thrown, "decaf/rt/Refused").unwrap());
+        let message = env
+            .call_method(&thrown, "getMessage", "()Ljava/lang/String;", &[])
+            .unwrap()
+            .l()
+            .unwrap();
+        let message: String = env.get_string(&JString::from(message)).unwrap().into();
+        let used = format!("ifnonnull: unknown value from counted host call {producer} was used");
+        assert_eq!(message, used);
+        // Already counted at its producer: raised where stage guards look, not counted.
+        assert_eq!(with(|s| s.refusals.len()), before_refusals);
+        assert_eq!(with(|s| s.raised[before_raised..].to_vec()), [used]);
         let decoded = with(|s| {
             s.decode_value(env, &component, "Ljava/lang/Object;")
                 .ok()
@@ -650,6 +691,8 @@ mod tests {
             env.is_instance_of(&value, "net/minecraft/network/chat/MutableComponent")
                 .unwrap()
         );
+        // A real object of a marked final shim class is no placeholder.
+        assert!(!is_placeholder(env, &value));
         let alias = encode(env, component, "Ljava/lang/Object;").ok().unwrap();
         same(env, &value, &alias);
 

@@ -37,6 +37,8 @@ A counted reference result is not counted twice. When the host counts a call and
 
 Since main's #705 the session's host answers a counted reference call with its placeholder, `HostKind::UnknownValue`, whose key names the call. The interpreter lets a mod store, pass and return it and refuses its first use. The bridge hands Java an object that does the same ("Placeholders" below). Every refusal of a placeholder reads `<site>: unknown value from counted host call <owner#name descriptor> was used`, the interpreter's `UnknownValueUsed` text after the site, which is what H8's harness matches a #705 stop by. The call was counted when it returned, so a placeholder's refusal is not logged as a second count.
 
+Every refusal raised to Java, counted or not, also goes into the session's `raised` log, in order. `Boundary.refusalCount` and `refusalAt` read that log, and so do the stage guards built on them: `Boundary.stageGuard`, Fabric's `Entrypoints.invoke`, `Driver.fabric` and the Mixin weaver. A mod that catches a refusal (`try { spec.name(); } catch (Throwable t) {}`) therefore still fails its stage, as the interpreter stops there. The verdict's count reads `refusals`, which holds only the refusals the host has not already counted, so a refusal is never counted twice. Java logs a use refusal through `Boundary.logRaised` (`Refused.alreadyCounted`), and a native's already-counted refusal is marked by `ALREADY_COUNTED`; both reach `raised` but not `refusals`.
+
 Model errors go through `hotspot_api::classify`: only a Java exception the model threw reaches the mod as one, and the use of a placeholder (`UnknownValueUsed`) is a refusal.
 
 ### Placeholders
@@ -46,7 +48,7 @@ The README's decision ("counted placeholders on HotSpot", 2026-12-04), as built.
 | Declared type | What Java gets |
 |---|---|
 | An interface, an abstract class, `Object`, a non-final shim class | A generated `decaf.rt.placeholder.<binary name>$$Placeholder` that implements or extends the type and the marker `decaf.rt.Placeholder`. Every method it can override, `toString`, `hashCode` and `equals` included, throws the refusal, with the method as the site. It is allocated with `Unsafe.allocateInstance`, so no constructor runs, the shim's or a superclass's. A shim class is initialized first. |
-| A final shim class | The shim class itself, allocated without its constructor. |
+| A final shim class | The shim class itself, allocated without its constructor. It cannot implement the marker, so `Placeholders` marks it in a weak identity table instead. `Placeholders.isPlaceholder` answers for both kinds. |
 | `String`, a box, an array, a primitive, an enum, a final or sealed JDK or library class, any other concrete non-shim class | No placeholder: the call refuses at return (`Fail::Placeholder`, site `encoding an answer`), as before. |
 | A non-shim interface or abstract class with an instance field anywhere above it, a final or package-private method, or that is not public, hidden, or in a package its module does not export | The same: an unconstructed object would answer from default fields, or a method could not be overridden to refuse. `URLConnection` and `Process` are two. |
 
@@ -58,14 +60,28 @@ Back across the boundary, `mint` recognises a generated placeholder by its packa
 - checks arguments as the interpreter does. The model session (`HostContext::call_keeping_placeholder`, H4) checks them itself, as `StdHost` does: a modelled owner refuses a placeholder argument unless the call only stores it. The bridge's own doors (linked instance calls, allocating models, NeoForge listeners, static fields) finish as `finish_host_call` does: when a reference-producing call was counted during the call, the answer is that call's placeholder, and otherwise the first placeholder argument is refused. A placeholder passed to a route no model knows is counted with that call, on both runtimes.
 - returns a host answer that is itself a placeholder as a placeholder. `HostContext::call` still refuses one for H4's other callers.
 
+Item 6 of the H2 review, cheap hardening: a mod class in a `decaf.rt.*` package is never defined (`ModClassLoader.findClass`; Fabric's loader is parent-first for `decaf.` already), so a mod cannot forge a placeholder class or reach runtime package-private members.
+
+H7-2's SELECT sites: a generated placeholder's class is the runtime's own (`decaf/rt/placeholder/`), which `Policy` treats as trusted. `Boundary.Site.select` therefore runs a placeholder receiver's own method directly, which refuses it with the interpreter's text, instead of gating that method as a runtime member. A gated JDK member (COUNT, MODEL, GUARD, REFUSE) refuses a placeholder receiver of either kind before its plan runs, as the interpreter refuses an unknown receiver.
+
 H6's sandbox: `Boundary.counted` answers `PLACEHOLDER` with `Placeholders.forCall(declared type, call)`, so `ProcessBuilder#start` is still refused at return (`Process` has fields), while `Method#invoke`, `ScheduledExecutorService#schedule` and `Preferences#userRoot` hand back a placeholder. The `model` native still refuses a placeholder result at return, naming the counted call that produced it: `Models.java` casts its results to `String` and arrays. A primitive result keeps its counted neutral answer, as in the interpreter.
 
 #### The load-time guard
 
-`instanceof`, `checkcast`, `monitorenter`, `ifnull`, `ifnonnull` and reference `==` (`if_acmpeq`, `if_acmpne`) look at a reference without calling it, so a placeholder cannot refuse them itself. The interpreter refuses all of them on an unknown value. H6's `Rewrite` (a marked H2 hook) guards each one in mod code:
+Some uses look at a reference without calling a method the placeholder can override, so it cannot refuse them itself. The interpreter refuses all of them on an unknown value. H6's `Rewrite` (a marked H2 hook) guards each one in mod code, and `Placeholders.isPlaceholder` recognises both kinds, so the guard covers final shim placeholders too.
 
-- `operand -> Placeholders.checked(operand, "<site>")` before a type check, a null check or `monitorenter`. It hands the operand back, or refuses a placeholder with the site `checkcast <type>`, `instanceof <type>`, `ifnull`, `ifnonnull` or `monitorenter`.
-- `if_acmpeq L` becomes `Placeholders.same(a, b); ifne L`, and `if_acmpne` becomes `ifeq`. It is identity, or a refusal with the site `==`, naming the left operand's call first.
+| Mod code | Guard | Site in the refusal |
+|---|---|---|
+| `instanceof`, `checkcast`, `monitorenter`, `ifnull`, `ifnonnull` | `operand -> Placeholders.checked(operand, site)`, then the instruction | `instanceof <type>`, `checkcast <type>`, `monitorenter`, `ifnull`, `ifnonnull` |
+| `if_acmpeq L` / `if_acmpne L` | `Placeholders.same(a, b); ifne L` / `ifeq L`, naming the left operand's call first | `==` |
+| `getClass()`, `toString()`, `hashCode()`, `equals(Object)` through any owner (`invokevirtual`, `invokeinterface`) | `Placeholders.check` on a copy of the receiver (and the argument for `equals`), then the call or H6's site for it | `java/lang/Object#<name><descriptor>` |
+| `System.identityHashCode`, `Objects.requireNonNull` (all three), `isNull`, `nonNull`, `hashCode`, `toString` (both), `equals` | `Placeholders.check` on the object operands, first operand first | the call's `owner#name descriptor` |
+| `String.valueOf(Object)`, `StringBuilder#append(Object)`, `StringBuffer#append(Object)` | `Placeholders.check` on the argument. javac (JDK 19+) converts a concatenation's non-`String` operand with `String.valueOf` before the `invokedynamic`, so this is where a concatenation sees a placeholder | the call's `owner#name descriptor` |
+| A bound method reference (`spec::name`) | javac's own `Objects.requireNonNull(spec)`, guarded as above | `java/util/Objects#requireNonNull(Ljava/lang/Object;)Ljava/lang/Object;` |
+| `aastore` | `Placeholders.store(array, index, value)`: refused when the array's component is not `Object`, after the null and bounds checks, as the interpreter's store check does. An `Object[]` keeps it. | `aastore <component>` |
+| `System.arraycopy` | `Placeholders.arraycopy`: a placeholder copied into an array whose component is not `Object` is refused | `java/lang/System#arraycopy` |
+| String concatenation (`StringConcatFactory`) | `Placeholders.makeConcat` / `makeConcatWithConstants`: the JDK's concatenation, with every non-`String` reference operand checked. javac's own output only passes `String`s and primitives, so this guards other compilers' bytecode | `concat` |
+| A pattern `switch` (`SwitchBootstraps.typeSwitch`) | `Placeholders.typeSwitch`: the selector is checked. javac checks the selector with `Objects.requireNonNull` first, which is guarded, so this guards other compilers' bytecode | `typeSwitch` |
 
 `-Ddecaf.placeholders.unguarded=true` leaves the guard out, only to measure it, and `RewriteCache` keys the switch.
 
@@ -81,21 +97,42 @@ H6's sandbox: `Boundary.counted` answers `PLACEHOLDER` with `Placeholders.forCal
 | FancyMenu 3.9.14 (NeoForge) | 29 / 12 | 649 / 623 | 487 / 492 |
 | Xaero's Minimap 26.6.2 (NeoForge) | 127 / 61 | 927 / 865 | 760 / 701 |
 
-The guard rewrites 1 to 2.8 times as many classes. The largest cold cost is Xaero's Minimap, +62 ms (+7%) for 66 more classes. Every other difference is within run-to-run noise, in both directions. The warm column is noise too: a filled cache serves the rewritten bytes for either setting. The cost while running (a static call and an interface type check per guarded instruction, which the JIT inlines) is not measured.
+The guard rewrites 1 to 2.8 times as many classes. The largest cold cost is Xaero's Minimap, +62 ms (+7%) for 66 more classes. Every other difference is within run-to-run noise, in both directions. The warm column is noise too: a filled cache serves the rewritten bytes for either setting. **Cost while running.** The H2 review's loop runs 300M iterations of a null check, a `checkcast` and a reference `==` on ordinary objects, about 900M guarded uses. Measured on agentbox standard-4 with `decaf-hotspot run` (debug build, `-Ddecaf.rewrite.cache=off`), median of 3 `load_and_entry_ms`:
+
+| Guard | Unguarded | Guarded, no final shim placeholder | Guarded, one final shim placeholder exists |
+|---|---|---|---|
+| `instanceof Placeholder` only (the first round's test) | 297 | 349 | 370 |
+| `isPlaceholder` with marks (this round) | 279 | 363 | 407 |
+
+The two rows ran in separate launches; the unguarded column shows the run-to-run spread. The marks add about 14 ms with no final shim placeholder and 37 ms with one, on about 900M uses: at most 0.04 ns per guarded use. Everything else is the `instanceof` guard itself. The test for a marked class is a call site whose target is a chain of `Class.isInstance` on constant classes, so the JIT compiles it to class compares and deoptimises when a class is added. A volatile array of the marked classes cost about 0.7 ns per iteration instead, and was dropped.
 
 
 #### Known gaps
 
-The call is counted already, so a verdict is never clean. What still answers without a refusal:
+The call is counted already, so a verdict is never clean. What still answers without a refusal, or refuses differently:
 
-- JDK and library code, which is not rewritten: `Objects.requireNonNull(p)`, `Objects.equals`, `IdentityHashMap`, `Class#isInstance` and `Class#cast`, reflection, `String.valueOf(p)` reaching `toString` (which refuses, but names `Object#toString` where the interpreter counts and names `String#valueOf`), and a JDK collection that hashes or compares its elements (`HashSet#add` calls `hashCode`, which refuses).
-- `getClass()`, which is final on `Object`, answers the generated class. `aastore` of a placeholder into an `Object[]` answers. `throw` cannot happen: a `Throwable` has fields, so it has no placeholder.
-- A final shim placeholder's inherited `Object` methods (`toString`, `hashCode`, `equals`) answer, unless the shim declares them. Its own methods are natives and refuse it as a receiver.
-- Types without a placeholder still refuse at return. Where a mod drops the answer (CrashAssistant's Mixin plugin drops `System.setProperty`'s `String`), the interpreter goes on and HotSpot stops. A later guard could let a call whose result is immediately `pop`ped return `null`, since nothing can observe it.
-- Collections differ in what they count, not in what they answer: the JDK's `ArrayList` stores a placeholder and gives it back, which refuses naming the producing call. The interpreter's list model counts `List#add` with an unknown value, and its `get` answers that list's own counted placeholder (`tests/placeholders.rs`, `a_placeholder_in_a_collection`).
-- A placeholder that Java hands back to the host as data, such as a supplier's answer or an argument a model stores, decodes to the same unknown value, and the host keeps it as the interpreter would. Its first use on the host side is then the interpreter's refusal.
+- **JDK and library code is not rewritten.** A placeholder handed to it is observed silently wherever the JDK looks at it without calling an overridable method:
+  - `Optional.ofNullable(p).isPresent()` answers `true`. `List.of(p)` and `Set.of(p)` check for null and store it.
+  - `IdentityHashMap` hashes and compares by identity. A `HashMap` or `HashSet` used as a value store (`map.put(k, p)`) stores it, and a final shim placeholder used as a key is hashed by its inherited `Object#hashCode`.
+  - `new TreeMap(cmp)` with a placeholder `Comparator`, and a one-element sort with one, never call the comparator.
+  - `Class#isInstance`, `Class#cast` and reflection on objects the mod did not get through a guarded `getClass()`.
+- **Collections store what they are given.** The JDK's `ArrayList` stores a placeholder and gives it back, and the later use refuses naming the producing call. The interpreter's list model counts `List#add` with an unknown value, and its `get` answers that list's own counted placeholder (`tests/placeholders.rs`, `a_placeholder_in_a_collection`). The reviewer judged HotSpot's behaviour the honest one; the interpreter-side model change is tracked separately.
+- **Concatenation names a different call.** The interpreter counts `String#valueOf(p)` (and `StringBuilder#append(p)`) as a host call with an unknown argument, and refuses its counted answer at the concatenation, naming `String#valueOf`. HotSpot's guard refuses the argument at that call site, naming the call that produced the placeholder, and counts nothing more. Both stop at the same point (`tests/placeholders.rs`, `concatenation_names_a_different_call`). A lone `String.valueOf(p)` whose answer the mod only keeps is the exception: the interpreter runs on with `valueOf`'s counted answer, and HotSpot refuses at the call. Inside JDK code, which is not guarded, the generated `toString` refuses instead, as `java/lang/Object#toString()Ljava/lang/String;`.
+- **A final shim placeholder used inside the JDK.** Its inherited `Object` methods answer when the JDK calls them (`HashSet#add` hashes it), unless the shim declares them, since only mod code's call sites are guarded. Its own methods are bridge stubs and refuse it as a receiver.
+- **No placeholder.** Types without one still refuse at return. Where a mod drops the answer (CrashAssistant's Mixin plugin drops `System.setProperty`'s `String`), the interpreter goes on and HotSpot stops. A later guard could let a call whose result is immediately `pop`ped return `null`, since nothing can observe it. `throw` cannot happen: a `Throwable` has fields, so it has no placeholder.
+- **Data back to the host.** A placeholder that Java hands back to the host as data, such as a supplier's answer or an argument a model stores, decodes to the same unknown value, and the host keeps it as the interpreter would. Its first use on the host side is then the interpreter's refusal.
+- **A forged mark.** A mod class cannot be a placeholder: `decaf.rt.*` is refused at define time, and a final shim's mark lives in the runtime's own table.
 
-`tests/placeholders.rs` runs each kind on both runtimes from a synthetic surface (`tests/placeholders/`): stored, passed to jar code and to another host route, captured by a lambda, held in a `static final`, and used through a method, `toString`, `hashCode`, `equals`, a field, a cast, `instanceof`, a null check, `==` and `synchronized`. The two runtimes agree on whether each one runs, which call a refusal names, and what is counted, except for the collection case above.
+`tests/placeholders.rs` runs each kind on both runtimes from a synthetic surface (`tests/placeholders/`; its `Token` shim is made final, as the full ShimGen keeps it). Each kind is stored, passed to jar code and to another host route, captured by a lambda, and held in a `static final`. It is then used through each of the following:
+
+- a method, a field, `toString`, `hashCode`, `equals` and `getClass`;
+- a cast, `instanceof`, a null check, `==` and `synchronized`;
+- `System.identityHashCode` and the `Objects` checks;
+- a bound method reference and an unnamed pattern switch;
+- a typed array store and `System.arraycopy`;
+- a refusal the mod catches.
+
+The two runtimes agree on whether each one runs, which call a refusal names, and what is counted, except for the collection and concatenation cases above, which have tests of their own.
 
 ## Values across the boundary
 

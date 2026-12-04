@@ -12,9 +12,11 @@
 //! - `fixture/api/Base`, an abstract class, and `fixture/api/Thing`, a concrete class with
 //!   a field: a generated placeholder extends the shim, and a native refuses it as a
 //!   receiver or argument, the field accessor included.
-//! - `fixture/api/Token`, final in the API. The two-argument ShimGen keeps neither
-//!   `ABSTRACT` nor `FINAL`, so `Base` and `Token` cross here as generated subclasses too;
-//!   `bridge::bench`'s `value_objects` covers a final shim allocated as itself.
+//! - `fixture/api/Token`, a final class: a placeholder is the shim class itself, allocated
+//!   without a constructor and marked (`Placeholders.isPlaceholder`). The two-argument
+//!   ShimGen keeps neither `ABSTRACT` nor `FINAL`, so `build_surface` sets `FINAL` on the
+//!   shim (`tests/placeholders/SetFinal.java`) as the full ShimGen keeps it. `Base` still
+//!   crosses as a generated subclass.
 //! - `fixture/api/Sources`, the static routes that answer them.
 use horizon_native_java::{NativeError, NativeJar, StdHost};
 use serde_json::Value;
@@ -27,7 +29,9 @@ enum Outcome {
     /// Stores, passes or returns it: both runtimes run the entrypoint.
     Runs,
     /// Uses it: both refuse, naming `call`. HotSpot's refusal names the use's `site`, when
-    /// given (a native's own site is the bridge's business, not this test's).
+    /// given (a native's own site is the bridge's business, not this test's). HotSpot's
+    /// failure is the stage guard's: the raised refusal's own text, `<site>: <text>`, which
+    /// it reports even when the mod caught the refusal.
     Refused {
         call: &'static str,
         site: Option<&'static str>,
@@ -40,6 +44,11 @@ const THING: &str = "fixture/api/Sources#thing()Lfixture/api/Thing;";
 const TOKEN: &str = "fixture/api/Sources#token()Lfixture/api/Token;";
 const WEIGH: &str = "fixture/api/Sources#weigh(Lfixture/api/Thing;)I";
 const TO_STRING: &str = "java/lang/Object#toString()Ljava/lang/String;";
+const HASH_CODE: &str = "java/lang/Object#hashCode()I";
+const EQUALS: &str = "java/lang/Object#equals(Ljava/lang/Object;)Z";
+const GET_CLASS: &str = "java/lang/Object#getClass()Ljava/lang/Class;";
+const REQUIRE_NON_NULL: &str =
+    "java/util/Objects#requireNonNull(Ljava/lang/Object;)Ljava/lang/Object;";
 
 /// Each scenario: its name, the body of `onInitialize`, what happens, and the calls both
 /// runtimes count. `KEPT` is a static `Object` field the body may store into, and
@@ -80,13 +89,13 @@ fn scenarios() -> Vec<(&'static str, &'static str, Outcome, Vec<&'static str>)> 
         (
             "hash_code",
             "Sources.spec().hashCode();",
-            used(SPEC, "java/lang/Object#hashCode()I"),
+            used(SPEC, HASH_CODE),
             vec![SPEC],
         ),
         (
             "equals",
             "Sources.spec().equals(new Object());",
-            used(SPEC, "java/lang/Object#equals(Ljava/lang/Object;)Z"),
+            used(SPEC, EQUALS),
             vec![SPEC],
         ),
         // A lambda capturing a placeholder, kept, then called.
@@ -149,7 +158,9 @@ fn scenarios() -> Vec<(&'static str, &'static str, Outcome, Vec<&'static str>)> 
             },
             vec![THING],
         ),
-        // A final shim class, allocated as itself.
+        // A final shim class, allocated as itself and marked: kept, called (the bridge
+        // refuses the receiver), and every use the guard sees, its inherited `Object`
+        // methods included.
         (
             "final_kept",
             "KEPT = pass(Sources.token());",
@@ -163,6 +174,60 @@ fn scenarios() -> Vec<(&'static str, &'static str, Outcome, Vec<&'static str>)> 
                 call: TOKEN,
                 site: None,
             },
+            vec![TOKEN],
+        ),
+        (
+            "final_null_check",
+            "if (Sources.token() == null) KEPT = \"null\";",
+            used(TOKEN, "ifnonnull"),
+            vec![TOKEN],
+        ),
+        (
+            "final_identity",
+            "Object token = Sources.token(); if (token == OTHER) KEPT = token;",
+            used(TOKEN, "=="),
+            vec![TOKEN],
+        ),
+        (
+            "final_instance_of",
+            "Object token = Sources.token(); if (token instanceof Token) KEPT = token;",
+            used(TOKEN, "instanceof fixture/api/Token"),
+            vec![TOKEN],
+        ),
+        (
+            "final_checkcast",
+            "Object token = pass(Sources.token()); KEPT = (Token) token;",
+            used(TOKEN, "checkcast fixture/api/Token"),
+            vec![TOKEN],
+        ),
+        (
+            "final_synchronized",
+            "synchronized (Sources.token()) { KEPT = OTHER; }",
+            used(TOKEN, "monitorenter"),
+            vec![TOKEN],
+        ),
+        (
+            "final_to_string",
+            "Sources.token().toString();",
+            used(TOKEN, TO_STRING),
+            vec![TOKEN],
+        ),
+        (
+            "final_hash_code",
+            "Sources.token().hashCode();",
+            used(TOKEN, HASH_CODE),
+            vec![TOKEN],
+        ),
+        (
+            "final_equals",
+            "Sources.token().equals(OTHER);",
+            used(TOKEN, EQUALS),
+            vec![TOKEN],
+        ),
+        (
+            "final_get_class",
+            "KEPT = Sources.token().getClass();",
+            used(TOKEN, GET_CLASS),
             vec![TOKEN],
         ),
         // What the JVM checks without a call, refused by H2's load-time guard.
@@ -189,6 +254,97 @@ fn scenarios() -> Vec<(&'static str, &'static str, Outcome, Vec<&'static str>)> 
             "synchronized (Sources.spec()) { KEPT = OTHER; }",
             used(SPEC, "monitorenter"),
             vec![SPEC],
+        ),
+        // Calls and bootstraps that observe an operand without asking it.
+        (
+            "get_class",
+            "KEPT = Sources.spec().getClass();",
+            used(SPEC, GET_CLASS),
+            vec![SPEC],
+        ),
+        (
+            "identity_hash",
+            "KEPT = System.identityHashCode(Sources.spec());",
+            used(
+                SPEC,
+                "java/lang/System#identityHashCode(Ljava/lang/Object;)I",
+            ),
+            vec![SPEC],
+        ),
+        (
+            "require_non_null",
+            "KEPT = Objects.requireNonNull(Sources.spec());",
+            used(SPEC, REQUIRE_NON_NULL),
+            vec![SPEC],
+        ),
+        (
+            "objects_is_null",
+            "KEPT = Objects.isNull(Sources.spec());",
+            used(SPEC, "java/util/Objects#isNull(Ljava/lang/Object;)Z"),
+            vec![SPEC],
+        ),
+        (
+            "objects_equals",
+            "KEPT = Objects.equals(OTHER, Sources.spec());",
+            used(
+                SPEC,
+                "java/util/Objects#equals(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            ),
+            vec![SPEC],
+        ),
+        // javac checks a bound method reference's receiver with `requireNonNull`.
+        (
+            "method_ref_bound",
+            "Supplier<String> name = Sources.spec()::name; KEPT = name;",
+            used(SPEC, REQUIRE_NON_NULL),
+            vec![SPEC],
+        ),
+        // An unnamed pattern does not cast the selector. javac checks it with
+        // `requireNonNull` before `typeSwitch` (whose bootstrap is guarded too).
+        (
+            "pattern_switch_unnamed",
+            "Object spec = Sources.spec(); KEPT = switch (spec) { case Runnable _ -> 1; case Spec _ -> 2; default -> 3; };",
+            used(SPEC, REQUIRE_NON_NULL),
+            vec![SPEC],
+        ),
+        // Arrays: an `Object[]` keeps it, as a collection does; a typed array checks the
+        // store against its component, which refuses it.
+        (
+            "object_array_store",
+            "Object[] array = new Object[1]; array[0] = Sources.spec(); KEPT = array;",
+            Runs,
+            vec![SPEC],
+        ),
+        (
+            "typed_array_store",
+            "Spec[] array = new Spec[1]; array[0] = Sources.spec(); KEPT = array;",
+            used(SPEC, "aastore fixture/api/Spec"),
+            vec![SPEC],
+        ),
+        (
+            "typed_array_copy",
+            "Object[] from = {Sources.spec()}; Spec[] to = new Spec[1]; System.arraycopy(from, 0, to, 0, 1); KEPT = to;",
+            used(SPEC, "java/lang/System#arraycopy"),
+            vec![SPEC],
+        ),
+        // A refusal the mod catches still stops the stage.
+        (
+            "caught_call",
+            "try { Sources.spec().name(); } catch (Throwable t) { KEPT = t; }",
+            used(SPEC, "fixture/api/Spec#name()Ljava/lang/String;"),
+            vec![SPEC],
+        ),
+        (
+            "caught_guard",
+            "try { if (Sources.spec() == null) KEPT = \"null\"; } catch (Throwable t) { KEPT = t; }",
+            used(SPEC, "ifnonnull"),
+            vec![SPEC],
+        ),
+        (
+            "caught_final",
+            "try { Sources.token().hashCode(); } catch (Throwable t) { KEPT = t; }",
+            used(TOKEN, HASH_CODE),
+            vec![TOKEN],
         ),
     ]
 }
@@ -267,18 +423,22 @@ fn placeholders_match_the_interpreter() {
         let mut expected_counts: Vec<(String, usize)> =
             counted.iter().map(|c| (c.to_string(), 1)).collect();
         expected_counts.sort();
-        let matches = match &outcome {
-            Outcome::Runs => interpreter.0.is_ok() && failed.is_empty(),
-            Outcome::Refused { call, site } => {
-                let text = format!("unknown value from counted host call {call} was used");
-                let hotspot_ok = failed.len() == 1
-                    && failed[0].contains(&match site {
-                        Some(site) => format!("decaf.rt.Refused: {site}: {text}"),
-                        None => format!(": {text}"),
-                    });
+        // The refused call, and what HotSpot's failure names before the interpreter's text.
+        let refused = match &outcome {
+            Outcome::Runs => None,
+            Outcome::Refused {
+                call,
+                site: Some(site),
+            } => Some((*call, format!("{site}: "))),
+            Outcome::Refused { call, site: None } => Some((*call, ": ".to_owned())),
+        };
+        let matches = match refused {
+            None => interpreter.0.is_ok() && failed.is_empty(),
+            Some((call, before)) => {
+                let text = format!("{before}unknown value from counted host call {call} was used");
                 let interpreter_ok = matches!(&interpreter.0, Err(NativeError::UnknownValueUsed { call: c })
-                    if format!("{}#{}{}", c.owner, c.name, c.descriptor) == *call);
-                hotspot_ok && interpreter_ok
+                    if format!("{}#{}{}", c.owner, c.name, c.descriptor) == call);
+                failed.len() == 1 && failed[0].contains(&text) && interpreter_ok
             }
         };
         // A use refusal is not a second count: the call was counted when it returned.
@@ -295,6 +455,47 @@ fn placeholders_match_the_interpreter() {
         }
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+/// A concatenation of a placeholder, either kind. javac converts a non-`String` operand with
+/// `String.valueOf` before the concatenation's `invokedynamic`. The interpreter counts that
+/// call with the unknown argument and refuses its counted answer, naming `String#valueOf`.
+/// HotSpot's guard refuses the argument at the `String.valueOf` call site, naming the call
+/// that produced it. Both refuse at the same point; they name a different call and count
+/// differently (bridge.md, "Known gaps"). Each side is pinned.
+#[test]
+fn concatenation_names_a_different_call() {
+    let work = tempfile::tempdir().unwrap();
+    let work = work.path();
+    build_surface(work);
+    let value_of = "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;";
+    for (name, source, call) in [
+        ("concat", "Sources.spec()", SPEC),
+        ("final_concat", "Sources.token()", TOKEN),
+    ] {
+        let jar = mod_jar(work, name, &format!("KEPT = \"x\" + {source};"));
+        let (result, counted) = interpreter(&jar);
+        assert!(
+            matches!(&result, Err(NativeError::UnknownValueUsed { call }) if call.owner == "java/lang/String" && call.name == "valueOf"),
+            "{name}: {result:?}"
+        );
+        let mut expected = vec![(call.to_owned(), 1), (value_of.to_owned(), 1)];
+        expected.sort();
+        assert_eq!(counted, expected, "{name}");
+        let report = hotspot(work, &jar, &[]);
+        let text = format!("{value_of}: unknown value from counted host call {call} was used");
+        assert!(
+            report["failed"].as_array().unwrap().len() == 1
+                && report["failed"][0].as_str().unwrap().contains(&text),
+            "{name}: {report}"
+        );
+        assert_eq!(
+            report["unknown_host_calls"],
+            serde_json::json!([[call, 1]]),
+            "{report}"
+        );
+        assert_eq!(report["bridge_refusals"], serde_json::json!([]), "{report}");
+    }
 }
 
 /// A counted call whose declared type has no Java placeholder (`String`, a box, an array,
@@ -392,6 +593,10 @@ fn build_surface(work: &Path) {
         .arg("decaf.rt.ShimGen")
         .arg(root.join("tests/placeholders/facts.txt"))
         .arg(work.join("shims")));
+    // `Token` is final, as the full ShimGen keeps it (see the module docs).
+    run(Command::new("java")
+        .arg(root.join("tests/placeholders/SetFinal.java"))
+        .arg(work.join("shims/fixture/api/Token.class")));
     run(Command::new("javac")
         .args(["--release", "25", "-d"])
         .arg(work.join("api"))

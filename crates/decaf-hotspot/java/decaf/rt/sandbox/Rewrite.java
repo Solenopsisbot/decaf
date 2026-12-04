@@ -11,6 +11,7 @@ import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.TypeKind;
+import java.lang.classfile.instruction.ArrayStoreInstruction;
 import java.lang.classfile.instruction.BranchInstruction;
 import java.lang.classfile.instruction.ConstantInstruction.LoadConstantInstruction;
 import java.lang.classfile.instruction.FieldInstruction;
@@ -235,6 +236,31 @@ public final class Rewrite {
     private static final ClassDesc PLACEHOLDERS = ClassDesc.of("decaf.rt.Placeholders");
     private static final MethodTypeDesc CHECKED = MethodTypeDesc.of(CD_Object, CD_Object, CD_String);
     private static final MethodTypeDesc SAME = MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object);
+    private static final MethodTypeDesc CHECK = MethodTypeDesc.of(CD_void, CD_Object, CD_String);
+    private static final MethodTypeDesc STORE = MethodTypeDesc.of(CD_void, CD_Object.arrayType(), CD_int, CD_Object);
+    private static final MethodTypeDesc ARRAYCOPY = MethodTypeDesc.of(CD_void, CD_Object, CD_int, CD_Object, CD_int, CD_int);
+    /**
+     * The calls whose reference operands the guard checks first, by owner#name+descriptor, to
+     * how many of the top stack operands are checked (1: the top; 2: the one under it, then
+     * the top; -2: only the one under the top). For {@code append} the top is the argument.
+     * Object's methods are matched by name and descriptor on any owner ({@link #objectCall}).
+     */
+    private static final java.util.Map<String, Integer> CHECKED_CALLS = java.util.Map.ofEntries(
+            java.util.Map.entry("java/lang/System#identityHashCode(Ljava/lang/Object;)I", 1),
+            java.util.Map.entry("java/util/Objects#requireNonNull(Ljava/lang/Object;)Ljava/lang/Object;", 1),
+            java.util.Map.entry("java/util/Objects#requireNonNull(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;", -2),
+            java.util.Map.entry("java/util/Objects#requireNonNull(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;", -2),
+            java.util.Map.entry("java/util/Objects#isNull(Ljava/lang/Object;)Z", 1),
+            java.util.Map.entry("java/util/Objects#nonNull(Ljava/lang/Object;)Z", 1),
+            java.util.Map.entry("java/util/Objects#hashCode(Ljava/lang/Object;)I", 1),
+            java.util.Map.entry("java/util/Objects#toString(Ljava/lang/Object;)Ljava/lang/String;", 1),
+            java.util.Map.entry("java/util/Objects#toString(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;", -2),
+            java.util.Map.entry("java/util/Objects#equals(Ljava/lang/Object;Ljava/lang/Object;)Z", 2),
+            // javac turns a concatenation's non-String operand into a String with
+            // String.valueOf before the indy (JDK 19+), so the bootstrap only sees Strings.
+            java.util.Map.entry("java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;", 1),
+            java.util.Map.entry("java/lang/StringBuilder#append(Ljava/lang/Object;)Ljava/lang/StringBuilder;", 1),
+            java.util.Map.entry("java/lang/StringBuffer#append(Ljava/lang/Object;)Ljava/lang/StringBuffer;", 1));
     /**
      * {@code -Ddecaf.placeholders.unguarded=true} leaves the guard out, only to measure what
      * it costs. Read once, before any mod class loads (and H6 refuses a mod's
@@ -243,10 +269,14 @@ public final class Rewrite {
     static final boolean GUARDED = !Boolean.getBoolean("decaf.placeholders.unguarded");
 
     /**
-     * The instructions that observe a reference without calling it, so a placeholder (a
-     * counted call's answer, #705) cannot refuse them itself: {@code instanceof},
-     * {@code checkcast}, {@code monitorenter}, the null checks and reference {@code ==}.
-     * The interpreter refuses each of them on an unknown value.
+     * The instructions that observe a reference without calling a method it can override, so
+     * a placeholder (a counted call's answer, #705) cannot refuse them itself:
+     * {@code instanceof}, {@code checkcast}, {@code monitorenter}, the null checks, reference
+     * {@code ==} and {@code aastore}; {@code Object}'s methods (a final shim placeholder
+     * inherits them, and none can override {@code getClass}); the JDK calls in
+     * {@link #CHECKED_CALLS} and {@code System.arraycopy}; and the concatenation and type
+     * switch bootstraps. The interpreter refuses each of them on an unknown value
+     * (docs/hotspot/bridge.md, "The load-time guard").
      */
     private static boolean placeholderUse(CodeElement element) {
         return GUARDED && switch (element) {
@@ -256,8 +286,52 @@ public final class Rewrite {
                 case IFNULL, IFNONNULL, IF_ACMPEQ, IF_ACMPNE -> true;
                 default -> false;
             };
+            // Review round: the typed store, the calls that observe an operand without asking
+            // it, and the bootstraps that do (concatenation, a pattern switch's selector).
+            case ArrayStoreInstruction a -> a.opcode() == Opcode.AASTORE;
+            case InvokeInstruction i -> checkedOperands(i) != 0 || arraycopy(i);
+            case InvokeDynamicInstruction i -> guardedBootstrap(i) != null;
             default -> false;
         };
+    }
+
+    /** {@code getClass}, {@code toString}, {@code hashCode} and {@code equals} through any owner. */
+    private static boolean objectCall(InvokeInstruction i) {
+        if (i.opcode() != Opcode.INVOKEVIRTUAL && i.opcode() != Opcode.INVOKEINTERFACE) return false;
+        String key = i.name().stringValue() + i.type().stringValue();
+        return key.equals("getClass()Ljava/lang/Class;") || key.equals("toString()Ljava/lang/String;")
+                || key.equals("hashCode()I") || key.equals("equals(Ljava/lang/Object;)Z");
+    }
+
+    /**
+     * How many of a call's top operands the guard checks: 1 (the top), 2 (the one under it,
+     * then the top), -2 (only the one under the top), or 0.
+     */
+    private static int checkedOperands(InvokeInstruction i) {
+        if (objectCall(i)) return i.name().equalsString("equals") ? 2 : 1;
+        if (i.opcode() == Opcode.INVOKESPECIAL) return 0;
+        return CHECKED_CALLS.getOrDefault(i.owner().asInternalName() + "#" + i.name().stringValue()
+                + i.type().stringValue(), 0);
+    }
+
+    private static boolean arraycopy(InvokeInstruction i) {
+        return i.opcode() == Opcode.INVOKESTATIC && i.owner().asInternalName().equals("java/lang/System")
+                && i.name().equalsString("arraycopy")
+                && i.type().equalsString("(Ljava/lang/Object;ILjava/lang/Object;II)V");
+    }
+
+    /**
+     * {@code Placeholders}' bootstrap standing for an allowed concatenation or type switch
+     * bootstrap, or null. A denied bootstrap is left to {@link #deniedBootstrap}'s refusal.
+     */
+    private static String guardedBootstrap(InvokeDynamicInstruction i) {
+        DirectMethodHandleDesc b = i.bootstrapMethod();
+        String owner = b.owner().descriptorString(), name = b.methodName();
+        boolean concat = owner.equals("Ljava/lang/invoke/StringConcatFactory;")
+                && (name.equals("makeConcat") || name.equals("makeConcatWithConstants"));
+        boolean typeSwitch = owner.equals("Ljava/lang/runtime/SwitchBootstraps;") && name.equals("typeSwitch");
+        if (!(concat || typeSwitch) || deniedBootstrap(i)) return null;
+        return name;
     }
 
     /**
@@ -271,6 +345,36 @@ public final class Rewrite {
                 && (b.opcode() == Opcode.IF_ACMPEQ || b.opcode() == Opcode.IF_ACMPNE)) {
             code.invokestatic(PLACEHOLDERS, "same", SAME);
             code.branch(b.opcode() == Opcode.IF_ACMPEQ ? Opcode.IFNE : Opcode.IFEQ, b.target());
+            return true;
+        }
+        if (element instanceof ArrayStoreInstruction) {
+            code.invokestatic(PLACEHOLDERS, "store", STORE);
+            return true;
+        }
+        if (element instanceof InvokeInstruction i) {
+            if (arraycopy(i)) {
+                code.invokestatic(PLACEHOLDERS, "arraycopy", ARRAYCOPY);
+                return true;
+            }
+            // Check copies of the operands, then let the call (or H6's site for it) run.
+            String site = objectCall(i) ? "java/lang/Object#" + i.name().stringValue() + i.type().stringValue()
+                    : i.owner().asInternalName() + "#" + i.name().stringValue() + i.type().stringValue();
+            int operands = checkedOperands(i);
+            if (operands != 1) {
+                // The one under the top first, as the interpreter names a receiver first.
+                code.swap().dup().ldc(site).invokestatic(PLACEHOLDERS, "check", CHECK).swap();
+            }
+            if (operands == 1 || operands == 2) {
+                code.dup().ldc(site).invokestatic(PLACEHOLDERS, "check", CHECK);
+            }
+            return false;
+        }
+        if (element instanceof InvokeDynamicInstruction i) {
+            DirectMethodHandleDesc original = i.bootstrapMethod();
+            DirectMethodHandleDesc bootstrap = MethodHandleDesc.ofMethod(DirectMethodHandleDesc.Kind.STATIC,
+                    PLACEHOLDERS, guardedBootstrap(i), original.invocationType());
+            code.invokedynamic(DynamicCallSiteDesc.of(bootstrap, i.name().stringValue(), i.typeSymbol(),
+                    i.bootstrapArgs().toArray(ConstantDesc[]::new)));
             return true;
         }
         code.ldc(switch (element) {

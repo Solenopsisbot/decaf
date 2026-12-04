@@ -95,7 +95,13 @@ pub struct State {
     carriers: HashMap<String, Carrier>,
     /// Classes and method IDs of the hot upcalls, found once per session.
     upcalls: Vec<Option<Cached>>,
+    /// The refusals the verdict counts: one per refusal the host did not already count.
     pub refusals: Vec<String>,
+    /// Every refusal raised to Java, in order, including the ones the host already counted
+    /// (a placeholder's use, a counted opaque result). `Boundary.refusalCount`/`refusalAt`
+    /// read this, so a stage guard sees a refusal the mod caught, while the verdict counts
+    /// it once (`refusals` or the host's count). H2 (docs/hotspot/bridge.md, "Placeholders").
+    pub raised: Vec<String>,
     constructor_counts: BTreeMap<String, usize>,
     /// The Java `String` each stored-field route last answered, by receiver handle (0 for a
     /// static field) and route: `(route, text, string)`. A read that answers the same text
@@ -298,15 +304,27 @@ pub fn collection_point() -> Result<(), String> {
 /// created, so a refusal thrown by rewritten mod code is counted like one from a
 /// native. Without a session there is nothing to count into.
 pub fn log_refusal(text: String) {
-    // The host already counted the call this exception reports.
-    if ALREADY_COUNTED.replace(false) {
-        return;
-    }
+    // The host already counted the call this exception reports: a stage still
+    // sees it (`raised`), the verdict does not count it again.
+    let counted = ALREADY_COUNTED.replace(false);
     // No thread check: a refusal raised on a thread the bridge did not admit
     // (a JDK thread running mod code) is counted like any other. A closed
     // session has nothing to count into.
     let _ = with_active_state(|state| {
-        state.refusals.push(text);
+        state.raised.push(text.clone());
+        if !counted {
+            state.refusals.push(text);
+        }
+        Ok(())
+    });
+}
+
+/// Record a refusal Java raised for a use the host already counted (a placeholder's
+/// use, `decaf.rt.Refused.alreadyCounted`): stage guards see it, the verdict does not
+/// count it twice. H2.
+pub fn log_raised(text: String) {
+    let _ = with_active_state(|state| {
+        state.raised.push(text);
         Ok(())
     });
 }
@@ -444,6 +462,7 @@ impl State {
             carriers: HashMap::new(),
             upcalls: Vec::new(),
             refusals: Vec::new(),
+            raised: Vec::new(),
             constructor_counts: BTreeMap::new(),
             stored_strings: HashMap::new(),
         })

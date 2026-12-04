@@ -223,6 +223,10 @@ public class ModClassLoader extends URLClassLoader {
 
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
+        // H2 review: the runtime's packages are its own. A mod class there could pose as a
+        // placeholder (decaf.rt.placeholder, implementing decaf.rt.Placeholder) or reach
+        // package-private runtime members.
+        if (name.startsWith("decaf.rt.")) throw new ClassNotFoundException(name + ": runtime package");
         // H9: findClass's own time is READ; the weave, the rewrite and the define are timed apart.
         Scale.begin();
         try {
