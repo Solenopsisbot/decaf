@@ -295,6 +295,134 @@ H5a's other refusals and counts still apply in both cases:
 - failed required targets and their descendants;
 - bootstrap static state shared with the interpreter.
 
+### The sandbox around Mixin (adversarial round)
+
+An adversarial pass over H7 found three silent holes. Each is closed and tested.
+
+**Mixin never touches host files** (`mixin_never_touches_host_files`). Mixin's `ExtensionClassExporter` deleted
+`.mixin.out/class` under the JVM's working directory in its constructor, which every transformer runs. It also
+wrote woven classes there for a mixin marked `@Debug(export = true)`, or for every class once a mod set the
+`DEBUG_EXPORT` option. Both happened with no count. `ExtensionCheckInterfaces` writes an audit report under
+`.mixin.out/audit` when `CHECK_IMPLEMENTS` is on. These two extensions are Mixin's only file writers at run time;
+the decompiler is reached only through the exporter, and `Bytecode.dumpClass` prints to stderr.
+
+`MixinFiles` redefines both classes in Mixin's own package and loader before `MixinBootstrap.init`. It defines them
+through a private lookup on `ExtensionLVTCleaner`, so they keep Mixin's protection domain. The redefined classes:
+- delete nothing in the constructor and start no decompiler;
+- make `dumpClass` (the one method that writes a class, also used by Mixin's failure path) count under its own key
+  and answer `null`;
+- make each report writer count the same way.
+
+Every decision Mixin makes is unchanged. A forced export counts
+`ExtensionClassExporter#dumpClass(Ljava/lang/String;Lorg/objectweb/asm/tree/ClassNode;)Ljava/io/File;` and writes
+nothing. If the exporter was already loaded unpatched, the launch fails rather than running Mixin.
+
+**The mod-facing Mixin API** (`mixin_api_for_mods_is_gated`). Mixin, MixinExtras and ASM sit on the parent class
+path and are never rewritten, so a mod reached all of them unchecked: one `setOption(DEBUG_EXPORT, true)` turned
+exporting on. `LibraryPolicy` (H6's `Policy` consults it) passes what the 60-jar corpus uses:
+- the injector callbacks (`CallbackInfo`, `CallbackInfoReturnable`, `Args` and its generated `synthetic.args`
+  classes);
+- MixinExtras' `injector`, `sugar` and `expression` packages (`Operation`, the `Local*Ref`s), and
+  `MixinExtrasBootstrap.init`, which is idempotent once Decaf's boot has run it;
+- the `injection`, `extensibility` and annotation packages, and `Mixins` (H7 reads late configs);
+- `MixinEnvironment`'s `get*`/`is*` reads, `org.spongepowered.asm.util.Annotations` and `Bytecode` (not its
+  `dump*`/`print*` methods);
+- in-memory ASM.
+
+The one service use in the corpus is conditional-mixin's plugin (bundled in moreculling), which calls
+`MixinService.getService().getBytecodeProvider().getClassNode(name)`. That chain passes and reads through Decaf's
+service, which refuses Decaf's names (below).
+
+Everything else counts:
+- `setOption` and every other `MixinEnvironment` write, and `getActiveTransformer`;
+- the rest of `IMixinService` (class provider, resources, transformer provider, audit trail, …);
+- the `transformer` package (transformer, extensions, exporter, `ClassInfo`) and `launch` (bootstrap);
+- `util.Files`, shaded Guava and the annotation processor;
+- every ASM `main`.
+
+A counted member that answers an object (`getClassProvider`, `getResourceAsStream`, `getActiveTransformer`) is
+refused at its return, as every counted host call is since #705: Decaf has no object to hand back.
+
+`new ClassReader(String)` reads the system class path and is refused. The boundary treats these owners like the
+JDK's (`Policy.trusted`): a virtual site never runs a library method directly, and the link-time selection for
+woven classes (`woven()`) never bypasses a counted library call. `MixinEnvironment` is final, so before this round a
+`setOption` site would have taken that bypass.
+
+**Narrowed from the brief, deliberately.** The brief asked to count `MixinService.getService` outright. Its answer is
+an object, so the call would be refused (#705), and conditional-mixin's plugin, and with it moreculling's selection,
+would stop. Counting what lies behind the service closes the same
+surface. ASM `ClassWriter.getCommonSuperClass` and `CheckClassAdapter`'s verifier still load classes, without
+initializing them, through the app loader, exactly as on Fabric.
+
+**The parent class path** (`mixin_api_for_mods_is_gated`, `config_plugin_outside_the_mods_is_refused`). Decaf's
+runtime shares the parent class path with Mixin. Before this round `getResourceAsStream("decaf/rt/Bridge.class")`
+returned the bytes and `findAgentClass("decaf.rt.sandbox.Boundary", true)` initialized the class. Decaf's `Service`
+now:
+- refuses `decaf/` names in `getResourceAsStream`, in class-byte reads (`getClassNode`) and in `findAgentClass`;
+- answers a non-class resource from a config document, else from the mods' own jars (a refmap), else from Decaf's
+  host (`Boundary.hostResource`). That is exactly what a mod's own `getResourceAsStream` gets from H6's model, so
+  game assets and data match. It never answers from the parent class path. Class files are read as `classBytes`
+  reads them, the bytes the JVM would load.
+- loads in `findClass` only a class the mod loader defines itself, or one of the weaver's own (`org.spongepowered.`,
+  `com.llamalad7.mixinextras.`; Fabric's builtin MixinExtras config names its plugin there). Every name Mixin loads there comes from a mod:
+  a config's plugin, injection points and dynamic selectors, an `@At` class name, an error handler or a token
+  provider. Mixin's trusted code then constructs the class, so on Knot a config naming
+  `java.util.logging.FileHandler` as its plugin opens a log file in the host's home directory. Any other name is
+  refused. A plugin failure is swallowed by Mixin but still stops selection, as above.
+
+**Dispatch through a mod interface** (H6; `duck_interface_*`). `Rewrite` treated a call as PASS whenever its mod
+owner declared the method, even an abstract one. With `class W extends Thread implements Startable`,
+`((Startable) w).start()` selects `Thread.start` and ran it for real, Mixin or not. The same held for `File.exists`
+and `createNewFile` on the host's file system, and for a ForkJoin `parallelStream`, through method references too.
+
+Now a virtual or interface call (or method reference) whose resolved declaration is a mod's abstract method or
+interface default, or a JDK interface's abstract method reached through a mod owner, links as a SELECT site, if
+`GatedMembers` holds its name and descriptor. A private or static interface method runs as resolved and never
+selects.
+
+Per receiver class, the boundary finds the method Java selects (`Boundary.selected`):
+- if the JDK declares it, the call gets that member's own action (`Thread.start` counts, `File.exists` is
+  modelled), through the same site machinery as a direct call;
+- a mod method, a PASS JDK method or a proxy's handler runs directly.
+
+Up to four receiver classes get exact-class guards. Past them, one shared, inlinable direct target covers every
+receiver class that runs the call directly.
+
+`GatedMembers` is generated by `fixtures/GatedGen.java` on JDK 25. It walks every class in `jrt:/` without loading
+any and covers each JDK type a mod can extend or implement: a public interface, or a public non-final, non-sealed
+class with a public or protected constructor, in a package exported to everyone. From each such type and all its
+supertypes it takes the concrete, non-private instance methods whose declaring class `Policy.direct` does not PASS.
+
+The set is stored as a sorted table of name/descriptor hashes packed into string constants (57 KB of class file;
+a string switch over the pairs compiled to 867 KB). A collision only makes an ordinary call a SELECT site that
+runs directly. `gated_members_cover_the_running_jdk` fails when a policy change gates a pair the set lacks;
+`GatedGen --list` prints the pairs and `--why <name+desc>` the classes behind one.
+
+Cost, from the h7b corpus harness (40 Fabric jars, H6 sites with kept targets): gated sites go from 5,321 to 6,935
+on the client and from 5,350 to 6,997 on the server. Most of the new sites are erased generic `get(Object)`,
+`getWidth()`/`getHeight()`, `getCount()`, `put(String, Object)` and `toString()` calls through mod interfaces.
+Their names are gated because AWT/Swing, `javax.script`, JMX, attach and `RenderingHints` classes are extendable and
+counted by default.
+
+Dispatch, on agentbox (JDK 25.0.5, best of 5 rounds of 20M calls, 4 runs each), through a mod interface `get()`
+that is gated against `grab()` that is not, on the same receivers:
+
+| Site | Before | After |
+|---|---|---|
+| monomorphic `grab()` (ungated) | 0.93–0.98 ns | 0.90–1.06 ns |
+| monomorphic `get()` (SELECT) | 0.93–1.01 ns | 0.86–1.01 ns |
+| 8 receiver classes, `grab()` (ungated) | 16.1–16.5 ns | 15.8–16.4 ns |
+| 8 receiver classes, `get()` (SELECT) | 15.9–16.2 ns | 4.6–5.1 ns |
+
+A monomorphic SELECT site costs nothing measurable. A megamorphic one is faster than the plain itable call it
+replaced, because the exact-class guards and the shared direct target inline where an itable stub does not.
+
+Not covered: a call whose *owner* is a JDK interface (`Runnable r = w; r.run()`, `Future f = task; f.get()`) still
+links as H6 always did, by the JDK interface's own policy. Gating those would make most collection and functional
+calls SELECT sites. A mod class extending an extendable library class (`MixinServiceAbstract`) inherits its
+concrete methods unchecked when called through a mod interface, because `GatedMembers` covers only the JDK; the
+library classes with dangerous members have private constructors.
+
 ## Target classes
 
 Corpus census of the 60 corpus jars (40 Fabric and 20 NeoForge, nested jars included). The tool is

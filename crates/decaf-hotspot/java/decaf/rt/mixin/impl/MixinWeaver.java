@@ -123,6 +123,8 @@ public final class MixinWeaver implements Weaving {
         System.setProperty("mixin.service", Service.class.getName());
         System.setProperty("mixin.bootstrapService", ServiceBootstrap.class.getName());
         installPropertyService();
+        // H7 adversarial round: before anything can load Mixin's exporter (docs/hotspot/mixin.md).
+        MixinFiles.install(MixinBootstrap.class.getClassLoader());
         MixinBootstrap.init();
 
         Map<String, Configs.Selected> byName = new HashMap<>();

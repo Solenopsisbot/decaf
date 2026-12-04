@@ -187,8 +187,24 @@ impl Runtime {
     }
 
     /// One `decaf-hotspot run` report. `with_mixin: false` drops the Mixin jars from the
-    /// parent class path, which is the H5a launch. `opts` go to the JVM.
+    /// parent class path, which is the H5a launch. `opts` go to the JVM. The launch runs in
+    /// `<work>/cwd`, never the checkout: before the adversarial round, Mixin's exporter
+    /// deleted `.mixin.out/class` under whatever directory the JVM started in.
     fn launch(&self, jars: &[&Path], stage: &str, with_mixin: bool, opts: &str) -> Value {
+        let cwd = self.work.join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        self.launch_in(&cwd, jars, stage, with_mixin, opts)
+    }
+
+    /// [`Runtime::launch`] with the JVM's working directory set to `cwd`.
+    fn launch_in(
+        &self,
+        cwd: &Path,
+        jars: &[&Path],
+        stage: &str,
+        with_mixin: bool,
+        opts: &str,
+    ) -> Value {
         let mut parent = vec![self.classes.as_path()];
         if with_mixin {
             parent.extend(self.libs.iter().map(PathBuf::as_path));
@@ -201,6 +217,7 @@ impl Runtime {
             );
         }
         let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+            .current_dir(cwd)
             .env("TMPDIR", &self.tmp)
             .env("DECAF_JVM_OPTS", opts)
             .args(["run", "--kind", stage, "--cp"])
@@ -2594,4 +2611,555 @@ fn late_config_from_an_entrypoint_is_read_before_the_next_rewrite() {
         assert_stream_not_real(&report);
         assert!(counted(&report, "demo/Bag"), "{report}");
     }
+}
+
+// ---- H7 adversarial round (docs/hotspot/mixin.md) ----
+
+/// Every file under `dir`, relative to it, sorted.
+fn files_under(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.push(path.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// A working directory holding a previous Fabric run's `.mixin.out`, which Mixin's exporter
+/// deleted at every boot before this round.
+fn cwd_with_mixin_out(work: &Work, name: &str) -> PathBuf {
+    let cwd = work.0.join(name);
+    for sub in ["class", "audit"] {
+        let dir = cwd.join(".mixin.out").join(sub);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("keep.txt"), b"keep").unwrap();
+    }
+    cwd
+}
+
+const FILES_SOURCES: &[(&str, &str)] = &[
+    (
+        "demo/DebugT.java",
+        "package demo; public class DebugT { public static int v() { return 1; } }",
+    ),
+    (
+        "demo/mixin/DebugMixin.java",
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Debug(export = true)
+@Mixin(demo.DebugT.class)
+public class DebugMixin {
+    @Inject(method = "v", at = @At("HEAD"), cancellable = true)
+    private static void v(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(2); }
+}"#,
+    ),
+    (
+        "demo/ExportT.java",
+        "package demo; public class ExportT { public static int v() { return 1; } }",
+    ),
+    (
+        "demo/mixin/ExportMixin.java",
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(demo.ExportT.class)
+public class ExportMixin {
+    @Inject(method = "v", at = @At("HEAD"), cancellable = true)
+    private static void v(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(3); }
+}"#,
+    ),
+    (
+        "demo/ArgsT.java",
+        r#"package demo; public class ArgsT {
+    public String join(String a, String b) { return cat(a, b); }
+    static String cat(String a, String b) { return a + b; }
+}"#,
+    ),
+    (
+        "demo/mixin/ArgsMixin.java",
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
+@Mixin(demo.ArgsT.class)
+public class ArgsMixin {
+    @ModifyArgs(method = "join", at = @At(value = "INVOKE",
+            target = "Ldemo/ArgsT;cat(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"))
+    private void args(Args args) { args.set(0, "X"); }
+}"#,
+    ),
+    (
+        "demo/ModApi.java",
+        r#"package demo;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.service.MixinService;
+public class ModApi {
+    static void out(String s) { throw new AssertionError("OBSERVED " + s); }
+    public static void debug() { out("v=" + DebugT.v()); }
+    public static void option() {
+        MixinEnvironment.getCurrentEnvironment().setOption(MixinEnvironment.Option.DEBUG_EXPORT, true);
+        out("v=" + ExportT.v());
+    }
+    public static void reads() throws Exception {
+        var env = MixinEnvironment.getCurrentEnvironment();
+        var cw = new org.objectweb.asm.ClassWriter(0);
+        cw.visit(61, 1, "x/Y", null, "java/lang/Object", null);
+        cw.visitEnd();
+        out("export=" + env.getOption(MixinEnvironment.Option.DEBUG_EXPORT) + ",join="
+                + new ArgsT().join("a", "b") + ",asm=" + (cw.toByteArray().length > 0) + ",node="
+                + MixinService.getService().getBytecodeProvider().getClassNode("demo.ModApi").name);
+    }
+    public static void provider() { out("provider=" + MixinService.getService().getClassProvider()); }
+    public static void resource() {
+        out("resource=" + MixinService.getService().getResourceAsStream("decaf/rt/Bridge.class"));
+    }
+    public static void transformer() {
+        out("transformer=" + MixinEnvironment.getCurrentEnvironment().getActiveTransformer());
+    }
+    public static void node() throws Exception {
+        out("node=" + MixinService.getService().getBytecodeProvider().getClassNode("decaf.rt.Bridge").name);
+    }
+    public static void reader() throws Exception {
+        out("reader=" + new org.objectweb.asm.ClassReader("decaf.rt.Bridge").getClassName());
+    }
+}"#,
+    ),
+];
+
+fn files_jar(rt: &Runtime, file: &str, config: &str) -> PathBuf {
+    let stages: serde_json::Map<String, Value> =
+        [
+            "debug",
+            "option",
+            "reads",
+            "provider",
+            "resource",
+            "transformer",
+            "node",
+            "reader",
+        ]
+            .iter()
+            .map(|s| (s.to_string(), json!([format!("demo.ModApi::{s}")])))
+            .collect();
+    rt.jar(
+        file,
+        json!({"id":"files","version":"1","mixins":["files.mixins.json"],"entrypoints":stages}),
+        &[
+            "demo/DebugT",
+            "demo/mixin/DebugMixin",
+            "demo/ExportT",
+            "demo/mixin/ExportMixin",
+            "demo/ArgsT",
+            "demo/mixin/ArgsMixin",
+            "demo/ModApi",
+        ],
+        vec![("files.mixins.json", config.as_bytes().to_vec())],
+    )
+}
+
+/// Mixin never deletes or writes host files. Its exporter deleted `.mixin.out/class` at
+/// every boot and wrote each class a `@Debug(export = true)` mixin wove, or every class once
+/// a mod set `DEBUG_EXPORT`. Decaf redefines the exporter before Mixin boots: nothing is
+/// deleted, a forced export counts `dumpClass` and writes nothing, and a mod's `setOption`
+/// counts and never runs.
+#[test]
+fn mixin_never_touches_host_files() {
+    let work = work("files");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(FILES_SOURCES);
+    let jar = files_jar(
+        &rt,
+        "files.jar",
+        r#"{"required":true,"package":"demo.mixin","mixins":["DebugMixin","ExportMixin","ArgsMixin"]}"#,
+    );
+    let untouched = vec!["audit/keep.txt".to_owned(), "class/keep.txt".to_owned()];
+
+    let cwd = cwd_with_mixin_out(&work, "cwd-debug");
+    let report = rt.launch_in(&cwd, &[&jar], "debug", true, "-Ddecaf.rewrite.cache=off");
+    assert_eq!(observed(&report), "v=2", "{report}");
+    assert_eq!(files_under(&cwd.join(".mixin.out")), untouched, "{report}");
+    let calls = report["unknown_host_calls"].to_string();
+    assert!(
+        calls.contains("ExtensionClassExporter#dumpClass"),
+        "{report}"
+    );
+
+    let cwd = cwd_with_mixin_out(&work, "cwd-option");
+    let report = rt.launch_in(&cwd, &[&jar], "option", true, "-Ddecaf.rewrite.cache=off");
+    assert_eq!(observed(&report), "v=3", "{report}");
+    assert_eq!(files_under(&cwd.join(".mixin.out")), untouched, "{report}");
+    let calls = report["unknown_host_calls"].to_string();
+    assert!(
+        calls.contains("org/spongepowered/asm/mixin/MixinEnvironment#setOption"),
+        "{report}"
+    );
+    assert!(!calls.contains("dumpClass"), "{report}");
+}
+
+/// The mod-facing Mixin and ASM API passes (option reads, `@ModifyArgs`' synthetic `Args`,
+/// in-memory ASM, a plugin-style `getClassNode` of a mod class); the service's providers,
+/// resources and the transformer count; Decaf's own classes are refused through the service
+/// and through `new ClassReader(String)`, which reads the system class path.
+#[test]
+fn mixin_api_for_mods_is_gated() {
+    let work = work("api");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(FILES_SOURCES);
+    let jar = files_jar(
+        &rt,
+        "api.jar",
+        r#"{"required":true,"package":"demo.mixin","mixins":["ArgsMixin"]}"#,
+    );
+    let report = rt.launch(&[&jar], "reads", true, "");
+    assert_eq!(
+        observed(&report),
+        "export=false,join=Xb,asm=true,node=demo/ModApi",
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+
+    // A counted member that answers a reference is refused at its return (#705), as every
+    // counted host call is: Decaf has no object to hand back.
+    for (stage, member) in [
+        ("provider", "IMixinService#getClassProvider"),
+        ("resource", "IMixinService#getResourceAsStream"),
+        ("transformer", "MixinEnvironment#getActiveTransformer"),
+    ] {
+        let report = rt.launch(&[&jar], stage, true, "");
+        assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert!(
+            report["unknown_host_calls"].to_string().contains(member),
+            "{stage}: {report}"
+        );
+        assert!(
+            report["bridge_refusals"].to_string().contains(member),
+            "{stage}: {report}"
+        );
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
+
+    for (stage, refusal) in [
+        ("node", "Mixin service class bytes decaf.rt.Bridge"),
+        (
+            "reader",
+            "org/objectweb/asm/ClassReader#<init>(Ljava/lang/String;)V",
+        ),
+    ] {
+        let report = rt.launch(&[&jar], stage, true, "");
+        assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert!(report.to_string().contains(refusal), "{stage}: {report}");
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
+}
+
+/// A config names its plugin, and Mixin's trusted code constructs it. Only a class the mod
+/// loader defines is loaded: a JDK class (a `FileHandler` opens a log file in the host's home
+/// directory) or one of Decaf's is refused, and the launch stops while selecting.
+#[test]
+fn config_plugin_outside_the_mods_is_refused() {
+    let work = work("plugin-outside");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(FILES_SOURCES);
+    for (file, plugin) in [
+        ("jdk.jar", "java.util.logging.FileHandler"),
+        ("decaf.jar", "decaf.rt.sandbox.Boundary"),
+    ] {
+        let config = format!(
+            r#"{{"required":true,"package":"demo.mixin","plugin":"{plugin}","mixins":["ArgsMixin"]}}"#
+        );
+        let jar = files_jar(&rt, file, &config);
+        let report = rt.launch(&[&jar], "reads", true, "");
+        assert_eq!(report["verdict"], "refused", "{plugin}: {report}");
+        assert!(
+            report
+                .to_string()
+                .contains(&format!("Mixin service findClass {plugin}")),
+            "{plugin}: {report}"
+        );
+        assert_eq!(observed(&report), "", "{plugin}: {report}");
+    }
+}
+
+const DUCK_SOURCES: &[(&str, &str)] = &[
+    (
+        "demo/Startable.java",
+        "package demo; public interface Startable { void start(); }",
+    ),
+    (
+        "demo/Spin.java",
+        r#"package demo; public class Spin extends Thread {
+    public static volatile boolean STOP;
+    public Spin() { setDaemon(true); }
+    @Override public void run() { while (!STOP) Thread.onSpinWait(); }
+}"#,
+    ),
+    (
+        "demo/DuckWorker.java",
+        "package demo; public class DuckWorker extends Spin implements Startable {}",
+    ),
+    (
+        "demo/WovenWorker.java",
+        "package demo; public class WovenWorker extends Spin {}",
+    ),
+    (
+        "demo/mixin/WovenWorkerMixin.java",
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+@Mixin(demo.WovenWorker.class)
+public abstract class WovenWorkerMixin implements demo.Startable {}"#,
+    ),
+    (
+        "demo/OwnStart.java",
+        r#"package demo; public class OwnStart extends Spin implements Startable {
+    public static boolean OWN;
+    @Override public void start() { OWN = true; }
+}"#,
+    ),
+    (
+        "demo/Starter.java",
+        r#"package demo; public interface Starter {
+    private void start() { Ducks.PRIVATE = true; }
+    default void go() { start(); }
+}"#,
+    ),
+    (
+        "demo/PrivateStart.java",
+        "package demo; public class PrivateStart extends Spin implements Starter {}",
+    ),
+    (
+        "demo/FileOps.java",
+        r#"package demo; public interface FileOps {
+    boolean createNewFile() throws java.io.IOException;
+    boolean exists();
+}"#,
+    ),
+    (
+        "demo/DuckFile.java",
+        "package demo; public class DuckFile extends java.io.File implements FileOps { public DuckFile(String p) { super(p); } }",
+    ),
+    (
+        "demo/WovenFile.java",
+        "package demo; public class WovenFile extends java.io.File { public WovenFile(String p) { super(p); } }",
+    ),
+    (
+        "demo/mixin/WovenFileMixin.java",
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+@Mixin(demo.WovenFile.class)
+public abstract class WovenFileMixin implements demo.FileOps {}"#,
+    ),
+    (
+        "demo/ParSrc.java",
+        "package demo; public interface ParSrc { java.util.stream.Stream<String> parallelStream(); }",
+    ),
+    (
+        "demo/WovenBag.java",
+        r#"package demo; public class WovenBag extends java.util.ArrayList<String> {
+    public WovenBag() { for (int i = 0; i < 20000; i++) add("x" + i); }
+}"#,
+    ),
+    (
+        "demo/mixin/WovenBagMixin.java",
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+@Mixin(demo.WovenBag.class)
+public abstract class WovenBagMixin implements demo.ParSrc {}"#,
+    ),
+    (
+        "demo/Ducks.java",
+        r#"package demo;
+import java.util.stream.Stream;
+public class Ducks {
+    public static boolean PRIVATE;
+    static void out(String s) { throw new AssertionError("OBSERVED " + s); }
+    static String start(Object w) {
+        ((Startable) w).start();
+        boolean alive = ((Thread) w).isAlive();
+        Spin.STOP = true;
+        return "alive=" + alive;
+    }
+    static String file(Object f) throws Exception {
+        return "created=" + ((FileOps) f).createNewFile() + ",exists=" + ((FileOps) f).exists();
+    }
+    static boolean forkJoin(Stream<String> s) {
+        java.util.Set<String> names = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        s.forEach(x -> names.add(Thread.currentThread().getName()));
+        return names.stream().anyMatch(n -> n.contains("ForkJoin"));
+    }
+    static String streams(Object b) {
+        ParSrc p = (ParSrc) b;
+        java.util.function.Supplier<Stream<String>> bound = p::parallelStream;
+        java.util.function.Function<ParSrc, Stream<String>> unbound = ParSrc::parallelStream;
+        return "duck=" + forkJoin(p.parallelStream()) + ",bound=" + forkJoin(bound.get())
+                + ",unbound=" + forkJoin(unbound.apply(p));
+    }
+    public static void startPlain() { out(start(new DuckWorker())); }
+    public static void startWoven() { out(start(new WovenWorker())); }
+    public static void startOwn() { out(start(new OwnStart()) + ",own=" + OwnStart.OWN); }
+    public static void startPrivate() {
+        PrivateStart w = new PrivateStart();
+        ((Starter) w).go();
+        boolean alive = w.isAlive();
+        Spin.STOP = true;
+        out("private=" + PRIVATE + ",alive=" + alive);
+    }
+    public static void filePlain() throws Exception { out(file(new DuckFile("decaf-duck.txt"))); }
+    public static void fileWoven() throws Exception { out(file(new WovenFile("decaf-duck.txt"))); }
+    public static void streamWoven() { out(streams(new WovenBag())); }
+}"#,
+    ),
+];
+
+const DUCK_STAGES: [&str; 7] = [
+    "startPlain",
+    "startWoven",
+    "startOwn",
+    "startPrivate",
+    "filePlain",
+    "fileWoven",
+    "streamWoven",
+];
+
+fn duck_jar(rt: &Runtime) -> PathBuf {
+    rt.compile(DUCK_SOURCES);
+    let stages: serde_json::Map<String, Value> = DUCK_STAGES
+        .iter()
+        .map(|s| (s.to_string(), json!([format!("demo.Ducks::{s}")])))
+        .collect();
+    let classes: Vec<&str> = DUCK_SOURCES
+        .iter()
+        .map(|(path, _)| path.trim_end_matches(".java"))
+        .collect();
+    rt.jar(
+        "ducks.jar",
+        json!({"id":"ducks","version":"1","mixins":["ducks.mixins.json"],"entrypoints":stages}),
+        &classes,
+        vec![(
+            "ducks.mixins.json",
+            br#"{"required":true,"package":"demo.mixin",
+                 "mixins":["WovenWorkerMixin","WovenFileMixin","WovenBagMixin"]}"#
+                .to_vec(),
+        )],
+    )
+}
+
+/// H6's dispatch hole: a call through a mod interface whose method a JDK class implements.
+/// `class DuckWorker extends Thread implements Startable` makes `((Startable) w).start()`
+/// select `Thread.start`, with or without Mixin (a mixin can add the interface too). The
+/// boundary applies `Thread.start`'s own policy to that receiver: counted, never started. A
+/// mod's own `start()` still runs, and a private interface method is never re-selected.
+#[test]
+fn duck_interface_start_gets_thread_start_policy() {
+    let work = work("duck-start");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let jar = duck_jar(&rt);
+    for (stage, with_mixin) in [("startPlain", false), ("startWoven", true)] {
+        for cache in ["-Ddecaf.rewrite.cache=off", ""] {
+            let report = rt.launch(&[&jar], stage, with_mixin, cache);
+            assert_eq!(observed(&report), "alive=false", "{stage}: {report}");
+            assert!(
+                report["unknown_host_calls"]
+                    .to_string()
+                    .contains("java/lang/Thread#start()V"),
+                "{stage}: {report}"
+            );
+        }
+    }
+    let report = rt.launch(&[&jar], "startOwn", false, "");
+    assert_eq!(observed(&report), "alive=false,own=true", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    let report = rt.launch(&[&jar], "startPrivate", false, "");
+    assert_eq!(observed(&report), "private=true,alive=false", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+}
+
+/// The same hole over `java.io.File`: a duck `createNewFile` ran on the host's file system.
+/// It now goes through H6's file model, so the host's working directory stays empty.
+#[test]
+fn duck_interface_file_calls_are_modelled() {
+    let work = work("duck-file");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let jar = duck_jar(&rt);
+    for (stage, with_mixin) in [("filePlain", false), ("fileWoven", true)] {
+        let cwd = work.0.join(format!("cwd-{stage}"));
+        fs::create_dir_all(&cwd).unwrap();
+        let report = rt.launch_in(&cwd, &[&jar], stage, with_mixin, "");
+        assert!(
+            observed(&report).starts_with("created="),
+            "{stage}: {report}"
+        );
+        assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
+    }
+}
+
+/// And over `Collection.parallelStream`, called directly and through bound and unbound
+/// method references: every stream is H6's sequential model, never the common pool. Only a
+/// mixin can build this shape (javac rejects a class whose interface's abstract method only
+/// an unrelated interface's default implements); the JVM selects the default.
+#[test]
+fn duck_interface_parallel_stream_is_modelled() {
+    let work = work("duck-stream");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let jar = duck_jar(&rt);
+    let report = rt.launch(&[&jar], "streamWoven", true, "");
+    assert_eq!(
+        observed(&report),
+        "duck=false,bound=false,unbound=false",
+        "{report}"
+    );
+    assert_stream_not_real(&report);
+}
+
+/// `GatedMembers` (generated) holds every (name, descriptor) pair `GatedGen` derives from
+/// H6's policy over the running JDK's inheritable methods. A policy change that gates a new
+/// JDK method fails here until the set is regenerated (see `fixtures/GatedGen.java`).
+#[test]
+fn gated_members_cover_the_running_jdk() {
+    let work = work("gated");
+    let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
+    let sources: Vec<PathBuf> = ["", "sandbox"]
+        .into_iter()
+        .flat_map(|dir| fs::read_dir(rt.join(dir)).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
+        .chain([rt.join("sandbox/fixtures/GatedGen.java")])
+        .collect();
+    let out = work.0.join("classes");
+    fs::create_dir_all(&out).unwrap();
+    javac(&[], &sources, &out);
+    let check = Command::new("java")
+        .arg("-cp")
+        .arg(&out)
+        .args(["decaf.rt.sandbox.GatedGen", "--check"])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
 }

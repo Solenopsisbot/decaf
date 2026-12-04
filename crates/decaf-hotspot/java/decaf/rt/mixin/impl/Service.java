@@ -104,17 +104,38 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
     @Override public IContainerHandle getPrimaryContainer() { return new ContainerHandleVirtual("decaf"); }
     @Override public Collection<IContainerHandle> getMixinContainers() { return List.of(); }
 
+    /**
+     * H7 adversarial round (docs/hotspot/mixin.md, "The parent class path"): a config document,
+     * else a resource of the mods' own jars (a refmap), else what Decaf's host answers for the
+     * name, which is what a mod's own {@code getResourceAsStream} gets (H6's model): game
+     * assets and data. Never the parent class path, which holds Decaf's runtime; a class file
+     * is read as {@link #classBytes} reads it, and Decaf's own names are refused.
+     */
     @Override
     public InputStream getResourceAsStream(String name) {
-        byte[] filtered = configs.get(name);
+        String path = name.startsWith("/") ? name.substring(1) : name;
+        refuseDecaf(path, "getResourceAsStream");
+        byte[] filtered = configs.get(path);
         if (filtered != null) return new ByteArrayInputStream(filtered);
-        URL url = loader.getResource(name);
-        if (url == null) return null;
         try {
-            return open(url);
-        } catch (IOException e) {
+            if (path.endsWith(".class")) return new ByteArrayInputStream(classBytes(path.substring(0, path.length() - 6)));
+            URL url = loader.findResource(path);
+            if (url != null) return open(url);
+        } catch (ClassNotFoundException | IOException e) {
             return null;
         }
+        byte[] host = decaf.rt.sandbox.Boundary.hostResource(path);
+        return host == null ? null : new ByteArrayInputStream(host);
+    }
+
+    /**
+     * H7 adversarial round: Decaf's runtime shares the parent class path with Mixin, but a mod
+     * reaching it through Mixin's service (a resource read, a class load) is refused, as H6
+     * refuses a mod's direct use of {@code decaf.rt}.
+     */
+    private static void refuseDecaf(String name, String what) {
+        String path = name.replace('.', '/');
+        if (path.startsWith("decaf/")) throw decaf.rt.Bridge.refuse("Mixin service " + what + " " + name);
     }
 
     @Override public String getSideName() { return side; }
@@ -136,16 +157,38 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
 
     @Override
     public Class<?> findClass(String name) throws ClassNotFoundException {
-        return loader.loadClass(name);
+        return findClass(name, false);
     }
 
+    /**
+     * H7 adversarial round (docs/hotspot/mixin.md, "The parent class path"): every name Mixin
+     * loads here comes from a mod (a config's plugin, injection points and dynamic selectors,
+     * an {@code @At} class name, an error handler, a token provider), and Mixin's trusted code
+     * then instantiates it. Only a class the mod loader defines itself, or one of the weaver's
+     * own (Mixin's, MixinExtras'), is loaded: Knot would also find a JDK or library class, but
+     * constructing one from trusted code would run it outside the sandbox (a
+     * {@code java.util.logging.FileHandler} plugin opens a log file in the host's home
+     * directory). Every other name is refused.
+     */
     @Override
     public Class<?> findClass(String name, boolean initialize) throws ClassNotFoundException {
-        return Class.forName(name, initialize, loader);
+        refuseDecaf(name, "findClass");
+        String binary = name.replace('/', '.');
+        // The weaver's own classes are trusted to construct: Fabric's builtin MixinExtras config
+        // names its plugin, com.llamalad7.mixinextras.platform.fabric.MixinExtrasConfigPlugin.
+        boolean weaver = binary.startsWith("org.spongepowered.") || binary.startsWith("com.llamalad7.mixinextras.");
+        if (!weaver && owners.owner(binary) != Weaving.MOD) {
+            if (owners.owner(binary) == Weaving.ABSENT) throw new ClassNotFoundException(binary);
+            throw decaf.rt.Bridge.refuse("Mixin service findClass " + binary
+                    + ": a class outside the mods, which Mixin would construct as trusted code");
+        }
+        return Class.forName(binary, initialize, loader);
     }
 
+    /** Mixin's own platform agents and profiler; Decaf's classes are refused (H7 adversarial round). */
     @Override
     public Class<?> findAgentClass(String name, boolean initialize) throws ClassNotFoundException {
+        refuseDecaf(name, "findAgentClass");
         return Class.forName(name, initialize, Service.class.getClassLoader());
     }
 
@@ -171,6 +214,8 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
 
     /** The bytes the mod loader would define for {@code name} (dotted or internal), before weaving. */
     static byte[] classBytes(String name) throws ClassNotFoundException, IOException {
+        // H7 adversarial round: Mixin never reads Decaf's runtime classes for a mod.
+        refuseDecaf(name, "class bytes");
         URL url = loader.getResource(name.replace('.', '/') + ".class");
         if (url == null) throw new ClassNotFoundException(name.replace('/', '.'));
         try (InputStream in = open(url)) {
