@@ -35,14 +35,106 @@ The session lock serializes calls from attached threads and drains in-flight wor
 
 A counted reference result is not counted twice. When the host counts a call and answers `null`, that one exception is marked as already counted and its constructor does not log.
 
-Since main's #705 the session's host answers a counted reference call with its placeholder, `HostKind::UnknownValue`, whose key names the call. Until the placeholder redesign ([README](README.md), "counted placeholders") no Java object stands for one, so every path that would hand one to Java refuses it at return, naming the call, and counts nothing more:
+Since main's #705 the session's host answers a counted reference call with its placeholder, `HostKind::UnknownValue`, whose key names the call. The interpreter lets a mod store, pass and return it and refuses its first use. The bridge hands Java an object that does the same ("Placeholders" below). Every refusal of a placeholder reads `<site>: unknown value from counted host call <owner#name descriptor> was used`, the interpreter's `UnknownValueUsed` text after the site, which is what H8's harness matches a #705 stop by. The call was counted when it returned, so a placeholder's refusal is not logged as a second count.
 
-- A route's answer: `encode_value` is the one place host values go out, and it refuses a placeholder there (`Fail::Placeholder`), also inside an `Optional`. The refusal reads `<call site>: unknown value from counted host call <owner#name descriptor> was used`, the interpreter's `UnknownValueUsed` text after the site, which is what H8's harness matches a #705 stop by.
-- A host call the bridge answers without the model session (a static field read, a linked instance call, an allocating model) is finished as the interpreter's `finish_host_call` finishes it: when a reference-producing call was counted during it, its answer is that call's placeholder, `null` included, and is refused naming that call. Before, such a call refused as `counted opaque result` when it answered an object and handed the mod `null` when it answered `null`, where the interpreter's value is a placeholder.
-- Model errors go through `hotspot_api::classify`: only a Java exception the model threw reaches the mod as one, and the use of a placeholder (`UnknownValueUsed`) is a refusal.
-- H6's sandbox: the `model` native refuses a placeholder result, naming the counted call that produced it (the placeholder's key), as the interpreter's `UnknownValueUsed` does, not the sandbox call that returned it; and `Boundary.counted`, which used to answer a counted call's neutral value (null, or an empty collection), refuses when `count` reports `PLACEHOLDER`. A primitive result keeps its counted neutral answer, as in the interpreter. A Java-side model that only counts a call and answers for itself (`InlineExecutor`, the offline HTTP client) is unchanged.
+Every refusal raised to Java, counted or not, also goes into the session's `raised` log, in order. `Boundary.refusalCount` and `refusalAt` read that log, and so do the stage guards built on them: `Boundary.stageGuard`, Fabric's `Entrypoints.invoke`, `Driver.fabric` and the Mixin weaver. A mod that catches a refusal (`try { spec.name(); } catch (Throwable t) {}`) therefore still fails its stage, as the interpreter stops there. The verdict's count reads `refusals`, which holds only the refusals the host has not already counted, so a refusal is never counted twice. Java logs a use refusal through `Boundary.logRaised` (`Refused.alreadyCounted`), and a native's already-counted refusal is marked by `ALREADY_COUNTED`; both reach `raised` but not `refusals`.
 
-The interpreter refuses at the first use of a placeholder, HotSpot at its return. So where a mod only stores a counted call's result, the interpreter goes on and HotSpot stops; where the mod uses it, both stop on the same call. `sandbox.rs`'s probe table lists both kinds.
+Model errors go through `hotspot_api::classify`: only a Java exception the model threw reaches the mod as one, and the use of a placeholder (`UnknownValueUsed`) is a refusal.
+
+### Placeholders
+
+The README's decision ("counted placeholders on HotSpot", 2026-12-04), as built. `encode_value` is the one place host values go out to Java, and a placeholder goes through `encode_placeholder`, by the type the route declares:
+
+| Declared type | What Java gets |
+|---|---|
+| An interface, an abstract class, `Object`, a non-final shim class | A generated `decaf.rt.placeholder.<binary name>$$Placeholder` that implements or extends the type and the marker `decaf.rt.Placeholder`. Every method it can override, `toString`, `hashCode` and `equals` included, throws the refusal, with the method as the site. It is allocated with `Unsafe.allocateInstance`, so no constructor runs, the shim's or a superclass's. A shim class is initialized first. |
+| A final shim class | The shim class itself, allocated without its constructor. It cannot implement the marker, so `Placeholders` marks it in a weak identity table instead. `Placeholders.isPlaceholder` answers for both kinds. |
+| `String`, a box, an array, a primitive, an enum, a final or sealed JDK or library class, any other concrete non-shim class | No placeholder: the call refuses at return (`Fail::Placeholder`, site `encoding an answer`), as before. |
+| A non-shim interface or abstract class with an instance field anywhere above it, a final or package-private method, or that is not public, hidden, or in a package its module does not export | The same: an unconstructed object would answer from default fields, or a method could not be overridden to refuse. `URLConnection` and `Process` are two. |
+
+`decaf.rt.Placeholders` (`java/decaf/rt/`) generates the classes with `java.lang.classfile`, one per declared type, cached in a `ClassValue`, each in its own small loader whose parent is the type's loader. The object carries the call's interpreter key and text in two private fields. The same placeholder crossing twice is the same Java object while it is reachable (the handle slab's reverse index), so two reads of a `static final` agree.
+
+Back across the boundary, `mint` recognises a generated placeholder by its package and decodes it to the same `UnknownValue` (`Placeholders.key`); a final shim placeholder is already bound to it in the slab (`adopt`). A native then:
+
+- refuses a placeholder receiver before the host runs, as the interpreter's `invoke_host_instance` does. That includes H3's instance field accessors, so reading a field of a shim placeholder refuses.
+- checks arguments as the interpreter does. The model session (`HostContext::call_keeping_placeholder`, H4) checks them itself, as `StdHost` does: a modelled owner refuses a placeholder argument unless the call only stores it. The bridge's own doors (linked instance calls, allocating models, NeoForge listeners, static fields) finish as `finish_host_call` does: when a reference-producing call was counted during the call, the answer is that call's placeholder, and otherwise the first placeholder argument is refused. A placeholder passed to a route no model knows is counted with that call, on both runtimes.
+- returns a host answer that is itself a placeholder as a placeholder. `HostContext::call` still refuses one for H4's other callers.
+
+Item 6 of the H2 review, cheap hardening: a mod class in a `decaf.rt.*` package is never defined (`ModClassLoader.findClass`; Fabric's loader is parent-first for `decaf.` already), so a mod cannot forge a placeholder class or reach runtime package-private members.
+
+H6/H7's SELECT sites: a generated placeholder's class is the runtime's own (`decaf/rt/placeholder/`). `Policy` treats it as trusted, and since `hotspot-sandbox-4` a selection that lands on a `decaf/` class takes the policy of the library or JDK method it implements (`Boundary.published`). `Boundary.Site.select` therefore runs a placeholder receiver's own method directly, before either applies, so the placeholder refuses with the interpreter's text instead of being gated as a runtime member or as the JDK method it overrides. A gated JDK member (COUNT, MODEL, GUARD, REFUSE) refuses a placeholder receiver of either kind before its plan runs, as the interpreter refuses an unknown receiver.
+
+H6's sandbox: `Boundary.counted` answers `PLACEHOLDER` with `Placeholders.forCall(declared type, call)`, so `ProcessBuilder#start` is still refused at return (`Process` has fields), while `Method#invoke`, `ScheduledExecutorService#schedule` and `Preferences#userRoot` hand back a placeholder. The `model` native still refuses a placeholder result at return, naming the counted call that produced it: `Models.java` casts its results to `String` and arrays. A primitive result keeps its counted neutral answer, as in the interpreter.
+
+#### The load-time guard
+
+Some uses look at a reference without calling a method the placeholder can override, so it cannot refuse them itself. The interpreter refuses all of them on an unknown value. H6's `Rewrite` (a marked H2 hook) guards each one in mod code, and `Placeholders.isPlaceholder` recognises both kinds, so the guard covers final shim placeholders too.
+
+| Mod code | Guard | Site in the refusal |
+|---|---|---|
+| `instanceof`, `checkcast`, `monitorenter`, `ifnull`, `ifnonnull` | `operand -> Placeholders.checked(operand, site)`, then the instruction | `instanceof <type>`, `checkcast <type>`, `monitorenter`, `ifnull`, `ifnonnull` |
+| `if_acmpeq L` / `if_acmpne L` | `Placeholders.same(a, b); ifne L` / `ifeq L`, naming the left operand's call first | `==` |
+| `getClass()`, `toString()`, `hashCode()`, `equals(Object)` through any owner (`invokevirtual`, `invokeinterface`) | `Placeholders.check` on a copy of the receiver (and the argument for `equals`), then the call or H6's site for it | `java/lang/Object#<name><descriptor>` |
+| `System.identityHashCode`, `Objects.requireNonNull` (all three), `isNull`, `nonNull`, `hashCode`, `toString` (both), `equals` | `Placeholders.check` on the object operands, first operand first | the call's `owner#name descriptor` |
+| `String.valueOf(Object)`, `StringBuilder#append(Object)`, `StringBuffer#append(Object)` | `Placeholders.check` on the argument. javac (JDK 19+) converts a concatenation's non-`String` operand with `String.valueOf` before the `invokedynamic`, so this is where a concatenation sees a placeholder | the call's `owner#name descriptor` |
+| A bound method reference (`spec::name`) | javac's own `Objects.requireNonNull(spec)`, guarded as above | `java/util/Objects#requireNonNull(Ljava/lang/Object;)Ljava/lang/Object;` |
+| `aastore` | `Placeholders.store(array, index, value)`: refused when the array's component is not `Object`, after the null and bounds checks, as the interpreter's store check does. An `Object[]` keeps it. | `aastore <component>` |
+| `System.arraycopy` | `Placeholders.arraycopy`: a placeholder copied into an array whose component is not `Object` is refused | `java/lang/System#arraycopy` |
+| String concatenation (`StringConcatFactory`) | `Placeholders.makeConcat` / `makeConcatWithConstants`: the JDK's concatenation, with every non-`String` reference operand checked. javac's own output only passes `String`s and primitives, so this guards other compilers' bytecode | `concat` |
+| A pattern `switch` (`SwitchBootstraps.typeSwitch`) | `Placeholders.typeSwitch`: the selector is checked. javac checks the selector with `Objects.requireNonNull` first, which is guarded, so this guards other compilers' bytecode | `typeSwitch` |
+
+`-Ddecaf.placeholders.unguarded=true` leaves the guard out, only to measure it, and `RewriteCache` keys the switch.
+
+**Cost.** Nearly every method with a cast or a null check is now rewritten, so more classes go through the rewrite and its stack-map regeneration on a cold load. Measured on agentbox standard-4 with `decaf-hotspot run` (release), H3's shims `70d9b323f`, `DECAF_JVM_OPTS="-XX:+UseSerialGC -XX:+UseCompactObjectHeaders -Xmx640m"`, median of 3 `load_and_entry_ms`. Each sample is `unshare -rn decaf-hotspot run --facts <side>/facts.txt --cp <runtime classes>:<side>/shims.jar:<libs> --kind main|neoforge <jar>`, with the parity board's inputs. Cold adds `-Ddecaf.rewrite.cache=off` to `DECAF_JVM_OPTS`. Warm points `-Ddecaf.rewrite.cache` at a directory of its own, which one discarded run fills first. The unguarded column also adds `-Ddecaf.placeholders.unguarded=true`.
+
+| Jar | Classes rewritten, cold (guarded / unguarded) | Cold ms (guarded / unguarded) | Warm ms (guarded / unguarded) |
+|---|---|---|---|
+| BedrockSkins 2.2.0 | 19 / 15 | 621 / 548 | 556 / 544 |
+| CrashAssistant 1.11.14 | 1 / 1 | 465 / 463 | 483 / 465 |
+| CustomPlayerModels 0.6.27f | 43 / 22 | 5,096 / 4,913 | 5,014 / 4,779 |
+| JEI 31.14.0.72 (Fabric) | 39 / 26 | 739 / 706 | 801 / 778 |
+| Runes 1.3.2 | 17 / 16 | 2,803 / 2,755 | 2,673 / 2,722 |
+| FancyMenu 3.9.14 (NeoForge) | 29 / 12 | 619 / 566 | 457 / 473 |
+| Xaero's Minimap 26.6.2 (NeoForge) | 130 / 62 | 860 / 748 | 698 / 631 |
+
+Measured again after the H2 review's guard extensions (2026-12-04, on `3ba8bcdbd` plus this branch). The extensions rewrite few more classes than the first round's guard (Xaero's Minimap 127 to 130); most classes that call `toString` or `Objects` methods already had a cast or a null check. The guard rewrites 1 to 2.6 times as many classes as no guard. The largest cold costs are Xaero's Minimap, +112 ms (+15%) for 68 more classes, CustomPlayerModels, +183 ms (+4%), and BedrockSkins, +73 ms (+13%); the first round measured Xaero's at +62 ms, so run-to-run spread is tens of milliseconds. Iris and Fabric FancyMenu are refused before timing on both settings. A warm run still rewrites the classes the cache cannot keep (Xaero's 80 / 29), so its column carries part of the cold cost.
+
+**Cost while running.** The H2 review's loop runs 300M iterations of a null check, a `checkcast` and a reference `==` on ordinary objects, about 900M guarded uses. Measured on agentbox standard-4 with `decaf-hotspot run` (debug build, `-Ddecaf.rewrite.cache=off`), median of 3 `load_and_entry_ms`:
+
+| Guard | Unguarded | Guarded, no final shim placeholder | Guarded, one final shim placeholder exists |
+|---|---|---|---|
+| `instanceof Placeholder` only (the first round's test) | 297 | 349 | 370 |
+| `isPlaceholder` with marks (this round) | 279 | 363 | 407 |
+
+The last column runs a second jar whose entrypoint first takes one final shim placeholder; the first row's guard ignores it. The two rows ran in separate launches; the unguarded column shows the run-to-run spread. The marks add about 14 ms with no final shim placeholder and 37 ms with one, on about 900M uses: at most 0.04 ns per guarded use. Everything else is the `instanceof` guard itself. The test for a marked class is a call site whose target is a chain of `Class.isInstance` on constant classes, so the JIT compiles it to class compares and deoptimises when a class is added. A volatile array of the marked classes cost about 0.7 ns per iteration instead, and was dropped.
+
+
+#### Known gaps
+
+The call is counted already, so a verdict is never clean. What still answers without a refusal, or refuses differently:
+
+- **JDK and library code is not rewritten.** A placeholder handed to it is observed silently wherever the JDK looks at it without calling an overridable method:
+  - `Optional.ofNullable(p).isPresent()` answers `true`. `List.of(p)` and `Set.of(p)` check for null and store it.
+  - `IdentityHashMap` hashes and compares by identity. A `HashMap` or `HashSet` used as a value store (`map.put(k, p)`) stores it, and a final shim placeholder used as a key is hashed by its inherited `Object#hashCode`.
+  - `new TreeMap(cmp)` with a placeholder `Comparator`, and a one-element sort with one, never call the comparator.
+  - `Class#isInstance`, `Class#cast` and reflection on objects the mod did not get through a guarded `getClass()`.
+- **Collections store what they are given.** The JDK's `ArrayList` stores a placeholder and gives it back, and the later use refuses naming the producing call. The interpreter's list model counts `List#add` with an unknown value, and its `get` answers that list's own counted placeholder (`tests/placeholders.rs`, `a_placeholder_in_a_collection`). The reviewer judged HotSpot's behaviour the honest one; the interpreter-side model change is tracked separately.
+- **Concatenation names a different call.** The interpreter counts `String#valueOf(p)` (and `StringBuilder#append(p)`) as a host call with an unknown argument, and refuses its counted answer at the concatenation, naming `String#valueOf`. HotSpot's guard refuses the argument at that call site, naming the call that produced the placeholder, and counts nothing more. Both stop at the same point (`tests/placeholders.rs`, `concatenation_names_a_different_call`). A lone `String.valueOf(p)` whose answer the mod only keeps is the exception: the interpreter runs on with `valueOf`'s counted answer, and HotSpot refuses at the call. Inside JDK code, which is not guarded, the generated `toString` refuses instead, as `java/lang/Object#toString()Ljava/lang/String;`.
+- **A final shim placeholder used inside the JDK.** Its inherited `Object` methods answer when the JDK calls them (`HashSet#add` hashes it), unless the shim declares them, since only mod code's call sites are guarded. Its own methods are bridge stubs and refuse it as a receiver.
+- **No placeholder.** Types without one still refuse at return. Where a mod drops the answer (CrashAssistant's Mixin plugin drops `System.setProperty`'s `String`), the interpreter goes on and HotSpot stops. A later guard could let a call whose result is immediately `pop`ped return `null`, since nothing can observe it. `throw` cannot happen: a `Throwable` has fields, so it has no placeholder.
+- **Data back to the host.** A placeholder that Java hands back to the host as data, such as a supplier's answer or an argument a model stores, decodes to the same unknown value, and the host keeps it as the interpreter would. Its first use on the host side is then the interpreter's refusal.
+- **A forged mark.** A mod class cannot be a placeholder: `decaf.rt.*` is refused at define time, and a final shim's mark lives in the runtime's own table.
+
+`tests/placeholders.rs` runs each kind on both runtimes from a synthetic surface (`tests/placeholders/`; its `Token` shim is made final, as the full ShimGen keeps it). Each kind is stored, passed to jar code and to another host route, captured by a lambda, and held in a `static final`. It is then used through each of the following:
+
+- a method, a field, `toString`, `hashCode`, `equals` and `getClass`;
+- a cast, `instanceof`, a null check, `==` and `synchronized`;
+- `System.identityHashCode` and the `Objects` checks;
+- a bound method reference and an unnamed pattern switch;
+- a typed array store and `System.arraycopy`;
+- a refusal the mod catches.
+
+The two runtimes agree on whether each one runs, which call a refusal names, and what is counted, except for the collection and concatenation cases above, which have tests of their own.
 
 ## Values across the boundary
 
@@ -441,9 +533,53 @@ It fetches H3's lane-stub artifact into `scratch/session-bench-shims/` and print
 
 The shared interpreter changes this bridge relies on are in `host_ref.rs`, `host_optional.rs`, `host_registry_holder.rs`, `bootstrap_constants.rs`, `dfu_codec.rs`, `host_call_site.rs`, `hotspot_api.rs`, `java_identifier.rs` and `lib.rs` under `crates/horizon-native-java/src`, with the same changes vendored under `mod/src/runtime`. H8's harness, `tools/hotspot_parity.py`, also matches a #705 stop on a counted static field. `host_call_site.rs`'s `linked_common_rows_are_the_general_paths_answer` checks that `StdHost::invoke_linked_instance` answers a registry's `containsKey`, the Forge bus's `post` and a plain list's `size` as `invoke_instance` does, with the same recorded and counted calls. H7's Mixin code reads the host through the session (`src/mixin/mod.rs`'s `record_loads`: `state.backend.host()`). H7's `plugin_decision_from_a_counted_call_counts_the_targets` (`tests/mixin.rs`) had its config plugin compare `Integer.getInteger`'s counted `null`. Since #705 that answer is a placeholder the sandbox refuses at return, so the plugin's selection fails and the launch is refused (the interpreter stops at the same call, at the `!= null`). The test now decides from a counted primitive (`new Date().getTime()`, counted, answering 0), which still exercises a counted selection, and `plugin_decision_from_a_placeholder_refuses_the_selection` pins the reference case: the launch is refused at the Mixin config selection, naming `Integer#getInteger`, and nothing is woven. H3's `tools/shimgen/build.py` and `test.py`, and this bridge's own fixture compile, leave H7's `decaf.rt.mixin.impl` out of their runtime compile: it builds only against the Mixin jars, and none of them runs Mixin. `host_registry_holder.rs`'s vanilla `containsKey` carries a note for #723 (registry entries, on `main`): the no-handle check must stay inside its `Entry::PresentVanilla` case. H10's `src/embed.rs` is ported to the session API (`bridge::scope`, `bridge::close_with_host`, in its `in_session` and `take_host`), and its Runes engine harness (`mod/src/engine_hotspot.rs`, ignored by default) now expects `ran-partial` instead of `ran-hollow`. The HotSpot start also runs the nested bundle-api jar's entrypoint, which the interpreter's root-only start never reaches; that entrypoint reads the counted `ContainerComponentManipulators#ALL_MANIPULATORS` placeholder, and the bridge refuses it (#705). The two verdicts differ because the two starts select different entrypoints.
 
+H2's placeholders (above) touch other workstreams' files through these hooks, each marked `H2` in the code:
+
+- H4: `hotspot_api.rs` gains `HostContext::call_keeping_placeholder`, the old `call` without its final refusal, which `call` now wraps; `keeping_a_placeholder_answers_it_and_counts_the_same` checks the kept value is the interpreter's and counts the same. Vendored under `mod/src/runtime`.
+- H6: `Boundary.counted` returns `Placeholders.forCall` for a `PLACEHOLDER` shape; `Rewrite` guards `instanceof`, `checkcast`, `monitorenter`, the null checks and reference `==` (a section of its own plus two lines in `needs` and `rewrite`); `RewriteCache` keys the guard's switch; `Refused` gains `alreadyCounted`. `sandbox.rs`'s probe table now records where HotSpot refuses each probe's placeholder (`REFUSED_AT_USE`): `http` now refuses at `HttpClient#send`, the interpreter's own call, and `reflectiveExec` and `reflectThread` run on, as on the interpreter. `parkedScheduler` refuses its `== null` on the `ScheduledFuture` placeholder. No probe's interpreter expectation changed.
+
 `crates/horizon-native-java/tests/fixture_bootstrap_constants.rs` checks the constants this branch adds to the interpreter against a Java 25 oracle over the real jars: `MapColor.ICE` and `WATER` with their `id` and `col`, the four NeoForge `PermissionTypes` with their `typeName` and `typeToken`, `BlockPos.CODEC` being present, and Fabric Loader answering `getInstance`, `getGameDir` and `getConfigDir` with the same object on every call. The oracle file says what it does not cover.
 
 ## Parity with the interpreter
+
+### With H2's placeholders (2026-12-04)
+
+H8's harness payload (`tools/hotspot_parity.py --agentbox`'s, run under this branch's own sandbox ids) ran the 70 corpus jars three times per runtime on agentbox standard-4, with its defaults (90 s timeout, H3's shims `70d9b323f`). It ran once on `hotspot` `d575d19aa` as the baseline and once with this branch, on the same day and the same sandbox type.
+
+| Grade | `d575d19aa` | With placeholders |
+|---|---:|---:|
+| MATCH | 24 | 27 |
+| HOTSPOT_BETTER | 0 | 0 |
+| HOTSPOT_UNVERIFIED | 8 | 9 |
+| HOTSPOT_WORSE | 11 | 11 |
+| NOT_REACHED | 3 | 3 |
+| DIVERGENT | 23 | 19 |
+| INTERPRETER_CENSUS_BUG | 1 | 1 |
+| PROCESS_FAILURE, UNSTABLE | 0 | 0 |
+
+Five jars changed grade, none for the worse:
+
+| Jar | Before | Now | Why |
+|---|---|---|---|
+| `fabric/Jade` | DIVERGENT | MATCH | `ByteBufCodecs#idMapper`'s placeholder is stored, and both stop at the use of `ByteBufCodecs#registry`'s |
+| `oracle/BiomesOPlenty` | DIVERGENT | MATCH | The `NeoForgeRegistries$Keys` field's placeholder is stored; both stop at `DeferredRegister#create`'s |
+| `oracle/curios` | DIVERGENT | MATCH | The same |
+| `fabric/BedrockSkins` | NOT_REACHED | UNVERIFIED | Both run hollow with the same Minecraft counted calls. The interpreter also counts `HexFormat#of`, which HotSpot's JDK answers |
+| `neoforge/Bookshelf` | DIVERGENT | NOT_REACHED | HotSpot stores its codec placeholders and never uses one during startup, so it runs hollow with them counted. The interpreter stops at a use of `Codec#xmap`'s placeholder: its DFU model counts `xmap`, which on HotSpot is the real library's answer |
+
+Of the jars this round was asked about:
+
+- **Runes** stays WORSE. HotSpot also runs the nested bundle-api jar's entrypoint, which the interpreter's root-only start never reaches. That entrypoint now refuses at a `synchronized` on `ContainerComponentManipulators#ALL_MANIPULATORS`'s placeholder (the guard's `monitorenter`), where it used to refuse at the read; the interpreter refuses `monitorenter` on an unknown value too. Even without it, HotSpot counts five calls in Runes' own entrypoints that the interpreter answers (`ItemLore#CODEC` three times, `RecipeSerializer#streamCodec`, `RecipeSynchronization#synchronizeRecipeSerializer`), so it would read hollow, not `ran-clean`. Those are routes, not placeholders. H10's harness (`mod/src/engine_hotspot.rs`) passes 3/3 with its `ran-partial` expectation and the same 17 registrations.
+- **armor-stand-poses**, **shogi** (both loaders) and **Collective** stay MATCH. Each now refuses at the first use (`Codec#optionalFieldOf`, `StreamCodec#cast`) instead of at the return, naming the same call. Collective's `URLConnection` has fields, so it still refuses at return.
+- **CrashAssistant** stays WORSE. Its Mixin plugin drops `System.setProperty`'s `String`, which has no placeholder ("Known gaps").
+
+Of the 19 still DIVERGENT, a placeholder's use is the interpreter's first stop in 18 (GlitchCore is the other). HotSpot stops first on something else in 12 of them: H5a's "no entrypoint" (bannerpoint, entity_model_features, fancymenu, lithium, sodium-extra), H6's file refusals (PatPat, sodium, both Xaero's mods), H5b's class loading (visualworkbench, TerraBlender's initializer) and GlitchCore's own exception. It stops first at an earlier placeholder use in five: lithostitched and Balm, where a codec or registry the interpreter models is counted on HotSpot; PuzzlesLib, where the guard refuses a `checkcast` of a supplier's placeholder; and e4mc on both loaders, which writes to H6's counted `Files#newOutputStream`. Jade on NeoForge stops at a `CompletableFuture` that has no shim class. jei refuses at the same `Charset#newEncoder` and differs in one subscription, as before.
+
+#### After the H2 review (2026-12-04)
+
+The same payload, rebased onto `hotspot` `3ba8bcdbd` (H7-2), with the review's fixes. MATCH 26, HOTSPOT_UNVERIFIED 10, HOTSPOT_WORSE 11, NOT_REACHED 3, DIVERGENT 19, INTERPRETER_CENSUS_BUG 1. One jar changed grade from the table above: `fabric/architectury` went from MATCH to UNVERIFIED. Its only difference is a HotSpot count of `dev/architectury/plugin/fabric/ArchitecturyMixinPlugin#<load>()V`. That is H7-2's rule that a config plugin's interpreted state stays counted while any of its mixins is left to H5a (`d97292a08`; mixin.md, "Plugin state"; Architectury targets a Fabric API class), not a placeholder change. Runes is unchanged: WORSE, the same `monitorenter` refusal and the same five route gaps, and the mod's Runes harness passes 3 of 3.
+
+### Earlier boards
 
 H8's harness, `tools/hotspot_parity.py --agentbox`'s payload, ran the 70 corpus jars three times per runtime on agentbox standard-4, with its defaults (90 s timeout, H3's shims `70d9b323f`), on this branch at `hotspot` `c34ac1dd7`, and again after the rebase onto `940334306` (H7's Mixin, H10's follow-ups) with the re-check's fixes. H8's published board ([parity.md](parity.md), base `3abc65f73`) is the comparison point.
 

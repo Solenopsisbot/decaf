@@ -1066,9 +1066,10 @@ mod tests {
         // content code keeps the jar's Java off the interpreter. The HotSpot start also stops
         // early: it runs the entrypoints of the nested bundle-api jar too
         // (`com.github.theredbrain.fabric.FabricMod`), which the interpreter's root-only start
-        // never reaches, and that entrypoint reads the counted placeholder for
-        // `ContainerComponentManipulators#ALL_MANIPULATORS`, which the bridge refuses where it
-        // crosses to Java (#705, docs/hotspot/bridge.md). So the start is partial, as #705 wants;
+        // never reaches, and that entrypoint synchronizes on the counted placeholder for
+        // `ContainerComponentManipulators#ALL_MANIPULATORS`, which H2's load-time guard refuses
+        // (`monitorenter`, #705, docs/hotspot/bridge.md "Placeholders"), as the interpreter
+        // refuses `monitorenter` on an unknown value. So the start is partial, as #705 wants;
         // the verdict differs from the interpreter's because the two select different
         // entrypoints, not because of #705.
         assert_eq!(on_hotspot.row.verdict, "ran-partial");

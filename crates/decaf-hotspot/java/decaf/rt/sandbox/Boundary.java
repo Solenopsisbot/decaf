@@ -75,8 +75,8 @@ public final class Boundary {
     static native int count(String owner, String name, String desc);
 
     /**
-     * The host answered the counted call with a placeholder (#705): a reference
-     * no Java object stands for. Its use is refused, as the interpreter refuses it.
+     * The host answered the counted call with a placeholder (#705). {@link #counted} hands
+     * the mod a placeholder object that refuses every use, as the interpreter refuses it.
      */
     static final int PLACEHOLDER = -1;
 
@@ -115,6 +115,8 @@ public final class Boundary {
     public static native int refusalCount();
     public static native String refusalAt(int index);
     public static native void logRefusal(String message);
+    /** H2: a refusal of a use the host already counted, seen by {@link #stageGuard} only. */
+    public static native void logRaised(String message);
 
     /** Wrap a trusted loader's call into one mod entrypoint or event listener. */
     public static void stageGuard(Runnable action) {
@@ -335,6 +337,14 @@ public final class Boundary {
          * directly. Kind 3 builds the per-member site without a second selection.
          */
         private MethodHandle select(Class<?> receiver) {
+            // H2 (docs/hotspot/bridge.md, "Placeholders"): a generated placeholder's every
+            // method refuses its use with the interpreter's text, so it runs directly. Its class
+            // is the runtime's own (decaf/rt/placeholder/): without this, `published` would hand
+            // its method the policy of the JDK or library method it implements.
+            if (decaf.rt.Placeholder.class.isAssignableFrom(receiver)) {
+                install(receiver, selectDirect);
+                return selectDirect;
+            }
             Method method = java.lang.reflect.Proxy.isProxyClass(receiver) ? null : published(selected(receiver, name, desc));
             String declaring = method == null ? "" : internal(method.getDeclaringClass());
             try {
@@ -368,6 +378,11 @@ public final class Boundary {
 
         Object invoke(Object[] args) throws Throwable {
             if (!isStatic) Objects.requireNonNull(args[0]);
+            // H2: a counted call's placeholder as the receiver of a gated JDK member is a use,
+            // refused as the interpreter refuses an unknown receiver, before any plan runs.
+            if (!isStatic && decaf.rt.Placeholders.isPlaceholder(args[0])) {
+                throw decaf.rt.Placeholders.used(args[0], owner + "#" + name + desc);
+            }
             return switch (plan) {
                 case COUNT -> counted(owner, name, desc, result);
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
@@ -647,8 +662,9 @@ public final class Boundary {
     static Object counted(String owner, String name, String desc, Class<?> result) {
         int shape = count(owner, name, desc);
         if (shape == PLACEHOLDER && !result.isPrimitive()) {
-            String call = owner + "#" + name + desc;
-            throw new decaf.rt.Refused(call + ": unknown value from counted host call " + call + " was used");
+            // H2 (docs/hotspot/bridge.md, "Placeholders"): a placeholder of the declared type
+            // that refuses every use, or, when the type cannot have one, the refusal at return.
+            return decaf.rt.Placeholders.forCall(result, owner, name, desc);
         }
         if (shape == 4 && result.isArray()) return Array.newInstance(result.getComponentType(), 0);
         if (shape == 1) {

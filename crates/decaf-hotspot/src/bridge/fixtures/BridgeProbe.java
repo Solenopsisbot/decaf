@@ -244,14 +244,58 @@ public final class BridgeProbe {
         }
     }
 
+    /** The counted reference answer: a placeholder, stored by {@link #counted}. */
+    static Object countedAnswer;
+
     static void counted() {
         check(Bridge.invoke0(UNKNOWN_INT, 0L) == 0, "primitive counted placeholder");
-        try {
-            Bridge.object0(UNKNOWN_REF, 0L);
-            throw new AssertionError("counted reference escaped");
-        } catch (Refused expected) {
-            check(expected.getMessage().contains("missingReference"), "counted reference provenance");
+        // #705 on HotSpot (docs/hotspot/bridge.md, "Placeholders"): the counted reference
+        // answer is a non-null placeholder of the declared `List` that names its call.
+        // Receiving and storing it is not a use, so nothing is refused here.
+        Object answer = Bridge.object0(UNKNOWN_REF, 0L);
+        check(answer instanceof java.util.List<?> && answer instanceof Placeholder,
+                "counted reference is not a List placeholder: "
+                        + (answer == null ? "null" : answer.getClass().getName()));
+        check("[\"net/minecraft/server/level/ServerLevel\",\"missingReference\",\"()Ljava/util/List;\"]"
+                .equals(Placeholders.key(answer)), "counted reference provenance");
+        countedAnswer = answer;
+    }
+
+    /**
+     * Uses of the placeholder {@link #counted} stored, in order. Each must be refused, naming
+     * the counted call: its own methods, the JDK calling them, a lambda that captured it, and
+     * a bridge native given it as a receiver. Storing it in a list, capturing it and getting
+     * it back are not uses and answer. Answers each use's refusal message, or "answered".
+     */
+    static String[] placeholderUses() {
+        Object p = countedAnswer;
+        java.util.List<Object> stored = new java.util.ArrayList<>();
+        stored.add(p);
+        check(stored.get(0) == p, "a list did not keep the placeholder");
+        java.util.function.Supplier<Object> kept = () -> p;
+        check(kept.get() == p, "a lambda did not keep the placeholder");
+        Runnable capturedUse = () -> p.toString();
+        Runnable[] uses = {
+            () -> p.toString(),
+            () -> p.hashCode(),
+            () -> p.equals(p),
+            () -> ((java.util.List<?>) p).size(),
+            () -> String.valueOf(p),
+            () -> new java.util.HashSet<>().add(p),
+            () -> stored.indexOf(p),
+            capturedUse,
+            () -> Bridge.invoke0(LIST, Bridge.linkHandle(p)),
+        };
+        String[] out = new String[uses.length];
+        for (int i = 0; i < uses.length; i++) {
+            try {
+                uses[i].run();
+                out[i] = "answered";
+            } catch (Refused refused) {
+                out[i] = refused.getMessage();
+            }
         }
+        return out;
     }
 
     static void checkLinkedRoutes(long[] ids) {
@@ -267,15 +311,22 @@ public final class BridgeProbe {
     /**
      * `EnvType`'s initializer called a native while Rust held the bridge for it.
      * The native was admitted: it read the static, which the host counts, and
-     * refused the counted placeholder (#705) for that call. A native that was not
+     * answered the counted placeholder (#705) for that call. A native that was not
      * admitted refuses as `Reentrant` or `WrongThread` without reaching the host.
      */
     static void checkInitializerAdmitted() {
         Object answer = net.fabricmc.api.EnvType.initializerAnswer;
-        check(answer instanceof Refused refusal
-                        && refusal.getMessage().contains(
-                                "unknown value from counted host call probe/External#unknownStatic"),
-                "initializer native was not admitted: " + answer);
+        // Since the placeholder redesign the read answers an `Object` placeholder for that
+        // call, which refuses its first use.
+        check(answer instanceof Placeholder, "initializer native was not admitted");
+        try {
+            answer.hashCode();
+            throw new AssertionError("a placeholder answered hashCode");
+        } catch (Refused refusal) {
+            check(refusal.getMessage().contains(
+                            "unknown value from counted host call probe/External#unknownStatic"),
+                    "initializer placeholder provenance: " + refusal.getMessage());
+        }
     }
 
     /** Routes 11 and 12 of the Rust fixture's table. */

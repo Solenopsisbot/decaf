@@ -140,7 +140,9 @@ public final class RewriteCache {
                     ClassInputs.digest(Files.readAllBytes(facts)) + pack +
                     // H7: a weave changes the classes every rewrite reads, so a launch with another
                     // side, Mixin build or config selection writes another file.
-                    (context.isEmpty() ? "" : "\nweave\n" + context);
+                    (context.isEmpty() ? "" : "\nweave\n" + context) +
+                    // H2: the placeholder guard can be switched off to measure it (Rewrite.GUARDED).
+                    (Rewrite.GUARDED ? "" : "\nplaceholders unguarded");
             inputs.localJars(this);
             // Dependencies that this version string already names never need per-entry validation:
             // the cache file they belong to changes name with the JDK, the jars or the transformer.

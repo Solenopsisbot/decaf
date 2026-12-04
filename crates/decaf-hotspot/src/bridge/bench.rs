@@ -139,6 +139,10 @@ fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<(Installation, JLongArray<'
         "net/minecraft/network/chat/MutableComponent".into(),
         Shim::default(),
     );
+    // A concrete shim class that is not final: its placeholder is a generated subclass.
+    facts
+        .classes
+        .insert("net/minecraft/core/Vec3i".into(), Shim::default());
     facts.classes.insert(
         "net/fabricmc/api/EnvType".into(),
         Shim {
@@ -395,7 +399,7 @@ mod tests {
     /// Route 15 of the fixture table: an attachment builder's `copyHandler`.
     const COPY_HANDLER: i32 = 15;
     use horizon_native_java::{optional_present, optional_wrap};
-    use jni::objects::JObject;
+    use jni::objects::{JObject, JObjectArray, JString};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
@@ -409,6 +413,19 @@ mod tests {
 
     extern "C" fn panic_in_ffi() -> i64 {
         ffi_crossing(|| panic!("bridge FFM fixture"))
+    }
+
+    /// `decaf.rt.Placeholders.isPlaceholder`: either kind of placeholder (H2).
+    fn is_placeholder(env: &mut JNIEnv, object: &JObject) -> bool {
+        env.call_static_method(
+            "decaf/rt/Placeholders",
+            "isPlaceholder",
+            "(Ljava/lang/Object;)Z",
+            &[JValue::Object(object)],
+        )
+        .unwrap()
+        .z()
+        .unwrap()
     }
 
     fn value_objects(env: &mut JNIEnv) {
@@ -432,27 +449,174 @@ mod tests {
             encode(env, unproven, "Ljava/lang/Object;"),
             Err(Fail::Refuse(message)) if message.contains("unresolved host identity")
         ));
-        // #705: a counted call's placeholder never crosses as a Java object, and
-        // refusing it counts nothing more.
+        // #705 on HotSpot (docs/hotspot/bridge.md, "Placeholders"): a counted call's
+        // placeholder crosses as a Java object of its declared type that refuses every use,
+        // and decodes back to the same placeholder. Crossing counts nothing more.
         let counted = with(|s| s.backend.host().unknown_host_call_count());
-        let producer = r#"["example/Source","spec","()Ljava/lang/Object;"]"#;
-        let placeholder = Value::Host(HostRef::new(HostKind::UnknownValue, producer));
-        // The refusal names the producer as the interpreter's `UnknownValueUsed` does.
+        let refusals = with(|s| s.refusals.len());
+        let key = r#"["example/Source","spec","()Ljava/lang/Object;"]"#;
+        let placeholder = Value::Host(HostRef::new(HostKind::UnknownValue, key));
+        // A refusal names the producer as the interpreter's `UnknownValueUsed` does.
         let producer = "example/Source#spec()Ljava/lang/Object;";
-        for ty in ["Ljava/lang/Object;", "Ljava/util/List;"] {
-            assert!(matches!(
-                encode(env, placeholder.clone(), ty),
-                Err(Fail::Placeholder(key)) if key == producer
-            ));
+        for ty in [
+            "Ljava/lang/Object;",
+            "Ljava/util/List;",
+            "Ljava/util/function/Supplier;",
+            "Lnet/minecraft/network/chat/Component;",
+        ] {
+            let object = encode(env, placeholder.clone(), ty)
+                .unwrap_or_else(|_| panic!("{ty} has a placeholder"));
+            let class = &ty[1..ty.len() - 1];
+            assert!(env.is_instance_of(&object, class).unwrap(), "{ty}");
+            assert!(env.is_instance_of(&object, "decaf/rt/Placeholder").unwrap());
+            let decoded = with(|s| s.decode_value(env, &object, ty).ok().unwrap());
+            assert_eq!(decoded, placeholder, "{ty}");
+            // Its `toString` is a use: refused, naming the producer, logged nowhere new.
+            assert!(
+                env.call_method(&object, "toString", "()Ljava/lang/String;", &[])
+                    .is_err()
+            );
+            let thrown = env.exception_occurred().unwrap();
+            env.exception_clear().unwrap();
+            assert!(env.is_instance_of(&thrown, "decaf/rt/Refused").unwrap());
+            let message = env
+                .call_method(&thrown, "getMessage", "()Ljava/lang/String;", &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            let message: String = env.get_string(&JString::from(message)).unwrap().into();
+            assert_eq!(
+                message,
+                format!(
+                    "java/lang/Object#toString()Ljava/lang/String;: unknown value from counted host call {producer} was used"
+                ),
+                "{ty}"
+            );
         }
-        assert!(matches!(
-            encode(env, optional_wrap(placeholder), "Ljava/util/Optional;"),
-            Err(Fail::Placeholder(key)) if key == producer
-        ));
+        // A concrete shim class that is not final: a generated subclass, whose own
+        // methods (a stub's `getX` here) refuse in Java before any route runs.
+        let vec = encode(env, placeholder.clone(), "Lnet/minecraft/core/Vec3i;")
+            .ok()
+            .unwrap();
+        assert!(
+            env.is_instance_of(&vec, "net/minecraft/core/Vec3i")
+                .unwrap()
+        );
+        assert!(env.is_instance_of(&vec, "decaf/rt/Placeholder").unwrap());
+        let routed = with(|s| s.backend.host_calls);
+        assert!(env.call_method(&vec, "getX", "()I", &[]).is_err());
+        let thrown = env.exception_occurred().unwrap();
+        env.exception_clear().unwrap();
+        let message = env
+            .call_method(&thrown, "getMessage", "()Ljava/lang/String;", &[])
+            .unwrap()
+            .l()
+            .unwrap();
+        let message: String = env.get_string(&JString::from(message)).unwrap().into();
+        assert_eq!(
+            message,
+            format!(
+                "net/minecraft/core/Vec3i#getX()I: unknown value from counted host call {producer} was used"
+            )
+        );
+        assert_eq!(with(|s| s.backend.host_calls), routed);
+        // A final concrete shim class: the class itself, allocated without its
+        // constructor and bound to the placeholder, so every native refuses it. It cannot
+        // implement `Placeholder`, so it is marked: `Placeholders.isPlaceholder` answers
+        // for it, and the load-time guard refuses its use naming the producer. (Before
+        // the H2 review it was unmarked and the guard let it through.)
+        let component = encode(
+            env,
+            placeholder.clone(),
+            "Lnet/minecraft/network/chat/MutableComponent;",
+        )
+        .ok()
+        .unwrap();
+        assert!(
+            env.is_instance_of(&component, "net/minecraft/network/chat/MutableComponent")
+                .unwrap()
+        );
+        assert!(
+            !env.is_instance_of(&component, "decaf/rt/Placeholder")
+                .unwrap()
+        );
+        assert!(is_placeholder(env, &component));
+        let (before_refusals, before_raised) = with(|s| (s.refusals.len(), s.raised.len()));
+        let site = env.new_string("ifnonnull").unwrap();
+        assert!(
+            env.call_static_method(
+                "decaf/rt/Placeholders",
+                "checked",
+                "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&component), JValue::Object(&site)],
+            )
+            .is_err()
+        );
+        let thrown = env.exception_occurred().unwrap();
+        env.exception_clear().unwrap();
+        assert!(env.is_instance_of(&thrown, "decaf/rt/Refused").unwrap());
+        let message = env
+            .call_method(&thrown, "getMessage", "()Ljava/lang/String;", &[])
+            .unwrap()
+            .l()
+            .unwrap();
+        let message: String = env.get_string(&JString::from(message)).unwrap().into();
+        let used = format!("ifnonnull: unknown value from counted host call {producer} was used");
+        assert_eq!(message, used);
+        // Already counted at its producer: raised where stage guards look, not counted.
+        assert_eq!(with(|s| s.refusals.len()), before_refusals);
+        assert_eq!(with(|s| s.raised[before_raised..].to_vec()), [used]);
+        let decoded = with(|s| {
+            s.decode_value(env, &component, "Ljava/lang/Object;")
+                .ok()
+                .unwrap()
+        });
+        assert_eq!(decoded, placeholder);
+        // The same live placeholder answers again for a type it already has.
+        let first = encode(env, placeholder.clone(), "Ljava/util/List;")
+            .ok()
+            .unwrap();
+        let again = encode(env, placeholder.clone(), "Ljava/util/List;")
+            .ok()
+            .unwrap();
+        same(env, &first, &again);
+        // `String`, a box, a final or concrete JDK class, an array and a primitive have no
+        // placeholder: refused at return, naming the producer.
+        for ty in [
+            "Ljava/lang/String;",
+            "Ljava/lang/Integer;",
+            "Ljava/util/ArrayList;",
+            "Ljava/util/AbstractList;",
+            "[Ljava/lang/Object;",
+            "I",
+        ] {
+            assert!(
+                matches!(
+                    encode(env, placeholder.clone(), ty),
+                    Err(Fail::Placeholder(key)) if key == producer
+                ),
+                "{ty}"
+            );
+        }
+        // An `Optional` holding one is a present `Optional` of a placeholder.
+        let optional = encode(
+            env,
+            optional_wrap(placeholder.clone()),
+            "Ljava/util/Optional;",
+        )
+        .ok()
+        .unwrap();
+        let held = env
+            .call_method(&optional, "get", "()Ljava/lang/Object;", &[])
+            .unwrap()
+            .l()
+            .unwrap();
+        assert!(env.is_instance_of(&held, "decaf/rt/Placeholder").unwrap());
         assert_eq!(
             with(|s| s.backend.host().unknown_host_call_count()),
             counted
         );
+        assert_eq!(with(|s| s.refusals.len()), refusals);
         let id = Value::Host(HostRef::new(HostKind::Identifier, "decaf:held"));
         let optional = optional_wrap(id.clone());
         let optional_class = "Ljava/util/Optional;";
@@ -527,13 +691,15 @@ mod tests {
             env.is_instance_of(&value, "net/minecraft/network/chat/MutableComponent")
                 .unwrap()
         );
+        // A real object of a marked final shim class is no placeholder.
+        assert!(!is_placeholder(env, &value));
         let alias = encode(env, component, "Ljava/lang/Object;").ok().unwrap();
         same(env, &value, &alias);
 
         // A shim class initializer that calls a native runs while the state is free.
         // `EnvType` has not been initialized in this JVM yet, so reading its constant
         // gives the state back first. The initializer reads an unmodelled static field:
-        // counted, and its placeholder is refused to the initializer (#705).
+        // counted, and its answer is that read's placeholder (#705).
         let server = with(|state| {
             state
                 .enum_constant("net/fabricmc/api/EnvType", "SERVER")
@@ -722,6 +888,45 @@ mod tests {
                     );
                     thread::sleep(Duration::from_millis(10));
                 }
+                with(|s| {
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 2);
+                    assert_eq!(s.refusals.len(), 2);
+                });
+                // Each use of the placeholder `counted` stored is refused, naming the counted
+                // call, whether Java or a native sees the use. Storing, capturing and handing
+                // it back answer. Nothing is counted or logged again.
+                let uses = env
+                    .call_static_method(PROBE, "placeholderUses", "()[Ljava/lang/String;", &[])
+                    .and_then(|v| v.l())
+                    .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                let uses = JObjectArray::from(uses);
+                let n = env.get_array_length(&uses).unwrap();
+                let used = "unknown value from counted host call net/minecraft/server/level/ServerLevel#missingReference()Ljava/util/List; was used";
+                let mut messages = Vec::new();
+                for index in 0..n {
+                    let text = env.get_object_array_element(&uses, index).unwrap();
+                    let text: String = env.get_string(&JString::from(text)).unwrap().into();
+                    messages.push(text);
+                }
+                let sites: Vec<_> = messages
+                    .iter()
+                    .map(|m| m.strip_suffix(used).unwrap_or_else(|| panic!("{m}")))
+                    .collect();
+                assert_eq!(
+                    sites,
+                    [
+                        "java/lang/Object#toString()Ljava/lang/String;: ",
+                        "java/lang/Object#hashCode()I: ",
+                        "java/lang/Object#equals(Ljava/lang/Object;)Z: ",
+                        "java/util/List#size()I: ",
+                        "java/lang/Object#toString()Ljava/lang/String;: ",
+                        "java/lang/Object#hashCode()I: ",
+                        "java/lang/Object#equals(Ljava/lang/Object;)Z: ",
+                        "java/lang/Object#toString()Ljava/lang/String;: ",
+                        // The native's refusal names the route it was given the receiver for.
+                        "java/util/List#size()I: ",
+                    ]
+                );
                 with(|s| {
                     assert_eq!(s.backend.host().unknown_host_call_count(), 2);
                     assert_eq!(s.refusals.len(), 2);
