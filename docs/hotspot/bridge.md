@@ -25,7 +25,7 @@ The state's backend is reached as the state's own, so the loader, the sandbox an
 
 ### Native admission and unwind handling
 
-A native is answered on a thread the bridge admitted. A Java-managed thread without admission, or a call after the session closed, raises a counted `Refused` and counts in `outside_context_refusals`. The sandbox's natives give the same answer. Mod code can reach one from a thread the bridge did not admit, such as a JDK thread running a callback. The bridge used to fail there with an uncounted `InternalError`; the call is now refused and the refusal is listed with the others. The Java reaper can only release handles, and Rust verifies that the caller is the reaper before inspecting the slab. Every registered JNI entry goes through H1's `decaf_hotspot::native::boundary`, which turns a Rust panic into an `InternalError` unless a Java exception is already pending.
+A native is answered on a thread the bridge admitted. A Java-managed thread without admission, or a call after the session closed, raises a counted `Refused` and counts in `outside_context_refusals`. The sandbox's natives give the same answer. Mod code can reach one from a thread the bridge did not admit, such as a JDK thread running a callback. The bridge used to fail there with an uncounted `InternalError`; the call is now refused and counted once, in `outside_context_refusals` (or `reentrant_refusals` for a call that came back while the state was borrowed). The `Refused` it throws is marked as already counted, so its constructor does not list it again with the bridge's refusals; the CLI's verdict, the NeoForge census and `embed::take_host` add those counters to the refusals, and before this round they counted a foreign thread's refusal twice. The Java reaper can only release handles, and Rust verifies that the caller is the reaper before inspecting the slab. Every registered JNI entry goes through H1's `decaf_hotspot::native::boundary`, which turns a Rust panic into an `InternalError` unless a Java exception is already pending.
 
 The session lock serializes calls from attached threads and drains in-flight work at shutdown. A native holds it for a fraction of a microsecond and only the shutdown drain and the reaper wait on it, so waiting spins briefly and then yields. An uncontended lock and unlock measured 16 ns with `std::Mutex` and about 5 ns with this lock.
 
@@ -40,7 +40,7 @@ Since main's #705 the session's host answers a counted reference call with its p
 - A route's answer: `encode_value` is the one place host values go out, and it refuses a placeholder there (`Fail::Placeholder`), also inside an `Optional`. The refusal reads `<call site>: unknown value from counted host call <owner#name descriptor> was used`, the interpreter's `UnknownValueUsed` text after the site, which is what H8's harness matches a #705 stop by.
 - A host call the bridge answers without the model session (a static field read, a linked instance call, an allocating model) is finished as the interpreter's `finish_host_call` finishes it: when a reference-producing call was counted during it, its answer is that call's placeholder, `null` included, and is refused naming that call. Before, such a call refused as `counted opaque result` when it answered an object and handed the mod `null` when it answered `null`, where the interpreter's value is a placeholder.
 - Model errors go through `hotspot_api::classify`: only a Java exception the model threw reaches the mod as one, and the use of a placeholder (`UnknownValueUsed`) is a refusal.
-- H6's sandbox: the `model` native refuses a placeholder result, and `Boundary.counted`, which used to answer a counted call's neutral value (null, or an empty collection), refuses when `count` reports `PLACEHOLDER`. A primitive result keeps its counted neutral answer, as in the interpreter. A Java-side model that only counts a call and answers for itself (`InlineExecutor`, the offline HTTP client) is unchanged.
+- H6's sandbox: the `model` native refuses a placeholder result, naming the counted call that produced it (the placeholder's key), as the interpreter's `UnknownValueUsed` does, not the sandbox call that returned it; and `Boundary.counted`, which used to answer a counted call's neutral value (null, or an empty collection), refuses when `count` reports `PLACEHOLDER`. A primitive result keeps its counted neutral answer, as in the interpreter. A Java-side model that only counts a call and answers for itself (`InlineExecutor`, the offline HTTP client) is unchanged.
 
 The interpreter refuses at the first use of a placeholder, HotSpot at its return. So where a mod only stores a counted call's result, the interpreter goes on and HotSpot stops; where the mod uses it, both stop on the same call. `sandbox.rs`'s probe table lists both kinds.
 
@@ -52,10 +52,24 @@ Host → Java, by the declared type:
 
 - A `FileSystem` never crosses as a value: a `Path` crosses as the JDK's own path object, so `Path#getFileSystem` is answered by the JDK. H6 owns what a mod may then do with that path.
 - `Optional` crosses as the JDK's `Optional`, with its payload converted the same way.
+- A `String` is a new Java `String` on each answer, except a stored field's (below).
 - A shim enum value crosses as the real enum constant. The constant is the one whose host value this is: the interpreter identifies two reference texts by their text and two handles by `same_object`. NeoForge's `Dist` constants arrive as `Ref("dist/DEDICATED_SERVER")`, which is text; 16 corpus jars used to stop on `FMLEnvironment#getDist` with "none of `Dist`'s constants".
 - A counted call whose interpreter answer is `null` crosses as Java `null`. The call is already counted, and `null` is observable exactly as the interpreter's `null`. A modelled placeholder (a collection, an opaque codec) still refuses: its identity on the JVM is something the interpreter answers through its models.
 - A Java array argument is read and imported into the runtime before a model call, so a varargs array a mod built reaches models that read its elements. `Component#translatable(String, Object[])` used to stop JEI with "array is not owned by this invocation".
 - An object the *interpreter's* model allocated from a library class has no carrier. Curios' `ModConfigSpec$Builder#configure` answers an `ImmutablePair` allocated in the interpreter's heap. Crossing it needs the model's object fields, which is H4's "no Java object field replication". It is a counted refusal, as before.
+
+### String identity
+
+On the JVM a `String` is an object, and `==` on two of them is identity. The interpreter has no `String` identity: it counts `String#if_acmp`. The bridge cannot count an `if_acmp` that HotSpot runs, so a `String` it hands to Java has an identity the mod can observe, and that identity must be the JVM's.
+
+- **A stored field's `String`** is one object per receiver. `Route::stored_string` marks a route whose real answer is a `String` the receiver keeps in a field: a `String` field read (`getField`/`getStatic`), or an accessor in `routes.rs`'s `STORED_STRING_ACCESSORS`, each checked with `javap -c -p` on the 26.3 server jar to be `getfield; areturn`: `Identifier#getPath` and `Identifier#getNamespace`. `State::stored_string` keeps the `String` such a route answered last for each receiver handle (0 for a static field), and answers that object again while the text is the same, on the lane and the boxed path alike. So `id.getPath() == id.getPath()` is `true`, as on 26.3. The entries leave with the receiver's handle when the reaper releases it. The bridge fixture's `storedStrings` probe checks both paths, and that a released receiver leaves nothing behind.
+- **A built `String`** is a new object on each call, which is the JVM's answer for an accessor that builds it: `Identifier#toString` and `toLanguageKey` concatenate (`invokedynamic makeConcatWithConstants`), and `Component#getString` appends to a `StringBuilder`. `storedStrings` checks that two `toString` calls are two objects.
+
+Open problems, all of them answers where the JVM's identity differs and nothing is counted:
+
+- **Every other `String`-returning virtual route is fresh per call.** Only the two listed accessors are known to return a field. Any other accessor that the real class implements as `getfield; areturn` (a `ModContainer`'s or metadata's id, a `Block`'s description id, a codec's name) answers `==` as `false` where the JVM says `true`. Each one needs its own `javap` check before it joins the list.
+- **The kept `String` is not the one the mod passed in.** `Identifier.fromNamespaceAndPath(ns, path).getPath() == path` is `true` on 26.3, because `Identifier` stores its argument. On the bridge the argument crossed as text, so the first `getPath` makes a new `String` and the comparison is `false`. Likewise two identifiers built from the same literal answer one interned `String` on the JVM and two on the bridge.
+- **A field rewritten with an equal `String`.** A field read keeps its object while the text is unchanged, so a model that stores an equal but distinct `String` between two reads still answers the first object. The bridge has no field writes from Java, so only a model can do that.
 
 ## Calls that come back while the state is borrowed
 
@@ -97,7 +111,7 @@ H3's count-key fixture (`crates/decaf-hotspot/tools/shimgen/test.py`) passes on 
 - H6's reflection rule denied reading a shim's constant field, which the fixture's own `Probe` does with `getDeclaredField("STABLE").getLong(null)`. A shim copies a `static` field's `ConstantValue` from the real class, so HotSpot answers that read exactly as the real class would. `Boundary` lets a read of such a field through, and still refuses every other reflective member of a shim.
 - Its HotSpot phase expected the entrypoint to succeed. The shim refuses `new Surface.ExternalThread()`, whose superclass is a JDK class, and the loader fails a stage in which any refusal was recorded, even one the mod caught. The fixture now expects exactly that failure and exactly that refusal.
 
-The bridge's own fixture covers the adapter's count key against the real bridge. A static inherited call and a protected inherited one are each counted once under the symbolic owner and not under the declaration's.
+The bridge's own fixture covers the adapter's count key against the real bridge. A static inherited call and a protected inherited one are each counted once under the symbolic owner and not under the declaration's. The protected one is also made from a mod class in another package (`probe.mod.CrossPackage`, which reaches the member only as its own subclass, with its own lookup, as a mod's `Entity` subclass does): it links, takes the alias route, and is counted under the class it named.
 
 The inheritance guard finds the method a receiver selects the way linking finds the declaration, public or not. It used to look among public methods only, so a protected method inherited from further up, such as Fabric's `Entity.setSharedFlag`, kept the declaring class's route. The call was then counted under that class instead of the one the mod named.
 
@@ -425,25 +439,27 @@ It fetches H3's lane-stub artifact into `scratch/session-bench-shims/` and print
 | Collective 8.88 | The Fabric entrypoint stops on both at the same counted call, `URL#openConnection` (its update check, #705). The verdict, the listeners it registered before that, and the counted calls. HotSpot also counts the three classes its Fabric loader refused to load (`<load>`), which the interpreter has no loader to count |
 | Nature's Compass 3.3.1 | Verdict, listeners and counted calls after subscriber injection and the loading stages |
 
-The shared interpreter changes this bridge relies on are in `host_ref.rs`, `host_optional.rs`, `host_registry_holder.rs`, `bootstrap_constants.rs`, `dfu_codec.rs`, `host_call_site.rs`, `hotspot_api.rs`, `java_identifier.rs` and `lib.rs` under `crates/horizon-native-java/src`, with the same changes vendored under `mod/src/runtime`. H8's harness, `tools/hotspot_parity.py`, also matches a #705 stop on a counted static field. H10's `src/embed.rs` is ported to the session API (`bridge::scope`, `bridge::close_with_host`, in its `in_session` and `take_host`), and its Runes engine harness (`mod/src/engine_hotspot.rs`, ignored by default) now expects `ran-partial` instead of `ran-hollow`. The HotSpot start also runs the nested bundle-api jar's entrypoint, which the interpreter's root-only start never reaches; that entrypoint reads the counted `ContainerComponentManipulators#ALL_MANIPULATORS` placeholder, and the bridge refuses it (#705). The two verdicts differ because the two starts select different entrypoints.
+The shared interpreter changes this bridge relies on are in `host_ref.rs`, `host_optional.rs`, `host_registry_holder.rs`, `bootstrap_constants.rs`, `dfu_codec.rs`, `host_call_site.rs`, `hotspot_api.rs`, `java_identifier.rs` and `lib.rs` under `crates/horizon-native-java/src`, with the same changes vendored under `mod/src/runtime`. H8's harness, `tools/hotspot_parity.py`, also matches a #705 stop on a counted static field. `host_call_site.rs`'s `linked_common_rows_are_the_general_paths_answer` checks that `StdHost::invoke_linked_instance` answers a registry's `containsKey`, the Forge bus's `post` and a plain list's `size` as `invoke_instance` does, with the same recorded and counted calls. H7's Mixin code reads the host through the session (`src/mixin/mod.rs`'s `record_loads`: `state.backend.host()`). H7's `plugin_decision_from_a_counted_call_counts_the_targets` (`tests/mixin.rs`) had its config plugin compare `Integer.getInteger`'s counted `null`. Since #705 that answer is a placeholder the sandbox refuses at return, so the plugin's selection fails and the launch is refused (the interpreter stops at the same call, at the `!= null`). The test now decides from a counted primitive (`new Date().getTime()`, counted, answering 0), which still exercises a counted selection, and `plugin_decision_from_a_placeholder_refuses_the_selection` pins the reference case: the launch is refused at the Mixin config selection, naming `Integer#getInteger`, and nothing is woven. H3's `tools/shimgen/build.py` and `test.py`, and this bridge's own fixture compile, leave H7's `decaf.rt.mixin.impl` out of their runtime compile: it builds only against the Mixin jars, and none of them runs Mixin. `host_registry_holder.rs`'s vanilla `containsKey` carries a note for #723 (registry entries, on `main`): the no-handle check must stay inside its `Entry::PresentVanilla` case. H10's `src/embed.rs` is ported to the session API (`bridge::scope`, `bridge::close_with_host`, in its `in_session` and `take_host`), and its Runes engine harness (`mod/src/engine_hotspot.rs`, ignored by default) now expects `ran-partial` instead of `ran-hollow`. The HotSpot start also runs the nested bundle-api jar's entrypoint, which the interpreter's root-only start never reaches; that entrypoint reads the counted `ContainerComponentManipulators#ALL_MANIPULATORS` placeholder, and the bridge refuses it (#705). The two verdicts differ because the two starts select different entrypoints.
 
 `crates/horizon-native-java/tests/fixture_bootstrap_constants.rs` checks the constants this branch adds to the interpreter against a Java 25 oracle over the real jars: `MapColor.ICE` and `WATER` with their `id` and `col`, the four NeoForge `PermissionTypes` with their `typeName` and `typeToken`, `BlockPos.CODEC` being present, and Fabric Loader answering `getInstance`, `getGameDir` and `getConfigDir` with the same object on every call. The oracle file says what it does not cover.
 
 ## Parity with the interpreter
 
-H8's harness, `tools/hotspot_parity.py --agentbox`'s payload, ran the 70 corpus jars three times per runtime on agentbox standard-4, with its defaults (90 s timeout, H3's shims `70d9b323f`), on this branch at `hotspot` `c34ac1dd7`. H8's published board ([parity.md](parity.md), base `3abc65f73`) is the comparison point.
+H8's harness, `tools/hotspot_parity.py --agentbox`'s payload, ran the 70 corpus jars three times per runtime on agentbox standard-4, with its defaults (90 s timeout, H3's shims `70d9b323f`), on this branch at `hotspot` `c34ac1dd7`, and again after the rebase onto `940334306` (H7's Mixin, H10's follow-ups) with the re-check's fixes. H8's published board ([parity.md](parity.md), base `3abc65f73`) is the comparison point.
 
-| Grade | H8's board | This branch |
-|---|---:|---:|
-| MATCH | 23 | 25 |
-| HOTSPOT_BETTER | 0 | 0 |
-| HOTSPOT_UNVERIFIED | 9 | 8 |
-| HOTSPOT_WORSE | 9 | 10 |
-| NOT_REACHED | 4 | 3 |
-| DIVERGENT | 24 | 23 |
-| INTERPRETER_CENSUS_BUG | 1 | 1 |
-| PROCESS_FAILURE | 0 | 0 |
-| UNSTABLE | 0 | 0 |
+| Grade | H8's board | This branch on `c34ac1dd7` | On `940334306` |
+|---|---:|---:|---:|
+| MATCH | 23 | 25 | 24 |
+| HOTSPOT_BETTER | 0 | 0 | 0 |
+| HOTSPOT_UNVERIFIED | 9 | 8 | 8 |
+| HOTSPOT_WORSE | 9 | 10 | 11 |
+| NOT_REACHED | 4 | 3 | 3 |
+| DIVERGENT | 24 | 23 | 23 |
+| INTERPRETER_CENSUS_BUG | 1 | 1 | 1 |
+| PROCESS_FAILURE | 0 | 0 | 0 |
+| UNSTABLE | 0 | 0 | 0 |
+
+On `940334306` one jar changed grade: `fabric/CrashAssistant` went from MATCH to WORSE. H7's Mixin now runs its config plugin, which calls `System.setProperty` and drops the answer. That counted reference answer is a placeholder, H6's `Boundary.counted` refuses it at return (#705), and the Mixin config selection fails, so the launch is refused; the interpreter discards the value unused and runs hollow. It is the same cost of refusing at return as the three below. Every other jar kept its grade. The rest of this section describes the `c34ac1dd7` board.
 
 By group: Fabric 18 MATCH, 3 UNVERIFIED, 7 WORSE, 2 NOT_REACHED, 10 DIVERGENT; NeoForge 6, 4, 2, 1, 6 and the census bug; the NeoForge libraries ("oracle") 1, 1, 1, 0, 7.
 
