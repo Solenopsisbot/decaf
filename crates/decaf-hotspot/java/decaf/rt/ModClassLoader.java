@@ -92,10 +92,18 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     public ModClassLoader(String[] jars, String facts, ClassLoader parent) throws IOException {
+        this(jars, facts, parent, "");
+    }
+
+    /**
+     * @param cacheContext H7: the weave context ({@code decaf.rt.mixin.Weaving#context}), which
+     *     names the rewrite cache file alongside the jars and facts; empty without a weave
+     */
+    protected ModClassLoader(String[] jars, String facts, ClassLoader parent, String cacheContext) throws IOException {
         super(urls(jars), parent);
         inputs.childFirst(this::childFirst);
         Boundary.initializeLogging();
-        rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass());
+        rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass(), cacheContext);
         // Facts are scanned in place: a cold JVM must not load BufferedReader or the regex engine
         // (String.split compiles a Pattern) on the way to the first mod.
         byte[] raw = Files.readAllBytes(Path.of(facts));
@@ -199,7 +207,13 @@ public class ModClassLoader extends URLClassLoader {
     protected Class<?> findClass(String name) throws ClassNotFoundException {
         String path = name.replace('.', '/') + ".class";
         URL url = findResource(path);
-        if (url == null) throw new ClassNotFoundException(name);
+        if (url == null) {
+            // H7 (docs/hotspot/mixin.md): a class Mixin generates has no resource.
+            byte[] generated = generateClass(name);
+            if (generated == null) throw new ClassNotFoundException(name);
+            generated = transform(generated);
+            return defineClass(name, generated, 0, generated.length);
+        }
         byte[] bytes;
         try (InputStream in = ClassInputs.open(url)) {
             bytes = in.readAllBytes();
@@ -207,9 +221,63 @@ public class ModClassLoader extends URLClassLoader {
             throw new ClassNotFoundException(name, e);
         }
         long t0 = System.nanoTime();
-        bytes = transform(bytes, RewriteCache.key(url, null));
+        // H7: weave first, then H6's rewrite of the woven bytes. A woven class's cache entry
+        // is keyed by the woven bytes too: they reflect every config, mixin, plugin answer
+        // and the Mixin build, none of which the jar's own fingerprint covers.
+        String key = RewriteCache.key(url, null);
+        byte[] woven = weave(name, bytes);
+        if (woven != bytes) {
+            key += "\nmixin " + ClassInputs.digest(woven);
+            // H7: H6's hierarchy queries read the woven class, mixin-added supertypes included.
+            inputs.woven(name.replace('.', '/'), woven);
+            sandbox.woven(name.replace('.', '/'));
+        }
+        bytes = transform(woven, key);
         transformNanos += System.nanoTime() - t0;
         return defineClass(name, bytes, 0, bytes.length);
+    }
+
+    /**
+     * H7: Mixin starts selecting. Until {@link #weaveTargets}, H6 treats every local class as
+     * a possible mixin target and the rewrite cache is bypassed.
+     */
+    protected void weaveSelecting() {
+        inputs.selecting();
+    }
+
+    /**
+     * H7: Mixin has selected. {@code targets} holds the classes the mixins it will apply
+     * target (binary names), each with a digest of those mixins. The rewrite cache records
+     * them by that value, never as implied by the jar, and H6 fails closed on a call it
+     * cannot resolve through one (see Rewrite).
+     */
+    protected void weaveTargets(java.util.Map<String, String> targets) {
+        var internal = new java.util.HashMap<String, String>();
+        targets.forEach((name, mixins) -> internal.put(name.replace('.', '/'), mixins));
+        inputs.kept(internal);
+    }
+
+    /**
+     * H7: Mixin selected a config a mod added late. {@code targets} replaces the kept
+     * targets, and the rewrite cache is bypassed for the rest of the launch: its entries,
+     * and those this launch stored, were made for the first selection.
+     */
+    protected void weaveReselected(java.util.Map<String, String> targets) {
+        weaveTargets(targets);
+        inputs.bypassCache();
+    }
+
+    /**
+     * H7: the class Mixin makes of {@code bytes}, or {@code bytes} itself when nothing
+     * targets it. This loader applies no mixins; {@code FabricClassLoader} does.
+     */
+    protected byte[] weave(String name, byte[] bytes) {
+        return bytes;
+    }
+
+    /** H7: the bytes of a class Mixin generates (no resource supplies it), or null. */
+    protected byte[] generateClass(String name) {
+        return null;
     }
 
     byte[] transform(byte[] bytes) {
@@ -223,7 +291,9 @@ public class ModClassLoader extends URLClassLoader {
 
     private byte[] transform(byte[] bytes, String key) {
         var cache = rewriteCache.forClass(key);
-        if (cache == null) return rewriteClass(bytes);
+        // H7: while Mixin selects, which classes it weaves is not known (ClassInputs.selecting),
+        // and after a late config the cache's entries name another selection.
+        if (cache == null || !inputs.cacheable()) return rewriteClass(bytes);
         byte[] cached = cache.lookup(key, bytes);
         if (cached != null) {
             cacheHits++;

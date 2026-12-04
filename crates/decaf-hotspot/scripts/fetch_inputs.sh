@@ -3,3 +3,5 @@
 export PATH=/opt/jdk25/bin:/root/.cargo/bin:$PATH JAVA_HOME=/opt/jdk25
 mkdir -p scratch
 curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot-spike/libs.tgz" | tar xz -C scratch
+# H7: the Mixin runtime (sponge-mixin, ASM, MixinExtras), pinned by SHA-256.
+. crates/decaf-hotspot/scripts/fetch_mixin.sh scratch/libs

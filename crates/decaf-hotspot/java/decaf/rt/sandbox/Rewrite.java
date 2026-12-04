@@ -60,6 +60,17 @@ public final class Rewrite {
         this.inputs = inputs;
     }
 
+    /**
+     * H7 (docs/hotspot/mixin.md): {@code type} (internal name) is defined from woven bytes,
+     * which {@link ClassInputs#woven} now answers. Forget its shape and every chain and site
+     * resolved through it: a class rewritten earlier may have read its jar bytes.
+     */
+    public void woven(String type) {
+        shapes.remove(type);
+        chains.values().removeIf(chain -> chain.inputs().contains(type));
+        sites.values().removeIf(resolution -> resolution.inputs().contains(type));
+    }
+
     public void validate(ClassModel model) {
         if (model.methods().stream().anyMatch(m -> (m.flags().flagsMask() & ClassFile.ACC_NATIVE) != 0)) {
             throw Bridge.refuse(model.thisClass().asInternalName() + "#native member");
@@ -106,6 +117,14 @@ public final class Rewrite {
                 name = "$decaf$sandbox$" + suffix++;
             } while (!names.add(name));
             MethodTypeDesc type = old.invocationType();
+            // A static implementation's captured parameters must be exactly the call site's
+            // captured types (LambdaMetafactory). A bound method reference such as
+            // b::parallelStream captures the receiver as its static type (Bag) while the
+            // handle's owner may be a supertype (Collection), so take the call site's types.
+            MethodTypeDesc captured = i.typeSymbol();
+            for (int p = 0; p < captured.parameterCount() && p < type.parameterCount(); p++) {
+                type = type.changeParameterType(p, captured.parameterType(p));
+            }
             forwarders.add(new Forwarder(name, type, site));
             DirectMethodHandleDesc.Kind kind = isInterface ? DirectMethodHandleDesc.Kind.INTERFACE_STATIC
                     : DirectMethodHandleDesc.Kind.STATIC;
@@ -256,6 +275,19 @@ public final class Rewrite {
 
         Chain chain = chains.computeIfAbsent(owner, this::chain);
         dependencies.addAll(chain.inputs);
+        // H7 (docs/hotspot/mixin.md): a call this hierarchy does not declare, through a class a
+        // selected mixin targets, may reach a method the weave adds, including a JDK default
+        // method of an interface the mixin adds. This rewrite may run before that class is
+        // woven, so the site goes through the boundary, which counts it if the woven receiver
+        // inherits a JDK method there and runs it directly otherwise. Every non-static kind:
+        // an invokespecial ({@code super.parallelStream()} in a subclass of the target)
+        // reaches an inherited default the same way. A static call cannot: interface statics
+        // are not inherited, and a mixin cannot change a class's superclass.
+        if (member.kind != 1 && chain.inputs.stream().anyMatch(inputs::keptTarget)
+                && declaration(owner, key, new HashSet<>(), dependencies).isEmpty()) {
+            return new Resolution(new Site(owner, name, descriptor, Action.COUNT, member.kind),
+                    Set.copyOf(dependencies));
+        }
         boolean monitor = name.equals("wait") || name.equals("notify") || name.equals("notifyAll");
         if (monitor || chain.gatedOwners.stream().anyMatch(parent ->
                 Policy.direct(parent, name, descriptor) != Action.PASS)) {

@@ -68,7 +68,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     let t = Instant::now();
     let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));
     let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
-    if let Some(plan) = &fabric {
+    if let Some(plan) = &mut fabric {
+        // H7: opening also records a failed Mixin selection as a bootstrap failure.
         plan.open(&mut env, &jfacts)?;
     } else {
         let mut paths = vec![path.display().to_string()];
@@ -186,6 +187,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     if let Some(plan) = &fabric {
         report["nested_entrypoints"] = json!(plan.nested_entrypoints);
         report["mixin_configs"] = json!(plan.configs);
+        // H7: what the real Mixin wove, or null when it did not run.
+        report["mixin"] = crate::mixin::summary(&mut env)?.into();
         report["entrypoint_stages"] =
             json!(entrypoints.iter().map(|(kind, _)| kind).collect::<Vec<_>>());
     } else {

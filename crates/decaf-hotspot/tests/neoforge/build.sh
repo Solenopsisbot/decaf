@@ -3,7 +3,9 @@ set -eu
 crate=$1
 fixture=$crate/tests/neoforge
 mkdir -p runtime annotations nested mod/META-INF/jarjar
-find "$crate/java" -name '*.java' -not -path '*/fixtures/*' > sources
+# H7: decaf.rt.mixin.impl needs the Mixin jars; NeoForge does not weave (yet) and the
+# runtime finds the weaver reflectively, so leave it out.
+find "$crate/java" -name '*.java' -not -path '*/fixtures/*' -not -path '*/mixin/impl/*' > sources
 javac --release 25 -d runtime @sources "$crate"/tools/shimgen/*.java
 java -cp runtime decaf.rt.ShimGen "$fixture/facts.txt" shims
 javac --release 25 -d annotations "$fixture/Mod.java" "$fixture/EventBusSubscriber.java" "$fixture/SubscribeEvent.java"

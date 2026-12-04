@@ -3,6 +3,7 @@ package decaf.rt.fabric;
 import decaf.rt.ModClassLoader;
 import decaf.rt.sandbox.Rewrite;
 import decaf.rt.Refused;
+import decaf.rt.mixin.Weaving;
 import java.io.IOException;
 import java.net.URL;
 import java.lang.classfile.*;
@@ -23,14 +24,67 @@ final class FabricClassLoader extends ModClassLoader {
             .flatMap(module -> module.getPackages().stream()).collect(Collectors.toUnmodifiableSet());
     private final Map<String, Integer> refused = new HashMap<>();
     private final AtomicIntegerArray counts;
-    private final int refusedLength;
+    /** H7: counted loads made on each thread, for Weaving.Owners.countedLoads. */
+    private static final ThreadLocal<long[]> COUNTED_LOADS = ThreadLocal.withInitial(() -> new long[1]);
+    /** Per index of {@link #counts}: whether a load of that class is refused as well as counted. */
+    private final boolean[] refuses;
+    /** H7: the real Mixin weave for this mod set, or null when the Mixin libraries are absent. */
+    final Weaving weaving;
 
-    FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted) throws IOException {
-        super(jars, facts, FabricClassLoader.class.getClassLoader());
-        refusedLength = refused.length;
-        counts = new AtomicIntegerArray(refused.length + counted.length);
-        for (int i = 0; i < counted.length; i++) this.refused.put(counted[i], refused.length + i);
-        for (int i = 0; i < refused.length; i++) this.refused.put(refused[i], i);
+    /**
+     * @param weaveRefused classes H5a refuses because a selected weave changes them (H7)
+     * @param weaveCounted classes H5a counts for the same reason, and classes whose static
+     *     state only an interpreted config plugin set
+     * @param mixinRows {@link Weaving#open}'s rows; when the real Mixin runs, it weaves those
+     *     classes and runs those plugins itself, so the two weave lists are not applied. The
+     *     counts array keeps all four lists in order: refused, counted, weaveRefused, weaveCounted.
+     */
+    FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
+            String[] weaveCounted, String side, String[] mixinRows) throws IOException {
+        // H7: the weave context names the rewrite cache file (docs/hotspot/mixin.md, "Load path").
+        super(jars, facts, FabricClassLoader.class.getClassLoader(), Weaving.context(side, mixinRows));
+        String[][] lists = {refused, counted, weaveRefused, weaveCounted};
+        int total = 0;
+        for (String[] list : lists) total += list.length;
+        counts = new AtomicIntegerArray(total);
+        refuses = new boolean[total];
+        // H7 (docs/hotspot/mixin.md): no config, no Mixin, and no startup cost. Opening reads
+        // configs and class bytes but loads no mod class: selection waits for start().
+        weaving = mixinRows.length == 0 ? null : Weaving.open(this, new Weaving.Owners() {
+            @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
+            @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
+            @Override public long countedLoads() { return COUNTED_LOADS.get()[0]; }
+            @Override public void reselected(java.util.Map<String, String> kept) { weaveReselected(kept); }
+        }, side, mixinRows);
+        // H7: until startWeaving, plugins may still choose which mixins apply.
+        if (weaving != null) weaveSelecting();
+        int[] start = new int[lists.length];
+        for (int l = 0, at = 0; l < lists.length; at += lists[l].length, l++) start[l] = at;
+        // A class on a refused list wins over the same class on a counted one.
+        for (int l : weaving == null ? new int[] {3, 1, 2, 0} : new int[] {1, 0}) {
+            for (int i = 0; i < lists[l].length; i++) {
+                this.refused.put(lists[l][i], start[l] + i);
+                refuses[start[l] + i] = l == 0 || l == 2;
+            }
+        }
+    }
+
+    /** H7: where this loader takes a class from, as {@link #loadClass} decides it. */
+    private int owner(String name) {
+        String path = name.replace('.', '/') + ".class";
+        if (!parentFirst(name) && findResource(path) != null) return Weaving.MOD;
+        if (getParent().getResource(path) != null) return Weaving.PARENT;
+        return findResource(path) != null ? Weaving.MOD : Weaving.ABSENT;
+    }
+
+    @Override
+    protected byte[] weave(String name, byte[] bytes) {
+        return weaving == null ? bytes : weaving.weave(name, bytes);
+    }
+
+    @Override
+    protected byte[] generateClass(String name) {
+        return weaving == null ? null : weaving.generate(name);
     }
 
     int[] refusedCounts() {
@@ -54,7 +108,9 @@ final class FabricClassLoader extends ModClassLoader {
                 || name.startsWith("org.slf4j.")
                 || name.startsWith("it.unimi.dsi.fastutil.") || name.startsWith("io.netty.")
                 || name.startsWith("org.apache.") || name.startsWith("org.joml.")
-                || name.startsWith("org.lwjgl.") || name.startsWith("org.objectweb.asm.");
+                || name.startsWith("org.lwjgl.") || name.startsWith("org.objectweb.asm.")
+                // H7: Mixin and the MixinExtras the host runs, as Knot shares them with every mod.
+                || name.startsWith("org.spongepowered.") || name.startsWith("com.llamalad7.mixinextras.");
     }
 
     private static boolean entrypointQuery(CodeElement element) {
@@ -108,10 +164,21 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
         Integer index = refused.get(name);
+        // H7: with the real Mixin running, a mixin package is Mixin's to enforce, as on Knot.
+        // H5a's model of it would refuse the plugin loads Mixin itself makes there.
+        if (index != null && weaving != null && weaving.mixinPackage(name)) index = null;
         if (index != null) {
             counts.incrementAndGet(index);
-            if (index < refusedLength) throw new Refused("Mixin transformation of " + name + " failed");
+            COUNTED_LOADS.get()[0]++;
+            if (refuses[index]) throw new Refused("Mixin transformation of " + name + " failed");
         }
+        Class<?> type = select(name, resolve);
+        // H7: a class whose weave is uncertain counts on every load, a parent library's too.
+        if (weaving != null) weaving.loaded(name);
+        return type;
+    }
+
+    private Class<?> select(String name, boolean resolve) throws ClassNotFoundException {
         if (parentFirst(name)) return super.loadClass(name, resolve);
         synchronized (getClassLoadingLock(name)) {
             Class<?> type = findLoadedClass(name);
@@ -121,6 +188,19 @@ final class FabricClassLoader extends ModClassLoader {
             }
             if (resolve) resolveClass(type);
             return type;
+        }
+    }
+
+    /**
+     * H7 (docs/hotspot/mixin.md): Mixin selects every config, running plugin {@code onLoad},
+     * {@code getMixins} and {@code shouldApplyMixin}, then H6 learns the targets of the mixins
+     * it will apply. That happens even when selection fails: every later weave refuses then.
+     */
+    void startWeaving() {
+        try {
+            weaving.start();
+        } finally {
+            weaveTargets(weaving.keptTargets());
         }
     }
 }
