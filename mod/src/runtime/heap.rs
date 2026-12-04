@@ -3283,6 +3283,8 @@ mod tests {
             "packet_types",
             "identifier_objects",
             "deferred_registers",
+            "deferred_bus_registered",
+            "deferred_bus_unknown",
             "saved_data",
             "neoforge_attachments",
             "neoforge_bus",

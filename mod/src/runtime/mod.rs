@@ -4560,6 +4560,14 @@ pub struct StdHost {
     /// namespace), by the register handle's key; `None` when the namespace
     /// was not text (`host_ids.rs`).
     deferred_registers: BTreeMap<String, Option<(Value, String)>>,
+    /// The `DeferredRegister`s whose `register(IEventBus)` the host saw: only
+    /// their entries join the registry at the `RegisterEvent`
+    /// (`host_registry.rs`, #721 review).
+    deferred_bus_registered: BTreeSet<String>,
+    /// A `DeferredRegister` handed to a `register(IEventBus)` the host could
+    /// not model (an opaque bus): whether its entries join the registry is
+    /// unknown, so membership for its ids is counted.
+    deferred_bus_unknown: BTreeSet<String>,
     /// The registries this jar built and registered itself
     /// (`FabricRegistryBuilder.buildAndRegister`), by id: the only ones whose
     /// every entry the host saw registered (`registry_contents.rs`).
@@ -5034,6 +5042,8 @@ impl StdHost {
             packet_types: BTreeMap::new(),
             identifier_objects: BTreeMap::new(),
             deferred_registers: BTreeMap::new(),
+            deferred_bus_registered: BTreeSet::new(),
+            deferred_bus_unknown: BTreeSet::new(),
             jar_registries: BTreeSet::new(),
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
@@ -17415,7 +17425,24 @@ impl Host for StdHost {
                 | "net/neoforged/neoforge/registries/DeferredRegister$DataComponents",
                 "register",
                 "(Lnet/neoforged/bus/api/IEventBus;)V",
-            ) => Ok(Value::Void),
+            ) => {
+                // NeoForge's listener is what puts this register's entries into the
+                // registry; a register never handed to a bus never registers them
+                // (`host_registry.rs`, `deferred_register_state`). Only a mod bus
+                // handle the host made is known: the game bus (wrong event) and an
+                // opaque bus leave it unknown, and that membership is counted.
+                if let Some((key, _)) = host_deferred_register::parts(receiver) {
+                    let known_mod_bus = args
+                        .first()
+                        .is_some_and(|bus| crate::runtime::host_events::is_game_bus(bus) == Some(false));
+                    if known_mod_bus {
+                        self.deferred_bus_registered.insert(key.to_owned());
+                    } else {
+                        self.deferred_bus_unknown.insert(key.to_owned());
+                    }
+                }
+                Ok(Value::Void)
+            }
             (
                 "net/neoforged/neoforge/registries/RegisterEvent",
                 "register",
