@@ -30,6 +30,8 @@ mod mixin;
 #[path = "bin/parity.rs"]
 mod parity;
 mod sandbox;
+/// H9: pack-scale measurements (docs/hotspot/scale.md).
+mod scale;
 
 use decaf_hotspot::vm::{Vm, VmConfig, VmError};
 use horizon_native_java::{StdHost, Value};

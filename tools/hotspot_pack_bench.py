@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+"""H9 pack-scale harness for Decaf-on-HotSpot (docs/hotspot/scale.md).
+
+Loads N Fabric mods into ONE JVM through the real launcher path (H5a's resolver and
+loader, H6's sandbox rewrite, H7's Mixin, H2's bridge, H4's model session):
+``decaf-hotspot run --kind fabric JAR...``, dedicated-server side, under ``unshare -rn``.
+It records wall time by phase, RSS, heap after GC, metaspace and code cache, for every
+combination of pack size, application archive (none, CDS, AOT) and rewrite cache (cold,
+warm), under H1's ``lowmem`` profile, and the interpreter's shared host
+(``pack-memory-slope shared``) on exactly the same jars.
+
+How the pack is built:
+
+* **Base set.** Each of the corpus's Fabric jars is launched alone; a jar that is refused
+  before an entrypoint runs (a missing dependency, client-only on the server, a failed
+  Mixin selection) cannot be part of a pack that boots, because real Fabric would stop the
+  whole launch. The rest are added greedily, in name order and in repeated passes so a
+  dependency can come later, keeping a jar only if the pack still launches with it. Every
+  prefix of the base set therefore launches.
+* **Replicas.** To reach 100 and 200 mods the base set repeats, as the interpreter's
+  ``tools/pack-memory-slope/prepare.py`` does, but each replica is a distinct mod:
+  ``crates/decaf-hotspot/tools/scale/Relocate.java`` moves every class the jar defines
+  under ``decaf_r<k>/`` (descriptors, signatures, frames, annotations and string constants
+  that name an own class), and this script suffixes the mod id and ``provides`` with
+  ``_r<k>`` and renames and rewrites the Mixin configs, refmaps, entrypoints and service
+  files to match. A byte-identical copy would cost HotSpot nearly nothing (one class loader:
+  the first jar wins every class name), which is not what a real 200-mod pack costs.
+  Nested jars stay shared libraries, as in a real pack. Dependencies still name the
+  originals, which are always in the pack first.
+
+Modes:
+
+    hotspot_pack_bench.py --agentbox [--sizes 10,50,100,200] [--reps 3]
+        build in the agentbox sandbox ``decaf-hs-scale``, run everything there, pull
+        scratch/results/scale.json, then print the tables.
+    hotspot_pack_bench.py run --bin B --cp CP --facts F --corpus DIR --asm A:B --out DIR
+        (inside the sandbox) the measurement itself.
+    hotspot_pack_bench.py table scratch/results/scale.json
+        Markdown tables from a result file.
+
+The rewrite cache lives in one fixed directory, emptied before a cold run, because its path
+is a JVM option and the archive key covers JVM options: a fresh path per run would retrain
+the archive inside the timed run.
+"""
+import argparse
+import json
+import os
+import shlex
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SPIKE = ROOT / "crates/decaf-hotspot"
+DEFAULT_OUTPUT = Path("scratch/results/scale.json")
+ARCHIVES = ("none", "cds", "aot")
+CACHES = ("cold", "warm")
+
+
+# --------------------------------------------------------------------------------------
+# Replicas
+# --------------------------------------------------------------------------------------
+
+def class_name(entry: str):
+    """The internal name of a class entry, as Relocate.className computes it."""
+    if not entry.endswith(".class") or entry.endswith("module-info.class"):
+        return None
+    name = entry[: -len(".class")]
+    if name.startswith("META-INF/versions/"):
+        rest = name[len("META-INF/versions/"):]
+        return rest.split("/", 1)[1] if "/" in rest else None
+    return None if name.startswith("META-INF/") else name
+
+
+def map_text(text: str, own: set, prefix: str) -> str:
+    """Relocate.mapText: an own class's internal or binary name, or L<own>; inside a string."""
+    if text in own:
+        return prefix + text
+    internal = text.replace(".", "/")
+    if internal != text and internal in own:
+        return (prefix + internal).replace("/", ".")
+    out, at = [], 0
+    while True:
+        start = text.find("L", at)
+        if start < 0:
+            break
+        end = text.find(";", start)
+        if end < 0:
+            break
+        name = text[start + 1:end]
+        if name in own:
+            out.append(text[at:start + 1] + prefix + name)
+            at = end
+        else:
+            out.append(text[at:start + 1])
+            at = start + 1
+    out.append(text[at:])
+    return "".join(out)
+
+
+def map_json(value, own, prefix):
+    """Every string in a JSON value (keys too) through map_text."""
+    if isinstance(value, str):
+        return map_text(value, own, prefix)
+    if isinstance(value, list):
+        return [map_json(v, own, prefix) for v in value]
+    if isinstance(value, dict):
+        return {map_text(k, own, prefix): map_json(v, own, prefix) for k, v in value.items()}
+    return value
+
+
+def entry_class(text: str, own, prefix):
+    """A fabric.mod.json entrypoint value: ``a.b.C``, ``a.b.C::member``."""
+    cls, sep, member = text.partition("::")
+    return map_text(cls, own, prefix) + sep + member
+
+
+def renamed(path: str, k: int) -> str:
+    head, _, tail = path.rpartition("/")
+    return (head + "/" if head else "") + f"decaf_r{k}_" + tail
+
+
+def finish_replica(relocated: Path, original: Path, out: Path, k: int):
+    """Rewrite the metadata of a jar Relocate produced: ids, entrypoints, Mixin configs and
+    refmaps (renamed, so two copies never name one config path), and service files."""
+    prefix = f"decaf_r{k}/"
+    with zipfile.ZipFile(original) as src:
+        own = {n for n in map(class_name, src.namelist()) if n}
+    with zipfile.ZipFile(relocated) as src:
+        entries = {i.filename: src.read(i) for i in src.infolist()}
+    meta = json.loads(entries["fabric.mod.json"].decode("utf-8-sig"), strict=False)
+    meta["id"] = f"{meta['id']}_r{k}"
+    if "provides" in meta:
+        meta["provides"] = [f"{a}_r{k}" for a in meta["provides"]]
+    for kind, values in meta.get("entrypoints", {}).items():
+        meta["entrypoints"][kind] = [
+            entry_class(v, own, prefix) if isinstance(v, str)
+            else {**v, "value": entry_class(v["value"], own, prefix)} for v in values]
+    configs = {}
+    mixins = []
+    for item in meta.get("mixins", []):
+        path = item if isinstance(item, str) else item["config"]
+        configs[path] = renamed(path, k)
+        mixins.append(configs[path] if isinstance(item, str) else {**item, "config": configs[path]})
+    if mixins:
+        meta["mixins"] = mixins
+    entries["fabric.mod.json"] = json.dumps(meta, ensure_ascii=False).encode()
+    for path, new in configs.items():
+        if path not in entries:
+            continue
+        config = json.loads(entries.pop(path).decode("utf-8-sig"), strict=False)
+        if "package" in config:
+            config["package"] = map_text(config["package"].replace(".", "/"), own_packages(own), prefix
+                                         ).replace("/", ".")
+        if "plugin" in config:
+            config["plugin"] = map_text(config["plugin"], own, prefix)
+        refmap = config.get("refmap")
+        if refmap and refmap in entries:
+            config["refmap"] = renamed(refmap, k)
+            data = json.loads(entries.pop(refmap).decode("utf-8-sig"), strict=False)
+            entries[config["refmap"]] = json.dumps(map_json(data, own, prefix)).encode()
+        entries[new] = json.dumps(config).encode()
+    for name in [n for n in entries if n.startswith("META-INF/services/") and not n.endswith("/")]:
+        service = name[len("META-INF/services/"):]
+        lines = entries.pop(name).decode("utf-8", "replace").splitlines()
+        body = "\n".join(map_text(line.strip(), own, prefix) if line.strip() and not line.lstrip().startswith("#")
+                         else line for line in lines) + "\n"
+        entries["META-INF/services/" + map_text(service, own, prefix)] = body.encode()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dest:
+        for name, data in entries.items():
+            dest.writestr(name, data)
+
+
+def own_packages(own: set) -> set:
+    """Every package (internal form) that holds an own class, for a Mixin config's package."""
+    packages = set()
+    for name in own:
+        while "/" in name:
+            name = name.rsplit("/", 1)[0]
+            packages.add(name)
+    return packages
+
+
+def make_replicas(base: list, size: int, out: Path, asm: str) -> list:
+    """The pack's slots: the base set, then relocated replicas of it, cycle 2, 3, ..."""
+    slots = list(base)
+    jobs = []
+    k = 2
+    while len(slots) + len(jobs) < size:
+        for path in base:
+            if len(slots) + len(jobs) >= size:
+                break
+            jobs.append((path, out / f"r{k}-{path.name}", k))
+        k += 1
+    if not jobs:
+        return slots[:size]
+    classes = out / "relocate-classes"
+    classes.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["javac", "--release", "25", "-nowarn", "-cp", asm, "-d", str(classes),
+                    str(SPIKE / "tools/scale/Relocate.java")], check=True)
+    plan = out / "relocate-jobs.tsv"
+    plan.write_text("".join(f"{src}\t{dst}.tmp\tdecaf_r{k}/\n" for src, dst, k in jobs))
+    subprocess.run(["java", "-cp", f"{asm}{os.pathsep}{classes}", "Relocate", str(plan)], check=True)
+    for src, dst, k in jobs:
+        finish_replica(Path(f"{dst}.tmp"), src, dst, k)
+        Path(f"{dst}.tmp").unlink()
+        slots.append(dst)
+    return slots
+
+
+# --------------------------------------------------------------------------------------
+# Processes
+# --------------------------------------------------------------------------------------
+
+def child(cmd, env, timeout, stdout=None):
+    """Run one process and return (returncode, peak RSS KiB, wall seconds, stdout, stderr)."""
+    start = time.monotonic()
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen([str(c) for c in cmd], env=env, stdout=out, stderr=err)
+        deadline = start + timeout
+        status = rusage = None
+        while True:
+            pid, status, rusage = os.wait4(proc.pid, os.WNOHANG)
+            if pid:
+                break
+            if time.monotonic() > deadline:
+                proc.kill()
+                pid, status, rusage = os.wait4(proc.pid, 0)
+                status = -9
+                break
+            time.sleep(0.01)
+        wall = time.monotonic() - start
+        code = os.waitstatus_to_exitcode(status) if status != -9 else -9
+        out.seek(0)
+        err.seek(0)
+        return code, rusage.ru_maxrss, wall, out.read().decode("utf-8", "replace"), err.read().decode(
+            "utf-8", "replace")
+
+
+class HotSpot:
+    def __init__(self, args, out: Path):
+        self.args = args
+        self.out = out
+        self.rewrite = out / "rewrite-cache"
+        self.archives = {mode: out / f"archive-{mode}" for mode in ARCHIVES}
+
+    def env(self, archive: str, extra=""):
+        env = dict(os.environ)
+        env["DECAF_JVM_PROFILE"] = "lowmem"
+        env["DECAF_SCALE_GC"] = "1"
+        env["DECAF_JVM_OPTS"] = f"-Ddecaf.rewrite.cache={self.rewrite} {extra}".strip()
+        env.pop("DECAF_ARCHIVE_MODE", None)
+        if archive != "none":
+            env["DECAF_ARCHIVE_MODE"] = archive
+            env["DECAF_ARCHIVE_DIR"] = str(self.archives[archive])
+            self.archives[archive].mkdir(parents=True, exist_ok=True)
+        env["LANG"] = "C.UTF-8"
+        env["TZ"] = "UTC"
+        return env
+
+    def clear_cache(self):
+        shutil.rmtree(self.rewrite, ignore_errors=True)
+        self.rewrite.mkdir(parents=True)
+
+    def launch(self, jars, archive="none", label="", extra="", wrap=()):
+        report = self.out / "report.json"
+        report.unlink(missing_ok=True)
+        cmd = ["unshare", "-rn", "--", *wrap, self.args.bin, "run", "--kind", "fabric", "--facts", self.args.facts,
+               "--cp", self.args.cp, "--report-file", report, *jars]
+        code, maxrss, wall, out, err = child(cmd, self.env(archive, extra), self.args.timeout)
+        self.last_stdout = out
+        try:
+            data = json.loads(report.read_text())
+        except (OSError, ValueError) as e:
+            data = {"status": "unparsable", "error": str(e)}
+        data["_process"] = {"exit": code, "maxrss_kib": maxrss, "wall_s": wall, "stderr_tail": err[-2000:],
+                            "label": label}
+        return data
+
+
+def booted(report) -> bool:
+    """The launch reached its entrypoints: no resolution refusal, no bootstrap or Mixin
+    selection failure. A mod whose own entrypoint fails still counts: Decaf records the
+    failure and the rest of the pack runs."""
+    return report.get("status") == "ok" and report.get("booted") is True
+
+
+def select_base(hs: HotSpot, corpus: Path, log):
+    jars = sorted((corpus / "fabric").glob("*.jar"))
+    single = {}
+    hs.clear_cache()
+    for jar in jars:
+        r = hs.launch([jar], label=f"single {jar.name}")
+        single[jar.name] = {"booted": booted(r), "verdict": r.get("verdict"), "status": r.get("status"),
+                            "error": r.get("error"), "failed": r.get("failed", [])[:3]}
+        log(f"single {jar.name}: {single[jar.name]['status']} {single[jar.name]['verdict']} "
+            f"{'booted' if single[jar.name]['booted'] else 'REFUSED'} {r.get('error') or ''}")
+    candidates = [j for j in jars if single[j.name]["booted"]]
+    base = []
+    changed = True
+    while changed:
+        changed = False
+        for jar in list(candidates):
+            r = hs.launch(base + [jar], label=f"greedy {jar.name}")
+            if booted(r):
+                base.append(jar)
+                candidates.remove(jar)
+                changed = True
+            log(f"greedy +{jar.name}: {'kept' if jar in base else 'dropped'} ({r.get('verdict')}, "
+                f"{(r.get('error') or '; '.join(r.get('failed', [])[:1]))[:160]})")
+    return base, single, [j.name for j in candidates]
+
+
+# --------------------------------------------------------------------------------------
+# Measurements
+# --------------------------------------------------------------------------------------
+
+def hotspot_row(r):
+    """One run's measurements, flattened."""
+    t = r.get("timing", {})
+    rss = r.get("rss_kib", {})
+    sc = r.get("scale", {})
+    phases = {k: v["ms"] for k, v in sc.get("phases", {}).items()}
+    counts = {k: v["count"] for k, v in sc.get("phases", {}).items()}
+    entry = t.get("load_and_entry_ms", 0) - t.get("open_ms", 0)
+    inside = sum(v for k, v in phases.items() if k not in ("loader", "mixin_open", "mixin_select"))
+    return {
+        "status": r.get("status"), "verdict": r.get("verdict"),
+        "entrypoints": len(r.get("entrypoints", [])), "failed": len(r.get("failed", [])),
+        "counted": r.get("unknown_host_call_count"), "refusals": len(r.get("bridge_refusals", [])),
+        "registrations": len(r.get("registrations", [])),
+        "mixin_woven": len((r.get("mixin") or {}).get("woven_classes") or []) if isinstance(r.get("mixin"), dict) else None,
+        "total_ms": t.get("total_ms"), "resolve_ms": t.get("seed_ms"), "jvm_create_ms": t.get("jvm_create_ms"),
+        "open_ms": t.get("open_ms"), "entry_ms": entry,
+        "loader_ms": phases.get("loader"), "mixin_select_ms": (phases.get("mixin_open") or 0)
+        + (phases.get("mixin_select") or 0),
+        "shim_parent_ms": phases.get("parent"), "missing_ms": phases.get("missing"),
+        "lookup_ms": (phases.get("lookup") or 0) + (phases.get("read") or 0),
+        "weave_ms": phases.get("weave"), "rewrite_ms": phases.get("rewrite"), "define_ms": phases.get("define"),
+        # Entrypoint wall time not inside a class-loading hook: mod code, linking,
+        # verification, class initialization, host calls.
+        "run_ms": entry - inside,
+        "parent_loads": counts.get("parent"), "mod_defines": counts.get("define"),
+        "classes_loaded": sc.get("classes_loaded"), "cache_hits": sc.get("rewrite_cache_hits"), "classes_transformed": t.get("classes_transformed"),
+        "rss_after_vm_mib": rss.get("after_vm", 0) / 1024, "rss_after_entry_mib": rss.get("after_entry", 0) / 1024,
+        "peak_rss_mib": r.get("_process", {}).get("maxrss_kib", 0) / 1024,
+        "rss_before_vm_mib": rss.get("before_vm", 0) / 1024,
+        "heap_after_gc_mib": sc.get("heap_after_gc_bytes", 0) / 2**20,
+        "heap_committed_mib": sc.get("heap_committed_bytes", 0) / 2**20,
+        "malloc_mib": sc.get("malloc_in_use_bytes", 0) / 2**20,
+        "rss_after_gc_mib": sc.get("rss_after_gc_kib", 0) / 1024,
+        "metaspace_mib": sc.get("metaspace_used_bytes", 0) / 2**20,
+        "class_space_mib": sc.get("class_space_used_bytes", 0) / 2**20,
+        "code_cache_mib": sc.get("code_cache_used_bytes", 0) / 2**20,
+        "wall_s": r.get("_process", {}).get("wall_s"),
+    }
+
+
+def interpreter_run(binary, manifest, timeout):
+    code, maxrss, wall, out, err = child([binary, "shared", manifest], dict(os.environ), timeout)
+    samples = {}
+    counts = None
+    for line in out.splitlines():
+        part = line.split("\t")
+        if part[0] == "sample":
+            samples[part[1]] = (int(part[3]) / 1024, int(part[4]) / 1e3)
+        elif part[0] == "counts":
+            counts = [int(x) for x in part[1:]]
+    return {"exit": code, "peak_rss_mib": maxrss / 1024, "wall_s": wall,
+            "loaded_rss_mib": samples.get("loaded", (None, None))[0],
+            "final_rss_mib": samples.get("done", (None, None))[0],
+            "loaded_ms": samples.get("loaded", (None, None))[1], "total_ms": samples.get("done", (None, None))[1],
+            "counts": counts, "stderr_tail": err[-1000:]}
+
+
+def median_row(rows):
+    out = {}
+    for key in rows[0]:
+        values = [r[key] for r in rows if isinstance(r.get(key), (int, float)) and r.get(key) is not None]
+        if values and all(isinstance(r.get(key), (int, float)) for r in rows):
+            out[key] = statistics.median(values)
+            out[key + "_spread"] = [min(values), max(values)]
+        else:
+            out[key] = sorted({json.dumps(r.get(key)) for r in rows})
+    return out
+
+
+def measure(args):
+    out = Path(args.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    log_file = (out / "log.txt").open("a")
+
+    def log(text):
+        print(text, file=sys.stderr, flush=True)
+        log_file.write(text + "\n")
+        log_file.flush()
+
+    hs = HotSpot(args, out)
+    base, single, rejected = select_base(hs, Path(args.corpus), log)
+    log(f"base set: {len(base)} jars: {[p.name for p in base]}")
+    sizes = [int(s) for s in args.sizes.split(",")]
+    slots = make_replicas(base, max(sizes), out / "replicas", args.asm)
+    manifests = {}
+    for n in sizes:
+        manifests[n] = out / f"pack{n}.txt"
+        manifests[n].write_text("".join(f"{p}\n" for p in slots[:n]))
+    result = {"base": [p.name for p in base], "single": single, "rejected": rejected,
+              "sizes": sizes, "reps": args.reps, "machine": os.uname().nodename, "cpus": os.cpu_count(),
+              "hotspot": {}, "interpreter": {}, "load": []}
+    modes = args.archives.split(",")
+    for n in sizes:
+        jars = slots[:n]
+        runs = {(a, c): [] for a in modes for c in CACHES}
+        for a in modes:
+            # Prime: trains the archive for this mode (unmeasured), warms the page cache.
+            hs.clear_cache()
+            r = hs.launch(jars, a, label=f"prime {n} {a}")
+            log(f"prime n={n} {a}: {r.get('status')} {r.get('verdict')} {r['_process']['exit']}")
+        for rep in range(args.reps):
+            for a in modes:
+                hs.clear_cache()
+                for c in CACHES:
+                    r = hs.launch(jars, a, label=f"{n} {a} {c} {rep}")
+                    row = hotspot_row(r)
+                    runs[(a, c)].append(row)
+                    cached = sum(1 for _ in hs.rewrite.iterdir()) if hs.rewrite.exists() else 0
+                    log(f"n={n} {a} {c} rep{rep}: cache files {cached}, hits {row['cache_hits']}, "
+                        f"malloc {row['malloc_mib']:.1f} MiB, heap committed {row['heap_committed_mib']:.1f}")
+                    log(f"n={n} {a} {c} rep{rep}: total {row['total_ms']:.0f} ms, rss {row['rss_after_entry_mib']:.1f} "
+                        f"MiB, peak {row['peak_rss_mib']:.1f}, verdict {row['verdict']}, "
+                        f"counted {row['counted']}, failed {row['failed']}")
+                    if rep == 0 and c == "warm" and a == modes[0]:
+                        # Keep one full report per size for the doc.
+                        (out / f"report-{n}-{a}-{c}.json").write_text(json.dumps(r, indent=1))
+            result["load"].append(os.getloadavg())
+        result["hotspot"][str(n)] = {f"{a}/{c}": {"median": median_row(rows), "runs": rows}
+                                     for (a, c), rows in runs.items()}
+        if args.interpreter:
+            rows = [interpreter_run(args.interpreter, manifests[n], args.timeout) for _ in range(args.reps)]
+            for r in rows:
+                log(f"interpreter n={n}: final {r['final_rss_mib']} MiB, peak {r['peak_rss_mib']:.1f}, "
+                    f"total {r['total_ms']} ms, counts {r['counts']}")
+            result["interpreter"][str(n)] = {"median": median_row(
+                [{k: v for k, v in r.items() if k not in ("counts", "stderr_tail")} for r in rows]),
+                "counts": [r["counts"] for r in rows], "runs": rows}
+    Path(args.result).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.result).write_text(json.dumps(result, indent=1))
+    print(tables(result))
+
+
+# --------------------------------------------------------------------------------------
+# Profiles
+# --------------------------------------------------------------------------------------
+
+def jfr_summary(jfr: Path, out: Path):
+    """Self and inclusive sample counts per method from a JFR recording's execution samples."""
+    from collections import Counter
+    data = subprocess.run(["jfr", "print", "--json", "--stack-depth", "128", "--events", "jdk.ExecutionSample",
+                           str(jfr)], capture_output=True, text=True, check=True).stdout
+    events = json.loads(data)["recording"]["events"]
+    self_counts, inclusive = Counter(), Counter()
+    for e in events:
+        frames = e["values"]["stackTrace"]["frames"] if e["values"].get("stackTrace") else []
+        names = [f"{f['method']['type']['name']}.{f['method']['name']}" for f in frames]
+        if not names:
+            continue
+        self_counts[names[0]] += 1
+        for n in set(names):
+            inclusive[n] += 1
+    total = len(events)
+    lines = [f"{total} execution samples"]
+    lines.append("## self")
+    lines += [f"{c:6d} {100 * c / total:5.1f}% {n}" for n, c in self_counts.most_common(40)]
+    lines.append("## inclusive")
+    lines += [f"{c:6d} {100 * c / total:5.1f}% {n}" for n, c in inclusive.most_common(120)]
+    out.write_text("\n".join(lines) + "\n")
+
+
+def profile(args):
+    """One pack of the largest size, warm rewrite cache, no archive: NMT, JFR and heaptrack."""
+    out = Path(args.out).resolve()
+    hs = HotSpot(args, out)
+    n = max(int(s) for s in args.sizes.split(","))
+    jars = Path(out / f"pack{n}.txt").read_text().split()
+    prof = out / "profile"
+    prof.mkdir(exist_ok=True)
+    hs.clear_cache()
+    hs.launch(jars, label="profile prime")
+    nmt = "-XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics"
+    r = hs.launch(jars, label="profile nmt", extra=nmt)
+    (prof / "nmt.txt").write_text(hs.last_stdout)
+    (prof / "nmt-report.json").write_text(json.dumps(r, indent=1))
+    jfc = prof / "max.jfc"
+    subprocess.run(["jfr", "configure", "method-profiling=max", "--output", str(jfc)], check=True)
+    jfr = prof / "pack.jfr"
+    hs.launch(jars, label="profile jfr", extra=f"-XX:StartFlightRecording=filename={jfr},settings={jfc}")
+    if jfr.exists():
+        jfr_summary(jfr, prof / "jfr.txt")
+    if shutil.which("heaptrack") is None:
+        subprocess.run("apt-get update -qq >/dev/null && apt-get install -y -qq heaptrack >/dev/null 2>&1",
+                       shell=True)
+    if shutil.which("heaptrack"):
+        trace = prof / "heaptrack"
+        r = hs.launch(jars, label="profile heaptrack", wrap=("heaptrack", "-o", str(trace)))
+        (prof / "heaptrack-report.json").write_text(json.dumps(r, indent=1))
+        files = sorted(prof.glob("heaptrack*.zst")) or sorted(prof.glob("heaptrack*.gz"))
+        if files:
+            text = subprocess.run(["heaptrack_print", "--print-leaks", "1", "--print-peaks", "1",
+                                   "--print-allocators", "0", "--print-temporary", "0", "--print-histogram", "0",
+                                   "--print-massif", "0", "--print-flamegraph", "0", "-n", "40", str(files[-1])],
+                                  capture_output=True, text=True).stdout
+            (prof / "heaptrack.txt").write_text(text)
+    print(f"profile written to {prof}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------------------
+# Parity identity
+# --------------------------------------------------------------------------------------
+
+def parity_answers(path):
+    """H8's board without what a performance change may move: wall times, peak RSS, the
+    warm-load samples. Everything else (grade, verdicts, stops, phases, counted calls,
+    registrations, events, first difference, root causes) is an answer or a count."""
+    data = json.loads(Path(path).read_text())
+    jars = {}
+    for row in data["jars"]:
+        row = {k: v for k, v in row.items() if k != "warm_load"}
+        for side in ("decaf", "hotspot"):
+            row[side] = {k: v for k, v in row[side].items() if k not in ("timings_ms", "peak_rss_kib")}
+        jars[row["jar"]] = row
+    return {"counts": data["counts"], "root_causes": data["root_causes"], "shim_sha256": data["shim_sha256"]}, jars
+
+
+def parity_diff(before, after) -> int:
+    """Print every difference between two boards' answers; exit status 1 if there is one."""
+    head_a, jars_a = parity_answers(before)
+    head_b, jars_b = parity_answers(after)
+    differences = 0
+    for key in head_a:
+        if head_a[key] != head_b.get(key):
+            differences += 1
+            print(f"board {key}: {json.dumps(head_a[key])[:300]} -> {json.dumps(head_b.get(key))[:300]}")
+    for jar in sorted(set(jars_a) | set(jars_b)):
+        if jars_a.get(jar) != jars_b.get(jar):
+            differences += 1
+            print(f"{jar}: {jars_a.get(jar, {}).get('class')} -> {jars_b.get(jar, {}).get('class')}")
+    print(f"{len(jars_a)} / {len(jars_b)} jars, {differences} differences; counts {json.dumps(head_b['counts'])}")
+    return 1 if differences else 0
+
+
+# --------------------------------------------------------------------------------------
+# Tables
+# --------------------------------------------------------------------------------------
+
+def tables(result) -> str:
+    sizes = result["sizes"]
+    hs = result["hotspot"]
+    lines = []
+
+    def cell(n, mode, key, fmt="{:.1f}"):
+        m = hs.get(str(n), {}).get(mode, {}).get("median", {})
+        v = m.get(key)
+        return fmt.format(v) if isinstance(v, (int, float)) else "–"
+
+    modes = sorted({m for n in hs.values() for m in n})
+    lines.append("| N | Archive / cache | Total ms | Resolve | JVM create | Loader + Mixin select | Entrypoints "
+                 "| RSS after entry MiB | Peak RSS MiB | Heap after GC MiB | Metaspace MiB | Code cache MiB |")
+    lines.append("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for n in sizes:
+        for mode in modes:
+            lines.append(f"| {n} | {mode} | {cell(n, mode, 'total_ms', '{:.0f}')} | {cell(n, mode, 'resolve_ms', '{:.0f}')} "
+                         f"| {cell(n, mode, 'jvm_create_ms', '{:.0f}')} | {cell(n, mode, 'open_ms', '{:.0f}')} "
+                         f"| {cell(n, mode, 'entry_ms', '{:.0f}')} | {cell(n, mode, 'rss_after_entry_mib')} "
+                         f"| {cell(n, mode, 'peak_rss_mib')} | {cell(n, mode, 'heap_after_gc_mib')} "
+                         f"| {cell(n, mode, 'metaspace_mib')} | {cell(n, mode, 'code_cache_mib')} |")
+    lines.append("")
+    lines.append("| N | Archive / cache | Shim + parent loads | Lookup + read | Weave | Rewrite | Define | Mixin select "
+                 "| Loader | Mod code, link, init |")
+    lines.append("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for n in sizes:
+        for mode in modes:
+            lines.append(f"| {n} | {mode} | " + " | ".join(cell(n, mode, k, "{:.0f}") for k in (
+                "shim_parent_ms", "lookup_ms", "weave_ms", "rewrite_ms", "define_ms", "mixin_select_ms",
+                "loader_ms", "run_ms")) + " |")
+    lines.append("")
+    if len(sizes) >= 2:
+        hi = sizes[-1]
+        lo = 50 if 50 in sizes and hi != 50 else sizes[0]
+        lines.append(f"Marginal per mod, {lo} → {hi}:")
+        lines.append("")
+        lines.append("| Engine / mode | RSS after entry MiB/mod | Peak RSS MiB/mod | Total ms/mod | Metaspace MiB/mod | Heap after GC MiB/mod |")
+        lines.append("|---|---:|---:|---:|---:|---:|")
+
+        def slope(mode, key, engine="hotspot"):
+            src = hs if engine == "hotspot" else result["interpreter"]
+            try:
+                a = (src[str(lo)][mode] if engine == "hotspot" else src[str(lo)])["median"][key]
+                b = (src[str(hi)][mode] if engine == "hotspot" else src[str(hi)])["median"][key]
+                return (b - a) / (hi - lo)
+            except (KeyError, TypeError):
+                return None
+
+        def f(v, fmt="{:.2f}"):
+            return fmt.format(v) if isinstance(v, (int, float)) else "–"
+
+        for mode in modes:
+            lines.append(f"| HotSpot {mode} | {f(slope(mode, 'rss_after_entry_mib'))} | {f(slope(mode, 'peak_rss_mib'))} "
+                         f"| {f(slope(mode, 'total_ms'), '{:.1f}')} | {f(slope(mode, 'metaspace_mib'))} "
+                         f"| {f(slope(mode, 'heap_after_gc_mib'))} |")
+        if result.get("interpreter"):
+            lines.append(f"| Interpreter (shared host) | {f(slope(None, 'final_rss_mib', 'interp'))} "
+                         f"| {f(slope(None, 'peak_rss_mib', 'interp'))} | {f(slope(None, 'total_ms', 'interp'), '{:.1f}')} | – | – |")
+        lines.append("")
+    if result.get("interpreter"):
+        lines.append("| N | Interpreter final RSS MiB | Peak RSS MiB | Total ms | counts |")
+        lines.append("|---:|---:|---:|---:|---|")
+        for n in sizes:
+            m = result["interpreter"].get(str(n), {}).get("median", {})
+            c = result["interpreter"].get(str(n), {}).get("counts", [])
+            lines.append(f"| {n} | {m.get('final_rss_mib', 0):.1f} | {m.get('peak_rss_mib', 0):.1f} "
+                         f"| {m.get('total_ms', 0):.0f} | {c[0] if c else '–'} |")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------------------
+# Sandbox
+# --------------------------------------------------------------------------------------
+
+PAYLOAD = r'''export PATH=/opt/jdk25/bin:/root/.cargo/bin:$PATH
+set -eo pipefail
+. crates/decaf-hotspot/scripts/build.sh
+set -e
+env -u RUST_MIN_STACK cargo build --locked --release -p horizon-native-java --example pack-memory-slope 2>&1 | tail -2
+corpus=$(mktemp -d scratch/scale-corpus.XXXXXX)
+for group in fabric; do
+  curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/pack-memory/$group.tar" |
+    tar xf - -C "$corpus"
+done
+test "$(find "$corpus/fabric" -name '*.jar' | wc -l)" -eq 40
+# H3's pinned full Fabric surface, the one H8's parity board runs (tools/hotspot_parity.py).
+shims=scratch/scale-shims
+mkdir -p $shims
+curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot-shims/70d9b323f/fabric.tgz" -o $shims/fabric.tgz
+echo "75bd864810f6c9b445185368ab89860cc04ed54cc5fd087025fd2171fcd7be1e  $shims/fabric.tgz" | sha256sum -c -
+tar xf $shims/fabric.tgz -C $shims
+CP_H3="$OUT/classes:$shims/shims.jar:$(ls scratch/libs/*.jar | tr '\n' ':')"
+asm=$(ls scratch/libs/asm-9*.jar scratch/libs/asm-commons-9*.jar | tr '\n' ':')
+python3 tools/hotspot_pack_bench.py run --bin "$BIN" --cp "${CP_H3%:}" --facts "$shims/facts.txt" \
+  --corpus "$corpus" --asm "${asm%:}" --out scratch/scale-run --interpreter target/release/examples/pack-memory-slope \
+  --result scratch/results/scale.json '''
+
+
+def agentbox(args):
+    payload = PAYLOAD + shlex.join(["--sizes", args.sizes, "--reps", str(args.reps), "--archives", args.archives])
+    if args.profile:
+        # The same inputs, then the largest pack profiled; tarred for --pull.
+        payload += "\n"
+        payload += ('python3 tools/hotspot_pack_bench.py profile --bin "$BIN" --cp "${CP_H3%:}" '
+                    '--facts "$shims/facts.txt" --out scratch/scale-run ' + shlex.join(["--sizes", args.sizes]) +
+                    "\nrm -f scratch/scale-run/profile/*.jfr scratch/scale-run/profile/heaptrack*.zst"
+                    "\ntar czf scratch/results/scale-profile.tgz -C scratch/scale-run profile")
+    subprocess.run(["agentbox", "run", "--id", args.id, "--snapshot", "decaf-dev",
+                    "--timeout", "120m", "-e", "JAVA_HOME=/opt/jdk25", "-e",
+                    "PATH=/opt/jdk25/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin",
+                    "-e", "RUSTC_WRAPPER=sccache", "-e", "CARGO_INCREMENTAL=0",
+                    "-e", "CARGO_BUILD_JOBS=4", "-e", "CARGO_PROFILE_DEV_DEBUG=0",
+                    "-e", "CARGO_PROFILE_TEST_DEBUG=0",
+                    "--cache", "cargo-reg-decaf-{{hash:Cargo.lock}}=/root/.cargo/registry,/root/.cargo/git",
+                    "--pull", str(DEFAULT_OUTPUT), *(["--pull", "scratch/results/scale-profile.tgz"] if args.profile else []),
+                    "--", payload], cwd=ROOT, check=True)
+    print(tables(json.loads((ROOT / DEFAULT_OUTPUT).read_text())))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("mode", nargs="?", choices=("run", "profile", "table", "parity-diff"),
+                   help="run or profile inside the sandbox (profile after run), or print tables")
+    p.add_argument("file", nargs="*", help="table: the result JSON; parity-diff: two parity.json boards")
+    p.add_argument("--agentbox", action="store_true")
+    p.add_argument("--id", default="decaf-hs-scale")
+    p.add_argument("--profile", action="store_true", help="with --agentbox: also profile the largest pack")
+    p.add_argument("--bin")
+    p.add_argument("--cp")
+    p.add_argument("--facts")
+    p.add_argument("--corpus")
+    p.add_argument("--asm")
+    p.add_argument("--out", default="scratch/scale-run")
+    p.add_argument("--result", default=str(DEFAULT_OUTPUT))
+    p.add_argument("--interpreter")
+    p.add_argument("--sizes", default="10,50,100,200")
+    p.add_argument("--reps", type=int, default=3)
+    p.add_argument("--archives", default=",".join(ARCHIVES))
+    p.add_argument("--timeout", type=float, default=600)
+    args = p.parse_args()
+    if args.agentbox:
+        agentbox(args)
+    elif args.mode == "run":
+        measure(args)
+    elif args.mode == "profile":
+        profile(args)
+    elif args.mode == "table":
+        print(tables(json.loads(Path(args.file[0]).read_text())))
+    elif args.mode == "parity-diff":
+        sys.exit(parity_diff(*args.file))
+    else:
+        p.error("give --agentbox, run or table")
+
+
+if __name__ == "__main__":
+    main()
