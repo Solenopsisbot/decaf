@@ -48,7 +48,7 @@ def exercise(work, hotspot, interpreter=None):
     runtime, recording = work / 'rt', work / 'recording'
     run('javac', '--release', '25', '-d', runtime, *sorted(rt.rglob('*.java')))
     run('javac', '--release', '25', '-cp', runtime, '-d', recording, here / 'SpikeShimGen.java', here / 'BridgeLanes.java', src / 'LaneProbe.java',
-        src / 'Bridge.java', src / 'Run.java')
+        src / 'Bridge.java', src / 'Refused.java', src / 'Run.java')
     cp = os.pathsep.join(map(str, [runtime, out / 'shims.jar', lib]))
     run('java', '-Xverify:all', '-cp', str(recording) + os.pathsep + cp, 'decaf.rt.Run', out / 'facts.txt', mod)
     if hotspot:
@@ -62,7 +62,7 @@ def exercise(work, hotspot, interpreter=None):
                         ' new net.minecraft.shimtest.Surface.ExternalFailure("reason");'
                         ' new net.minecraft.shimtest.Surface.Data("value");'
                         ' try { new net.minecraft.shimtest.Surface.ExternalThread(); }'
-                        ' catch(RuntimeException ex) { if(!ex.getClass().getName().equals("decaf.rt.Refused")) throw ex; } }'
+                        ' catch(Error ex) { if(!ex.getClass().getName().equals("decaf.rt.Refused")) throw ex; } }'
                         ' static final class Child extends net.minecraft.shimtest.Surface.Middle {} }')
         run('javac', '--release', '25', '-cp', source_cp, '-d', work / 'entry', main)
         jar(mod, work / 'entry', {'schemaVersion': 1, 'id': 'shimtest', 'version': '1',
@@ -70,7 +70,12 @@ def exercise(work, hotspot, interpreter=None):
         p = run(hotspot, 'run', '--facts', out / 'facts.txt', '--cp', cp, '--kind', 'main', mod,
                 capture_output=True, text=True)
         report = json.loads(p.stdout)
-        assert report['failed'] == [] and len(report['bridge_refusals']) == 1, report
+        # H5a's entrypoint accounting fails the stage for a refusal the mod caught, so the
+        # one expected refusal (the Thread superclass constructor) is also the one failure.
+        assert len(report['bridge_refusals']) == 1, report
+        refusal = report['bridge_refusals'][0]
+        assert 'Surface$ExternalThread#<init>()V' in refusal, report
+        assert report['failed'] == ['main mod.Entry: ' + refusal], report
         counts = dict(report['unknown_host_calls'])
         for key in ['Surface#absent(I)I', 'Surface$Middle#inheritedNumber()I', 'Surface$ExternalThread#<init>()V']:
             assert counts['net/minecraft/shimtest/' + key] == 1, report

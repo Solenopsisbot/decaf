@@ -210,8 +210,10 @@ public final class ShimGen {
         var get = stat ? MethodTypeDesc.of(type) : MethodTypeDesc.of(type, self);
         cb.withMethodBody(GET + name, get, access, c -> {
             c.loadConstant(id);
-            if (stat) c.invokestatic(BRIDGE, "getStatic", MethodTypeDesc.of(CD_Object, CD_int));
-            else {
+            if (stat) {
+                c.invokestatic(BRIDGE, "getStatic", MethodTypeDesc.of(CD_Object, CD_int));
+                refuseCountedNull(c, self, name, type);
+            } else {
                 nonNullReceiver(c);
                 c.invokestatic(BRIDGE, "arg", ARG).invokestatic(BRIDGE, "getField",
                         MethodTypeDesc.of(CD_Object, CD_int, CD_Object));

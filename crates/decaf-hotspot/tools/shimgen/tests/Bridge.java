@@ -5,7 +5,10 @@ import java.util.*;
 /** Test recording transport. Check exact route, arguments and counter without loading JNI. */
 public class Bridge {
     static final List<String> rows = new ArrayList<>();
+    static final List<Object> MODELLED = List.of("modelled");
     static int unknown;
+    static final List<String> refused = new ArrayList<>();
+    static int statics;
     public static Object arg(Object o) { return o; }
     public static int alias(int declaration, String owner) {
         String[] row = rows.get(declaration).split(" ");
@@ -13,6 +16,16 @@ public class Bridge {
         rows.add(String.join(" ", row));
         return rows.size() - 1;
     }
+    public static Refused refuse(String what) {
+        refused.add(what);
+        throw new Refused(what);
+    }
+    public static Refused refuseConstructor(int member, String externalSuperclass) {
+        refused.add("constructor " + externalSuperclass);
+        throw new Refused(externalSuperclass);
+    }
+    public static void putStatic(int member, Object value) { throw new AssertionError(rows.get(member)); }
+    public static void putField(int member, Object receiver, Object value) { throw new AssertionError(rows.get(member)); }
     public static int unI(Object o) { return (int)o; }
     public static Object call(int id, Object receiver, Object[] args) {
         String[] row = rows.get(id).split(" ");
@@ -32,8 +45,16 @@ public class Bridge {
         throw new AssertionError(rows.get(id));
     }
     public static Object getStatic(int id) {
-        if (rows.get(id).contains(" net/minecraft/shimtest/Surface dynamic I ")) return 31;
-        throw new AssertionError(rows.get(id));
+        String row = rows.get(id);
+        if (row.contains(" net/minecraft/shimtest/Surface dynamic I ")) return 31;
+        // A static reference field the host does not model: counted, and answered with
+        // the neutral null `StdHost::get_static` gives such a field.
+        if (row.contains(" net/minecraft/shimtest/Surface MODELLED ")) return MODELLED;
+        if (row.contains(" net/minecraft/shimtest/Surface UNMODELLED")) {
+            statics++;
+            return null;
+        }
+        throw new AssertionError(row);
     }
 
     public static long linkHandle(Object o) { return o == null ? 0 : 61; }

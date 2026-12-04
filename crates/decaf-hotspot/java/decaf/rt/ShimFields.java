@@ -136,8 +136,27 @@ final class ShimFields {
                 || n.interfaces.stream().anyMatch(i -> declaresShimMethod(i, key, seen));
     }
 
-    record Access(ClassDesc owner, String name, MethodTypeDesc type, boolean iface) {
-        void emit(CodeBuilder code) { code.invokestatic(owner, name, type, iface); }
+    static final ClassDesc BRIDGE = ClassDesc.of("decaf.rt.Bridge");
+    static final ClassDesc REFUSED = ClassDesc.of("decaf.rt.Refused");
+    static final MethodTypeDesc REFUSE =
+            MethodTypeDesc.of(REFUSED, ClassDesc.of("java.lang.String"));
+
+    record Access(ClassDesc owner, String name, MethodTypeDesc type, boolean iface, String counted) {
+        void emit(CodeBuilder code) {
+            code.invokestatic(owner, name, type, iface);
+            // A static reference field the host does not model is a counted call whose
+            // answer is `null`. Handing that null to the mod makes a counted unknown
+            // indistinguishable from a real null: a mod can branch on it and take a path
+            // the game never takes, or dereference it and read as a plain NPE. The
+            // interpreter hands a value that refuses on use, so refuse here instead.
+            if (counted == null) return;
+            var present = code.newLabel();
+            code.dup().ifnonnull(present)
+                    .ldc(counted)
+                    .invokestatic(BRIDGE, "refuse", REFUSE)
+                    .athrow()
+                    .labelBinding(present);
+        }
     }
 
     Access resolve(FieldInstruction fi) {
@@ -157,7 +176,12 @@ final class ShimFields {
         // Static methods on a class resolve through its superclasses. Keep the accessible
         // symbolic owner when the actual declaring class is package-private. Interface
         // static methods must be referenced directly on their declaring interface.
+        String desc = type.descriptorString();
+        boolean reference = get && stat && (desc.startsWith("L") || desc.startsWith("["));
+        String symbolic = hit.node.owner.descriptorString();
         return new Access(hit.node.iface ? owner : fi.owner().asSymbol(),
-                (get ? "$decaf$get$" : "$decaf$put$") + fi.name().stringValue(), mt, hit.node.iface);
+                (get ? "$decaf$get$" : "$decaf$put$") + fi.name().stringValue(), mt, hit.node.iface,
+                reference ? "counted static field " + symbolic.substring(1, symbolic.length() - 1) + "#"
+                        + fi.name().stringValue() + desc : null);
     }
 }

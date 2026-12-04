@@ -29,9 +29,35 @@ public class Probe extends Surface.Middle {
         if (Surface.Order.values()[1] == null) throw new AssertionError("values array alias");
         if (!Surface.Defaults.class.getMethod("value").isDefault() || !Surface.Pair.class.isRecord()
                 || !Surface.class.getMethod("generic").getAnnotation(Surface.Tag.class).value().equals("declared")
-                || Surface.class.getDeclaredField("STABLE").getLong(null) != 407L) throw new AssertionError("metadata");
+                || Surface.STABLE != 407L) throw new AssertionError("metadata");
         if (Surface.absent(826) != 43) throw new AssertionError("bridge result");
+        // A static reference field the host does not model is a counted read. It must
+        // refuse, never answer a null the mod could take for the game's own value. Run
+        // checks the bridge saw exactly three static reads and three refusals.
+        if (!readObject().contains("Surface#UNMODELLED_OBJECT")) throw new AssertionError("object static");
+        if (!readList().contains("Surface#UNMODELLED_LIST")) throw new AssertionError("list static");
+        if (!readMiddle().contains("Surface#UNMODELLED_MIDDLE")) throw new AssertionError("middle static");
+        if (Surface.MODELLED.isEmpty()) throw new AssertionError("modelled static");
     }
+
+    static String readObject() {
+        try { return "" + Surface.UNMODELLED_OBJECT; } catch (Error e) { return refused(e); }
+    }
+
+    static String readList() {
+        try { return "" + Surface.UNMODELLED_LIST; } catch (Error e) { return refused(e); }
+    }
+
+    static String readMiddle() {
+        try { return "" + Surface.UNMODELLED_MIDDLE; } catch (Error e) { return refused(e); }
+    }
+
+    static String refused(Error e) {
+        if (!e.getClass().getName().equals("decaf.rt.Refused"))
+            throw new AssertionError("not a counted refusal: " + e, e);
+        return String.valueOf(e.getMessage());
+    }
+
     public void onInitialize() {
         // Real StdHost's unmodelled int returns zero and records the exact method.
         if (Surface.absent(9) != 0) throw new AssertionError("unknown int");

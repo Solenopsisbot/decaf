@@ -33,6 +33,12 @@ public class Surface<T extends Number> {
     public static final long STABLE = 407L;
     protected int field = 871;
     public static int dynamic = 193;
+    /** Modelled by the host: its accessor answers the value. */
+    public static final List<String> MODELLED = List.of("shim");
+    /** Not modelled: the host counts the read and answers the neutral null. */
+    public static final Object UNMODELLED_OBJECT = new Object();
+    public static final List<String> UNMODELLED_LIST = List.of();
+    public static final Middle UNMODELLED_MIDDLE = null;
     @Tag public final List<@Tag T> generic() throws ReflectiveOperationException { return List.of(); }
     public static int absent(int value) { throw new AssertionError("BODY_SHOULD_NEVER_SURVIVE"); }
 }

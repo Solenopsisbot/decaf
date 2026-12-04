@@ -278,6 +278,7 @@ final class SpikeShimGen {
         if (m.isStatic() || c.isInterface()) {
             cb.withMethodBody("$g$" + m.name, MethodTypeDesc.of(type), access, code -> {
                 code.loadConstant(m.id).invokestatic(BRIDGE, "getStatic", MethodTypeDesc.of(CD_Object, CD_int));
+                refuseCountedNull(code, self, m.name, type);
                 unbox(code, type);
             });
             cb.withMethodBody("$p$" + m.name, MethodTypeDesc.of(CD_void, type), access, code -> {
@@ -514,6 +515,20 @@ final class SpikeShimGen {
             default -> throw new IllegalArgumentException(t.descriptorString());
         };
         code.invokestatic(w, "valueOf", MethodTypeDesc.of(w, t));
+    }
+
+    /** A static reference field the host does not model answers a counted `null`. Never hand
+     * that to mod code: a counted unknown must refuse, as the interpreter's does. */
+    static void refuseCountedNull(CodeBuilder code, ClassDesc owner, String name, ClassDesc type) {
+        String desc = type.descriptorString();
+        if (!desc.startsWith("L") && !desc.startsWith("[")) return;
+        String declared = owner.descriptorString();
+        var present = code.newLabel();
+        code.dup().ifnonnull(present)
+                .ldc("counted static field " + declared.substring(1, declared.length() - 1) + "#" + name + desc)
+                .invokestatic(BRIDGE, "refuse", MethodTypeDesc.of(ClassDesc.of("decaf.rt.Refused"), CD_String))
+                .athrow()
+                .labelBinding(present);
     }
 
     /** Turn Bridge's Object answer into the declared return type, and return it. */
