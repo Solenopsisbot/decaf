@@ -162,7 +162,8 @@ pub fn record_loads(env: &mut JNIEnv) -> Result<(), String> {
                 name: "<load>".into(),
                 descriptor: "()V".into(),
             };
-            s.host
+            s.backend
+                .host()
                 .unknown_operand_call(&call)
                 .map_err(|e| e.to_string())?;
         }
