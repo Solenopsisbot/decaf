@@ -46,7 +46,8 @@ in your report.
 | H8 | Parity harness: every corpus jar run on the interpreter and on HotSpot, comparing registrations, verdicts and counted calls | `tools/hotspot_parity.py`, `src/bin/parity.rs`, `docs/hotspot/parity.md` |
 
 Later waves: H7 Mixin on HotSpot (mod and shim targets, plus vanilla targets through Decaf's mixin→hook routing), H9
-memory and startup at 200 mods, H10 wiring into `mod/` behind a `hotspot` feature.
+memory and startup at 200 mods, H10 wiring into `mod/` behind `--cfg decaf_hotspot` (Sunrise refuses Cargo features in a
+native mod; `docs/hotspot/mod-integration.md`).
 
 ## Design notes from the java-mods author (Sunrise team, 2026-12-03)
 

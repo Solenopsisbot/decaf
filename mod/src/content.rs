@@ -189,11 +189,38 @@ impl State {
             return;
         }
         self.loaded = true;
+        // The pack is started by the first engine that takes it (`engine.rs`); the interpreter
+        // always does, and is the only engine in the default build.
+        let mut files = read();
+        for mut engine in crate::engine::preference() {
+            match engine.start_pack(self, files, owned, game_version) {
+                Ok(()) => return,
+                Err(declined) => {
+                    log::info!(
+                        "{LOG}: the {} engine declined the pack: {}",
+                        engine.name(),
+                        declined.reason
+                    );
+                    files = declined.files;
+                }
+            }
+        }
+        unreachable!("the interpreter engine never declines a pack");
+    }
+
+    /// The interpreter's start of the whole pack (`engine::Interpreter`): every jar's entrypoints,
+    /// then NeoForge's loading stages, on Decaf's bytecode interpreter.
+    pub(crate) fn start_pack_interpreted(
+        &mut self,
+        files: Vec<crate::engine::JarFile>,
+        owned: &[String],
+        game_version: Option<&str>,
+    ) {
         // Parse every jar before running any: a declared dependency is a sibling
         // jar's metadata, so the graph is only knowable once the whole folder
         // has been read.
         let mut parsed: Vec<(String, Arc<runtime::NativeJar>)> = Vec::new();
-        for (file, bytes) in read() {
+        for (file, bytes) in files {
             match runtime::NativeJar::from_bytes(&bytes) {
                 Ok(jar) => parsed.push((file, Arc::new(jar))),
                 Err(error) => {
@@ -421,7 +448,8 @@ pub(crate) fn declare_component_types(
     state.ensure_loaded(context, registration_game_version(context));
     let owned = owned_namespaces(context);
     let mut declared = BTreeSet::new();
-    for jar in &state.jars {
+    // A jar another engine started keeps its codecs' Java there (`engine::runs_on_interpreter`).
+    for jar in (state.jars.iter()).filter(|jar| crate::engine::runs_on_interpreter(&jar.row.file)) {
         for kind in jar.host.jar_component_types() {
             if !kind.persistent {
                 continue;
@@ -478,6 +506,7 @@ pub(crate) fn register_attachment_keys(
     )> = state
         .jars
         .iter()
+        .filter(|jar| crate::engine::runs_on_interpreter(&jar.row.file))
         .map(|jar| (jar.row.id.as_str(), jar.host.attachment_store_types()))
         .collect();
     crate::attachments::register_keys(
@@ -746,7 +775,11 @@ fn attachable_registrations(
     let owned = owned_namespaces(context);
     let mut ids = Vec::new();
     let mut seen = BTreeSet::new();
-    for jar in jars {
+    // A part runs the jar's Java on the interpreter: never for a jar another engine started.
+    for jar in jars
+        .iter()
+        .filter(|jar| crate::engine::runs_on_interpreter(&jar.row.file))
+    {
         for entry in jar.host.registrations() {
             let id = entry.id.as_str();
             if entry.registry == registry

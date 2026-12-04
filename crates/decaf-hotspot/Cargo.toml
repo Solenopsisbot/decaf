@@ -12,9 +12,15 @@ description = "Decaf-on-HotSpot: mod bytecode on an embedded HotSpot JVM with th
 # never changes the main Cargo.lock or CI.
 [workspace]
 
+# H10 (docs/hotspot/mod-integration.md): the launcher's modules (bridge, loaders, sandbox) are a
+# library so `mod/` can embed them. `src/main.rs` stays the root at its historical path so the
+# workstreams editing it in flight merge without a rename; rename it to `lib.rs` once they land.
+[lib]
+path = "src/main.rs"
+
 [[bin]]
 name = "decaf-hotspot"
-path = "src/main.rs"
+path = "src/bin/launcher.rs"
 
 [dependencies]
 horizon-native-java = { path = "../horizon-native-java" }
