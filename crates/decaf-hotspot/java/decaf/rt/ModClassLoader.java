@@ -34,6 +34,7 @@ import java.lang.constant.MethodHandleDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -94,22 +95,58 @@ public class ModClassLoader extends URLClassLoader {
         super(urls(jars), parent);
         Boundary.initializeLogging();
         rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass());
-        try (var rows = Files.newBufferedReader(Path.of(facts))) {
-            String first = rows.readLine();
-            if (first != null && first.startsWith("# decaf-shims 1 ")) {
-                var index = ShimFields.index(parent, first.substring("# decaf-shims 1 ".length()));
-                shims = index.classes();
-                fullFields = new ShimFields(this, inputs, index);
-                return;
+        // Facts are scanned in place: a cold JVM must not load BufferedReader or the regex engine
+        // (String.split compiles a Pattern) on the way to the first mod.
+        byte[] raw = Files.readAllBytes(Path.of(facts));
+        String shimDigest = null;
+        Map<String, Boolean> parsed = null;
+        for (int at = 0; at < raw.length; ) {
+            int end = at;
+            while (end < raw.length && raw[end] != '\n') end++;
+            int stop = end > at && raw[end - 1] == '\r' ? end - 1 : end;
+            if (shimDigest == null && stop > at && raw[at] == '#') {
+                String line = new String(raw, at, stop - at, StandardCharsets.UTF_8);
+                if (line.startsWith("# decaf-shims 1 ")) {
+                    shimDigest = line.substring("# decaf-shims 1 ".length());
+                    at = end + 1;
+                    continue;
+                }
             }
-            fullFields = null;
-            shims = new HashMap<>();
-            for (String line = first; line != null; line = rows.readLine()) {
-                String[] p = line.split(" ");
-                if (p[0].equals("C")) shims.put(p[2], (Integer.decode(p[1]) & ClassFile.ACC_INTERFACE) != 0);
-                else if (p[0].equals("E")) enumConstants.add(p[1] + "." + p[2]);
+            if (parsed == null) parsed = new HashMap<>();
+            // C <flags> <owner> <super> ... and E <owner> <name>, the two rows the loader reads.
+            int kind = raw[at];
+            int first = -1;
+            int second = -1;
+            int third = -1;
+            for (int i = at; i < stop; i++) {
+                if (raw[i] == ' ') {
+                    if (first < 0) first = i;
+                    else if (second < 0) second = i;
+                    else { third = i; break; }
+                }
             }
+            if (second >= 0) {
+                int ownerEnd = third > 0 ? third : stop;
+                if (kind == 'C') {
+                    parsed.put(new String(raw, second + 1, ownerEnd - second - 1, StandardCharsets.UTF_8),
+                            (Integer.decode(new String(raw, first + 1, second - first - 1,
+                                    StandardCharsets.UTF_8)) & ClassFile.ACC_INTERFACE) != 0);
+                } else if (kind == 'E') {
+                    enumConstants.add(new String(raw, first + 1, second - first - 1,
+                            StandardCharsets.UTF_8) + "." + new String(raw, second + 1, ownerEnd - second - 1,
+                            StandardCharsets.UTF_8));
+                }
+            }
+            at = end + 1;
         }
+        if (shimDigest != null) {
+            var index = ShimFields.index(parent, shimDigest);
+            shims = index.classes();
+            fullFields = new ShimFields(this, inputs, index);
+            return;
+        }
+        fullFields = null;
+        shims = parsed == null ? new HashMap<>() : parsed;
     }
 
     static URL[] urls(String[] jars) throws IOException {

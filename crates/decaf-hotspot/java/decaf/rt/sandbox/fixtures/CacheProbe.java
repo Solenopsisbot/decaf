@@ -82,6 +82,74 @@ public final class CacheProbe {
         }
     }
 
+    /**
+     * A jar with a manifest {@code Class-Path}. The rewrite cache follows the link the way
+     * {@code URLClassLoader} does, so the linked jar's bytes must decide the cache key.
+     */
+    private static void makeJar(Path file, String classPath, String name, byte[] bytes) throws Exception {
+        var manifest = new java.util.jar.Manifest();
+        manifest.getMainAttributes().put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0");
+        if (classPath != null) {
+            manifest.getMainAttributes().put(java.util.jar.Attributes.Name.CLASS_PATH, classPath);
+        }
+        try (var jar = new JarOutputStream(Files.newOutputStream(file), manifest)) {
+            jar.putNextEntry(new JarEntry(name));
+            jar.write(bytes);
+            jar.closeEntry();
+        }
+    }
+
+    /**
+     * A jar whose manifest Class-Path names a dependency jar is cacheable, and a changed
+     * dependency must be a miss: the linked class is what the inherited-call decision reads.
+     */
+    public static void classPath(String scratch) throws Exception {
+        Path root = Files.createDirectory(Path.of(scratch, "classpath-probe"));
+        Path dep = root.resolve("dep.jar");
+        Path mod = root.resolve("mod.jar");
+        Path facts = Files.writeString(root.resolve("facts"), "");
+        ClassDesc base = ClassDesc.of("cacheprobe.Base");
+        var classFile = ClassFile.of();
+        byte[] inherited = classFile.build(base, cb -> cb.withSuperclass(ClassDesc.of("java.io.File")));
+        byte[] declared = classFile.build(base, cb -> cb.withSuperclass(ClassDesc.of("java.io.File"))
+                .withMethodBody("exists", MethodTypeDesc.of(CD_boolean), ClassFile.ACC_PUBLIC,
+                        code -> code.iconst_1().ireturn()));
+        byte[] caller = classFile.build(ClassDesc.of("cacheprobe.Caller"), cb -> cb
+                .withMethodBody("call", MethodTypeDesc.of(CD_boolean, base), ClassFile.ACC_STATIC,
+                        code -> code.aload(0).invokevirtual(base, "exists",
+                                MethodTypeDesc.of(CD_boolean)).ireturn()));
+        Path cache = root.resolve("entries");
+        String old = System.setProperty("decaf.rewrite.cache", cache.toString());
+        try {
+            makeJar(dep, null, "cacheprobe/Base.class", inherited);
+            makeJar(mod, "dep.jar", "cacheprobe/Caller.class", caller);
+            byte[] initial = transform(mod, facts, caller, 0);
+            if (Arrays.equals(initial, caller)) throw new AssertionError("class-path base must rewrite");
+            if (!Arrays.equals(initial, transform(mod, facts, caller, 1))) {
+                throw new AssertionError("class-path jar must cache");
+            }
+            makeJar(dep, null, "cacheprobe/Base.class", declared);
+            if (!Arrays.equals(caller, transform(mod, facts, caller, 0))) {
+                throw new AssertionError("changed class-path dependency must miss");
+            }
+            if (!Arrays.equals(caller, transform(mod, facts, caller, 1))) {
+                throw new AssertionError("cached class-path pass-through");
+            }
+            // A Class-Path entry this cache cannot fingerprint keeps the jar uncacheable.
+            makeJar(dep, null, "cacheprobe/Base.class", inherited);
+            makeJar(mod, "dep.jar missing.jar", "cacheprobe/Caller.class", caller);
+            if (!Arrays.equals(initial, transform(mod, facts, caller, 0))) {
+                throw new AssertionError("unresolvable class-path entry must rewrite");
+            }
+            if (!Arrays.equals(initial, transform(mod, facts, caller, 0))) {
+                throw new AssertionError("unresolvable class-path entry must stay uncached");
+            }
+        } finally {
+            if (old == null) System.clearProperty("decaf.rewrite.cache");
+            else System.setProperty("decaf.rewrite.cache", old);
+        }
+    }
+
     private static byte[] transform(Path mod, Path facts, byte[] caller, int hits) throws Exception {
         try (var loader = new ModClassLoader(new String[] {mod.toString()}, facts.toString(), CacheProbe.class.getClassLoader())) {
             byte[] bytes = loader.transform(caller);

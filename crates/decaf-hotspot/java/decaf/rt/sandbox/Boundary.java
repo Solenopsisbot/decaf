@@ -20,7 +20,6 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadFactory;
@@ -28,23 +27,31 @@ import java.util.concurrent.ThreadPoolExecutor;
 
 /** Links only rewritten sites. Ordinary mod invocations never enter this class. */
 public final class Boundary {
-    private static final MethodHandle DISPATCH;
-    private static final MethodHandle EXACT_RECEIVER;
-    private static final MethodHandle RECEIVER_TARGET;
-    private static final MethodHandle REFLECTION_PASSES;
+    /**
+     * The method handles behind linked sites. A holder, not {@code Boundary}'s own initializer: a
+     * served-from-cache mod may never link a site, so a cold JVM must not load
+     * {@code java.lang.invoke} for classes that only log.
+     */
+    private static final class Handles {
+        static final MethodHandle DISPATCH;
+        static final MethodHandle EXACT_RECEIVER;
+        static final MethodHandle RECEIVER_TARGET;
+        static final MethodHandle REFLECTION_PASSES;
 
-    static {
-        try {
-            var lookup = MethodHandles.lookup();
-            DISPATCH = lookup.findVirtual(Site.class, "invoke", MethodType.methodType(Object.class, Object[].class));
-            EXACT_RECEIVER = lookup.findStatic(Boundary.class, "sameReceiverClass",
-                    MethodType.methodType(boolean.class, Class.class, Object.class));
-            RECEIVER_TARGET = lookup.findVirtual(Site.class, "receiverTarget",
-                    MethodType.methodType(MethodHandle.class, Object.class));
-            REFLECTION_PASSES = lookup.findVirtual(Site.class, "reflectionPasses",
-                    MethodType.methodType(boolean.class, Member.class, Object.class));
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
+        static {
+            try {
+                var lookup = MethodHandles.lookup();
+                DISPATCH = lookup.findVirtual(Site.class, "invoke",
+                        MethodType.methodType(Object.class, Object[].class));
+                EXACT_RECEIVER = lookup.findStatic(Boundary.class, "sameReceiverClass",
+                        MethodType.methodType(boolean.class, Class.class, Object.class));
+                RECEIVER_TARGET = lookup.findVirtual(Site.class, "receiverTarget",
+                        MethodType.methodType(MethodHandle.class, Object.class));
+                REFLECTION_PASSES = lookup.findVirtual(Site.class, "reflectionPasses",
+                        MethodType.methodType(boolean.class, Member.class, Object.class));
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
         }
     }
 
@@ -205,15 +212,15 @@ public final class Boundary {
             isStatic = kind == 1;
             isVirtual = kind == 0 && !Modifier.isFinal(type.parameterType(0).getModifiers());
             result = type.returnType();
-            slow = DISPATCH.bindTo(this).asCollector(Object[].class, type.parameterCount()).asType(type);
+            slow = Handles.DISPATCH.bindTo(this).asCollector(Object[].class, type.parameterCount()).asType(type);
             if (isVirtual) {
-                MethodHandle selector = RECEIVER_TARGET.bindTo(this)
+                MethodHandle selector = Handles.RECEIVER_TARGET.bindTo(this)
                         .asType(MethodType.methodType(MethodHandle.class, type.parameterType(0)));
                 callSite = new java.lang.invoke.MutableCallSite(
                         MethodHandles.foldArguments(MethodHandles.exactInvoker(type), selector));
             } else if (plan == Action.GUARD && (owner.equals("java/lang/reflect/Field") && name.equals("get") ||
                     owner.equals("java/lang/reflect/Method") && name.equals("invoke"))) {
-                MethodHandle test = REFLECTION_PASSES.bindTo(this)
+                MethodHandle test = Handles.REFLECTION_PASSES.bindTo(this)
                         .asType(MethodType.methodType(boolean.class, type.parameterType(0), Object.class));
                 callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
             } else {
@@ -228,7 +235,7 @@ public final class Boundary {
         private synchronized void install(Class<?> receiver, MethodHandle target) {
             if (guards == 4) return;
             var site = (java.lang.invoke.MutableCallSite) callSite;
-            MethodHandle test = EXACT_RECEIVER.bindTo(receiver).asType(MethodType.methodType(boolean.class, type.parameterType(0)));
+            MethodHandle test = Handles.EXACT_RECEIVER.bindTo(receiver).asType(MethodType.methodType(boolean.class, type.parameterType(0)));
             site.setTarget(MethodHandles.guardWithTest(test, target.asType(type), site.getTarget()));
             java.lang.invoke.MutableCallSite.syncAll(new java.lang.invoke.MutableCallSite[] {site});
             guards++;
@@ -364,8 +371,12 @@ public final class Boundary {
         String name = m instanceof Constructor<?> ? "<init>" : m.getName();
         Class<?> owner = m.getDeclaringClass();
         if (m instanceof Field && !Policy.internal(internal(owner)) &&
-                !(owner == System.class && Set.of("in", "out", "err").contains(name))) return Action.PASS;
+                !(owner == System.class && consoleField(name))) return Action.PASS;
         return Policy.direct(internal(owner), name, descriptor(m));
+    }
+
+    private static boolean consoleField(String name) {
+        return name.equals("in") || name.equals("out") || name.equals("err");
     }
 
     private static String memberKey(Member m) {

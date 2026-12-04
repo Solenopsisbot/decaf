@@ -1,25 +1,68 @@
 package decaf.rt.sandbox;
 
-import java.util.Set;
-
 /** Classifies the symbolic member before HotSpot resolves or invokes it. */
 final class Policy {
     enum Action { PASS, COUNT, REFUSE, MODEL, GUARD, INIT }
 
-    private static final Set<String> FILE_MODEL = Set.of("exists", "isFile", "isDirectory",
-            "length", "mkdir", "mkdirs", "createNewFile", "delete", "getAbsolutePath",
-            "getCanonicalPath");
-    private static final Set<String> NIO_MODEL = Set.of("exists", "notExists", "isReadable",
-            "isDirectory", "isRegularFile", "isSymbolicLink", "isExecutable", "readString",
-            "readAllBytes", "readAllLines", "newBufferedReader", "newBufferedWriter", "list", "writeString", "write", "createFile", "createDirectory", "createDirectories",
-            "delete", "deleteIfExists");
-    private static final Set<String> PATH_LEXICAL = Set.of("of", "equals", "hashCode", "toString",
-            "normalize", "getFileName", "getParent", "getRoot", "getName", "getNameCount",
-            "subpath", "resolve", "resolveSibling", "relativize", "startsWith", "endsWith",
-            "compareTo", "isAbsolute", "iterator", "spliterator", "forEach", "toFile");
-    private static final Set<String> URL_LEXICAL = Set.of("toString", "toExternalForm", "getProtocol",
-            "getHost", "getPort", "getDefaultPort", "getPath", "getFile", "getRef", "getQuery",
-            "getAuthority", "getUserInfo", "toURI");
+    /** The tables a cold JVM must not build: javac turns each into a hash switch. */
+    private static boolean fileModel(String name) {
+        return switch (name) {
+            case "exists", "isFile", "isDirectory", "length", "mkdir", "mkdirs", "createNewFile",
+                    "delete", "getAbsolutePath", "getCanonicalPath" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean nioModel(String name) {
+        return switch (name) {
+            case "exists", "notExists", "isReadable", "isDirectory", "isRegularFile", "isSymbolicLink",
+                    "isExecutable", "readString", "readAllBytes", "readAllLines", "newBufferedReader",
+                    "newBufferedWriter", "list", "writeString", "write", "createFile", "createDirectory",
+                    "createDirectories", "delete", "deleteIfExists" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean pathLexical(String name) {
+        return switch (name) {
+            case "of", "equals", "hashCode", "toString", "normalize", "getFileName", "getParent",
+                    "getRoot", "getName", "getNameCount", "subpath", "resolve", "resolveSibling",
+                    "relativize", "startsWith", "endsWith", "compareTo", "isAbsolute", "iterator",
+                    "spliterator", "forEach", "toFile" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean urlLexical(String name) {
+        return switch (name) {
+            case "toString", "toExternalForm", "getProtocol", "getHost", "getPort", "getDefaultPort",
+                    "getPath", "getFile", "getRef", "getQuery", "getAuthority", "getUserInfo", "toURI" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean named(String name) {
+        return switch (name) {
+            case "java/lang/Object", "java/lang/System", "java/lang/Runtime", "java/lang/IO",
+                    "java/lang/Boolean", "java/lang/Integer", "java/lang/Long", "java/lang/Math",
+                    "java/lang/StrictMath", "java/util/Arrays", "java/util/Collections",
+                    "java/util/Collection", "java/util/List", "java/util/Set", "java/util/Random",
+                    "java/util/Timer", "java/util/TimerTask", "java/util/Date", "java/util/Locale",
+                    "java/util/Calendar", "java/util/GregorianCalendar", "java/util/TimeZone",
+                    "java/util/UUID", "java/util/Formatter", "java/util/Properties",
+                    "java/util/SplittableRandom", "java/util/Scanner", "java/util/ServiceLoader",
+                    "java/util/ResourceBundle", "java/text/NumberFormat" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean streamConcatOwner(String owner) {
+        return switch (owner) {
+            case "java/util/stream/Stream", "java/util/stream/IntStream",
+                    "java/util/stream/LongStream", "java/util/stream/DoubleStream" -> true;
+            default -> false;
+        };
+    }
 
     private Policy() {}
 
@@ -93,24 +136,24 @@ final class Policy {
                 case "wait", "notify", "notifyAll" -> Action.COUNT;
                 default -> Action.PASS;
             };
-            case "java/io/File" -> FILE_MODEL.contains(name) ? Action.MODEL : switch (name) {
+            case "java/io/File" -> fileModel(name) ? Action.MODEL : switch (name) {
                 case "<init>" -> type.equals("(Ljava/net/URI;)V") ? Action.REFUSE : Action.PASS;
                 case "getName", "getParent", "getParentFile", "getPath", "toString", "isAbsolute",
                         "equals", "hashCode", "compareTo", "toPath" -> Action.PASS;
                 default -> Action.COUNT;
             };
-            case "java/nio/file/Files" -> NIO_MODEL.contains(name) ? Action.MODEL : Action.COUNT;
+            case "java/nio/file/Files" -> nioModel(name) ? Action.MODEL : Action.COUNT;
             case "java/nio/file/Path", "sun/nio/fs/UnixPath" -> {
                 if (name.equals("of") && type.startsWith("(Ljava/net/URI;")) yield Action.REFUSE;
                 if (name.equals("toAbsolutePath") || name.equals("toRealPath")) yield Action.MODEL;
-                yield PATH_LEXICAL.contains(name) ? Action.PASS : Action.COUNT;
+                yield pathLexical(name) ? Action.PASS : Action.COUNT;
             }
             case "java/nio/file/Paths" -> type.startsWith("(Ljava/net/URI;") ? Action.REFUSE : Action.PASS;
             case "java/util/Scanner" -> name.equals("<init>") &&
                     (type.startsWith("(Ljava/io/File;") || type.startsWith("(Ljava/nio/file/Path;"))
                     ? Action.REFUSE : Action.PASS;
             case "java/net/URL" -> name.equals("<init>") ? Action.REFUSE :
-                    URL_LEXICAL.contains(name) ? Action.PASS : Action.COUNT;
+                    urlLexical(name) ? Action.PASS : Action.COUNT;
             case "java/net/Socket" -> name.equals("<init>") ?
                     (type.equals("()V") ? Action.PASS : Action.REFUSE) : Action.COUNT;
             case "java/net/URLConnection", "java/net/HttpURLConnection" ->
@@ -298,8 +341,7 @@ final class Policy {
                 owner.equals("java/time/InstantSource") && name.equals("system"))) return Action.COUNT;
         if (owner.equals("java/util/Arrays") && name.startsWith("parallel")) return Action.COUNT;
         if (owner.startsWith("java/util/stream/") && (name.equals("parallel") ||
-                name.equals("concat") && Set.of("java/util/stream/Stream", "java/util/stream/IntStream",
-                        "java/util/stream/LongStream", "java/util/stream/DoubleStream").contains(owner))) {
+                name.equals("concat") && streamConcatOwner(owner))) {
             return Action.MODEL;
         }
         if (owner.startsWith("java/util/zip/ZipFile") || owner.startsWith("java/util/jar/JarFile") ||
@@ -329,16 +371,7 @@ final class Policy {
                 owner.startsWith("java/util/logging/") || owner.startsWith("java/util/prefs/") ||
                 owner.startsWith("java/util/zip/") || owner.startsWith("java/util/jar/") ||
                 owner.startsWith("java/util/random/") || owner.startsWith("java/time/") ||
-                Set.of("java/lang/Object", "java/lang/System", "java/lang/Runtime", "java/lang/IO",
-                        "java/lang/Boolean", "java/lang/Integer", "java/lang/Long", "java/lang/Math",
-                        "java/lang/StrictMath", "java/util/Arrays", "java/util/Collections",
-                        "java/util/Collection", "java/util/List", "java/util/Set", "java/util/Random",
-                        "java/util/Timer", "java/util/TimerTask", "java/util/Date", "java/util/Locale",
-                        "java/util/Calendar", "java/util/GregorianCalendar",
-                        "java/util/TimeZone", "java/util/UUID", "java/util/Formatter",
-                        "java/util/Properties", "java/util/SplittableRandom", "java/util/Scanner",
-                        "java/util/ServiceLoader", "java/util/ResourceBundle",
-                        "java/text/NumberFormat").contains(owner) || Audited.throwable(owner));
+                named(owner) || Audited.throwable(owner));
     }
 
     static boolean jdk(String owner) {

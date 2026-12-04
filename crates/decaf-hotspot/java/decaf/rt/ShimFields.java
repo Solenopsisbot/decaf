@@ -36,7 +36,7 @@ final class ShimFields {
 
     /** A single small index per surface and parent loader. The 160k+ route rows stay on the native side. */
     static synchronized Index index(ClassLoader parent, String digest) throws IOException {
-        if (!digest.matches("[0-9a-f]{64}")) throw new IOException("invalid shim table fingerprint");
+        if (!hexDigest(digest)) throw new IOException("invalid shim table fingerprint");
         var byDigest = INDEXES.computeIfAbsent(parent, k -> new HashMap<>());
         var index = byDigest.get(digest);
         if (index != null) return index;
@@ -53,6 +53,16 @@ final class ShimFields {
                 return index;
             }
         }
+    }
+
+    /** 64 lowercase hex characters. A hand-written test: the regex engine costs a cold JVM more. */
+    private static boolean hexDigest(String text) {
+        if (text.length() != 64) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = text.charAt(i);
+            if (!(c >= '0' && c <= '9' || c >= 'a' && c <= 'f')) return false;
+        }
+        return true;
     }
 
     private Optional<Node> node(String owner) {

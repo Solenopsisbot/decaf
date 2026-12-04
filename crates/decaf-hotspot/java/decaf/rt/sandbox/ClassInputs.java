@@ -4,13 +4,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.URL;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.zip.CRC32;
+import java.util.zip.CRC32C;
 
 /** Records class resources read for classification, shim resolution and frame computation. */
 public final class ClassInputs {
@@ -19,6 +18,8 @@ public final class ClassInputs {
     private final ConcurrentHashMap<String, String> hashes = new ConcurrentHashMap<>();
     private final ThreadLocal<Set<String>> recording = new ThreadLocal<>();
     private RewriteCache cache;
+    /** Dependency values the cache file name already covers; see {@link RewriteCache}. */
+    private Set<String> implied = Set.of();
 
     public ClassInputs(Function<String, URL> resource) {
         this.resource = resource;
@@ -27,6 +28,10 @@ public final class ClassInputs {
     public boolean tracking() { return recording.get() != null; }
 
     void localJars(RewriteCache cache) { this.cache = cache; }
+
+    void implied(Set<String> values) { this.implied = values; }
+
+    boolean impliedValue(String value) { return implied.contains(value); }
 
     public Set<String> begin() {
         Set<String> previous = recording.get();
@@ -107,15 +112,24 @@ public final class ClassInputs {
         return connection.getInputStream();
     }
 
+    /**
+     * A change detector, not a security control: two class files that differ must fingerprint
+     * differently, and a fresh JVM never loads {@code java.security} to answer that. Two independent
+     * native CRCs and the length give 96 bits.
+     */
     public static String digest(byte[] bytes) {
-        return HexFormat.of().formatHex(sha256().digest(bytes));
+        var crc32 = new CRC32();
+        crc32.update(bytes);
+        var crc32c = new CRC32C();
+        crc32c.update(bytes);
+        return Long.toHexString(crc32.getValue()) + "-" + Long.toHexString(crc32c.getValue())
+                + "-" + Integer.toHexString(bytes.length);
     }
 
-    static MessageDigest sha256() {
-        try {
-            return MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException e) {
-            throw new AssertionError(e);
-        }
+    /** A change detector with a native path in a fresh JVM, for the same reason. */
+    static long crc(byte[] bytes) {
+        var checksum = new CRC32();
+        checksum.update(bytes);
+        return checksum.getValue();
     }
 }

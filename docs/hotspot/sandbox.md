@@ -123,9 +123,13 @@ and decisions to pass a class through unchanged.
 
 **Layout.** There is one cache file per source jar. Its name is a SHA-256 of the JDK build, a
 digest of the transformer's own classes, the loader class, the facts hash and the jar's
-fingerprint. A class is an entry in that file, keyed by its entry name. A jar with a `Class-Path`
-manifest attribute disables caching, because `URLClassLoader` would follow jars that are not
-fingerprinted.
+fingerprint. A class is an entry in that file, keyed by its entry name. A jar whose manifest
+`Class-Path` names other jars is cacheable too: the resolved entries are part of the jar set, each
+one is fingerprinted in the file name, and a class from a linked jar is cached in that jar's own
+file. Only an entry the cache cannot watch keeps the jar uncacheable, such as a directory
+classpath entry, a missing file or a non-`file:` URL, because those classes would then be decided
+by bytes no fingerprint covers. `URLClassPath` ignores a `Class-Path` entry that names another
+scheme; this cache does the same.
 
 **Transformer version.** The cache version is derived from the compiled classes that shape the
 rewrite: `decaf.rt.sandbox.*`, `ModClassLoader`, `ShimFields` and `Lambdas`, with everything else
@@ -136,17 +140,31 @@ next build. A test recompiles `Policy` with one action changed and expects a mis
 no per-class hashing: the JDK build is part of the file name. Classes of a local jar use that jar's
 fingerprint, and classes of a trusted parent jar, such as shims, use that jar's CRC32 and size,
 computed once per JVM. Only a class from a directory classpath entry is hashed on its own.
+Dependencies whose fingerprint the file name already contains are not recorded: the JDK build, the
+jar set and the transformer decide the file name, so the whole file changes with them. An absent
+class and a parent jar are still checked per entry, because neither is part of the name.
 
-**Integrity and size.** A file ends with a CRC32 of its payload and is published by an atomic
-rename. Its payload is checked before use. Missing, damaged and unreadable files fall back to
-rewriting. Leftover `.part` files older than an hour are deleted, and when the directory exceeds
-512 MiB the least recently used files are evicted.
+**Integrity and size.** A file starts with its payload format, ends with a CRC32 of its payload and
+is published by an atomic rename. Its payload is checked before use. Missing, damaged and
+unreadable files fall back to rewriting. Leftover `.part` files older than an hour are deleted, and
+when the directory exceeds 512 MiB the least recently used files are evicted.
 
 The default path is `~/.cache/decaf/hotspot/rewrites`. Set `-Ddecaf.rewrite.cache=/path` to choose
 a trusted local directory or `-Ddecaf.rewrite.cache=off` to disable it. The cache stores executable
 bytecode and must be writable only by the trusted launcher user. The fingerprints of mod and parent
-jars are change detectors, not security controls. The file name keeps SHA-256, because two
-different jars must never share a cache file.
+jars are change detectors, not security controls. The file name is a SHA-256 of a version string
+built from those CRC fingerprints, so it too is change detection, not collision resistance against
+crafted jars. It is computed by `Sha256`, a small implementation in
+this package, because `MessageDigest` costs 15–33 ms in a fresh JVM (the JCA provider framework
+loads the security properties and the provider classes) and the name is needed before the first mod
+class is rewritten. Everything that only needs change detection uses `CRC32`/`CRC32C`, which have a
+native path.
+
+**First-mod cost.** The classes a first mod loads are put into the application archive by
+`ArchiveWarmup`, which `CacheTrainer` calls while training (see `vm.md`): the policy and its
+tables, the jar and manifest readers, the resource-lookup path, the CRC and file plumbing, the
+classfile API and the `java.util.logging` classes. Training only loads; nothing is initialized that
+could install a handler or call a sandbox native.
 
 ## Scope and remaining gaps
 
@@ -195,8 +213,9 @@ HotSpot-better**, with none gated. HotSpot-better means the JDK or model returns
 answer with no count where the interpreter counts or approximates. The former `julLogger` probe
 was the one gated case; it now returns a real logger.
 
-The static sweep of 40 Fabric and 20 NeoForge jars found **11,541 gated symbolic JDK invoke sites**
-at the previous revision. The review reported 16,279 at the member-list revision and 6,866 before
+The static sweep of 40 Fabric and 20 NeoForge jars now finds **8,240 gated symbolic JDK invoke sites**
+across 699 members (re-measured in the 2026-12-04 review, identical before and after the startup
+work). It found 11,541 at an earlier revision. The review reported 16,279 at the member-list revision and 6,866 before
 count-by-default. That count includes 3,971 modeled calls, 3,745 counted calls, 3,092 refused
 sites, 668 guarded calls and 65 initialization replacements. It is a static count. It excludes
 nested jars, inherited calls named on mod classes, dynamic targets and execution frequency. The
@@ -207,25 +226,52 @@ A pattern `switch` over enum constants compiles to a `typeSwitch` bootstrap whos
 dynamic constants of `Enum$EnumDesc`. Those constants are exactly the enum's own constants, so the
 rewriter accepts them, and a pattern switch on an enum now passes.
 
-The load benchmark uses Temurin 25.0.5+8 on agentbox standard-4. Each column is a median of three
-fresh JVMs, and the later-mod columns take the second and third loader of each. **Loop** is the eager
-transform of every class in the jar with the class bytes already in memory. **Loader** is the
-`ModClassLoader` construction that precedes it: parsing the facts file, the one-time logging setup
-and the fingerprints. The cold row's loop includes writing the cache file.
+The load benchmark uses Temurin 25.0.5+8 on agentbox standard-4. Each cell is the median of five
+fresh JVMs, and the two revisions alternate inside every repetition because the machine is shared.
+**Total** is the `ModClassLoader` construction plus the eager transform of every class in the jar
+with the class bytes already in memory. **First** is the first mod in a fresh JVM with a warm cache;
+**later** is the second and later loader of the same JVM; **cold** uses a fresh cache, so every
+class is rewritten and the cache file written.
 
-| Mod | Classes | Cold loop, ms | Cold loader, ms | Warm loop, first mod in a fresh JVM, ms | Warm loader, first mod, ms | Warm loop, later mod, ms | Warm loader, later mod, ms |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Collective Fabric 26.3.0-8.88 | 809 | 495.87 | 87.31 | 46.60 | 70.45 | 10.17 | 9.02 |
-| Xaero's Minimap NeoForge 26.3-26.6.2 | 662 | 420.50 | 79.26 | 33.06 | 64.79 | 6.84 | 10.88 |
+| Mod | Revision | Cold, ms | First mod, ms | Later mod, ms |
+|---|---|---:|---:|---:|
+| Collective Fabric 26.3.0-8.88 (809 classes) | before | 741.25 | 157.56 | 24.77 |
+| | after | 716.52 | **97.34** | 22.67 |
+| Xaero's Minimap NeoForge 26.3-26.6.2 (662 classes) | before | 625.38 | 117.92 | 22.80 |
+| | after | 618.08 | **93.91** | 17.13 |
 
-With the cache off, one run each measured 542.67 ms for Collective and 428.93 ms for Xaero's.
+The same run with an application archive trained by `CacheTrainer` (`archive.sh`), which now calls
+`ArchiveWarmup`, so the sandbox's classes and the JDK classes the first mod touches are inside the
+archive. These cells use a jar classpath, which is what the launcher supplies:
 
-A warm mod costs about **19 ms once the JVM has loaded one mod**: about 10 ms of lookups and about
-10 ms of loader construction, which meets the target of about 25 ms. The first mod in a fresh JVM
-pays about 117 ms for Collective and 98 ms for Xaero's. Most of that is one-time work before any
-JIT compilation: lazily loaded JDK classes (about 700 in a local run), the logging setup and the
-SHA-256 providers. These measurements exclude ZIP input reads, class verification and full
-modpack startup.
+| Archive | Mod | Plain first mod, ms | With archive, first mod, ms | Plain later, ms | With archive, later, ms |
+|---|---|---:|---:|---:|---:|
+| AOT | Collective | 82.23 | **75.35** | 23.27 | **17.40** |
+| AOT | Xaero's | 77.92 | **75.01** | 15.84 | **15.05** |
+| CDS | Collective | — | 89.72 | — | 19.38 |
+| CDS | Xaero's | — | 78.74 | — | 14.15 |
+
+The first mod's cost was split with per-stage timing and `-Xlog:class+load` on the pre-change code
+(Collective, warm cache, fresh JVM, loader 88 ms plus loop 60 ms in that run):
+
+| Cause | ms | Where |
+|---|---:|---|
+| `MessageDigest.getInstance("SHA-256")` for the transformer digest, jar fingerprints and facts hash | 26–33 | JCA provider framework, one-time |
+| `Transformer.DIGEST`: reading every `decaf.rt` class and SHA-256ing it | 15–17 | loader construction |
+| Jar fingerprint and class-entry list, two `JarFile` passes | 19–22 | loader construction |
+| Facts parse: `BufferedReader` + `String.split` (compiles a `Pattern`) over 3.6k rows | 12–13 | loader construction |
+| `Boundary`'s static initializer: four `MethodHandles` lookups for linked sites | 4 | loader construction |
+| Logging setup (`LogManager` and the root `ConsoleHandler`) | 6–8 | loader construction |
+| Cache payload: `DataInputStream.readUTF` per entry (1,569 calls) and 1,002 dependency checks | 46–51 | first transform, one file |
+| Everything else: JDK class loading, `HashSet.of` tables, `Set.of` allocated per call | the rest | both |
+
+Per class, the rewrite cache now keeps the same decisions and writes the same entries: the changed
+parts are how the name is hashed, how dependencies are filtered, how the payload is laid out and
+what the policy tables cost. The two fees that remain are the one-time JDK class loading the archive
+covers and the CRC32 of the 3 MB payload.
+
+With the cache off, one run each measured 542.67 ms for Collective and 428.93 ms for Xaero's at the
+earlier revision.
 
 The warmed 12-million-call loop measures guarded dispatch after JIT compilation, as the median of
 three fresh JVMs:
