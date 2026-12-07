@@ -360,7 +360,7 @@ def parity_env(runtime, work):
         env["DECAF_JVM_OPTS"] = f"{opts} -Duser.language=en -Duser.country=US -Duser.timezone=UTC".strip()
         # An application archive (docs/hotspot/scale.md, "Archives") must not change an answer: the
         # board can be run once per mode and compared with `hotspot_pack_bench.py parity-diff`.
-        for key in ("DECAF_ARCHIVE_MODE", "DECAF_ARCHIVE_DIR", "DECAF_MIXIN_BOOTSTRAP"):
+        for key in ("DECAF_ARCHIVE_MODE", "DECAF_ARCHIVE_DIR"):
             if key in os.environ:
                 env[key] = os.environ[key]
     return env

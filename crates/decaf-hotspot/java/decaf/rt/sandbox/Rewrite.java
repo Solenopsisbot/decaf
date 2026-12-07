@@ -453,10 +453,6 @@ public final class Rewrite {
     private Resolution resolve(Member member) {
         String owner = member.owner, name = member.name, descriptor = member.descriptor;
         Action action = Policy.direct(owner, name, descriptor);
-        if (action == Action.PASS) {
-            Action hook = Policy.handleHook(owner, name, descriptor);
-            if (hook != null) action = hook;
-        }
         Site site = new Site(owner, name, descriptor, action, member.kind);
         // H7 adversarial round 2: a JDK interface member Policy passes that an extendable JDK
         // class selects to a gated one: Future f = new RecursiveTask<>() {...}; f.get(300, ms)

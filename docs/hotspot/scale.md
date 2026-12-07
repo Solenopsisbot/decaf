@@ -371,44 +371,29 @@ the one: it is the cheaper of the two on every column. AOT is not worth shipping
 archive pays; a trained archive limited to the shim classes a launch actually loads is the next thing to try, and was
 not measured here.
 
-### Selective archive and the skipped Mixin bootstrap (2026-12-08, `hotspot-floor`)
+### Selective archive (2026-12-08, `hotspot-floor`)
 
-Two fixed-floor items from `optimisation-plan.md` (#7 and #8), measured with `tools/hotspot_pack_bench.py`, lowmem,
-N = 10 / 32 / 84 / 200, cold and warm, median of 3, "before" and "after" interleaved in one 4-vCPU sandbox. Before and
-after are **the same build**: `DECAF_MIXIN_BOOTSTRAP=eager` is "before" for #8. Two packs: a 23-jar mixed pack (8 jars
-declare a Mixin plugin, so the bootstrap cannot be skipped; it stays eager and "before" equals "after" within noise,
-which is the check that the skip does not misfire) and a 14-jar pack with no plugin and no woven mixin. The selective
-archive is `DECAF_ARCHIVE_MODE=selective`: a static CDS archive of only the classes one launch loaded, 26–30 MiB.
-
-14-jar pack, no archive (#8 only). Total ms / RSS after entry MiB, eager -> skipped:
+Optimisation-plan item #7, measured with `tools/hotspot_pack_bench.py`, lowmem, N = 10 / 32 / 84 / 200, cold and warm,
+median of 3, `none` and `selective` interleaved in one 4-vCPU sandbox, on a 23-jar pack (8 of its jars declare a Mixin
+plugin). `DECAF_ARCHIVE_MODE=selective` trains a static CDS archive of only the classes one launch loaded, 26-30 MiB.
+Total ms / RSS after entry MiB, none -> selective:
 
 | N | cold ms | warm ms | cold RSS | warm RSS |
 |---:|---|---|---|---|
-| 10 | 1,060 -> 958 | 788 -> 703 | 143.5 -> 139.3 | 133.5 -> 128.5 |
-| 32 | 1,655 -> 1,563 | 1,209 -> 1,079 | 174.8 -> 170.1 | 160.0 -> 154.0 |
-| 84 | 2,580 -> 2,540 | 1,854 -> 1,716 | 224.2 -> 219.3 | 203.9 -> 198.6 |
-| 200 | 5,474 -> 5,264 | 3,613 -> 3,484 | 343.3 -> 339.1 | 309.3 -> 303.1 |
+| 10 | 1,200 -> 1,029 | 916 -> 714 | 151.6 -> 150.5 | 140.2 -> 139.5 |
+| 32 | 2,443 -> 2,203 | 1,725 -> 1,518 | 201.4 -> 201.6 | 182.4 -> 183.8 |
+| 84 | 4,513 -> 4,218 | 3,343 -> 3,052 | 285.9 -> 283.2 | 256.7 -> 256.3 |
+| 200 | 9,062 -> 8,706 | 6,317 -> 6,120 | 452.9 -> 453.7 | 403.2 -> 411.1 |
 
-Mixin select at N = 10 warm falls `176 -> 58 ms` and metaspace `11.5 -> 8.3 MiB`.
-
-Selective archive on the same packs (RSS after entry MiB, none -> selective, after the #8 change):
-
-| Pack | N | warm ms | warm RSS | cold ms |
-|---|---:|---|---|---|
-| 14 jars | 10 | 703 -> 571 | 128.5 -> 131.8 | 958 -> 833 |
-| 14 jars | 200 | 3,484 -> 3,307 | 303.1 -> 304.4 | 5,264 -> 5,047 |
-| 23 jars | 10 | 901 -> 741 | 140.3 -> 139.3 | 1,190 -> 1,010 |
-| 23 jars | 200 | 6,336 -> 6,038 | 403.7 -> 410.8 | 9,211 -> 8,763 |
-
-- **The archive is faster, not smaller.** It saves 100–290 ms per launch and moves RSS by -1 to +7 MiB. The plan's
-  "-17.2 MiB" did not reproduce; why was not isolated. Metaspace is lower (about 6 MiB at N = 10) but resident memory
-  is not.
-- **First launch** trains for about 2 s (the full-shim archive took 12–13 s). Disk 26–30 MiB per key.
-- **Decision.** `selective` is an option, never the default: it never raised or lowered RSS enough to count as a memory
-  cut. `none` stays the default; `cds` and `aot` stay as they were.
-- **The skip is the default** (`DECAF_MIXIN_BOOTSTRAP=eager` turns it off for a comparison).
-- **Vanilla-only mixins.** A pack whose mixins all target the game's own classes (the 14-jar pack) skips the bootstrap
-  whenever nothing is woven; any one plugin mod anywhere in the pack keeps the whole pack eager.
+- **Faster, not smaller.** It saves 100-290 ms per launch and moves RSS by -3 to +8 MiB. The plan's "-17.2 MiB" did not
+  reproduce; why was not isolated. Metaspace is lower (about 6 MiB at N = 10) but resident memory is not.
+- **First launch** trains for about 2 s (the full-shim archive took 12-13 s). Disk 26-30 MiB per key.
+- **Decision.** `selective` is an option, never the default: it never changed RSS enough to count as a memory cut.
+  `none` stays the default; `cds` and `aot` are as they were.
+- These cells were run with the first-round Mixin skip built in; this pack boots Mixin eagerly (it has plugins), so
+  the skip changed nothing in them. That skip was rejected afterwards (`mixin.md`, "Skipping the bootstrap: tried and
+  rejected"). Its own numbers, from the rejected experiment: on a 14-jar pack with no plugin, total -85 to -210 ms and
+  RSS -4 to -6 MiB.
 
 ### Rewrite cache, cold and warm
 

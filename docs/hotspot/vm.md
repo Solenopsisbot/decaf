@@ -161,7 +161,7 @@ and mtime, and the JVM flags. A stale key (any of those changed) rebuilds; a mis
 falls back to no archive; a mismatched archive is never mapped. Archives live under `DECAF_ARCHIVE_DIR`, 26–30 MiB
 each, and are never committed or shipped. Measured: 100–290 ms faster, RSS flat to +7 MiB, +2 s on first launch.
 
-The dump runs with the launch's options minus every `-Xlog` (a `file=` output would be truncated), inside whatever is left of `destroy_bounded`'s deadline (past it the dump is killed and nothing is published), and a launch sweeps staging directories a day old (a killed launch's) under the key's lock; a `Vm::create` that fails drops its recording. It is an option and not the default (`scale.md`, "Selective archive and the skipped Mixin bootstrap").
+The dump runs with the launch's options minus every `-Xlog` (a `file=` output would be truncated), inside whatever is left of `destroy_bounded`'s deadline (past it the dump is killed and nothing is published), and a launch sweeps staging directories a day old (a killed launch's) under the key's lock; a `Vm::create` that fails drops its recording. It is an option and not the default (`scale.md`, "Selective archive").
 
 ## Measurements
 

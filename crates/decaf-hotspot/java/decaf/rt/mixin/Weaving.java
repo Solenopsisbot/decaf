@@ -103,21 +103,6 @@ public interface Weaving {
         return decaf.rt.sandbox.ClassInputs.digest(text.toString().getBytes(StandardCharsets.UTF_8));
     }
 
-    /**
-     * Called by the mod loader at the start of every {@code loadClass}, before it looks the
-     * class up. A weaver that has left Mixin unbooted ({@code impl.DeferredWeaver}) boots it
-     * here when {@code name} is a Mixin or MixinExtras class, so the mod that asked for one
-     * sees a booted Mixin, as it would on Fabric. Cheap and a no-op for every other weaver.
-     */
-    default void loading(String name) {}
-
-    /**
-     * Mod code took a handle to a class loader other than the mod loader ({@code how} names the
-     * call). Through it the mod can load a Mixin class the mod loader never sees, so a weaver that
-     * has left Mixin unbooted boots it here; a no-op for every other weaver.
-     */
-    default void reachedParent(String how) {}
-
     /** A one-line JSON summary for the launcher's report. */
     String summary();
 
@@ -172,13 +157,8 @@ public interface Weaving {
     static Weaving open(ClassLoader loader, Owners owners, String side, String[] rows) {
         Class<?> impl;
         try {
-            // A resource lookup, not Class.forName: that would load a Mixin class even when
-            // the bootstrap is then skipped (impl.DeferredWeaver).
-            if (Weaving.class.getClassLoader().getResource("org/spongepowered/asm/mixin/Mixins.class") == null) {
-                return null;
-            }
-            // Opener holds no Mixin type: it boots MixinWeaver itself, or defers it.
-            impl = Class.forName("decaf.rt.mixin.impl.Opener", true, Weaving.class.getClassLoader());
+            Class.forName("org.spongepowered.asm.mixin.Mixins", false, Weaving.class.getClassLoader());
+            impl = Class.forName("decaf.rt.mixin.impl.MixinWeaver", true, Weaving.class.getClassLoader());
         } catch (ClassNotFoundException | LinkageError absent) {
             return null;
         }

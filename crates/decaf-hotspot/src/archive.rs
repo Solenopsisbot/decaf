@@ -335,6 +335,12 @@ impl Pending {
     }
 
     fn publish(self, budget: std::time::Duration) -> io::Result<Option<PathBuf>> {
+        // The budget covers everything below: the lock, the dump and the publication. With none
+        // left, nothing is taken or spawned.
+        let began = std::time::Instant::now();
+        if budget.is_zero() {
+            return Err(io::Error::other("no time left to dump the archive"));
+        }
         let list = self.list();
         if list.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
             return Err(io::Error::other("the launch recorded no class list"));
@@ -351,7 +357,13 @@ impl Pending {
             .create(true)
             .truncate(false)
             .open(self.root.join(format!("{}.lock", self.id)))?;
-        lock.lock()?;
+        // Another process may be training this key: wait for it, but only within the budget.
+        while lock.try_lock().is_err() {
+            if began.elapsed() >= budget {
+                return Err(io::Error::other("the archive's lock stayed busy past the budget"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         if valid().unwrap_or(false) {
             return Ok(None);
         }
@@ -384,7 +396,6 @@ impl Pending {
             .stdout(out.try_clone()?)
             .stderr(out)
             .spawn()?;
-        let began = std::time::Instant::now();
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -689,6 +700,23 @@ mod tests {
             select(&config, "selective", &root).unwrap(),
             Selected::Recording(_)
         ));
+    }
+
+    /// With no budget left, nothing is locked, spawned or published.
+    #[test]
+    fn a_zero_budget_spawns_nothing() {
+        let (home, config, root) = selective_fixture();
+        fs::write(
+            home.path().join("bin/java"),
+            format!("#!/bin/sh\ntouch {}\n", home.path().join("ran").display()),
+        )
+        .unwrap();
+        let pending = recording(&config, &root);
+        fs::write(pending.list(), "java/lang/Object id: 0\n").unwrap();
+        let id = pending.id.clone();
+        assert!(pending.publish(std::time::Duration::ZERO).is_err());
+        assert!(!home.path().join("ran").exists());
+        assert!(!root.join(&id).exists(), "nothing was published");
     }
 
     /// Staging directories of dead launches are swept (a day old), a live one's is not, and a

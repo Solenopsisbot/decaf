@@ -722,80 +722,41 @@ No jar moved to HOTSPOT_BETTER. As the census predicts, the corpus's mod-class m
 for other reasons first: game-target counts, shim gaps and H2 refusals. The parity cells above stay pinned by
 `tests/mixin.rs` until those clear.
 
-## Skipping the bootstrap (`hotspot-floor`)
+## Skipping the bootstrap: tried and rejected (`hotspot-floor`)
 
-Booting Mixin (`MixinBootstrap.init()`, the configs, the INIT/DEFAULT phases) costs about 120 ms and 3 MiB of metaspace
-at ten mods. Most packs weave nothing: their mixins target the game's classes, which are shims Decaf does not weave.
-`impl/Opener` parses every config first (`impl/Configs`); when that proves nothing can need Mixin it returns
-`impl/DeferredWeaver`, a `Weaving` that loads no Mixin type, instead of booting `impl/MixinWeaver`.
+The idea (optimisation-plan item #8): leave `MixinBootstrap.init()` unrun when no config can make Mixin do anything
+(`woven == 0`, no plugin), and boot it lazily the moment a mod could tell. It saves about 120 ms and 3 MiB of metaspace
+at ten mods, 4-6 MiB RSS and 85-210 ms total on a pack with no plugin. **It was built, reviewed twice, and removed:
+Mixin boots exactly as before.** Skipping is only honest if a skipped bootstrap answers every call as an eager one
+would, and the surface through which a mod can reach a booted-or-not Mixin is not enumerable cheaply. Each review round
+found more routes; each is a divergence the eager and lazy launches disagreed on:
 
-**An allow-list, not a deny-list.** The bootstrap is skipped only when `woven == 0` and **every key of every config**
-(the host's own MixinExtras config excepted) is on this list with exactly the JSON type Mixin's Gson binds it to.
-Anything else, an unknown key, a type mismatch or a non-string entry in `mixins`/`client`/`server`, boots eagerly, and
-the eager boot then accepts or refuses the document exactly as before. Key names and types are `MixinConfig`'s
-`@SerializedName` fields in sponge-mixin 0.17.3 (Mixin 0.8.7), read with `javap -p -v`:
+- **Round 1.** Parent-loader handles that bypass `FabricClassLoader.lookUp`: `Class.getClassLoader()` of a parent class
+  then `loadClass("org.spongepowered...")`, the same through `Module`, `ProtectionDomain`, the thread's context loader
+  and `MethodHandles.Lookup.in`; a `ClassLoader` subclass with no parent (its parent is the application loader);
+  loading an unpatched `ExtensionClassExporter` first, which made a later boot fail with a duplicate class definition.
+  Config keys that run mod code during selection (`plugin`, `injectors.injectionPoints`, `dynamicSelectors`,
+  `refmapWrapper`), malformed fields Mixin's Gson refuses, a trailing dot in `package`, a failed late boot that stopped
+  refusing.
+- **Round 2.** The loader-handle hooks were mod-site rewrites (`Policy.handleHook`), so reflection
+  (`Class.class.getMethod("getClassLoader").invoke(...)`), `MethodHandles` `findVirtual`/`unreflect` and inherited or
+  SELECT dispatch bypassed them; parent-library members that return a loader (log4j `StackLocatorUtil`, `ProviderUtil`,
+  reached by reflection); `MethodType.fromMethodDescriptorString(desc, null).returnType()`, which loads a Mixin class
+  from the application loader with no handle at all; a `ClassLoader` subclass with `super(null)` and
+  `findSystemClass(name)`; ASM's `ClassWriter` (`COMPUTE_FRAMES`), `SimpleVerifier.merge` and
+  `CheckClassAdapter.verify`, which load the unpatched `ExtensionClassExporter` into the application loader so that the
+  later boot refuses where an eager one succeeds; a `minVersion` part of 32768..99999 that the allow-list passed and
+  `VersionNumber.parse` rejects; a `refmap` naming a `decaf/` path, which eager refuses via `Reads.refuseDecaf`.
+- **Gating `Class.getClassLoader` in `Policy.direct`** (to close the first set) counted 293 more parent-library members
+  (every library member that reaches one) and moved the parity board by 36 jars.
 
-| Key | Allowed value | Why eager selection does nothing a skip loses |
-|---|---|---|
-| `required` | boolean | decides only whether a failed mixin fails the launch; there is none once `woven == 0` |
-| `package` | string (required to be present) | Mixin appends a dot if it lacks one. `Configs` strips one trailing dot, so `a.b` and `a.b.` name one package, in `mixinPackage` and in the entry names |
-| `compatibilityLevel` | string `JAVA_8`..`JAVA_25` | `initCompatibilityLevel` only logs for these; any other value fails the config in Mixin |
-| `minVersion` | string, a dotted number not newer than 0.8.7 | `checkVersion` skips a config that needs a newer Mixin; absent only logs |
-| `mixins`, `client`, `server` | array of strings | reduced to the woven entries (none) before Mixin would read them |
-| `refmap` | string | read only to remap a mixin's references; with no mixin nothing asks for the reference mapper |
-| `priority` | integer | orders configs against each other; no mixin to order |
-| `injectors` | `{"defaultRequire": integer}` only | a default for `@Inject(require)`; no injector to apply |
-
-Left out, each because eager selection would run mod code or register global state, or nothing proves it harmless:
-`plugin` (the mod's `onLoad`), `parent`, `target` (the selector key; the JSON key is `target`, `selector` is only the
-Java field's name), `requiredFeatures`, `refmapWrapper` (instantiates a mod class), `injectors.injectionPoints` and
-`injectors.dynamicSelectors` (load and register mod classes in Mixin's global state), `mixinPriority`,
-`setSourceFile`, `verbose`, `overwrites`, `injectors.defaultGroup/namespace/maxShiftBy`. Any pack with one of them keeps
-the eager boot; `DECAF_MIXIN_BOOTSTRAP=eager` forces it for a comparison.
-
-**Booting later.** Two kinds of event boot Mixin on the spot, on the thread that needed it, with every other thread
-waiting for it; the real weaver then answers everything, with the counts the deferred one made handed over:
-
-1. The mod loader is asked for an `org.spongepowered.` or `com.llamalad7.mixinextras.` class
-   (`FabricClassLoader.lookUp` calls `Weaving.loading(name)` first), or `weave`/`generate` is asked about a class in a
-   mixin package or one Mixin generates.
-2. A mod takes a handle to a class loader that is not the mod loader, because through one it can name Mixin classes
-   without asking the mod loader. `ModClassLoader.reachedParent(how)` is called from each place such a handle comes
-   from, and `DeferredWeaver.reachedParent` boots.
-
-**Routes to the parent loader** (the enumeration finding 1 of the review asked for; each is a row of
-`every_route_to_the_parent_loader_answers_as_eager`, which compares a skipped bootstrap with an eager one). The hooks
-are a mod-site rule, `Policy.handleHook`, applied by `Rewrite.resolve` on top of `Policy.direct`; the generated library
-tables are built from `direct` and did not change (an earlier attempt gated `direct` itself, which counted 293 more
-library members, and the parity board moved 36 jars):
-
-| Route | What happens |
-|---|---|
-| `ClassLoader.loadClass` on the mod loader | `lookUp` calls `loading` |
-| `Class.forName(name)` | resolves through the mod loader: same |
-| `Class.getClassLoader()` | `MODEL`: a loader that is not the mod loader boots Mixin |
-| `Module.getClassLoader()`, `ProtectionDomain.getClassLoader()`, `Thread.getContextClassLoader()` | the same `MODEL` |
-| `MethodHandles.Lookup` (`in`, or a lookup on a class another loader defines) | `Boundary.guarded` boots |
-| `new ClassLoader() {}` with no parent (its parent is the application loader) | `ClassLoader.<init>()V` is `REFUSE` |
-| `new URLClassLoader(...)` and any `java.net` constructor | already `REFUSE` |
-| `ClassLoader.getSystemClassLoader`, `getParent`, `getPlatformClassLoader` | already `REFUSE` |
-| Parent-library members that return a loader: log4j `LoaderUtil.getClassLoader/getThreadContextClassLoader`, `ProviderUtil.findClassLoader`, `StackLocatorUtil.getCallerClassLoader`, netty `PlatformDependent.getClassLoader/getContextClassLoader/getSystemClassLoader` | `COUNT` (found by scanning every parent jar's public and protected signatures with `javap`: no other returns a loader, module or protection domain) |
-| `Class.forName(name, init, loader)`, `ServiceLoader.load(..., loader)` | need a loader handle, which a row above gave (or the mod loader) |
-
-Not covered, and said so: ASM's `ClassWriter.getClassLoader()` (protected: only a subclass the mod writes can call it,
-and it returns a loader a mod can already name), and a parent class a mod loads that itself names a Mixin class in its
-bytecode (no parent library does; only Decaf's own `decaf.rt.mixin.impl`, which the mod loader refuses to hand out).
-
-**A failed late boot keeps refusing.** If booting late fails, every later Mixin load is counted and refused, as every
-weave is, never answered from half a boot.
-
-**Honesty.** A deferred weaver answers only what an eager one would: it weaves nothing, `keptTargets` is empty,
-`pluginExact` is true (no plugin exists), and a class a left-out mixin targets is counted on load exactly as before.
-`tests/mixin.rs`: `a_pack_that_weaves_nothing_skips_the_bootstrap`, `a_pack_with_a_plugin_keeps_the_bootstrap`,
-`mixin_api_after_a_skipped_bootstrap_answers_as_eager`, `every_route_to_the_parent_loader_answers_as_eager`,
-`a_config_off_the_allow_list_keeps_the_bootstrap` (fifteen documents, each compared with an eager launch) and
-`allowed_keys_skip_and_a_trailing_dot_package_still_refuses_a_direct_load`. The 49 older Mixin tests pass unchanged on
-the deferred path. Of the corpus's 40 Fabric jars, 25 select a Mixin config; with the allow-list 11 of those skip the bootstrap and 14 boot it (deny-list in the first round: 15). The 15 others have no config or are refused before Mixin.
+**Conclusion.** The application loader can reach Mixin by name from the JDK (`MethodType`, `ClassLoader.findSystemClass`,
+ASM), from the parent libraries and from reflection over any of them, none of which passes through the mod loader. A
+complete set of boot triggers is not a bounded list, and a default that is silently wrong on a path nobody listed is
+worse than the 120 ms. Config-key semantics are a second, equally open surface (Mixin's selection reads keys the
+allow-list must track version by version). Do not retry this without a way to make Mixin's classes unreachable from the
+application loader until booted (a separate loader for the Mixin jars), which would also remove the need to enumerate
+routes. Mixin is booted in `MixinWeaver.open` as before.
 
 ## NeoForge
 

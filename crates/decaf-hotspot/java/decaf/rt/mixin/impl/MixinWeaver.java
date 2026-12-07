@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.spongepowered.asm.launch.MixinBootstrap;
 import org.spongepowered.asm.mixin.FabricUtil;
@@ -63,6 +64,7 @@ import org.spongepowered.asm.service.MixinService;
  * </ul>
  */
 public final class MixinWeaver implements Weaving {
+    private static final AtomicBoolean OPENED = new AtomicBoolean();
     private static final ClassFile CLASS_FILE = ClassFile.of();
     /** The class {@link #start} transforms to trigger selection; no config can name it. */
     private static final String PROBE = "decaf.rt.mixin.impl.SelectProbe";
@@ -81,12 +83,6 @@ public final class MixinWeaver implements Weaving {
     /** Whether selection ran a counted host call (class docs). */
     private volatile boolean selectionCounted;
     private int woven, generated, failed;
-    /**
-     * Whether this weaver booted after the mod set started, because {@link DeferredWeaver}
-     * had left Mixin unbooted and something needed it. {@link DeferredWeaver} has counted the
-     * start-time loads already ({@link #seed}).
-     */
-    private volatile String bootedLate;
 
     /**
      * Mixin's processor. Its {@code configs} and {@code pendingConfigs} lists are Mixin's own
@@ -117,12 +113,20 @@ public final class MixinWeaver implements Weaving {
         uncertain.addAll(configs.unwovenParents);
     }
 
-    /**
-     * Boot Mixin for {@code configs} (read by {@link Opener}, which decides whether to boot it
-     * now or leave it to {@link DeferredWeaver}): the service, {@code MixinBootstrap.init()},
-     * every config, the INIT and DEFAULT phases. {@link #start} selects them.
-     */
-    static MixinWeaver boot(Configs configs, String side, String[] rows) throws Exception {
+    /** See {@link Weaving#open}. */
+    public static Weaving open(ClassLoader loader, Owners owners, String side, String[] rows) throws Exception {
+        if (!OPENED.compareAndSet(false, true))
+            throw new IllegalStateException("Mixin is already running for another mod set in this JVM");
+        // Fail closed: without the counted-call native, a weave that followed a counted
+        // placeholder could not be told apart from an exact one.
+        Counted.total();
+        var urls = ((URLClassLoader) loader).getURLs();
+        Service.loader = (URLClassLoader) loader;
+        Service.owners = owners;
+        Service.side = side;
+        var configs = new Configs(loader, urls, owners, side);
+        configs.read(rows);
+
         System.setProperty("mixin.service", Service.class.getName());
         System.setProperty("mixin.bootstrapService", ServiceBootstrap.class.getName());
         installPropertyService();
@@ -210,21 +214,6 @@ public final class MixinWeaver implements Weaving {
         field.set(instance.invoke(null), new Properties());
     }
 
-    /**
-     * Adopt what {@link DeferredWeaver} counted before it booted Mixin ({@code counts}, in
-     * order), and mark this weaver as booted late for {@code why}: its selection then does not
-     * count the left-out library classes again.
-     */
-    void seed(List<String> counted, String why) {
-        adopt(counted);
-        bootedLate = why;
-    }
-
-    /** Add loads {@link DeferredWeaver} counted, in order. */
-    synchronized void adopt(List<String> counted) {
-        counts.addAll(counted);
-    }
-
     @Override
     public void start() {
         byte[] probe = CLASS_FILE.build(ClassDesc.of(PROBE), builder -> {});
@@ -262,14 +251,12 @@ public final class MixinWeaver implements Weaving {
             // so every class any of them targets is. Loads made before now are counted once.
             selectionCounted = true;
             for (String target : candidates) {
-                if (uncertain.add(target) && Reads.owners.isLoaded(target)) count(target);
+                if (uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
             }
         }
         // A game library class a left-out mixin targets: the parent loader may use it
         // without any mod loading it, so its missing weave counts at least once.
-        if (bootedLate == null) {
-            for (String target : configs.unwovenParents) count(target);
-        }
+        for (String target : configs.unwovenParents) count(target);
         started = true;
     }
 
@@ -305,7 +292,7 @@ public final class MixinWeaver implements Weaving {
                     String name = target.replace('/', '.');
                     // Ownership first, as in Configs.weaves: a mod's class in a game package
                     // is the mod's.
-                    int owner = Reads.owners.owner(name);
+                    int owner = Service.owners.owner(name);
                     if (owner != Weaving.MOD && (Configs.isGame(name) || owner == Weaving.PARENT)) {
                         partial = true;
                         if (owner == Weaving.PARENT && !Configs.isGame(name) && Configs.knotTransforms(name)) {
@@ -317,7 +304,7 @@ public final class MixinWeaver implements Weaving {
                 }
                 for (String target : modTargets) {
                     kept.computeIfAbsent(target, t -> new java.util.TreeSet<>()).add(mixin.getClassName());
-                    if (partial && uncertain.add(target) && Reads.owners.isLoaded(target)) count(target);
+                    if (partial && uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
                 }
             }
         }
@@ -372,14 +359,14 @@ public final class MixinWeaver implements Weaving {
                 throw new IllegalStateException(e);
             }
             for (String target : configs.keptBy.keySet()) {
-                if (!keptBefore.contains(target) && uncertain.add(target) && Reads.owners.isLoaded(target)) {
+                if (!keptBefore.contains(target) && uncertain.add(target) && Service.owners.isLoaded(target)) {
                     count(target);
                 }
             }
             for (String target : configs.unwovenParents) {
                 if (!parentsBefore.contains(target)) count(target);
             }
-            Reads.owners.reselected(keptTargets());
+            Service.owners.reselected(keptTargets());
         }
     }
 
@@ -398,7 +385,7 @@ public final class MixinWeaver implements Weaving {
      * mark this thread's selection or weave.
      */
     private static long countedHere() {
-        return Counted.total() + Reads.owners.countedLoads() + OWN_COUNTS.get()[0];
+        return Counted.total() + Service.owners.countedLoads() + OWN_COUNTS.get()[0];
     }
 
     @Override
@@ -543,7 +530,7 @@ public final class MixinWeaver implements Weaving {
 
     /** The class path root (jar or directory URL) the mod loader reads {@code path} from, or "". */
     private static String jar(String path) {
-        var url = Reads.loader == null ? null : Reads.loader.getResource(path);
+        var url = Service.loader == null ? null : Service.loader.getResource(path);
         if (url == null) return "";
         String text = url.toString();
         return text.endsWith(path) ? text.substring(0, text.length() - path.length()) : text;
@@ -558,7 +545,7 @@ public final class MixinWeaver implements Weaving {
         // Decaf's own names are refused (and logged) by classBytes; none is plugin state.
         if (name.startsWith("decaf.") || name.startsWith("decaf/")) return false;
         try {
-            var model = CLASS_FILE.parse(Reads.classBytes(name));
+            var model = CLASS_FILE.parse(Service.classBytes(name));
             return model.fields().stream().noneMatch(f -> f.flags().has(java.lang.reflect.AccessFlag.STATIC))
                     && model.methods().stream().noneMatch(m -> m.methodName().equalsString("<clinit>"));
         } catch (Exception | LinkageError e) {
@@ -569,7 +556,7 @@ public final class MixinWeaver implements Weaving {
     /** Whether the plugin class declares an {@code acceptTargets} whose body only returns. */
     private static boolean ignoresTargets(String plugin) {
         try {
-            var model = CLASS_FILE.parse(Reads.classBytes(plugin));
+            var model = CLASS_FILE.parse(Service.classBytes(plugin));
             for (var method : model.methods()) {
                 if (!method.methodName().equalsString("acceptTargets")
                         || !method.methodType().equalsString("(Ljava/util/Set;Ljava/util/Set;)V")) continue;
@@ -588,26 +575,39 @@ public final class MixinWeaver implements Weaving {
     @Override
     public synchronized String summary() {
         var out = new StringBuilder();
-        out.append("{\"weaver\":\"sponge-mixin ").append(Jsons.json(MixinBootstrap.VERSION)).append('"');
-        out.append(",\"bootstrap\":\"").append(bootedLate == null ? "eager" : "lazy").append('"');
-        if (bootedLate != null) out.append(",\"bootstrap_reason\":\"").append(Jsons.json(bootedLate)).append('"');
-        // Why Mixin had to boot eagerly (Configs.deferrable), for the report.
-        if (bootedLate == null && !configs.blockers.isEmpty()) {
-            out.append(",\"bootstrap_blockers\":").append(Jsons.list(configs.blockers));
-        }
+        out.append("{\"weaver\":\"sponge-mixin ").append(json(MixinBootstrap.VERSION)).append('"');
         out.append(",\"configs\":").append(configs.selected.size());
         List<String> order = new ArrayList<>();
         for (var config : configs.selected) order.add(config.modId());
-        out.append(",\"config_order\":").append(Jsons.list(order));
+        out.append(",\"config_order\":").append(list(order));
         out.append(",\"mixins\":").append(configs.woven);
         out.append(",\"left_to_h5a\":").append(configs.excluded);
-        out.append(",\"unwoven_targets\":").append(Jsons.list(configs.unwoven));
-        out.append(",\"unwoven_library_targets\":").append(Jsons.list(configs.unwovenParents));
+        out.append(",\"unwoven_targets\":").append(list(configs.unwoven));
+        out.append(",\"unwoven_library_targets\":").append(list(configs.unwovenParents));
         out.append(",\"selection_counted\":").append(selectionCounted);
         out.append(",\"woven_classes\":").append(woven);
         out.append(",\"generated_classes\":").append(generated);
         out.append(",\"failed_transformations\":").append(failed);
-        out.append(",\"log\":").append(Jsons.list(Log.recent()));
+        out.append(",\"log\":").append(list(Log.recent()));
         return out.append('}').toString();
+    }
+
+    private static String list(java.util.Collection<String> values) {
+        var out = new StringBuilder("[");
+        for (String value : values) {
+            if (out.length() > 1) out.append(',');
+            out.append('"').append(json(value)).append('"');
+        }
+        return out.append(']').toString();
+    }
+
+    private static String json(String text) {
+        var out = new StringBuilder();
+        for (char c : text.toCharArray()) {
+            if (c == '"' || c == '\\') out.append('\\').append(c);
+            else if (c < 0x20) out.append(String.format("\\u%04x", (int) c));
+            else out.append(c);
+        }
+        return out.toString();
     }
 }

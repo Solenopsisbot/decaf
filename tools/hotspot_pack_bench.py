@@ -45,9 +45,7 @@ the archive inside the timed run.
 H1's heap-sizing comparison (docs/hotspot/vm.md, "Sizing lowmem's heap") adds two options:
 
     --variants 'name=-XX:Flag ...;name2=...'
-        JVM flags appended to the lowmem profile (HotSpot keeps the last value of a flag). A word
-        `NAME=value` (upper-case NAME) sets an environment variable of the launch instead:
-        `before=DECAF_MIXIN_BOOTSTRAP=eager;after=DECAF_MIXIN_BOOTSTRAP=lazy`.
+        JVM flags appended to the lowmem profile (HotSpot keeps the last value of a flag).
         Every run of every variant is interleaved inside one repetition, so drift on the box
         affects them all alike. The default is the profile alone.
     --tick
@@ -300,15 +298,6 @@ class HotSpot:
         env = dict(os.environ)
         env["DECAF_JVM_PROFILE"] = "lowmem"
         env["DECAF_SCALE_GC"] = "1"
-        # A variant word `NAME=value` with an upper-case NAME is an environment variable of the
-        # launch (DECAF_MIXIN_BOOTSTRAP=eager is the pre-skip Mixin boot); every other word is a JVM
-        # option, as before.
-        words = variant.split()
-        for word in words:
-            if re.match(r"^[A-Z][A-Z0-9_]*=", word):
-                key, _, value = word.partition("=")
-                env[key] = value
-        variant = " ".join(w for w in words if not re.match(r"^[A-Z][A-Z0-9_]*=", w))
         env["DECAF_JVM_OPTS"] = f"{variant} {extra}".strip()
         env.pop("DECAF_ARCHIVE_MODE", None)
         if archive != "none":
@@ -390,9 +379,6 @@ def select_base(hs: HotSpot, corpus: Path, log):
     for jar in jars:
         r = hs.launch([jar], label=f"single {jar.name}")
         single[jar.name] = {"booted": booted(r), "verdict": r.get("verdict"), "status": r.get("status"),
-                            "mixin_bootstrap": (r.get("mixin") or {}).get("bootstrap") if isinstance(r.get("mixin"), dict) else None,
-                            "mixin_woven": (r.get("mixin") or {}).get("woven_classes") if isinstance(r.get("mixin"), dict) else None,
-                            "mixin_blockers": (r.get("mixin") or {}).get("bootstrap_blockers") if isinstance(r.get("mixin"), dict) else None,
                             "error": r.get("error"), "failed": r.get("failed", [])[:3]}
         log(f"single {jar.name}: {single[jar.name]['status']} {single[jar.name]['verdict']} "
             f"{'booted' if single[jar.name]['booted'] else 'REFUSED'} {r.get('error') or ''}")
@@ -430,10 +416,7 @@ def hotspot_row(r):
         "entrypoints": len(r.get("entrypoints", [])), "failed": len(r.get("failed", [])),
         "counted": r.get("unknown_host_call_count"), "refusals": len(r.get("bridge_refusals", [])),
         "registrations": len(r.get("registrations", [])),
-        # Whether Mixin booted: "skipped" (nothing woven, no plugin), "lazy" (booted when a mod asked)
-        # or "eager"; and how many classes it wove. Both are the report's `mixin` summary.
-        "mixin_bootstrap": (r.get("mixin") or {}).get("bootstrap") if isinstance(r.get("mixin"), dict) else None,
-        "mixin_woven": (r.get("mixin") or {}).get("woven_classes") if isinstance(r.get("mixin"), dict) else None,
+        "mixin_woven": len((r.get("mixin") or {}).get("woven_classes") or []) if isinstance(r.get("mixin"), dict) else None,
         "total_ms": t.get("total_ms"), "resolve_ms": t.get("seed_ms"), "jvm_create_ms": t.get("jvm_create_ms"),
         "open_ms": t.get("open_ms"), "entry_ms": entry,
         "loader_ms": phases.get("loader"), "mixin_select_ms": (phases.get("mixin_open") or 0)
