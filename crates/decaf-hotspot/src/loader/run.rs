@@ -10,6 +10,8 @@ use std::{path::PathBuf, time::Instant};
 pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
     let t_all = Instant::now();
     let rss_start = rss();
+    // lazyjars: the refusal counter is process-wide; this launch reports its own.
+    let jar_refusals_start = horizon_native_java::jar_source_refusals();
     let path = PathBuf::from(args.jars.first().ok_or("no jar")?);
     let server = !fabric::stages(&args.kind).0;
     if args.facts_json && args.kind == "decaf" {
@@ -72,7 +74,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             "entry_failures": plan.entry_failures.len(), "seed_ms": seed_ms,
             "resolve_steps": plan.steps.json(), "rss_kib": rss().0, "hwm_kib": rss().1,
             "dormant": plan.dormant, "revived": horizon_native_java::linked_class_revivals(),
-            "jar_source_refusals": horizon_native_java::jar_source_refusals(),
+            "jar_source_refusals": horizon_native_java::jar_source_refusals() - jar_refusals_start,
             "malloc_bytes": crate::scale::malloc_in_use()});
         println!("{report}");
         if let Some(path) = std::env::var_os("DECAF_RESOLVE_DECISIONS") {
@@ -199,8 +201,12 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         let mut report = bridge::with(|s| {
             let outside = bridge::outside_context_refusals();
             let reentrant = bridge::reentrant_refusals();
-            let counted =
-                s.backend.host().unknown_host_call_count() + s.refusals.len() + outside + reentrant;
+            // A poisoned session's counts (`bridge::State::poison`) are the bridge's own.
+            let counted = s.backend.host().unknown_host_call_count()
+                + s.refusals.len()
+                + s.poison_count()
+                + outside
+                + reentrant;
             let listeners = s.backend.host().game_listeners(&jar, server);
             json!({
                 "status": "ok",
@@ -216,6 +222,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                 "unknown_host_call_count": s.unknown_count(),
                 "unknown_host_calls": s.unknown_calls(),
                 "bridge_refusals": s.refusals,
+                // Why the session stopped answering model calls, if a panic poisoned it.
+                "bridge_poisoned": s.poisoned(),
                 "outside_context_refusals": outside,
                 "reentrant_bridge_refusals": reentrant,
                 "registrations": horizon_native_java::verdict::registration_facts(s.backend.host()),
@@ -236,8 +244,10 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                     // Scale-2: classes resolve left dormant, and how many were parsed again.
                     "linked_dormant": fabric.as_ref().map(|p| p.dormant),
                     "linked_revived": horizon_native_java::linked_class_revivals(),
-                    // lazyjars: disk-backed jar reads refused because a jar changed on disk.
-                    "jar_source_refusals": horizon_native_java::jar_source_refusals(),
+                    // lazyjars: disk-backed jar reads this launch refused because a jar changed
+                    // on disk. Each one also poisoned the bridge session and is counted in
+                    // the verdict (`bridge::POISONED_BY_JAR`).
+                    "jar_source_refusals": horizon_native_java::jar_source_refusals() - jar_refusals_start,
                 },
                 "rss_kib": {
                     "start": rss_start.0, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,

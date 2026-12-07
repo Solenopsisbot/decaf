@@ -844,3 +844,180 @@ fn a_lazy_pack_reports_what_an_in_memory_pack_reports() {
         assert_eq!(lazy, eager);
     }
 }
+
+/// One `decaf-hotspot run` (`census` selects `--facts-json`) during which `change` runs once
+/// resolve has read every root jar and before the JVM runs any entrypoint: resolve's last
+/// disk write, the private archive directory in the launch's `TMPDIR`, marks the point, and
+/// creating the JVM takes far longer than `change` does.
+fn launch_changing(
+    rt: &Runtime,
+    jars: &[&Path],
+    stage: &str,
+    census: bool,
+    change: impl FnOnce(),
+) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    command
+        .env("TMPDIR", &rt.tmp)
+        .args(["run", "--kind", stage, "--cp"])
+        .arg(&rt.classes)
+        .arg("--facts")
+        .arg(&rt.facts)
+        .args(jars)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if census {
+        command.arg("--facts-json");
+    }
+    let mut child = command.spawn().unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        let resolved = fs::read_dir(&rt.tmp)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("decaf-fabric-"));
+        if resolved {
+            break;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the launch ended before resolve was seen"
+        );
+        assert!(started.elapsed().as_secs() < 120, "resolve never finished");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    change();
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the change landed after the launch ended"
+    );
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice::<Value>(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+}
+
+/// lazyjars fix round (#1, #2, #8): a real entrypoint reads a disk-backed resource of its own
+/// jar, then one of a library jar that changed on disk after resolve read it, and catches
+/// `Throwable` around that. The read is refused, not answered with the new bytes; the
+/// refusal poisons the bridge session, so the entrypoint's next model read is refused too;
+/// and however much the mod catches, the launch is not clean: both reports count the
+/// refusals under their own keys and the stage guard fails the entrypoint that met them.
+/// The same pack, unchanged, runs clean, so none of that is the fixture's own doing.
+#[test]
+fn a_jar_changed_on_disk_mid_launch_is_refused_and_counted_even_when_caught() {
+    let work = work("lazy-changed");
+    let rt = runtime(&work);
+    let text = "lazyjars-resource ".repeat(40); // 720 bytes: kept on disk, not in memory
+    let main = write(
+        &work.0.join("m/Main.java"),
+        r#"package m;
+public class Main {
+    static final String EXPECTED = "lazyjars-resource ".repeat(40);
+    static String read(String path) throws Exception {
+        try (var in = Main.class.getResourceAsStream(path)) {
+            return in == null ? null : new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+    }
+    public static void own() throws Exception {
+        String text = read("/assets/lazymain/big.txt");
+        if (!EXPECTED.equals(text)) throw new IllegalStateException("own resource: " + text);
+    }
+    public static void library() {
+        try { read("/assets/lazylib/big.txt"); } catch (Throwable caught) {}
+        try { read("/assets/lazymain/big.txt"); } catch (Throwable caught) {}
+    }
+}"#,
+    );
+    javac(&["--release", "21"], &[main], &rt.fixture);
+    let main_jar = work.0.join("main.jar");
+    fs::write(
+        &main_jar,
+        jar(
+            json!({"id":"lazymain","version":"1",
+                "entrypoints":{"main":["m.Main::own", "m.Main::library"]}}),
+            vec![
+                ("m/Main.class", class(&rt.fixture, "m/Main.class")),
+                ("assets/lazymain/big.txt", text.clone().into_bytes()),
+            ],
+        ),
+    )
+    .unwrap();
+    // The library's resource is stored (not deflated), so the change below can find it.
+    let lib_bytes = {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("fabric.mod.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(br#"{"id":"lazylib","version":"1"}"#).unwrap();
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("assets/lazylib/big.txt", stored).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+        zip.finish().unwrap().into_inner()
+    };
+    let lib = work.0.join("lib.jar");
+    // Rewrite `lib.jar` in place at the same length, its resource's stored bytes changed, and
+    // its modification time moved (a same-tick write may not move it; the CRC-32 check would
+    // still refuse, this just keeps the test independent of the file system's clock).
+    let change = || {
+        let mut changed = lib_bytes.clone();
+        let at = changed
+            .windows(8)
+            .rposition(|w| w == b"resource")
+            .expect("the resource is stored, not deflated");
+        changed[at] ^= 0x20;
+        let mut file = fs::File::options().write(true).open(&lib).unwrap();
+        file.write_all(&changed).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(7))
+            .unwrap();
+    };
+    let jars: [&Path; 2] = [&main_jar, &lib];
+
+    // Unchanged: clean, nothing counted.
+    fs::write(&lib, &lib_bytes).unwrap();
+    let census = launch(&rt, &jars, "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    // Changed mid-launch, census report.
+    fs::write(&lib, &lib_bytes).unwrap();
+    let census = launch_changing(&rt, &jars, "main", true, change);
+    assert_ne!(census["verdict"], "ran-clean", "{census}");
+    let counted = &census["counted_calls"];
+    assert_eq!(
+        counted["decaf: jar file changed on disk after resolve; bridge session poisoned"], 1,
+        "{census}"
+    );
+    assert_eq!(
+        counted["decaf: call refused, bridge session poisoned by an earlier panic"], 1,
+        "the next model read in the session is refused and counted: {census}"
+    );
+    // The stage guard fails the entrypoint that caught the refusal (failures name the class,
+    // not the method), and only that one: `own` read its own unchanged jar.
+    let failures = phase(&census, "entrypoints")["failures"]
+        .as_array()
+        .unwrap();
+    assert_eq!(failures.len(), 1, "{census}");
+    let failure = failures[0].as_str().unwrap();
+    assert!(
+        failure.starts_with("main m.Main: decaf: jar file changed on disk after resolve")
+            && failure.contains("lib.jar"),
+        "{census}"
+    );
+
+    // Changed mid-launch, the CLI's own report.
+    fs::write(&lib, &lib_bytes).unwrap();
+    let report = launch_changing(&rt, &jars, "main", false, change);
+    assert_ne!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["timing"]["jar_source_refusals"], 1, "{report}");
+    assert!(
+        report["bridge_poisoned"]
+            .as_str()
+            .is_some_and(|why| why.contains("lib.jar")),
+        "{report}"
+    );
+}

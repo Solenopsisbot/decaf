@@ -66,11 +66,11 @@ impl LinkedClassTable {
         }
     }
 
-    /// The marker and bytes of a resource a linked jar holds.
-    pub(crate) fn resource(&self, name: &str) -> Option<(&str, &[u8])> {
-        self.resources
-            .get(name)
-            .map(|(marker, bytes)| (marker.as_str(), bytes.as_slice()))
+    /// The marker of a resource a linked jar holds. It does not touch the bytes: a lookup
+    /// (`getResource`, a stream's existence check) must not read a disk-backed payload back
+    /// (lazyjars) or inflate a deflated one; [`Self::resource_payload`] is for a read.
+    pub(crate) fn resource_marker(&self, name: &str) -> Option<&str> {
+        self.resources.get(name).map(|(marker, _)| marker.as_str())
     }
 
     /// The shared payload of a resource a linked jar holds.

@@ -100,6 +100,18 @@ fn with_state<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) 
     }
 }
 
+/// [`with_state`] for a native that answers from the host: a session a panic poisoned
+/// (`bridge::State::poison`, e.g. a refused disk-backed jar read) refuses it, counted.
+fn with_model<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) -> Option<R> {
+    match bridge::try_with_model(f) {
+        Ok(value) => Some(value),
+        Err(fail) => {
+            bridge::reject(env, fail);
+            None
+        }
+    }
+}
+
 extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
     native::boundary(&mut env, 0, |env| {
         with_state(env, |s| s.raised.len() as i32).unwrap_or(0)
@@ -151,7 +163,7 @@ extern "system" fn count<'l>(
         let Ok(call) = member(env, owner, name, desc) else {
             return 0;
         };
-        let Some(answer) = with_state(env, |s| s.host().unknown_operand_call(&call)) else {
+        let Some(answer) = with_model(env, |s| s.host().unknown_operand_call(&call)) else {
             return 0;
         };
         match answer {
@@ -202,7 +214,7 @@ extern "system" fn model<'l>(
                 env.delete_local_ref(arg)?;
                 values.push(Value::Ref(value));
             }
-            let Some(answer) = with_state(env, |s| answer(s.host(), &call, values)) else {
+            let Some(answer) = with_model(env, |s| answer(s.host(), &call, values)) else {
                 return Ok(JObject::null());
             };
             match answer {

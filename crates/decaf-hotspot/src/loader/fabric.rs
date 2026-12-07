@@ -17,6 +17,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// URLClassLoader needs real URLs for ServiceLoader and resource streams. Keep the private
 /// copies alive through the last callback and never use a ZIP member name as a disk path.
+///
+/// lazyjars: shared (`Arc`) between the plan and every nested jar read from a copy here
+/// (`NativeJar::from_bytes_on_disk`'s `keep`), so the directory is removed only once the plan
+/// and every such jar (and the host, or a class, that kept one of its entries) are gone, and
+/// after their files are closed: Windows cannot remove a directory with an open file in it,
+/// and an embedder may drop its `Session` before the host it got back.
 struct Archives(PathBuf);
 
 impl Archives {
@@ -75,7 +81,7 @@ pub struct Plan {
     pub steps: crate::scale::Steps,
     /// Linked classes resolve left dormant (`StdHost::make_linked_classes_dormant`).
     pub dormant: usize,
-    _archives: Archives,
+    _archives: std::sync::Arc<Archives>,
 }
 
 impl Plan {
@@ -165,8 +171,11 @@ fn lazy_jars() -> bool {
 /// read, so a pack holds one descriptor per jar (root and selected nested) through the launch.
 /// Before the JVM exists nothing has raised the soft limit yet (HotSpot raises it itself at
 /// creation, `-XX:+MaxFDLimit`), so raise it to the hard limit here, as HotSpot would.
+///
+/// Only where `libc` is a dependency (linux-gnu, as `scale.rs`'s malloc calls); elsewhere the
+/// platform's default soft limit applies.
 fn raise_open_file_limit() {
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         let mut limit = libc::rlimit {
             rlim_cur: 0,
@@ -320,7 +329,7 @@ pub fn prepare_staged(
     steps.mark("parse");
     let (root_paths, root_jars): (Vec<_>, Vec<_>) = roots.into_iter().unzip();
     let primary = root_jars.first().ok_or("no Fabric mod for this side")?;
-    let archives = Archives::new()?;
+    let archives = std::sync::Arc::new(Archives::new()?);
     let mut urls: Vec<String> = root_paths.iter().map(|s| s.to_string()).collect();
     let mut origins = urls.clone();
     let mut providers: Vec<_> = root_jars.iter().map(Cow::Borrowed).collect();
@@ -331,10 +340,11 @@ pub fn prepare_staged(
         fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
         // lazyjars: the same jar, read again from the private copy just written so its entries
         // stay on disk there. It is identified by its bytes exactly as discovery's copy is, and
-        // the copy lives in `archives`, which the plan keeps through the last callback (the
-        // open handle keeps it readable even after the directory is removed).
+        // the copy lives in `archives`, which the plan keeps through the last callback and the
+        // jar's file source keeps until its last entry is dropped.
         let jar = if lazy_jars() {
-            NativeJar::from_bytes_on_disk(&bytes, &file)
+            let keep: std::sync::Arc<dyn std::any::Any + Send + Sync> = archives.clone();
+            NativeJar::from_bytes_on_disk(&bytes, &file, Some(keep))
                 .map_err(|e| format!("{}: {e}", file.display()))?
         } else {
             jar

@@ -361,6 +361,9 @@ impl Runtime<'_, StdHost> {
 pub struct HostContext<'call, 'host> {
     runtime: &'call mut Runtime<'host, StdHost>,
     routes: &'call Routes,
+    /// The session's poison mark ([`HostSession::poisoned`]); `None` for a context that
+    /// [`with_host_context`] opened, whose runtime ends with it.
+    poisoned: Option<&'call mut Option<String>>,
 }
 
 /// A movable, exclusively accessed session for a native bridge. Keep it under
@@ -371,6 +374,13 @@ pub struct HostSession {
     runtime: Option<Box<Runtime<'static, StdHost>>>,
     backing: BackingAllocation,
     routes: Arc<Routes>,
+    /// Set when a panic unwound out of a model call ([`HostContext::guarded`]), with the
+    /// panic's message. The unwind skipped the interpreter's own bookkeeping (a failed class
+    /// initialiser's rollback, the call depth, the stack walk), so the runtime's state is
+    /// whatever it left: every later call refuses (an error the embedder counts) instead of
+    /// answering from it, and the session does not store it ([`Self::finish`]). A refused
+    /// disk-backed jar read (lazyjars, `jar_bytes`) is such a panic.
+    poisoned: Option<String>,
 }
 
 struct Backing {
@@ -406,6 +416,7 @@ impl HostSession {
             runtime: None,
             backing: BackingAllocation(std::ptr::NonNull::from(Box::leak(backing))),
             routes,
+            poisoned: None,
         };
         session.open();
         session
@@ -432,7 +443,21 @@ impl HostSession {
         HostContext {
             runtime: self.runtime.as_deref_mut().expect("open model session"),
             routes: &self.routes,
+            poisoned: Some(&mut self.poisoned),
         }
+    }
+
+    /// Why the session stopped answering, if a panic unwound out of one of its calls (see
+    /// the `poisoned` field).
+    pub fn poisoned(&self) -> Option<&str> {
+        self.poisoned.as_deref()
+    }
+
+    /// The error every call of a poisoned session answers.
+    fn poisoned_error(why: &str) -> NativeError {
+        NativeError::Metadata(format!(
+            "model session poisoned by an earlier panic, refusing: {why}"
+        ))
     }
 
     /// The session's route table, to read an index against it or to hand the
@@ -469,13 +494,22 @@ impl HostSession {
     /// Tick boundary. Persist rooted state, run the interpreter's threshold
     /// check, and adopt the resulting heap, including after a capacity error.
     pub fn collection_point(&mut self) -> Result<(), NativeError> {
+        if let Some(why) = &self.poisoned {
+            return Err(Self::poisoned_error(why));
+        }
         let result = self.store();
         self.open();
         result
     }
 
     /// Commit the last tick and recover the host for ordinary interpreter use.
+    ///
+    /// A poisoned session stores nothing and gives no host back: what a panic left is not
+    /// handed on to run again.
     pub fn finish(mut self) -> Result<StdHost, NativeError> {
+        if let Some(why) = &self.poisoned {
+            return Err(Self::poisoned_error(why));
+        }
         self.store()?;
         // SAFETY: store dropped the last runtime borrowing the allocation.
         let backing = unsafe { self.backing.0.as_mut() };
@@ -494,7 +528,11 @@ pub fn with_host_context(
     action: impl FnOnce(&mut HostContext<'_, '_>) -> Result<Value, NativeError>,
 ) -> Result<Value, NativeError> {
     jar.with_persistent_runtime(host, &[], |runtime| {
-        action(&mut HostContext { runtime, routes })
+        action(&mut HostContext {
+            runtime,
+            routes,
+            poisoned: None,
+        })
     })
 }
 
@@ -539,8 +577,38 @@ impl HostContext<'_, '_> {
     /// Allocate the receiver for a mod object or superclass constructor using
     /// the same number space as all model allocations.
     pub fn allocate(&mut self, class: &str) -> Result<Value, NativeError> {
-        self.runtime.ensure_initialized(class)?;
-        self.runtime.allocate_new(class)
+        self.guarded(|cx| {
+            cx.runtime.ensure_initialized(class)?;
+            cx.runtime.allocate_new(class)
+        })
+    }
+
+    /// Run `body`, which may run the model (class initialisers, interpreted members), unless
+    /// the session is poisoned ([`HostSession`]'s `poisoned`), and poison it if a panic
+    /// unwinds out of `body`. The panic itself carries on to the caller, which decides how
+    /// to count it (Decaf-on-HotSpot's bridge counts it in the launch's verdict); every
+    /// later call refuses with an error instead of running on what the unwind left.
+    fn guarded<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, NativeError>,
+    ) -> Result<T, NativeError> {
+        if let Some(Some(why)) = self.poisoned.as_deref() {
+            return Err(HostSession::poisoned_error(why));
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(self))) {
+            Ok(answer) => answer,
+            Err(payload) => {
+                if let Some(slot) = self.poisoned.as_deref_mut() {
+                    let why = payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                        .unwrap_or_else(|| "a panic without a message".to_owned());
+                    *slot = Some(why);
+                }
+                std::panic::resume_unwind(payload)
+            }
+        }
     }
 
     /// Invoke a prebound member. A constructor accepts either an already
@@ -566,6 +634,16 @@ impl HostContext<'_, '_> {
     /// HotSpot bridge (`docs/hotspot/bridge.md`, "Placeholders"). Anything else
     /// that would hand the value to Java as a real object calls [`Self::call`].
     pub fn call_keeping_placeholder(
+        &mut self,
+        id: RouteId,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        self.guarded(|cx| cx.call_unguarded(id, receiver, args))
+    }
+
+    /// [`Self::call_keeping_placeholder`]'s body, run by [`Self::guarded`].
+    fn call_unguarded(
         &mut self,
         id: RouteId,
         receiver: Option<&Value>,

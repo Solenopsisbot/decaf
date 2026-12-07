@@ -34,7 +34,7 @@ mod class_bytes;
 mod interner;
 mod jar_bytes;
 use jar_bytes::JarBytes;
-pub use jar_bytes::jar_source_refusals;
+pub use jar_bytes::{is_jar_source_refusal, jar_source_refusals};
 mod pool_text;
 mod resource_bytes;
 pub use class_bytes::Bytecode;
@@ -5965,7 +5965,7 @@ impl StdHost {
             .get(name)
             .map(String::as_str)
             // A linked jar's, after the running jar's (`linked_resources.rs`).
-            .or_else(|| self.linked_classes.resource(name).map(|(marker, _)| marker))
+            .or_else(|| self.linked_classes.resource_marker(name))
     }
 
     /// Alias named for callers that want to make the query boundary explicit.
@@ -23649,7 +23649,8 @@ fn entry_place<R: std::io::Read>(
 /// The disk position to keep entry `index` at instead of its bytes, when the jar is read
 /// lazily ([`NativeJar::from_path_lazy`]). `bytes` is what the read inflated and checked.
 ///
-/// The first entry that would be kept on disk is checked first: the file's bytes at its
+/// The first entry that would be kept on disk (long enough for it, so never an empty one) is
+/// checked first: the file's bytes at its
 /// recorded position must be exactly the zip's own raw read of the entry. If they are not,
 /// `lazy` is cleared and the whole jar keeps its bytes in memory, as [`NativeJar::from_path`]
 /// does. Every later read is still checked against the entry's CRC-32 and length.
@@ -23663,6 +23664,12 @@ fn lazy_slice<R: std::io::Read + std::io::Seek>(
     crc32: u32,
 ) -> Option<jar_bytes::FileSlice> {
     let source = lazy.as_ref()?;
+    // Entries this short stay in memory anyway (`JarBytes::from_file_entry`), and must not be
+    // the one the raw cross-check below runs on: an empty entry reads back as empty from
+    // anywhere, which would pass the check without checking any offset.
+    if bytes.len() < jar_bytes::MIN_FILE_LEN {
+        return None;
+    }
     let (start, stored, method) = place?;
     let slice = jar_bytes::FileSlice::new(source, start, stored, bytes.len(), crc32, method)?;
     if !*checked {
@@ -25359,7 +25366,10 @@ impl NativeJar {
         let source = Arc::new(
             jar_bytes::JarSource::open(path).map_err(|e| NativeError::Zip(e.to_string()))?,
         );
-        let mut jar = Self::read(source.file(), true, Some(&source))?;
+        // A file system that gives no modification time could not notice an in-place
+        // rewrite: read the same open file into memory instead.
+        let lazy = source.trustworthy().then_some(&source);
+        let mut jar = Self::read(source.file(), true, lazy)?;
         jar.source_path = Some(path.to_string_lossy().into_owned());
         Ok(jar)
     }
@@ -25379,15 +25389,27 @@ impl NativeJar {
     /// id and decision derived from it is the same.
     ///
     /// The file must hold exactly `bytes`; otherwise this is an error, and nothing is read
-    /// from it. Keep the file until the jar is dropped: the open handle keeps a deleted file
-    /// readable on Unix, but not a rewritten one.
-    pub fn from_bytes_on_disk(bytes: &[u8], path: &Path) -> Result<Self, NativeError> {
+    /// from it. `keep` is held until the last entry that can read the file is dropped, and
+    /// dropped after the file is closed: pass the guard that deletes the copy, so the copy
+    /// outlives the jar (and every host or class that kept one of its entries) whatever
+    /// order the owners drop in. Windows cannot delete a directory with an open file in it.
+    pub fn from_bytes_on_disk(
+        bytes: &[u8],
+        path: &Path,
+        keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Self, NativeError> {
         if !jar_bytes::JarSource::SUPPORTED {
             return Self::from_bytes(bytes);
         }
         let source = Arc::new(
-            jar_bytes::JarSource::open(path).map_err(|e| NativeError::Zip(e.to_string()))?,
+            jar_bytes::JarSource::open(path)
+                .map_err(|e| NativeError::Zip(e.to_string()))?
+                .keeping(keep),
         );
+        if !source.trustworthy() {
+            // As in `from_path_lazy`: no modification time, no disk-backed entries.
+            return Self::from_bytes(bytes);
+        }
         let on_disk = source
             .read_at(0, bytes.len())
             .map_err(|e| NativeError::Zip(format!("{}: {e}", path.display())))?;

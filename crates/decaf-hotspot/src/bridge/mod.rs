@@ -61,7 +61,20 @@ pub enum Fail {
         message: Option<String>,
     },
     Jni,
+    /// The session is poisoned ([`State::poison`]): a panic unwound out of the model, or did
+    /// earlier. Holds the refusal's text; the call is already counted
+    /// (`State::poison_counts`), so the exception does not count it again.
+    Poisoned(String),
 }
+
+/// The counted-call key of the bridge call during which a disk-backed jar read was refused
+/// (lazyjars: the jar changed on disk after resolve, `horizon_native_java::jar_bytes`).
+pub const POISONED_BY_JAR: &str =
+    "decaf: jar file changed on disk after resolve; bridge session poisoned";
+/// The counted-call key of a bridge call that panicked for any other reason.
+pub const POISONED_BY_PANIC: &str = "decaf: panic in a bridge call; bridge session poisoned";
+/// The counted-call key of every call refused because an earlier one poisoned the session.
+pub const POISONED_LATER: &str = "decaf: call refused, bridge session poisoned by an earlier panic";
 
 impl From<jni::errors::Error> for Fail {
     fn from(_: jni::errors::Error) -> Self {
@@ -111,6 +124,16 @@ pub struct State {
     /// it once (`refusals` or the host's count). H2 (docs/hotspot/bridge.md, "Placeholders").
     pub raised: Vec<String>,
     constructor_counts: BTreeMap<String, usize>,
+    /// Why the session's model state can no longer be trusted, once a panic unwound out of a
+    /// call into it ([`State::poison`]). A panic in the model skips the interpreter's own
+    /// bookkeeping on the way out (a failed class initialiser's rollback, the call depth,
+    /// the stack walk), so every later native that would reach it refuses instead
+    /// ([`retrying`]), and the launch's verdict cannot be clean.
+    poisoned: Option<String>,
+    /// The calls counted because of a poisoning, by key ([`POISONED_BY_JAR`],
+    /// [`POISONED_BY_PANIC`], [`POISONED_LATER`]): in [`Self::unknown_calls`] and so in every
+    /// verdict, the parity report's `counted_calls` and the embedder's host.
+    poison_counts: BTreeMap<String, usize>,
     /// The Java `String` each stored-field route last answered, by receiver handle (0 for a
     /// static field) and route: `(route, text, string)`. A read that answers the same text
     /// hands back the same object, as the field read does on the JVM. A receiver's entries
@@ -437,12 +460,25 @@ fn access<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result<R, Fail> {
     with_active_state(f)
 }
 
+/// Run `f` with the state borrowed, if the session is active.
+///
+/// A panic out of `f` stops here: it would otherwise unwind out of the model past the
+/// interpreter's own bookkeeping and reach `native::boundary`, which throws an uncounted
+/// `InternalError` that a mod can catch and carry on from, with a launch that still reads
+/// clean. Instead the session is poisoned ([`State::poison`]): the call is counted under its
+/// own key and refused, and every later native that would reach the model ([`retrying`])
+/// refuses and is counted. (A disk-backed jar read that is refused, lazyjars, panics this way.)
 fn with_active_state<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result<R, Fail> {
     let mut state = STATE.lock();
     // Check after locking, so a waiter that was queued before shutdown cannot enter.
     check_active()?;
     match state.as_mut() {
-        Some(state) => f(state),
+        Some(state) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *state))) {
+                Ok(answer) => answer,
+                Err(payload) => Err(state.poison(payload)),
+            }
+        }
         None => Err(Fail::Inactive),
     }
 }
@@ -458,8 +494,23 @@ pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 /// thread the bridge did not admit calls, such as a sandbox native reached
 /// from a JDK thread running mod code, reports that as a counted refusal
 /// ([`reject`]) instead of failing: a panic would be an uncounted error.
+///
+/// It still borrows a poisoned session ([`State::poison`]): the reports, and the sandbox's
+/// natives that only read the record or write the console (a stage guard reading `raised`),
+/// never reach the model. A native that answers from it takes [`retrying`] or
+/// [`try_with_model`], which refuse.
 pub fn try_with<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, Fail> {
     access(|s| Ok(f(s)))
+}
+
+/// [`try_with`] for a native that answers from the session's host or model (the sandbox's
+/// `Boundary.model` and `Boundary.count`): a poisoned session ([`State::poison`]) refuses,
+/// counted, instead of answering from what a panic left.
+pub fn try_with_model<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, Fail> {
+    access(|s| {
+        s.refuse_if_poisoned()?;
+        Ok(f(s))
+    })
 }
 
 /// End the session's model side and hand its host to an embedder that keeps it
@@ -474,6 +525,11 @@ pub fn close_with_host<R>(read: impl FnOnce(&mut State) -> R) -> Result<(R, StdH
     let state = guard.as_mut().as_mut().ok_or("no bridge session")?;
     let answer = read(state);
     LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
+    // A poisoned model's state is whatever a panic left: it is not handed on to be run
+    // again, and the launch is not usable (the embedder's `Err`).
+    if let Some(why) = &state.poisoned {
+        return Err(format!("bridge session poisoned: {why}"));
+    }
     let session = state.backend.session.take().ok_or("no model session")?;
     let host = session
         .finish()
@@ -545,6 +601,8 @@ impl State {
             refusals: Vec::new(),
             raised: Vec::new(),
             constructor_counts: BTreeMap::new(),
+            poisoned: None,
+            poison_counts: BTreeMap::new(),
             stored_strings: HashMap::new(),
         })
     }
@@ -641,6 +699,53 @@ impl State {
     pub fn unknown_count(&mut self) -> usize {
         self.backend.host().unknown_host_call_count()
             + self.constructor_counts.values().sum::<usize>()
+            + self.poison_count()
+    }
+
+    /// The calls counted because the session was poisoned ([`Self::poison`]). The CLI's
+    /// verdict, which does not add the constructor counts, adds these.
+    pub fn poison_count(&self) -> usize {
+        self.poison_counts.values().sum()
+    }
+
+    /// Why the session was poisoned, if it was ([`Self::poison`]).
+    pub fn poisoned(&self) -> Option<&str> {
+        self.poisoned.as_deref()
+    }
+
+    /// Mark the session poisoned by a panic that unwound out of a call into it (its payload),
+    /// count the call, and give the refusal Java sees in its place. The model's state is
+    /// whatever the unwind left: see the `poisoned` field.
+    fn poison(&mut self, payload: Box<dyn std::any::Any + Send>) -> Fail {
+        let key = if horizon_native_java::is_jar_source_refusal(&*payload) {
+            POISONED_BY_JAR
+        } else {
+            POISONED_BY_PANIC
+        };
+        let why = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_else(|| "a panic without a message".to_owned());
+        // Even dropping a panic payload may unwind.
+        decaf_hotspot::native::catch(|| drop(payload));
+        *self.poison_counts.entry(key.to_owned()).or_default() += 1;
+        let text = format!("{key}: {why}");
+        self.poisoned.get_or_insert_with(|| text.clone());
+        Fail::Poisoned(text)
+    }
+
+    /// Refuse, and count, a call into a poisoned session.
+    fn refuse_if_poisoned(&mut self) -> Result<(), Fail> {
+        let Some(why) = &self.poisoned else {
+            return Ok(());
+        };
+        let text = format!("{POISONED_LATER} ({why})");
+        *self
+            .poison_counts
+            .entry(POISONED_LATER.to_owned())
+            .or_default() += 1;
+        Err(Fail::Poisoned(text))
     }
 
     pub fn unknown_calls(&mut self) -> Vec<(String, usize)> {
@@ -650,7 +755,7 @@ impl State {
             .unknown_host_calls()
             .into_iter()
             .collect();
-        for (site, count) in &self.constructor_counts {
+        for (site, count) in self.constructor_counts.iter().chain(&self.poison_counts) {
             *counts.entry(site.clone()).or_default() += count;
         }
         counts.into_iter().collect()
@@ -2160,10 +2265,15 @@ impl Backend {
 
     /// Store the session's state for the last time and drop it with its host.
     fn finish(&mut self) {
-        if let Some(session) = self.session.take()
-            && let Err(error) = session.finish()
-        {
-            eprintln!("Decaf: model session did not store its last state: {error}");
+        // After a poisoning (`State::poison`) storing the model's state may meet what the
+        // panic left; it must not unwind out of the session's close either.
+        let finished = decaf_hotspot::native::catch(|| self.session.take().map(|s| s.finish()));
+        match finished {
+            Some(Some(Err(error))) => {
+                eprintln!("Decaf: model session did not store its last state: {error}")
+            }
+            None => eprintln!("Decaf: model session panicked storing its last state"),
+            _ => {}
         }
     }
 
@@ -2475,12 +2585,18 @@ fn native_fail(e: NativeError) -> Fail {
 /// run returns [`Fail::Initialize`] after recording the class, so a retry cannot
 /// ask again. The initializer then runs here with the state free, and its own shim
 /// calls borrow it like any other native on this thread.
+///
+/// Every native that reaches the model comes through here, so this is where a poisoned
+/// session ([`State::poison`]) refuses, counted, before the model is entered again.
 fn retrying<'l, T>(
     env: &mut JNIEnv<'l>,
     mut body: impl FnMut(&mut State, &mut JNIEnv<'l>) -> Result<T, Fail>,
 ) -> Result<T, Fail> {
     loop {
-        match access(|state| body(state, env)) {
+        match access(|state| {
+            state.refuse_if_poisoned()?;
+            body(state, env)
+        }) {
             Err(Fail::Initialize(class)) => initialize_class(env, &class)?,
             other => return other,
         }
@@ -2707,6 +2823,8 @@ pub fn java_for(env: &mut JNIEnv<'_>, value: Value, ty: &str) -> Option<GlobalRe
 #[inline(never)]
 fn native_failure(env: &mut JNIEnv, fail: Fail, site: impl FnOnce(&State) -> String) {
     match fail {
+        // Counted where it was raised; a poisoned session is not entered again to say where.
+        Fail::Poisoned(text) => Pending::Counted(text).throw(env),
         Fail::Counted | Fail::Placeholder(_) | Fail::Throw { .. } | Fail::Refuse(_) => {
             // The call may have failed just before shutdown drained the
             // session. Consult the route only while admitted, and build the
@@ -2854,7 +2972,12 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
 #[cold]
 #[inline(never)]
 pub(crate) fn reject(env: &mut JNIEnv, fail: Fail) {
-    if let Some(message) = context_refusal(&fail) {
+    if let Fail::Poisoned(text) = fail {
+        // Counted in the state's poison counts where it was raised (`State::poison`).
+        ALREADY_COUNTED.set(true);
+        let _ = env.throw_new("decaf/rt/Refused", text);
+        ALREADY_COUNTED.set(false);
+    } else if let Some(message) = context_refusal(&fail) {
         // `context_refusal` counted this one under its own counter (outside the
         // context, or re-entrant), which the verdicts add. The `Refused` it throws
         // logs itself as it is built, and must not count it a second time.

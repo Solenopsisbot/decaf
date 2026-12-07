@@ -47,6 +47,12 @@ impl ResourceBytes {
         self.0.is_disk_backed()
     }
 
+    /// Whether a disk-backed payload has been read back and kept (lazyjars).
+    #[cfg(test)]
+    pub(crate) fn is_read_back(&self) -> bool {
+        self.0.is_read_back()
+    }
+
     pub(crate) fn from_jar(bytes: JarBytes) -> Self {
         Self(Arc::new(bytes))
     }

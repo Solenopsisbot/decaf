@@ -343,13 +343,13 @@ fn a_nested_copy_stays_readable_for_as_long_as_its_jar_lives() {
 
     // The private copy must hold exactly the bytes, or nothing is read from it.
     let wrong = write(&dir, "wrong.jar", &bytes[..bytes.len() - 1]);
-    assert!(NativeJar::from_bytes_on_disk(&bytes, &wrong).is_err());
+    assert!(NativeJar::from_bytes_on_disk(&bytes, &wrong, None).is_err());
     let longer = write(&dir, "longer.jar", &[&bytes[..], b"!"].concat());
-    assert!(NativeJar::from_bytes_on_disk(&bytes, &longer).is_err());
+    assert!(NativeJar::from_bytes_on_disk(&bytes, &longer, None).is_err());
 
     // Identified by its bytes exactly as `from_bytes` identifies it.
     let copy = write(&dir, "nested.jar", &bytes);
-    let lazy = NativeJar::from_bytes_on_disk(&bytes, &copy).unwrap();
+    let lazy = NativeJar::from_bytes_on_disk(&bytes, &copy, None).unwrap();
     assert_eq!(lazy.source_hash, eager.source_hash);
     assert_eq!(lazy.source_path, None);
     assert_eq!(disk_backed(&lazy), 6);
@@ -359,7 +359,7 @@ fn a_nested_copy_stays_readable_for_as_long_as_its_jar_lives() {
     // then reads its entries from the handle it holds (Unix).
     #[cfg(unix)]
     {
-        let lazy = NativeJar::from_bytes_on_disk(&bytes, &copy).unwrap();
+        let lazy = NativeJar::from_bytes_on_disk(&bytes, &copy, None).unwrap();
         let mut table = LinkedClassTable::default();
         table.link_jar("nested", &lazy).unwrap();
         table.make_dormant();
@@ -449,5 +449,257 @@ fn a_lazy_read_reports_the_parse_error_an_eager_read_reports_first() {
     let lazy = NativeJar::from_path_lazy(&path).map(|_| ()).unwrap_err();
     assert!(matches!(eager, NativeError::Zip(_)), "{eager:?}");
     assert_eq!(format!("{lazy:?}"), format!("{eager:?}"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Set the central directory's `compressed_size` of entry `name` in the jar `bytes` to `size`.
+/// The local header keeps the true size; zip's reader takes the central directory's.
+fn overstate_stored_size(bytes: &mut [u8], name: &str, size: u32) {
+    let mut at = 0;
+    while let Some(found) = bytes[at..].windows(4).position(|w| w == b"PK\x01\x02") {
+        let record = at + found;
+        let name_len = u16::from_le_bytes([bytes[record + 28], bytes[record + 29]]) as usize;
+        if &bytes[record + 46..record + 46 + name_len] == name.as_bytes() {
+            bytes[record + 20..record + 24].copy_from_slice(&size.to_le_bytes());
+            return;
+        }
+        at = record + 4;
+    }
+    panic!("no central directory record for {name}");
+}
+
+/// A central directory may overstate a deflated entry's stored size, even past the end of the
+/// file: zip's read stops at the end of the deflate stream and the jar is valid. Such an entry
+/// must not be kept as a slice that cannot be read back (it used to be, then panicked in a
+/// debug build and was refused in a release one); it stays in memory, and reads exactly.
+#[test]
+fn an_entry_whose_stored_size_runs_past_the_file_stays_in_memory() {
+    let dir = scratch("past-eof");
+    let pad = "overstated-".repeat(100);
+    let entries = vec![
+        entry(
+            "assets/x/first.json",
+            format!("{{\"a\":\"{pad}\"}}").into_bytes(),
+            true,
+        ),
+        entry(
+            "assets/x/middle.json",
+            format!("{{\"b\":\"{pad}\"}}").into_bytes(),
+            true,
+        ),
+        entry(
+            "assets/x/last.json",
+            format!("{{\"c\":\"{pad}\"}}").into_bytes(),
+            true,
+        ),
+    ];
+    let mut bytes = jar(b"", &entries);
+    let file_len = bytes.len() as u32;
+    // The last entry's data runs far past the end of the file; the middle one's into the next
+    // entry's local header, still inside the file.
+    overstate_stored_size(&mut bytes, "assets/x/last.json", file_len + 4096);
+    let (_, middle) = data_range(&bytes, "assets/x/middle.json");
+    overstate_stored_size(&mut bytes, "assets/x/middle.json", middle as u32 + 16);
+    let path = write(&dir, "overstated.jar", &bytes);
+
+    let eager = NativeJar::from_path(&path).expect("zip reads the overstated jar");
+    let lazy = NativeJar::from_path_lazy(&path).expect("and so does a lazy read");
+    for e in &entries {
+        assert_eq!(
+            lazy.resource_bytes[e.name].as_slice(),
+            e.bytes.as_slice(),
+            "{}",
+            e.name
+        );
+        assert_eq!(
+            eager.resource_bytes[e.name].as_slice(),
+            e.bytes.as_slice(),
+            "{}",
+            e.name
+        );
+    }
+    assert!(
+        !lazy.resource_bytes["assets/x/last.json"].is_disk_backed(),
+        "a slice past the end of the file is never kept"
+    );
+    assert!(lazy.resource_bytes["assets/x/first.json"].is_disk_backed());
+    assert_eq!(whole(&lazy), whole(&eager));
+
+    // A nested copy read from its bytes is held to the same rule.
+    let copy = write(&dir, "nested.jar", &bytes);
+    let nested = NativeJar::from_bytes_on_disk(&bytes, &copy, None).unwrap();
+    assert!(!nested.resource_bytes["assets/x/last.json"].is_disk_backed());
+    // Identified by its bytes, as `from_bytes` identifies it.
+    assert_eq!(
+        whole(&nested),
+        whole(&NativeJar::from_bytes(&bytes).unwrap())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `getResource` and a stream's existence check answer a marker: they must not read a
+/// disk-backed payload of a linked jar back from its file (nor keep the copy).
+#[test]
+fn a_linked_resource_lookup_does_not_read_the_payload() {
+    let dir = scratch("marker");
+    let path = write(&dir, "linked.jar", &jar(b"", &mod_entries()));
+    let lazy = NativeJar::from_path_lazy(&path).unwrap();
+    let mut table = LinkedClassTable::default();
+    table.link_jar("linked", &lazy).unwrap();
+    let lang = "assets/lazydemo/lang/en_us.json";
+    assert_eq!(
+        table.resource_marker(lang),
+        Some(format!("resource-bytes/{lang}").as_str())
+    );
+    let payload = table.resource_payload(lang).unwrap();
+    assert!(payload.is_disk_backed());
+    assert!(!payload.is_read_back(), "a marker lookup reads nothing");
+    // A read does read it back.
+    assert!(!payload.as_slice().is_empty());
+    assert!(payload.is_read_back());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `javac` the `(path, source)` pairs and give each class file as `(entry name, bytes)`.
+fn compile(tag: &str, sources: &[(&str, &str)]) -> Vec<(String, Vec<u8>)> {
+    let dir = scratch(&format!("javac-{tag}"));
+    let (src, out) = (dir.join("src"), dir.join("classes"));
+    let mut paths = Vec::new();
+    for (rel, body) in sources {
+        let path = src.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        paths.push(path);
+    }
+    let javac = std::env::var_os("JAVA_HOME")
+        .map(|home| std::path::PathBuf::from(home).join("bin/javac"))
+        .unwrap_or_else(|| "javac".into());
+    let status = std::process::Command::new(javac)
+        .args(["--release", "21", "-nowarn", "-d"])
+        .arg(&out)
+        .args(&paths)
+        .status()
+        .expect("javac runs");
+    assert!(status.success(), "javac failed for {tag}");
+    let mut classes = Vec::new();
+    for (rel, _) in sources {
+        let name = rel.trim_end_matches(".java");
+        classes.push((
+            format!("{name}.class"),
+            std::fs::read(out.join(format!("{name}.class"))).unwrap(),
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    classes
+}
+
+/// A zip of `entries` (deflated), with a `fabric.mod.json` named `id`.
+fn class_jar(id: &str, entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let meta = format!(r#"{{"schemaVersion":1,"id":"{id}","version":"1"}}"#);
+    let mut all = vec![("fabric.mod.json".to_owned(), meta.into_bytes())];
+    all.extend(entries.iter().cloned());
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in &all {
+        zip.start_file(name.as_str(), SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// The reviewer's scenario for a refused read inside the model (lazyjars fix round, #2).
+/// `demo/Holder`'s initialiser calls `lib/Helper`, a dormant class of a lazy linked jar that
+/// was truncated after it was read. The first `Holder.getX()` revives `Helper` from the
+/// truncated jar: the read is refused (a counted panic). That unwind skips the interpreter's
+/// rollback of `Holder`'s initialisation, so before the fix the session's next `getX()`
+/// silently answered `0`. Now the first call poisons the session and every later call is
+/// refused, never answered.
+#[test]
+fn a_refused_read_inside_the_model_poisons_its_session() {
+    use crate::hotspot_api::{Access, HostSession, Routes};
+    let dir = scratch("poison");
+    let pad = "helper-padding-".repeat(40);
+    let classes = compile(
+        "poison",
+        &[
+            (
+                "demo/Holder.java",
+                "package demo; public class Holder {\n\
+                 static final int X = lib.Helper.value();\n\
+                 public static int getX() { return X; }\n}",
+            ),
+            (
+                "lib/Helper.java",
+                &format!(
+                    "package lib; public class Helper {{\n\
+                     static final String PAD = \"{pad}\";\n\
+                     public static int value() {{ return PAD.length() > 0 ? 42 : 7; }}\n}}"
+                ),
+            ),
+        ],
+    );
+    let (holder, helper): (Vec<_>, Vec<_>) = classes
+        .into_iter()
+        .partition(|(n, _)| n.starts_with("demo/"));
+    let holder_jar = write(&dir, "holder.jar", &class_jar("holder", &holder));
+    let helper_bytes = class_jar("helper", &helper);
+    let get_x = MethodRef {
+        owner: "demo/Holder".into(),
+        name: "getX".into(),
+        descriptor: "()I".into(),
+    };
+    // One session over `holder.jar`, with `helper` linked from its own lazy jar and dormant.
+    let session = |helper_path: &Path| {
+        let helper = NativeJar::from_path_lazy(helper_path).unwrap();
+        assert!(helper.classes["lib/Helper"].raw.is_disk_backed());
+        let mut host = StdHost::new();
+        host.link_jar("helper", &helper).unwrap();
+        assert!(host.make_linked_classes_dormant() >= 1);
+        let mut routes = Routes::default();
+        let id = routes.bind(Access::Static, get_x.clone()).unwrap();
+        let primary = NativeJar::from_path(&holder_jar).unwrap();
+        (HostSession::new(primary, host, Arc::new(routes)), id)
+    };
+
+    // Unchanged, `getX()` revives `Helper` from disk and answers 42, twice.
+    let intact = write(&dir, "helper-intact.jar", &helper_bytes);
+    let (mut good, id) = session(&intact);
+    assert_eq!(good.enter().call(id, None, &[]).unwrap(), Value::Int(42));
+    assert_eq!(good.enter().call(id, None, &[]).unwrap(), Value::Int(42));
+    assert!(good.poisoned().is_none());
+
+    // Truncated after it was read.
+    let truncated = write(&dir, "helper-truncated.jar", &helper_bytes);
+    let (mut bad, id) = session(&truncated);
+    std::fs::File::options()
+        .write(true)
+        .open(&truncated)
+        .unwrap()
+        .set_len(10)
+        .unwrap();
+    let before = jar_source_refusals();
+    let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        bad.enter().call(id, None, &[])
+    }));
+    assert!(
+        !matches!(first, Ok(Ok(_))),
+        "the first call is refused, not answered: {first:?}"
+    );
+    assert!(jar_source_refusals() > before, "and the refusal is counted");
+    assert!(bad.poisoned().is_some(), "and the session is poisoned");
+    for _ in 0..2 {
+        let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bad.enter().call(id, None, &[])
+        }));
+        match next {
+            Ok(Err(error)) => assert!(format!("{error:?}").contains("poisoned"), "{error:?}"),
+            other => panic!("a poisoned session refuses every later call, got {other:?}"),
+        }
+    }
+    assert!(bad.collection_point().is_err());
+    assert!(
+        bad.finish().is_err(),
+        "a poisoned session gives no host back"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

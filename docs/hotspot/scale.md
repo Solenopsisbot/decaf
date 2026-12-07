@@ -773,11 +773,44 @@ are unchanged.
 **Honesty.** A `JarSource` keeps the jar open while any slice lives. A jar replaced by rename, or deleted (the nested
 copies' directory is removed when the plan drops), still reads the inode that was read at load. Before and after every
 read it checks the file's length and modification time, and it checks the bytes against the entry's CRC-32 and length.
-If any check fails, the read is **refused**. It is counted (`jar_source_refusals`, in the report's `timing`) and it
-panics; in a native, a panic becomes an `InternalError`. It never answers with the new bytes. The change time is
+If any check fails, the read is **refused**. It panics, and it never answers with the new bytes. The change time is
 deliberately not part of the identity, because an unlink moves it while the open handle still reads the same bytes.
-The first slice of each jar is checked against zip's own raw read. If they differ, the whole jar falls back to memory.
-Resolve raises `RLIMIT_NOFILE` to the hard limit, because the pack holds one descriptor per jar before the JVM exists.
+A file whose modification time cannot be read is not kept on disk at all: only its length could notice a rewrite.
+
+The CRC-32 is a guard against accidents (a rewrite within one timestamp tick at the same length, a torn write), not
+against an adversary. Someone who can write the pack's jars can forge an entry with the same CRC-32 and length, but
+they could equally have edited the jar before Decaf read it. So this keeps the answers honest; it is not a trust
+boundary, and a stronger hash would buy nothing here.
+
+**A refusal is never a clean launch.** The panic is caught where the bridge borrows its state
+(`bridge::with_active_state`), not at `native::boundary`, which would turn it into an uncounted `InternalError` that a
+mod can catch and carry on from. The unwind went through the interpreter's own bookkeeping (a failed class
+initialiser's rollback, the call depth, the stack walk), so the bridge **poisons the session**:
+
+- the call is counted under `decaf: jar file changed on disk after resolve; bridge session poisoned` (or
+  `decaf: panic in a bridge call; ...` for any other panic);
+- every later native that would answer from the model (`retrying`, the sandbox's `Boundary.model`/`count`) refuses,
+  counted under `decaf: call refused, bridge session poisoned by an earlier panic`.
+
+Each one is thrown to Java as a `decaf.rt.Refused` that goes into the stage guard's record (`raised`), so a mod that
+catches it still fails its stage. The keys are in `unknown_calls`, so they reach every verdict: `run`'s,
+`--facts-json`'s `counted_calls`, and the embedder's host (where `close_with_host` also refuses to hand back a
+poisoned host). `HostSession` poisons itself the same way for any other embedder (`HostContext::guarded`): every
+later call errors, and `finish` gives no host back. `timing.jar_source_refusals` is this launch's count, not the
+process's. The reviewer's case is a test at both levels: `a_refused_read_inside_the_model_poisons_its_session`
+(a `Holder` whose initialiser revives a dormant `Helper` from a truncated jar; the next `getX()` used to answer 0)
+and `a_jar_changed_on_disk_mid_launch_is_refused_and_counted_even_when_caught` (a real entrypoint, `lib.jar`
+rewritten after resolve).
+
+The first slice of each jar is checked against zip's own raw read; it must not be an empty entry, which would pass
+the check from any offset. If they differ, the whole jar falls back to memory. An entry whose stored data would run
+past the end of the file (a central directory may overstate a deflated entry's size; zip and the JDK read the jar
+anyway), or a stored entry whose stored length is not its length, stays in memory.
+A nested jar's file source holds the copy's directory guard, so the directory is removed only once the plan and every
+jar, host or class that kept one of its entries are gone, after their files close (Windows cannot remove a directory
+with an open file in it). A `getResource` lookup answers from the marker and reads no payload.
+On linux-gnu, resolve raises `RLIMIT_NOFILE` to the hard limit, because the pack holds one descriptor per jar before
+the JVM exists.
 
 **Before and after** (agentbox standard-4, `lowmem`, no archive, cold rewrite cache, before = `origin/hotspot`
 `11ec47d76` built in the same sandbox, interleaved, median of 3). The 32 and 84 packs are the sets real Fabric accepts

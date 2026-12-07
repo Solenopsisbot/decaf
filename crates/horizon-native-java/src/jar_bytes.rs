@@ -31,14 +31,25 @@
 //!   still reads the inode that was read at load;
 //! - records the file's identity (length and modification time) when it is
 //!   opened, and checks it before and after every read, so a jar rewritten in
-//!   place is noticed;
+//!   place is noticed; a file whose modification time cannot be read is not
+//!   kept on disk at all ([`JarSource::trustworthy`]);
 //! - checks every read against the entry's CRC-32 and length.
 //!
+//! The CRC-32 is a check against accident (a jar rewritten within one
+//! timestamp tick at the same length, a torn write), not against an adversary:
+//! someone who can write the pack's jar files and wants to swap an entry for
+//! one with the same CRC-32 can. They could equally edit the jar before Decaf
+//! read it, so this guards the honesty of the answers, not a trust boundary.
+//!
 //! When any check fails the read is **refused**: it is counted
-//! ([`jar_source_refusals`]) and panics with the reason, and never answers
-//! with bytes other than the ones the jar held when it was read. On
-//! Decaf-on-HotSpot a panic in a native is thrown to Java as an
-//! `InternalError` (`decaf-hotspot`'s `native.rs`).
+//! ([`jar_source_refusals`]) and panics with a message starting
+//! [`REFUSAL_PREFIX`] ([`is_jar_source_refusal`] tells such a panic apart),
+//! and never answers with bytes other than the ones the jar held when it was
+//! read. A model session that it unwinds out of poisons itself
+//! ([`crate::hotspot_api::HostSession`]), because the unwind went through the
+//! interpreter's own bookkeeping; Decaf-on-HotSpot also catches the panic at
+//! its bridge (`bridge::with_active_state`), counts it in the launch's verdict
+//! and refuses every later model call of that session.
 
 use std::io::Read;
 use std::sync::Arc;
@@ -74,6 +85,19 @@ pub fn jar_source_refusals() -> u64 {
     JAR_SOURCE_REFUSALS.load(Ordering::Relaxed)
 }
 
+/// What every jar-source refusal's panic message starts with.
+pub const REFUSAL_PREFIX: &str = "refused to read ";
+
+/// Whether a caught panic's payload is a jar-source refusal ([`JarSource`]'s, see the module
+/// docs), as opposed to any other panic. A catcher uses it to name what it counts.
+pub fn is_jar_source_refusal(payload: &(dyn std::any::Any + Send)) -> bool {
+    let text = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied());
+    text.is_some_and(|text| text.starts_with(REFUSAL_PREFIX))
+}
+
 /// What identifies the content of an open file: its length and modification
 /// time, which every write moves. (Not the change time: unlinking or renaming
 /// over the file moves that too, and an open handle still reads the same bytes
@@ -98,9 +122,14 @@ impl FileIdentity {
 /// One jar file that disk-backed entries ([`FileSlice`]) read from, kept open
 /// for as long as any of them lives (see the module docs).
 pub struct JarSource {
+    /// Declared before `keep`, so the handle closes before what `keep` holds is dropped (a
+    /// directory guard cannot remove a directory with an open file in it on Windows).
     file: std::fs::File,
     path: String,
     identity: FileIdentity,
+    /// Whatever must outlive every read of this file: for a nested jar's private copy, the
+    /// guard that deletes the copy's directory ([`JarSource::keeping`]). Dropped last.
+    keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for JarSource {
@@ -124,7 +153,22 @@ impl JarSource {
             file,
             path: path.to_string_lossy().into_owned(),
             identity,
+            keep: None,
         })
+    }
+
+    /// This source, also keeping `keep` alive until the last entry that reads it is dropped,
+    /// and dropping it only after the file is closed.
+    pub(crate) fn keeping(mut self, keep: Option<Arc<dyn std::any::Any + Send + Sync>>) -> Self {
+        self.keep = keep;
+        self
+    }
+
+    /// Whether the file's identity can notice an in-place rewrite: its modification time
+    /// could be read. Without it only a change of length would be noticed, so a jar whose
+    /// file gives none keeps its bytes in memory instead.
+    pub(crate) fn trustworthy(&self) -> bool {
+        self.identity.modified.is_some()
     }
 
     /// The open file, for the jar read itself.
@@ -174,7 +218,7 @@ impl JarSource {
     fn refuse(&self, why: &str) -> ! {
         JAR_SOURCE_REFUSALS.fetch_add(1, Ordering::Relaxed);
         panic!(
-            "refused to read {}: {why}; it is not read as if it still held the bytes it held when it was loaded",
+            "{REFUSAL_PREFIX}{}: {why}; it is not read as if it still held the bytes it held when it was loaded",
             self.path
         )
     }
@@ -195,8 +239,12 @@ pub(crate) struct FileSlice {
 impl FileSlice {
     /// The slice for an entry whose stored data starts at `offset` and is
     /// `stored` bytes long, compressed with `method`, inflating to `len` bytes
-    /// with `crc32`. `None` for a method other than stored or deflated, or a
-    /// size past `u32`: such an entry stays in memory.
+    /// with `crc32`. `None` for a method other than stored or deflated, a size
+    /// past `u32`, stored data that would run past the end of the file, or a
+    /// stored (uncompressed) entry whose stored length is not its length: such
+    /// an entry stays in memory. (A central directory may overstate a deflated
+    /// entry's stored size; zip's own read stops at the end of the deflate
+    /// stream and never notices, but a slice that long cannot be read back.)
     pub(crate) fn new(
         source: &Arc<JarSource>,
         offset: u64,
@@ -210,6 +258,10 @@ impl FileSlice {
             zip::CompressionMethod::Deflated => true,
             _ => return None,
         };
+        if offset.checked_add(stored)? > source.identity.len || (!deflated && stored != len as u64)
+        {
+            return None;
+        }
         Some(Self {
             source: Arc::clone(source),
             offset,
@@ -364,6 +416,12 @@ impl JarBytes {
         matches!(self.0, Repr::File { .. })
     }
 
+    /// Whether disk-backed bytes have been read back and kept ([`FileSlice`]).
+    #[cfg(test)]
+    pub(crate) fn is_read_back(&self) -> bool {
+        matches!(&self.0, Repr::File { inflated, .. } if inflated.get().is_some())
+    }
+
     fn inflate(deflated: &[u8], crc32: u32, len: usize) -> Box<[u8]> {
         // The same decoder already inflated these exact bytes, CRC-checked,
         // when the jar loaded; anything else is a broken invariant, not jar
@@ -472,7 +530,7 @@ const MIN_DEFLATED_LEN: usize = 256;
 
 /// Entries shorter than this stay in memory even in a disk-backed jar: a
 /// [`FileSlice`] costs about this much.
-const MIN_FILE_LEN: usize = 128;
+pub(crate) const MIN_FILE_LEN: usize = 128;
 
 /// Whether an entry of `len` inflated bytes may be kept deflated, so a reader
 /// can skip fetching the stored bytes of one that cannot.
