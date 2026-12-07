@@ -15,10 +15,12 @@ targets are missed:
 
 | H10 target at 200 mods | Measured (lowmem, standard-4, median of 3) | |
 |---|---|---|
-| Warm JVM start 30 ms | 18–24 ms without an archive, 37–49 ms with CDS or AOT | met without an archive |
+| Warm JVM start 30 ms | 18–28 ms without an archive; with a real archive 45–55 ms (CDS) or ~250 ms (AOT), see [Archives](#archives) | met without an archive only |
 | Under 2 MiB per mod | 2.41–2.80 MiB/mod (50 → 200) | **missed** |
 | About 440 MiB total | 1,103–1,143 MiB RSS after entrypoints | **missed** |
 | Pack start under 10 s | 19.9–22.2 s | **missed** |
+
+(These H9 ranges include cells labelled aot and cds that ran without an archive and with the JDK's default CDS off; read them as no-archive cells. Scale-2's current numbers are in its own section below.)
 
 Two cuts landed (below). Neither changes an answer: H8's parity board is identical before and after,
 70 of 70 jars. The two biggest costs left are not in the JVM at all:
@@ -49,10 +51,13 @@ uses): 186 458 fact rows, 169 174 bridge routes.
 -Xss512k`, `ReservedCodeCacheSize=48m`, C1 only). Archives are H1's `DECAF_ARCHIVE_MODE=cds|aot`, trained by an
 unmeasured priming launch of the same pack; `none` runs without one. (H1, 2026-12-04: `lowmem` has since added
 heap-sizing flags, and the cds and aot cells here turned out to run without an archive; see `vm.md`, "Sizing
-lowmem's heap".)
+lowmem's heap". Re-measured with working archives on 2026-12-07: [Archives](#archives).)
 
-**Rewrite cache.** One fixed directory (`-Ddecaf.rewrite.cache=DIR`, since the archive key covers JVM flags): emptied
-before each `cold` run, which then fills it; the `warm` run right after reuses it.
+**Rewrite cache.** One fixed directory, emptied before each `cold` run, which then fills it; the `warm` run right
+after reuses it. Since 2026-12-07 the harness reaches it through the JDK's default path
+(`~/.cache/decaf/hotspot/rewrites`, a symlink to the fixed directory) instead of `-Ddecaf.rewrite.cache=DIR`: that
+option is not cacheable, so with it every cds and aot launch ran without an archive. Before then the option was passed
+(the archive key covers JVM flags).
 
 **What is recorded.**
 
@@ -136,6 +141,10 @@ leaves to H5a (`docs/hotspot/mixin.md`), so the weave phase is lookups only.
 
 ### After the cuts, every mode
 
+> **The aot and cds rows in this table and the next, and in the marginal-cost table, ran with `-Xshare:off`: they are
+> `none` cells with the JDK's default CDS turned off, not archives. Replaced by [Archives](#archives).** The `none`
+> rows are unaffected.
+
 Times are in ms. "Loader + Mixin select" is `open_ms`: `FabricClassLoader` construction, `RewriteCache`
 setup, and Mixin's boot and selection.
 
@@ -199,6 +208,8 @@ H4's models.
 
 ### Marginal cost per mod, 50 → 200
 
+(The aot and cds rows ran without an archive; see [Archives](#archives) for the real ones.)
+
 | Engine / mode | RSS after entry MiB/mod | Peak RSS MiB/mod | Total ms/mod | Metaspace MiB/mod | Heap after GC MiB/mod |
 |---|---:|---:|---:|---:|---:|
 | HotSpot aot/cold | 2.45 | 2.45 | 101.2 | 0.12 | 0.34 |
@@ -234,23 +245,131 @@ report, so no cell compares the two; H8's board does that per jar.
 
 ### Archives
 
-**H1, 2026-12-04: these cells ran without an application archive.** Every `cds`/`aot` launch here was refused at
-archive selection and ran with `-Xshare:off`, because of `-Djava.awt.headless=true` (since fixed) and this harness's
-`-Ddecaf.rewrite.cache=…` (still not cacheable). See `vm.md`, "Archives were silently off". The findings below
-describe `-Xshare:off` against the JDK's default CDS, not archives:
+**Re-measured 2026-12-07 (H1 follow-up, `hotspot-archives` on `46e2d4e83`, scale-2's cuts in).** This replaces H9's
+cds and aot cells above, which measured nothing: every one of them ran with `-Xshare:off`, and so without the JDK's own
+default CDS archive too (`vm.md`, "Archives were silently off"). H9's conclusions on this page that came from those
+cells ("37–49 ms JVM create with an archive", "+9–10 MiB metaspace", "25–30 MiB lower RSS") do not stand. The
+launch-level numbers are in the [new table](#archives-the-real-ones); the rest of this page's tables are `none` cells
+and are unaffected.
 
-CDS and AOT archives do not pay for themselves on this path yet:
+#### Why the cells ran without an archive, and what else the harness did
 
-- JVM create takes 37–49 ms with either archive against 18–24 ms without one. Why it is slower was
-  not isolated.
-- Metaspace is 9–10 MiB higher with an archive.
-- RSS after entrypoints is 25–30 MiB lower at 200 mods (1,103–1,114 against 1,118–1,143), mostly
-  because SerialGC committed less heap in those runs (176–181 MiB against 188–205).
-- Total time is the same within noise at every N.
+Four things stopped or retrained an archive; the first was H1's, the other three the harness's own:
 
-H10's 30 ms warm start is met without an archive. Shim classes are not archived: only 269–452 of them
-load at all (the JVM loads shims lazily, and the count stops growing past 50 mods), so archiving
-H3's full surface would map far more than a pack uses.
+1. `-Djava.awt.headless=true`: the allow-list, fixed by H1 on 2026-12-04.
+2. `-Ddecaf.rewrite.cache=DIR` in `DECAF_JVM_OPTS`: still not cacheable. The harness now points the JDK-visible default
+   (`~/.cache/decaf/hotspot/rewrites`) at its one fixed directory with a symlink and passes no option.
+3. A classes directory as the first class-path entry: `archive::select` wants jars (`expected runtime jar, shim jar
+   and explicit classpath jars`). The harness now packages `rt.jar` with `package-rt.sh`, as the launcher does.
+4. A per-run `-Xlog:gc:file=…` path. `-Xlog:` is cacheable, but every option is in the archive key, so every measured
+   launch trained its own archive inside the timed run (12–13 s of JVM create per launch, 1.5 GB of archives after a
+   3-size run). The GC log path is now one fixed name moved after each launch, in the priming launches too.
+
+The harness also records, for every launch, whether its archive was used (below), and wipes the archive directories
+before a run.
+
+#### How "used" is verified
+
+For every one of the 54 measured cds and aot launches (3 sizes × 2 modes × cold/warm × 3 repetitions), from that
+launch's own stderr: exactly one `Decaf: requesting <mode> archive …` line, zero `proceeding without application
+archive` lines, and no HotSpot `[warning]` line (`-Xlog:all=warning,aot=info:stderr` is on in every archive launch, so
+a rejected or mismatched archive would say so). **54 of 54 used their archive; 0 did not.** A launch that fails this is
+logged as `ARCHIVE NOT USED` and flagged `archive_ok: false` in `scale.json`. Separately, one unmeasured launch per mode
+at 10 mods with `-Xlog:class+load` counts the classes HotSpot read from the archive:
+
+| Mode | Classes loaded | From the archive |
+|---|---:|---:|
+| none | 3,927 | — |
+| cds | 3,905 | 1,485 (38%) |
+| aot | 20,791 | 18,369 (88%) |
+
+AOT loads far more classes up front (the cache's whole class set is loaded at startup), which is where its 250 ms JVM
+create goes. HotSpot's own lines show `Opened AOT cache …` and, for cds, `initial full module graph: enabled`.
+
+#### Archives, the real ones
+
+Box: agentbox standard-4, lowmem, Temurin 25 (`/opt/jdk25`), cells are medians of 3, entrypoints and answers are
+identical in every launch (below). Command:
+
+```
+python3 tools/hotspot_pack_bench.py --agentbox --id decaf-hs-archives --sizes 10,50,200 --reps 3 --no-interpreter
+```
+
+Times in ms. "Loader + Mixin select" is `open_ms`. "Shim + parent loads" is the shim classes the JVM reads from its
+parent loader.
+
+| N | Archive / cache | Total ms | JVM create | Shim + parent loads | Loader + Mixin select | Entrypoints | RSS after entry MiB | Peak RSS MiB | Metaspace MiB |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | none/cold | 3549 | 20 | 52 | 542 | 1757 | 548.7 | 561.5 | 13.0 |
+| 10 | none/warm | 3334 | 21 | 46 | 537 | 1509 | 539.8 | 555.3 | 12.8 |
+| 10 | cds/cold | 3687 | 47 | 10 | 569 | 1778 | 639.0 | 651.2 | 11.4 |
+| 10 | cds/warm | 3309 | 45 | 9 | 554 | 1467 | 629.0 | 644.6 | 11.2 |
+| 10 | aot/cold | 3878 | 244 | 7 | 517 | 1792 | 638.1 | 649.6 | 11.5 |
+| 10 | aot/warm | 3361 | 248 | 7 | 541 | 1392 | 628.0 | 643.1 | 11.2 |
+| 50 | none/cold | 6801 | 22 | 80 | 777 | 3805 | 630.5 | 684.1 | 22.0 |
+| 50 | none/warm | 5957 | 21 | 71 | 765 | 3005 | 616.5 | 674.0 | 22.0 |
+| 50 | cds/cold | 6701 | 47 | 15 | 757 | 3751 | 778.3 | 778.3 | 19.3 |
+| 50 | cds/warm | 5889 | 47 | 15 | 771 | 2850 | 782.6 | 783.0 | 19.3 |
+| 50 | aot/cold | 6839 | 257 | 12 | 750 | 3660 | 795.2 | 795.4 | 19.4 |
+| 50 | aot/warm | 6110 | 246 | 11 | 732 | 2920 | 782.9 | 783.1 | 19.3 |
+| 200 | none/cold | 15582 | 28 | 85 | 1250 | 7645 | 964.5 | 964.7 | 40.8 |
+| 200 | none/warm | 12686 | 28 | 75 | 1238 | 4848 | 921.5 | 921.9 | 40.7 |
+| 200 | cds/cold | 15778 | 55 | 15 | 1250 | 7737 | 1055.6 | 1055.6 | 38.0 |
+| 200 | cds/warm | 12947 | 55 | 15 | 1267 | 4751 | 1013.0 | 1013.1 | 38.0 |
+| 200 | aot/cold | 16292 | 257 | 12 | 1203 | 7775 | 1052.6 | 1052.5 | 38.1 |
+| 200 | aot/warm | 13258 | 248 | 12 | 1210 | 4848 | 1010.5 | 1010.7 | 38.0 |
+
+Cold-cache totals across the 3 repetitions, to read the noise against: at 200 mods none 15.39–15.96 s, cds
+15.59–16.21 s, aot 16.06–16.45 s; at 50, 6.70–6.92, 6.63–6.75, 6.72–6.85 s; at 10, 3.52–3.58, 3.63–3.70, 3.62–4.04 s.
+Counts are identical in all 54 launches at each size (10 mods: 12 entrypoints, 4 failed, 22 counted, 1 refusal, 1
+registration; 50: 62, 22, 93, 8, 34; 200: 244, 89, 308, 36, 131).
+
+Marginal cost, 50 → 200 mods: RSS 1.72 (aot cold), 1.52 (aot warm), 1.85 (cds cold), 1.54 (cds warm) MiB/mod against
+2.23 and 2.03 MiB/mod with no archive. The slope is not a saving per mod: the no-archive cell at 50 mods ends at
+630 MiB after a 684 MiB peak (the process gave memory back), while the archive cells at 50 mods end at their peak, so
+the 50 → 200 difference mostly reflects where 50 starts. Compare the 10 and 200 rows instead.
+
+#### Answers do not change with an archive
+
+H8's parity board (70 jars, `--runs 2`, `tools/hotspot_parity.py --agentbox --archive none|cds|aot`) was run three times on
+the same build, the HotSpot side with no archive, with CDS and with AOT (3 archives trained each, one per shim jar:
+Fabric, NeoForge, Servux; 339–347 MiB). `hotspot_pack_bench.py parity-diff` on every pair (none/cds, none/aot,
+cds/aot): **70 / 70 jars, 0 differences**, board counts identical: 27 MATCH, 9 HOTSPOT_UNVERIFIED, 11 HOTSPOT_WORSE,
+4 NOT_REACHED, 18 DIVERGENT, 1 INTERPRETER_CENSUS_BUG. The pack benchmark's per-launch counts (above) are also identical
+across modes.
+
+#### What an archive costs and buys
+
+| | none | cds | aot |
+|---|---:|---:|---:|
+| Archive on disk | 0 | 115.9 MiB | 112.4 MiB |
+| First launch, JVM create (trains the archive) | 20 ms | 13.2 s | 12.2 s |
+| First launch, wall (10 mods) | 4.0 s | 17.6 s | 16.3 s |
+| Later JVM create, 10 / 50 / 200 mods | 20 / 22 / 28 ms | 47 / 47 / 55 ms | 244 / 257 / 257 ms |
+| Shim + parent loads, 200 mods | 85 ms | 15 ms | 12 ms |
+| Total at 200 mods, cold / warm | 15.6 / 12.7 s | 15.8 / 12.9 s | 16.3 / 13.3 s |
+| RSS after entrypoints, 10 / 200 mods | 549 / 965 MiB | 639 / 1,056 MiB | 638 / 1,053 MiB |
+| Metaspace, 200 mods | 40.8 MiB | 38.0 MiB | 38.1 MiB |
+
+- **No time win.** Both archives save 45–70 ms of shim loading and add 25–35 ms (cds) or 225–230 ms (aot) of JVM create,
+  so cds nets about zero and aot loses ~200 ms. Totals are within noise at 10 and 50 mods; at 200 mods cds is 1–2% and
+  aot 3–5% slower, on ranges that nearly overlap.
+- **More memory, not less.** About +90 MiB RSS after entrypoints at 10 and at 200 mods, with either archive, against a
+  metaspace saving of 1.5–3 MiB. Why was not isolated. The archive is 112–116 MiB because the trainer
+  (`CacheTrainer`) loads the whole shim jar, H3's full 186k-row surface, and only 269–452 shim classes are ever used
+  (above), so the likely cause is that the mapped archive is touched far beyond what a pack needs.
+- **The archive does not depend on the pack.** One archive per JDK, profile, flags and class path (including the shim jar),
+  so the 12–13 s is paid once per machine and shim release, not per pack. Pack size never retrains it.
+- **First launch.** 12–13 s of training that a user would wait through unless it is done at install or in the
+  background (`archive.sh cds lowmem CP DIR` pre-trains).
+
+**Verdict for H10: neither CDS nor AOT should be the default.** They do not shorten a pack launch, they cost ~90 MiB
+more RSS at every size, 112–116 MiB of disk, and a 12–13 s first launch, and they push the warm JVM create past H10's
+30 ms target (45–55 ms cds, ~250 ms aot) where no archive meets it (20–28 ms). If one is offered as an option, CDS is
+the one: it is the cheaper of the two on every column. AOT is not worth shipping for this workload. The earlier
+`vm.md` single-mod numbers (Collective alone, a much smaller shim jar and a 16 MiB archive) are the case where an
+archive pays; a trained archive limited to the shim classes a launch actually loads is the next thing to try, and was
+not measured here.
 
 ### Rewrite cache, cold and warm
 
@@ -649,6 +768,12 @@ manifest with `DECAF_RESOLVE_ONLY=1` (stop after resolve, print `resolve_steps`,
 dormant and revived counts) and `DECAF_RESOLVE_DECISIONS=PATH`, once per build, and `cmp` the two
 decision files. `DECAF_JVM_OPTS=-Ddecaf.loader.index=check` makes a full launch compare every
 `JarIndex` answer with `URLClassLoader`'s (`scale.loader_index` in the report).
+
+The archive table is `python3 tools/hotspot_pack_bench.py --agentbox --id <yours> --sizes 10,50,200 --reps 3
+--no-interpreter` (about 25 minutes). Its result has `prime` (first-launch cost and archive size per mode), the
+per-launch `archive` evidence and `shared_loads`. To check that an archive changes no answer, run the parity board once
+per mode and `parity-diff` the boards: `python3 tools/hotspot_parity.py --agentbox --id <yours> --archive none|cds|aot`
+writes `scratch/results/parity[-MODE].json`.
 
 `--sizes`, `--reps` and `--archives` narrow a run (for example `--sizes 10,50 --reps 1 --archives none`). The harness builds through `crates/decaf-hotspot/scripts/build.sh`, fetches the Fabric
 corpus and H3's pinned shims from agentbox storage, and writes replicas, per-run reports and a log

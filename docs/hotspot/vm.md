@@ -168,6 +168,9 @@ The larger classpath extends the 19 jars with independent file copies of the lib
 It measures lookup cost for 200 files. Initial hashing and archive training occur during
 warmup. The timed processes use a warm filesystem cache.
 
+These archives were trained on a small shim jar (16 MiB). With H3's full Fabric shim jar, as in a pack launch, the archive
+is 112–116 MiB and a CDS launch's JVM create is 45–55 ms, not 18–24 ms (`scale.md`, "Archives").
+
 ```bash
 . crates/decaf-hotspot/scripts/build.sh
 rt=crates/decaf-hotspot/scripts/runtime
@@ -364,11 +367,21 @@ couldn't compile its fixture.
 The list now has that exact property and the new heap flags. `archive::tests::profiles_are_cacheable` requires
 every profile, plus that property, to be cacheable.
 
-**This affects H9's archive cells.** In `docs/hotspot/scale.md`, the cds and aot rows ran without an archive, for
-two reasons. Their commits add the headless property, and H9's harness passes `-Ddecaf.rewrite.cache=…`, which is
-still not cacheable. Their "+9–10 MiB metaspace and 37–49 ms JVM create" fits `-Xshare:off` rather than an
-archive's cost, though that wasn't re-measured here. The archive comparison needs a re-run, with the rewrite-cache
-path passed some other way.
+**This affected H9's archive cells, and they have been re-measured (2026-12-07).** In `docs/hotspot/scale.md`, the
+cds and aot rows ran without an archive for four reasons, three of them the harness's own: the headless property
+(fixed above), `-Ddecaf.rewrite.cache=…` (not cacheable), a classes directory instead of `rt.jar` on the class path
+(`select` needs jars), and a per-run GC log path, which is a JVM option and so gave every launch its own archive key
+and retrained it inside the timed run. The harness no longer does any of those, and records per launch that its archive
+was used. Result, on `46e2d4e83` at 10, 50 and 200 mods: **54 of 54 launches used their archive** (Decaf's `requesting`
+line once, no `proceeding without`, no HotSpot warning), the answers are unchanged, and neither archive is worth making
+the default. A real archive here is 112–116 MiB, takes 12–13 s to train on first launch, raises JVM create from
+20–28 ms to 45–55 ms (CDS) or ~250 ms (AOT), adds ~90 MiB of RSS after entrypoints, and does not change total time
+beyond noise. See `scale.md`, "Archives", for the table, the evidence and the verdict.
+
+**Locale pins stay cacheable.** `archive::cacheable` now also accepts exactly `-Duser.language=en`,
+`-Duser.country=US` and `-Duser.timezone=UTC`, which the parity board (`tools/hotspot_parity.py`) and a launcher add to pin
+what mods compute. Without that, the board could not run with an archive at all, and "answers must not change with an
+archive" could not be checked. No other value is accepted (`archive::tests::profiles_are_cacheable`).
 
 ### Reproduce
 
