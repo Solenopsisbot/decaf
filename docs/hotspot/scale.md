@@ -755,6 +755,230 @@ because the URL the index returns is the one `URLClassLoader` returns.
 - **H2's route table (~265 MiB) and the handle reaper** (items 5 and 9) are untouched here: they
   were H2b's while scale-2 ran, and are now the largest fixed costs.
 
+## Against vanilla Fabric
+
+*Measured 2026-12-07 on cytonic (Ryzen 7 3700X, 16 threads, 32 GB), `hotspot` at `bc32fd243`. This is the one place in this
+page where the numbers are not from agentbox, so do not compare them with the tables above: the same Decaf launch is about
+2× faster and 2× smaller here (200 mods: 11.9 s and 707 MiB, against 22 s and 1.1 GiB in a standard-4 sandbox).*
+
+**Question.** How does Decaf compare with the real thing, meaning the real Minecraft 26.3 dedicated server under the real
+Fabric Loader, loading the same mod jars?
+
+### What each side does (read this before any number)
+
+Decaf-on-HotSpot never boots Minecraft. Sunrise, a Rust reimplementation, runs the game, and Decaf only runs the mods
+(shims plus H4's models). So the two sides do different work, and nothing below is a like-for-like comparison of a whole
+process:
+
+| | Real Fabric (vanilla) | Decaf-on-HotSpot |
+|---|---|---|
+| Boots Minecraft 26.3 (bootstrap, registries, world, ticking) | **yes**, the whole game, in the same JVM | **no**; Sunrise does it, and its cost is **out of scope** here |
+| Loads and links the mod jars, runs their `main`/`server` entrypoints | yes | yes |
+| Applies each mod's Mixins to real game classes | yes, with real Mixin and real classes | no: Mixins that target game classes are left to H5a/Sunrise (`mixin.md`); "Mixin wove no class" |
+| What a mod's calls into Minecraft answer | the real game | H4's models, or **COUNTED** as unknown |
+| A mod entrypoint throws | the server stops | recorded as a failed entrypoint, the launch continues (`ran-partial`) |
+| Two mods registering the same id | the server stops | tolerated |
+| Fabric API | the real jar (0.165.2+26.3, 41 nested modules) | modelled, not loaded |
+
+So there are two measurements, and they answer different questions:
+
+1. **Mod-loading cost ("init").** Time and RSS from process start until every mod's `main` and `server` entrypoints have run.
+   On real Fabric this is the point just before the server loads its world, so it **includes Minecraft's own bootstrap**; Decaf's
+   figure has none of that. To make the two comparable I also give real Fabric's *increment* over a 0-mod floor (Fabric API
+   and the probe only): that is the cost the mods add, on the real game.
+2. **Whole process at `Done` with a loaded world.** What a player would compare against: real Fabric's RSS and time when the
+   server prints `Done (…)!` with an existing world loaded. Decaf has no equivalent (Sunrise runs the game), so it has no row here.
+
+### How it was measured
+
+- **Same machine, interleaved.** Every repetition runs all real-Fabric cells and then all Decaf cells, so box load hits both.
+  Loadavg while it ran was 5–13 (1-minute, 16 threads; other sessions share cytonic). A time difference under ~10% is not a result.
+- **JDK 25** (`jdk-25`, 25.0.4.1) for both. Decaf's `LD_LIBRARY_PATH` points at its `lib/server`. Everything game-side ran under `unshare -rn`
+  (no network; no Mojang service was contacted). The Decaf binary is the agentbox build of `bc32fd243` (release), pulled back; shims, facts and
+  libs are H3's pinned inputs (`decaf-hotspot-shims/70d9b323f/fabric.tgz`, SHA-256 `75bd8648…7be1e`) as in the harness.
+- **Median of 3**, plus one unrecorded priming launch of every cell (it warms the file cache, and on real Fabric pays for
+  unpacking the bundler's libraries into the server directory, which a player's server pays once). Cells show median (min–max). Decaf cells run
+  cold (rewrite cache emptied) and then warm.
+- **Same packs as the harness.** The 23-jar base set and its replicas are generated with the harness's own `make_replicas`
+  (`Relocate.java`), same order; the 10-, 23-, 50- and 200-mod prefixes are the harness's packs. Jars come from
+  `mixin-routing-corpus/fabric` (40 Fabric jars).
+- **Probe.** Fabric logs nothing at the end of mod initialisation, so a tiny extra mod (`LastInit.java`, in
+  `crates/decaf-hotspot/tools/scale/vanilla/`) declares a dependency on every other mod of the pack. Fabric therefore orders
+  it last: its `server` entrypoint runs after all `main` entrypoints and after every other mod's `server` entrypoint. It prints
+  wall clock, JVM uptime and `/proc/self/status` `VmRSS`/`VmHWM`. Time is the driver's `spawn → probe's epoch-ms`; RSS is read inside the JVM at that
+  moment. For Decaf, time is its report's `timing.total_ms` (resolve + JVM + loader + entrypoints, no process-exec) and RSS is `rss_kib.after_entry`.
+- **`Done` row.** Time is spawn → the `Done (…)!` log line seen by the driver; RSS is `/proc/<pid>/status` read the moment that line appears.
+  The world is one world generated once (no mods), copied fresh into every launch, so each launch loads an existing world; the
+  server's own `Done` time is 0.3–0.4 s in every cell. `online-mode=false`, `level-seed=1234`, `enable-status=false`, `enable-query=false`, no players, defaults otherwise (view distance 10).
+- **Heap flags, both reported.**
+  - `lowmem`: exactly Decaf's profile (`scripts/runtime/lowmem.opts`): `-XX:+UseSerialGC -XX:+UseCompactObjectHeaders -Xms16m -Xmx512m
+    -Xmn8m -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30 -XX:-ShrinkHeapInSteps -Xss512k -XX:ReservedCodeCacheSize=48m -XX:TieredStopAtLevel=1`.
+    Real Minecraft with up to 84 mods fits in a 512 MiB heap; no launch ran out of memory.
+  - `default`: **no JVM flags at all**, which is what `java -jar server.jar` does: G1, heap sized to a quarter of RAM (8 GiB here),
+    all compilers. That is the vanilla default; I did not tune anything on top of it.
+
+### Versions (pinned, all from `maven.fabricmc.net` except the server jar)
+
+| File | SHA-256 |
+|---|---|
+| `server-26.3.jar` (Mojang bundler, 62,294,556 bytes; the copy in `~/.cache`, identical to `~/Downloads/mc-server-26.3/server.jar`) | `d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64` |
+| `fabric-loader-0.20.1.jar` | `d0c5a082e07410aaff9de7ab196aa6b4236002870f9ba3ad5c1260fcce5110ad` |
+| `fabric-api-0.165.2+26.3.jar` | `2612a078a5daa06d9a14cabad40fe66de36b8cb22ee8cdf346d5d9894478c392` |
+| `sponge-mixin-0.17.5+mixin.0.8.7.jar` | `03f0065023bfc3045d71bfb99872451d9ad5a0800a5a0dac34ab8c7d5c134f5d` |
+| `mixinextras-fabric-0.5.5.jar` | `5da883dc4bfb16e4ceca3f16d8c4ad937bdfb1ce337ed5ba15472d4d81dd6242` |
+| `asm-9.10.1.jar` | `ed825d10ab1399c8c0cb669e688cf0c8c82629b4c8399b58352b68e92ca10fcb` |
+| `asm-analysis-9.10.1.jar` | `dede75a21306b65974ecd8f87114ff6970f09fb794157a4ca09ab25c888c2bfc` |
+| `asm-commons-9.10.1.jar` | `6d0abefb7cbf972ea16edb37ec14835372505063a45f976ab7ea889ed9497895` |
+| `asm-tree-9.10.1.jar` | `3dfb0d5b6a106cd40b5b250e39935fbf2f927f4477546a5369a3ac609cf0506b` |
+| `asm-util-9.10.1.jar` | `1bb99d091fba2597dc6d51193e9bbcf0d8447e7ed96bd8f0198b18152f09655c` |
+
+Loader 0.20.1 is the newest on the Fabric maven and satisfies every pack mod (the strictest asks `>=0.19.5`); the
+library list is the loader jar's own `fabric-installer.json`, each file checked against its SHA-1. The Fabric installer was not used (it
+downloads from Fabric's meta server and from Mojang): the loader's `FabricServerLauncher` starts the bundler directly, reading a
+`fabric-server-launcher.properties` with `serverJar=`. Fabric API 0.165.2+26.3 satisfies every pack mod (`jei >=0.156.3`, `konkrete >=0.160.7`) and
+is the version Decaf's shims pin.
+
+### Which jars real Fabric refuses, and why
+
+All 23 base jars boot together on real Fabric, with no entrypoint errors. The packs of 10 and 23 are accepted whole. **The 50- and 200-mod packs are
+not**: they are the base set plus *relocated replicas*, and a replica is the same mod under a new mod id and package, so it registers the same
+packet types, config files, resource listeners and registry keys as its original. The real game refuses the second registration and the
+**whole server stops**. Decaf tolerates this, which is why its 50- and 200-mod packs boot. I settle each pack by launching it, dropping the mod
+the error names, and repeating until it boots (`vanilla_bench.py`'s `settle`; refusals carry over to the larger pack):
+
+| Requested | Accepted by real Fabric | Refused | Fabric's mod count at boot |
+|---:|---:|---:|---:|
+| 10 | 10 | 0 | 54 |
+| 23 | 23 | 0 | 73 |
+| 50 | **32** | 18 | 82 |
+| 200 | **84** | 116 | 134 |
+
+No original (non-replica) jar is refused. Every refused jar is a replica; the errors, by kind: duplicate network packet type (appleskin, BedrockSkins, CustomPlayerModels,
+Jade, PatPat, clientsort, shogi, takeitout), duplicate config (`e4mc:e4mc` in Kaleido; JEI's server config schema), duplicate resource listener
+(`poses:poses`), duplicate registry key (`swinginglanterns:lantern`), and a Mixin `@ModifyConstant` injection check that fails on `ItemEntity`, most likely because
+the first copy of architectury's mixin has already replaced the constant. Two honest limits on that list: Fabric reports only the first error, so the
+procedure sometimes drops a neighbour of the real culprit (the recorded reason can belong to a different jar than the one named), so the accepted set is
+**verified to boot but not guaranteed maximal**; and the survivors are the replicas of mods that register nothing global (NoChatRestrictions,
+StringDupersReturn, baguettelib, konkrete, locator-heads, mcwifipnp, modernregsyncfix, naturally_trimmed), so the accepted packs are the *quiet* part of
+each pack. Both go in the cheap direction for real Fabric. The full per-jar list is in `result-2026-12-07.json`. Because of all this, **the
+only like-for-like packs are 10, 23, 32 and 84 mods**; Decaf is therefore measured on exactly those accepted jars too, and its full 50 and 200 are shown for reference.
+
+### Mod-loading cost
+
+Real Fabric `lowmem` against Decaf (`lowmem`), same jars. "Δ" is real Fabric minus its 0-mod floor (7,749 ms and 265.5 MiB).
+Decaf's time is cold rewrite cache; its RSS is after entrypoints (peak is in the table below).
+
+| Mods | Fabric init ms | Fabric Δ ms | Fabric init RSS MiB | Fabric Δ RSS MiB | Decaf total ms | Decaf RSS MiB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 (floor) | 7,749 | – | 265.5 | – | – | – |
+| 10 | 8,103 | +354 | 278.2 | +12.7 | 1,552 | 315.6 |
+| 23 | 8,714 | +965 | 296.7 | +31.2 | 2,637 | 365.4 |
+| 32 | 8,636 | +887 | 305.9 | +40.4 | 2,756 | 283.7 |
+| 84 | 8,978 | +1,229 | 310.4 | +44.9 | 3,707 | 312.8 |
+
+Marginal cost per mod, 32 → 84: real Fabric (`lowmem`) **+6.6 ms and 0.09 MiB**; Decaf **+18 ms and 0.55 MiB** (cold).
+With the default JVM flags real Fabric is 6,648 ms / 638.6 MiB at 0 mods and 7,921 ms / 680.5 MiB at 84 (Δ +1,273 ms, +41.9 MiB).
+
+What Decaf did on these jars (`failed`/`counted` are the report's own counts; real Fabric had zero failed entrypoints on the same jars):
+
+| Mods | Entrypoints run | Failed | Counted host calls | Registrations |
+|---:|---:|---:|---:|---:|
+| 10 | 12 | 4 | 22 | 1 |
+| 23 | 30 | 11 | 43 | 18 |
+| 32 | 41 | 11 | 43 | 18 |
+| 84 | 105 | 11 | 50 | 18 |
+| 200 (full pack) | 244 | 89 | 308 | 131 |
+
+### Whole process at `Done`, with a loaded world
+
+Real Fabric only (Decaf has no game, so this is the number a player would set Sunrise + Decaf against, and Sunrise's cost is not measured here).
+
+| Mods | `lowmem` ms | `lowmem` RSS MiB | default flags ms | default flags RSS MiB |
+|---:|---:|---:|---:|---:|
+| 0 (floor) | 10,061 | 339.3 | 8,843 | 783.3 |
+| 10 | 10,215 | 361.2 | 8,728 | 758.5 |
+| 23 | 10,951 | 382.7 | 9,376 | 787.0 |
+| 32 | 10,897 | 368.0 | 9,113 | 757.0 |
+| 84 | 11,382 | 396.4 | 9,894 | 805.7 |
+
+The full tables with min–max, generated by `vanilla_table.py` from `result-2026-12-07.json`:
+
+#### Real Fabric, `lowmem` JVM flags
+
+| Pack (requested → loaded) | Fabric mods loaded | Init ms | Init RSS MiB | Done ms | Done RSS MiB | Done HWM MiB | Server's own Done s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 (Fabric API + probe only) | 43 | 7749 (7675–7781) | 265.5 (264.9–266.2) | 10061 (10041–10176) | 339.3 (335.3–340.4) | 339.3 (335.3–340.4) | 0.38 |
+| 10 | 54 | 8103 (7952–8439) | 278.2 (277.2–278.5) | 10215 (10143–11005) | 361.2 (348.7–362.2) | 361.2 (348.7–362.2) | 0.27 |
+| 23 | 73 | 8714 (8501–8941) | 296.7 (296.7–306.7) | 10951 (10672–11648) | 382.7 (363.4–382.8) | 382.7 (363.4–382.8) | 0.37 |
+| 32 (50 minus refused) | 82 | 8636 (8482–9373) | 305.9 (299.5–307.2) | 10897 (10889–11634) | 368.0 (364.2–383.4) | 368.0 (364.2–383.4) | 0.36 |
+| 84 (200 minus refused) | 134 | 8978 (8848–9187) | 310.4 (309.7–313.4) | 11382 (11335–11482) | 396.4 (385.4–397.7) | 396.4 (385.4–397.7) | 0.34 |
+
+#### Real Fabric, `default` JVM flags
+
+| Pack (requested → loaded) | Fabric mods loaded | Init ms | Init RSS MiB | Done ms | Done RSS MiB | Done HWM MiB | Server's own Done s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 (Fabric API + probe only) | 43 | 6648 (6431–9335) | 638.6 (628.0–651.5) | 8843 (8283–11385) | 783.3 (749.6–1013.3) | 783.3 (749.6–1013.3) | 0.42 |
+| 10 | 54 | 6837 (6828–7069) | 631.9 (611.2–638.8) | 8728 (8661–9038) | 758.5 (732.1–810.1) | 758.5 (732.1–810.1) | 0.26 |
+| 23 | 73 | 7241 (7151–8256) | 651.6 (625.3–663.4) | 9376 (9172–10812) | 787.0 (775.8–875.3) | 787.0 (775.9–875.3) | 0.45 |
+| 32 (50 minus refused) | 82 | 7204 (7174–7492) | 653.0 (644.5–670.2) | 9113 (9045–9646) | 757.0 (747.6–799.2) | 757.0 (747.6–799.2) | 0.33 |
+| 84 (200 minus refused) | 134 | 7921 (7586–8779) | 680.5 (675.1–701.1) | 9894 (9449–10889) | 805.7 (780.6–846.3) | 805.8 (780.6–846.3) | 0.29 |
+
+#### Decaf-on-HotSpot, `lowmem`, same machine
+
+| Pack | Cache | Total ms | Resolve ms | Entrypoints ms | RSS after entrypoints MiB | Peak RSS MiB |
+|---|---|---:|---:|---:|---:|---:|
+| 10 | cold | 1552 (1515–1677) | 281 (238–289) | 1160 (1144–1235) | 315.6 (232.2–317.1) | 315.6 (301.9–317.1) |
+| 10 | warm | 1636 (1578–1660) | 273 (272–300) | 1207 (1169–1224) | 316.3 (230.6–316.7) | 316.3 (300.2–316.7) |
+| 23 | cold | 2637 (2581–2647) | 614 (603–629) | 1887 (1851–1892) | 365.4 (276.9–365.7) | 365.4 (341.4–365.7) |
+| 23 | warm | 2598 (2559–2605) | 618 (612–626) | 1844 (1818–1849) | 277.7 (277.2–277.9) | 341.8 (341.3–341.9) |
+| 32 (accepted by Fabric) | cold | 2756 (2727–2858) | 737 (720–771) | 1892 (1884–1963) | 283.7 (283.4–284.1) | 344.6 (334.8–345.2) |
+| 32 (accepted by Fabric) | warm | 2773 (2766–2883) | 720 (708–746) | 1931 (1921–1997) | 285.8 (284.1–292.9) | 346.3 (344.5–365.9) |
+| 84 (accepted by Fabric) | cold | 3707 (3690–3774) | 1309 (1292–1325) | 2272 (2250–2316) | 312.8 (311.9–316.8) | 367.3 (366.8–382.7) |
+| 84 (accepted by Fabric) | warm | 3857 (3711–3904) | 1381 (1344–1443) | 2274 (2234–2389) | 313.0 (312.6–314.6) | 378.7 (367.2–380.8) |
+| 50 (full, Fabric refuses) | cold | 4109 (4030–4145) | 1283 (1258–1343) | 2637 (2626–2731) | 357.1 (354.2–358.0) | 398.1 (397.4–420.1) |
+| 50 (full, Fabric refuses) | warm | 4194 (4119–4288) | 1315 (1272–1361) | 2741 (2713–2787) | 356.0 (354.6–358.4) | 398.3 (395.5–421.1) |
+| 200 (full, Fabric refuses) | cold | 11874 (11729–12481) | 4832 (4830–5232) | 6901 (6739–7096) | 707.3 (702.0–707.7) | 707.3 (702.0–707.7) |
+| 200 (full, Fabric refuses) | warm | 11856 (11850–12421) | 4887 (4793–5270) | 6914 (6821–6998) | 701.4 (701.1–707.5) | 701.4 (701.1–707.5) |
+
+load averages (1/5/15 min) sampled after each repetition: [[9.0, 8.7, 8.1], [10.6, 9.8, 8.6], [6.6, 8.7, 8.4], [7.0, 8.1, 8.2]]
+
+
+### How do we compare?
+
+**Not favourably on the mod layer, and we have not yet shown a win on the whole.** On the 84 jars real Fabric accepts, Decaf's mod layer takes 3.7 s
+and 313 MiB of RSS to run 105 entrypoints, while real Fabric adds 1.2 s and 45 MiB on top of a running game (its marginal cost per mod is about 3× lower in time and
+6× lower in memory), and it runs every entrypoint against the real game, where Decaf fails 11 of 105 and counts 50 calls it cannot answer. What Decaf has is
+that it does not carry Minecraft: real Fabric's whole process at `Done` is 396 MiB (`lowmem`) or 806 MiB (default flags) with those 84 mods, and Decaf's mod layer is 313 MiB
+**before** Sunrise has run a tick. Those two numbers are almost the same size, so the mod layer alone uses about as much memory as a complete
+real server with the same mods under `lowmem`, and any win has to come from Sunrise being much smaller than 85 MiB, which this measurement does not say. In time, Decaf reaches "mods initialised" in 3.7 s
+against vanilla's 9.0 s, but 7.7 s of vanilla's is Minecraft's own startup (the 0-mod floor), which Sunrise has to do too in its own way. At 200 mods the comparison does not exist: real Fabric
+refuses 116 of the 200 jars because the harness's replicas are not distinct mods to the real game, so Decaf's 200-mod numbers (11.9 s, 707 MiB) are for a pack that cannot run on
+real Minecraft; the honest 200-mod claim is the 84-mod one above. The scale story (about 2.5 MiB per mod in the agentbox runs, 0.55 MiB per mod here for the accepted quiet mods) is the open problem:
+to beat real Fabric on memory the per-mod cost has to fall by about 6×, and the fixed cost of resolve and the bridge's tables (about 265 MiB) has to shrink, since real Fabric's own mods cost less than that in total.
+
+### Things that surprised
+
+- Real Minecraft 26.3 with 84 mods runs in a 512 MiB heap (Decaf's `lowmem`) and ends at **396 MiB RSS**, against 806 MiB with no flags: the profile halves vanilla's memory
+  for about +1.1 to +1.5 s of startup (C1 only, serial GC). The 0-mod floor is 265 MiB at init.
+- Real Fabric's marginal cost per mod is tiny (0.09 MiB and 6.6 ms for the accepted, quiet mods). Most of its init is the fixed floor: 7.7 s and 265 MiB with no mods at all but Fabric API.
+- Replicas are not mods to the real game: the harness's 50- and 200-mod packs cannot run on real Fabric at all. Whatever H9 reports for those packs is a cost model of Decaf, not a pack a
+  player could install.
+- Decaf at 23 mods warm showed 277.7 MiB after entrypoints against 365.4 cold (peak 341.8 either way); RSS after entrypoints is not steady on this machine, so peak RSS is the safer column.
+- The rewrite cache did not help here: cold and warm Decaf launches took the same time at every pack size (no archive); I did not investigate why.
+
+### Reproduce
+
+```
+# real Fabric + Decaf, interleaved (inputs: the server jar, Fabric files from maven.fabricmc.net, the Decaf bundle built in agentbox)
+python3 crates/decaf-hotspot/tools/scale/vanilla/vanilla_bench.py --lib FABRIC_LIB_DIR --server-jar server-26.3.jar \
+  --fabric-api fabric-api-0.165.2+26.3.jar --packs PACKS_DIR --reps 3 --profile lowmem,default --out OUT \
+  --result OUT/result.json --decaf-bin decaf-hotspot --decaf-cp 'rt.jar:shims.jar:libs/*.jar' --decaf-facts facts.txt
+python3 crates/decaf-hotspot/tools/scale/vanilla/vanilla_table.py OUT/result.json
+```
+
+`PACKS_DIR` holds `pack10.txt`, `pack23.txt`, `pack50.txt` and `pack200.txt` (one jar path per line, from `hotspot_pack_bench.make_replicas`). The Mojang jar, its libraries,
+Fabric files, packs and generated worlds are kept in `scratch/` only and are never committed. `result-2026-12-07.json` drops `peak_mib` (an `ru_maxrss` of all children, wrong across cells) and the log tails.
+
 ## Reproduce
 
 ```
