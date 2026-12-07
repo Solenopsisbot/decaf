@@ -1,5 +1,10 @@
 # `mod-horizon/`: the native mod on the official Horizon
 
+> **Not built in CI (8 December 2026).** horizon-rust/horizon, where the pinned SDK release lived,
+> now returns 404, so the `mod-horizon` CI job could no longer fetch its SDK and was dropped. The folder
+> is kept as it was; nothing checks it, so expect it to fall behind the runtime. Restoring the job needs
+> a new home for the official Horizon SDK and a new pin.
+
 `mod/` runs the Java runtime inside **Sunrise** (`sunrise-mod-api`, see [mod-plan.md](mod-plan.md)).
 `mod-horizon/` is the same mod built on the **official Horizon**'s mod API (`horizon-mod-api` from
 horizon-rust/horizon, merged there by horizon-rust/horizon#16941). It exists because the API is now
@@ -7,7 +12,7 @@ upstream and someone wanted Java mods in the official game; that side owns it (#
 
 - **Gabbotampo's side owns this build**: its bridge code, its pin, its CI job and its in-game proofs.
   Sunrise-side bridge changes made in `mod/` are not ported here by the maintainers.
-- **It never holds a runtime PR.** The `mod-horizon` CI job is `continue-on-error`, and the `gates`
+- **It never holds a runtime PR.** It has no CI job (see the note above), and the `gates`
   job's vendor check covers `mod/` only; when an interpreter change breaks this build, the fix is a
   follow-up here.
 - **Its runtime copy is generated, never committed**: `python3 tools/vendor.py --mod mod-horizon`
