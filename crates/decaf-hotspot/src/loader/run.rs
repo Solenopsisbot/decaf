@@ -28,18 +28,23 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             .filter(|name| name.starts_with("net/minecraft/"))
             .map(String::as_str)
             .collect();
-        match fabric::prepare(&args.jars, &args.kind, &game_classes) {
+        match fabric::prepare_staged(&args.jars, &args.kind, &game_classes) {
             Ok((jar, host, plan)) => (jar, host, Some(plan)),
-            Err(error) => {
+            Err(refusal) => {
+                let (stage, error) = (refusal.stage, refusal.reason);
                 if args.facts_json {
+                    // `stage` and `reason` name the rule that refused the launch. A report
+                    // with no phases must not read as "no entrypoint": a missing dependency
+                    // stops Fabric before any entrypoint is discovered (docs/hotspot/fabric.md).
                     return Ok(
-                        json!({"schema_version":2, "verdict":"refused","reason":error,"nested_entrypoints":false,
+                        json!({"schema_version":2, "verdict":"refused","stage":stage,"reason":error,
+                        "nested_entrypoints":false,
                         "phases":[],"registrations":[],"counted_calls":{},"events":{"events":{},"unsupported":{}},
                         "timings_ms":{"wall":ms(t_all)},"peak_rss_kib":rss().1}),
                     );
                 }
                 return Ok(json!({
-                    "status": "error", "runtime": "hotspot", "stage": "load", "error": error,
+                    "status": "error", "runtime": "hotspot", "stage": stage, "error": error,
                     "verdict": "refused", "entrypoints": [], "registrations": [], "nested_entrypoints": false,
                     "unknown_host_call_count": 0, "unknown_host_calls": [], "bridge_refusals": [],
                 }));

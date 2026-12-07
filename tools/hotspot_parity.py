@@ -111,7 +111,8 @@ def stop(stage, detail):
     if detail == "no entrypoint":
         return {"stage": "discover", "site": "NativeJar::discover_entrypoints_on",
                 "error_class": "NoEntrypoint", "detail": detail}
-    locations = {"load": "NativeJar::from_path", "seed": "NativeJar::try_seed_host"}
+    locations = {"load": "NativeJar::from_path", "seed": "NativeJar::try_seed_host",
+                 "resolve": "loader::fabric::prepare_staged"}
     error_class = error[1].replace("/", ".") if error else "OpaqueRefusal"
     native = re.search(r"(?:^|: )([A-Z]\w+)(?=\(| \{)", detail)
     if not error and native:
@@ -287,7 +288,17 @@ def normalize(report, runtime, kind):
             raise ValueError("incompatible HotSpot facts contract")
         stops = [stop(p["stage"], f) for p in phases for f in p["failures"]]
         if report["verdict"] == "refused" and not stops:
-            stops = [stop("discover", "no entrypoint")]
+            # A refusal that ran no phase. HotSpot names the loader step and the rule in `stage`
+            # and `reason` (a missing `depends`, a duplicate id, no mod for this side). Only a
+            # report that names neither is the bare "no entrypoint" discovery refusal; labelling
+            # a dependency refusal that way hid why nine Fabric jars stopped (7 December board).
+            named = report.get("reason")
+            # `discover` is the bare refusal on both runtimes ("no main entrypoint" is the same
+            # fact as the interpreter's "no entrypoint"), so it keeps its portable identity.
+            if runtime == "hotspot" and report.get("stage") not in (None, "discover") and named:
+                stops = [stop(report["stage"], named)]
+            else:
+                stops = [stop("discover", "no entrypoint")]
         reason = "\n".join(s["detail"] for s in stops) or None
     label = {"ran-hollow": "hollow", "ran-partial": "partial"}.get(report["verdict"], report["verdict"])
     if label not in PROGRESS:
@@ -760,6 +771,23 @@ def self_test():
     assert diff(wrong, wrong)["class"] == "MATCH"  # No audited jar identity.
     crossed = dict(early, events={"events": {"other": 1}, "unsupported": {}})
     assert diff(crossed, more)["class"] == "DIVERGENT"  # Neither side is a subset.
+    # A HotSpot launch refused before any phase: the stage and reason it names are the stop,
+    # not a made-up "no entrypoint". Only a bare or discover-stage refusal is that.
+    refused = {"schema_version": 2, "verdict": "refused", "phases": [], "registrations": [],
+               "counted_calls": {}, "events": {"events": {}, "unsupported": {}}}
+    dep = normalize(dict(refused, stage="resolve", reason="midnightlib requires fabric-resource-loader-v0"),
+                    "hotspot", "server")
+    assert [(f["stage"], f["detail"]) for f in dep["stops"]] == [
+        ("resolve", "midnightlib requires fabric-resource-loader-v0")]
+    assert dep["reason"] == "midnightlib requires fabric-resource-loader-v0"
+    for bare in (refused, dict(refused, stage="discover", reason="no main entrypoint"),
+                 dict(refused, reason="no entrypoint")):
+        assert normalize(bare, "hotspot", "main")["stops"] == [stop("discover", "no entrypoint")]
+    # The interpreter's own bare refusal keeps matching HotSpot's discover-stage one.
+    assert normalize(refused, "decaf", "main")["stops"] == [stop("discover", "no entrypoint")]
+    assert diff(normalize(refused, "decaf", "main"), normalize(dict(refused, stage="discover",
+                reason="no main entrypoint"), "hotspot", "main"))["class"] == "MATCH"
+    assert diff(normalize(refused, "decaf", "main"), dep)["class"] == "DIVERGENT"
     run = normalize(dict(left, phases=[dict(left, stage="entrypoints", failures=[])]), "decaf", "main")
     assert "entrypoints" not in run["missing_phases"] and "lifecycle.CommonSetup" in run["missing_phases"]
     hs = dict(early, stops=[stop("entrypoints", "main X: java.lang.NoClassDefFoundError: T")] * 2)

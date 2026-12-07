@@ -200,11 +200,67 @@ fn parse_roots(paths: &[String]) -> Vec<Result<NativeJar, String>> {
         .collect()
 }
 
+/// Why a launch stopped before any mod code ran, and in which stage.
+///
+/// The stage is the loader step that said no, so a report can tell the reader which rule fired
+/// instead of collapsing everything to "no entrypoint":
+///
+/// * `load`: a jar is unreadable, has no `fabric.mod.json`, or no root loads on this side
+///   (Fabric Loader skips an `environment`-restricted mod on the other side, so a server launch
+///   of client-only mods has nothing to run);
+/// * `resolve`: Fabric Loader's `ModResolver.resolve` would refuse the set: a `depends` entry no
+///   selected mod, `provides` alias or host-provided id answers, an occupied id, or an ambiguous
+///   version choice. Real Fabric stops the whole launch with "Some of your mods are incompatible
+///   with the game or each other!" before any entrypoint is registered (`FabricLoaderImpl.load`);
+/// * `seed`: Decaf could not seed its host or evaluate the load decisions for the selected set;
+/// * `discover`: the set resolved, and the requested stages name no entrypoint on this side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub stage: &'static str,
+    pub reason: String,
+}
+
+impl Refusal {
+    fn at(stage: &'static str, reason: impl ToString) -> Self {
+        Self {
+            stage,
+            reason: reason.to_string(),
+        }
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self::at("load", reason)
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        Self::at("load", reason)
+    }
+}
+
+impl From<Refusal> for String {
+    fn from(refusal: Refusal) -> Self {
+        refusal.reason
+    }
+}
+
+/// [`prepare_staged`] with the stage dropped, for callers that only report the reason.
 pub fn prepare(
     paths: &[String],
     kind: &str,
     game_classes: &[&str],
 ) -> Result<(NativeJar, StdHost, Plan), String> {
+    prepare_staged(paths, kind, game_classes).map_err(String::from)
+}
+
+pub fn prepare_staged(
+    paths: &[String],
+    kind: &str,
+    game_classes: &[&str],
+) -> Result<(NativeJar, StdHost, Plan), Refusal> {
     let mut steps = crate::scale::Steps::default();
     let (client, stages) = stages(kind);
     let side = if client { "CLIENT" } else { "SERVER" };
@@ -212,7 +268,7 @@ pub fn prepare(
     for (path, jar) in paths.iter().zip(parse_roots(paths)) {
         let jar = jar?;
         if !jar.has_fabric_metadata() {
-            return Err(format!("{path}: no fabric.mod.json"));
+            return Err(Refusal::at("load", format!("{path}: no fabric.mod.json")));
         }
         if client || !jar.client_side_only {
             roots.push((path.as_str(), jar));
@@ -225,7 +281,9 @@ pub fn prepare(
     let mut urls: Vec<String> = root_paths.iter().map(|s| s.to_string()).collect();
     let mut origins = urls.clone();
     let mut providers: Vec<_> = root_jars.iter().map(Cow::Borrowed).collect();
-    for (jar, bytes, origin) in NativeJar::selected_fabric_archives(&root_jars, side)? {
+    for (jar, bytes, origin) in NativeJar::selected_fabric_archives(&root_jars, side)
+        .map_err(|e| Refusal::at("resolve", e))?
+    {
         let file = archives.0.join(format!("{}.jar", urls.len()));
         fs::write(&file, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
         urls.push(file.to_string_lossy().into_owned());
@@ -252,13 +310,16 @@ pub fn prepare(
             .collect::<Vec<_>>(),
     );
     if !graph.resolution_errors.is_empty() {
-        return Err(graph.resolution_errors.join("; "));
+        return Err(Refusal::at("resolve", graph.resolution_errors.join("; ")));
     }
     if let Some((&index, missing)) = graph.missing.first_key_value() {
-        return Err(format!(
-            "{} requires {}",
-            nodes[index].1.fabric_id.as_deref().unwrap_or("jar"),
-            missing.join(", ")
+        return Err(Refusal::at(
+            "resolve",
+            format!(
+                "{} requires {}",
+                nodes[index].1.fabric_id.as_deref().unwrap_or("jar"),
+                missing.join(", ")
+            ),
         ));
     }
     steps.mark("graph");
@@ -268,10 +329,12 @@ pub fn prepare(
         .skip(1)
         .map(|(i, jar)| (origins[i].as_str(), jar.as_ref(), i >= root_jars.len()))
         .collect();
-    let mut host = primary.seed_selected_fabric(
-        StdHost::with_counted_history().with_environment_type(side),
-        &links,
-    )?;
+    let mut host = primary
+        .seed_selected_fabric(
+            StdHost::with_counted_history().with_environment_type(side),
+            &links,
+        )
+        .map_err(|e| Refusal::at("seed", e))?;
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();
@@ -308,7 +371,7 @@ pub fn prepare(
         let provider = &providers[url];
         let (refused, counted) = provider
             .fabric_load_decisions(&mut host, game_classes)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Refusal::at("seed", e))?;
         refused_classes.extend(refused);
         counted_classes.extend(counted);
         let declared = provider.mixin_configs();
@@ -366,7 +429,7 @@ pub fn prepare(
         }
     }
     if declarations.is_empty() {
-        return Err(format!("no {kind} entrypoint"));
+        return Err(Refusal::at("discover", format!("no {kind} entrypoint")));
     }
     steps.mark("decisions");
     let bootstrap_failures = run_selected_bootstrap_injectors(
@@ -702,5 +765,142 @@ mod tests {
             prepare(&[a], "fabric", &[]).err().unwrap(),
             "a requires nope"
         );
+    }
+
+    /// Write `metadata` as `<name>.jar` in `dir` and return its path as the launcher takes it.
+    fn root(dir: &Archives, name: &str, metadata: Value) -> String {
+        let path = dir.0.join(format!("{name}.jar"));
+        fs::write(&path, archive(metadata, &[])).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn refusal(paths: &[String], kind: &str) -> (&'static str, String) {
+        let r = prepare_staged(paths, kind, &[]).err().expect("must refuse");
+        (r.stage, r.reason)
+    }
+
+    /// The nine jars of the 7 December board that "discovered no entrypoint" were refused by
+    /// Fabric Loader's dependency resolution, which runs before any entrypoint is looked up
+    /// (`FabricLoaderImpl.load` -> `ModResolver.resolve` throws `ModResolutionException`, so no
+    /// entrypoint is registered). The refusal must say which rule fired.
+    #[test]
+    fn a_missing_dependency_is_a_resolve_refusal_not_a_missing_entrypoint() {
+        let dir = Archives::new().unwrap();
+        // The mod declares an entrypoint for the side it runs on. The dependency decides.
+        let with_entry = root(
+            &dir,
+            "a",
+            json!({"id":"a","version":"1","depends":{"cloth-config":"*"},
+            "entrypoints":{"main":["x.Main"]}}),
+        );
+        assert_eq!(
+            refusal(&[with_entry], "main"),
+            ("resolve", "a requires cloth-config".to_owned())
+        );
+        // No entrypoint at all and a missing dependency: the dependency is reported, because
+        // the resolver runs first.
+        let bare = root(
+            &dir,
+            "b",
+            json!({"id":"b","version":"1","depends":{"nope":"*", "also":"*"}}),
+        );
+        assert_eq!(
+            refusal(&[bare], "main"),
+            ("resolve", "b requires also, nope".to_owned())
+        );
+        // The host answers only the Fabric API ids it models: a module it does not model
+        // (`fabric-resource-loader-v0`, midnightlib's) is named, never run on a guess.
+        let module = root(
+            &dir,
+            "c",
+            json!({"id":"c","version":"1","depends":{"fabric-resource-loader-v0":"*"},
+            "entrypoints":{"server":["x.Server"]}}),
+        );
+        assert_eq!(
+            refusal(&[module], "server"),
+            ("resolve", "c requires fabric-resource-loader-v0".to_owned())
+        );
+    }
+
+    #[test]
+    fn dependencies_a_sibling_alias_or_the_host_answers_do_not_refuse() {
+        let dir = Archives::new().unwrap();
+        let lib = root(
+            &dir,
+            "lib",
+            json!({"id":"lib","version":"1","provides":["libalias"],
+            "entrypoints":{"main":["x.Lib"]}}),
+        );
+        let user = root(
+            &dir,
+            "user",
+            json!({"id":"user","version":"1",
+            "depends":{"lib":"*","libalias":"*","fabric-api":"*","fabric-api-base":"*",
+                       "fabricloader":"*","minecraft":"*","java":"*"},
+            "entrypoints":{"main":["x.User"]}}),
+        );
+        let (_, _, plan) = prepare(&[lib, user], "main", &[]).unwrap();
+        // The dependency runs first.
+        assert_eq!(
+            plan.entries
+                .iter()
+                .map(|(_, e)| e.class.as_str())
+                .collect::<Vec<_>>(),
+            ["x.Lib", "x.User"]
+        );
+    }
+
+    /// A resolved set that declares nothing for the side is the one "no entrypoint" refusal.
+    /// A dedicated server runs `main` then `server` (`Hooks.startServer`), a client `main`
+    /// then `client` (`Hooks.startClient`); no other key runs for `fabric`/`fabric-client`.
+    #[test]
+    fn a_resolved_set_with_no_entrypoint_for_the_side_is_a_discover_refusal() {
+        let dir = Archives::new().unwrap();
+        let both = root(
+            &dir,
+            "both",
+            json!({"id":"both","version":"1","entrypoints":{"client":["x.Client"]}}),
+        );
+        assert_eq!(
+            refusal(std::slice::from_ref(&both), "fabric"),
+            ("discover", "no fabric entrypoint".to_owned())
+        );
+        assert_eq!(
+            refusal(std::slice::from_ref(&both), "server"),
+            ("discover", "no server entrypoint".to_owned())
+        );
+        let (_, _, plan) = prepare(&[both], "fabric-client", &[]).unwrap();
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.entries[0].0, "client");
+    }
+
+    /// Fabric Loader skips a mod whose `environment` excludes the side
+    /// (`ModEnvironment.matches`, the mod lands in `envDisabledMods`). A server launch of only
+    /// client-only mods has no mod to load, which is a refusal of the load, not of discovery.
+    #[test]
+    fn a_client_only_mod_is_skipped_on_the_server() {
+        let dir = Archives::new().unwrap();
+        let client_only = root(
+            &dir,
+            "co",
+            json!({"id":"co","version":"1","environment":"client",
+            "entrypoints":{"client":["x.Client"]}}),
+        );
+        assert_eq!(
+            refusal(std::slice::from_ref(&client_only), "fabric"),
+            ("load", "no Fabric mod for this side".to_owned())
+        );
+        let main = root(
+            &dir,
+            "all",
+            json!({"id":"all","version":"1","entrypoints":{"main":["x.Main"]}}),
+        );
+        // Alongside a mod that loads on the server, the client-only one contributes nothing.
+        let (_, _, plan) = prepare(&[client_only.clone(), main.clone()], "fabric", &[]).unwrap();
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.entries[0].1.class, "x.Main");
+        // On a client it loads.
+        let (_, _, plan) = prepare(&[client_only, main], "fabric-client", &[]).unwrap();
+        assert_eq!(plan.entries.len(), 2);
     }
 }

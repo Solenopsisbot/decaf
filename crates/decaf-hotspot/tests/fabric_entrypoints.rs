@@ -683,3 +683,60 @@ public class CountMixin {
         "{census}"
     );
 }
+
+/// Fabric Loader resolves dependencies before it registers an entrypoint, so a mod whose
+/// `depends` nothing answers stops the whole launch (`FabricLoaderImpl.load` ->
+/// `ModResolver.resolve` -> `ModResolutionException`). The census must say so, with the
+/// resolver's stage and the missing id, and not read as an absent entrypoint. This is the
+/// shape of nine 7 December board jars (midnightlib, moreculling, lithium, ...).
+#[test]
+fn a_missing_dependency_refuses_with_its_stage_and_reason() {
+    let work = work("missing-dependency");
+    let rt = runtime(&work);
+    let needy = work.0.join("needy.jar");
+    // The mod declares the entrypoint the launch asks for, so "no entrypoint" would be wrong.
+    fs::write(
+        &needy,
+        jar(
+            json!({"id":"needy","version":"1","depends":{"cloth-config":"*"},
+            "entrypoints":{"main":["Nothing"]}}),
+            vec![],
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&needy], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    assert_eq!(census["stage"], "resolve", "{census}");
+    assert_eq!(census["reason"], "needy requires cloth-config", "{census}");
+    assert_eq!(census["phases"], json!([]), "{census}");
+    // The non-census report names the same stage and text.
+    let report = launch(&rt, &[&needy], "main", false);
+    assert_eq!(report["stage"], "resolve", "{report}");
+    assert_eq!(report["error"], "needy requires cloth-config", "{report}");
+
+    // The resolver is satisfied by a sibling and the mod runs: dependencies a jar in the set
+    // answers are not refusals.
+    let lib = work.0.join("cloth.jar");
+    fs::write(
+        &lib,
+        jar(json!({"id":"cloth-config","version":"1"}), vec![]),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&needy, &lib], "main", true);
+    assert_eq!(census["stage"], Value::Null, "{census}");
+    assert_ne!(census["reason"], "needy requires cloth-config", "{census}");
+
+    // A set that resolves but names nothing for the side is the discovery refusal.
+    let quiet = work.0.join("quiet.jar");
+    fs::write(
+        &quiet,
+        jar(
+            json!({"id":"quiet","version":"1","entrypoints":{"client":["Nothing"]}}),
+            vec![],
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&quiet], "server", true);
+    assert_eq!(census["stage"], "discover", "{census}");
+    assert_eq!(census["reason"], "no server entrypoint", "{census}");
+}

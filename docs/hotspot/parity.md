@@ -50,11 +50,18 @@ past an interpreter refusal.
 Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section
 describes the earlier board. The non-MATCH jars fall into these clusters:
 
-- **HotSpot discovers no entrypoint where the interpreter runs one (9 jars):** `midnightlib` (server),
-  `moreculling`, `combat-hitbox`, `InventoryProfilesNext` and `sodium-extra` (Fabric), plus `bannerpoint`,
-  `entity_model_features`, `fancymenu` and `lithium`, which the interpreter then refuses. One of the two runtimes
-  is wrong about which entrypoints Fabric runs for that side. The label "no entrypoint" may also be hiding a
-  dependency refusal. Owner: H5a.
+- **HotSpot "discovers no entrypoint" where the interpreter runs one (9 jars): resolved.** The label was the
+  harness's: a HotSpot launch refused before any phase has no stops, and `normalize` invented
+  `no entrypoint` for it, discarding HotSpot's reason. Every one of the nine (and `iris`) is a Fabric dependency
+  refusal, which real Fabric raises before any entrypoint is looked up: `midnightlib` (`fabric-resource-loader-v0`,
+  server), `moreculling`, `combat-hitbox` (`cloth-config`), `InventoryProfilesNext` (`fabric-language-kotlin`,
+  `libipn`), `sodium-extra` (`sodium`), `bannerpoint` (`fzzy_config`), `entity_model_features`
+  (`entity_texture_features`), `fancymenu` (`konkrete`, `melody`), `lithium` (`mixinextras`). HotSpot now reports
+  `stage: resolve` and the missing ids, and the harness keeps them as the stop. The interpreter's single-jar probe
+  is the side that is wrong: it never reads `depends`. These rows stay DIVERGENT or HOTSPOT_WORSE, and `iris`
+  moves from MATCH to DIVERGENT, because the two sides refused for different reasons that the old label hid. See
+  [Why a launch refuses](fabric.md#why-a-launch-refuses-and-in-which-stage). Owner: H5a (done); the interpreter
+  probe needs an issue on main.
 - **File I/O (8 jars).** The interpreter answers JDK file I/O through its modelled file system, and HotSpot's
   sandbox refuses or counts it. Refused: `FileOutputStream`, `FileInputStream`, `FileWriter`. Counted:
   `Files.newOutputStream`, whose counted result is then used. Jars: `clientsort`, `xaerominimap`, `xaeroworldmap`,
