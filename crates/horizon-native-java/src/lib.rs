@@ -34,6 +34,7 @@ mod class_bytes;
 mod interner;
 mod jar_bytes;
 use jar_bytes::JarBytes;
+pub use jar_bytes::jar_source_refusals;
 mod pool_text;
 mod resource_bytes;
 pub use class_bytes::Bytecode;
@@ -227,6 +228,8 @@ mod jdk_text_oracle;
 mod jvm_dispatch;
 mod kotlin_stdlib;
 mod lambda_boxing;
+#[cfg(test)]
+mod lazy_jar_tests;
 mod level_random;
 #[cfg(test)]
 #[path = "level_random_tests.rs"]
@@ -22135,6 +22138,16 @@ impl ClassFile {
         )
     }
 
+    /// [`Self::parse_jar_entry`] for a jar read lazily: the class keeps where
+    /// its bytes are in the jar file ([`JarBytes::from_file_entry`]) and reads
+    /// them again on first use. The parse is over `bytes`, as before.
+    pub(crate) fn parse_file_entry(
+        bytes: &[u8],
+        slice: jar_bytes::FileSlice,
+    ) -> Result<(Self, Vec<String>), NativeError> {
+        Self::parse_backed(bytes, Arc::new(JarBytes::from_file_entry(bytes, slice)))
+    }
+
     /// Parse `bytes`, keeping `raw` (which holds the same bytes) as the class
     /// file's backing.
     fn parse_backed(bytes: &[u8], raw: Arc<JarBytes>) -> Result<(Self, Vec<String>), NativeError> {
@@ -22211,8 +22224,11 @@ impl ClassFile {
     /// Scale-2: the bytes this class can be parsed back from, when its values are exactly
     /// what parsing them gave ([`ClassParsedMeta::reparsable`]). A holder that keeps only
     /// these and calls [`Self::revive`] on first use answers every read as before.
+    ///
+    /// lazyjars: bytes kept on disk come back without the copy an earlier read cached
+    /// ([`JarBytes::uncached`]), so a dormant class costs only its position in the jar.
     pub(crate) fn dormant(&self) -> Option<Arc<JarBytes>> {
-        self.meta.reparsable.then(|| Arc::clone(&self.raw))
+        self.meta.reparsable.then(|| JarBytes::uncached(&self.raw))
     }
 
     /// Parse a [`Self::dormant`] class again: the same parser over the same bytes, which
@@ -23616,6 +23632,54 @@ fn deflated_entry<R: std::io::Read + std::io::Seek>(
     let mut out = Vec::new();
     std::io::Read::read_to_end(&mut raw, &mut out).ok()?;
     Some(out)
+}
+
+/// Where an entry's stored data is: `(data start, stored length, method)`, read from the
+/// entry the jar read just inflated. `None` when the reader did not record the start.
+fn entry_place<R: std::io::Read>(
+    entry: &zip::read::ZipFile<'_, R>,
+) -> Option<(u64, u64, zip::CompressionMethod)> {
+    Some((
+        entry.data_start()?,
+        entry.compressed_size(),
+        entry.compression(),
+    ))
+}
+
+/// The disk position to keep entry `index` at instead of its bytes, when the jar is read
+/// lazily ([`NativeJar::from_path_lazy`]). `bytes` is what the read inflated and checked.
+///
+/// The first entry that would be kept on disk is checked first: the file's bytes at its
+/// recorded position must be exactly the zip's own raw read of the entry. If they are not,
+/// `lazy` is cleared and the whole jar keeps its bytes in memory, as [`NativeJar::from_path`]
+/// does. Every later read is still checked against the entry's CRC-32 and length.
+fn lazy_slice<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    index: usize,
+    lazy: &mut Option<Arc<jar_bytes::JarSource>>,
+    checked: &mut bool,
+    place: Option<(u64, u64, zip::CompressionMethod)>,
+    bytes: &[u8],
+    crc32: u32,
+) -> Option<jar_bytes::FileSlice> {
+    let source = lazy.as_ref()?;
+    let (start, stored, method) = place?;
+    let slice = jar_bytes::FileSlice::new(source, start, stored, bytes.len(), crc32, method)?;
+    if !*checked {
+        let same = (|| {
+            let mut raw = zip.by_index_raw(index).ok()?;
+            let mut expected = Vec::new();
+            std::io::Read::read_to_end(&mut raw, &mut expected).ok()?;
+            let at = source.read_at(start, usize::try_from(stored).ok()?).ok()?;
+            Some(at == expected)
+        })();
+        *checked = true;
+        if same != Some(true) {
+            *lazy = None;
+            return None;
+        }
+    }
+    Some(slice)
 }
 
 /// Zero-length array backing a host answer such as `Thread.getStackTrace`
@@ -25260,14 +25324,42 @@ impl NativeJar {
     /// annotation.
     pub fn from_path_metadata(path: &Path) -> Result<Self, NativeError> {
         let file = File::open(path).map_err(|e| NativeError::Zip(e.to_string()))?;
-        let mut jar = Self::read(file, false)?;
+        let mut jar = Self::read(file, false, None)?;
         jar.source_path = Some(path.to_string_lossy().into_owned());
         Ok(jar)
     }
 
     pub fn from_path(path: &Path) -> Result<Self, NativeError> {
         let file = File::open(path).map_err(|e| NativeError::Zip(e.to_string()))?;
-        let mut jar = Self::read(file, true)?;
+        let mut jar = Self::read(file, true, None)?;
+        jar.source_path = Some(path.to_string_lossy().into_owned());
+        Ok(jar)
+    }
+
+    /// [`Self::from_path`], keeping the jar's class and resource bytes on disk
+    /// (lazyjars, `jar_bytes`'s module docs).
+    ///
+    /// The read is the same: every entry is inflated and checked, every class
+    /// is parsed, and the same errors come back in the same order. What
+    /// differs is what the jar keeps: instead of each entry's bytes (deflated,
+    /// or plain) it keeps where they are in the file, and reads them again,
+    /// checked, the first time something asks. The file stays open while any
+    /// entry lives. If it changes on disk, a read is refused (it panics,
+    /// counted by [`jar_source_refusals`]) rather than answered with other
+    /// bytes. On a platform without positioned reads, or for a jar whose
+    /// offsets do not read back its own entries, this is [`Self::from_path`].
+    ///
+    /// For an embedder that keeps the pack for a long time but reads little of
+    /// it again (Decaf-on-HotSpot, where the JVM runs the mods). The
+    /// interpreter's own loads keep using [`Self::from_path`].
+    pub fn from_path_lazy(path: &Path) -> Result<Self, NativeError> {
+        if !jar_bytes::JarSource::SUPPORTED {
+            return Self::from_path(path);
+        }
+        let source = Arc::new(
+            jar_bytes::JarSource::open(path).map_err(|e| NativeError::Zip(e.to_string()))?,
+        );
+        let mut jar = Self::read(source.file(), true, Some(&source))?;
         jar.source_path = Some(path.to_string_lossy().into_owned());
         Ok(jar)
     }
@@ -25276,16 +25368,59 @@ impl NativeJar {
     /// from disk. A host that hands a mod its files as bytes (Horizon's `Host::config_files`)
     /// runs them without staging a copy on the file system first.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, NativeError> {
-        let mut jar = Self::read(std::io::Cursor::new(bytes), true)?;
+        let mut jar = Self::read(std::io::Cursor::new(bytes), true, None)?;
         jar.source_hash = Some((u64::from(crc32fast::hash(bytes)) << 32) | bytes.len() as u64);
         Ok(jar)
     }
 
+    /// [`Self::from_bytes`] for `bytes` the caller has also written to `path` (a nested jar's
+    /// private copy), keeping the entries on disk there as [`Self::from_path_lazy`] does. The
+    /// jar is identified by its bytes exactly as [`Self::from_bytes`] identifies it, so every
+    /// id and decision derived from it is the same.
+    ///
+    /// The file must hold exactly `bytes`; otherwise this is an error, and nothing is read
+    /// from it. Keep the file until the jar is dropped: the open handle keeps a deleted file
+    /// readable on Unix, but not a rewritten one.
+    pub fn from_bytes_on_disk(bytes: &[u8], path: &Path) -> Result<Self, NativeError> {
+        if !jar_bytes::JarSource::SUPPORTED {
+            return Self::from_bytes(bytes);
+        }
+        let source = Arc::new(
+            jar_bytes::JarSource::open(path).map_err(|e| NativeError::Zip(e.to_string()))?,
+        );
+        let on_disk = source
+            .read_at(0, bytes.len())
+            .map_err(|e| NativeError::Zip(format!("{}: {e}", path.display())))?;
+        let length = source
+            .file()
+            .metadata()
+            .map_err(|e| NativeError::Zip(e.to_string()))?
+            .len();
+        if on_disk != bytes || length != bytes.len() as u64 {
+            return Err(NativeError::Zip(format!(
+                "{} does not hold the nested jar's bytes",
+                path.display()
+            )));
+        }
+        let mut jar = Self::read(std::io::Cursor::new(bytes), true, Some(&source))?;
+        jar.source_hash = Some((u64::from(crc32fast::hash(bytes)) << 32) | bytes.len() as u64);
+        Ok(jar)
+    }
+
+    /// Read a jar. With `lazy`, the file `source` reads (the same bytes, by position), entry
+    /// bytes are kept as positions in that file ([`JarBytes::from_file_entry`]) instead of in
+    /// memory; nothing else changes.
     fn read<R: std::io::Read + std::io::Seek>(
         source: R,
         parse_classes: bool,
+        lazy: Option<&Arc<jar_bytes::JarSource>>,
     ) -> Result<Self, NativeError> {
         let mut zip = zip::ZipArchive::new(source).map_err(|e| NativeError::Zip(e.to_string()))?;
+        // The first entry kept on disk is checked against the zip's own raw read of it before
+        // any is: a jar whose offsets do not read back its entries (a layout the reader
+        // accounts for differently) keeps its bytes in memory instead.
+        let mut lazy = lazy.cloned();
+        let mut lazy_checked = false;
         let mut classes = Vec::new();
         let mut resources = BTreeMap::new();
         let mut resource_bytes = BTreeMap::new();
@@ -25356,6 +25491,7 @@ impl NativeJar {
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut e, &mut bytes)
                     .map_err(|e| NativeError::Zip(e.to_string()))?;
+                let place = entry_place(&e);
                 drop(e);
                 if bytes.len() <= MAX_RESOURCE_BYTES
                     && resource_total.saturating_add(bytes.len()) <= MAX_RESOURCE_TOTAL
@@ -25363,11 +25499,23 @@ impl NativeJar {
                     if !metadata_entry {
                         resource_total = resource_total.saturating_add(bytes.len());
                     }
-                    let deflated = deflated_entry(&mut zip, i, bytes.len());
-                    resource_bytes.insert(
-                        name.clone(),
-                        ResourceBytes::from_jar(JarBytes::from_entry(&bytes, deflated, crc32)),
-                    );
+                    // Loader metadata is read again during resolve: keep it at hand.
+                    let kept = match lazy_slice(
+                        &mut zip,
+                        i,
+                        &mut lazy,
+                        &mut lazy_checked,
+                        place,
+                        &bytes,
+                        crc32,
+                    ) {
+                        Some(slice) if !metadata_entry => JarBytes::from_file_entry(&bytes, slice),
+                        _ => {
+                            let deflated = deflated_entry(&mut zip, i, bytes.len());
+                            JarBytes::from_entry(&bytes, deflated, crc32)
+                        }
+                    };
+                    resource_bytes.insert(name.clone(), ResourceBytes::from_jar(kept));
                 }
                 let text = || {
                     String::from_utf8(bytes.clone())
@@ -25395,9 +25543,23 @@ impl NativeJar {
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut e, &mut bytes)
                     .map_err(|e| NativeError::Zip(e.to_string()))?;
+                let place = entry_place(&e);
                 drop(e);
-                let deflated = deflated_entry(&mut zip, i, bytes.len());
-                let (class, warnings) = ClassFile::parse_jar_entry(&bytes, deflated, crc32)?;
+                let (class, warnings) = match lazy_slice(
+                    &mut zip,
+                    i,
+                    &mut lazy,
+                    &mut lazy_checked,
+                    place,
+                    &bytes,
+                    crc32,
+                ) {
+                    Some(slice) => ClassFile::parse_file_entry(&bytes, slice)?,
+                    None => {
+                        let deflated = deflated_entry(&mut zip, i, bytes.len());
+                        ClassFile::parse_jar_entry(&bytes, deflated, crc32)?
+                    }
+                };
                 for warning in warnings {
                     if class_annotation_warnings.len() >= MAX_CLASS_ANNOTATION_WARNINGS {
                         break;

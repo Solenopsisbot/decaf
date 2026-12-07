@@ -153,11 +153,50 @@ pub fn stages(kind: &str) -> (bool, Vec<&str>) {
     (client, kind.split(',').collect())
 }
 
+/// lazyjars (docs/hotspot/scale.md): whether resolve keeps the pack's class and resource
+/// bytes on disk (`NativeJar::from_path_lazy`, `NativeJar::from_bytes_on_disk`) instead of in
+/// memory. On unless `DECAF_LAZY_JARS=off`, which reads every jar as the interpreter does (for
+/// A/B measurements and decision-identity checks in one build).
+fn lazy_jars() -> bool {
+    std::env::var("DECAF_LAZY_JARS").map_or(true, |v| v != "off")
+}
+
+/// lazyjars: a disk-backed jar keeps its file open for as long as any of its entries may be
+/// read, so a pack holds one descriptor per jar (root and selected nested) through the launch.
+/// Before the JVM exists nothing has raised the soft limit yet (HotSpot raises it itself at
+/// creation, `-XX:+MaxFDLimit`), so raise it to the hard limit here, as HotSpot would.
+fn raise_open_file_limit() {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit/setrlimit only read and write the struct passed.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0
+                && limit.rlim_cur < limit.rlim_max
+            {
+                limit.rlim_cur = limit.rlim_max;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        }
+    }
+}
+
 /// Scale-2: `NativeJar::from_path` for every root, on all cores, in `paths` order. Parsing
 /// runs no mod code and shares only the interpreter's thread-safe text interner, so each jar
 /// is what a sequential parse gives; the caller still meets the results in order, so the
 /// error it reports is the first one in `paths`, as before.
+///
+/// lazyjars: `NativeJar::from_path_lazy` reads each jar exactly as `from_path` does (every
+/// entry inflated and checked, every class parsed, the same errors in the same order) but keeps
+/// the bytes on disk.
 fn parse_roots(paths: &[String]) -> Vec<Result<NativeJar, String>> {
+    let lazy = lazy_jars();
+    if lazy {
+        raise_open_file_limit();
+    }
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     // `DECAF_RESOLVE_THREADS` caps the workers (1 parses on this thread's pace, one at a time).
@@ -182,8 +221,12 @@ fn parse_roots(paths: &[String]) -> Vec<Result<NativeJar, String>> {
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(path) = paths.get(i) else { break };
-                        let jar = NativeJar::from_path(Path::new(path))
-                            .map_err(|e| format!("{path}: {e}"));
+                        let jar = if lazy {
+                            NativeJar::from_path_lazy(Path::new(path))
+                        } else {
+                            NativeJar::from_path(Path::new(path))
+                        }
+                        .map_err(|e| format!("{path}: {e}"));
                         *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(jar);
                     }
                 })
@@ -285,7 +328,18 @@ pub fn prepare_staged(
         .map_err(|e| Refusal::at("resolve", e))?
     {
         let file = archives.0.join(format!("{}.jar", urls.len()));
-        fs::write(&file, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+        fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+        // lazyjars: the same jar, read again from the private copy just written so its entries
+        // stay on disk there. It is identified by its bytes exactly as discovery's copy is, and
+        // the copy lives in `archives`, which the plan keeps through the last callback (the
+        // open handle keeps it readable even after the directory is removed).
+        let jar = if lazy_jars() {
+            NativeJar::from_bytes_on_disk(&bytes, &file)
+                .map_err(|e| format!("{}: {e}", file.display()))?
+        } else {
+            jar
+        };
+        drop(bytes);
         urls.push(file.to_string_lossy().into_owned());
         origins.push(origin);
         providers.push(Cow::Owned(jar));

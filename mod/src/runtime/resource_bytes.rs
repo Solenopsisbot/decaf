@@ -35,6 +35,18 @@ impl ResourceBytes {
         self.0.is_empty()
     }
 
+    /// The bytes for one use, without caching a copy of bytes kept on disk
+    /// ([`JarBytes::transient`]).
+    pub(crate) fn transient(&self) -> std::borrow::Cow<'_, [u8]> {
+        self.0.transient()
+    }
+
+    /// Whether the payload lives in its jar file until read (lazyjars).
+    #[cfg(test)]
+    pub(crate) fn is_disk_backed(&self) -> bool {
+        self.0.is_disk_backed()
+    }
+
     pub(crate) fn from_jar(bytes: JarBytes) -> Self {
         Self(Arc::new(bytes))
     }

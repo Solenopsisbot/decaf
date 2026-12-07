@@ -755,6 +755,60 @@ because the URL the index returns is the one `URLClassLoader` returns.
 - **H2's route table (~265 MiB) and the handle reaper** (items 5 and 9) are untouched here: they
   were H2b's while scale-2 ran, and are now the largest fixed costs.
 
+## lazyjars: the pack's bytes stay on disk
+
+*Branch `hotspot-lazyjars`, on `hotspot` at `11ec47d76` (optplan merged). Optimisation plan items #1 and #2, partly.*
+
+**What changed.** Resolve reads every root jar with `NativeJar::from_path_lazy` and every selected nested jar again
+from its private copy with `NativeJar::from_bytes_on_disk`. The read itself is unchanged: every entry is inflated and
+CRC-checked, every class is parsed, and the same errors come back in the same order. Only what the jar keeps changes.
+Each class and resource of 128 bytes or more is now a `FileSlice` (`jar_bytes.rs`): its data offset, stored length,
+method, CRC-32 and length. It is read again from the jar the first time something asks. Loader metadata and tiny
+entries stay in memory. Nothing is skipped: `assets/` are still there, and they read back byte-identical.
+A dormant linked class (`make_dormant`) also drops any inflated copy an earlier read cached, so it costs only its slice.
+Nested-jar discovery reads a nested archive once (`ResourceBytes::transient`), so its parent caches no copy.
+`DECAF_LAZY_JARS=off` restores the in-memory read for A/B runs. The interpreter's own loads (`from_path`, `from_bytes`)
+are unchanged.
+
+**Honesty.** A `JarSource` keeps the jar open while any slice lives. A jar replaced by rename, or deleted (the nested
+copies' directory is removed when the plan drops), still reads the inode that was read at load. Before and after every
+read it checks the file's length and modification time, and it checks the bytes against the entry's CRC-32 and length.
+If any check fails, the read is **refused**. It is counted (`jar_source_refusals`, in the report's `timing`) and it
+panics; in a native, a panic becomes an `InternalError`. It never answers with the new bytes. The change time is
+deliberately not part of the identity, because an unlink moves it while the open handle still reads the same bytes.
+The first slice of each jar is checked against zip's own raw read. If they differ, the whole jar falls back to memory.
+Resolve raises `RLIMIT_NOFILE` to the hard limit, because the pack holds one descriptor per jar before the JVM exists.
+
+**Before and after** (agentbox standard-4, `lowmem`, no archive, cold rewrite cache, before = `origin/hotspot`
+`11ec47d76` built in the same sandbox, interleaved, median of 3). The 32 and 84 packs are the sets real Fabric accepts
+(see "Against vanilla Fabric"). "After resolve" is `DECAF_RESOLVE_ONLY` after the trim.
+
+| N | RSS after resolve MiB | resolve peak (HWM) MiB | malloc after resolve MiB | resolve ms | RSS after entrypoints MiB | peak RSS MiB | total ms |
+|---:|---|---|---|---|---|---|---|
+| 10 | 57.3 → **45.5** | 63.1 → **53.3** | 28.0 → **17.9** | 203 → **194** | 162.9 → **150.9** | 163.2 → **151.1** | 1,168 → **1,126** |
+| 32 | 93.1 → **65.4** | 112.7 → **89.4** | 44.0 → **21.8** | 506 → **527** | 216.6 → **188.5** | 217.0 → **188.8** | 1,996 → **2,058** |
+| 84 | 113.8 → **79.7** | 148.7 → **109.8** | 52.3 → **25.0** | 954 → **1,003** | 244.2 → **209.0** | 245.1 → **209.8** | 2,702 → **2,813** |
+| 200 | 405.0 → **234.2** | 579.5 → **407.3** | 173.2 → **58.6** | 3,106 → **3,132** | 623.3 → **448.6** | 630.0 → **453.0** | 8,113 → **8,116** |
+
+Per mod, RSS after entrypoints: 32→84 **0.531 → 0.395 MiB**, 10→200 2.42 → 1.57 MiB. Warm cache gives the same:
+0.548 → 0.399. Time is not a win. At 32 and 84 the launch is 3–4% slower (84: 2,679–2,713 → 2,762–2,831 ms, ranges
+do not overlap). That is about 50 ms in resolve, the nested re-read plus the slices, and the rest in entrypoints. At 10
+and 200 the time is level. Refusals were 0 in every run. Revivals were 1/13/13/130, the same as before.
+
+**Identity.** Resolve decisions (`DECAF_RESOLVE_DECISIONS`) were byte-identical before and after at 10/32/84/200 in all
+three repetitions. Every count of every launch was identical except `classes_loaded`, the JVM's own class count, which
+varies by ±1 within one side as well (200 warm, before: 12,076 and 12,077). H8's board, before and after in one
+sandbox: `70 / 70 jars, 0 differences`.
+
+**What it did not reach.** The plan projected 0.06 MiB/mod. This change gets 0.40. What remains is mostly:
+- Classes are still parsed eagerly. That keeps the errors and their order exactly as they were, and resolve still
+  reads every class's annotations (the Mixin scans). The ASTs are therefore all alive until the checks finish, and the
+  resolve peak at 200 is still 407 MiB.
+- The arena fragmentation that peak leaves behind: RSS minus malloc after resolve is still about 175 MiB at 200.
+- `LinkedClassTable`'s names are still stored three times (`String` keys, not deduplicated with `Arc<str>`).
+
+A lazy parse needs a compact annotation summary for the scans first.
+
 ## Against vanilla Fabric
 
 *Measured 2026-12-07 on cytonic (Ryzen 7 3700X, 16 threads, 32 GB), `hotspot` at `bc32fd243`. This is the one place in this

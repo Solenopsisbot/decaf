@@ -14,7 +14,7 @@ pub(crate) fn identity(jar: &NativeJar) -> u64 {
     for (name, payload) in &jar.resource_bytes {
         bytes.extend_from_slice(name.as_bytes());
         bytes.push(0);
-        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(&payload.transient());
         bytes.push(0xff);
     }
     (u64::from(crc32fast::hash(&bytes)) << 32) | bytes.len() as u64
@@ -187,9 +187,12 @@ fn discover(
             if pack_roots.is_some() && !fabric_entry {
                 continue;
             }
-            let Some(bytes) = jar.resource_bytes.get(&entry) else {
+            let Some(resource) = jar.resource_bytes.get(&entry) else {
                 continue;
             };
+            // lazyjars: a nested archive kept on disk is read for this walk only; the
+            // candidate parses its own copy, so the parent need not cache the archive.
+            let bytes = &*resource.transient();
             let hash = (u64::from(crc32fast::hash(bytes)) << 32) | bytes.len() as u64;
             if fabric_entry && let Some(&index) = by_hash.get(&hash) {
                 // ModDiscoverer keeps one ModScanTask for this hash and adds

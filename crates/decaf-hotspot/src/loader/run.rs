@@ -72,6 +72,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             "entry_failures": plan.entry_failures.len(), "seed_ms": seed_ms,
             "resolve_steps": plan.steps.json(), "rss_kib": rss().0, "hwm_kib": rss().1,
             "dormant": plan.dormant, "revived": horizon_native_java::linked_class_revivals(),
+            "jar_source_refusals": horizon_native_java::jar_source_refusals(),
             "malloc_bytes": crate::scale::malloc_in_use()});
         println!("{report}");
         if let Some(path) = std::env::var_os("DECAF_RESOLVE_DECISIONS") {
@@ -235,6 +236,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                     // Scale-2: classes resolve left dormant, and how many were parsed again.
                     "linked_dormant": fabric.as_ref().map(|p| p.dormant),
                     "linked_revived": horizon_native_java::linked_class_revivals(),
+                    // lazyjars: disk-backed jar reads refused because a jar changed on disk.
+                    "jar_source_refusals": horizon_native_java::jar_source_refusals(),
                 },
                 "rss_kib": {
                     "start": rss_start.0, "before_vm": rss_before_vm.0, "after_vm": rss_after_vm.0,

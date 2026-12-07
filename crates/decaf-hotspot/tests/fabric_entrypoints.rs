@@ -740,3 +740,107 @@ fn a_missing_dependency_refuses_with_its_stage_and_reason() {
     assert_eq!(census["stage"], "discover", "{census}");
     assert_eq!(census["reason"], "no server entrypoint", "{census}");
 }
+
+/// One census launch (`--facts-json`) with `DECAF_LAZY_JARS` set to `lazy`, answering the
+/// report, whether or not the launch succeeded.
+fn census_with(rt: &Runtime, jars: &[&Path], stage: &str, lazy: &str) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .env("TMPDIR", &rt.tmp)
+        .env("DECAF_LAZY_JARS", lazy)
+        .args(["run", "--kind", stage, "--cp"])
+        .arg(&rt.classes)
+        .arg("--facts")
+        .arg(&rt.facts)
+        .args(jars)
+        .arg("--facts-json")
+        .output()
+        .unwrap();
+    let mut report = serde_json::from_slice::<Value>(&out.stdout).unwrap_or_else(
+        |e| json!({"unparsable": e.to_string(), "stderr": String::from_utf8_lossy(&out.stderr)}),
+    );
+    // Wall times differ from launch to launch; nothing else may.
+    if let Some(report) = report.as_object_mut() {
+        report.remove("timings_ms");
+        report.remove("peak_rss_kib");
+    }
+    report
+}
+
+/// lazyjars: resolve keeps the pack's bytes on disk (`NativeJar::from_path_lazy`, and a nested
+/// jar read again from its private copy with `NativeJar::from_bytes_on_disk`). A launch must
+/// report exactly what the in-memory read reports: the same nested selection, the same
+/// resources, the same refusal and, for a pack with broken jars, the same first error.
+#[test]
+fn a_lazy_pack_reports_what_an_in_memory_pack_reports() {
+    let work = work("lazy-jars");
+    let rt = runtime(&work);
+    let filler = "lazyjars ".repeat(300).into_bytes();
+    let library = jar(
+        json!({"id":"lazylib","version":"1"}),
+        vec![
+            ("assets/lazylib/lang/en_us.json", filler.clone()),
+            ("data/lazylib/tags/x.json", filler.clone()),
+        ],
+    );
+    let root = work.0.join("root.jar");
+    fs::write(
+        &root,
+        jar(
+            json!({"id":"lazyroot","version":"1","depends":{"lazylib":"*"},
+                "jars":[{"file":"META-INF/jars/lazylib.jar"}],
+                "entrypoints":{"main":["Nothing"]}}),
+            vec![
+                ("META-INF/jars/lazylib.jar", library),
+                ("assets/lazyroot/textures/a.png", filler.clone()),
+            ],
+        ),
+    )
+    .unwrap();
+    let eager = census_with(&rt, &[&root], "main", "off");
+    let lazy = census_with(&rt, &[&root], "main", "on");
+    assert!(eager.get("unparsable").is_none(), "{eager}");
+    // The nested library resolved (no "requires lazylib" refusal) on both.
+    assert_ne!(eager["stage"], "resolve", "{eager}");
+    assert_eq!(lazy, eager);
+
+    // Two jars that fail to read: the first in path order is reported, lazily or not, and
+    // a jar's own first bad class is the one named.
+    let mut bad_magic = vec![0u8; 400];
+    bad_magic[..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBF]);
+    let mut short = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+    short.extend_from_slice(&filler[..300]);
+    let first = work.0.join("first.jar");
+    let second = work.0.join("second.jar");
+    fs::write(
+        &first,
+        jar(
+            json!({"id":"first","version":"1","entrypoints":{"main":["Nothing"]}}),
+            vec![
+                ("a/Short.class", short),
+                ("a/Magic.class", bad_magic.clone()),
+            ],
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &second,
+        jar(
+            json!({"id":"second","version":"1","entrypoints":{"main":["Nothing"]}}),
+            vec![("b/Magic.class", bad_magic)],
+        ),
+    )
+    .unwrap();
+    for order in [[&first, &second], [&second, &first]] {
+        let jars: Vec<&Path> = order.iter().map(|p| p.as_path()).collect();
+        let eager = census_with(&rt, &jars, "main", "off");
+        let lazy = census_with(&rt, &jars, "main", "on");
+        assert_eq!(eager["verdict"], "refused", "{eager}");
+        assert!(
+            eager["reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with(&order[0].display().to_string())),
+            "{eager}"
+        );
+        assert_eq!(lazy, eager);
+    }
+}

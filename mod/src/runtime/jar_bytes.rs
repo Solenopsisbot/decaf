@@ -13,9 +13,37 @@
 //! deflated bytes kept here are ones that already inflated to the verified
 //! result. A later inflation runs the same decoder over the same bytes and is
 //! checked against the same CRC-32 and length.
+//!
+//! # Disk-backed entries (lazyjars)
+//!
+//! A jar read with [`crate::runtime::NativeJar::from_path_lazy`] keeps not even the
+//! deflated bytes: each entry becomes a [`FileSlice`] (where its stored data
+//! starts in the jar file, how long it is, how it is compressed, its CRC-32
+//! and inflated length), and the first read fetches and inflates it from the
+//! jar file. The read still inflates every entry once at load (that is what
+//! validates the jar and reports its errors in order), so only where the
+//! bytes live changes, never what they are.
+//!
+//! The jar file can change after it was read. A [`JarSource`] therefore:
+//!
+//! - keeps the file open for as long as any entry may be read, so a jar
+//!   replaced by rename or deleted (a nested jar's temporary copy included)
+//!   still reads the inode that was read at load;
+//! - records the file's identity (length and modification time) when it is
+//!   opened, and checks it before and after every read, so a jar rewritten in
+//!   place is noticed;
+//! - checks every read against the entry's CRC-32 and length.
+//!
+//! When any check fails the read is **refused**: it is counted
+//! ([`jar_source_refusals`]) and panics with the reason, and never answers
+//! with bytes other than the ones the jar held when it was read. On
+//! Decaf-on-HotSpot a panic in a native is thrown to Java as an
+//! `InternalError` (`decaf-hotspot`'s `native.rs`).
 
 use std::io::Read;
+use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// See the module docs.
 pub struct JarBytes(Repr);
@@ -28,6 +56,200 @@ enum Repr {
         len: usize,
         inflated: OnceLock<Box<[u8]>>,
     },
+    /// Read from the jar file on first use (see the module docs).
+    File {
+        slice: FileSlice,
+        inflated: OnceLock<Box<[u8]>>,
+    },
+}
+
+/// Reads refused because the jar file changed, or no longer gave the entry's
+/// bytes, since it was read ([`JarSource`]); process-wide.
+static JAR_SOURCE_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// How many disk-backed jar reads were refused because the jar file changed
+/// after it was read (see the module docs). Each one panicked instead of
+/// answering.
+pub fn jar_source_refusals() -> u64 {
+    JAR_SOURCE_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// What identifies the content of an open file: its length and modification
+/// time, which every write moves. (Not the change time: unlinking or renaming
+/// over the file moves that too, and an open handle still reads the same bytes
+/// then.) Content written within one timestamp tick at the same length is
+/// still caught by each entry's CRC-32 check ([`FileSlice`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileIdentity {
+    fn of(file: &std::fs::File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+/// One jar file that disk-backed entries ([`FileSlice`]) read from, kept open
+/// for as long as any of them lives (see the module docs).
+pub struct JarSource {
+    file: std::fs::File,
+    path: String,
+    identity: FileIdentity,
+}
+
+impl std::fmt::Debug for JarSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JarSource")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl JarSource {
+    /// Whether this platform can read an entry back at an offset without
+    /// moving a shared cursor. Elsewhere jars stay in memory.
+    pub(crate) const SUPPORTED: bool = cfg!(any(unix, windows));
+
+    /// Open `path` and record its identity, before anything reads it.
+    pub(crate) fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let identity = FileIdentity::of(&file)?;
+        Ok(Self {
+            file,
+            path: path.to_string_lossy().into_owned(),
+            identity,
+        })
+    }
+
+    /// The open file, for the jar read itself.
+    pub(crate) fn file(&self) -> &std::fs::File {
+        &self.file
+    }
+
+    /// Whether the file still has the identity it had when it was opened.
+    pub(crate) fn unchanged(&self) -> bool {
+        FileIdentity::of(&self.file).is_ok_and(|now| now == self.identity)
+    }
+
+    /// `len` bytes at `offset`, without moving the file's cursor.
+    #[cfg(unix)]
+    pub(crate) fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let mut out = vec![0u8; len];
+        self.file.read_exact_at(&mut out, offset)?;
+        Ok(out)
+    }
+
+    /// `len` bytes at `offset`. Windows' positioned read moves the cursor, but
+    /// nothing else reads this handle once the jar read is done.
+    #[cfg(windows)]
+    pub(crate) fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        use std::os::windows::fs::FileExt;
+        let mut out = vec![0u8; len];
+        let mut done = 0;
+        while done < len {
+            let n = self
+                .file
+                .seek_read(&mut out[done..], offset + done as u64)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            done += n;
+        }
+        Ok(out)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn read_at(&self, _offset: u64, _len: usize) -> std::io::Result<Vec<u8>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    /// Count and refuse a read (see the module docs).
+    fn refuse(&self, why: &str) -> ! {
+        JAR_SOURCE_REFUSALS.fetch_add(1, Ordering::Relaxed);
+        panic!(
+            "refused to read {}: {why}; it is not read as if it still held the bytes it held when it was loaded",
+            self.path
+        )
+    }
+}
+
+/// Where one jar entry's stored data is in its jar file ([`JarSource`]).
+#[derive(Clone)]
+pub(crate) struct FileSlice {
+    source: Arc<JarSource>,
+    /// Offset of the entry's stored (possibly deflated) data in the file.
+    offset: u64,
+    stored: u32,
+    len: u32,
+    crc32: u32,
+    deflated: bool,
+}
+
+impl FileSlice {
+    /// The slice for an entry whose stored data starts at `offset` and is
+    /// `stored` bytes long, compressed with `method`, inflating to `len` bytes
+    /// with `crc32`. `None` for a method other than stored or deflated, or a
+    /// size past `u32`: such an entry stays in memory.
+    pub(crate) fn new(
+        source: &Arc<JarSource>,
+        offset: u64,
+        stored: u64,
+        len: usize,
+        crc32: u32,
+        method: zip::CompressionMethod,
+    ) -> Option<Self> {
+        let deflated = match method {
+            zip::CompressionMethod::Stored => false,
+            zip::CompressionMethod::Deflated => true,
+            _ => return None,
+        };
+        Some(Self {
+            source: Arc::clone(source),
+            offset,
+            stored: u32::try_from(stored).ok()?,
+            len: u32::try_from(len).ok()?,
+            crc32,
+            deflated,
+        })
+    }
+
+    /// The entry's bytes, or why they could not be read exactly.
+    fn try_read(&self) -> Result<Box<[u8]>, &'static str> {
+        if !self.source.unchanged() {
+            return Err("the jar file changed on disk after it was read");
+        }
+        let raw = self
+            .source
+            .read_at(self.offset, self.stored as usize)
+            .map_err(|_| "the jar file no longer holds the entry's data")?;
+        let len = self.len as usize;
+        let bytes = if self.deflated {
+            JarBytes::try_inflate(&raw, self.crc32, len)
+                .ok_or("the entry's data no longer inflates to its CRC-32 and length")?
+        } else if raw.len() == len && crc32fast::hash(&raw) == self.crc32 {
+            raw.into_boxed_slice()
+        } else {
+            return Err("the entry's data no longer matches its CRC-32 and length");
+        };
+        // A write that landed while the bytes were read.
+        if !self.source.unchanged() {
+            return Err("the jar file changed on disk while it was read");
+        }
+        Ok(bytes)
+    }
+
+    /// The entry's bytes; a read that cannot give exactly them is refused.
+    fn read(&self) -> Box<[u8]> {
+        self.try_read()
+            .unwrap_or_else(|why| self.source.refuse(why))
+    }
 }
 
 /// The local file header [`JarBytes::inflate`] puts in front of kept deflated
@@ -99,7 +321,60 @@ impl JarBytes {
         }
     }
 
+    /// Bytes from the jar file on first read ([`FileSlice`]), where `inflated`
+    /// is what the jar read just produced for the entry. Entries shorter than
+    /// [`MIN_FILE_LEN`] stay in memory: the slice would cost about as much.
+    pub(crate) fn from_file_entry(inflated: &[u8], slice: FileSlice) -> Self {
+        if inflated.len() < MIN_FILE_LEN || slice.len as usize != inflated.len() {
+            return Self::plain(inflated);
+        }
+        // Every jar a debug build reads this way checks that the slice reads
+        // back exactly what the jar read gave.
+        if cfg!(debug_assertions) {
+            assert_eq!(
+                slice.try_read().as_deref(),
+                Ok(inflated),
+                "a disk-backed jar entry reads back the bytes the jar read gave"
+            );
+        }
+        Self(Repr::File {
+            slice,
+            inflated: OnceLock::new(),
+        })
+    }
+
+    /// The same bytes without the copy an earlier read kept, when they can be
+    /// read again from the jar file; otherwise `this` itself. For a holder that
+    /// keeps bytes it will most likely never read again (a dormant linked class).
+    pub(crate) fn uncached(this: &Arc<Self>) -> Arc<Self> {
+        match &this.0 {
+            Repr::File { slice, inflated } if inflated.get().is_some() => {
+                Arc::new(Self(Repr::File {
+                    slice: slice.clone(),
+                    inflated: OnceLock::new(),
+                }))
+            }
+            _ => Arc::clone(this),
+        }
+    }
+
+    /// Whether the bytes live in the jar file until read ([`FileSlice`]).
+    #[cfg(test)]
+    pub(crate) fn is_disk_backed(&self) -> bool {
+        matches!(self.0, Repr::File { .. })
+    }
+
     fn inflate(deflated: &[u8], crc32: u32, len: usize) -> Box<[u8]> {
+        // The same decoder already inflated these exact bytes, CRC-checked,
+        // when the jar loaded; anything else is a broken invariant, not jar
+        // input, and must not turn into silently different bytes.
+        Self::try_inflate(deflated, crc32, len).unwrap_or_else(|| {
+            panic!("kept jar entry bytes no longer inflate to the {len} bytes they held at load")
+        })
+    }
+
+    /// `deflated` inflated and checked against `crc32` and `len`, or `None`.
+    fn try_inflate(deflated: &[u8], crc32: u32, len: usize) -> Option<Box<[u8]>> {
         let mut stream = std::io::Cursor::new(
             [
                 local_header(crc32, deflated.len(), len).as_slice(),
@@ -112,14 +387,7 @@ impl JarBytes {
             .ok()
             .flatten()
             .map(|mut entry| entry.read_to_end(&mut out));
-        // The same decoder already inflated these exact bytes, CRC-checked,
-        // when the jar loaded; anything else is a broken invariant, not jar
-        // input, and must not turn into silently different bytes.
-        assert!(
-            matches!(read, Some(Ok(n)) if n == len),
-            "kept jar entry bytes no longer inflate to the {len} bytes they held at load"
-        );
-        out.into_boxed_slice()
+        matches!(read, Some(Ok(n)) if n == len).then(|| out.into_boxed_slice())
     }
 
     /// The bytes, inflated on first use.
@@ -132,6 +400,20 @@ impl JarBytes {
                 len,
                 inflated,
             } => inflated.get_or_init(|| Self::inflate(deflated, *crc32, *len)),
+            Repr::File { slice, inflated } => inflated.get_or_init(|| slice.read()),
+        }
+    }
+
+    /// The bytes for one use, without keeping a copy when they live on disk
+    /// and no earlier read cached them: for a large payload read once and
+    /// thrown away (a nested jar's archive, during discovery).
+    pub(crate) fn transient(&self) -> std::borrow::Cow<'_, [u8]> {
+        match &self.0 {
+            Repr::File { slice, inflated } => match inflated.get() {
+                Some(bytes) => std::borrow::Cow::Borrowed(bytes),
+                None => std::borrow::Cow::Owned(slice.read().into_vec()),
+            },
+            _ => std::borrow::Cow::Borrowed(self.bytes()),
         }
     }
 
@@ -140,7 +422,9 @@ impl JarBytes {
     pub(crate) fn peek(&self) -> Option<&[u8]> {
         match &self.0 {
             Repr::Plain(bytes) => Some(bytes),
-            Repr::Deflated { inflated, .. } => inflated.get().map(|bytes| &**bytes),
+            Repr::Deflated { inflated, .. } | Repr::File { inflated, .. } => {
+                inflated.get().map(|bytes| &**bytes)
+            }
         }
     }
 
@@ -149,6 +433,7 @@ impl JarBytes {
         match &self.0 {
             Repr::Plain(bytes) => bytes.len(),
             Repr::Deflated { len, .. } => *len,
+            Repr::File { slice, .. } => slice.len as usize,
         }
     }
 
@@ -184,6 +469,10 @@ impl std::fmt::Debug for JarBytes {
 /// Entries shorter than this stay plain: the saving would not pay for the
 /// inflation.
 const MIN_DEFLATED_LEN: usize = 256;
+
+/// Entries shorter than this stay in memory even in a disk-backed jar: a
+/// [`FileSlice`] costs about this much.
+const MIN_FILE_LEN: usize = 128;
 
 /// Whether an entry of `len` inflated bytes may be kept deflated, so a reader
 /// can skip fetching the stored bytes of one that cannot.
