@@ -224,6 +224,13 @@ impl Steps {
         self.at = now;
     }
 
+    pub fn rehome(self) -> Self {
+        Self {
+            at: self.at,
+            steps: self.steps.to_vec(),
+        }
+    }
+
     pub fn json(&self) -> Value {
         Value::Array(
             self.steps

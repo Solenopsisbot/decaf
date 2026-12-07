@@ -102,15 +102,27 @@ pub(super) fn is_module_descriptor(name: &str) -> bool {
 /// Whether a host's resource table, seeded from the running jar, holds a
 /// module descriptor; `None` when the table holds no loader metadata (the
 /// host was not seeded from a jar, so absence says nothing).
-pub(super) fn module_descriptor_in(resources: &BTreeMap<String, String>) -> Option<bool> {
-    let seeded = [
-        "fabric.mod.json",
-        "META-INF/neoforge.mods.toml",
-        "META-INF/mods.toml",
-    ]
-    .iter()
-    .any(|name| resources.contains_key(*name));
-    seeded.then(|| resources.keys().any(|name| is_module_descriptor(name)))
+/// Whether a host's resource table (primary plus linked jars), seeded from a
+/// jar, holds a module descriptor; `None` when the table holds no loader
+/// metadata (the host was not seeded from a jar, so absence says nothing).
+pub(super) fn module_descriptor_in_names<'a>(names: impl Iterator<Item = &'a str>) -> Option<bool> {
+    let mut seeded = false;
+    let mut has_module = false;
+    for name in names {
+        if matches!(
+            name,
+            "fabric.mod.json" | "META-INF/neoforge.mods.toml" | "META-INF/mods.toml"
+        ) {
+            seeded = true;
+        }
+        if is_module_descriptor(name) {
+            has_module = true;
+        }
+        if seeded && has_module {
+            return Some(true);
+        }
+    }
+    seeded.then_some(has_module)
 }
 
 /// The class a `Field`, `Method` or `Constructor` handle is declared by,

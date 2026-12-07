@@ -23,11 +23,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// and every such jar (and the host, or a class, that kept one of its entries) are gone, and
 /// after their files are closed: Windows cannot remove a directory with an open file in it,
 /// and an embedder may drop its `Session` before the host it got back.
-struct Archives(PathBuf);
+struct Archives(PathBuf, std::sync::atomic::AtomicBool);
 
 impl Archives {
+    #[cfg(test)]
     fn new() -> Result<Self, String> {
+        let dir = Self::reserve();
+        dir.create()?;
+        Ok(dir)
+    }
+
+    /// Allocate the guard and pick an unused temp directory path on the caller
+    /// thread without creating it on disk yet.
+    fn reserve() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        let temp = std::env::temp_dir();
+        let pid = std::process::id();
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = temp.join(format!("decaf-fabric-{pid}-{n}"));
+            if !path.exists() {
+                return Self(path, std::sync::atomic::AtomicBool::new(false));
+            }
+        }
+    }
+
+    /// Create the private archive directory on disk (after root jars have been
+    /// parsed) and return its path.
+    fn create(&self) -> Result<&Path, String> {
         let builder = fs::DirBuilder::new();
         #[cfg(unix)]
         let builder = {
@@ -35,22 +58,19 @@ impl Archives {
             builder.mode(0o700);
             builder
         };
-        loop {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("decaf-fabric-{}-{n}", std::process::id()));
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("create {}: {e}", path.display())),
-            }
-        }
+        builder
+            .create(&self.0)
+            .map_err(|e| format!("create {}: {e}", self.0.display()))?;
+        self.1.store(true, Ordering::Release);
+        Ok(&self.0)
     }
 }
 
 impl Drop for Archives {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if *self.1.get_mut() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -85,6 +105,39 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Re-allocate all owned buffers of this plan onto the current thread's
+    /// allocator arena so it does not pin pages in the ephemeral resolve arena.
+    fn rehome(self) -> Self {
+        Self {
+            paths: self.paths.to_vec(),
+            entries: self
+                .entries
+                .iter()
+                .map(|(k, e)| (k.clone(), e.clone()))
+                .collect(),
+            configs: self.configs.to_vec(),
+            refused_classes: self.refused_classes.to_vec(),
+            counted_classes: self.counted_classes.to_vec(),
+            weave_refused: self.weave_refused.to_vec(),
+            weave_counted: self.weave_counted.to_vec(),
+            plugin_counted: self.plugin_counted.to_vec(),
+            mixin_rows: self.mixin_rows.to_vec(),
+            side: self.side,
+            query_entries: self.query_entries.to_vec(),
+            slots: self.slots.clone(),
+            nested_entrypoints: self.nested_entrypoints,
+            bootstrap_failures: self.bootstrap_failures.to_vec(),
+            entry_failures: self
+                .entry_failures
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+            steps: self.steps.rehome(),
+            dormant: self.dormant,
+            _archives: self._archives,
+        }
+    }
+
     /// Everything resolve decided, for comparing two builds (`DECAF_RESOLVE_ONLY`): the class
     /// path, entrypoints and slots, the five guard lists, the Mixin rows and both failure
     /// lists. Identical JSON means the JVM is handed the identical launch.
@@ -313,7 +366,35 @@ pub fn prepare_staged(
     kind: &str,
     game_classes: &[&str],
 ) -> Result<(NativeJar, StdHost, Plan), Refusal> {
-    refuse_changed_jar(|| resolve(paths, kind, game_classes))
+    // Allocate the archive guard on the caller thread so nothing owned by `Plan`
+    // pins pages in the ephemeral resolve thread's glibc arena, while deferring
+    // the filesystem `create_dir` until after `parse_roots` completes.
+    let archives = std::sync::Arc::new(Archives::reserve());
+    let result = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("decaf-resolve".into())
+            .stack_size(32 << 20)
+            .spawn_scoped(scope, || {
+                let res =
+                    refuse_changed_jar(|| resolve(paths, kind, game_classes, archives.clone()))?;
+                // Sweep global interners and trim freed parse/resolve arenas before the
+                // resident thread allocates its compact copy so HWM stays bounded.
+                horizon_native_java::release_unused_pool_text();
+                horizon_native_java::release_unused_mixin_meta();
+                crate::scale::trim_malloc();
+                Ok::<_, Refusal>(res)
+            })
+            .expect("spawn resolve thread")
+            .join()
+    });
+    let (mut root, mut host, plan) = match result {
+        Ok(res) => res?,
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
+    let mut plan = plan.rehome();
+    horizon_native_java::rehome_after_resolve_with(&mut root, &mut host, crate::scale::trim_malloc);
+    plan.steps.mark("rehome");
+    Ok((root, host, plan))
 }
 
 /// Run `resolve`, refusing the launch when a jar changed on disk under it.
@@ -348,6 +429,7 @@ fn resolve(
     paths: &[String],
     kind: &str,
     game_classes: &[&str],
+    archives: std::sync::Arc<Archives>,
 ) -> Result<(NativeJar, StdHost, Plan), Refusal> {
     let mut steps = crate::scale::Steps::default();
     let (client, stages) = stages(kind);
@@ -365,14 +447,14 @@ fn resolve(
     steps.mark("parse");
     let (root_paths, root_jars): (Vec<_>, Vec<_>) = roots.into_iter().unzip();
     let primary = root_jars.first().ok_or("no Fabric mod for this side")?;
-    let archives = std::sync::Arc::new(Archives::new()?);
+    let archives_dir = archives.create()?;
     let mut urls: Vec<String> = root_paths.iter().map(|s| s.to_string()).collect();
     let mut origins = urls.clone();
     let mut providers: Vec<_> = root_jars.iter().map(Cow::Borrowed).collect();
     for (jar, bytes, origin) in NativeJar::selected_fabric_archives(&root_jars, side)
         .map_err(|e| Refusal::at("resolve", e))?
     {
-        let file = archives.0.join(format!("{}.jar", urls.len()));
+        let file = archives_dir.join(format!("{}.jar", urls.len()));
         fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
         // lazyjars: the same jar, read again from the private copy just written so its entries
         // stay on disk there. It is identified by its bytes exactly as discovery's copy is, and

@@ -455,6 +455,12 @@ impl RuntimeMixinIndex {
 /// The table [`RuntimeMixinIndex::meta`] values are interned through.
 static MIXIN_META: crate::runtime::interner::Interner<MixinClassMeta> = crate::runtime::interner::Interner::new();
 
+/// Release interned [`MixinClassMeta`] entries that no live index holds, and
+/// shrink the table's backing allocation onto the calling thread's arena.
+pub fn release_unused_mixin_meta() {
+    MIXIN_META.sweep();
+}
+
 /// What a linked Mixin class's [`MixinClassMeta`] depends on besides the class itself: the
 /// superclass walk and the targets it is active for as an interface injection. Two
 /// runtimes that agree on these build equal metadata ([`RuntimeMixinIndex::register_linked`]).

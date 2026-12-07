@@ -19,19 +19,51 @@ use super::*;
 impl LinkedClassTable {
     /// Keep `jar`'s resources whose names no earlier jar in the table took (for classpath lookup),
     /// and record `jar`'s `data/` resources with its Fabric metadata for pack-ordered recipe/tag loading.
-    pub(crate) fn link_resources(&mut self, id: &str, jar: &NativeJar) {
+    /// When `use_jar_markers` is set (called from [`StdHost::link_jar`]), `jar.resources`'s exact
+    /// markers (`jar-resource/...`, `module-info.class`, custom markers) are preserved so `StdHost`
+    /// does not need its own duplicate copy of every linked jar's resource maps.
+    pub(crate) fn link_resources_with_markers(
+        &mut self,
+        id: &str,
+        jar: &NativeJar,
+        use_jar_markers: bool,
+    ) {
         self.bump_cache_id();
         let mut data_layer = BTreeMap::new();
-        for (name, bytes) in &jar.resource_bytes {
-            if name.ends_with(".class") {
-                continue;
+        if use_jar_markers {
+            for (name, marker) in &jar.resources {
+                if !jar.resource_bytes.contains_key(name)
+                    && !self.resources.contains_key(name.as_str())
+                {
+                    self.marker_only_resources
+                        .entry(name.clone())
+                        .or_insert_with(|| marker.clone());
+                }
             }
-            if !jar.data_namespaces_unknown && name.starts_with("data/") {
+        }
+        for (name, bytes) in &jar.resource_bytes {
+            if !name.ends_with(".class")
+                && !jar.data_namespaces_unknown
+                && name.starts_with("data/")
+            {
                 data_layer.insert(name.clone(), bytes.clone());
             }
-            self.resources
-                .entry(name.clone())
-                .or_insert_with(|| (format!("resource-bytes/{name}"), bytes.clone()));
+            if !use_jar_markers && name.ends_with(".class") {
+                continue;
+            }
+            if !self.resources.contains_key(name.as_str()) {
+                let marker = self
+                    .marker_only_resources
+                    .remove(name.as_str())
+                    .or_else(|| {
+                        use_jar_markers
+                            .then(|| jar.resources.get(name).cloned())
+                            .flatten()
+                    })
+                    .unwrap_or_else(|| format!("resource-bytes/{name}"));
+                self.resources
+                    .insert(Arc::from(name.as_str()), (marker, bytes.clone()));
+            }
         }
         if !data_layer.is_empty() || !jar.data_namespaces.is_empty() || jar.data_namespaces_unknown
         {
@@ -70,12 +102,23 @@ impl LinkedClassTable {
     /// (`getResource`, a stream's existence check) must not read a disk-backed payload back
     /// (lazyjars) or inflate a deflated one; [`Self::resource_payload`] is for a read.
     pub(crate) fn resource_marker(&self, name: &str) -> Option<&str> {
-        self.resources.get(name).map(|(marker, _)| marker.as_str())
+        self.resources
+            .get(name)
+            .map(|(marker, _)| marker.as_str())
+            .or_else(|| self.marker_only_resources.get(name).map(String::as_str))
     }
 
     /// The shared payload of a resource a linked jar holds.
     pub(crate) fn resource_payload(&self, name: &str) -> Option<&ResourceBytes> {
         self.resources.get(name).map(|(_, bytes)| bytes)
+    }
+
+    /// All resource names held by linked jars.
+    pub(crate) fn resource_names(&self) -> impl Iterator<Item = &str> {
+        self.resources
+            .keys()
+            .map(Arc::as_ref)
+            .chain(self.marker_only_resources.keys().map(String::as_str))
     }
 
     /// Per-jar `data/` resource layers across all linked/nested jars.
