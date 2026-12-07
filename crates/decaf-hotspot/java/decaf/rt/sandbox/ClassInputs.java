@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -243,6 +245,23 @@ public final class ClassInputs {
         crc32c.update(bytes);
         return Long.toHexString(crc32.getValue()) + "-" + Long.toHexString(crc32c.getValue())
                 + "-" + Integer.toHexString(bytes.length);
+    }
+
+    /** Same 96-bit digest as {@link #digest(byte[])}, streamed so large files never enter Old Gen. */
+    public static String digestFile(Path path) throws IOException {
+        var crc32 = new CRC32();
+        var crc32c = new CRC32C();
+        byte[] buf = new byte[65_536];
+        long total = 0;
+        try (InputStream in = Files.newInputStream(path)) {
+            for (int n; (n = in.read(buf)) >= 0; ) {
+                crc32.update(buf, 0, n);
+                crc32c.update(buf, 0, n);
+                total += n;
+            }
+        }
+        return Long.toHexString(crc32.getValue()) + "-" + Long.toHexString(crc32c.getValue())
+                + "-" + Integer.toHexString((int) total);
     }
 
     /** A change detector with a native path in a fresh JVM, for the same reason. */

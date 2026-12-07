@@ -118,19 +118,28 @@ public class ModClassLoader extends URLClassLoader {
         rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass(), cacheContext);
         // Facts are scanned in place: a cold JVM must not load BufferedReader or the regex engine
         // (String.split compiles a Pattern) on the way to the first mod.
-        byte[] raw = Files.readAllBytes(Path.of(facts));
-        String shimDigest = null;
+        // H3's full-surface facts file (~23 MiB) starts with `# decaf-shims 1 <digest>` on line 1
+        // and serves its class index from the shim jar (`ShimFields.index`), so reading only the
+        // first line avoids a 23 MiB Old-Gen byte[] spike and skips parsing 186k unused rows.
+        Path factsPath = Path.of(facts);
+        String shimDigest = readFullSurfaceDigest(factsPath);
+        if (shimDigest != null) {
+            var shimIndex = ShimFields.index(parent, shimDigest);
+            shims = shimIndex.classes();
+            fullFields = new ShimFields(this, inputs, shimIndex);
+            return;
+        }
+        byte[] raw = Files.readAllBytes(factsPath);
         Map<String, Boolean> parsed = null;
         for (int at = 0; at < raw.length; ) {
             int end = at;
             while (end < raw.length && raw[end] != '\n') end++;
             int stop = end > at && raw[end - 1] == '\r' ? end - 1 : end;
-            if (shimDigest == null && stop > at && raw[at] == '#') {
+            if (stop > at && raw[at] == '#') {
                 String line = new String(raw, at, stop - at, StandardCharsets.UTF_8);
                 if (line.startsWith("# decaf-shims 1 ")) {
                     shimDigest = line.substring("# decaf-shims 1 ".length());
-                    at = end + 1;
-                    continue;
+                    break;
                 }
             }
             if (parsed == null) parsed = new HashMap<>();
@@ -161,9 +170,10 @@ public class ModClassLoader extends URLClassLoader {
             at = end + 1;
         }
         if (shimDigest != null) {
-            var index = ShimFields.index(parent, shimDigest);
-            shims = index.classes();
-            fullFields = new ShimFields(this, inputs, index);
+            enumConstants.clear();
+            var shimIndex = ShimFields.index(parent, shimDigest);
+            shims = shimIndex.classes();
+            fullFields = new ShimFields(this, inputs, shimIndex);
             return;
         }
         fullFields = null;
@@ -171,6 +181,32 @@ public class ModClassLoader extends URLClassLoader {
         } finally {
             Scale.end(Scale.LOADER);
         }
+    }
+
+    private static String readFullSurfaceDigest(Path path) throws IOException {
+        byte[] head = new byte[256];
+        int len = 0;
+        try (InputStream in = Files.newInputStream(path)) {
+            while (len < head.length) {
+                int n = in.read(head, len, head.length - len);
+                if (n < 0) break;
+                for (int i = len; i < len + n; i++) {
+                    if (head[i] == '\n') {
+                        int stop = i > 0 && head[i - 1] == '\r' ? i - 1 : i;
+                        String first = new String(head, 0, stop, StandardCharsets.UTF_8);
+                        return first.startsWith("# decaf-shims 1 ")
+                                ? first.substring("# decaf-shims 1 ".length())
+                                : null;
+                    }
+                }
+                len += n;
+            }
+        }
+        int stop = len > 0 && head[len - 1] == '\r' ? len - 1 : len;
+        String first = new String(head, 0, stop, StandardCharsets.UTF_8);
+        return first.startsWith("# decaf-shims 1 ")
+                ? first.substring("# decaf-shims 1 ".length())
+                : null;
     }
 
     static URL[] urls(String[] jars) throws IOException {

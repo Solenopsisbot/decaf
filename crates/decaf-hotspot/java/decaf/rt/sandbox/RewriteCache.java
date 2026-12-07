@@ -42,7 +42,7 @@ public final class RewriteCache {
     /** Entries of a jar plus everything its manifest Class-Path names, in traversal order. */
     private static final int MAX_CLOSURE = 256;
     /** Payload layout of one cache file. A reader of another format falls back to rewriting. */
-    private static final int FORMAT = 0x48433602;
+    private static final int FORMAT = 0x48433603;
     private static final byte[] UNCHANGED = new byte[0];
     private static final Set<JarCache> DIRTY = ConcurrentHashMap.newKeySet();
 
@@ -137,7 +137,7 @@ public final class RewriteCache {
             // so: once that file exists the version, and so every file name, changes.
             for (Path missing : absent) pack.append("\nabsent ").append(missing);
             var version = JDK + "\n" + transformer + "\n" + loader + "\n" + loaderType.getName() + "\n" +
-                    ClassInputs.digest(Files.readAllBytes(facts)) + pack +
+                    ClassInputs.digestFile(facts) + pack +
                     // H7: a weave changes the classes every rewrite reads, so a launch with another
                     // side, Mixin build or config selection writes another file.
                     (context.isEmpty() ? "" : "\nweave\n" + context) +
@@ -332,8 +332,15 @@ public final class RewriteCache {
                 Path path = Path.of(URI.create(source)).toAbsolutePath().normalize();
                 if (!Files.isRegularFile(path)) return Optional.empty();
                 var checksum = new CRC32();
-                checksum.update(Files.readAllBytes(path));
-                return Optional.of("jar:" + Long.toHexString(checksum.getValue()) + ":" + Files.size(path));
+                byte[] buf = new byte[65_536];
+                long size = 0;
+                try (var in = Files.newInputStream(path)) {
+                    for (int n; (n = in.read(buf)) >= 0; ) {
+                        checksum.update(buf, 0, n);
+                        size += n;
+                    }
+                }
+                return Optional.of("jar:" + Long.toHexString(checksum.getValue()) + ":" + size);
             } catch (Exception unreadable) {
                 return Optional.empty();
             }
@@ -448,12 +455,23 @@ public final class RewriteCache {
             this.inputs = inputs;
         }
 
+        /**
+         * Drop the leading jar URL prefix before storing or looking up inside one jar's own
+         * cache file: the file is already keyed by this jar's content fingerprint and pack
+         * version, whereas nested jars extracted to a per-launch PID temp directory change path
+         * on every launch.
+         */
+        private static String entryKey(String key) {
+            int split = key.indexOf('\n');
+            return split >= 0 ? key.substring(split + 1) : key;
+        }
+
         public synchronized byte[] lookup(String originalHash, byte[] original) {
             if (!loaded) {
                 loaded = true;
                 read();
             }
-            byte[] bytes = entries.get(originalHash);
+            byte[] bytes = entries.get(entryKey(originalHash));
             return bytes == UNCHANGED ? original : bytes;
         }
 
@@ -524,7 +542,7 @@ public final class RewriteCache {
                     String value = inputs.hash(name);
                     if (!inputs.impliedValue(value)) dependencies.putIfAbsent(name, value);
                 }
-                entries.put(key, bytes == original ? UNCHANGED : bytes);
+                entries.put(entryKey(key), bytes == original ? UNCHANGED : bytes);
                 dirty = true;
                 Shutdown.register();
                 DIRTY.add(this);
