@@ -32,6 +32,7 @@ mod array_data;
 mod array_deque;
 mod class_bytes;
 mod interner;
+mod jar_classes;
 mod jar_bytes;
 use jar_bytes::JarBytes;
 pub use jar_bytes::{is_jar_source_refusal, jar_source_refusals};
@@ -230,6 +231,8 @@ mod kotlin_stdlib;
 mod lambda_boxing;
 #[cfg(test)]
 mod lazy_jar_tests;
+#[cfg(test)]
+mod lazy_parse_tests;
 mod level_random;
 #[cfg(test)]
 #[path = "level_random_tests.rs"]
@@ -19204,7 +19207,7 @@ fn jdk_exception_superclass(owner: &str) -> Option<&'static str> {
 /// jar's own superclasses first, then the sibling jars the host linked, then
 /// the bounded JDK table.
 fn exception_is_subtype(
-    classes: &BTreeMap<String, ClassFile>,
+    classes: &jar_classes::JarClasses,
     linked: &LinkedClassTable,
     thrown: &str,
     catch: &str,
@@ -22223,7 +22226,7 @@ impl ClassFile {
 
     /// Scale-2: the bytes this class can be parsed back from, when its values are exactly
     /// what parsing them gave ([`ClassParsedMeta::reparsable`]). A holder that keeps only
-    /// these and calls [`Self::revive`] on first use answers every read as before.
+    /// these and calls [`Self::reparse`] on first use answers every read as before.
     ///
     /// lazyjars: bytes kept on disk come back without the copy an earlier read cached
     /// ([`JarBytes::uncached`]), so a dormant class costs only its position in the jar.
@@ -22233,9 +22236,11 @@ impl ClassFile {
 
     /// Parse a [`Self::dormant`] class again: the same parser over the same bytes, which
     /// parsed when the jar loaded. The kept bytes are checked against their CRC-32 and length
-    /// when they inflate ([`JarBytes`]), so a failure here is a broken invariant.
-    pub(crate) fn revive(raw: &Arc<JarBytes>) -> Self {
-        LINKED_CLASS_REVIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    /// when they inflate ([`JarBytes`]): a jar changed on disk is refused there (a counted
+    /// panic) before anything is parsed, and a parse failure here is a broken invariant.
+    /// [`jar_classes::JarClass`] counts these, and a dormant [`LinkedClass`] read counts
+    /// itself as a revival.
+    pub(crate) fn reparse(raw: &Arc<JarBytes>) -> Self {
         Self::parse_backed(raw.bytes(), Arc::clone(raw))
             .expect("a class that parsed when its jar loaded parses again from the same bytes")
             .0
@@ -23093,10 +23098,13 @@ pub struct LinkedClassTable {
     metadata_only: bool,
     /// Every linked class in class-path order: the first jar that declares a
     /// name keeps it, which is the precedence a JVM class path applies.
-    classes: BTreeMap<String, LinkedClass>,
+    ///
+    /// Plan #2: the names are `Arc<str>` shared with [`Self::jars`], the Mixin config sets
+    /// and the jar they were linked from, instead of three `String` copies.
+    classes: BTreeMap<Arc<str>, LinkedClass>,
     /// The class names each jar declared, kept so a jar stays a named row
     /// even when every class it holds is shadowed by an earlier jar.
-    jars: BTreeMap<String, BTreeSet<String>>,
+    jars: BTreeMap<String, BTreeSet<Arc<str>>>,
     /// Service providers the linked jars' own `META-INF/services` files
     /// declare, keyed by service. A real class path exposes them to
     /// `ServiceLoader`; the bounded host still never scans the process class
@@ -23135,9 +23143,12 @@ pub struct LinkedClassTable {
     linked_package_prefixes: [std::sync::OnceLock<Arc<Vec<String>>>; 2],
 }
 
+pub use jar_classes::{jar_class_reparse_trace, jar_class_reparses};
+#[doc(hidden)]
+pub use jar_classes::{LazyParseCheck, lazy_parse_equivalence};
 pub use pool_text::release_unused as release_unused_pool_text;
 
-/// Scale-2: how many dormant linked classes were parsed again ([`ClassFile::revive`]).
+/// Scale-2: how many dormant linked classes were parsed again ([`ClassFile::reparse`]).
 static LINKED_CLASS_REVIVALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many linked classes [`LinkedClassTable::make_dormant`] put to sleep were parsed again
@@ -23146,34 +23157,40 @@ pub fn linked_class_revivals() -> u64 {
     LINKED_CLASS_REVIVALS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// One class of a [`LinkedClassTable`]: parsed, or (scale-2, [`LinkedClassTable::make_dormant`])
-/// only the bytes it was parsed from, parsed again the first time it is read.
+/// One class of a [`LinkedClassTable`]: parsed, or (scale-2, [`LinkedClassTable::make_dormant`];
+/// lazyparse, a class a lazy jar read never kept parsed) only its summary and the bytes it was
+/// parsed from, parsed again the first time it is read. The slot is shared with the jar it was
+/// linked from ([`jar_classes::JarClass`]), so a class parsed again for either is parsed once.
 #[derive(Debug, Clone)]
 struct LinkedClass {
-    parsed: std::sync::OnceLock<ClassFile>,
-    /// Set only while `parsed` may be empty.
-    raw: Option<Arc<JarBytes>>,
+    class: jar_classes::JarClass,
     /// Whether any linked jar with Mixin configs declared this class name.
     in_mixin_config_jar: bool,
+    /// Whether [`LinkedClassTable::make_dormant`] put this class to sleep.
+    dormant: bool,
 }
 
 impl LinkedClass {
-    fn parsed(class: ClassFile) -> Self {
+    fn new(class: jar_classes::JarClass) -> Self {
         Self {
-            parsed: std::sync::OnceLock::from(class),
-            raw: None,
+            class,
             in_mixin_config_jar: false,
+            dormant: false,
         }
     }
 
+    #[track_caller]
     fn get(&self) -> &ClassFile {
-        self.parsed.get_or_init(|| {
-            ClassFile::revive(
-                self.raw
-                    .as_ref()
-                    .expect("a linked class is parsed or keeps its bytes"),
-            )
-        })
+        // A class `make_dormant` put to sleep, read again: a scale-2 revival, counted as
+        // before. (Before that, a class a lazy jar read never kept parsed counts only as a
+        // jar re-parse.) Counted by the read that parsed it, after the parse succeeded: a
+        // refused re-parse is not a revival, and racing readers count one.
+        self.class
+            .get_counting(std::panic::Location::caller(), || {
+                if self.dormant {
+                    LINKED_CLASS_REVIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
     }
 }
 
@@ -23191,7 +23208,7 @@ fn next_linked_table_id() -> u64 {
 pub(crate) struct LinkedMixinConfigSet {
     pub(crate) configs: Vec<MixinConfig>,
     pub(crate) config_sides: BTreeMap<String, MixinSide>,
-    pub(crate) classes: BTreeSet<String>,
+    pub(crate) classes: BTreeSet<Arc<str>>,
     pub(crate) server_plugins: mixin_plugins::ConfigPlugins,
     pub(crate) client_plugins: mixin_plugins::ConfigPlugins,
 }
@@ -23226,7 +23243,13 @@ impl LinkedClassTable {
             self.link_services(jar);
             return Ok(0);
         }
-        let added = self.link_classes(id.clone(), jar.classes.values().cloned())?;
+        // lazyparse: the jar's slots, shared, so linking parses nothing.
+        let added = self.link_slots(
+            id.clone(),
+            jar.classes
+                .slots()
+                .map(|(name, class)| (Arc::clone(name), class.clone())),
+        )?;
         self.link_resources(&id, jar);
         self.link_services(jar);
         let configs = jar.mixin_configs();
@@ -23244,10 +23267,10 @@ impl LinkedClassTable {
                 )
             };
             for name in jar.classes.keys() {
-                if let Some(entry) = self.classes.get_mut(name) {
+                if let Some(entry) = self.classes.get_mut(&**name) {
                     entry.in_mixin_config_jar = true;
                 } else {
-                    self.platform_mixin_config_classes.insert(name.clone());
+                    self.platform_mixin_config_classes.insert(name.to_string());
                 }
             }
             self.mixin_configs.push(LinkedMixinConfigSet {
@@ -23332,6 +23355,24 @@ impl LinkedClassTable {
         id: impl Into<String>,
         classes: impl IntoIterator<Item = ClassFile>,
     ) -> Result<usize, NativeError> {
+        self.link_slots(
+            id,
+            classes.into_iter().map(|class| {
+                (
+                    Arc::from(class.name.as_str()),
+                    jar_classes::JarClass::parsed(class),
+                )
+            }),
+        )
+    }
+
+    /// [`Self::link_classes`] for classes as a jar holds them: parsed, or (lazyparse) their
+    /// summary and bytes, shared with the jar.
+    pub(crate) fn link_slots(
+        &mut self,
+        id: impl Into<String>,
+        classes: impl IntoIterator<Item = (Arc<str>, jar_classes::JarClass)>,
+    ) -> Result<usize, NativeError> {
         let id = id.into();
         if self.jars.contains_key(&id) {
             return Err(NativeError::Metadata(format!(
@@ -23340,8 +23381,7 @@ impl LinkedClassTable {
         }
         let table = classes
             .into_iter()
-            .filter(|class| !is_platform_class(&class.name))
-            .map(|class| (class.name.clone(), class))
+            .filter(|(name, _)| !is_platform_class(name))
             .collect::<BTreeMap<_, _>>();
         let added = table
             .keys()
@@ -23359,15 +23399,21 @@ impl LinkedClassTable {
                 Self::MAX_CLASSES
             )));
         }
-        self.jars
-            .insert(id, table.keys().cloned().collect::<BTreeSet<_>>());
+        // An earlier jar's class keeps the name; later jars only add what the class path has
+        // not resolved yet. Every row shares the one name the table holds (plan #2).
+        let mut names = BTreeSet::new();
         for (name, class) in table {
-            // An earlier jar's class keeps the name; later jars only add what
-            // the class path has not resolved yet.
-            self.classes
-                .entry(name)
-                .or_insert_with(|| LinkedClass::parsed(class));
+            let shared = match self.classes.get_key_value(&*name) {
+                Some((held, _)) => Arc::clone(held),
+                None => {
+                    self.classes
+                        .insert(Arc::clone(&name), LinkedClass::new(class));
+                    name
+                }
+            };
+            names.insert(shared);
         }
+        self.jars.insert(id, names);
         self.bump_cache_id();
         Ok(added)
     }
@@ -23386,8 +23432,16 @@ impl LinkedClassTable {
 
     /// Resolve one class by its internal name, or `None` when no linked jar
     /// declares it.
+    #[track_caller]
     pub fn get(&self, name: &str) -> Option<&ClassFile> {
-        self.classes.get(name).map(LinkedClass::get)
+        let class = self.classes.get(name)?;
+        Some(class.get())
+    }
+
+    /// The class `name` as the table holds it, without parsing it (lazyparse; see
+    /// `Runtime::class_slot`). A read of its header or annotations is not a revival.
+    pub(crate) fn slot(&self, name: &str) -> Option<&jar_classes::JarClass> {
+        self.classes.get(name).map(|class| &class.class)
     }
 
     /// Scale-2 (docs/hotspot/scale.md): drop the parsed form of every linked class that can
@@ -23400,18 +23454,22 @@ impl LinkedClassTable {
     /// JVM runs mod code) and keeps the table for the few classes the interpreter may still
     /// read. Answers how many classes went dormant.
     pub fn make_dormant(&mut self) -> usize {
-        // The Mixin index reads every linked class's annotations: take them now, while parsed.
+        // The Mixin index reads every linked `@Mixin` class's annotations: take them now,
+        // while parsed.
         let _ = self.mixin_class_details();
         let mut slept = 0;
         for entry in self.classes.values_mut() {
-            let Some(raw) = entry.parsed.get().and_then(ClassFile::dormant) else {
-                continue;
-            };
-            *entry = LinkedClass {
-                parsed: std::sync::OnceLock::new(),
-                raw: Some(raw),
-                in_mixin_config_jar: entry.in_mixin_config_jar,
-            };
+            if entry.class.peek().is_some() {
+                let Some(dormant) = entry.class.dormant() else {
+                    // Not parsable back from bytes: it stays parsed.
+                    continue;
+                };
+                entry.class = dormant;
+            }
+            // A class with no parse now (lazyparse: never parsed since its jar was read)
+            // has nothing to drop, but is asleep all the same: counted here, and a later
+            // read counts as a revival, exactly as for a class whose parse was dropped.
+            entry.dormant = true;
             slept += 1;
         }
         slept
@@ -23485,19 +23543,16 @@ impl LinkedClassTable {
     pub(crate) fn mixin_class_details(&self) -> &LinkedMixinDetails {
         self.mixin_annotated.get_or_init(|| {
             Arc::new(
+                // lazyparse: a class is parsed only once its summary says it is a mixin.
                 self.classes
                     .iter()
-                    .map(|(name, entry)| (name, entry.get()))
-                    .filter(|(_, class)| {
-                        class
-                            .annotations
-                            .iter()
-                            .any(|a| a.descriptor == MIXIN_ANNOTATION_DESCRIPTOR)
+                    .filter(|(_, entry)| {
+                        entry.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR)
                     })
-                    .map(|(name, class)| {
+                    .map(|(name, entry)| {
                         (
-                            name.clone(),
-                            interface_mixins::inspect_mixin_class_own(class).map(Arc::new),
+                            name.to_string(),
+                            interface_mixins::inspect_mixin_class_own(entry.get()).map(Arc::new),
                         )
                     })
                     .collect(),
@@ -23546,7 +23601,9 @@ impl LinkedClassTable {
 
 #[derive(Debug, Clone, Default)]
 pub struct NativeJar {
-    classes: BTreeMap<String, ClassFile>,
+    /// The jar's classes: parsed, or (lazyparse, a jar read with [`Self::from_path_lazy`] or
+    /// [`Self::from_bytes_on_disk`]) a summary and the bytes, parsed again on first use.
+    classes: jar_classes::JarClasses,
     /// Resource paths present in the jar, represented by deterministic
     /// markers for the bounded native host.  The native interpreter does not
     /// expose host file handles or arbitrary bytes, but loader code can still
@@ -24108,7 +24165,7 @@ impl NativeJar {
             .map(|class| class.name.clone())
             .collect();
         Self {
-            classes: classes.into_iter().map(|c| (c.name.clone(), c)).collect(),
+            classes: classes.into_iter().collect(),
             neoforge_entrypoints,
             ..Self::default()
         }
@@ -24142,7 +24199,7 @@ impl NativeJar {
             "Lorg/spongepowered/asm/mixin/injection/ModifyVariable;",
         ];
         let mut rows = Vec::new();
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class.annotations.iter().find(|a| a.descriptor == MIXIN) else {
                 continue;
             };
@@ -24266,7 +24323,7 @@ impl NativeJar {
     /// run for it.
     pub fn mixin_accessor_plans(&self) -> Vec<MixinAccessorPlan> {
         let mut plans = Vec::new();
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::MIXIN_ANNOTATION_DESCRIPTOR) {
             if !class
                 .annotations
                 .iter()
@@ -24300,7 +24357,7 @@ impl NativeJar {
         const INJECT: &str = "Lorg/spongepowered/asm/mixin/injection/Inject;";
         let mut plans = Vec::new();
         let mut unresolved = Vec::new();
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class
                 .annotations
                 .iter()
@@ -24454,7 +24511,7 @@ impl NativeJar {
         const REDIRECT: &str = "Lorg/spongepowered/asm/mixin/injection/Redirect;";
         let mut plans = Vec::new();
         let mut unresolved = Vec::new();
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class
                 .annotations
                 .iter()
@@ -24603,7 +24660,7 @@ impl NativeJar {
         const MIXIN: &str = "Lorg/spongepowered/asm/mixin/Mixin;";
         const OVERWRITE: &str = "Lorg/spongepowered/asm/mixin/Overwrite;";
         let mut candidates = Vec::new();
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class
                 .annotations
                 .iter()
@@ -24719,7 +24776,7 @@ impl NativeJar {
         const MODIFY_ARG: &str = "Lorg/spongepowered/asm/mixin/injection/ModifyArg;";
         let mut plans = Vec::new();
         let mut unresolved = Vec::new();
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class
                 .annotations
                 .iter()
@@ -24845,7 +24902,7 @@ impl NativeJar {
         const MODIFY_VARIABLE: &str = "Lorg/spongepowered/asm/mixin/injection/ModifyVariable;";
         let mut plans = Vec::new();
         let mut unresolved = Vec::new();
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class
                 .annotations
                 .iter()
@@ -25441,6 +25498,10 @@ impl NativeJar {
         // The first entry kept on disk is checked against the zip's own raw read of it before
         // any is: a jar whose offsets do not read back its entries (a layout the reader
         // accounts for differently) keeps its bytes in memory instead.
+        // lazyparse: a jar read with its bytes on disk keeps each class's summary and bytes,
+        // not its parse ([`jar_classes`]). Decided once per jar, before any entry may fall
+        // back to memory: a class whose bytes stay in memory is parsed back from those.
+        let lazy_parse = lazy.is_some();
         let mut lazy = lazy.cloned();
         let mut lazy_checked = false;
         let mut classes = Vec::new();
@@ -25599,7 +25660,20 @@ impl NativeJar {
                 {
                     neoforge_entrypoints.push(class.name.clone());
                 }
-                classes.push(class);
+                let name: Arc<str> = Arc::from(class.name.as_str());
+                // A `@Mixin` class stays parsed: resolve's Mixin scans read every one of
+                // them whole, and would only parse it again.
+                let kept = if lazy_parse
+                    && !class
+                        .annotations
+                        .iter()
+                        .any(|annotation| annotation.descriptor == MIXIN_ANNOTATION_DESCRIPTOR)
+                {
+                    jar_classes::JarClass::dropped(class)
+                } else {
+                    jar_classes::JarClass::parsed(class)
+                };
+                classes.push((name, kept));
             }
         }
         // Fabric's `"environment": "client"` keeps a mod off the dedicated
@@ -25627,7 +25701,12 @@ impl NativeJar {
         // beside the metadata's own (`declarations_content`).
         let native_declarations =
             declarations_content::with_data_recipes(&mut zip, native_declarations);
-        let mut jar = Self::from_classes(classes);
+        // `from_classes`' NeoForge scan is not run: the read found its own entrypoints above,
+        // and set them below, as before.
+        let mut jar = Self::default();
+        for (name, class) in classes {
+            jar.classes.insert(name, class);
+        }
         let (data_namespaces, data_namespaces_unknown) = data_ns_scanner.finish();
         jar.resources = resources;
         jar.resource_bytes = resource_bytes;
@@ -25669,6 +25748,15 @@ impl NativeJar {
         Ok(jar)
     }
 
+    /// lazyparse (docs/hotspot/scale.md): drop the parse of every class this jar holds that
+    /// can be parsed back from its bytes, keeping its summary and those bytes. A later read
+    /// parses it again, with the same parser over the same bytes, so no answer changes.
+    /// Answers how many were dropped. For an embedder that keeps a jar after the
+    /// interpreter's work over it is done (Decaf-on-HotSpot's root jar).
+    pub fn make_classes_dormant(&mut self) -> usize {
+        self.classes.make_dormant()
+    }
+
     /// This jar with the class bytes a weave produced installed.
     ///
     /// Consumes the jar [`Self::from_path`] read, so its metadata, entrypoints,
@@ -25703,12 +25791,14 @@ impl NativeJar {
                 NativeError::Metadata(format!("woven class {name} is not in this jar"))
             })?;
             if existing.raw.bytes() != bytes.as_slice() {
-                self.classes.insert(name.clone(), parse_named(name, bytes)?);
+                let class = jar_classes::JarClass::parsed(parse_named(name, bytes)?);
+                self.classes.insert(name.as_str(), class);
             }
         }
         for (name, bytes) in &woven.added {
             if !self.classes.contains_key(name) {
-                self.classes.insert(name.clone(), parse_named(name, bytes)?);
+                let class = jar_classes::JarClass::parsed(parse_named(name, bytes)?);
+                self.classes.insert(name.as_str(), class);
             }
         }
         self.server_config_plugins = Arc::new(std::sync::OnceLock::new());
@@ -26546,7 +26636,7 @@ impl NativeJar {
         for (plan, _) in &unresolved {
             row(&plan.target, &plan.callback, "@ModifyVariable", false);
         }
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::MIXIN_ANNOTATION_DESCRIPTOR) {
             if !class
                 .annotations
                 .iter()
@@ -26600,7 +26690,7 @@ impl NativeJar {
         interface_summary: &interface_mixins::InterfaceWeaveSummary,
         skipped: &mut Vec<SkippedMixinPlan>,
     ) {
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::MIXIN_ANNOTATION_DESCRIPTOR) {
             if !class
                 .annotations
                 .iter()
@@ -29904,7 +29994,7 @@ pub(crate) struct StreamEntry {
 }
 
 struct Runtime<'a, H: Host> {
-    classes: &'a BTreeMap<String, ClassFile>,
+    classes: &'a jar_classes::JarClasses,
     /// Each class a jar `@Mixin` targets, with the mixin classes naming it,
     /// built once on first use from `classes` (which this runtime only
     /// borrows, so it cannot change underneath the index). Type checks on jar
@@ -30198,6 +30288,19 @@ impl<H: Host> Runtime<'_, H> {
                 None
             } else {
                 self.linked.get(name)
+            }
+        })
+    }
+
+    /// [`Self::class`]'s class, unparsed (lazyparse): the same lookup, so a reader that
+    /// needs only a class's [`jar_classes::Header`] or annotations finds exactly the class
+    /// [`Self::class`] would, without parsing it.
+    pub(crate) fn class_slot(&self, name: &str) -> Option<&jar_classes::JarClass> {
+        self.classes.slot(name).or_else(|| {
+            if self.host.models_class(name) {
+                None
+            } else {
+                self.linked.slot(name)
             }
         })
     }
@@ -45483,7 +45586,7 @@ fn skipped_modify_variable_plan(
 /// requires. Anything else (captured locals, MixinExtras' `@Local`/`@Share`
 /// sugar) is a mismatch: the host has no local to hand.
 fn game_hook_callback(
-    classes: &BTreeMap<String, ClassFile>,
+    classes: &jar_classes::JarClasses,
     callback: &MethodRef,
     site: &GameHookSite,
 ) -> Result<(), MixinSkipReason> {
@@ -45952,11 +46055,24 @@ fn read_pool(r: &mut Reader<'_>) -> Result<Vec<Cp>, NativeError> {
         let c = match tag {
             1 => {
                 let length = r.u2()? as usize;
-                let decoded = modified_utf8::decode(r.bytes(length)?);
-                if !decoded.exact {
-                    inexact_utf8.push(pool.len() as u16);
+                let bytes = r.bytes(length)?;
+                if let Some(ascii) = bytes
+                    .is_ascii()
+                    .then(|| std::str::from_utf8(bytes).ok())
+                    .flatten()
+                {
+                    // Plan #10: an all-ASCII entry (nearly every name and descriptor) is its
+                    // own modified UTF-8 decoding, exactly (`modified_utf8::decode` maps each
+                    // byte 0x00..=0x7F to that code unit), so it is looked up as it stands
+                    // and copied only when new.
+                    Cp::Utf8(pool_text::intern_str(ascii))
+                } else {
+                    let decoded = modified_utf8::decode(bytes);
+                    if !decoded.exact {
+                        inexact_utf8.push(pool.len() as u16);
+                    }
+                    Cp::Utf8(pool_text::intern(decoded.text))
                 }
-                Cp::Utf8(pool_text::intern(decoded.text))
             }
             3 => Cp::Integer(r.u4()? as i32),
             7 => Cp::Class(r.u2()?),
@@ -49006,7 +49122,7 @@ mod tests {
     fn string_format_supports_loader_diagnostic_subset() {
         let mut host = NullHost;
         let mut runtime = Runtime {
-            classes: &BTreeMap::new(),
+            classes: &jar_classes::JarClasses::default(),
             mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
             linked: Arc::default(),
             host: &mut host,
@@ -49088,7 +49204,7 @@ mod tests {
     fn string_format_answers_like_the_jdk_or_leaves_the_call_to_the_host() {
         let mut host = StdHost::new();
         let mut runtime = Runtime {
-            classes: &BTreeMap::new(),
+            classes: &jar_classes::JarClasses::default(),
             mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
             linked: Arc::default(),
             host: &mut host,
@@ -50996,7 +51112,8 @@ mandatory = true
             classes: BTreeMap::from([(
                 "demo/Main".to_owned(),
                 entrypoint_probe_class("demo/Main", "java/lang/Object", "onInitialize", 1),
-            )]),
+            )])
+            .into(),
             fabric_entrypoints: BTreeMap::from([(
                 "main".to_owned(),
                 vec![Entrypoint {
@@ -51143,7 +51260,8 @@ mandatory = true
                         meta: ClassParsedMeta::default(),
                     }),
                 ),
-            ]),
+            ])
+            .into(),
             fabric_entrypoints: BTreeMap::from([(
                 "server".to_owned(),
                 vec![Entrypoint {
@@ -56476,7 +56594,7 @@ mandatory = true
         let classes = BTreeMap::new();
         let mut host = NullHost;
         let mut runtime = Runtime {
-            classes: &classes,
+            classes: &jar_classes::JarClasses::from(classes.clone()),
             mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
             linked: Arc::default(),
             host: &mut host,
@@ -56715,7 +56833,7 @@ mandatory = true
         let classes = BTreeMap::new();
         let mut host = NullHost;
         let mut runtime = Runtime {
-            classes: &classes,
+            classes: &jar_classes::JarClasses::from(classes.clone()),
             mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
             linked: Arc::default(),
             host: &mut host,
@@ -56922,7 +57040,7 @@ mandatory = true
             )
             .unwrap();
         let mut runtime = Runtime {
-            classes: &classes,
+            classes: &jar_classes::JarClasses::from(classes.clone()),
             mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
             linked: Arc::default(),
             host: &mut host,
@@ -57300,7 +57418,7 @@ mandatory = true
         let classes = BTreeMap::from([(target.name.clone(), target)]);
         let mut host = NullHost;
         let mut runtime = Runtime {
-            classes: &classes,
+            classes: &jar_classes::JarClasses::from(classes.clone()),
             mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
             linked: Arc::default(),
             host: &mut host,
@@ -57635,7 +57753,7 @@ mandatory = true
         let classes = BTreeMap::from([(target.name.clone(), target)]);
         let mut host = NullHost;
         let mut runtime = Runtime {
-            classes: &classes,
+            classes: &jar_classes::JarClasses::from(classes.clone()),
             mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
             linked: Arc::default(),
             host: &mut host,
@@ -59971,31 +60089,31 @@ mandatory = true
         let classes = BTreeMap::new();
         let linked = LinkedClassTable::default();
         assert!(exception_is_subtype(
-            &classes,
+            &jar_classes::JarClasses::from(classes.clone()),
             &linked,
             "java/lang/NullPointerException",
             "java/lang/Exception"
         ));
         assert!(exception_is_subtype(
-            &classes,
+            &jar_classes::JarClasses::from(classes.clone()),
             &linked,
             "java/lang/NullPointerException",
             "java/lang/RuntimeException"
         ));
         assert!(exception_is_subtype(
-            &classes,
+            &jar_classes::JarClasses::from(classes.clone()),
             &linked,
             "java/lang/NullPointerException",
             "java/lang/Throwable"
         ));
         assert!(!exception_is_subtype(
-            &classes,
+            &jar_classes::JarClasses::from(classes.clone()),
             &linked,
             "java/lang/NullPointerException",
             "java/io/IOException"
         ));
         assert!(!exception_is_subtype(
-            &classes,
+            &jar_classes::JarClasses::from(classes.clone()),
             &linked,
             "java/lang/IllegalStateException",
             "java/lang/IllegalArgumentException"
@@ -63105,7 +63223,7 @@ mandatory = true
         let mut host = NullHost;
         let classes = BTreeMap::new();
         let mut runtime = Runtime {
-            classes: &classes,
+            classes: &jar_classes::JarClasses::from(classes.clone()),
             mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
             linked: Arc::default(),
             host: &mut host,
@@ -63182,7 +63300,7 @@ mandatory = true
         let mut host = NullHost;
         let classes = BTreeMap::new();
         let mut runtime = Runtime {
-            classes: &classes,
+            classes: &jar_classes::JarClasses::from(classes.clone()),
             mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
             linked: Arc::default(),
             host: &mut host,
@@ -63486,23 +63604,23 @@ mandatory = true
         );
         let linked = LinkedClassTable::default();
         assert!(!exception_is_subtype(
-            &classes,
+            &jar_classes::JarClasses::from(classes.clone()),
             &linked,
             "demo/Leaf",
             "java/lang/RuntimeException"
         ));
         assert!(exception_is_subtype(
-            &classes,
+            &jar_classes::JarClasses::from(classes.clone()),
             &linked,
             "demo/Leaf",
             "java/lang/Object"
         ));
-        assert!(!exception_is_subtype(&classes, &linked, "demo/Leaf", ""));
+        assert!(!exception_is_subtype(&jar_classes::JarClasses::from(classes.clone()), &linked, "demo/Leaf", ""));
 
         let mut host = StdHost::default();
         let mut callbacks = CallbackInfos::new();
         let mut runtime = Runtime {
-            classes: &classes,
+            classes: &jar_classes::JarClasses::from(classes.clone()),
             mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
             linked: Arc::default(),
             host: &mut host,

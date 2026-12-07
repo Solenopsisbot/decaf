@@ -313,6 +313,42 @@ pub fn prepare_staged(
     kind: &str,
     game_classes: &[&str],
 ) -> Result<(NativeJar, StdHost, Plan), Refusal> {
+    refuse_changed_jar(|| resolve(paths, kind, game_classes))
+}
+
+/// Run `resolve`, refusing the launch when a jar changed on disk under it.
+///
+/// lazyparse: resolve parses a class again from its jar on disk the first time something
+/// needs all of it. A jar that changed on disk since it was read refuses that read (a
+/// panic, counted by `jar_source_refusals`), and nothing resolve did after it can be
+/// trusted: the unwind went through the interpreter's bookkeeping. The whole launch is
+/// refused, at `load` (an unreadable jar), and no host or plan comes back. Any other
+/// panic is not ours to name and goes on unwinding.
+pub(crate) fn refuse_changed_jar<T>(
+    resolve: impl FnOnce() -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(resolve)) {
+        Ok(result) => result,
+        Err(payload) if horizon_native_java::is_jar_source_refusal(&*payload) => {
+            let detail = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            Err(Refusal::at(
+                "load",
+                format!("decaf: jar file changed on disk during resolve: {detail}"),
+            ))
+        }
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn resolve(
+    paths: &[String],
+    kind: &str,
+    game_classes: &[&str],
+) -> Result<(NativeJar, StdHost, Plan), Refusal> {
     let mut steps = crate::scale::Steps::default();
     let (client, stages) = stages(kind);
     let side = if client { "CLIENT" } else { "SERVER" };
@@ -545,9 +581,13 @@ pub fn prepare_staged(
     // parsed again from the same bytes, so no answer changes. With the providers dropped
     // below, this frees most of what resolve parsed.
     let dormant = host.make_linked_classes_dormant();
+    // lazyparse: the root jar outlives resolve (the bridge keeps it). A class of it that
+    // resolve parsed again goes back to its summary and bytes, like the linked classes.
+    let mut root = root_jars.into_iter().next().unwrap();
+    root.make_classes_dormant();
     steps.mark("dormant");
     Ok((
-        root_jars.into_iter().next().unwrap(),
+        root,
         host,
         Plan {
             paths: urls,
@@ -703,6 +743,75 @@ mod tests {
             zip.write_all(data).unwrap();
         }
         zip.finish().unwrap().into_inner()
+    }
+
+    /// A class file with no members, padded by one large pool string so its jar entry is
+    /// big and compressible: a lazy read keeps it on disk and drops its parse.
+    fn padded_class(name: &str, padding: &str) -> Vec<u8> {
+        fn utf8(pool: &mut Vec<u8>, text: &str) {
+            pool.push(1);
+            pool.extend_from_slice(&(text.len() as u16).to_be_bytes());
+            pool.extend_from_slice(text.as_bytes());
+        }
+        let mut pool = Vec::new();
+        utf8(&mut pool, name); // #1
+        pool.extend_from_slice(&[7, 0, 1]); // #2 class #1
+        utf8(&mut pool, "java/lang/Object"); // #3
+        pool.extend_from_slice(&[7, 0, 3]); // #4 class #3
+        utf8(&mut pool, padding); // #5
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0, 6];
+        out.extend_from_slice(&pool);
+        // public super, this #2, super #4, no interfaces, fields, methods or attributes.
+        out.extend_from_slice(&[0, 0x21, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out
+    }
+
+    /// lazyparse: a resolve-time re-parse of a jar that changed on disk since it was read
+    /// is refused (counted by `jar_source_refusals`) and the launch is refused at `load`;
+    /// it never answers from the changed bytes. A panic that is not a refusal unwinds on.
+    #[test]
+    fn a_jar_changed_on_disk_during_resolve_refuses_the_launch() {
+        let dir = Archives::new().unwrap();
+        let path = dir.0.join("pack.jar");
+        let write = |padding: &str| {
+            let class = padded_class("x/Big", &padding.repeat(400));
+            fs::write(
+                &path,
+                archive(
+                    json!({"id":"pack","version":"1"}),
+                    &[("x/Big.class", &class)],
+                ),
+            )
+            .unwrap();
+        };
+        write("lazyparse resolve ");
+        let jar = NativeJar::from_path_lazy(&path).unwrap();
+        let mut table = horizon_native_java::LinkedClassTable::default();
+        table.link_jar("pack", &jar).unwrap();
+        write("changed on disk!! ");
+
+        let refusals = horizon_native_java::jar_source_refusals();
+        let refused = refuse_changed_jar(|| {
+            // A full read of the dropped class parses it again from the changed jar.
+            Ok(table.get("x/Big").is_some())
+        })
+        .unwrap_err();
+        assert_eq!(refused.stage, "load");
+        assert!(
+            refused
+                .reason
+                .starts_with("decaf: jar file changed on disk during resolve: "),
+            "{}",
+            refused.reason
+        );
+        assert!(horizon_native_java::jar_source_refusals() > refusals);
+
+        let other =
+            std::panic::catch_unwind(|| refuse_changed_jar::<()>(|| panic!("not a jar refusal")));
+        assert!(
+            other.is_err(),
+            "a panic that is not a refusal goes on unwinding"
+        );
     }
 
     #[test]

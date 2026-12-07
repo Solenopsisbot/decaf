@@ -134,6 +134,9 @@ pub struct State {
     /// [`POISONED_BY_PANIC`], [`POISONED_LATER`]): in [`Self::unknown_calls`] and so in every
     /// verdict, the parity report's `counted_calls` and the embedder's host.
     poison_counts: BTreeMap<String, usize>,
+    /// Why a report's own read of the resolved jar was refused ([`State::read_jar`]): the
+    /// facts it was reading are not reported, and the launch's verdict is `refused`.
+    report_refused: Option<String>,
     /// The Java `String` each stored-field route last answered, by receiver handle (0 for a
     /// static field) and route: `(route, text, string)`. A read that answers the same text
     /// hands back the same object, as the field read does on the JVM. A receiver's entries
@@ -603,6 +606,7 @@ impl State {
             constructor_counts: BTreeMap::new(),
             poisoned: None,
             poison_counts: BTreeMap::new(),
+            report_refused: None,
             stored_strings: HashMap::new(),
         })
     }
@@ -733,6 +737,48 @@ impl State {
         let text = format!("{key}: {why}");
         self.poisoned.get_or_insert_with(|| text.clone());
         Fail::Poisoned(text)
+    }
+
+    /// lazyparse: run a report's `read` of the resolved jar (its listeners, its event facts)
+    /// after the entrypoints ran.
+    ///
+    /// The root jar's classes are dropped after resolve and parsed again from the jar on
+    /// disk when a read needs all of one. A jar that changed on disk refuses that re-parse
+    /// with a panic (`horizon_native_java::jar_bytes`). Here it is caught, and:
+    ///
+    /// - the session is poisoned, if it was not already;
+    /// - it is counted under [`POISONED_BY_JAR`], unless that key already counted a refusal
+    ///   (one changed jar, one count);
+    /// - `Err` gives the refusal's text, so the report shows those facts as refused instead
+    ///   of leaving them out or guessing them;
+    /// - [`Self::report_refused`] is set, and the report's verdict is `refused`.
+    ///
+    /// Any other panic goes on unwinding.
+    pub fn read_jar<R>(&mut self, read: impl FnOnce(&mut Self) -> R) -> Result<R, String> {
+        let payload = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(self))) {
+            Ok(answer) => return Ok(answer),
+            Err(payload) if horizon_native_java::is_jar_source_refusal(&*payload) => payload,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        let why = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_else(|| "a panic without a message".to_owned());
+        // Even dropping a panic payload may unwind.
+        decaf_hotspot::native::catch(|| drop(payload));
+        self.poison_counts
+            .entry(POISONED_BY_JAR.to_owned())
+            .or_insert(1);
+        let text = format!("{POISONED_BY_JAR}: {why}");
+        self.poisoned.get_or_insert_with(|| text.clone());
+        self.report_refused.get_or_insert_with(|| text.clone());
+        Err(text)
+    }
+
+    /// Why a report's read of the resolved jar was refused ([`Self::read_jar`]), if one was.
+    pub fn report_refused(&self) -> Option<&str> {
+        self.report_refused.as_deref()
     }
 
     /// Refuse, and count, a call into a poisoned session.

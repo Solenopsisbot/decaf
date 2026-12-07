@@ -633,7 +633,10 @@ impl MixinModel {
         let config_sides = jar.mixin_config_sides();
         let plugins = jar.cached_config_plugins(side);
         let mut model = Self::default();
-        for (name, class) in classes {
+        // lazyparse: only `@Mixin` classes go past the first check below, so only they are
+        // parsed.
+        for (name, class) in classes.annotated_iter(MIXIN_ANNOTATION_DESCRIPTOR) {
+            let name = &name.to_string();
             let Some(mixin) = class
                 .annotations
                 .iter()

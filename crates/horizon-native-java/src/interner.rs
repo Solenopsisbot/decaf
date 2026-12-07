@@ -68,6 +68,10 @@ impl<T: Eq + Hash> Interner<T> {
     /// Drop now every entry only the table still holds, as the next growth sweep would, and
     /// give back the table's spare capacity. Interning answers the same afterwards: a value
     /// nobody holds is interned afresh the next time it comes.
+    ///
+    /// Only tests call it now: the constant-pool text table it served moved to its own
+    /// sharded table (`pool_text`, plan #10), which sweeps every shard the same way.
+    #[cfg(test)]
     pub(crate) fn sweep(&self) {
         let mut guard = self
             .table

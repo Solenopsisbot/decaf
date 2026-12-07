@@ -236,8 +236,8 @@ impl NativeJar {
             let mut names: BTreeSet<&str> = self
                 .classes
                 .keys()
-                .chain(failed.keys())
-                .map(String::as_str)
+                .map(|name| &**name)
+                .chain(failed.keys().map(String::as_str))
                 .collect();
             if game {
                 // Shims include game classes outside the measured hierarchy. Decaf
@@ -496,9 +496,11 @@ impl<H: Host> Runtime<'_, H> {
         {
             return known;
         }
-        let outcome = match self.class(name) {
-            Some(file) => std::iter::once(file.super_name.as_str())
-                .chain(file.interfaces().iter().map(String::as_str))
+        // lazyparse: only the class's supertypes are read, from its header, so walking every
+        // class of the pack parses none of them.
+        let outcome = match self.class_slot(name).map(|slot| slot.header()) {
+            Some(header) => std::iter::once(header.super_name)
+                .chain(header.interfaces.iter().copied())
                 .filter(|parent| !parent.is_empty())
                 .map(|parent| {
                     if self.in_refused_mixin_package(parent) {
@@ -579,11 +581,10 @@ impl<H: Host> Runtime<'_, H> {
     fn mixin_root(&self, class: &str) -> Option<String> {
         let mut candidate = class;
         loop {
-            let is_mixin = self.class(candidate).is_some_and(|file| {
-                file.annotations
-                    .iter()
-                    .any(|annotation| annotation.descriptor == MIXIN_ANNOTATION_DESCRIPTOR)
-            });
+            // lazyparse: from the class's summary, parsing nothing.
+            let is_mixin = self
+                .class_slot(candidate)
+                .is_some_and(|slot| slot.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR));
             if is_mixin {
                 return Some(candidate.to_owned());
             }
@@ -593,10 +594,13 @@ impl<H: Host> Runtime<'_, H> {
 
     /// Whether jar class `class`'s superclass chain includes `ancestor`.
     fn extends_jar_class(&self, class: &str, ancestor: &str) -> bool {
-        let mut current = self
-            .class(class)
-            .map(|file| file.super_name.clone())
-            .filter(|name| !name.is_empty());
+        // lazyparse: superclasses only, from each class's header.
+        let super_of = |name: &str| {
+            self.class_slot(name)
+                .map(|slot| slot.header().super_name.to_owned())
+                .filter(|name| !name.is_empty())
+        };
+        let mut current = super_of(class);
         for _ in 0..MAX_SUPERCLASS_WALK {
             let Some(name) = current else {
                 return false;
@@ -604,10 +608,7 @@ impl<H: Host> Runtime<'_, H> {
             if name == ancestor {
                 return true;
             }
-            current = self
-                .class(&name)
-                .map(|file| file.super_name.clone())
-                .filter(|name| !name.is_empty());
+            current = super_of(&name);
         }
         false
     }
@@ -616,18 +617,20 @@ impl<H: Host> Runtime<'_, H> {
     /// non-synthetic method is an `@Accessor` or `@Invoker` (`MixinInfo.getVariant`'s
     /// `ACCESSOR`), which `MixinCoprocessorPassthrough` lets load.
     fn is_passthrough_accessor(&self, class: &str) -> bool {
-        let Some(file) = self.class(class) else {
+        let Some(slot) = self.class_slot(class) else {
             return false;
         };
-        let interface =
-            crate::runtime::checkcast::class_access(file).is_some_and(|access| access & 0x0200 != 0);
-        let is_mixin = file
-            .annotations
-            .iter()
-            .any(|annotation| annotation.descriptor == MIXIN_ANNOTATION_DESCRIPTOR);
+        // lazyparse: the access flags and annotations come from the class's header and
+        // summary; only an interface `@Mixin` is parsed for its methods.
+        let interface = slot
+            .header()
+            .access_flags
+            .is_some_and(|access| access & 0x0200 != 0);
+        let is_mixin = slot.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR);
         if !interface || !is_mixin {
             return false;
         }
+        let file = slot.get();
         let (_, methods) = crate::runtime::game_hooks::member_annotations(file).unwrap_or_default();
         let all_accessors = file
             .methods
@@ -658,10 +661,13 @@ impl<H: Host> Runtime<'_, H> {
     /// An `InjectionPoint` subclass (superclass chain) or an `ITargetSelectorDynamic`
     /// implementation (any supertype), which Mixin lets a mixin package hold.
     fn is_mixin_library_subtype(&self, class: &str) -> bool {
-        let mut superclass = self
-            .class(class)
-            .map(|file| file.super_name.clone())
-            .filter(|name| !name.is_empty());
+        // lazyparse: supertypes only, from each class's header.
+        let super_of = |name: &str| {
+            self.class_slot(name)
+                .map(|slot| slot.header().super_name.to_owned())
+                .filter(|name| !name.is_empty())
+        };
+        let mut superclass = super_of(class);
         for _ in 0..MAX_SUPERCLASS_WALK {
             let Some(name) = superclass else {
                 break;
@@ -669,10 +675,7 @@ impl<H: Host> Runtime<'_, H> {
             if name == INJECTION_POINT {
                 return true;
             }
-            superclass = self
-                .class(&name)
-                .map(|file| file.super_name.clone())
-                .filter(|name| !name.is_empty());
+            superclass = super_of(&name);
         }
         let mut pending = vec![class.to_owned()];
         let mut seen = BTreeSet::new();
@@ -683,11 +686,11 @@ impl<H: Host> Runtime<'_, H> {
             if seen.len() >= MAX_SUPERCLASS_WALK || !seen.insert(current.clone()) {
                 continue;
             }
-            if let Some(file) = self.class(&current) {
-                if !file.super_name.is_empty() {
-                    pending.push(file.super_name.clone());
+            if let Some(header) = self.class_slot(&current).map(|slot| slot.header()) {
+                if !header.super_name.is_empty() {
+                    pending.push(header.super_name.to_owned());
                 }
-                pending.extend(file.interface_names());
+                pending.extend(header.interfaces.iter().map(|name| (*name).to_owned()));
             }
         }
         false

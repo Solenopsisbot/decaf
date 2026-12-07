@@ -23,15 +23,31 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     let t = Instant::now();
     let facts = facts::Facts::read(&args.facts);
     // NeoForge runs go through `loader::neoforge::run`; this path is Fabric only.
-    let (jar, host, mut fabric) = {
+    let (jar, host, mut fabric, bootstrap) = {
         let game_classes: Vec<_> = facts
             .iter()
             .flat_map(|f| f.classes.keys())
             .filter(|name| name.starts_with("net/minecraft/"))
             .map(String::as_str)
             .collect();
-        match fabric::prepare_staged(&args.jars, &args.kind, &game_classes) {
-            Ok((jar, host, plan)) => (jar, host, Some(plan)),
+        // `--facts-json`'s bootstrap phase reads the jar's listeners, which can parse a
+        // dropped class again (lazyparse). That read is resolve's: a jar that changed on disk
+        // by now refuses the launch at `load`, as it does during resolve.
+        let prepared =
+            fabric::prepare_staged(&args.jars, &args.kind, &game_classes).and_then(|(jar, host, plan)| {
+                let bootstrap = if args.facts_json {
+                    Some(fabric::refuse_changed_jar(|| {
+                        Ok(json!({"stage": "bootstrap_mixins", "failures": plan.bootstrap_failures,
+                               "registrations": horizon_native_java::verdict::registration_facts(&host),
+                               "events": horizon_native_java::verdict::event_facts(&host, &jar, server)}))
+                    })?)
+                } else {
+                    None
+                };
+                Ok((jar, host, plan, bootstrap))
+            });
+        match prepared {
+            Ok((jar, host, plan, bootstrap)) => (jar, host, Some(plan), bootstrap),
             Err(refusal) => {
                 let (stage, error) = (refusal.stage, refusal.reason);
                 if args.facts_json {
@@ -53,11 +69,6 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             }
         }
     };
-    let bootstrap = fabric.as_ref().filter(|_| args.facts_json).map(|p| {
-        json!({"stage": "bootstrap_mixins", "failures": p.bootstrap_failures,
-               "registrations": horizon_native_java::verdict::registration_facts(&host),
-               "events": horizon_native_java::verdict::event_facts(&host, &jar, server)})
-    });
     // Scale-2: resolve dropped the providers it parsed and left the linked classes dormant.
     // Their constant-pool text is only in the interner's table now: release it, then give the
     // freed pages back.
@@ -74,8 +85,11 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             "entry_failures": plan.entry_failures.len(), "seed_ms": seed_ms,
             "resolve_steps": plan.steps.json(), "rss_kib": rss().0, "hwm_kib": rss().1,
             "dormant": plan.dormant, "revived": horizon_native_java::linked_class_revivals(),
+            "reparsed": horizon_native_java::jar_class_reparses(),
+            "reparse_trace": horizon_native_java::jar_class_reparse_trace(),
             "jar_source_refusals": horizon_native_java::jar_source_refusals() - jar_refusals_start,
-            "malloc_bytes": crate::scale::malloc_in_use()});
+            "malloc_bytes": crate::scale::malloc_in_use(),
+            "memory": std::env::var_os("DECAF_RESOLVE_SMAPS").map(|_| crate::scale::memory_breakdown())});
         println!("{report}");
         if let Some(path) = std::env::var_os("DECAF_RESOLVE_DECISIONS") {
             // The host's own counts so far (bootstrap, checks) and the plan, for diffing.
@@ -199,6 +213,9 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
 
         // 4. The report, in the probe's terms.
         let mut report = bridge::with(|s| {
+            // Read first: a refused re-parse of a dropped listener class (lazyparse, a jar
+            // changed on disk) is counted, poisons the session and refuses the verdict.
+            let listeners = s.read_jar(|s| s.backend.host().game_listeners(&jar, server));
             let outside = bridge::outside_context_refusals();
             let reentrant = bridge::reentrant_refusals();
             // A poisoned session's counts (`bridge::State::poison`) are the bridge's own.
@@ -207,13 +224,18 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                 + s.poison_count()
                 + outside
                 + reentrant;
-            let listeners = s.backend.host().game_listeners(&jar, server);
+            let verdict = match s.report_refused() {
+                Some(_) => "refused",
+                None => horizon_native_java::verdict::verdict(ran, failures.len(), counted),
+            };
             json!({
                 "status": "ok",
                 "runtime": "hotspot",
                 "kind": args.kind,
                 "entrypoints": entrypoints.iter().map(|(_, e)| &e.class).collect::<Vec<_>>(),
-                "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), counted),
+                "verdict": verdict,
+                // Why the report's own read of the jar was refused, if it was.
+                "report_refused": s.report_refused(),
                 // H9: false when a bootstrap failure (resolution, Mixin selection) stopped
                 // every entrypoint; the pack harness keeps only mods that leave it true.
                 "booted": booted,
@@ -228,12 +250,15 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                 "reentrant_bridge_refusals": reentrant,
                 "registrations": horizon_native_java::verdict::registration_facts(s.backend.host()),
                 "listeners": s.backend.host().listener_registrations().count(),
-                "game_listeners": json!({
-                    "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
-                        *m.entry(l.event.name().to_owned()).or_default() += 1; m
+                "game_listeners": match &listeners {
+                    Ok(listeners) => json!({
+                        "events": listeners.listeners.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, l| {
+                            *m.entry(l.event.name().to_owned()).or_default() += 1; m
+                        }),
+                        "unsupported": listeners.unsupported,
                     }),
-                    "unsupported": listeners.unsupported,
-                }),
+                    Err(refused) => json!({"refused": refused}),
+                },
                 "lambdas_crossed": s.lambdas_crossed(),
                 "lambdas_live": s.live_lambdas(),
                 "model_pins": s.model_pin_count(),
@@ -244,6 +269,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                     // Scale-2: classes resolve left dormant, and how many were parsed again.
                     "linked_dormant": fabric.as_ref().map(|p| p.dormant),
                     "linked_revived": horizon_native_java::linked_class_revivals(),
+                    "jar_class_reparses": horizon_native_java::jar_class_reparses(),
                     // lazyjars: disk-backed jar reads this launch refused because a jar changed
                     // on disk. Each one also poisoned the bridge session and is counted in
                     // the verdict (`bridge::POISONED_BY_JAR`).
