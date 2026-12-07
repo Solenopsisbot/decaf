@@ -109,7 +109,7 @@ impl NativeJar {
         self.classes
             .keys()
             .filter(|name| in_loader_namespace(name))
-            .cloned()
+            .map(|name| name.to_string())
             .collect()
     }
 }

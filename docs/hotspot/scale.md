@@ -842,6 +842,166 @@ sandbox: `70 / 70 jars, 0 differences`.
 
 A lazy parse needs a compact annotation summary for the scans first.
 
+## lazyparse: parse to check, keep a summary, parse again on demand
+
+*Branch `hotspot-lazyparse`, on `hotspot` at `17d0bae75` (lazyjars merged). Optimisation plan items #1 (the lazy
+parse), #2 (the key dedupe) and #10, plus a look at the arena fragmentation lazyjars left.*
+
+**What changed.**
+
+- **Classes are parsed, checked and dropped.** A lazy read (`from_path_lazy`, `from_bytes_on_disk`) still parses
+  every class eagerly, in the same order, so the same errors come back first and in the same order. It then keeps only
+  a `ClassSummary` (`jar_classes.rs`) for each class: access flags, super name, interfaces and class-annotation
+  descriptors, all interned. The class's `JarBytes` stay on disk as before. The parsed `ClassFile` is dropped.
+  - `@Mixin` classes stay parsed. Every Mixin scan needs all of them.
+  - So do classes whose bytes the lazy read keeps in memory, and every class of an eager read (the interpreter's own
+    loads, `DECAF_LAZY_JARS=off`).
+- **The summary answers what resolve asks.** `NativeJar.classes` and `Runtime.classes` are now `JarClasses`: one shared
+  slot per class.
+  - The nine whole-jar Mixin scans walk `annotated(MIXIN)`, which parses only annotated classes. That is the same set
+    the old `values().filter(@Mixin)` visited, in the same order.
+  - `class_load_failure`, `is_passthrough_accessor`, `is_mixin_library_subtype`, `mixin_root` and `extends_jar_class`
+    read supertypes and annotations from the summary (`header()`, `has_annotation`).
+  - `link_jar` links the jar's slots, so linking parses nothing.
+  - Anything that needs the whole class (`get()`, an interpreter execution) parses it again from its disk-backed
+    bytes, once, and every holder of the slot shares that parse. `jar_class_reparses()` counts those re-parses.
+    `DECAF_REPARSE_TRACE=1|bt` names the callers.
+  - At 200 mods, resolve parses 285 classes again, out of about 50k. All 285 are real interpreter executions (config
+    plugins).
+- **Dormancy is unchanged for the table and new for the root jar.** `LinkedClassTable::make_dormant` drops the parsed
+  slots and counts every reparsable entry, including ones never parsed, so `dormant` stays comparable. A later read is
+  a revival (`LINKED_CLASS_REVIVALS`), as before. Resolve also drops the root jar's parses before it returns
+  (`NativeJar::make_classes_dormant`).
+- **Key dedupe (#2).** The `LinkedClassTable` class map, its per-jar name sets and the Mixin config sets now share one
+  `Arc<str>` per class name. Before, each held its own `String` copy.
+- **Sharded interner (#10).** `pool_text` is 16 mutex-guarded shards, picked by the text's hash. A lookup is by `&str`,
+  with no allocation and no `shrink_to_fit`. Only a newly inserted `String` is shrunk.
+  - `read_pool` interns ASCII pool text directly. Modified UTF-8 is the identity on ASCII, which
+    `every_ascii_byte_decodes_exactly_to_itself` checks.
+  - `Interner::sweep` is test-only now, because nothing outside its own test called it.
+
+**Honesty.**
+
+- A re-parse reads through `JarBytes`, so lazyjars' checks apply to it: length, modification time, CRC-32 and length
+  again after the read. A jar that changed on disk refuses the re-parse with a counted panic, and it never answers
+  from the new bytes. The class stays unparsed, so a second try is refused too
+  (`a_reparse_of_a_jar_changed_on_disk_is_refused_and_counted`).
+- During resolve, `prepare_staged` turns that panic into a refused launch at `load`: "decaf: jar file changed on disk
+  during resolve: ...". No host or plan comes back (`a_jar_changed_on_disk_during_resolve_refuses_the_launch`). Any
+  other panic goes on unwinding. After resolve, lazyjars' session poisoning covers it, unchanged.
+- Equivalence: `lazy_parse_equivalence` reads a jar both ways and compares each class:
+  - the summary must equal the summary of the eager parse;
+  - the header must be the same;
+  - every annotation descriptor, `@Mixin` included, must get the same answer;
+  - reading the summary must not parse the class;
+  - the re-parse must have the same `Debug` text as the eager class, which prints every parsed value and the bytes.
+
+  It passed over every jar the sandbox fetches plus the 40-jar Fabric corpus: 76 jars, 38,327 classes, 36,748 of them
+  dropped and parsed again (`tests/lazy_parse.rs`). It also passed over crafted jars covering stored entries, tiny
+  entries, interfaces, visible and invisible annotations and both kinds of `@Mixin`. On a truncated class, both reads
+  give the same error.
+- Test expectations: none changed. Existing fixtures that built a `BTreeMap<String, ClassFile>` now convert it
+  (`JarClasses::from`). `JarClasses`' `Debug` prints the parsed map exactly as the old map did, so `lazy_jar_tests`'
+  whole-jar comparisons still compare the same text. `ClassFile::revive` is replaced by `reparse`.
+
+**Before and after.** Same method as lazyjars: agentbox standard-4, `lowmem`, no archive, before = `origin/hotspot`
+`17d0bae75` built in the same sandbox, interleaved, median of 3. The 32 and 84 packs are the sets real Fabric accepts.
+"After resolve" is `DECAF_RESOLVE_ONLY` after the trim. Launch columns are with a cold cache.
+
+| N | RSS after resolve MiB | resolve peak (HWM) MiB | malloc after resolve MiB | resolve ms | RSS after entrypoints MiB | peak RSS MiB | total ms |
+|---:|---|---|---|---|---|---|---|
+| 10 | 45.6 → **37.9** | 53.3 → **40.4** | 17.9 → **14.3** | 197 → **191** | 150.9 → **143.0** | 151.2 → **143.3** | 1,167 → **1,127** |
+| 32 | 65.2 → **48.1** | 89.2 → **51.9** | 21.9 → **18.1** | 538 → **472** | 189.2 → **172.7** | 189.7 → **173.0** | 2,074 → **2,057** |
+| 84 | 79.4 → **55.2** | 109.6 → **59.6** | 25.0 → **21.0** | 998 → **841** | 209.0 → **186.0** | 209.9 → **186.7** | 2,803 → **2,663** |
+| 200 | 234.2 → **122.5** | 407.5 → **152.8** | 58.6 → **52.3** | 3,132 → **2,809** | 447.8 → **338.6** | 452.6 → **348.3** | 8,127 → **7,754** |
+
+**Warm cache.** RSS after entrypoints, before → after:
+
+| N | Before MiB | After MiB |
+|---:|---:|---:|
+| 10 | 151.1 | 143.2 |
+| 32 | 189.0 | 172.0 |
+| 84 | 209.2 | 185.9 |
+| 200 | 448.9 | 331.5 |
+
+**Per mod**, RSS after entrypoints, before → after:
+
+| Range | Cold MiB/mod | Warm MiB/mod |
+|---|---|---|
+| 32→84 | 0.381 → **0.256** | 0.388 → **0.268** |
+| 10→200 | 1.56 → **1.03** | 1.57 → **0.99** |
+
+**Time.** It is now a small win, not a cost. At 84 the launch is 5% faster and the ranges don't overlap: cold
+2,764–2,840 → 2,644–2,756 ms, warm 2,806–2,843 → 2,688–2,696 ms. At 200 it is 4–5% faster. Most of that is resolve,
+which no longer allocates, frees and re-touches the full parse of every class.
+
+**Other counts.**
+
+- Refusals were 0 in every run.
+- Revivals were 1/13/13/130, the same as before.
+- A full launch parses 15/61/86/415 classes again; the resolve-only runs, 14/48/73/285.
+
+**Identity.**
+
+- Resolve decisions (`DECAF_RESOLVE_DECISIONS`) were byte-identical before and after at 10/32/84/200 in all three
+  repetitions.
+- Every count of every launch was identical, except one `classes_loaded` (the JVM's own count) at 84 warm: 5,766 once
+  against 5,767. That is the same ±1 jitter lazyjars saw within one side.
+- H8's board, before and after in one sandbox: `70 / 70 jars, 0 differences`.
+
+**Fragmentation: what was measured, what was tried.**
+
+`DECAF_RESOLVE_SMAPS=1` adds a `memory` breakdown to the resolve-only report (`scale::memory_breakdown`): smaps RSS by
+mapping kind, the largest anonymous mappings, and `mallinfo2`. Lazyjars left RSS − malloc after resolve at about
+**175 MiB at 200 mods**. lazyparse brings it to **70 MiB** (122.5 − 52.3). At 84 mods it is about 33 MiB, and at 10
+mods about 22 MiB, of which 18 MiB is the executable and libraries.
+
+So the parse churn was most of it, and the lazy parse is the fix: the transient ASTs are gone before anything
+long-lived settles between them.
+
+**smaps at 200 mods, after lazyparse.**
+
+- RSS by kind: 107 MiB anonymous, 16 MiB executable, 2 MiB libraries.
+- `mallinfo2`:
+  - 134 MB of arena;
+  - 46 MB in use;
+  - **88 MB free but held by the arenas**;
+  - 9 MB mmapped.
+- The largest anonymous mappings: one 47 MiB arena (the resolve thread) and four 11–13 MiB arenas (the
+  `decaf-parse` workers).
+
+What pins those free pages is the long-lived per-class objects allocated on the parse workers, interleaved with the
+parse's garbage: the slots, summaries, interned names and `JarBytes`.
+
+Tried, on 200 mods, 2 reps each, with the RSS − malloc gap:
+
+| Variant | Gap MiB | Resolve peak MiB | Resolve ms |
+|---|---:|---:|---:|
+| as committed | 70.5 | 153 | 2,760–2,830 |
+| thread-local, unshared interning on the parse workers | 70.4 | 170 | 2,440 |
+| one parse thread | 69–70 | 152–170 | 4,300–4,550 |
+| `MALLOC_ARENA_MAX=2` | **85** | 169 | 2,930–3,010 |
+
+- **Thread-local, unshared interning was rejected.** It was 12% faster at 200 mods. But it raised the resolve peak by
+  17 MiB (duplicate text until resolve re-interns) and did not move the gap at all.
+- **One parse thread** shows the worker count is not the cause.
+- **Fewer arenas** make it worse: the resolve thread then shares an arena with the parse garbage.
+- **A per-thread bump or scratch arena** for the parse would need every parsed value in a custom allocator, or a
+  rewrite of `ClassFile` to borrow from a scratch buffer. That is a big change to the interpreter's core type, for at
+  most part of 70 MiB at 200 mods only (at 84 the gap is 33 MiB and mostly expected). Not done.
+- **Rehoming** (re-allocating the kept per-class objects on the resolve thread after the parse, so the worker arenas
+  hold only garbage and `malloc_trim` can return them) was analysed and not done. It is the cheapest next step if 200
+  mods matters, and it can be measured with `DECAF_RESOLVE_SMAPS`.
+- jemalloc stays rejected (see the optimisation plan).
+
+**What remains.**
+
+- At 84 mods, everything after resolve (entrypoints, the JVM) is now most of the 186 MiB. Resolve leaves 55 MiB, and
+  only 21 MiB of it is malloc.
+- The plan's 0.06–0.08 MiB/mod for Wave 1 is still not reached: 32→84 is now 0.26. About 0.14 of that is what resolve
+  leaves (RSS after resolve 48.1 → 55.2 MiB; malloc 18.1 → 21.0, the rest arena slack). About 0.12 comes after resolve:
+  entrypoints and the JVM.
+
 ## Against vanilla Fabric
 
 *Measured 2026-12-07 on cytonic (Ryzen 7 3700X, 16 threads, 32 GB), `hotspot` at `bc32fd243`. This is the one place in this

@@ -133,6 +133,70 @@ pub(crate) fn malloc_in_use() -> Option<u64> {
     None
 }
 
+/// lazyparse: where the resident memory is, for `DECAF_RESOLVE_ONLY` with
+/// `DECAF_RESOLVE_SMAPS=1`: `/proc/self/smaps` RSS by kind of mapping (KiB), and glibc's own
+/// arena counters (`mallinfo2`, bytes), so RSS minus malloc can be split into free chunks
+/// the arenas keep, the binary and libraries, and stacks.
+pub(crate) fn memory_breakdown() -> Value {
+    let mut kinds: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut largest_anon: Vec<(u64, String)> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string("/proc/self/smaps") {
+        let exe = std::env::current_exe()
+            .ok()
+            .map(|p| p.display().to_string());
+        let mut kind = String::new();
+        let mut range = String::new();
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let first = fields.next().unwrap_or_default();
+            if first.contains('-') && first.chars().next().is_some_and(|c| c.is_ascii_hexdigit()) {
+                let name = line.split_whitespace().nth(5).unwrap_or_default();
+                range = first.to_owned();
+                kind = if name.is_empty() {
+                    "anon".into()
+                } else if Some(name.to_owned()) == exe {
+                    "exe".into()
+                } else if name.starts_with('[') {
+                    name.into()
+                } else if name.contains(".so") {
+                    "libs".into()
+                } else {
+                    "file".into()
+                };
+            } else if first == "Rss:" {
+                let kib: u64 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                *kinds.entry(kind.clone()).or_default() += kib;
+                if kind == "anon" && kib > 0 {
+                    largest_anon.push((kib, range.clone()));
+                }
+            }
+        }
+    }
+    largest_anon.sort_by(|a, b| b.cmp(a));
+    largest_anon.truncate(12);
+    json!({"rss_kib": kinds, "largest_anon_kib": largest_anon, "mallinfo2": mallinfo()})
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn mallinfo() -> Value {
+    // SAFETY: as in `malloc_in_use`.
+    unsafe {
+        let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"mallinfo2".as_ptr());
+        if symbol.is_null() {
+            return Value::Null;
+        }
+        let get: unsafe extern "C" fn() -> libc::mallinfo2 = std::mem::transmute(symbol);
+        let i = get();
+        json!({"arena": i.arena, "ordblks": i.ordblks, "hblkhd": i.hblkhd,
+               "uordblks": i.uordblks, "fordblks": i.fordblks, "keepcost": i.keepcost})
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn mallinfo() -> Value {
+    Value::Null
+}
+
 /// H9/scale-2: the steps of `fabric::prepare` (resolve), each with its wall time and the
 /// malloc bytes in use when it ended, in order. `decaf-hotspot run` reports them as
 /// `timing.resolve_steps`; the pack harness splits resolve with them.

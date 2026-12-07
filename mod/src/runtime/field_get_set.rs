@@ -473,7 +473,7 @@ impl<H: Host> Runtime<'_, H> {
             // class; a JDK object is never the caller's subclass.
             let target = target_class
                 .as_deref()
-                .filter(|class| self.classes.contains_key(*class));
+                .filter(|class| self.classes.contains_key(class));
             match self.member_access(
                 caller,
                 declaring,

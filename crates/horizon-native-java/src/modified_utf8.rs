@@ -99,6 +99,18 @@ mod tests {
         }
     }
 
+    /// The class parser interns an all-ASCII entry as its bytes, without decoding
+    /// (plan #10, `read_pool`): that is only right if every ASCII byte, NUL included,
+    /// decodes exactly to itself.
+    #[test]
+    fn every_ascii_byte_decodes_exactly_to_itself() {
+        let all: Vec<u8> = (0x00..=0x7F).collect();
+        assert_eq!(decode(&all), exact(std::str::from_utf8(&all).unwrap()));
+        for byte in all {
+            assert_eq!(decode(&[byte]), exact(&char::from(byte).to_string()));
+        }
+    }
+
     // The bytes are what `javac` writes for each literal (`javap -v` shows
     // them in the constant pool; `DataOutputStream.writeUTF` writes the same).
     #[test]

@@ -121,7 +121,7 @@ impl NativeJar {
     /// `@ModifyReturnValue` handlers chain in.
     pub fn mixin_extras_plans(&self) -> Vec<MixinExtrasPlan> {
         let mut plans = Vec::new();
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class
                 .annotations
                 .iter()
@@ -299,7 +299,7 @@ impl NativeJar {
 /// target's return type and takes that value, optionally followed by the
 /// target's arguments. Answers whether it takes them.
 pub(crate) fn modify_return_callback(
-    classes: &BTreeMap<String, ClassFile>,
+    classes: &crate::runtime::jar_classes::JarClasses,
     callback: &MethodRef,
     site: &GameHookSite,
 ) -> Result<bool, MixinSkipReason> {

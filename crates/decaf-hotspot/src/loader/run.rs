@@ -74,8 +74,11 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             "entry_failures": plan.entry_failures.len(), "seed_ms": seed_ms,
             "resolve_steps": plan.steps.json(), "rss_kib": rss().0, "hwm_kib": rss().1,
             "dormant": plan.dormant, "revived": horizon_native_java::linked_class_revivals(),
+            "reparsed": horizon_native_java::jar_class_reparses(),
+            "reparse_trace": horizon_native_java::jar_class_reparse_trace(),
             "jar_source_refusals": horizon_native_java::jar_source_refusals() - jar_refusals_start,
-            "malloc_bytes": crate::scale::malloc_in_use()});
+            "malloc_bytes": crate::scale::malloc_in_use(),
+            "memory": std::env::var_os("DECAF_RESOLVE_SMAPS").map(|_| crate::scale::memory_breakdown())});
         println!("{report}");
         if let Some(path) = std::env::var_os("DECAF_RESOLVE_DECISIONS") {
             // The host's own counts so far (bootstrap, checks) and the plan, for diffing.
@@ -244,6 +247,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                     // Scale-2: classes resolve left dormant, and how many were parsed again.
                     "linked_dormant": fabric.as_ref().map(|p| p.dormant),
                     "linked_revived": horizon_native_java::linked_class_revivals(),
+                    "jar_class_reparses": horizon_native_java::jar_class_reparses(),
                     // lazyjars: disk-backed jar reads this launch refused because a jar changed
                     // on disk. Each one also poisoned the bridge session and is counted in
                     // the verdict (`bridge::POISONED_BY_JAR`).

@@ -1749,7 +1749,7 @@ impl NativeJar {
     /// this jar's classes declare, in deterministic `(target, mixin)` order.
     pub fn mixin_interface_plans(&self) -> Vec<MixinInterfacePlan> {
         let mut plans = Vec::new();
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(details) = inspect_mixin_class(class, |name| self.classes.get(name)) else {
                 continue;
             };
@@ -1794,7 +1794,7 @@ impl NativeJar {
         skipped: &mut Vec<SkippedMixinPlan>,
     ) -> BTreeSet<String> {
         let mut rejected = BTreeSet::new();
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             if mixin_annotations(class).is_empty() {
                 continue;
             }
@@ -1875,7 +1875,7 @@ impl NativeJar {
             let configs = self.cached_mixin_configs_arc();
             let config_sides = self.cached_mixin_config_sides_arc();
             let mut failed = BTreeMap::new();
-            for class in self.classes.values() {
+            for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
                 if mixin_annotations(class).is_empty() {
                     continue;
                 }
@@ -1958,7 +1958,7 @@ impl NativeJar {
         let mut summary = InterfaceWeaveSummary::default();
         let mut candidates: Vec<(MixinInterfacePlan, BTreeSet<(String, String)>)> = Vec::new();
 
-        for class in self.classes.values() {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(details) = inspect_mixin_class(class, |name| self.classes.get(name)) else {
                 continue;
             };
@@ -2187,24 +2187,33 @@ impl<H: Host> Runtime<'_, H> {
             let mut affected_linked: BTreeSet<&str> = BTreeSet::new();
             let mut dirty_interface_targets: BTreeSet<String> = BTreeSet::new();
 
-            for class in self.classes.values() {
-                if !seen_primary.insert(class.name.as_str()) {
+            // lazyparse: every class is visited by name, which is its own name in a jar
+            // (`NativeJar`'s read keys each class by it); only a `@Mixin` class is parsed,
+            // because `register_class` registers nothing else (`inspect_mixin_class_own`
+            // needs `@Mixin` targets).
+            for (name, slot) in self.classes.slots() {
+                let name: &str = name;
+                if !seen_primary.insert(name) {
                     continue;
                 }
-                if linked.meta.contains_key(class.name.as_str()) {
-                    shadowed_mixins.insert(class.name.as_str());
+                if linked.meta.contains_key(name) {
+                    shadowed_mixins.insert(name);
                 }
-                if let Some(dependents) = linked.super_dep_to_mixins.get(class.name.as_str()) {
+                if let Some(dependents) = linked.super_dep_to_mixins.get(name) {
                     for dep in dependents {
                         affected_linked.insert(dep.as_str());
                     }
                 }
-                if let Some(active) = linked.interface_by_target.get(class.name.as_str()) {
-                    dirty_interface_targets.insert(class.name.clone());
+                if let Some(active) = linked.interface_by_target.get(name) {
+                    dirty_interface_targets.insert(name.to_owned());
                     for entry in active {
                         affected_linked.insert(entry.mixin.as_str());
                     }
                 }
+                if !slot.has_annotation(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
+                    continue;
+                }
+                let class = slot.get();
                 let reg = MixinRegistration {
                     is_primary: true,
                     primary_has_no_configs,
@@ -3587,8 +3596,13 @@ impl LinkedMixinIndex {
                     MixinSide::Server => &set.server_plugins,
                     MixinSide::Client => &set.client_plugins,
                 };
-                for class_name in set.classes.iter().filter(|n| annotated.contains_key(*n)) {
-                    if !seen_mixins.insert(class_name.as_str()) {
+                for class_name in set
+                    .classes
+                    .iter()
+                    .map(|n| &**n)
+                    .filter(|n| annotated.contains_key(*n))
+                {
+                    if !seen_mixins.insert(class_name) {
                         continue;
                     }
                     // `!host.models_class(class_name) && linked.contains_key(class_name)`:

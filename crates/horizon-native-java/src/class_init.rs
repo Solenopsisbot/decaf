@@ -419,7 +419,7 @@ impl<H: Host> Runtime<'_, H> {
 /// null). The wrapped cause stays in the diagnostic's frame text, as the
 /// JVM's `Caused by:` line does.
 fn wrap_initializer_throw(
-    classes: &BTreeMap<String, ClassFile>,
+    classes: &crate::jar_classes::JarClasses,
     linked: &LinkedClassTable,
     thrown: String,
     message: Option<String>,

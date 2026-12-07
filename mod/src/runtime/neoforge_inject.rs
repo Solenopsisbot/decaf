@@ -118,8 +118,9 @@ impl NativeJar {
     /// Subscriber classes FML initializes for one container, in Decaf's class-file scan order.
     pub fn neoforge_subscriber_classes(&self, container: &str, server: bool) -> Vec<String> {
         let dist = if server { "DEDICATED_SERVER" } else { "CLIENT" };
+        // lazyparse: only subscriber classes are parsed.
         self.classes
-            .iter()
+            .annotated_iter(EVENT_BUS_SUBSCRIBER)
             .filter_map(|(class, file)| {
                 let annotation = file
                     .annotations
@@ -130,7 +131,7 @@ impl NativeJar {
                     .unwrap_or(container);
                 (modid == container
                     && sides(annotation).is_none_or(|sides| sides.iter().any(|side| side == dist)))
-                .then(|| class.clone())
+                .then(|| class.to_string())
             })
             .collect()
     }

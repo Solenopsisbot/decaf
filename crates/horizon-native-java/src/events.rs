@@ -2783,7 +2783,7 @@ fn listeners_from(
             };
             if let Some((class, object)) = jar_object(jar, value) {
                 subscribe_methods(jar, class, Some(object), out);
-            } else if let Some(class) = expect_ref(value).filter(|c| jar.classes.contains_key(*c)) {
+            } else if let Some(class) = expect_ref(value).filter(|c| jar.classes.contains_key(c)) {
                 subscribe_methods(jar, class, None, out);
             }
         }
