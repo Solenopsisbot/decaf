@@ -91,8 +91,8 @@ final class Configs {
     final Map<String, java.util.TreeSet<String>> keptBy = new LinkedHashMap<>();
     int woven;
     int excluded;
-    /** Every selected config's {@code package}, with a trailing dot. */
-    final List<String> packages = new ArrayList<>();
+    /** Every selected config's {@code package} (without trailing dot), for O(depth) lookup. */
+    final Set<String> packagePrefixes = new java.util.HashSet<>();
 
     private final URL[] urls;
     private final Weaving.Owners owners;
@@ -160,7 +160,7 @@ final class Configs {
     private void add(String path, String modId, int compat, JsonObject config) {
         String pkg = config.has("package") && config.get("package").isJsonPrimitive()
                 ? config.get("package").getAsString() : "";
-        if (!pkg.isEmpty()) packages.add(pkg + ".");
+        if (!pkg.isEmpty()) packagePrefixes.add(pkg);
         boolean required = config.get("required") instanceof JsonElement r && r.isJsonPrimitive() && r.getAsBoolean();
         int keptHere = 0, droppedHere = 0;
         for (String list : LIST_KEYS) {

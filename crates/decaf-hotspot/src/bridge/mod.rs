@@ -28,8 +28,9 @@ use horizon_native_java::{
 };
 use jni::JNIEnv;
 use jni::objects::{
-    GlobalRef, JBooleanArray, JByteArray, JCharArray, JClass, JDoubleArray, JFloatArray, JIntArray,
-    JLongArray, JObject, JObjectArray, JShortArray, JStaticMethodID, JString, JThrowable, JValue,
+    GlobalRef, JBooleanArray, JByteArray, JCharArray, JClass, JDoubleArray, JFieldID, JFloatArray,
+    JIntArray, JLongArray, JObject, JObjectArray, JShortArray, JStaticMethodID, JString,
+    JThrowable, JValue,
 };
 use jni::sys::{jint, jlong, jobject};
 use routes::{Keeps, Route, Routes};
@@ -93,6 +94,13 @@ pub struct State {
     /// The JVM class that carries each shim class's values, found once. A
     /// reference answer allocates from it on every call.
     carriers: HashMap<String, Carrier>,
+    /// Parent-loader `JClass` global refs cached once per declared internal name for
+    /// `is_instance_of`, avoiding repeated ~900 ns JNI `FindClass` calls on every return.
+    jclasses: HashMap<String, GlobalRef>,
+    /// Reusable empty `String[]` for `Path.of(String, String...)`.
+    empty_string_array: Option<GlobalRef>,
+    /// Cached `JFieldID`s for `decaf/rt/H`, found once per session.
+    handle_fields: Option<HandleFields>,
     /// Classes and method IDs of the hot upcalls, found once per session.
     upcalls: Vec<Option<Cached>>,
     /// The refusals the verdict counts: one per refusal the host did not already count.
@@ -530,6 +538,9 @@ impl State {
             model_pins: BTreeMap::new(),
             initialized: HashSet::new(),
             carriers: HashMap::new(),
+            jclasses: HashMap::new(),
+            empty_string_array: None,
+            handle_fields: None,
             upcalls: Vec::new(),
             refusals: Vec::new(),
             raised: Vec::new(),
@@ -1129,81 +1140,199 @@ impl State {
         Ok(boxed_value(env, obj, Some(class))?.expect("a box class"))
     }
 
+    /// Cached `is_instance_of` using a session-wide `GlobalRef` `JClass` cache for parent-loader
+    /// classes, avoiding a ~900 ns JNI `FindClass` on every returned reference.
+    fn is_instance_of(
+        &mut self,
+        env: &mut JNIEnv,
+        obj: &JObject,
+        class: &str,
+    ) -> Result<bool, Fail> {
+        if class == "java/lang/Object" {
+            return Ok(!obj.is_null());
+        }
+        if !self.jclasses.contains_key(class) {
+            let found = env.find_class(class)?;
+            let global = env.new_global_ref(&found)?;
+            env.delete_local_ref(found)?;
+            self.jclasses.insert(class.to_owned(), global);
+        }
+        let target = <&JClass>::from(self.jclasses[class].as_obj());
+        Ok(env.is_instance_of(obj, target)?)
+    }
+
+    /// Cached empty `String[]` for `Path.of(String, String...)`.
+    fn empty_string_array(&mut self, env: &mut JNIEnv) -> Result<&GlobalRef, Fail> {
+        if self.empty_string_array.is_none() {
+            let arr = env.new_object_array(0, "java/lang/String", JObject::null())?;
+            let global = env.new_global_ref(&arr)?;
+            env.delete_local_ref(arr)?;
+            self.empty_string_array = Some(global);
+        }
+        Ok(self.empty_string_array.as_ref().expect("empty String[]"))
+    }
+
+    fn handle_fields(&mut self, env: &mut JNIEnv) -> Result<&HandleFields, Fail> {
+        if self.handle_fields.is_none() {
+            let class = env.find_class("decaf/rt/H")?;
+            let fields = HandleFields {
+                id: FieldId(env.get_field_id(&class, "id", "J")?.into_raw()),
+                cls: FieldId(
+                    env.get_field_id(&class, "cls", "Ljava/lang/String;")?
+                        .into_raw(),
+                ),
+                enum_name: FieldId(
+                    env.get_field_id(&class, "enumName", "Ljava/lang/String;")?
+                        .into_raw(),
+                ),
+                lambda: FieldId(
+                    env.get_field_id(&class, "lambda", "Ljava/lang/String;")?
+                        .into_raw(),
+                ),
+                class_lit: FieldId(
+                    env.get_field_id(&class, "classLit", "Ljava/lang/String;")?
+                        .into_raw(),
+                ),
+            };
+            env.delete_local_ref(class)?;
+            self.handle_fields = Some(fields);
+        }
+        Ok(self.handle_fields.as_ref().expect("cached H field IDs"))
+    }
+
+    fn handle_id(&mut self, env: &mut JNIEnv, h: &JObject) -> Result<i64, Fail> {
+        let fid = self.handle_fields(env)?.id.0;
+        // SAFETY: `fid` is `decaf/rt/H.id:J` and `h` is a `decaf/rt/H`.
+        Ok(unsafe {
+            env.get_field_unchecked(
+                h,
+                JFieldID::from_raw(fid),
+                jni::signature::ReturnType::Primitive(jni::signature::Primitive::Long),
+            )?
+            .j()?
+        })
+    }
+
+    fn handle_string_field(
+        &mut self,
+        env: &mut JNIEnv,
+        h: &JObject,
+        pick: fn(&HandleFields) -> jni::sys::jfieldID,
+    ) -> Result<Option<String>, Fail> {
+        let fid = pick(self.handle_fields(env)?);
+        // SAFETY: `fid` is a `Ljava/lang/String;` field of `decaf/rt/H` and `h` is a `decaf/rt/H`.
+        let obj = unsafe {
+            env.get_field_unchecked(
+                h,
+                JFieldID::from_raw(fid),
+                jni::signature::ReturnType::Object,
+            )?
+            .l()?
+        };
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let text: String = env.get_string(<&JString>::from(&obj))?.into();
+        env.delete_local_ref(obj)?;
+        Ok(Some(text))
+    }
+
     /// An object seen for the first time: read what its Java handle stands for.
     fn decode_new(&mut self, env: &mut JNIEnv, obj: &JObject) -> Result<Value, Fail> {
         let h = match self.upcall(env, Upcall::Metadata, &[JValue::Object(obj).as_jni()])? {
             Answer::Object(h) => h,
             Answer::Long(_) => return Err(Fail::Jni),
         };
-        let id = env.get_field(&h, "id", "J")?.j()?;
-        if let Some(value) = self.handles.get(id) {
-            return Ok(value.clone());
+        let id = self.handle_id(env, &h)?;
+        if let Some(value) = self.handles.get(id).cloned() {
+            env.delete_local_ref(h)?;
+            let _ = self.upcall(env, Upcall::MarkLinked, &[JValue::Long(id).as_jni()])?;
+            return Ok(value);
         }
-        let cls = handle_class(env, &h)?.unwrap_or_default();
-        self.mint(env, &h, id, cls)?;
+        let cls = self
+            .handle_string_field(env, &h, |f| f.cls.0)?
+            .unwrap_or_default();
+        let minted = self.mint(env, &h, id, cls, Some(obj));
+        env.delete_local_ref(h)?;
+        minted?;
+        // Mark the Java identity entry linked so subsequent boxed calls hit Bridge.describe's
+        // fast path instead of re-entering Metadata + field lookup on every call.
+        let _ = self.upcall(env, Upcall::MarkLinked, &[JValue::Long(id).as_jni()])?;
         Ok(self.handles.get(id).expect("linked handle").clone())
     }
 
     fn link_handle(&mut self, env: &mut JNIEnv, h: &JObject) -> Result<i64, Fail> {
-        let id = env.get_field(h, "id", "J")?.j()?;
+        let id = self.handle_id(env, h)?;
         if self.handles.get(id).is_some() {
             return Ok(id);
         }
-        let cls = handle_class(env, h)?.unwrap_or_default();
-        self.mint(env, h, id, cls)
+        let cls = self
+            .handle_string_field(env, h, |f| f.cls.0)?
+            .unwrap_or_default();
+        self.mint(env, h, id, cls, None)
     }
 
     /// The value for a handle seen for the first time: what its Java object stands for.
-    fn mint(&mut self, env: &mut JNIEnv, h: &JObject, id: i64, cls: String) -> Result<i64, Fail> {
-        let text = |env: &mut JNIEnv, name: &str| -> Result<Option<String>, Fail> {
-            let o = env.get_field(h, name, "Ljava/lang/String;")?.l()?;
-            if o.is_null() {
-                return Ok(None);
+    fn mint(
+        &mut self,
+        env: &mut JNIEnv,
+        h: &JObject,
+        id: i64,
+        cls: String,
+        known_obj: Option<&JObject>,
+    ) -> Result<i64, Fail> {
+        let fetched = match known_obj {
+            Some(_) => None,
+            None => {
+                let obj = self.object_for(env, id)?;
+                if obj.is_null() {
+                    return Err(Fail::Refuse("collected handle".into()));
+                }
+                Some(obj)
             }
-            Ok(Some(env.get_string(<&JString>::from(&o))?.into()))
         };
-        let obj = self.object_for(env, id)?;
-        if obj.is_null() {
-            return Err(Fail::Refuse("collected handle".into()));
-        }
+        let obj = known_obj.unwrap_or_else(|| fetched.as_ref().expect("fetched handle object"));
         let value = if cls == "java/lang/String" {
-            Value::Ref(Some(string_value(env, <&JString>::from(&obj))?))
+            Value::Ref(Some(string_value(env, <&JString>::from(obj))?))
         } else if cls.starts_with(PLACEHOLDER_PACKAGE) {
             // A placeholder Java made itself (H6's `Boundary.counted`): it stands for the
             // counted call it carries, as one Rust made does.
-            let key = env
-                .call_static_method(
-                    "decaf/rt/Placeholders",
-                    "key",
-                    "(Ljava/lang/Object;)Ljava/lang/String;",
-                    &[JValue::Object(&obj)],
-                )?
-                .l()?;
+            let key = match self.upcall(
+                env,
+                Upcall::PlaceholdersKey,
+                &[JValue::Object(obj).as_jni()],
+            )? {
+                Answer::Object(o) => o,
+                Answer::Long(_) => return Err(Fail::Jni),
+            };
             if key.is_null() {
+                if let Some(o) = fetched {
+                    env.delete_local_ref(o)?;
+                }
                 return Err(Fail::Refuse("placeholder without its counted call".into()));
             }
-            Value::Host(HostRef::new(
-                HostKind::UnknownValue,
-                string_value(env, <&JString>::from(&key))?,
-            ))
+            let text = string_value(env, <&JString>::from(&key))?;
+            env.delete_local_ref(key)?;
+            Value::Host(HostRef::new(HostKind::UnknownValue, text))
         } else if cls == "sun/nio/fs/UnixPath" {
-            let text = env
-                .call_method(&obj, "toString", "()Ljava/lang/String;", &[])?
+            let text_obj = env
+                .call_method(obj, "toString", "()Ljava/lang/String;", &[])?
                 .l()?;
-            Value::Host(HostRef::new(
-                HostKind::Path,
-                string_value(env, <&JString>::from(&text))?,
-            ))
+            let text = string_value(env, <&JString>::from(&text_obj))?;
+            env.delete_local_ref(text_obj)?;
+            Value::Host(HostRef::new(HostKind::Path, text))
         } else if cls == "java/util/Optional" {
             let held = env
                 .call_method(
-                    &obj,
+                    obj,
                     "orElse",
                     "(Ljava/lang/Object;)Ljava/lang/Object;",
                     &[JValue::Object(&JObject::null())],
                 )?
                 .l()?;
-            optional_wrap(self.decode_value(env, &held, "Ljava/lang/Object;")?)
+            let wrapped = optional_wrap(self.decode_value(env, &held, "Ljava/lang/Object;")?);
+            env.delete_local_ref(held)?;
+            wrapped
         } else if matches!(
             cls.as_str(),
             "java/lang/Integer"
@@ -1215,14 +1344,14 @@ impl State {
                 | "java/lang/Byte"
                 | "java/lang/Character"
         ) {
-            self.decode_value(env, &obj, "Ljava/lang/Object;")?
-        } else if let Some(name) = text(env, "classLit")? {
+            self.decode_value(env, obj, "Ljava/lang/Object;")?
+        } else if let Some(name) = self.handle_string_field(env, h, |f| f.class_lit.0)? {
             Value::Host(HostRef::new(HostKind::Class, name))
-        } else if let Some(lambda) = text(env, "lambda")? {
+        } else if let Some(lambda) = self.handle_string_field(env, h, |f| f.lambda.0)? {
             self.lambda_crossed(&lambda, id);
             horizon_native_java::callback_test_token(&lambda)
         } else if let (Some(name), true) = (
-            text(env, "enumName")?,
+            self.handle_string_field(env, h, |f| f.enum_name.0)?,
             self.facts.classes.get(&cls).is_some_and(|c| c.is_enum),
         ) {
             self.enum_constant(&cls, &name)?
@@ -1238,6 +1367,9 @@ impl State {
             };
             Value::Host(HostRef::new(kind, format!("{cls}#{n}")))
         };
+        if let Some(o) = fetched {
+            env.delete_local_ref(o)?;
+        }
         // The value was minted here for a Java object that nothing else holds.
         self.remember(id, value, true);
         Ok(id)
@@ -1356,7 +1488,7 @@ impl State {
                     .strip_prefix('L')
                     .and_then(|t| t.strip_suffix(';'))
                     .unwrap_or(ty);
-                if !env.is_instance_of(&obj, class)? {
+                if !self.is_instance_of(env, &obj, class)? {
                     return Err(Fail::Refuse(format!(
                         "existing handle does not implement {ty}"
                     )));
@@ -1382,7 +1514,7 @@ impl State {
         let runtime_class = match &value {
             Value::Host(handle) => {
                 if let Some(obj) = self.encode_jdk_value(env, handle, &value)? {
-                    if !env.is_instance_of(&obj, declared)? {
+                    if !self.is_instance_of(env, &obj, declared)? {
                         return Err(Fail::Refuse(format!("{handle:?} does not implement {ty}")));
                     }
                     self.adopt(env, &obj, value)?;
@@ -1421,7 +1553,7 @@ impl State {
                 let obj = env
                     .get_static_field(carrier, name, format!("L{carrier};"))?
                     .l()?;
-                if !env.is_instance_of(&obj, declared)? {
+                if carrier != declared && !self.is_instance_of(env, &obj, declared)? {
                     return Err(Fail::Refuse(format!(
                         "{carrier}.{name} does not implement {ty}"
                     )));
@@ -1435,12 +1567,15 @@ impl State {
         }
         // Allocating from the class may run its initializer.
         self.require_carrier(env, carrier, &value, declared)?;
-        let class = &self.carriers[carrier];
-        let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
-        if !env.is_instance_of(&obj, declared)? {
+        let (obj, same_class) = {
+            let class = &self.carriers[carrier];
+            let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
+            (obj, class.class == declared)
+        };
+        if !same_class && !self.is_instance_of(env, &obj, declared)? {
+            let class_name = &self.carriers[carrier].class;
             return Err(Fail::Refuse(format!(
-                "{} does not implement {ty}",
-                class.class
+                "{class_name} does not implement {ty}"
             )));
         }
         self.adopt(env, &obj, value)?;
@@ -1471,7 +1606,7 @@ impl State {
         // read twice is one object, and a read in a loop allocates nothing new.
         if let Some(id) = self.handles.id(&value) {
             let obj = self.object_for(env, id)?;
-            if !obj.is_null() && env.is_instance_of(&obj, declared)? {
+            if !obj.is_null() && self.is_instance_of(env, &obj, declared)? {
                 return Ok(obj);
             }
         }
@@ -1520,46 +1655,49 @@ impl State {
         let object = match handle.kind() {
             HostKind::Class => {
                 let name = env.new_string(handle.key())?;
-                env.call_static_method(
-                    "decaf/rt/Driver",
-                    "classFor",
-                    "(Ljava/lang/String;)Ljava/lang/Class;",
-                    &[JValue::Object(&name)],
-                )?
-                .l()?
+                let res = self.upcall(
+                    env,
+                    Upcall::DriverClassFor,
+                    &[JValue::Object(&name).as_jni()],
+                );
+                env.delete_local_ref(name)?;
+                match res? {
+                    Answer::Object(o) => o,
+                    Answer::Long(_) => return Err(Fail::Jni),
+                }
             }
             HostKind::Path => {
                 // Same lexical Path carrier as the VFS adapter. It never opens the path.
                 let text = env.new_string(handle.key())?;
-                let rest = env.new_object_array(0, "java/lang/String", JObject::null())?;
-                env.call_static_method(
-                    "java/nio/file/Path",
-                    "of",
-                    "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
-                    &[JValue::Object(&text), JValue::Object(&rest)],
-                )?
-                .l()?
+                let rest = self.empty_string_array(env)?.as_raw();
+                let res = self.upcall(
+                    env,
+                    Upcall::PathOf,
+                    &[JValue::Object(&text).as_jni(), jni::sys::jvalue { l: rest }],
+                );
+                env.delete_local_ref(text)?;
+                match res? {
+                    Answer::Object(o) => o,
+                    Answer::Long(_) => return Err(Fail::Jni),
+                }
             }
             HostKind::Optional => {
                 if handle.key().is_empty() {
-                    env.call_static_method(
-                        "java/util/Optional",
-                        "empty",
-                        "()Ljava/util/Optional;",
-                        &[],
-                    )?
-                    .l()?
+                    match self.upcall(env, Upcall::OptionalEmpty, &[])? {
+                        Answer::Object(o) => o,
+                        Answer::Long(_) => return Err(Fail::Jni),
+                    }
                 } else {
                     let held = optional_present(value)
                         .ok_or_else(|| Fail::Refuse("invalid host Optional payload".into()))?;
                     let item = self.encode_value(env, held, "Ljava/lang/Object;")?;
-                    env.call_static_method(
-                        "java/util/Optional",
-                        "of",
-                        "(Ljava/lang/Object;)Ljava/util/Optional;",
-                        &[JValue::Object(&item)],
-                    )?
-                    .l()?
+                    let res =
+                        self.upcall(env, Upcall::OptionalOf, &[JValue::Object(&item).as_jni()]);
+                    env.delete_local_ref(item)?;
+                    match res? {
+                        Answer::Object(o) => o,
+                        Answer::Long(_) => return Err(Fail::Jni),
+                    }
                 }
             }
             _ => return Ok(None),
@@ -1664,7 +1802,7 @@ impl State {
         // Only a constructor and a route whose model keeps an argument need the
         // operands' handle IDs. Finding them is a reverse-index lookup per
         // operand, which every other call would pay for nothing.
-        let constructor = route.member.name == "<init>";
+        let constructor = route.is_constructor;
         if constructor || route.keeps != Keeps::None {
             let receiver = receiver
                 .as_ref()
@@ -1823,6 +1961,7 @@ enum Upcall {
     Metadata,
     Object,
     Adopt,
+    MarkLinked,
     IntegerValueOf,
     LongValueOf,
     DoubleValueOf,
@@ -1832,6 +1971,11 @@ enum Upcall {
     ByteValueOf,
     FloatValueOf,
     Placeholder,
+    PlaceholdersKey,
+    DriverClassFor,
+    PathOf,
+    OptionalEmpty,
+    OptionalOf,
 }
 
 impl Upcall {
@@ -1846,6 +1990,7 @@ impl Upcall {
             ),
             Self::Object => ("decaf/rt/Bridge", "object", "(J)Ljava/lang/Object;"),
             Self::Adopt => ("decaf/rt/Bridge", "adopt", "(Ljava/lang/Object;)J"),
+            Self::MarkLinked => ("decaf/rt/Bridge", "markLinked", "(J)J"),
             Self::IntegerValueOf => ("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;"),
             Self::LongValueOf => ("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;"),
             Self::DoubleValueOf => ("java/lang/Double", "valueOf", "(D)Ljava/lang/Double;"),
@@ -1861,12 +2006,33 @@ impl Upcall {
                 "make",
                 "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/Object;",
             ),
+            Self::PlaceholdersKey => (
+                "decaf/rt/Placeholders",
+                "key",
+                "(Ljava/lang/Object;)Ljava/lang/String;",
+            ),
+            Self::DriverClassFor => (
+                "decaf/rt/Driver",
+                "classFor",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+            ),
+            Self::PathOf => (
+                "java/nio/file/Path",
+                "of",
+                "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+            ),
+            Self::OptionalEmpty => ("java/util/Optional", "empty", "()Ljava/util/Optional;"),
+            Self::OptionalOf => (
+                "java/util/Optional",
+                "of",
+                "(Ljava/lang/Object;)Ljava/util/Optional;",
+            ),
         }
     }
 
     /// Whether the method answers a `long`.
     const fn answers_long(self) -> bool {
-        matches!(self, Self::Describe | Self::Adopt)
+        matches!(self, Self::Describe | Self::Adopt | Self::MarkLinked)
     }
 }
 
@@ -1884,19 +2050,23 @@ struct MethodId(jni::sys::jmethodID);
 // SAFETY: a method ID is a process-wide value, valid while its class is loaded.
 unsafe impl Send for MethodId {}
 
+struct FieldId(jni::sys::jfieldID);
+
+// SAFETY: a field ID is a process-wide value, valid while `decaf/rt/H` stays loaded.
+unsafe impl Send for FieldId {}
+
+struct HandleFields {
+    id: FieldId,
+    cls: FieldId,
+    enum_name: FieldId,
+    lambda: FieldId,
+    class_lit: FieldId,
+}
+
 /// What an upcall answered.
 enum Answer<'l> {
     Long(i64),
     Object(JObject<'l>),
-}
-
-/// The class name a `decaf.rt.H` carries, if it carries one.
-fn handle_class(env: &mut JNIEnv, h: &JObject) -> Result<Option<String>, Fail> {
-    let name = env.get_field(h, "cls", "Ljava/lang/String;")?.l()?;
-    if name.is_null() {
-        return Ok(None);
-    }
-    Ok(Some(env.get_string(<&JString>::from(&name))?.into()))
 }
 
 /// The value inside a boxed number or character, or `None` for any other class.
@@ -2263,15 +2433,21 @@ fn string_value(env: &JNIEnv, string: &JString) -> Result<String, Fail> {
     let raw = env.get_raw();
     // SAFETY: this JString belongs to env's local frame. The buffer has room
     // for the entire UTF-16 region, including any unpaired surrogate.
-    let utf16 = unsafe {
+    unsafe {
         let get_len = (**raw).GetStringLength.expect("JNI GetStringLength");
         let get_region = (**raw).GetStringRegion.expect("JNI GetStringRegion");
-        let len = get_len(raw, string.as_raw());
-        let mut buf = vec![0; len as usize];
-        get_region(raw, string.as_raw(), 0, len, buf.as_mut_ptr());
-        buf
-    };
-    String::from_utf16(&utf16).map_err(|_| Fail::Refuse("unpaired UTF-16 surrogate".into()))
+        let len = get_len(raw, string.as_raw()) as usize;
+        if len <= 128 {
+            let mut stack = [0u16; 128];
+            get_region(raw, string.as_raw(), 0, len as jint, stack.as_mut_ptr());
+            String::from_utf16(&stack[..len])
+                .map_err(|_| Fail::Refuse("unpaired UTF-16 surrogate".into()))
+        } else {
+            let mut buf = vec![0u16; len];
+            get_region(raw, string.as_raw(), 0, len as jint, buf.as_mut_ptr());
+            String::from_utf16(&buf).map_err(|_| Fail::Refuse("unpaired UTF-16 surrogate".into()))
+        }
+    }
 }
 
 fn object_for_id<'l>(env: &mut JNIEnv<'l>, id: i64) -> Result<JObject<'l>, Fail> {

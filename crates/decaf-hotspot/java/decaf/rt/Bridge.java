@@ -167,16 +167,29 @@ public final class Bridge {
 
     private static final class Entry extends WeakReference<Object> implements Identity {
         final int hash;
-        final H handle;
+        final long id;
+        private volatile H handle;
         volatile boolean linked;
 
         Entry(Object object, long id) {
             super(object, COLLECTED);
-            hash = System.identityHashCode(object);
-            String enumName = object instanceof Enum<?> e ? e.name() : null;
-            String classLit = object instanceof Class<?> c ? c.getName().replace('.', '/') : null;
-            handle = new H(id, object.getClass().getName().replace('.', '/'), enumName,
-                    Lambdas.keyOf(object), classLit);
+            this.hash = System.identityHashCode(object);
+            this.id = id;
+        }
+
+        /** Built lazily: {@link #adopt} never reads handle metadata, so host returns skip it. */
+        H handle(Object object) {
+            H h = handle;
+            if (h != null) return h;
+            synchronized (this) {
+                if (handle == null) {
+                    String enumName = object instanceof Enum<?> e ? e.name() : null;
+                    String classLit = object instanceof Class<?> c ? c.getName().replace('.', '/') : null;
+                    handle = new H(id, object.getClass().getName().replace('.', '/'), enumName,
+                            Lambdas.keyOf(object), classLit);
+                }
+                return handle;
+            }
         }
 
         public int hashCode() { return hash; }
@@ -244,13 +257,13 @@ public final class Bridge {
             }
             // Native calls may themselves consult the identity table.
             try {
-                release(e.handle.id);
+                release(e.id);
             } catch (Refused shutdown) {
                 // Native admission closes before Rust asks the reaper to stop.
                 return;
             }
             synchronized (HANDLE_LOCK) {
-                int index = (int) e.handle.id;
+                int index = (int) e.id;
                 Slot slot = OBJECTS.get(index);
                 slot.live = null;
                 // A slot whose generation would wrap is retired permanently.
@@ -279,10 +292,10 @@ public final class Bridge {
         Entry e = entry(object);
         try {
             if (!e.linked) {
-                bindHandle(e.handle);
+                bindHandle(e.handle(object));
                 e.linked = true;
             }
-            return e.handle.id;
+            return e.id;
         } finally {
             Reference.reachabilityFence(object);
         }
@@ -299,7 +312,19 @@ public final class Bridge {
     public static long adopt(Object object) {
         Entry e = entry(object);
         e.linked = true;
-        return e.handle.id;
+        return e.id;
+    }
+
+    /** Called by Rust after {@link #metadata} + mint succeeds on the boxed path. */
+    static long markLinked(long id) {
+        synchronized (HANDLE_LOCK) {
+            int slot = (int) id;
+            if (slot > 0 && slot < OBJECTS.size()) {
+                Entry e = OBJECTS.get(slot).live;
+                if (e != null && e.id == id) e.linked = true;
+            }
+        }
+        return id;
     }
 
     /** Called by Rust. A collected or superseded handle has no Java referent. */
@@ -308,7 +333,7 @@ public final class Bridge {
             int slot = (int) id;
             if (slot <= 0 || slot >= OBJECTS.size()) return null;
             Entry e = OBJECTS.get(slot).live;
-            return e != null && e.handle.id == id ? e.get() : null;
+            return e != null && e.id == id ? e.get() : null;
         }
     }
 
@@ -319,7 +344,7 @@ public final class Bridge {
 
     /** Get metadata while the JNI caller still holds the original object. */
     static H metadata(Object object) {
-        return entry(object).handle;
+        return entry(object).handle(object);
     }
 
     /** The box classes, in the order a native decodes them. */
@@ -338,7 +363,7 @@ public final class Bridge {
         Integer box = BOXES.get(object.getClass());
         if (box != null) return -box;
         Entry e = entry(object);
-        return e.linked ? e.handle.id : MINT;
+        return e.linked ? e.id : MINT;
     }
 
     // ---- answers back to primitives ----------------------------------------------------------

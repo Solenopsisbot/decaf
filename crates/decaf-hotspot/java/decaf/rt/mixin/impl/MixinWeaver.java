@@ -65,6 +65,7 @@ import org.spongepowered.asm.service.MixinService;
  */
 public final class MixinWeaver implements Weaving {
     private static final AtomicBoolean OPENED = new AtomicBoolean();
+    private static final ClassFile CLASS_FILE = ClassFile.of();
     /** The class {@link #start} transforms to trigger selection; no config can name it. */
     private static final String PROBE = "decaf.rt.mixin.impl.SelectProbe";
 
@@ -90,6 +91,8 @@ public final class MixinWeaver implements Weaving {
      * Mixin has not consumed yet.)
      */
     private final Object processor;
+    private final Field configsField;
+    private final Field pendingConfigsField;
     /** How many selected configs {@link #readSelection} last read (see {@link #reselect}). */
     private int selectedRead = -1;
     /**
@@ -99,9 +102,13 @@ public final class MixinWeaver implements Weaving {
      */
     private final Set<String> candidates = new java.util.LinkedHashSet<>();
 
-    private MixinWeaver(Configs configs, Object processor) {
+    private MixinWeaver(Configs configs, Object processor) throws ReflectiveOperationException {
         this.configs = configs;
         this.processor = processor;
+        this.configsField = processor.getClass().getDeclaredField("configs");
+        this.configsField.setAccessible(true);
+        this.pendingConfigsField = processor.getClass().getDeclaredField("pendingConfigs");
+        this.pendingConfigsField.setAccessible(true);
         uncertain.addAll(configs.unwoven);
         uncertain.addAll(configs.unwovenParents);
     }
@@ -209,7 +216,7 @@ public final class MixinWeaver implements Weaving {
 
     @Override
     public void start() {
-        byte[] probe = ClassFile.of().build(ClassDesc.of(PROBE), builder -> {});
+        byte[] probe = CLASS_FILE.build(ClassDesc.of(PROBE), builder -> {});
         int before = Boundary.refusalCount();
         long counted = countedHere();
         try {
@@ -311,13 +318,18 @@ public final class MixinWeaver implements Weaving {
     /** Mixin's selected configs, prepared or still pending (see {@link #processor}). */
     @SuppressWarnings("unchecked")
     private List<Object> selectedConfigs() throws ReflectiveOperationException {
-        List<Object> out = new ArrayList<>();
-        for (String list : new String[] {"configs", "pendingConfigs"}) {
-            Field field = processor.getClass().getDeclaredField(list);
-            field.setAccessible(true);
-            out.addAll((List<Object>) field.get(processor));
-        }
+        List<Object> active = (List<Object>) configsField.get(processor);
+        List<Object> pending = (List<Object>) pendingConfigsField.get(processor);
+        List<Object> out = new ArrayList<>(active.size() + pending.size());
+        out.addAll(active);
+        out.addAll(pending);
         return out;
+    }
+
+    /** Count of selected + pending configs without allocating or reflecting on each class load. */
+    private int selectedConfigCount() throws ReflectiveOperationException {
+        return ((List<?>) configsField.get(processor)).size()
+                + ((List<?>) pendingConfigsField.get(processor)).size();
     }
 
     /**
@@ -333,7 +345,7 @@ public final class MixinWeaver implements Weaving {
     private void reselect() {
         int now;
         try {
-            now = selectedConfigs().size();
+            now = selectedConfigCount();
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException(e);
         }
@@ -458,8 +470,9 @@ public final class MixinWeaver implements Weaving {
 
     @Override
     public boolean mixinPackage(String name) {
-        for (String prefix : configs.packages) {
-            if (name.startsWith(prefix)) return true;
+        if (configs.packagePrefixes.isEmpty()) return false;
+        for (int dot = name.indexOf('.'); dot >= 0; dot = name.indexOf('.', dot + 1)) {
+            if (configs.packagePrefixes.contains(name.substring(0, dot))) return true;
         }
         return false;
     }
@@ -532,7 +545,7 @@ public final class MixinWeaver implements Weaving {
         // Decaf's own names are refused (and logged) by classBytes; none is plugin state.
         if (name.startsWith("decaf.") || name.startsWith("decaf/")) return false;
         try {
-            var model = ClassFile.of().parse(Service.classBytes(name));
+            var model = CLASS_FILE.parse(Service.classBytes(name));
             return model.fields().stream().noneMatch(f -> f.flags().has(java.lang.reflect.AccessFlag.STATIC))
                     && model.methods().stream().noneMatch(m -> m.methodName().equalsString("<clinit>"));
         } catch (Exception | LinkageError e) {
@@ -543,7 +556,7 @@ public final class MixinWeaver implements Weaving {
     /** Whether the plugin class declares an {@code acceptTargets} whose body only returns. */
     private static boolean ignoresTargets(String plugin) {
         try {
-            var model = ClassFile.of().parse(Service.classBytes(plugin));
+            var model = CLASS_FILE.parse(Service.classBytes(plugin));
             for (var method : model.methods()) {
                 if (!method.methodName().equalsString("acceptTargets")
                         || !method.methodType().equalsString("(Ljava/util/Set;Ljava/util/Set;)V")) continue;

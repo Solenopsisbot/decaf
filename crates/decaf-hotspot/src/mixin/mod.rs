@@ -61,18 +61,59 @@ pub fn config_rows(
     order: impl IntoIterator<Item = usize>,
     client: bool,
 ) -> Result<Vec<String>, String> {
-    let mut rows = Vec::new();
-    for index in order {
+    let indices: Vec<usize> = order.into_iter().collect();
+    let per_jar = |index: usize| -> Result<Vec<String>, String> {
         let path = &paths[index];
         let metadata = fabric_metadata(path)?;
         let Some(id) = metadata.get("id").and_then(Value::as_str) else {
-            continue;
+            return Ok(Vec::new());
         };
         mixinextras_matches(path, id, &metadata)?;
         let compat = compat::level(&metadata).unwrap_or(-1);
-        for config in side_configs(&metadata, client) {
-            rows.extend([id.to_owned(), config, compat.to_string(), index.to_string()]);
+        let configs = side_configs(&metadata, client);
+        let mut out = Vec::with_capacity(configs.len() * 4);
+        for config in configs {
+            out.extend([id.to_owned(), config, compat.to_string(), index.to_string()]);
         }
+        Ok(out)
+    };
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 4)
+        .min(indices.len());
+    if workers <= 1 || indices.len() < 4 {
+        let mut rows = Vec::new();
+        for index in indices {
+            rows.extend(per_jar(index)?);
+        }
+        return Ok(rows);
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<Option<Result<Vec<String>, String>>> =
+        (0..indices.len()).map(|_| None).collect();
+    let results_mu = std::sync::Mutex::new(&mut results);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= indices.len() {
+                        break;
+                    }
+                    local.push((pos, per_jar(indices[pos])));
+                }
+                let mut guard = results_mu.lock().unwrap();
+                for (pos, res) in local {
+                    guard[pos] = Some(res);
+                }
+            });
+        }
+    });
+    let mut rows = Vec::new();
+    for slot in results {
+        rows.extend(slot.expect("every jar index processed")?);
     }
     Ok(rows)
 }
@@ -137,7 +178,8 @@ fn side_configs(metadata: &Value, client: bool) -> Vec<String> {
 
 fn fabric_metadata(path: &str) -> Result<Value, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("{path}: {e}"))?;
+    let mut zip =
+        zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| format!("{path}: {e}"))?;
     let mut text = String::new();
     zip.by_name("fabric.mod.json")
         .map_err(|e| format!("{path}: fabric.mod.json: {e}"))?

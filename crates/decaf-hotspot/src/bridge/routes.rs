@@ -51,6 +51,9 @@ pub(super) struct Route {
     /// Whether any parameter is an array: only then does a call look for a Java
     /// array to import.
     pub(super) has_array_param: bool,
+    /// Whether this route is a constructor (`<init>`): only then does a call install a
+    /// freshly initialized handle value.
+    pub(super) is_constructor: bool,
     /// This route's indices in H4's model table, bound the first time a call
     /// needs them ([`Route::models`]).
     models: OnceLock<Models>,
@@ -263,6 +266,7 @@ impl Route {
                 ),
             keeps: Keeps::new(spec.kind, &spec.member, &params),
             has_array_param: params.iter().any(|p| p.starts_with('[')),
+            is_constructor: spec.member.name == "<init>",
             models: OnceLock::new(),
             interface_member: (spec.kind == RouteKind::Virtual)
                 .then(|| event_interface(&spec.member))

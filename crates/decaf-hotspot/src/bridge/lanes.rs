@@ -95,7 +95,7 @@ pub(super) fn invoke<const N: usize>(
     // route is read.
     state.ensure_models_bound()?;
     // The tables are read while the backend answers; nothing is cloned on this path.
-    let (answer, result_code, keeps) = {
+    let (answer, result_code, keeps, is_constructor) = {
         let State {
             routes,
             backend,
@@ -125,13 +125,13 @@ pub(super) fn invoke<const N: usize>(
                 args,
                 &arrays,
             )?;
-            (answer, route.result_code, route.keeps)
+            (answer, route.result_code, route.keeps, route.is_constructor)
         } else {
             let answer = dispatch(backend, handles, route, recv, args, &[])?;
-            (answer, route.result_code, route.keeps)
+            (answer, route.result_code, route.keeps, route.is_constructor)
         }
     };
-    if let Some(route) = state.routes.get(id).cloned() {
+    if is_constructor && let Some(route) = state.routes.get(id).cloned() {
         state.install_constructor(&route, recv, &answer)?;
     }
     if let Some(env) = env
@@ -187,8 +187,12 @@ macro_rules! lane {
                     }
                     let arrays = s.lane_arrays(env, &route, args)?;
                     let answer = dispatch(&mut s.backend, &s.handles, &route, recv, args, &arrays)?;
-                    s.install_constructor(&route, recv, &answer)?;
-                    s.keep_model_arguments(env, &route, recv, &args, &answer)?;
+                    if route.is_constructor {
+                        s.install_constructor(&route, recv, &answer)?;
+                    }
+                    if route.keeps != Keeps::None {
+                        s.keep_model_arguments(env, &route, recv, &args, &answer)?;
+                    }
                     answer
                 };
                 // The receiver arrives as its handle ID (0 for a static field).
