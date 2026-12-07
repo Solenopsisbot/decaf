@@ -35605,6 +35605,239 @@ impl<H: Host> Runtime<'_, H> {
             .is_some_and(|key| self.counted_text_objects.contains(&key))
     }
 
+    /// The `io_paths` row marking a virtual file whose contents the model no longer knows: a
+    /// counted call wrote to it, or may have (a write the model cannot follow, an append it
+    /// cannot re-encode, a counted copy onto it). `io_paths` persists with the files, so the
+    /// mark outlives the invocation that made it. No allocation key starts with `?`.
+    fn io_unknown_file_key(path: &str) -> String {
+        format!("?unknown-file:{path}")
+    }
+
+    /// Whether `path`'s contents are unknown ([`Self::io_unknown_file_key`]). Every call
+    /// that observes such a file is counted until a call replaces it whole (a truncating
+    /// open or write) or deletes it.
+    pub(crate) fn io_file_unknown(&self, path: &str) -> bool {
+        self.io_paths.contains_key(&Self::io_unknown_file_key(path))
+    }
+
+    pub(crate) fn io_mark_file_unknown(&mut self, path: &str) {
+        self.io_paths
+            .insert(Self::io_unknown_file_key(path), path.to_owned());
+    }
+
+    fn io_clear_file_unknown(&mut self, path: &str) {
+        self.io_paths.remove(&Self::io_unknown_file_key(path));
+    }
+
+    /// Whether any virtual file's contents are unknown ([`Self::io_unknown_file_key`]).
+    fn io_any_file_unknown(&self) -> bool {
+        use std::ops::Bound;
+        self.io_paths
+            .range::<str, _>((Bound::Included("?unknown-file:"), Bound::Unbounded))
+            .next()
+            .is_some_and(|(key, _)| key.starts_with("?unknown-file:"))
+    }
+
+    /// Count a `java.io`/`java.nio.file` call that observes a file whose contents are unknown
+    /// ([`Self::io_unknown_file_key`]): a `Files` call on it, a `File` method of it, or a
+    /// stream or scanner opened over it. Only the calls that replace the file whole (a
+    /// truncating open or write) or delete it are answered, and they make it known again.
+    fn io_unknown_file_gate(
+        &mut self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        if !self.io_any_file_unknown() {
+            return Ok(None);
+        }
+        let path = match (r.owner.as_str(), r.name.as_str()) {
+            ("java/nio/file/Files", _) if r.descriptor.starts_with("(Ljava/nio/file/Path;") => args
+                .first()
+                .filter(|value| **value != Value::Ref(None))
+                .map(|value| host_path::sandbox_canonical(host_path::path_text(value))),
+            ("java/io/File", name) if name != "<init>" => receiver
+                .and_then(|receiver| self.file_path(receiver))
+                .map(host_path::sandbox_canonical),
+            (
+                "java/io/FileInputStream"
+                | "java/io/FileOutputStream"
+                | "java/io/FileReader"
+                | "java/io/FileWriter"
+                | "java/io/PrintWriter"
+                | "java/util/Scanner",
+                "<init>",
+            ) if Self::io_constructor_names_file(r)
+                || r.descriptor.starts_with("(Ljava/nio/file/Path;") =>
+            {
+                args.first().and_then(|value| self.io_path_of(value))
+            }
+            _ => None,
+        };
+        let Some(path) = path.filter(|path| self.io_file_unknown(path)) else {
+            return Ok(None);
+        };
+        let appending = r.descriptor.ends_with("Z)V")
+            && args
+                .get(1)
+                .is_some_and(|value| expect_int(r, value).unwrap_or(0) != 0);
+        let truncating_options = || match args.last().and_then(|value| self.owned_array(value)) {
+            Some(options) => {
+                let named = |name: &str| {
+                    options.iter().any(|option| {
+                        expect_ref(option).is_some_and(|text| {
+                            text.strip_prefix("enum/java/nio/file/StandardOpenOption/")
+                                == Some(name)
+                        })
+                    })
+                };
+                options.is_empty() || (named("TRUNCATE_EXISTING") && !named("APPEND"))
+            }
+            // No option array: the default `CREATE, TRUNCATE_EXISTING, WRITE`.
+            None => true,
+        };
+        let replaces = match (r.owner.as_str(), r.name.as_str()) {
+            ("java/nio/file/Files", "delete" | "deleteIfExists") | ("java/io/File", "delete") => {
+                true
+            }
+            (
+                "java/nio/file/Files",
+                "write" | "writeString" | "newOutputStream" | "newBufferedWriter",
+            ) => truncating_options(),
+            (
+                "java/io/FileOutputStream" | "java/io/FileWriter" | "java/io/PrintWriter",
+                "<init>",
+            ) => !appending,
+            _ => false,
+        };
+        if replaces {
+            self.io_clear_file_unknown(&path);
+            return Ok(None);
+        }
+        self.host.unknown_operand_call(r).map(Some)
+    }
+
+    /// Count a write on `marker` the model cannot follow. The sink's text is then unknown
+    /// (`toString` and the like count), and so is the file it writes, for good.
+    fn io_count_sink_write(&mut self, r: &MethodRef, marker: &str) -> Result<Value, NativeError> {
+        self.mark_counted_io_sink(marker);
+        if let Some(path) = self.io_paths.get(marker).cloned() {
+            self.io_mark_file_unknown(&path);
+        }
+        self.host.unknown_operand_call(r)
+    }
+
+    /// Whether a `FileOutputStream`, `FileWriter` or `PrintWriter` constructor names the file
+    /// it opens (a `String` or `File`), rather than wrapping a stream.
+    fn io_constructor_names_file(r: &MethodRef) -> bool {
+        r.descriptor.starts_with("(Ljava/lang/String;")
+            || r.descriptor.starts_with("(Ljava/io/File;")
+    }
+
+    /// The checks a file stream's constructor makes before it opens `path` for writing. A
+    /// parent that is not a directory, or a path that is one, fails with a
+    /// `FileNotFoundException` whose text is the OS's (`strerror`), so the call is counted
+    /// rather than answered with one platform's wording; nothing was written. An append open
+    /// over contents the model does not know, over bytes that are not UTF-8, or in a charset
+    /// other than UTF-8 is counted too: the model's writer re-encodes the whole file as text,
+    /// which reproduces the existing bytes only for valid UTF-8 written back as UTF-8. The
+    /// stream then writes to the file unseen, so its contents become unknown.
+    fn io_open_for_write_checks(
+        &mut self,
+        r: &MethodRef,
+        path: &str,
+        appending: bool,
+        charset: Option<&str>,
+    ) -> Result<Option<Value>, NativeError> {
+        let canonical = host_path::sandbox_canonical(path);
+        let parent_missing = canonical.rsplit_once('/').is_some_and(|(parent, _)| {
+            !parent.is_empty() && self.file_kind(parent) != file_attributes::FileKind::Directory
+        });
+        if parent_missing || self.file_kind(&canonical) == file_attributes::FileKind::Directory {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
+        if appending
+            && (self.io_file_unknown(path)
+                || charset.is_some_and(|charset| charset != "UTF-8")
+                || self
+                    .io_file_bytes
+                    .get(path)
+                    .is_some_and(|bytes| std::str::from_utf8(bytes).is_err()))
+        {
+            self.io_mark_file_unknown(path);
+            return self.host.unknown_operand_call(r).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// The checks a `FileInputStream` or `FileReader` constructor makes before it opens
+    /// `path`. A missing file and a directory fail with a `FileNotFoundException` whose text
+    /// is the OS's (`config/x (No such file or directory)` on Linux), and a file whose
+    /// contents the model does not know cannot be read from it: all three are counted.
+    fn io_open_for_read_checks(
+        &mut self,
+        r: &MethodRef,
+        path: &str,
+    ) -> Result<Option<Value>, NativeError> {
+        let present = self.io_files.contains_key(path) || self.io_file_bytes.contains_key(path);
+        if !present
+            || self.file_kind(path) == file_attributes::FileKind::Directory
+            || self.io_file_unknown(path)
+        {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Open an appending writer that names its file (`FileWriter(path, true)`). Java opens
+    /// the file at its end, so the writer starts from the file's current contents, never
+    /// from a sink an earlier stream on the same path left behind. A missing file is
+    /// created empty, as a truncating open does. [`Self::io_open_for_write_checks`] has
+    /// already counted the opens whose existing bytes the text sink cannot carry.
+    fn io_open_append_writer(&mut self, marker: &str, path: String) -> Result<(), NativeError> {
+        let Some(bytes) = self.io_file_bytes.get(&path).cloned() else {
+            return self.io_open_writer(marker, Some(path), true);
+        };
+        let key = format!("file:{path}");
+        self.io_paths.insert(marker.to_owned(), path.clone());
+        self.io_writers
+            .insert(key.clone(), String::from_utf8(bytes).unwrap_or_default());
+        self.io_writer_bytes.remove(&key);
+        self.io_writer_charsets.insert(key, "UTF-8".into());
+        self.watch_writer_opened(&path, false);
+        Ok(())
+    }
+
+    /// Drop the per-file sink rows (`file:{path}` text, raw bytes and charset) once the last
+    /// open stream over that file closes. They belong to the open streams: a later stream on
+    /// the same path starts from the file itself, and in a session that keeps its stream
+    /// tables across invocations (`hotspot_api::HostSession`) a stale row would otherwise be
+    /// reused by the next append or carry a closed writer's charset into a new one.
+    pub(crate) fn io_release_file_sink(&mut self, marker: &str) {
+        let Some(key) = self
+            .io_sink_key(marker)
+            .filter(|key| key.starts_with("file:"))
+        else {
+            return;
+        };
+        let shared = self
+            .io_paths
+            .keys()
+            .chain(self.io_writer_sinks.keys())
+            .filter(|other| other.as_str() != marker && !other.starts_with('?'))
+            .any(|other| {
+                !self.io_closed.contains(other)
+                    && self.io_sink_key(other).as_deref() == Some(key.as_str())
+            });
+        if shared {
+            return;
+        }
+        self.io_writers.remove(&key);
+        self.io_writer_bytes.remove(&key);
+        self.io_writer_charsets.remove(&key);
+        self.counted_text_objects.remove(&key);
+    }
+
     /// Open a writer marker over `path`, or in memory when the writer wraps a
     /// stream that names no file. `truncate` is what Java does when the
     /// constructor opens the file itself; a wrapper keeps the bytes written so
@@ -35660,6 +35893,8 @@ impl<H: Host> Runtime<'_, H> {
                     // inherit bytes accumulated by the previous stream.
                     self.io_writer_bytes.remove(&format!("file:{path}"));
                     self.io_dirs.remove(&path);
+                    // The file is replaced whole, so its contents are known again.
+                    self.io_clear_file_unknown(&path);
                 }
                 format!("file:{path}")
             }
@@ -35673,9 +35908,16 @@ impl<H: Host> Runtime<'_, H> {
         } else {
             self.io_writers.entry(key.clone()).or_default();
         }
-        self.io_writer_charsets
-            .entry(key.clone())
-            .or_insert_with(|| "UTF-8".into());
+        // A truncating open is a new stream with the default charset (the constructor's own
+        // charset argument follows, `io_set_writer_charset`); only a wrapper over an open
+        // stream keeps the sink's charset.
+        if truncate {
+            self.io_writer_charsets.insert(key.clone(), "UTF-8".into());
+        } else {
+            self.io_writer_charsets
+                .entry(key.clone())
+                .or_insert_with(|| "UTF-8".into());
+        }
         if !truncate && let Some(path) = key.strip_prefix("file:") {
             self.watch_writer_opened(path, false);
         }
@@ -35760,6 +36002,10 @@ impl<H: Host> Runtime<'_, H> {
         let Some(path) = self.io_paths.get(marker).cloned() else {
             return;
         };
+        // A counted write reached this file's sink: what the file now holds is unknown.
+        if self.counted_text_objects.contains(&format!("file:{path}")) {
+            self.io_mark_file_unknown(&path);
+        }
         // FileOutputStream writes are published at each write and therefore
         // must not be replaced by the empty text sink on close.
         if marker.contains("java/io/FileOutputStream/")
@@ -36022,6 +36268,9 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<Option<Value>, NativeError> {
+        if let Some(counted) = self.io_unknown_file_gate(r, receiver, args)? {
+            return Ok(Some(counted));
+        }
         let receiver_marker = receiver
             .and_then(|receiver| {
                 expect_ref(receiver).or_else(|| host_service::stream_marker(receiver))
@@ -36635,7 +36884,24 @@ impl<H: Host> Runtime<'_, H> {
                     }
                 } else {
                     let path = args.first().and_then(|value| self.io_path_of(value));
-                    self.io_open_writer(&marker, path, !appending)?;
+                    match path {
+                        Some(path) if Self::io_constructor_names_file(r) => {
+                            let charset = args.iter().rev().find_map(|value| {
+                                expect_ref(value).and_then(|text| text.strip_prefix("charset/"))
+                            });
+                            if let Some(counted) =
+                                self.io_open_for_write_checks(r, &path, appending, charset)?
+                            {
+                                return Ok(Some(counted));
+                            }
+                            if appending {
+                                self.io_open_append_writer(&marker, path)?;
+                            } else {
+                                self.io_open_writer(&marker, Some(path), true)?;
+                            }
+                        }
+                        path => self.io_open_writer(&marker, path, !appending)?,
+                    }
                 }
                 self.io_set_writer_charset(&marker, args);
                 Ok(Some(Value::Void))
@@ -36702,19 +36968,19 @@ impl<H: Host> Runtime<'_, H> {
                     return Ok(None);
                 };
                 if r.owner == "java/io/FileInputStream" {
+                    if let Some(counted) = self.io_open_for_read_checks(r, &path)? {
+                        return Ok(Some(counted));
+                    }
                     self.io_open_reader(r, &marker, &path, true)?;
                 } else {
-                    // Opening below a parent that isn't a directory fails with a
-                    // FileNotFoundException whose text is the OS's (`strerror` on Unix,
-                    // a Windows system message there), so the call is counted rather
-                    // than answered with Linux's wording. The check still keeps the
-                    // model from silently creating a file below an absent parent.
-                    let canonical = host_path::sandbox_canonical(&path);
-                    if let Some((parent, _)) = canonical.rsplit_once('/')
-                        && !parent.is_empty()
-                        && self.file_kind(parent) != file_attributes::FileKind::Directory
-                    {
-                        return self.host.unknown_operand_call(r).map(Some);
+                    // Opening below a parent that isn't a directory, or a directory, fails
+                    // with a FileNotFoundException whose text is the OS's (`strerror` on
+                    // Unix, a Windows system message there), so the call is counted rather
+                    // than answered with Linux's wording. The check still keeps the model
+                    // from silently creating a file below an absent parent, or replacing a
+                    // directory with a file.
+                    if let Some(counted) = self.io_open_for_write_checks(r, &path, false, None)? {
+                        return Ok(Some(counted));
                     }
                     let appending = r.descriptor.ends_with("Z)V")
                         && args
@@ -36730,8 +36996,10 @@ impl<H: Host> Runtime<'_, H> {
                     }
                     // The model has no symlink table. Java redirects an append
                     // stream through a symlink to its target, so answering from
-                    // the lexical path would invent the target's contents.
+                    // the lexical path would invent the target's contents. The
+                    // stream then writes unseen, so the file's contents are unknown.
                     if appending {
+                        self.io_mark_file_unknown(&path);
                         self.host.unknown_operand_call(r)?;
                         return Ok(Some(Value::Void));
                     }
@@ -36752,6 +37020,14 @@ impl<H: Host> Runtime<'_, H> {
                 let Some(path) = args.first().and_then(|value| self.io_path_of(value)) else {
                     return Ok(None);
                 };
+                // The reader decodes UTF-8 only: another charset is counted, never decoded
+                // as UTF-8 (`FileReader(f, ISO_8859_1)` reads 0xE9 as 233, not U+FFFD).
+                if let Some(counted) = self.io_reject_non_utf8_charset(r, &r.descriptor, args)? {
+                    return Ok(Some(counted));
+                }
+                if let Some(counted) = self.io_open_for_read_checks(r, &path)? {
+                    return Ok(Some(counted));
+                }
                 self.io_open_reader(r, &marker, &path, true)?;
                 Ok(Some(Value::Void))
             }
@@ -36815,13 +37091,99 @@ impl<H: Host> Runtime<'_, H> {
                     return Ok(None);
                 };
                 let is_closed = self.io_closed.contains(&marker);
+                // `FileWriter` and `OutputStreamWriter` write through a `StreamEncoder`, and
+                // `BufferedWriter` checks its own state: each says "Stream closed" (lower
+                // case, Java's text), and `flush` after `close` fails too. A
+                // `FileOutputStream`'s native write says "Stream Closed" and its `flush` is
+                // a no-op.
+                let encoder = matches!(
+                    jar_object::key_class(&marker),
+                    Some("java/io/FileWriter" | "java/io/OutputStreamWriter")
+                );
+                let checks_open =
+                    encoder || jar_object::key_class(&marker) == Some("java/io/BufferedWriter");
+                let closed_text = if checks_open {
+                    "Stream closed"
+                } else {
+                    "Stream Closed"
+                };
+                // An encoder's `write(String)` and `write(String, int, int)` check their
+                // operands before the stream (JDK 25 `Writer.write(String)`,
+                // `StreamEncoder.write(String, int, int)`), with these exact failures.
+                if encoder
+                    && r.name == "write"
+                    && matches!(
+                        r.descriptor.as_str(),
+                        "(Ljava/lang/String;)V" | "(Ljava/lang/String;II)V"
+                    )
+                {
+                    let null = matches!(args.first(), Some(Value::Ref(None)) | None);
+                    let text = args.first().map(expect_string).unwrap_or_default();
+                    let units = text.encode_utf16().count() as i64;
+                    let (start, length) = if r.descriptor == "(Ljava/lang/String;)V" {
+                        if null {
+                            return Err(NativeError::UncaughtException {
+                                class: "java/lang/NullPointerException".into(),
+                                message: Some(
+                                    "Cannot invoke \"String.length()\" because \"str\" is null"
+                                        .into(),
+                                ),
+                                frame: None,
+                            });
+                        }
+                        (0, units)
+                    } else {
+                        let start = expect_int(r, StdHost::argument(r, args, 1)?)?;
+                        let length = expect_int(r, StdHost::argument(r, args, 2)?)?;
+                        if length < 0 {
+                            return Err(NativeError::UncaughtException {
+                                class: "java/lang/IndexOutOfBoundsException".into(),
+                                message: None,
+                                frame: None,
+                            });
+                        }
+                        if null {
+                            return Err(NativeError::UncaughtException {
+                                class: "java/lang/NullPointerException".into(),
+                                message: Some(
+                                    "Cannot invoke \"String.getChars(int, int, char[], int)\" because \"str\" is null"
+                                        .into(),
+                                ),
+                                frame: None,
+                            });
+                        }
+                        // `getChars(off, off + len, ..)`: `checkFromToIndex`, on the int sum.
+                        let end = start.wrapping_add(length);
+                        if start < 0 || start > end || i64::from(end) > units {
+                            return Err(NativeError::UncaughtException {
+                                class: "java/lang/StringIndexOutOfBoundsException".into(),
+                                message: Some(format!(
+                                    "Range [{start}, {end}) out of bounds for length {units}"
+                                )),
+                                frame: None,
+                            });
+                        }
+                        (i64::from(start), i64::from(length))
+                    };
+                    if is_closed {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/io/IOException".into(),
+                            message: Some(closed_text.into()),
+                            frame: None,
+                        });
+                    }
+                    let slice = slice_utf16(text, start as i32, length as i32);
+                    self.io_write(&marker, &slice)?;
+                    return Ok(Some(Value::Void));
+                }
                 let file_output_byte_array = r.owner == "java/io/FileOutputStream"
                     && r.name == "write"
                     && matches!(r.descriptor.as_str(), "([B)V" | "([BII)V");
-                if is_closed && !file_output_byte_array && r.name != "close" && r.name != "flush" {
+                let open_check = r.name != "close" && (r.name != "flush" || checks_open);
+                if is_closed && !file_output_byte_array && open_check {
                     return Err(NativeError::UncaughtException {
                         class: "java/io/IOException".into(),
-                        message: Some("Stream Closed".into()),
+                        message: Some(closed_text.into()),
                         frame: None,
                     });
                 }
@@ -36868,7 +37230,9 @@ impl<H: Host> Runtime<'_, H> {
                                 frame: None,
                             });
                         }
-                        if is_closed {
+                        // Native `writeBytes` returns on a zero length before it looks at
+                        // the descriptor, so an empty write after `close` succeeds.
+                        if is_closed && len > 0 {
                             return Err(NativeError::UncaughtException {
                                 class: "java/io/IOException".into(),
                                 message: Some("Stream Closed".into()),
@@ -36896,14 +37260,14 @@ impl<H: Host> Runtime<'_, H> {
                                 frame: None,
                             });
                         }
-                        if is_closed {
+                        let values = self.array(array).map(std::borrow::Cow::into_owned)?;
+                        if is_closed && !values.is_empty() {
                             return Err(NativeError::UncaughtException {
                                 class: "java/io/IOException".into(),
                                 message: Some("Stream Closed".into()),
                                 frame: None,
                             });
                         }
-                        let values = self.array(array).map(std::borrow::Cow::into_owned)?;
                         let bytes = values
                             .iter()
                             .map(|value| match value {
@@ -36952,7 +37316,7 @@ impl<H: Host> Runtime<'_, H> {
                                 self.io_write(&marker, &text)?;
                                 Value::Void
                             }
-                            None => self.host.unknown_operand_call(r)?,
+                            None => self.io_count_sink_write(r, &marker)?,
                         }
                     }
                     ("write", "(I)V") if r.owner == "java/io/FileOutputStream" => {
@@ -36970,6 +37334,19 @@ impl<H: Host> Runtime<'_, H> {
                             .unwrap_or(0);
                         self.io_write_binary(&marker, &[code as u8]);
                         Value::Void
+                    }
+                    ("write", "(I)V") if encoder => {
+                        // `Writer.write(int)` writes `(char) c`, the low 16 bits. A lone
+                        // surrogate waits in the encoder for its pair (or becomes the
+                        // charset's replacement), which the model's text cannot hold.
+                        let code = expect_int(r, StdHost::argument(r, args, 0)?)? as u16;
+                        match char::from_u32(u32::from(code)) {
+                            Some(unit) => {
+                                self.io_write(&marker, &unit.to_string())?;
+                                Value::Void
+                            }
+                            None => self.io_count_sink_write(r, &marker)?,
+                        }
                     }
                     ("write", "(I)V") => {
                         let code = args
@@ -37076,6 +37453,7 @@ impl<H: Host> Runtime<'_, H> {
                         if !self.io_closed.contains(&marker) {
                             self.io_commit(&marker);
                             self.io_closed.insert(marker.clone());
+                            self.io_release_file_sink(&marker);
                         }
                         Value::Void
                     }
@@ -37233,9 +37611,13 @@ impl<H: Host> Runtime<'_, H> {
                                     || offset as usize > array_len
                                     || length as usize > array_len.saturating_sub(offset as usize)
                                 {
+                                    // `readNBytes` and a channel stream check with
+                                    // `Objects.checkFromIndexSize`; `FileInputStream.read`
+                                    // is native `readBytes`, whose exception has no text.
+                                    let native = r.name == "read" && !channel_stream;
                                     return Err(NativeError::UncaughtException {
                                         class: "java/lang/IndexOutOfBoundsException".into(),
-                                        message: Some(format!(
+                                        message: (!native).then(|| format!(
                                             "Range [{offset}, {offset} + {length}) out of bounds for length {array_len}"
                                         )),
                                         frame: None,
@@ -37245,9 +37627,9 @@ impl<H: Host> Runtime<'_, H> {
                             } else {
                                 (0, array_len)
                             };
-                            if self.io_closed.contains(&marker)
-                                && !(r.name == "readNBytes" && length == 0)
-                            {
+                            // A zero-length read answers 0 before either stream looks at
+                            // its file (JDK 25: `readBytes`, `ChannelInputStream.read`).
+                            if self.io_closed.contains(&marker) && length != 0 {
                                 return Err(closed_error());
                             }
                             if length == 0 {
@@ -37432,6 +37814,24 @@ impl<H: Host> Runtime<'_, H> {
                 if !self.string_readers.contains_key(&marker) {
                     return Ok(None);
                 }
+                // Every modelled reader (`StreamDecoder`, `BufferedReader`, `StringReader`)
+                // checks it is open first and fails with Java's own text; `close` again
+                // does nothing.
+                if self.io_closed.contains(&marker)
+                    && matches!(
+                        (r.name.as_str(), r.descriptor.as_str()),
+                        ("read", "()I")
+                            | ("readLine", "()Ljava/lang/String;")
+                            | ("ready", "()Z")
+                            | ("skip", "(J)J")
+                    )
+                {
+                    return Err(NativeError::UncaughtException {
+                        class: "java/io/IOException".into(),
+                        message: Some("Stream closed".into()),
+                        frame: None,
+                    });
+                }
                 if r.name != "close"
                     && let Some(length) = self.io_reader_errors.get(&marker)
                 {
@@ -37497,7 +37897,10 @@ impl<H: Host> Runtime<'_, H> {
                             .insert(marker.clone(), String::from_utf16_lossy(&units));
                         Value::Long(skipped as i64)
                     }
-                    ("close", "()V") => Value::Void,
+                    ("close", "()V") => {
+                        self.io_closed.insert(marker.clone());
+                        Value::Void
+                    }
                     _ => return Ok(None),
                 }))
             }
@@ -41106,6 +41509,10 @@ impl<H: Host> Runtime<'_, H> {
             && let Some(marker) = jar_object::object_key(receiver)
         {
             self.mark_counted_io_sink(marker);
+            // The write reached the file unseen: its contents are unknown from now on.
+            if let Some(path) = self.io_paths.get(marker).cloned() {
+                self.io_mark_file_unknown(&path);
+            }
         }
         if r.owner == "java/util/StringJoiner"
             && matches!(r.name.as_str(), "add" | "merge")

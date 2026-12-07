@@ -63,6 +63,13 @@ impl<H: Host> Runtime<'_, H> {
         ) else {
             return Ok(None);
         };
+        // Either end's contents unknown (`Runtime::io_file_unknown`): counted, and both ends
+        // stay unknown, since the copy or move may have happened.
+        if self.io_file_unknown(&source) || self.io_file_unknown(&target) {
+            self.io_mark_file_unknown(&source);
+            self.io_mark_file_unknown(&target);
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         let source_display = args
             .first()
             .map(crate::runtime::host_path::path_text)
