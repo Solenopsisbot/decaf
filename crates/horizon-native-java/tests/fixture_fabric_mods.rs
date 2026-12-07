@@ -155,8 +155,28 @@ fn all_mods_lists_the_runs_containers_in_mod_id_order() {
     assert_eq!(
         text(&run, &mut host, "ids"),
         "alpha,beta,fabric-api,fabric-api-base,fabric-command-api-v2,\
-         fabric-lifecycle-events-v1,fabric-resource-loader-v1,fabricloader,gamma,java,\
+         fabric-lifecycle-events-v1,fabric-resource-loader-v0,fabric-resource-loader-v1,\
+         fabricloader,gamma,java,\
          minecraft,mixinextras"
+    );
+    assert_eq!(
+        host.unknown_host_call_count(),
+        0,
+        "{:?}",
+        host.unknown_host_calls()
+    );
+}
+
+/// `fabric-resource-loader-v0` is a module Fabric API 26.3 still ships (deprecated), so the
+/// host answers it as a loaded mod, with the metadata of the v0 jar bundled in
+/// `fabric-api-0.165.0+26.3`.
+#[test]
+fn fabric_resource_loader_v0_is_loaded_with_its_bundled_metadata() {
+    let run = build("frl-v0");
+    let mut host = host(&run, Some("26.3"));
+    assert_eq!(
+        text(&run, &mut host, "resourceLoaderV0"),
+        "true,3.3.27+4fc5413f5d,Fabric Resource Loader (v0),true"
     );
     assert_eq!(
         host.unknown_host_call_count(),

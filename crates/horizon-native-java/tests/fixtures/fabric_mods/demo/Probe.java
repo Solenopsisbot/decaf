@@ -15,6 +15,16 @@ public final class Probe {
         return out.toString();
     }
 
+    /** isModLoaded, version and name of the deprecated v0 module, then getModContainer's presence. */
+    public static String resourceLoaderV0() {
+        FabricLoader loader = FabricLoader.getInstance();
+        ModContainer container = loader.getModContainer("fabric-resource-loader-v0").get();
+        return loader.isModLoaded("fabric-resource-loader-v0") + ","
+            + container.getMetadata().getVersion().getFriendlyString() + ","
+            + container.getMetadata().getName() + ","
+            + loader.getModContainer("fabric-resource-loader-v0").isPresent();
+    }
+
     public static String describe() {
         StringBuilder out = new StringBuilder();
         for (ModContainer container : FabricLoader.getInstance().getAllMods()) {

@@ -16,6 +16,7 @@ public final class OracleMain {
         // The texts of the built-in mods' metadata and of the other fixtures' mods.
         "1.2.3", "1.2.0+mc26.3", "0.1", "2.0-beta.1", "0.19.5", "0.5.5", "0.165.0+26.3",
         "2.0.6+fcdff87f5d", "3.1.2+fcdff87f5d", "4.1.9+ffef5f675d", "3.1.0+5af7744b5d",
+        "3.3.27+4fc5413f5d",
         "",
     };
 
