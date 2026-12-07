@@ -1066,6 +1066,93 @@ python3 crates/decaf-hotspot/tools/scale/vanilla/vanilla_table.py OUT/result.jso
 `PACKS_DIR` holds `pack10.txt`, `pack23.txt`, `pack50.txt` and `pack200.txt` (one jar path per line, from `hotspot_pack_bench.make_replicas`). The Mojang jar, its libraries,
 Fabric files, packs and generated worlds are kept in `scratch/` only and are never committed. `result-2026-12-07.json` drops `peak_mib` (an `ru_maxrss` of all children, wrong across cells) and the log tails.
 
+## Sunrise's own footprint
+
+*Measured 2026-12-08 on cytonic (Ryzen 7 3700X, 32 GB; loadavg 2–4). Question left open by "Against vanilla Fabric": what does Sunrise, the engine
+without Decaf, cost? Decaf + Sunrise only beats vanilla if Sunrise is smaller than roughly vanilla minus Decaf.*
+
+### What was measured, and what was not
+
+- **(a) Done: Sunrise's dedicated server, no mods.** Sunrise has one: `sunrise-server` (a small supervisor that starts the game binary `sunrise-client`
+  as a headless engine and hosts a server; `sunrise-server init|run|start|status ...`). It is the apples-to-apples match for the vanilla dedicated server.
+  The numbers are for the **engine process** (`sunrise-client`); the supervisor adds about 6.5 MiB RSS (2.5 MiB PSS) on top.
+- **(b) Not needed**: there is a server mode, so no client/integrated-server or renderer/GPU split was measured.
+- **(c) Not done: Decaf's mod loaded with no Java mods.** The mod is linked into the game binary by `cargo sunrise-mod run`, which needs a local build of `mod/`
+  (barred for this task), and no prebuilt Decaf-linked binary at this pin exists on cytonic. **Decaf's cost on top of Sunrise is therefore not measured here;
+  the bottom line below adds the two numbers, and that sum is an assumption** (the 209 MiB is Decaf's own process, not Decaf inside Sunrise's).
+- Vanilla client numbers were not measured (they need a Mojang client jar and a launcher account; not worth it for a server comparison).
+
+### Pin, binary, resources
+
+| | |
+|---|---|
+| Decaf's Sunrise pin (`mod/sunrise-mod.toml`) | `3d34bbe63d71bb24c098c1e4021ef866be12fe2d`, game 26.3, SDK `sdk-3d34bbe63d71bb24c098c1e4021ef866be12fe2d` |
+| **Binary actually run** | the launcher's *developer* release, source revision **`7a489357de72e4db09f13a67a49882fcaf3c7197`** (installed 2026-11-20, 4 days older than the pin): `launcher-home/versions/developer-4f67f177…/sunrise-server` and `sunrise-client` |
+| Why not the pin's binary | the pinned SDK release ships the engine as rlibs plus a 7 KiB `sunrise-client` stub; a runnable game at the pin only exists after `cargo sunrise-mod run` links it with a mod (a local build). No standalone prebuilt game at `3d34bbe` is on this machine. **Read the numbers as "Sunrise about 4 days before the pin"**, and re-measure if the engine changed a lot in between. |
+| Prepared resources | `prepared-3d34` (output_version 8: the 2611 prepare plus sounds), copied to scratch; the 7a48935 binary accepted it |
+| World / settings | fresh world each run (`W`), seed `1234`, survival, `view_distance = 10`, `simulation_distance = 10`, offline mode, **no player joins**, so only the spawn area is loaded (the vanilla cells used a pre-generated world, also with no players, same seed and view distance 10) |
+| Config variants | `low_memory = false` (default) and `true` (Sunrise's own knob: no transparent huge pages) |
+
+### Commands
+
+```
+# once: scratch server dir (own XDG/HOME, never ~/.minecraft; resources copied from the rig's prepared-3d34)
+SRV=.../launcher-home/versions/developer-4f67f177.../sunrise-server
+$SRV --dir srv init --eula --world W --seed 1234 --port 25599 --no-whitelist --offline --yes
+#   then in srv/server.toml:  [engine] resources = "<scratch>/prepared"
+# per run (x3 for low_memory=false and =true), each in its own scope, with no network, a fresh world dir:
+systemd-run --user --scope -q -p MemoryMax=14G -p MemorySwapMax=0 \
+  unshare -rn  measure.sh LABEL LOW RUN
+# measure.sh: `ip link set lo up` (loopback only), HOME/XDG_*/SUNRISE_HOME in scratch, `$SRV --dir RUNDIR run &`,
+#   wait for "Done (", find the `sunrise-client` child with `ps -eo pid,ppid,comm`, sample VmRSS/VmHWM from
+#   /proc/PID/status and Pss/Pss_Anon/Pss_File from /proc/PID/smaps_rollup at Done+1 s and again at Done+60 s idle,
+#   then SIGINT the supervisor and kill whatever is left.
+```
+
+The scripts live in the session scratchpad only (they hard-code scratch paths), not in the repo.
+
+### Numbers (median of 3, MiB, engine process only)
+
+| Config | Moment | RSS | PSS | PSS anon | Peak (`VmHWM`) | Server's own `Done` |
+|---|---|---:|---:|---:|---:|---:|
+| `low_memory=false` | Done + 1 s | 459.6 | 422.6 | 388.4 | 487.4 | 0.94–1.08 s |
+| `low_memory=false` | after 60 s idle | **415.5** | 379.5 | 344.4 | 487.4 | |
+| `low_memory=true` | Done + 1 s | 457.3 | 453.9 | 387.0 | 483.8 | 0.93–1.07 s |
+| `low_memory=true` | after 60 s idle | **413.6** | 410.3 | 343.2 | 483.8 | |
+
+Per-run RSS at Done + 1 s: 472.8 / 470.6 / 470.2 (default), 468.3 / 468.6 / 462.8 (`low_memory`). After idle: 427.8 / 425.1 / 425.5 and 423.5 / 423.8 / 418.6.
+RSS falls about 45 MiB between Done and 60 s idle (start-up scratch is returned), so the idle number is the steady one; peak is the start-up high-water mark.
+PSS is not comparable between the two configs: PSS-file is 35 MiB in the first two default runs and 69 MiB in the other four (the same resource files mapped differently; file cache state), so
+use RSS and PSS-anon (344 MiB either way). `low_memory` changes nothing measurable in RSS here (THP is not forced on this box). 34 threads at Done, 33 idle.
+
+**No network.** Each run was inside `unshare -rn` (loopback only) in a `systemd-run --user --scope` with `MemoryMax=14G`, `MemorySwapMax=0`. Grepping all six logs for `services` / `minecraftservices` / `Services keys`:
+every run has exactly one line, `Failed to request Minecraft Services public key`, i.e. the key fetch was attempted and failed offline; nothing else mentions a network service, and nothing connected.
+
+### Bottom line against vanilla Fabric (84 mods)
+
+Same-machine numbers, MiB RSS, dedicated servers with no players:
+
+| | RSS |
+|---|---:|
+| Vanilla Fabric, 84 mods, `lowmem`, at `Done` | 396 |
+| Vanilla Fabric, 84 mods, default JVM flags, at `Done` | 806 |
+| **Sunrise alone**, no mods, idle (steady state) | **~415** (peak 487) |
+| Decaf's 84-mod layer, after entrypoints (`17d0bae75`) | ~209 |
+| **Sunrise + Decaf (sum, assumed)** | **~625** (peak ~700 if the two peaks coincide) |
+
+- **Sunrise by itself already uses more than vanilla Fabric with all 84 mods under `lowmem`** (415 vs 396 MiB), before Decaf adds anything. So against the `lowmem` bar, **Sunrise + Decaf does not win on memory: about 625 MiB against 396, roughly 1.6×.** To beat it, Sunrise plus Decaf would need to lose about 230 MiB.
+- Against vanilla at **default JVM flags** (806 MiB), the sum (~625 MiB) is about 180 MiB lower. That is a fair comparison only for a player who runs `java -jar server.jar` with no tuning; the `lowmem` profile is the honest bar, since it is what Decaf itself uses.
+- Most of Sunrise's RSS is anonymous memory (PSS-anon 344 MiB at idle): the loaded resource tables (35,723 block states, 1,658 items, worldgen data), not the world, which is only 248 kB and tiny at spawn. A busy world with players will use more; vanilla grows too, and neither side was loaded here.
+- Time: Sunrise's server says `Done` in about 1 s of its own timer; wall time from launch to ready was a few seconds (resources load in about 1.3 s). Vanilla Fabric needs 10–11 s at 84 mods. That is Sunrise's real advantage in this comparison.
+
+### Caveats
+
+- The engine is revision `7a48935`, not the pin `3d34bbe` (see above).
+- Server mode, not client; no GPU/renderer memory is counted (a headless engine). A player on the Sunrise client would add the renderer (GPU buffers and a 256 MiB block-sprite budget, per the client's log).
+- Sunrise + Decaf is a sum of two separately measured processes: Decaf inside the engine will not cost exactly 209 MiB (shared allocator arenas, the JVM next to the engine's own heap). Measuring that needs a build of `mod/`.
+- Fresh generated world with spawn chunks only, against vanilla's pre-generated world; both without players, `view_distance = 10`, offline.
+- Three runs per cell; the spread in RSS was under 3% (8 MiB).
+
 ## Reproduce
 
 ```
