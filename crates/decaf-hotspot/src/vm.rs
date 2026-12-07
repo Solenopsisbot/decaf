@@ -296,6 +296,8 @@ impl Vm {
         }
         let args = args.build().inspect_err(|_| {
             STARTED.store(false, Ordering::Release);
+            // No VM will ever finish a recording this launch began.
+            crate::archive::abandon();
         })?;
         let dir = if cfg!(windows) {
             "bin/server"
@@ -309,7 +311,8 @@ impl Vm {
         if matches!(result, Err(StartJvmError::LoadError(..))) {
             STARTED.store(false, Ordering::Release);
         }
-        Ok(Self(result?))
+        // A VM that never came up recorded nothing: drop the staging directory now.
+        Ok(Self(result.inspect_err(|_| crate::archive::abandon())?))
     }
 
     /// One guard per native thread. Reuse it for nested calls to keep local refs valid.
@@ -333,6 +336,7 @@ impl Vm {
     /// # Safety
     /// The caller must uphold the same contract as `destroy`.
     pub unsafe fn destroy_bounded(self, deadline: std::time::Duration) -> Result<(), VmError> {
+        let started = std::time::Instant::now();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("decaf-vm-shutdown".into())
@@ -345,8 +349,10 @@ impl Vm {
             Ok(result) => {
                 // A launch that recorded a `selective` archive's class list dumps it now that
                 // its VM is gone (docs/hotspot/vm.md, "Selective archive").
+                // The dump may use only what is left of the caller's deadline, so this call
+                // never returns later than `deadline` because of it.
                 if result.is_ok() {
-                    crate::archive::finish();
+                    crate::archive::finish(deadline.saturating_sub(started.elapsed()));
                 }
                 result
             }

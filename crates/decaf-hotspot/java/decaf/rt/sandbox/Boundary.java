@@ -394,6 +394,13 @@ public final class Boundary {
 
         private Object guarded(Object[] args) throws Throwable {
             Object receiver = isStatic ? null : args[0];
+            if (receiver instanceof MethodHandles.Lookup home && lookup.lookupClass().getClassLoader() instanceof ModClassLoader mod) {
+                // A lookup on a class some other loader defines (`in`, or one that already is) finds
+                // classes through that loader, around the mod loader (docs/hotspot/mixin.md,
+                // "Skipping the bootstrap"): the same handle as `Class.getClassLoader()`.
+                Class<?> into = name.equals("in") && args[1] instanceof Class<?> c ? c : home.lookupClass();
+                if (into.getClassLoader() != null && into.getClassLoader() != mod) mod.reachedParent("MethodHandles$Lookup#" + name);
+            }
             if (receiver instanceof AccessibleObject && receiver instanceof Member member) {
                 if (name.equals("setAccessible") || name.equals("trySetAccessible")) {
                     if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) requireLocal(member.getDeclaringClass());

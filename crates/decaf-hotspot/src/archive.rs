@@ -246,6 +246,7 @@ fn select(config: &VmConfig, mode: &str, root: &Path) -> io::Result<Selected> {
         }
         return Err(refused());
     }
+    sweep_stale_stages(root);
     let stage = tempfile::tempdir_in(root)?;
     if mode == "selective" {
         // Nothing to train on yet: this launch is the training run. The dump waits for its
@@ -284,14 +285,46 @@ fn select(config: &VmConfig, mode: &str, root: &Path) -> io::Result<Selected> {
 /// under its key. Called by `Vm::destroy` once the VM is gone, so a launch's own timing never
 /// includes it. Every failure only leaves the next launch to record again: the launch that
 /// recorded the list already ran, correctly, without the archive.
-pub(crate) fn finish() {
+///
+/// `budget` bounds the whole dump: past it the dump process is killed and nothing is published.
+pub(crate) fn finish(budget: std::time::Duration) {
     let Some(pending) = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
-    match pending.publish() {
+    match pending.publish(budget) {
         Ok(Some(path)) => eprintln!("Decaf: trained selective archive {}", path.display()),
         Ok(None) => {}
         Err(e) => eprintln!("Decaf: selective archive not trained: {e}"),
+    }
+}
+
+/// Forget a recording whose VM never started (its staging directory goes with it).
+pub(crate) fn abandon() {
+    drop(PENDING.lock().unwrap_or_else(|e| e.into_inner()).take());
+}
+
+/// How old a `.tmp*` staging directory must be before a launch removes it. A recording launch
+/// keeps its directory for as long as its VM lives, without holding the key's lock, so only a
+/// directory nobody has touched for a day is taken to belong to a dead launch.
+const STALE_STAGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove staging directories an unclean shutdown left behind (a killed launch, a failed
+/// `Vm::create`). Called under the key's lock; every failure is ignored, it only saves disk.
+fn sweep_stale_stages(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry.file_name().to_string_lossy().starts_with(".tmp")
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > STALE_STAGE);
+        if stale {
+            let _ = fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -301,7 +334,7 @@ impl Pending {
         self.stage.path().join("classes")
     }
 
-    fn publish(self) -> io::Result<Option<PathBuf>> {
+    fn publish(self, budget: std::time::Duration) -> io::Result<Option<PathBuf>> {
         let list = self.list();
         if list.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
             return Err(io::Error::other("the launch recorded no class list"));
@@ -335,22 +368,43 @@ impl Pending {
             ));
         }
         let archive = self.stage.path().join("cache");
-        let output = Command::new(self.java_home.join("bin/java"))
-            .args(&self.options)
+        // The launch's own options, minus every `-Xlog`: its `file=` outputs would be truncated
+        // by this process (a launch's `-Xlog:class+load:file=` log is the user's to keep).
+        let log = self.stage.path().join("dump.log");
+        let out = fs::File::create(&log)?;
+        let mut child = Command::new(self.java_home.join("bin/java"))
+            .args(self.options.iter().filter(|o| !o.starts_with("-Xlog")))
             .arg("-cp")
             .arg(&self.class_path)
             .env_remove("JDK_JAVA_OPTIONS")
             .arg("-Xshare:dump")
             .arg(format!("-XX:SharedClassListFile={}", list.display()))
             .arg(format!("-XX:SharedArchiveFile={}", archive.display()))
-            .output()?;
-        if !output.status.success() {
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .spawn()?;
+        let began = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if began.elapsed() >= budget {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::other(format!(
+                    "dump did not finish within {budget:?}"
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        if !status.success() {
             return Err(io::Error::other(format!(
-                "dump exited {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
+                "dump exited {status}: {}",
+                fs::read_to_string(&log).unwrap_or_default()
             )));
         }
+        let _ = fs::remove_file(&log);
         if archive.metadata()?.len() == 0 {
             return Err(io::Error::other("empty archive"));
         }
@@ -429,6 +483,9 @@ pub(crate) fn managed_options(config: &VmConfig) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Long enough for the fixture's shell-script "JDK".
+    const TEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
     #[test]
     fn release_flags_and_order_are_archive_inputs() {
@@ -510,7 +567,7 @@ mod tests {
         let (home, config, root) = selective_fixture();
         let pending = recording(&config, &root);
         fs::write(pending.list(), "java/lang/Object id: 0\n").unwrap();
-        let first = pending.publish().unwrap().expect("trained");
+        let first = pending.publish(TEST_BUDGET).unwrap().expect("trained");
         assert_eq!(fs::read_to_string(&first).unwrap(), "dumped\n");
         let Selected::Archive(mapped) = select(&config, "selective", &root).unwrap() else {
             panic!("a valid archive was not used");
@@ -534,7 +591,7 @@ mod tests {
                 .unwrap()
         );
         fs::write(pending.list(), "java/lang/Object id: 0\n").unwrap();
-        let second = pending.publish().unwrap().expect("retrained");
+        let second = pending.publish(TEST_BUDGET).unwrap().expect("retrained");
         assert_ne!(first, second);
         assert!(first.is_file(), "the old archive is left alone");
 
@@ -543,7 +600,7 @@ mod tests {
         let pending = recording(&config, &root);
         fs::write(pending.list(), "java/lang/Object id: 0\n").unwrap();
         pending
-            .publish()
+            .publish(TEST_BUDGET)
             .unwrap()
             .expect("a damaged archive is replaced");
         assert_eq!(fs::read_to_string(&second).unwrap(), "dumped\n");
@@ -581,11 +638,78 @@ mod tests {
     fn selective_publishes_nothing_without_a_class_list() {
         let (_home, config, root) = selective_fixture();
         let pending = recording(&config, &root);
-        assert!(pending.publish().is_err());
+        assert!(pending.publish(TEST_BUDGET).is_err());
         assert!(matches!(
             select(&config, "selective", &root).unwrap(),
             Selected::Recording(_)
         ));
+    }
+
+    /// The dump must not run with the launch's `-Xlog` options: a `file=` output would be
+    /// truncated by it. The fixture "JDK" records the arguments it was given.
+    #[test]
+    fn the_dump_gets_none_of_the_launchs_xlog_options() {
+        let (home, mut config, root) = selective_fixture();
+        let log = home.path().join("launch.log");
+        fs::write(&log, "the launch's own log").unwrap();
+        config.options.push(format!("-Xlog:class+load:file={}", log.display()));
+        let java = home.path().join("bin/java");
+        fs::write(
+            &java,
+            format!(
+                "#!/bin/sh\necho \"$@\" > {}\nfor a in \"$@\"; do case \"$a\" in -XX:SharedArchiveFile=*) echo dumped > \"${{a#*=}}\";; esac; done\n",
+                home.path().join("args").display()
+            ),
+        )
+        .unwrap();
+        let pending = recording(&config, &root);
+        fs::write(pending.list(), "java/lang/Object id: 0\n").unwrap();
+        pending.publish(TEST_BUDGET).unwrap().expect("trained");
+        let args = fs::read_to_string(home.path().join("args")).unwrap();
+        assert!(args.contains("-Xmx512m") && args.contains("-Xshare:dump"), "{args}");
+        assert!(!args.contains("-Xlog"), "{args}");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "the launch's own log");
+    }
+
+    /// A dump that outlasts its budget is killed and publishes nothing, so shutdown never waits
+    /// for it past the caller's deadline.
+    #[test]
+    fn a_dump_past_its_budget_is_killed_and_publishes_nothing() {
+        let (home, config, root) = selective_fixture();
+        fs::write(home.path().join("bin/java"), "#!/bin/sh\nsleep 30\n").unwrap();
+        let pending = recording(&config, &root);
+        fs::write(pending.list(), "java/lang/Object id: 0\n").unwrap();
+        let began = std::time::Instant::now();
+        let err = pending
+            .publish(std::time::Duration::from_millis(200))
+            .unwrap_err();
+        assert!(err.to_string().contains("did not finish"), "{err}");
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+        assert!(matches!(
+            select(&config, "selective", &root).unwrap(),
+            Selected::Recording(_)
+        ));
+    }
+
+    /// Staging directories of dead launches are swept (a day old), a live one's is not, and a
+    /// recording whose VM never started is dropped with its directory.
+    #[test]
+    fn stale_staging_directories_are_swept_and_an_abandoned_recording_is_dropped() {
+        let (_home, config, root) = selective_fixture();
+        let old = root.join(".tmpOLD");
+        let fresh = root.join(".tmpFRESH");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&fresh).unwrap();
+        let day_and_a_bit = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+        fs::File::open(&old).unwrap().set_modified(day_and_a_bit).unwrap();
+        let pending = recording(&config, &root);
+        assert!(!old.exists(), "a stale staging directory is removed");
+        assert!(fresh.exists(), "a recent one may belong to a running launch");
+        let stage = pending.stage.path().to_path_buf();
+        *PENDING.lock().unwrap() = Some(pending);
+        abandon();
+        assert!(!stage.exists(), "an abandoned recording leaves no directory");
+        assert!(PENDING.lock().unwrap().is_none());
     }
 
     /// Each profile, with the property `Vm::create` adds to every launch, can be archived.

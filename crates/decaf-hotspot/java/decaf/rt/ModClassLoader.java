@@ -596,6 +596,14 @@ public class ModClassLoader extends URLClassLoader {
         });
     }
 
+    /**
+     * Mod code just took a handle to a loader other than this one (a parent-defined class's
+     * {@code getClassLoader()}, a module's, a protection domain's, the thread's context loader).
+     * With it the mod can name a class the parent supplies without going through
+     * {@link #loadClass}, so a loader whose Mixin is still unbooted boots it now. A no-op here.
+     */
+    public void reachedParent(String how) {}
+
     public boolean isShim(String name) {
         return shims.containsKey(name);
     }

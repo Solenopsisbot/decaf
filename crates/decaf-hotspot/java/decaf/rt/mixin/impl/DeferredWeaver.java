@@ -66,11 +66,14 @@ final class DeferredWeaver implements Weaving {
         uncertain.addAll(configs.unwovenParents);
     }
 
-    /** The booted weaver once there is one this thread may use, waiting for another thread's boot. */
+    /**
+     * The booted weaver once there is one this thread may use. While another thread boots, this
+     * one waits for it (the monitor is held for the whole boot), so no thread runs against a
+     * half-booted Mixin or sees "not booted" for a boot that is in flight.
+     */
     private MixinWeaver real() {
-        MixinWeaver r = real;
-        if (r == null) return null;
-        if (!ready && booting != Thread.currentThread()) {
+        Thread other = booting;
+        if (other != null && other != Thread.currentThread()) {
             synchronized (boot) {
                 // The boot finished (or failed) while this thread waited for the monitor.
             }
@@ -111,12 +114,25 @@ final class DeferredWeaver implements Weaving {
 
     @Override
     public void loading(String name) {
-        if (ready) return;
-        if (name.startsWith("org.spongepowered.") || name.startsWith("com.llamalad7.mixinextras.")) {
-            // The boot's own loads (Mixin's service reading a plugin through the mod loader).
-            if (booting == Thread.currentThread()) return;
-            bootNow("a mod class asked for " + name);
+        if (!name.startsWith("org.spongepowered.") && !name.startsWith("com.llamalad7.mixinextras.")) return;
+        // The boot's own loads (Mixin's service reading a plugin through the mod loader).
+        if (booting == Thread.currentThread()) return;
+        if (failure != null) {
+            // A failed boot leaves Mixin in an unknown state: every later Mixin load is
+            // counted and refused, as every weave is, never answered from half a boot.
+            count(name);
+            throw new Refused("Mixin: " + failure);
         }
+        if (!ready) bootNow("a mod class asked for " + name);
+    }
+
+    @Override
+    public void reachedParent(String how) {
+        // The mod holds a loader that is not the mod loader: it can name Mixin classes without
+        // asking the mod loader, which is where loading() boots. Boot first, as for a Mixin class.
+        if (booting == Thread.currentThread()) return;
+        if (failure != null) throw new Refused("Mixin: " + failure);
+        if (!ready) bootNow("a mod took a class loader handle: " + how);
     }
 
     @Override

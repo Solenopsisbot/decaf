@@ -164,8 +164,15 @@ final class Configs {
     }
 
     private void add(String path, String modId, int compat, JsonObject config) {
+        // Decide first, from the document as the mod wrote it: add() reduces its lists below.
+        // The host's own MixinExtras config names a plugin that only boots MixinExtras itself;
+        // a booted Mixin runs it, an unbooted one has nothing for it to serve.
+        if (!modId.equals(MIXINEXTRAS_ID)) blockers.addAll(blockedBy(path, config));
         String pkg = config.has("package") && config.get("package").isJsonPrimitive()
                 ? config.get("package").getAsString() : "";
+        // Mixin appends a dot to a package that lacks one and compares class names against that:
+        // "a.b" and "a.b." name one package, and entries are "a.b" + "." + entry either way.
+        if (pkg.endsWith(".")) pkg = pkg.substring(0, pkg.length() - 1);
         if (!pkg.isEmpty()) packagePrefixes.add(pkg);
         boolean required = config.get("required") instanceof JsonElement r && r.isJsonPrimitive() && r.getAsBoolean();
         int keptHere = 0, droppedHere = 0;
@@ -201,42 +208,96 @@ final class Configs {
         }
         woven += keptHere;
         excluded += droppedHere;
-        // The host's own MixinExtras config names a plugin that only boots MixinExtras itself;
-        // a booted Mixin runs it, an unbooted one has nothing for it to serve.
-        if (!modId.equals(MIXINEXTRAS_ID)) blockers.addAll(blockedBy(path, config));
         byte[] document = GSON.toJson(config).getBytes(StandardCharsets.UTF_8);
         selected.add(new Selected(path, modId, Math.max(compat, 0), document, keptHere, droppedHere));
     }
 
-    /** Keys Mixin acts on while it selects a config, even one that lists no mixin. */
-    private static final String[] SELECTION_KEYS = {"plugin", "parent", "requiredFeatures", "selector"};
+    /**
+     * The only keys of a config document {@link DeferredWeaver} may leave unread, each with the
+     * one JSON type Mixin's Gson binds it to (sponge-mixin 0.17.3 / Mixin 0.8.7,
+     * {@code MixinConfig}, checked with javap: key names are its {@code @SerializedName}s).
+     * Every other key, an unknown one included, means real Mixin must boot and select the
+     * config, so a malformed or unusual document fails exactly as it did before (docs/hotspot/mixin.md,
+     * "Skipping the bootstrap"):
+     *
+     * <ul>
+     *   <li>{@code required}: boolean. Only decides whether a failed mixin fails the launch;
+     *       there is no mixin to apply once {@code woven == 0}.</li>
+     *   <li>{@code package}: string. Mixin appends a dot to it, nothing more.</li>
+     *   <li>{@code compatibilityLevel}: string, {@code JAVA_8..JAVA_25}: those only log in
+     *       {@code initCompatibilityLevel}; any other value fails the config in Mixin.</li>
+     *   <li>{@code minVersion}: string, not newer than {@link #MIXIN_VERSION}
+     *       ({@code checkVersion} parses it and skips the config when it is newer).</li>
+     *   <li>{@code mixins}, {@code client}, {@code server}: arrays of strings, reduced to
+     *       the woven entries (none) before Mixin would read them.</li>
+     *   <li>{@code refmap}: string. Only read to remap a mixin's references.</li>
+     *   <li>{@code priority}: integer. Orders configs; nothing orders one with no mixin.</li>
+     *   <li>{@code injectors}: an object with only {@code defaultRequire}, an integer.</li>
+     * </ul>
+     *
+     * Not allowed, and why: {@code plugin} (runs the mod's {@code onLoad}),
+     * {@code parent}, {@code target} (a selector Mixin evaluates; the key is {@code target}, not
+     * {@code selector}), {@code requiredFeatures} (Mixin checks them), {@code refmapWrapper}
+     * (instantiates a mod class), {@code injectors.injectionPoints} and
+     * {@code injectors.dynamicSelectors} (load and register mod classes in Mixin's global
+     * state), and {@code mixinPriority}, {@code setSourceFile}, {@code verbose},
+     * {@code overwrites}, {@code injectors.defaultGroup/namespace/maxShiftBy}, which nothing
+     * proves harmless and no pack in the corpus needs.
+     */
+    private static final Set<String> KNOWN_KEYS = Set.of("required", "package", "compatibilityLevel",
+            "minVersion", "mixins", "client", "server", "refmap", "priority", "injectors");
     /** The Mixin build on the parent class path ({@code MixinBootstrap.VERSION}, a constant). */
     private static final String MIXIN_VERSION = "0.8.7";
 
+    private static boolean isString(JsonElement e) {
+        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isString();
+    }
+
+    private static boolean isInt(JsonElement e) {
+        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isNumber()
+                && e.getAsString().matches("-?\\d{1,9}");
+    }
+
+    private static boolean isStrings(JsonElement e) {
+        if (!(e instanceof JsonArray list)) return false;
+        for (JsonElement entry : list) if (!isString(entry)) return false;
+        return true;
+    }
+
     /**
-     * What, in the config as {@link #add} filtered it, real Mixin would still do when it
-     * selects it. A config that lists no mixin Mixin applies and sets none of
-     * {@link #SELECTION_KEYS} leaves Mixin nothing to decide, except one thing it checks
-     * first: {@code minVersion} against its own version (a required config that needs a newer
-     * Mixin fails the launch). Those
-     * configs are the ones {@link #deferrable} lets {@link DeferredWeaver} skip.
+     * Why real Mixin must boot to select this config (empty: nothing it could do with the
+     * document changes an answer): any key off the {@link #KNOWN_KEYS} allow-list, or one of them
+     * with a type or value Mixin would reject or act on. Takes the document as the mod wrote it.
      */
     private List<String> blockedBy(String path, JsonObject config) {
         List<String> out = new ArrayList<>();
-        for (String key : SELECTION_KEYS) {
-            if (config.has(key)) out.add(path + " sets \"" + key + "\"");
+        for (var entry : config.entrySet()) {
+            if (!KNOWN_KEYS.contains(entry.getKey())) out.add(path + " has the key \"" + entry.getKey() + "\"");
         }
-        // A level inside the service's JAVA_8..JAVA_25 range only ever logs; an unknown, older or
-        // newer one fails the config in Mixin ("not recognised", "too old", "prohibited").
-        JsonElement level = config.get("compatibilityLevel");
-        if (level != null && !(level.isJsonPrimitive()
-                && level.getAsString().matches("JAVA_(8|9|1[0-9]|2[0-5])"))) {
+        if (!isString(config.get("package"))) out.add(path + " has no string \"package\"");
+        if (config.has("required") && !(config.get("required").isJsonPrimitive()
+                && config.get("required").getAsJsonPrimitive().isBoolean())) {
+            out.add(path + " has a \"required\" that is not a boolean");
+        }
+        if (config.has("compatibilityLevel") && !(isString(config.get("compatibilityLevel"))
+                && config.get("compatibilityLevel").getAsString().matches("JAVA_(8|9|1[0-9]|2[0-5])"))) {
             out.add(path + " sets a \"compatibilityLevel\" outside JAVA_8..JAVA_25");
         }
-        JsonElement min = config.get("minVersion");
-        // A missing minVersion only logs a warning in Mixin. A present one must provably be met.
-        if (min != null && (!min.isJsonPrimitive() || !olderOrSame(min.getAsString(), MIXIN_VERSION))) {
+        // A missing minVersion only logs. A present one must provably be met.
+        if (config.has("minVersion") && !(isString(config.get("minVersion"))
+                && olderOrSame(config.get("minVersion").getAsString(), MIXIN_VERSION))) {
             out.add(path + " has a \"minVersion\" Mixin " + MIXIN_VERSION + " is not known to meet");
+        }
+        for (String list : LIST_KEYS) {
+            if (config.has(list) && !isStrings(config.get(list))) out.add(path + " has a \"" + list + "\" that is not a list of strings");
+        }
+        if (config.has("refmap") && !isString(config.get("refmap"))) out.add(path + " has a \"refmap\" that is not a string");
+        if (config.has("priority") && !isInt(config.get("priority"))) out.add(path + " has a \"priority\" that is not an integer");
+        if (config.has("injectors")) {
+            JsonElement injectors = config.get("injectors");
+            if (!(injectors instanceof JsonObject o) || o.size() != 1 || !isInt(o.get("defaultRequire"))) {
+                out.add(path + " has \"injectors\" other than {\"defaultRequire\": int}");
+            }
         }
         return out;
     }

@@ -64,6 +64,20 @@ final class Models {
             ((Throwable) args[0]).printStackTrace(Boundary.console(true));
             return null;
         }
+        if (name.equals("getClassLoader") || name.equals("getContextClassLoader")) {
+            ClassLoader result = switch (owner) {
+                case "java/lang/Class" -> ((Class<?>) args[0]).getClassLoader();
+                case "java/lang/Module" -> ((Module) args[0]).getClassLoader();
+                case "java/security/ProtectionDomain" -> ((java.security.ProtectionDomain) args[0]).getClassLoader();
+                case "java/lang/Thread" -> ((Thread) args[0]).getContextClassLoader();
+                default -> throw new AssertionError(owner + "#" + name);
+            };
+            // A handle to any loader but the mod's own reaches classes the mod loader never sees.
+            if (result != null && result != loader && loader instanceof ModClassLoader mod) {
+                mod.reachedParent(owner + "#" + name);
+            }
+            return result;
+        }
         if (owner.equals("java/lang/Class") && name.equals("forName")) {
             if (!(args[0] instanceof String binaryName)) return Boundary.counted(owner, name, desc, Class.class);
             ClassLoader requested = args.length == 1 ? loader : (ClassLoader) args[2];

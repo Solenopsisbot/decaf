@@ -187,6 +187,11 @@ final class FabricClassLoader extends ModClassLoader {
         }
     }
 
+    @Override
+    public void reachedParent(String how) {
+        if (weaving != null) weaving.reachedParent(how);
+    }
+
     private Class<?> lookUp(String name, boolean resolve) throws ClassNotFoundException {
         // H7: a weaver that left Mixin unbooted boots it before a mod gets a Mixin class.
         if (weaving != null) weaving.loading(name);

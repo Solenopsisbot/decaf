@@ -73,6 +73,37 @@ final class Policy {
 
     private Policy() {}
 
+    /**
+     * Mod call sites that hand the mod a class loader other than its own, or make one that
+     * defaults to the application loader (docs/hotspot/mixin.md, "Skipping the bootstrap"):
+     * {@link Models} boots a Mixin the loader left unbooted before the mod holds the handle, and a
+     * parentless {@code ClassLoader} is refused. This is a mod-site rule only, applied by
+     * {@code Rewrite} on top of {@link #direct}: the library tables ({@code LibraryMembers},
+     * {@code GatedMembers}) are generated from {@link #direct}, because a library's own use of
+     * {@code getClassLoader} hands nothing to a mod, and gating it would count every library
+     * member that reaches one (the parity board moved 36 jars when it did).
+     * Returns null when the member is no such call.
+     */
+    static Action handleHook(String owner, String name, String type) {
+        return switch (owner) {
+            case "java/lang/Class", "java/lang/Module", "java/security/ProtectionDomain" ->
+                    name.equals("getClassLoader") ? Action.MODEL : null;
+            case "java/lang/Thread" -> name.equals("getContextClassLoader") ? Action.MODEL : null;
+            case "java/lang/ClassLoader" -> name.equals("<init>") && type.equals("()V") ? Action.REFUSE : null;
+            // The parent libraries' public members that return a loader (a scan of every parent jar
+            // with javap): a mod must not get an application-loader handle from them uncounted.
+            case "org/apache/logging/log4j/util/LoaderUtil" -> name.endsWith("ClassLoader") ? Action.COUNT : null;
+            case "org/apache/logging/log4j/util/ProviderUtil" -> name.equals("findClassLoader") ? Action.COUNT : null;
+            case "org/apache/logging/log4j/util/StackLocatorUtil" ->
+                    name.equals("getCallerClassLoader") ? Action.COUNT : null;
+            case "io/netty/util/internal/PlatformDependent" -> switch (name) {
+                case "getClassLoader", "getContextClassLoader", "getSystemClassLoader" -> Action.COUNT;
+                default -> null;
+            };
+            default -> null;
+        };
+    }
+
     static Action direct(String owner, String name, String type) {
         if (name.equals("printStackTrace") && type.equals("()V") && jdk(owner) &&
                 !internal(owner) && Audited.throwable(owner)) return Action.MODEL;

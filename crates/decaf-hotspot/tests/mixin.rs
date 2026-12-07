@@ -4030,9 +4030,14 @@ fn skip_jar(
     ];
     all.extend(classes);
     let mut entrypoints = serde_json::Map::new();
-    for (stage, class) in [("quiet", "Quiet"), ("api", "Api"), ("late", "Late"), ("direct", "Direct")]
-        .iter()
-        .chain(stages)
+    for (stage, class) in [
+        ("quiet", "Quiet"),
+        ("api", "Api"),
+        ("late", "Late"),
+        ("direct", "Direct"),
+    ]
+    .iter()
+    .chain(stages)
     {
         entrypoints.insert(stage.to_string(), json!([format!("skip.{class}::run")]));
     }
@@ -4044,15 +4049,19 @@ fn skip_jar(
     )
 }
 
-const SKIP_CONFIG: &str = r#"{"required":true,"minVersion":"0.8","package":"skip.mixin","mixins":["GameMixin"]}"#;
-const SKIP_LATE: &[u8] = br#"{"required":true,"minVersion":"0.8","package":"skip.mixin","mixins":["LateMixin"]}"#;
+const SKIP_CONFIG: &str =
+    r#"{"required":true,"minVersion":"0.8","package":"skip.mixin","mixins":["GameMixin"]}"#;
+const SKIP_LATE: &[u8] =
+    br#"{"required":true,"minVersion":"0.8","package":"skip.mixin","mixins":["LateMixin"]}"#;
 
 /// The Mixin and ASM classes a launch's `-Xlog:class+load` file names.
 fn mixin_classes_loaded(log: &Path) -> Vec<String> {
     fs::read_to_string(log)
         .unwrap_or_default()
         .lines()
-        .filter(|l| l.contains(" org.spongepowered.asm.") || l.contains(" com.llamalad7.mixinextras."))
+        .filter(|l| {
+            l.contains(" org.spongepowered.asm.") || l.contains(" com.llamalad7.mixinextras.")
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -4060,10 +4069,20 @@ fn mixin_classes_loaded(log: &Path) -> Vec<String> {
 /// Everything a mod can see of a launch is equal: the verdict, what it observed, every counted
 /// call and every refusal. (The report's `mixin` object says which bootstrap ran.)
 fn assert_same_answers(lazy: &Value, eager: &Value) {
-    for key in ["verdict", "failed", "unknown_host_calls", "bridge_refusals", "refused_loads"] {
+    for key in [
+        "verdict",
+        "failed",
+        "unknown_host_calls",
+        "bridge_refusals",
+        "refused_loads",
+    ] {
         assert_eq!(lazy[key], eager[key], "{key}\nlazy: {lazy}\neager: {eager}");
     }
-    assert_eq!(observed(lazy), observed(eager), "lazy: {lazy}\neager: {eager}");
+    assert_eq!(
+        observed(lazy),
+        observed(eager),
+        "lazy: {lazy}\neager: {eager}"
+    );
 }
 
 /// A pack whose configs weave nothing and name no plugin never boots Mixin: no Mixin, ASM or
@@ -4087,7 +4106,11 @@ fn a_pack_that_weaves_nothing_skips_the_bootstrap() {
     assert_eq!(lazy["mixin"]["bootstrap"], "skipped", "{lazy}");
     assert_eq!(lazy["mixin"]["left_to_h5a"], 1, "{lazy}");
     assert_eq!(lazy["mixin"]["woven_classes"], 0, "{lazy}");
-    assert_eq!(mixin_classes_loaded(&log), Vec::<String>::new(), "Mixin loaded: {lazy}");
+    assert_eq!(
+        mixin_classes_loaded(&log),
+        Vec::<String>::new(),
+        "Mixin loaded: {lazy}"
+    );
 
     rt.eager.set(true);
     let log = work.0.join("eager.log");
@@ -4100,7 +4123,13 @@ fn a_pack_that_weaves_nothing_skips_the_bootstrap() {
     assert_eq!(eager["mixin"]["bootstrap"], "eager", "{eager}");
     assert!(mixin_classes_loaded(&log).len() > 100, "{eager}");
     assert_same_answers(&lazy, &eager);
-    for key in ["mixins", "left_to_h5a", "unwoven_targets", "unwoven_library_targets", "config_order"] {
+    for key in [
+        "mixins",
+        "left_to_h5a",
+        "unwoven_targets",
+        "unwoven_library_targets",
+        "config_order",
+    ] {
         assert_eq!(lazy["mixin"][key], eager["mixin"][key], "{key}");
     }
 }
@@ -4113,7 +4142,10 @@ fn a_pack_with_a_plugin_keeps_the_bootstrap() {
     let Some(rt) = Runtime::new(&work) else {
         return;
     };
-    let mut sources: Vec<(&str, String)> = SKIP_SOURCES.iter().map(|(p, t)| (*p, t.to_string())).collect();
+    let mut sources: Vec<(&str, String)> = SKIP_SOURCES
+        .iter()
+        .map(|(p, t)| (*p, t.to_string()))
+        .collect();
     sources.push((
         "skip/Plug.java",
         plugin(r#"Flag.seen = "onLoad " + mixinPackage;"#, "return true;")
@@ -4133,7 +4165,13 @@ fn a_pack_with_a_plugin_keeps_the_bootstrap() {
     let refs: Vec<(&str, &str)> = sources.iter().map(|(p, t)| (*p, t.as_str())).collect();
     rt.compile(&refs);
     let config = r#"{"required":true,"minVersion":"0.8","package":"skip.mixin","plugin":"skip.Plug","mixins":["GameMixin"]}"#;
-    let jar = skip_jar(&rt, config, &["skip/Plug", "skip/Flag", "skip/Seen"], vec![], &[("seen", "Seen")]);
+    let jar = skip_jar(
+        &rt,
+        config,
+        &["skip/Plug", "skip/Flag", "skip/Seen"],
+        vec![],
+        &[("seen", "Seen")],
+    );
     let log = work.0.join("plugin.log");
     let report = rt.launch(
         &[&jar],
@@ -4177,11 +4215,269 @@ fn mixin_api_after_a_skipped_bootstrap_answers_as_eager() {
             "{stage}: expected ...{expect}: {lazy}"
         );
         // The late boot counts nothing the eager one did not.
-        assert_eq!(lazy["mixin"]["woven_classes"], eager["mixin"]["woven_classes"], "{stage}");
+        assert_eq!(
+            lazy["mixin"]["woven_classes"], eager["mixin"]["woven_classes"],
+            "{stage}"
+        );
     }
     // The direct load really was refused (not silently allowed): the same on both.
     rt.eager.set(false);
     let direct = rt.launch(&[&jar], "direct", true, "");
     assert_eq!(observed(&direct), "", "{direct}");
+    assert_ne!(direct["failed"], json!([]), "{direct}");
+}
+
+// ---- Fix round: loader handles, the config allow-list and the trailing-dot package ----------
+
+const MIXIN_ENV: &str = "org.spongepowered.asm.mixin.MixinEnvironment";
+const GSON: &str = "com.google.gson.Gson";
+
+/// Every way a mod can reach the parent loader's Mixin classes without asking the mod loader:
+/// each takes a loader handle some other way, loads `MixinEnvironment` and reads the
+/// environment. Eager Mixin answers; a skipped bootstrap must answer the same, or count.
+fn route_sources() -> Vec<(String, String, String)> {
+    let gson = format!("{GSON}.class");
+    let exporter = "org.spongepowered.asm.mixin.transformer.ext.extensions.ExtensionClassExporter";
+    let routes: Vec<(&str, String)> = vec![
+        (
+            "RouteClass",
+            format!("Class<?> c = {gson}.getClassLoader().loadClass(\"{MIXIN_ENV}\");"),
+        ),
+        (
+            "RouteModule",
+            format!("Class<?> c = {gson}.getModule().getClassLoader().loadClass(\"{MIXIN_ENV}\");"),
+        ),
+        (
+            "RouteDomain",
+            format!(
+                "Class<?> c = {gson}.getProtectionDomain().getClassLoader().loadClass(\"{MIXIN_ENV}\");"
+            ),
+        ),
+        (
+            "RouteContext",
+            format!(
+                "Class<?> c = Thread.currentThread().getContextClassLoader().loadClass(\"{MIXIN_ENV}\");"
+            ),
+        ),
+        (
+            "RouteForName",
+            format!("Class<?> c = Class.forName(\"{MIXIN_ENV}\", false, {gson}.getClassLoader());"),
+        ),
+        (
+            "RouteSystem",
+            format!("Class<?> c = ClassLoader.getSystemClassLoader().loadClass(\"{MIXIN_ENV}\");"),
+        ),
+        (
+            "RouteUrl",
+            format!(
+                "Class<?> c = new java.net.URLClassLoader(new java.net.URL[0]).loadClass(\"{MIXIN_ENV}\");"
+            ),
+        ),
+        (
+            "RouteSub",
+            format!("Class<?> c = new ClassLoader() {{}}.loadClass(\"{MIXIN_ENV}\");"),
+        ),
+        (
+            "RouteLookup",
+            format!(
+                "Class<?> c = java.lang.invoke.MethodHandles.lookup().in({gson}).findClass(\"{MIXIN_ENV}\");"
+            ),
+        ),
+        (
+            "RouteLog4j",
+            format!(
+                "Class<?> c = org.apache.logging.log4j.util.LoaderUtil.getThreadContextClassLoader().loadClass(\"{MIXIN_ENV}\");"
+            ),
+        ),
+        (
+            "RouteNetty",
+            format!(
+                "Class<?> c = io.netty.util.internal.PlatformDependent.getSystemClassLoader().loadClass(\"{MIXIN_ENV}\");"
+            ),
+        ),
+        (
+            "RouteExporter",
+            format!(
+                "{gson}.getClassLoader().loadClass(\"{exporter}\"); Class<?> c = {gson}.getClassLoader().loadClass(\"{MIXIN_ENV}\");"
+            ),
+        ),
+    ];
+    routes
+        .into_iter()
+        .map(|(class, statement)| {
+            let text = format!(
+                "package skip; public class {class} {{ public static void run() throws Throwable {{\n    {statement}\n    Object env = c.getMethod(\"getCurrentEnvironment\").invoke(null);\n    throw new AssertionError(\"OBSERVED \" + env);\n}} }}"
+            );
+            (format!("skip/{class}.java"), text, class.to_string())
+        })
+        .collect()
+}
+
+/// The parent-loader routes. Taking a handle to any loader but the mod loader boots Mixin (the
+/// report says "lazy"); the routes that cannot reach it at all (a loader the policy refuses or
+/// counts) fail the same way on both. Whatever the route, a skipped bootstrap and an eager one
+/// give the mod and the report the same answers.
+#[test]
+fn every_route_to_the_parent_loader_answers_as_eager() {
+    let work = work("skip-routes");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let routes = route_sources();
+    let mut sources: Vec<(&str, String)> = SKIP_SOURCES
+        .iter()
+        .map(|(p, t)| (*p, t.to_string()))
+        .collect();
+    for (path, text, _) in &routes {
+        sources.push((path.as_str(), text.clone()));
+    }
+    let refs: Vec<(&str, &str)> = sources.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    rt.compile_with(&refs, &extra);
+    let mut classes: Vec<String> = routes
+        .iter()
+        .map(|(_, _, class)| format!("skip/{class}"))
+        .collect();
+    classes.push("skip/RouteSub$1".into());
+    let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
+    let stages: Vec<(String, String)> = routes
+        .iter()
+        .map(|(_, _, class)| (class.to_lowercase(), class.clone()))
+        .collect();
+    let stages: Vec<(&str, &str)> = stages
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let jar = skip_jar(&rt, SKIP_CONFIG, &classes, vec![], &stages);
+    let mut reached = 0;
+    for (stage, class) in &stages {
+        rt.eager.set(false);
+        let lazy = rt.launch_with(&work.0, &[&jar], stage, &extra, "");
+        rt.eager.set(true);
+        let eager = rt.launch_with(&work.0, &[&jar], stage, &extra, "");
+        assert_same_answers(&lazy, &eager);
+        eprintln!(
+            "route {class}: eager observed {:?}, lazy bootstrap {}",
+            observed(&eager),
+            lazy["mixin"]["bootstrap"]
+        );
+        if observed(&eager).is_empty() {
+            // Not a route to Mixin at all: refused or counted before it got there, as eager.
+            continue;
+        }
+        reached += 1;
+        assert!(
+            observed(&lazy) == observed(&eager) && lazy["mixin"]["bootstrap"] != "skipped",
+            "{class}: a route that reached Mixin left the bootstrap skipped: {lazy}"
+        );
+    }
+    assert!(
+        reached >= 3,
+        "the routes were all refused before reaching Mixin: fixture is vacuous"
+    );
+}
+
+fn config_with(extra: &str) -> String {
+    format!(
+        r#"{{"required":true,"minVersion":"0.8","package":"skip.mixin","mixins":["GameMixin"],{extra}}}"#
+    )
+}
+
+/// Every key off the allow-list, and every allowed key with the wrong JSON type, keeps the
+/// bootstrap: real Mixin selects (or refuses) the config exactly as before.
+#[test]
+fn a_config_off_the_allow_list_keeps_the_bootstrap() {
+    let work = work("skip-allow");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(SKIP_SOURCES);
+    let off = [
+        (
+            "injectionPoints",
+            config_with(r#""injectors":{"defaultRequire":1,"injectionPoints":["skip.Plain"]}"#),
+        ),
+        (
+            "dynamicSelectors",
+            config_with(r#""injectors":{"dynamicSelectors":["skip.Plain"]}"#),
+        ),
+        (
+            "refmapWrapper",
+            config_with(r#""refmapWrapper":"skip.Plain""#),
+        ),
+        ("target", config_with(r#""target":"@env(DEFAULT)""#)),
+        ("parent", config_with(r#""parent":"skip.mixins.json""#)),
+        (
+            "requiredFeatures",
+            config_with(r#""requiredFeatures":["nothing"]"#),
+        ),
+        ("unknown", config_with(r#""bogus":1"#)),
+        ("verbose", config_with(r#""verbose":true"#)),
+        (
+            "overwrites",
+            config_with(r#""overwrites":{"conformVisibility":true}"#),
+        ),
+        ("mixinPriority", config_with(r#""mixinPriority":10"#)),
+        // Malformed: Mixin's Gson rejects each, so eager refuses the launch. A skip must not hide it.
+        (
+            "mixins entry",
+            r#"{"required":true,"minVersion":"0.8","package":"skip.mixin","mixins":[{}]}"#.into(),
+        ),
+        ("priority string", config_with(r#""priority":"bad""#)),
+        ("target object", config_with(r#""target":{}"#)),
+        ("injectors string", config_with(r#""injectors":"bad""#)),
+        ("overwrites string", config_with(r#""overwrites":"bad""#)),
+        (
+            "required object",
+            r#"{"required":{},"minVersion":"0.8","package":"skip.mixin","mixins":["GameMixin"]}"#
+                .into(),
+        ),
+    ];
+    for (label, config) in off {
+        let jar = skip_jar(&rt, &config, &[], vec![], &[]);
+        rt.eager.set(false);
+        let default = rt.launch(&[&jar], "quiet", true, "");
+        rt.eager.set(true);
+        let eager = rt.launch(&[&jar], "quiet", true, "");
+        assert_ne!(
+            default["mixin"]["bootstrap"], "skipped",
+            "{label}: {default}"
+        );
+        assert_same_answers(&default, &eager);
+    }
+}
+
+/// The allowed keys, with their right types and a package that ends in a dot, still skip; the
+/// dotted package is normalised as Mixin does, so a direct load of one of its classes is
+/// refused exactly as under an eager bootstrap (it used to be silent when skipped).
+#[test]
+fn allowed_keys_skip_and_a_trailing_dot_package_still_refuses_a_direct_load() {
+    let work = work("skip-dot");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(SKIP_SOURCES);
+    let config = r#"{"required":false,"minVersion":"0.8","compatibilityLevel":"JAVA_17","package":"skip.mixin.","mixins":["GameMixin"],"client":[],"server":[],"refmap":"skip.refmap.json","priority":900,"injectors":{"defaultRequire":1}}"#;
+    let jar = skip_jar(&rt, config, &[], vec![], &[]);
+    rt.eager.set(false);
+    let lazy = rt.launch(&[&jar], "quiet", true, "");
+    assert_eq!(lazy["mixin"]["bootstrap"], "skipped", "{lazy}");
+    assert_eq!(observed(&lazy), "v=7", "{lazy}");
+    for stage in ["direct", "quiet"] {
+        rt.eager.set(false);
+        let lazy = rt.launch(&[&jar], stage, true, "");
+        rt.eager.set(true);
+        let eager = rt.launch(&[&jar], stage, true, "");
+        assert_same_answers(&lazy, &eager);
+    }
+    rt.eager.set(false);
+    let direct = rt.launch(&[&jar], "direct", true, "");
+    assert_eq!(
+        observed(&direct),
+        "",
+        "the direct load must be refused: {direct}"
+    );
     assert_ne!(direct["failed"], json!([]), "{direct}");
 }

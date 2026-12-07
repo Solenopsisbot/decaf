@@ -111,6 +111,13 @@ public interface Weaving {
      */
     default void loading(String name) {}
 
+    /**
+     * Mod code took a handle to a class loader other than the mod loader ({@code how} names the
+     * call). Through it the mod can load a Mixin class the mod loader never sees, so a weaver that
+     * has left Mixin unbooted boots it here; a no-op for every other weaver.
+     */
+    default void reachedParent(String how) {}
+
     /** A one-line JSON summary for the launcher's report. */
     String summary();
 
