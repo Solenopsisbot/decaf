@@ -349,3 +349,122 @@ fn counted_placeholders_reach_routes_only_to_be_refused() {
     .unwrap();
     assert_eq!(host.unknown_host_call_count(), 2);
 }
+
+/// H6 (docs/hotspot/sandbox.md, "File streams") through the public API only: JDK
+/// members by [`HostContext::call_member`], with no prebound route. A stream the embedder
+/// allocates and constructs stays open across collection points, because the session stashes
+/// its per-execution `java.io` tables. Its bytes reach a FileInputStream opened later and,
+/// through `with_host_io`, the host's files, and the session adopts a directory the host
+/// gains there. Nothing is counted. On JDK 25, `write(65)`,
+/// `write(66)` and three `read()`s of the file give 65, 66, -1.
+#[test]
+fn file_streams_stay_open_across_collection_points() {
+    use horizon_native_java::Host;
+    use horizon_native_java::hotspot_api::HostSession;
+    let member = |owner: &str, name: &str, descriptor: &str| MethodRef {
+        owner: owner.into(),
+        name: name.into(),
+        descriptor: descriptor.into(),
+    };
+    let output = "java/io/FileOutputStream";
+    let input = "java/io/FileInputStream";
+    let path = Value::Ref(Some("config/hotspot-stream.bin".into()));
+    let mut session = HostSession::new(
+        NativeJar::default(),
+        StdHost::new(),
+        Arc::new(Routes::default()),
+    );
+    // The game's config directory, which a seeded host has: a stream below a missing parent
+    // is counted, not answered. Seeding it through `with_host_io` also checks that the
+    // session adopts what the host holds after the closure.
+    session
+        .with_host_io(|host| {
+            let (paths, files, bytes, mut dirs) = host.persistent_io_state();
+            dirs.insert("/horizon/game/config".to_owned());
+            host.store_persistent_io_state(paths, files, bytes, dirs)
+        })
+        .unwrap()
+        .unwrap();
+    let out = {
+        let mut ctx = session.enter();
+        let out = ctx.allocate(output).unwrap();
+        ctx.retain(&out);
+        let open = member(output, "<init>", "(Ljava/lang/String;)V");
+        ctx.call_member(
+            Access::Constructor,
+            open,
+            Some(&out),
+            std::slice::from_ref(&path),
+        )
+        .unwrap();
+        let write = member(output, "write", "(I)V");
+        ctx.call_member(Access::Virtual, write, Some(&out), &[Value::Int(65)])
+            .unwrap();
+        out
+    };
+    session.collection_point().unwrap();
+    {
+        let mut ctx = session.enter();
+        let write = member(output, "write", "(I)V");
+        ctx.call_member(Access::Virtual, write, Some(&out), &[Value::Int(66)])
+            .unwrap();
+        ctx.call_member(
+            Access::Virtual,
+            member(output, "close", "()V"),
+            Some(&out),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(ctx.host().unknown_host_call_count(), 0);
+        ctx.forget_stream(&out);
+    }
+    let before = session
+        .with_host_io(|host| host.persistent_io_state())
+        .unwrap();
+    session.collection_point().unwrap();
+    let after = session
+        .with_host_io(|host| host.persistent_io_state())
+        .unwrap();
+    assert_eq!(
+        before, after,
+        "the session's files survive a collection point"
+    );
+    assert!(
+        after.2.values().any(|bytes| bytes == &[65, 66]),
+        "{after:?}"
+    );
+    let reads = {
+        let mut ctx = session.enter();
+        let stream = ctx.allocate(input).unwrap();
+        ctx.retain(&stream);
+        let open = member(input, "<init>", "(Ljava/lang/String;)V");
+        ctx.call_member(
+            Access::Constructor,
+            open,
+            Some(&stream),
+            std::slice::from_ref(&path),
+        )
+        .unwrap();
+        let reads = (0..3)
+            .map(|_| {
+                ctx.call_member(
+                    Access::Virtual,
+                    member(input, "read", "()I"),
+                    Some(&stream),
+                    &[],
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ctx.host().unknown_host_call_count(), 0);
+        reads
+    };
+    assert_eq!(reads, [Value::Int(65), Value::Int(66), Value::Int(-1)]);
+    let published = session
+        .with_host_io(|host| host.persistent_io_state().2)
+        .unwrap();
+    assert!(
+        published.values().any(|bytes| bytes == &[65, 66]),
+        "{published:?}"
+    );
+}

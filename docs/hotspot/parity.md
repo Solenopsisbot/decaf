@@ -205,11 +205,21 @@ describes the earlier board. The non-MATCH jars fall into these clusters:
   moves from MATCH to DIVERGENT, because the two sides refused for different reasons that the old label hid. See
   [Why a launch refuses](fabric.md#why-a-launch-refuses-and-in-which-stage). Owner: H5a (done); the interpreter
   probe needs an issue on main.
-- **File I/O (8 jars).** The interpreter answers JDK file I/O through its modelled file system, and HotSpot's
-  sandbox refuses or counts it. Refused: `FileOutputStream`, `FileInputStream`, `FileWriter`. Counted:
-  `Files.newOutputStream`, whose counted result is then used. Jars: `clientsort`, `xaerominimap`, `xaeroworldmap`,
-  `sodium` (in a Mixin config plugin), `sound-physics-remastered`, `e4mc` on both loaders, and `PatPat`. These
-  refusals are honest, but they are coverage lost. Owner: H6.
+- **File I/O (8 jars), fixed on `hotspot-fileio`.** The interpreter answers JDK file I/O through its modelled file
+  system. HotSpot used to refuse `FileOutputStream`, `FileInputStream` and `FileWriter` and count
+  `Files.newOutputStream`. Those classes and both `Files` stream factories now go to the session's own model
+  (`sandbox.md`, "File streams"). A rerun of the 8 jars under `decaf-hs-fileio` (3 runs each, 2026-12-07) has no
+  file-stream refusal or count left:
+  - `sound-physics-remastered` MATCH (was HOTSPOT_WORSE).
+  - `clientsort` HOTSPOT_UNVERIFIED (was HOTSPOT_WORSE): HotSpot runs hollow on a counted `Files.move`.
+  - NOT_REACHED, because HotSpot now runs past the interpreter's own earlier refusal (all were DIVERGENT):
+    - `PatPat` and `e4mc` on both loaders run clean.
+    - `xaerominimap` and `xaeroworldmap` stop in common setup on the missing
+      `org/apache/maven/artifact/versioning/ArtifactVersion` (H5b).
+  - `sodium` stays DIVERGENT. Its Mixin config plugin now gets past the `FileInputStream`, then stops on a counted
+    `ModContainerImpl#getMetadata` (shims, not file I/O).
+
+  Results: `hj-scratch/parity-fileio-8jars-2026-12-07.json`. Owner: H6.
 - **HotSpot runs past an interpreter refusal (5 jars):** `CustomPlayerModels`, `konkrete`, `naturally_trimmed`,
   `Bookshelf`, `TerraBlender`. The interpreter refuses a JDK call on a tainted value, such as `Map#keySet`,
   `String#toUpperCase` or `Codec#xmap`. HotSpot runs the real JDK. That is right only if the value came from a

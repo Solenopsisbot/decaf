@@ -1614,12 +1614,10 @@ public class FileMixin {{
         "{woven}\n{own}"
     );
     assert_eq!(observed(&woven), observed(&own), "{woven}\n{own}");
-    // Whatever the sandbox answers, it is not the real file.
-    assert_ne!(
-        woven["bridge_refusals"].to_string() + &woven["unknown_host_calls"].to_string(),
-        "[][]",
-        "{woven}"
-    );
+    // Whatever the sandbox answers, it is not the real file. Since H6's file streams
+    // (docs/hotspot/sandbox.md, "File streams") the session's model answers the read: the
+    // sandbox has no /etc/hostname, so both bodies see FileNotFoundException.
+    assert_eq!(observed(&woven), "-2", "{woven}");
 }
 
 /// A plugin's `shouldApplyMixin` decides from a counted call: which mixins apply is unknown,

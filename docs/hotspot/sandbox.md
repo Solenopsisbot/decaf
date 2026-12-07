@@ -10,7 +10,7 @@ or its nested jars. It uses the same `StdHost` count table and virtual filesyste
 |---|---|---|
 | URLs, connections and DNS | `host_url.rs` models `URI.toURL` and basic URL observations. Opening a URL is counted. DNS and socket operations fall back to unknown calls. | `URI.toURL` uses the host's URL model and a handler with no network access. Connection operations and DNS count, including calls naming an inherited `URLConnection` member through a mod subclass. The no-arg `Socket` constructor can create an unbound object. Constructors that can connect or bind are refused. |
 | HTTP | `http_client.rs` models request and client builders and client options. Requests and transfers such as `send` and `sendAsync` are separate. Transfer calls and unmodelled body factories count. | Request builders run on the JDK. The client builder makes an inert client with the modeled defaults and options. Transfers count without starting a selector thread. |
-| Files | `invoke_io`, `host_path.rs`, `file_attributes.rs`, `files_copy.rs`, `files_move.rs` and `open_options.rs` model a persistent virtual filesystem. Relative paths use `/horizon/game`, and the config directory is `/horizon/game/config`. An outside path never names a real host file. Some outside observations count, such as reading an unseeded absolute path outside `/horizon`. | The interpreter answers whole-file text, line and byte reads, whole-file writes, common UTF-8 buffered readers and writers, directory listing, basic stats, creation and deletion, absolute and real paths, and common `File` methods. Byte and option arrays for writers are built in the interpreter so its open-option validation and VFS bounds apply. The bridge materializes loader config paths as Java `Path` values. Unsupported file operations count or are refused before a provider is called. |
+| Files | `invoke_io`, `host_path.rs`, `file_attributes.rs`, `files_copy.rs`, `files_move.rs` and `open_options.rs` model a persistent virtual filesystem. Relative paths use `/horizon/game`, and the config directory is `/horizon/game/config`. An outside path never names a real host file. Some outside observations count, such as reading an unseeded absolute path outside `/horizon`. | The interpreter answers whole-file text, line and byte reads, whole-file writes, common UTF-8 buffered readers and writers, directory listing, basic stats, creation and deletion, absolute and real paths, and common `File` methods. Byte and option arrays for writers are built in the interpreter so its open-option validation and VFS bounds apply. The bridge materializes loader config paths as Java `Path` values. `FileOutputStream`, `FileInputStream`, `FileWriter`, `FileReader`, `Files.newOutputStream` and `Files.newInputStream` are answered by the session's own stream model (see "File streams"). Unsupported file operations count or are refused before a provider is called. |
 | Resources and console | `StdHost` exposes explicitly seeded resources and byte streams. The host captures console writes in memory. | Resource lookups source their names and bytes from `StdHost`. Resource URLs use an inert handler. Direct reads of `System.out` and `System.err` reach the host console sink. |
 | Processes | `ProcessBuilder.start` is counted. `Runtime.exec` ends with `MissingMethod` before starting a process. | An inert `ProcessBuilder` can be constructed. Starting a process counts and answers null. Direct `Runtime.exec` is refused. |
 | Exit and halt | `System.exit` counts and returns void. `Runtime.halt` ends with `MissingMethod`. The `Runtime` host model treats shutdown-hook registration as a no-op. | Exit counts and returns, halt is refused, and shutdown-hook and other modeled `Runtime` calls use `StdHost`. |
@@ -121,6 +121,80 @@ before, and the interpreter refuses, naming the counted call. Both count the sam
 test lists the 24 probes. JDK 25 gives none of those answers; they are the gap the 2026-12-04 placeholder decision in
 `README.md` leaves for the next H2/H6 wave. A model answer that is itself an unknown value (`outsideRead`, which reads
 a file outside the game directory) is refused at return with `UnknownValueUsed`.
+
+## File streams
+
+The interpreter models JDK file streams in `invoke_io` and `open_options.rs`: a stream is a
+jar object (`java/io/FileOutputStream#4`) or writer handle whose open file, position, pending
+bytes and closed flag live in per-runtime tables keyed by that object. HotSpot answers the same
+members by running the interpreter's own instruction for them in H4's model session, so the
+answers, the exceptions and the counted calls are the interpreter's by construction.
+
+- **Who is modelled.** `FileOutputStream`, `FileInputStream`, `FileWriter` and `FileReader`
+  (`FileStreams.modelledClass`), and the two `Files` factories `newOutputStream` and
+  `newInputStream`. Every other file-backed `java.io` type keeps its old rule: `RandomAccessFile`,
+  `FileDescriptor`, object streams and `PrintWriter`/`PrintStream(String|File)` are refused, and
+  `FileChannel` stays in the `java.nio.channels` gate.
+- **The object.** The rewrite replaces `new java/io/FileOutputStream` and its `<init>` with a
+  final subclass in `FileStreams` (`$Output`, `$Input`, `$TextOutput`, `$TextInput`) that has the
+  JDK's constructors. A constructor reference (`FileOutputStream::new`) goes through the same
+  forwarder. The subclass is constructed over a fresh, unopened `FileDescriptor`, so the JDK
+  superclass never opens anything. It overrides every public non-final member the mod can reach and
+  routes it, with the JDK owner, through `Boundary.io` to the session. `instanceof`, casts,
+  `toString` (`java.io.FileOutputStream@…`) and passing the stream to JDK wrappers
+  (`OutputStreamWriter`, `BufferedReader`, `PrintWriter`) behave as for the JDK type; the wrappers
+  are real JDK objects that call back into the overrides. The two `Files` factories return
+  package-private `OutputStream`/`InputStream` subclasses that print as the JDK's
+  `sun.nio.ch.Channel*Stream`.
+- **Calls.** Each call marshals strings, `File`, `Path`, charsets (`charset/UTF-8`), open options
+  (the interpreter's `enum/…/StandardOpenOption/CREATE` markers) and `byte[]`/`char[]` operands,
+  runs the member with `HostContext::call_member` (no prebound route; `hotspot_api.rs` builds and
+  caches its site per process) and copies array operands back, so `read(byte[])` fills the
+  caller's buffer. A counted answer comes back as `FileStreams.COUNTED` and becomes the call's
+  placeholder (`Placeholders.forCall`) or, for a type without one, a refusal at return.
+- **State.** The session keeps stream tables across collection points (`HostSession` stashes them
+  in `store` and restores them in `open`), so a stream stays open across ticks. When the Java
+  object is collected, a phantom reference queues its marker and the next `Boundary.io` call
+  drops the stream's rows and the hold (`HostContext::forget_stream`); the file it wrote stays.
+  The whole-file `Files`/`File` models run in a runtime of their own over the host; they now run
+  inside `HostSession::with_host_io`, which publishes the session's files to the host first and
+  adopts the host's back after, so a `FileOutputStream`'s bytes are visible to a later
+  `Files.readString` and the other way round. Before this, the session's next store could put a
+  stale copy back over a `Files.write`.
+- **What stays counted or refused, and why.**
+  - A mod subclass of a modelled class (`class Sub extends FileOutputStream`) reaches the JDK
+    constructor through `super(…)`, which no stand-in can replace: refused, as before.
+  - A constructor taking a `FileDescriptor` is refused, as before.
+  - `getFD` is final on the JDK class, so the stand-in cannot answer it: counted, and so are
+    `wait`/`notify` on the stream.
+  - `getChannel` and `transferTo` are counted by the interpreter. `getChannel`'s `FileChannel`
+    has no Java placeholder, so HotSpot refuses it at return (e4mc's
+    `getChannel().transferFrom`).
+  - Whatever the interpreter counts stays counted, e.g. an appending `FileOutputStream` and
+    `Files.newOutputStream(…, APPEND)`.
+  - A modelled member called on a receiver that is not a stand-in counts. This covers a mod
+    subclass instance and a stream object from elsewhere typed as `FileOutputStream`.
+  - Reflection on these members goes through the reflection guard and counts.
+- **Composed members.** The interpreter has no `FileReader.read(char[], int, int)`. The stand-in
+  composes it from `read()`, which the interpreter answers, so `BufferedReader` over a
+  `FileReader` reads lines exactly. `FileWriter.append` is composed from `write`. The interpreter's
+  `FileReader` ignores its charset argument and does not close; HotSpot follows the interpreter.
+- **Differences left.** `getClass()` on the stream is the stand-in class, not the JDK class. A
+  constructor reference to a modelled class is HotSpot-better: the interpreter's method-handle
+  path never reaches its stream model and counts the stream's calls; HotSpot answers them.
+
+The differential probe `fixtures/FileProbe.java` checks each modelled member against the
+interpreter, along with the cases above that stay counted or refused (see "Checks and
+measurements").
+
+A null receiver at a boundary site (SELECT, counted, guarded or modelled virtual call) used to
+throw `NullPointerException` from `Boundary` itself (entityculling's `TRansition`). The rewrite
+now checks the receiver before linking. If it is null, it runs the original invoke instruction
+on it, with the arguments already evaluated, so the JVM raises its own NPE at the call with its
+own helpful message. The loader drops local-variable tables (above), so the message names the
+local by slot (`"<local0>"`), as it does for any NPE in a rewritten method.
+`Boundary.receiverTarget(null)` keeps a fallback that raises the same JVM NPE through a method
+handle.
 
 ## Rewrite cache
 
@@ -306,9 +380,10 @@ Remaining gaps:
   isolation gate still needs operating-system restrictions. In-memory call families may make
   indirect JDK calls to load default data, such as locale data in formatters. The package policy
   covers the explicit entry points listed above.
-- The VFS adapter covers common config operations. Stateful file stream and writer constructors,
-  memory-mapped and provider-specific I/O, and the modeled copy, move and watch APIs need more bridge
-  support. The direct `FileReader` divergence has a regression probe. Non-default buffered-writer
+- The VFS adapter covers common config operations, and the four file stream classes and two `Files`
+  stream factories go to the session's model ("File streams"). `RandomAccessFile`, memory-mapped and
+  provider-specific I/O, channels, and the modeled copy, move and watch APIs need more bridge
+  support. Non-default buffered-writer
   options and edge cases such as malformed input may differ. Seeded resource streams carry the bytes,
   while some stream state and URL identity observations still differ. Host-side consumers of a changed Java `Properties` object still see the
   original host snapshot.
@@ -343,6 +418,23 @@ The differential test replays 60 extra review probes: **39 match the interpreter
 HotSpot-better**, with none gated. HotSpot-better means the JDK or model returns an exact usable
 answer with no count where the interpreter counts or approximates. The former `julLogger` probe
 was the one gated case; it now returns a real logger.
+
+`fixtures/FileProbe.java` (2026-12-07) runs each modelled file-stream member against the interpreter, from
+hosts seeded alike:
+- **Same answer, nothing counted (9 probes):** FileOutputStream's three writes, truncation on reopen,
+  FileInputStream's `available`/`read`/`read(byte[])`/`skip`/`readAllBytes`/EOF, an `OutputStreamWriter`
+  and `BufferedReader` round trip, `FileWriter` with a charset and `write(String, int, int)`, `FileReader`,
+  `Files.newOutputStream` under a `PrintWriter`, and `Files.newInputStream`.
+- **Same answer, same exception text:** a missing file (`FileNotFoundException: config/h6-fs-missing.bin`) and
+  a write after close (`IOException: Stream Closed`).
+- **Same counted call:** an appending `FileOutputStream` and `newOutputStream(…, APPEND)`.
+- **HotSpot-better:** a constructor reference (`methodRef`).
+- **Counted, then refused at return:** `getChannel`.
+- **Refused:** a mod subclass of `FileOutputStream`.
+
+The probe also checks that the stand-in is an `instanceof FileOutputStream` with the JDK's `toString`, that
+no `h6-fs-*` file reaches the real disk, and the three null-receiver NPEs. `fixture_hotspot_routes` checks
+`call_member` and the stream stash across collection points through the public API.
 
 The rewrite-cache probes cover a class that a mod jar and the parent class path both supply: the
 cold rewrite follows the parent's copy, a warm loader hits, and replacing the parent copy makes the

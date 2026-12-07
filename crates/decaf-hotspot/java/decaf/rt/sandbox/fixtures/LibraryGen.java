@@ -369,7 +369,11 @@ public final class LibraryGen {
         if (declared == null) return;
         if (Policy.jdk(declared)) {
             if (harmless(declared, name, desc)) return;
-            sink(from, Policy.direct(declared, name, desc), declared + "#" + name + desc);
+            Policy.Action action = Policy.direct(declared, name, desc);
+            // H6 ("File streams"): a mod's `new FileOutputStream(...)` is modelled, because the
+            // rewrite swaps the class; a library's own runs unrewritten and opens a host file.
+            if (action == Policy.Action.MODEL && name.equals("<init>")) action = Policy.Action.REFUSE;
+            sink(from, action, declared + "#" + name + desc);
         } else if (classes.containsKey(declared)) {
             // A COUNT or REFUSE family is a sink even when the jars hold it (io/netty/util/ beside
             // the TAINT io/netty/buffer/, guava util/concurrent/ beside cache/): its family says

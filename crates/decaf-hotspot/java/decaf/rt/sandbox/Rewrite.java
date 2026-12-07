@@ -9,6 +9,7 @@ import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
+import java.lang.classfile.Label;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.TypeKind;
 import java.lang.classfile.instruction.ArrayStoreInstruction;
@@ -19,6 +20,7 @@ import java.lang.classfile.instruction.TypeCheckInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.MonitorInstruction;
+import java.lang.classfile.instruction.NewObjectInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDesc;
 import java.lang.constant.DirectMethodHandleDesc;
@@ -111,12 +113,28 @@ public final class Rewrite {
             case TypeCheckInstruction t -> executorCast(t);
             case LoadConstantInstruction c -> unsafeConstant(c.constantValue());
             case InvokeDynamicInstruction i -> deniedBootstrap(i) || lambdaSite(i) != null;
+            case NewObjectInstruction n -> FileStreams.modelledClass(n.className().asInternalName()) != null;
             default -> false;
         };
     }
 
+    /**
+     * H6 ("File streams" in docs/hotspot/sandbox.md): the superclass of the class this thread is
+     * rewriting. In a direct subclass of a modelled JDK stream class, a constructor call on that
+     * class may be the {@code super(...)} call, which must stay on the JDK class, so the pass
+     * keeps that class's construction refused as before.
+     */
+    private static final ThreadLocal<String> SUPERCLASS = new ThreadLocal<>();
+
     public Pass forClass(ClassModel model) {
+        SUPERCLASS.set(model.superclass().map(c -> c.asInternalName()).orElse(""));
         return new Pass(model);
+    }
+
+    /** The modelled class standing for a construction of {@code owner} here, or null. */
+    private static String swapped(String owner) {
+        String swap = FileStreams.modelledClass(owner);
+        return swap == null || owner.equals(SUPERCLASS.get()) ? null : swap;
     }
 
     public final class Pass {
@@ -173,6 +191,18 @@ public final class Rewrite {
                         code.areturn();
                         return;
                     }
+                    if (f.site.name.equals("<init>") && f.site.action == Action.MODEL
+                            && FileStreams.modelledClass(f.site.owner) != null) {
+                        // H6: FileOutputStream::new and the like make a modelled stream.
+                        ClassDesc swap = ClassDesc.ofInternalName(FileStreams.modelledClass(f.site.owner));
+                        code.new_(swap).dup();
+                        for (int i = 0; i < f.type.parameterCount(); i++) {
+                            code.loadLocal(TypeKind.from(f.type.parameterType(i)), code.parameterSlot(i));
+                        }
+                        code.invokespecial(swap, "<init>", f.type.changeReturnType(CD_void));
+                        code.areturn();
+                        return;
+                    }
                     if (f.site.name.equals("<init>")) {
                         refuse(code, f.site.key());
                         return;
@@ -197,6 +227,10 @@ public final class Rewrite {
                 if (site.action == Action.PASS) return false;
                 if (site.action == Action.INIT) {
                     initialize(code, site, i.owner().asSymbol());
+                } else if (site.name.equals("<init>") && site.action == Action.MODEL
+                        && swapped(site.owner) != null) {
+                    // H6: the matching `new` made the modelled class (below); construct it.
+                    code.invokespecial(ClassDesc.ofInternalName(swapped(site.owner)), "<init>", i.typeSymbol());
                 } else if (site.name.equals("<init>")) {
                     // An uninitialized receiver may stay on the stack until athrow, but
                     // must never cross a method boundary as an argument.
@@ -204,6 +238,7 @@ public final class Rewrite {
                 } else {
                     MethodTypeDesc type = i.typeSymbol();
                     if (site.kind != 1) type = type.insertParameterTypes(0, i.owner().asSymbol());
+                    if (site.kind == 0) nullGuard(code, i);
                     link(code, site, type);
                 }
                 return true;
@@ -230,6 +265,10 @@ public final class Rewrite {
             }
             case InvokeDynamicInstruction i when deniedBootstrap(i) -> {
                 refuse(code, "bootstrap " + i.bootstrapMethod());
+                return true;
+            }
+            case NewObjectInstruction n when swapped(n.className().asInternalName()) != null -> {
+                code.new_(ClassDesc.ofInternalName(swapped(n.className().asInternalName())));
                 return true;
             }
             default -> {
@@ -400,6 +439,35 @@ public final class Rewrite {
     }
 
     private record Forwarder(String name, MethodTypeDesc type, Site site) {}
+
+    /**
+     * A null receiver at a virtual or interface site the boundary links must raise the JVM's own
+     * {@code NullPointerException} at the call, with the helpful message unsandboxed code gets
+     * ({@code Cannot invoke "Owner.name()" because "<local4>" is null}). The message names the
+     * instruction that faulted and where its receiver came from, so the original instruction
+     * itself runs, on that receiver, only when the receiver is null: the JVM throws before it
+     * selects any method, so no gated code runs. The arguments wait in fresh locals meanwhile.
+     */
+    private static void nullGuard(CodeBuilder code, InvokeInstruction i) {
+        MethodTypeDesc type = i.typeSymbol();
+        int count = type.parameterCount();
+        int[] slots = new int[count];
+        for (int p = count - 1; p >= 0; p--) {
+            TypeKind kind = TypeKind.from(type.parameterType(p));
+            slots[p] = code.allocateLocal(kind);
+            code.storeLocal(kind, slots[p]);
+        }
+        Label present = code.newLabel();
+        code.dup();
+        code.ifnonnull(present);
+        for (int p = 0; p < count; p++) code.loadLocal(TypeKind.from(type.parameterType(p)), slots[p]);
+        code.with(i);
+        // Not reached: the call above threw. The verifier still needs this path to end.
+        code.aconst_null();
+        code.athrow();
+        code.labelBinding(present);
+        for (int p = 0; p < count; p++) code.loadLocal(TypeKind.from(type.parameterType(p)), slots[p]);
+    }
 
     private static void link(CodeBuilder code, Site site, MethodTypeDesc type) {
         code.invokedynamic(DynamicCallSiteDesc.of(LINK, "sandbox", type, site.owner, site.name,

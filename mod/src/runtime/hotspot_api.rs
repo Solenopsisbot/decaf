@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How the shim accesses a member. A constructor returns the initialized object
 /// (some models replace an uninitialized receiver with a typed handle).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Access {
     Static,
     Virtual,
@@ -129,6 +129,25 @@ impl Routes {
     /// Bind one method or field, retaining its decoded call site for the full
     /// dispatch path. These private sites consume no process-global JDK sites.
     pub fn bind(&mut self, access: Access, method: MethodRef) -> Result<RouteId, NativeError> {
+        let index = i32::try_from(self.entries.len()).map_err(|_| {
+            NativeError::Metadata("model route table exceeds Java int range".into())
+        })?;
+        let id = RouteId {
+            table: self.id,
+            index,
+        };
+        // Mixin's refused constant-pool entries are cached by frame class name.
+        let name = format!("horizon/jdk/CallSite$Host{}_{}", id.table, index);
+        self.entries.push(Route::new(access, method, name)?);
+        Ok(id)
+    }
+}
+
+impl Route {
+    /// Check a member and build its call site's bytes, so a member the site cannot express
+    /// is refused here, at bind time; the bytes are parsed only when the general path first
+    /// needs them (`Route::site`).
+    fn new(access: Access, method: MethodRef, name: String) -> Result<Self, NativeError> {
         let descriptor = &method.descriptor;
         let field = matches!(
             access,
@@ -148,17 +167,6 @@ impl Routes {
                 "invalid {access:?} member {method:?}"
             )));
         }
-        let index = i32::try_from(self.entries.len()).map_err(|_| {
-            NativeError::Metadata("model route table exceeds Java int range".into())
-        })?;
-        let id = RouteId {
-            table: self.id,
-            index,
-        };
-        // Mixin's refused constant-pool entries are cached by frame class name.
-        let name = format!("horizon/jdk/CallSite$Host{}_{}", id.table, index);
-        // Built here so a member the site cannot express is refused at bind time, as
-        // before; parsed only when the general path first needs it (`Route::site`).
         jdk_call::build_site(
             &name,
             access.site(),
@@ -171,16 +179,35 @@ impl Routes {
             Access::GetField | Access::GetStatic => 0,
             _ => arg_count(descriptor),
         };
-        self.entries.push(Route {
+        Ok(Self {
             fast: DirectModel::resolve(access, &method),
             access,
             arguments,
             method,
             site_name: name.into_boxed_str(),
             site: OnceLock::new(),
-        });
-        Ok(id)
+        })
     }
+}
+
+/// The process-wide routes of [`HostContext::call_member`], by access and member. Each has
+/// its own site class name (`horizon/jdk/CallSite$Member<n>`), so a Mixin refusal cached by
+/// frame class name stays local to that member, as it does for a bound route. The table
+/// holds the members the sandbox reaches, a few dozen JDK file members.
+fn member_route(access: Access, method: MethodRef) -> Result<Arc<Route>, NativeError> {
+    type Table = std::collections::HashMap<(Access, MethodRef), Arc<Route>>;
+    static MEMBERS: std::sync::Mutex<Option<Table>> = std::sync::Mutex::new(None);
+    let mut members = MEMBERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let members = members.get_or_insert_with(Table::new);
+    if let Some(route) = members.get(&(access, method.clone())) {
+        return Ok(Arc::clone(route));
+    }
+    let name = format!("horizon/jdk/CallSite$Member{}", members.len());
+    let route = Arc::new(Route::new(access, method.clone(), name)?);
+    members.insert((access, method), Arc::clone(&route));
+    Ok(route)
 }
 
 // The verifier bounds array dimensions to 255 and the UTF8 entry to a u16.
@@ -504,6 +531,88 @@ impl Runtime<'_, StdHost> {
     }
 }
 
+/// H6 (docs/hotspot/sandbox.md, "File streams"): the `java.io` tables a session keeps for
+/// its open streams, readers and writers, by object marker. The interpreter keeps them per
+/// execution; a HotSpot stream is a Java object that outlives the session's collection
+/// points (a tick boundary, a route bound mid-run), so the session carries them from one
+/// runtime to the next. Each object's rows leave with it ([`HostContext::forget_stream`]).
+/// Files themselves are host state already (`persist_io_state`).
+#[derive(Default)]
+struct StreamTables {
+    string_readers: BTreeMap<String, String>,
+    reader_positions_unknown: BTreeSet<String>,
+    io_reader_errors: BTreeMap<String, usize>,
+    io_stream_paths: BTreeMap<String, String>,
+    io_channel_streams: BTreeSet<String>,
+    io_writers: BTreeMap<String, String>,
+    io_closed: BTreeSet<String>,
+    io_writer_bytes: BTreeMap<String, Vec<u8>>,
+    io_stream_positions: BTreeMap<String, usize>,
+    io_writer_charsets: BTreeMap<String, String>,
+    io_writer_sinks: BTreeMap<String, String>,
+    counted_text_objects: BTreeSet<String>,
+}
+
+macro_rules! stream_tables {
+    ($m:ident) => {
+        $m!(
+            string_readers,
+            reader_positions_unknown,
+            io_reader_errors,
+            io_stream_paths,
+            io_channel_streams,
+            io_writers,
+            io_closed,
+            io_writer_bytes,
+            io_stream_positions,
+            io_writer_charsets,
+            io_writer_sinks,
+            counted_text_objects
+        )
+    };
+}
+
+impl Runtime<'_, StdHost> {
+    fn take_stream_tables(&mut self) -> StreamTables {
+        macro_rules! take {
+            ($($field:ident),*) => {
+                StreamTables { $($field: std::mem::take(&mut self.$field)),* }
+            };
+        }
+        stream_tables!(take)
+    }
+
+    fn restore_stream_tables(&mut self, tables: StreamTables) {
+        macro_rules! restore {
+            ($($field:ident),*) => {
+                $(self.$field = tables.$field;)*
+            };
+        }
+        stream_tables!(restore);
+    }
+
+    /// Drop one object's rows: the ones keyed by its marker, and its in-memory sink.
+    fn forget_stream_rows(&mut self, marker: &str) {
+        let sink = format!("mem:{marker}");
+        self.string_readers.remove(marker);
+        self.reader_positions_unknown.remove(marker);
+        self.io_reader_errors.remove(marker);
+        self.io_stream_paths.remove(marker);
+        self.io_channel_streams.remove(marker);
+        self.io_closed.remove(marker);
+        self.io_stream_positions.remove(marker);
+        self.io_writer_sinks.remove(marker);
+        self.counted_text_objects.remove(marker);
+        for key in [marker, sink.as_str()] {
+            self.io_writers.remove(key);
+            self.io_writer_bytes.remove(key);
+            self.io_writer_charsets.remove(key);
+            self.counted_text_objects.remove(key);
+        }
+        self.io_paths.remove(marker);
+    }
+}
+
 /// A live model session. Its runtime owns the fields, arrays, class state and
 /// allocation counters for every call in the scope of [`with_host_context`].
 pub struct HostContext<'call, 'host> {
@@ -529,6 +638,8 @@ pub struct HostSession {
     /// answering from it, and the session does not store it ([`Self::finish`]). A refused
     /// disk-backed jar read (lazyjars, `jar_bytes`) is such a panic.
     poisoned: Option<String>,
+    /// The stream tables between a store and the next open (H6).
+    streams: Option<StreamTables>,
 }
 
 struct Backing {
@@ -565,6 +676,7 @@ impl HostSession {
             backing: BackingAllocation(std::ptr::NonNull::from(Box::leak(backing))),
             routes,
             poisoned: None,
+            streams: None,
         };
         session.open();
         session
@@ -583,6 +695,9 @@ impl HostSession {
             &ExecutionBudget::UNBOUNDED,
         );
         runtime.adopt_resident_heap();
+        if let Some(streams) = self.streams.take() {
+            runtime.restore_stream_tables(streams);
+        }
         self.runtime = Some(Box::new(runtime));
     }
 
@@ -631,8 +746,31 @@ impl HostSession {
             .host
     }
 
+    /// H6 (docs/hotspot/sandbox.md, "File streams"): run `f` against the host with this
+    /// session's virtual files published to it first and adopted back after. The sandbox
+    /// answers whole-file `Files` and `File` calls in a runtime of their own over the host;
+    /// without this they would read the files the session had when it opened, and the
+    /// session's next store would put its stale copy back over what they wrote.
+    pub fn with_host_io<R>(&mut self, f: impl FnOnce(&mut StdHost) -> R) -> Result<R, NativeError> {
+        let runtime = self.runtime.as_deref_mut().expect("open model session");
+        runtime.host.store_persistent_io_state(
+            runtime.io_paths.clone(),
+            runtime.io_files.clone(),
+            runtime.io_file_bytes.clone(),
+            runtime.io_dirs.clone(),
+        )?;
+        let result = f(runtime.host);
+        let (paths, files, file_bytes, dirs) = runtime.host.persistent_io_state();
+        runtime.io_paths = paths;
+        runtime.io_files = files;
+        runtime.io_file_bytes = file_bytes;
+        runtime.io_dirs = dirs;
+        Ok(result)
+    }
+
     fn store(&mut self) -> Result<(), NativeError> {
         let mut runtime = self.runtime.take().expect("open model session");
+        self.streams = Some(runtime.take_stream_tables());
         let class_state = runtime.persist_class_state();
         let io_state = runtime.persist_io_state();
         runtime.persist_resident_heap()?;
@@ -700,6 +838,17 @@ impl HostContext<'_, '_> {
     }
 
     pub fn release(&mut self, value: &Value) {
+        self.runtime.host.release(value);
+    }
+
+    /// H6: the Java stream that stood for `value` is gone. Release the hold the embedder
+    /// took when it made the stream ([`Self::retain`]) and drop the stream's rows from the
+    /// session's `java.io` tables. The file it wrote stays.
+    pub fn forget_stream(&mut self, value: &Value) {
+        if let Some(marker) = expect_ref(value) {
+            let marker = marker.clone();
+            self.runtime.forget_stream_rows(&marker);
+        }
         self.runtime.host.release(value);
     }
 
@@ -803,6 +952,35 @@ impl HostContext<'_, '_> {
             .get(id.index as usize)
             .filter(|_| id.table == self.routes.id)
             .ok_or_else(|| NativeError::Metadata("unknown model route".into()))?;
+        self.run_route(route, receiver, args)
+    }
+
+    /// H6 (docs/hotspot/sandbox.md, "File streams"): run one JDK member through the
+    /// interpreter's own instruction in this session, without a route the embedder bound
+    /// up front. The HotSpot sandbox answers JDK file I/O this way, so a stream's state
+    /// (its open file, position, closed flag, the bytes it published) lives in the same
+    /// runtime tables the interpreter keeps for it, from one JNI call to the next, until
+    /// the next collection point. A counted reference result comes back as its
+    /// placeholder, as [`Self::call_keeping_placeholder`] returns it.
+    ///
+    /// The member's call site is built once per process and kept, like a bound route's.
+    pub fn call_member(
+        &mut self,
+        access: Access,
+        method: MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let route = member_route(access, method)?;
+        self.run_route(&route, receiver, args)
+    }
+
+    fn run_route(
+        &mut self,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
         let m = &route.method;
         let instance = !matches!(
             route.access,
