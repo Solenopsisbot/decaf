@@ -543,6 +543,7 @@ struct StreamTables {
     reader_positions_unknown: BTreeSet<String>,
     io_reader_errors: BTreeMap<String, usize>,
     io_stream_paths: BTreeMap<String, String>,
+    io_counted_streams: BTreeSet<String>,
     io_channel_streams: BTreeSet<String>,
     io_writers: BTreeMap<String, String>,
     io_closed: BTreeSet<String>,
@@ -560,6 +561,7 @@ macro_rules! stream_tables {
             reader_positions_unknown,
             io_reader_errors,
             io_stream_paths,
+            io_counted_streams,
             io_channel_streams,
             io_writers,
             io_closed,
@@ -602,6 +604,7 @@ impl Runtime<'_, StdHost> {
         self.reader_positions_unknown.remove(marker);
         self.io_reader_errors.remove(marker);
         self.io_stream_paths.remove(marker);
+        self.io_counted_streams.remove(marker);
         self.io_channel_streams.remove(marker);
         self.io_closed.remove(marker);
         self.io_stream_positions.remove(marker);
@@ -660,8 +663,24 @@ fn int_operand(args: &[Value], index: usize) -> Option<i64> {
 }
 
 impl HostContext<'_, '_> {
-    /// The file `path` names in the model, canonical.
-    fn stream_path(&self, value: Option<&Value>) -> Option<String> {
+    /// The file `path` names in the model, canonical, when the model answers for that path
+    /// (review round 3, `Runtime::io_path_answerable`: no NUL, no `..` or inner `.`, inside the
+    /// modelled roots, no regular file above it). `None` counts the call.
+    fn stream_path(&mut self, value: Option<&Value>) -> Option<String> {
+        let value = match value? {
+            Value::Ref(None) => return None,
+            value => value,
+        };
+        let raw = self.runtime.io_path_raw(value)?.to_owned();
+        if !self.runtime.io_path_answerable(&raw) {
+            return None;
+        }
+        self.runtime.io_path_of(value)
+    }
+
+    /// The canonical file a stream constructor or factory names, answerable or not: the file
+    /// a counted stream keeps (review round 3, [`Self::register_counted_stream`]).
+    pub fn stream_file(&self, value: Option<&Value>) -> Option<String> {
         match value? {
             Value::Ref(None) => None,
             value => self.runtime.io_path_of(value),
@@ -713,7 +732,13 @@ impl HostContext<'_, '_> {
     /// known file whose bytes (for text) are UTF-8 the model can hold exactly. A
     /// truncating open replaces an unknown file whole, so it is answered.
     fn stream_write_open(&mut self, path: &str, append: bool, text: bool) -> bool {
-        if self.stream_open_on(path, None) || (append && self.runtime.io_file_unknown(path)) {
+        // Review round 3: a truncating open replaces a file whose contents alone are
+        // unknown; a path a counted call may have made a directory, or under a parent it may
+        // have removed, is counted (`Runtime::io_path_replaceable`).
+        if self.stream_open_on(path, None)
+            || (append && self.runtime.io_file_unknown(path))
+            || !self.runtime.io_path_replaceable(path)
+        {
             return false;
         }
         match self.runtime.file_kind(path) {
@@ -817,8 +842,9 @@ impl HostContext<'_, '_> {
                     }
                 }
                 ("java/io/FileOutputStream", ")V" | "Z)V") => {
+                    // Review round 3: an appending `FileOutputStream` is counted.
                     let append = rest == "Z)V" && flag(1);
-                    if self.stream_write_open(&path, append, false) {
+                    if !append && self.stream_write_open(&path, false, false) {
                         StreamVerdict::Answer
                     } else {
                         count(Some(path))
@@ -959,6 +985,10 @@ impl HostContext<'_, '_> {
                     && self.stream_chars_exact(args, int_operand(args, 1).zip(int_operand(args, 2)))
             }
             ("java/io/FileReader", "read", "()I") | ("java/io/FileReader", "ready", "()Z") => true,
+            // Review round 3: `FileStreams.TextInput`'s bulk read asks first
+            // (`Access::Verdict`), then reads through `read()`: an open, known reader and a
+            // valid range only.
+            ("java/io/FileReader", "read", "([CII)I") => self.stream_range(args),
             ("java/io/FileReader", "skip", "(J)J") => int_operand(args, 0).is_some_and(|n| n >= 0),
             _ => false,
         };
@@ -986,6 +1016,49 @@ impl HostContext<'_, '_> {
     pub fn mark_file_unknown(&mut self, path: &str) {
         let path = host_path::sandbox_canonical(path);
         self.runtime.io_mark_file_unknown(&path);
+    }
+
+    /// Review round 3: mark `path` itself unknown (`Runtime::io_mark_path_unknown`): a call
+    /// HotSpot counted named it (`Files.copy`, `move`, `File.renameTo`, commons-io, …), so
+    /// what is there, and below it, is unknown. `/` marks every path.
+    pub fn mark_path_unknown(&mut self, path: &str) {
+        let path = host_path::sandbox_canonical(path);
+        self.runtime.io_mark_path_unknown(&path);
+    }
+
+    /// Review round 3: a stream whose constructor was counted keeps its file, so the
+    /// one-stream rule ([`Self::stream_open_on`]) and the whole-file checks see it open
+    /// until it is closed or collected.
+    pub fn register_counted_stream(&mut self, stream: &Value, path: &str) {
+        if let Value::Host(handle) = stream {
+            self.runtime
+                .io_stream_paths
+                .insert(handle.key().to_owned(), path.to_owned());
+            self.runtime
+                .io_counted_streams
+                .insert(handle.key().to_owned());
+        }
+    }
+
+    /// The file the stream with table key `key` has open, if the session knows one.
+    pub fn stream_file_of(&self, key: &str) -> Option<String> {
+        let rt = &*self.runtime;
+        rt.io_paths
+            .get(key)
+            .or_else(|| rt.io_stream_paths.get(key))
+            .cloned()
+    }
+
+    /// Review round 3: a counted stream's `close` closed it in Java.
+    pub fn mark_stream_closed(&mut self, key: &str) {
+        self.runtime.io_closed.insert(key.to_owned());
+    }
+
+    /// Review round 3: whether any stream the session holds is open over `path` (a
+    /// whole-file read or stat under one is counted: the JDK's encoder flushes on its own).
+    pub fn stream_open_on_path(&self, path: &str) -> bool {
+        let path = host_path::sandbox_canonical(path);
+        self.stream_open_on(&path, None)
     }
 
     /// H6 review round 2: whether a whole-file `Files`/`File` change at `path` lands under a

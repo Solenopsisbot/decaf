@@ -330,7 +330,10 @@ public final class FileProbe {
         }
         // A counted String has no placeholder HotSpot can hand back (it refuses at use), so the
         // later observations are a size and an open, both counted on both sides.
-        String after = opened(() -> Files.size(path)) + "|" + opened(() -> new FileReader(path.toFile()));
+        // Review round 3: the counted reader is closed (its close counted): a counted stream holds
+        // its file until it closes, and the replacing writer below would be a second open.
+        String after = opened(() -> Files.size(path)) + "|"
+                + opened(() -> { new FileReader(path.toFile()).close(); return null; });
         try (var writer = new FileWriter(path.toFile())) {
             writer.write("known");
         }
@@ -470,12 +473,41 @@ public final class FileProbe {
     /** Item 6: the bulk read's checks (HotSpot only; the interpreter counts a bulk read). */
     public static String bulkReadChecks() throws Exception {
         Files.writeString(Path.of("config/h6-fs-bulk.txt"), "xy");
-        var open = new FileReader("config/h6-fs-bulk.txt");
-        String openRange = attempt(() -> open.read(new char[1], 0, 5));
-        String openZero = attempt(() -> open.read(new char[1], 0, 0));
-        open.close();
-        return openRange + "|" + openZero + "|" + attempt(() -> open.read(new char[1], 0, 5)) + "|"
-                + attempt(() -> open.read(new char[1], 0, 0));
+        try (var open = new FileReader("config/h6-fs-bulk.txt")) {
+            return attempt(() -> open.read(new char[1], 0, 0));
+        }
+    }
+
+    /**
+     * Review round 3 (finding 4): a bulk read on a closed {@code FileReader} is counted before
+     * any check runs in Java (JDK 25: {@code IOException: Stream closed}); its {@code int} has
+     * no placeholder. These were {@link #bulkReadChecks}' later cases, one probe each.
+     */
+    public static String bulkReadClosedRange() throws Exception {
+        Files.writeString(Path.of("config/h6-fs-bulkc.txt"), "xy");
+        var closed = new FileReader("config/h6-fs-bulkc.txt");
+        closed.close();
+        return opened(() -> closed.read(new char[1], 0, 5));
+    }
+
+    public static String bulkReadClosedZero() throws Exception {
+        Files.writeString(Path.of("config/h6-fs-bulkz.txt"), "xy");
+        var closed = new FileReader("config/h6-fs-bulkz.txt");
+        closed.close();
+        return opened(() -> closed.read(new char[1], 0, 0));
+    }
+
+    /**
+     * Review round 3 (finding 4): a bad range on an open {@code FileReader}'s bulk read is
+     * counted before any check runs in Java (JDK 25: {@code IndexOutOfBoundsException}). Its
+     * {@code int} has no placeholder, so HotSpot refuses; it was {@link #bulkReadChecks}' first
+     * case, split out so the cases after it still run.
+     */
+    public static String bulkReadRange() throws Exception {
+        Files.writeString(Path.of("config/h6-fs-bulkr.txt"), "xy");
+        try (var open = new FileReader("config/h6-fs-bulkr.txt")) {
+            return opened(() -> open.read(new char[1], 0, 5));
+        }
     }
 
     /** Item 4: Files.newOutputStream's out-of-range write and zero-length write after close. */
@@ -490,6 +522,158 @@ public final class FileProbe {
 
     interface Startable {
         void start();
+    }
+
+    // ---- Review round 3: count by default ------------------------------------------------
+
+    /** Finding 1: a counted copy marks both ends; the read after it is counted (JDK: "A"). */
+    public static String r3Copy() throws Exception {
+        Path a = Path.of("config/h6-fs-r3a.txt");
+        Path b = Path.of("config/h6-fs-r3b.txt");
+        Files.writeString(a, "A");
+        Files.writeString(b, "B");
+        return opened(() -> Files.copy(a, b, java.nio.file.StandardCopyOption.REPLACE_EXISTING)) + "|"
+                + opened(() -> Files.readString(b)) + "|" + opened(() -> Files.readString(a));
+    }
+
+    /** Finding 1: a counted move and rename mark what they name, and a listing of their directory. */
+    public static String r3Move() throws Exception {
+        Files.createDirectories(Path.of("config/h6-fs-r3m"));
+        Path a = Path.of("config/h6-fs-r3m/a.txt");
+        Files.writeString(a, "A");
+        File c = new File("config/h6-fs-r3m/c.txt");
+        Files.writeString(c.toPath(), "C");
+        return opened(() -> Files.move(a, Path.of("config/h6-fs-r3m/b.txt"))) + "|"
+                + opened(() -> Files.exists(a)) + "|"
+                + opened(() -> c.renameTo(new File("config/h6-fs-r3m/d.txt"))) + "|"
+                + opened(() -> Files.readString(c.toPath())) + "|"
+                + opened(() -> Files.list(Path.of("config/h6-fs-r3m")));
+    }
+
+    /**
+     * Finding 2: a counted writer keeps its file. The whole-file write under it, its own write
+     * and close, and the read after are counted (JDK: "HELLO!!").
+     */
+    public static String r3CountedWriter() throws Exception {
+        Path p = Path.of("config/h6-fs-r3w.txt");
+        Files.writeString(p, "x");
+        FileWriter w = new FileWriter(p.toFile(), StandardCharsets.ISO_8859_1);
+        return opened(() -> { w.write("HELLO!!"); return null; }) + "|"
+                + opened(() -> Files.writeString(p, "reset")) + "|"
+                + opened(() -> { w.close(); return null; }) + "|"
+                + opened(() -> Files.readString(p));
+    }
+
+    /** Finding 2: an appending FileOutputStream is counted, and keeps its file (JDK: "resetA"). */
+    public static String r3AppendStream() throws Exception {
+        Path p = Path.of("config/h6-fs-r3f.txt");
+        Files.writeString(p, "x");
+        OutputStream out = new FileOutputStream(p.toFile(), true);
+        return opened(() -> Files.writeString(p, "reset")) + "|"
+                + opened(() -> { out.write(65); return null; }) + "|"
+                + opened(() -> { out.close(); return null; }) + "|"
+                + opened(() -> Files.readString(p));
+    }
+
+    /**
+     * Finding 3: paths the lexical model could get wrong. JDK 25: "/etc (Is a directory)",
+     * "Invalid file path", "(No such file or directory)", "(Not a directory)".
+     */
+    public static String r3Paths() throws Exception {
+        Files.writeString(Path.of("config/h6-fs-r3p.txt"), "p");
+        return opened(() -> new FileOutputStream("/etc")) + "|"
+                + opened(() -> new FileOutputStream("config/h6-fs-r3\0p.txt")) + "|"
+                + opened(() -> new FileInputStream("config/h6-fs-none/../h6-fs-r3p.txt")) + "|"
+                + opened(() -> Files.readString(Path.of("config/./h6-fs-r3p.txt"))) + "|"
+                + opened(() -> new FileWriter("config/h6-fs-r3p.txt/x")) + "|"
+                + opened(() -> new File("config/h6-fs-r3\0p.txt").exists());
+    }
+
+    /**
+     * Finding 4: no check runs in Java before the session decides. A null array and a bad range
+     * on a channel stream, and an append past the end, are counted.
+     */
+    public static String r3NoJavaChecks() throws Exception {
+        Path p = Path.of("config/h6-fs-r3n.bin");
+        String channel;
+        try (OutputStream out = Files.newOutputStream(p)) {
+            channel = opened(() -> { out.write((byte[]) null, 0, 1); return null; }) + "|"
+                    + opened(() -> { out.write((byte[]) null); return null; });
+        }
+        Path t = Path.of("config/h6-fs-r3t.txt");
+        try (FileWriter w = new FileWriter(t.toFile())) {
+            return channel + "|" + opened(() -> w.append("abc", 0, 10));
+        }
+    }
+
+    /** Finding 4: a null char array to a FileReader's bulk read is counted (an int: refused). */
+    public static String r3NullChars() throws Exception {
+        Path p = Path.of("config/h6-fs-r3c.txt");
+        Files.writeString(p, "abc");
+        try (FileReader r = new FileReader(p.toFile())) {
+            return opened(() -> r.read((char[]) null, 0, 1));
+        }
+    }
+
+    /**
+     * Finding 6: a whole-file read or stat under an open writer, and a whole-file write under an
+     * open reader, are counted (JDK: the encoder flushes 8192 bytes on its own).
+     */
+    public static String r3UnderStreams() throws Exception {
+        Path w = Path.of("config/h6-fs-r3u.txt");
+        String writer;
+        try (FileWriter out = new FileWriter(w.toFile())) {
+            out.write("hello");
+            writer = opened(() -> Files.readString(w)) + "|" + opened(() -> Files.exists(w));
+        }
+        Path r = Path.of("config/h6-fs-r3v.txt");
+        Files.writeString(r, "abc");
+        try (FileReader in = new FileReader(r.toFile())) {
+            return writer + "|" + opened(() -> Files.writeString(r, "XYZ"));
+        }
+    }
+
+    /**
+     * Finding 6: the buffered reader and writer are streams the session holds. A second stream
+     * under `newBufferedWriter`, and a whole-file write under `newBufferedReader`, are counted;
+     * lines read through `newBufferedReader` are the file's.
+     */
+    public static String r3Buffered() throws Exception {
+        Path p = Path.of("config/h6-fs-r3k.txt");
+        String second;
+        try (var bw = Files.newBufferedWriter(p)) {
+            bw.write("one\ntwo");
+            second = opened(() -> { new FileOutputStream(p.toFile()).close(); return null; });
+        }
+        Path q = Path.of("config/h6-fs-r3q.txt");
+        Files.writeString(q, "one\ntwo");
+        try (var br = Files.newBufferedReader(q)) {
+            return second + "|" + br.readLine() + "," + br.readLine() + "," + br.readLine() + "|"
+                    + opened(() -> Files.writeString(q, "x"));
+        }
+    }
+
+    /** Finding 8: `unreflect(getClass)` is counted; a reflective write poisons its stream. */
+    public static String r3Reflection() throws Exception {
+        Path p = Path.of("config/h6-fs-r3r.bin");
+        OutputStream out = new FileOutputStream(p.toFile());
+        String handle = opened(() -> java.lang.invoke.MethodHandles.lookup()
+                .unreflect(Object.class.getMethod("getClass")));
+        String write = opened(() -> OutputStream.class.getMethod("write", int.class).invoke(out, 65));
+        return handle + "|" + write + "|" + opened(() -> { out.write(66); return null; }) + "|"
+                + opened(() -> { out.close(); return null; }) + "|" + opened(() -> Files.readAllBytes(p));
+    }
+
+    /** M7: Files.newOutputStream's write(int) is a byte at the stream's position. */
+    public static String r3ChannelByte() throws Exception {
+        Path p = Path.of("config/h6-fs-r3y.bin");
+        try (OutputStream out = Files.newOutputStream(p)) {
+            out.write(65);
+            out.write(0x80);
+            out.write(new byte[] {66}, 0, 1);
+            out.write(0x1C3);
+        }
+        return Arrays.toString(Files.readAllBytes(p));
     }
 
     private static String nullFailure(NullPointerException e) {
