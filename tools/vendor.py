@@ -38,7 +38,7 @@ The vendored files are committed: a clean clone builds the mod without running t
 
 ``--mod <folder>`` writes or checks another mod folder of the tree instead of ``mod/``. It exists for
 ``mod-horizon/`` (the build on the official Horizon's ``horizon-mod-api``), whose copy is not
-committed: its CI job and a local build generate it first (docs/mod-horizon.md). The bytes are the
+committed: a local build generates it first (docs/mod-horizon.md). The bytes are the
 same in every mod folder, the data-file forms above included (the official Horizon's package rules
 accept only ``.rs`` and ``.toml`` files under ``src/`` too), so only the destination differs.
 
