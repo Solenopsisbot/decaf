@@ -155,7 +155,15 @@ fn invoke_files<H: Host>(
     };
     match check(&elements, &r.name) {
         Verdict::Throws(error) => Err(error),
-        Verdict::Unmodelled => Ok(Some(rt.host.unknown_operand_call(r)?)),
+        Verdict::Unmodelled => {
+            // The write still happens, unseen (`APPEND`, `CREATE_NEW`, `SYNC`, ...): the
+            // file's contents are unknown from now on (`Runtime::io_file_unknown`).
+            if let Some(path) = leading.first() {
+                let path = crate::runtime::host_path::sandbox_canonical(crate::runtime::host_path::path_text(path));
+                rt.io_mark_file_unknown(&path);
+            }
+            Ok(Some(rt.host.unknown_operand_call(r)?))
+        }
         Verdict::WriteStringOptions => rt.invoke_io(r, receiver, args, class, method),
         Verdict::CreateOrTruncate => {
             let opened = rt.invoke_io(r, receiver, args, class, method)?;

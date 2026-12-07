@@ -65,6 +65,10 @@ impl<H: Host> Runtime<'_, H> {
         let Some(target) = args.get(1).and_then(|value| self.io_path_of(value)) else {
             return Ok(None);
         };
+        // A target whose contents are unknown (`Runtime::io_file_unknown`) stays so: counted.
+        if self.io_file_unknown(&target) {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         let target_display = args
             .get(1)
             .map(crate::host_path::path_text)
