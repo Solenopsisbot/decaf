@@ -441,19 +441,13 @@ impl StdHost {
             .level_random_unknown
             .contains(&stream_key(dimension, instance));
         if position_unknown {
-            *self
-                .unknown_host_calls
-                .entry(LEVEL_STREAM_UNKNOWN.to_owned())
-                .or_default() += 1;
+            self.unknown_host_calls.count(LEVEL_STREAM_UNKNOWN);
         }
         if position_unknown || lend.effect_pending {
             self.note_draw_stop();
         }
         if lend.effect_pending {
-            *self
-                .unknown_host_calls
-                .entry(DRAW_AFTER_DEFERRED_EFFECT.to_owned())
-                .or_default() += 1;
+            self.unknown_host_calls.count(DRAW_AFTER_DEFERRED_EFFECT);
         }
         // A fork whose draw this counted takes its seed from a position that may not be
         // vanilla's: the child (and what it hands out) counts too (`random_source.rs`).

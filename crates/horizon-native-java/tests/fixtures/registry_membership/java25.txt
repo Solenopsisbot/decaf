@@ -1,0 +1,7 @@
+writable=true
+filtered=true
+trimmed=true
+queryItemX=true
+queryEntity=true
+queryCompat=false
+stone=true

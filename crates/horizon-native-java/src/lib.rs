@@ -11,6 +11,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::File,
+    ops::Deref,
     path::Path,
     sync::{Arc, OnceLock},
     time::Instant,
@@ -2838,7 +2839,7 @@ pub trait Host {
         &mut self,
     ) -> Option<(
         &mut neoforge_attachments::AttachmentState,
-        &mut BTreeMap<String, usize>,
+        &mut CountedCalls,
     )> {
         None
     }
@@ -2851,16 +2852,12 @@ pub trait Host {
     /// The listeners NeoForge's buses hold and the unknown-call table registrations are counted
     /// in (`neoforge_bus.rs`). A host that keeps neither answers `None`, and `addListener` stays
     /// unmodelled.
-    fn neoforge_bus(
-        &mut self,
-    ) -> Option<(&mut neoforge_bus::BusState, &mut BTreeMap<String, usize>)> {
+    fn neoforge_bus(&mut self) -> Option<(&mut neoforge_bus::BusState, &mut CountedCalls)> {
         None
     }
     /// The `InterModComms` queues this host reads and sends to, and the unknown-call table
     /// (`neoforge_imc.rs`). A host that keeps none answers `None`, and IMC stays unmodelled.
-    fn neoforge_imc(
-        &mut self,
-    ) -> Option<(&mut neoforge_imc::ImcHandle, &mut BTreeMap<String, usize>)> {
+    fn neoforge_imc(&mut self) -> Option<(&mut neoforge_imc::ImcHandle, &mut CountedCalls)> {
         None
     }
     /// An instance field the interpreter does not hold, read with its
@@ -4306,11 +4303,47 @@ const MAX_PERSISTENT_INITIALIZED_CLASSES: usize = 1 << 20;
 const MAX_PERSISTENT_IO_ENTRIES: usize = 4096;
 const MAX_PERSISTENT_IO_BYTES: usize = 16 * 1024 * 1024;
 
+/// The counted-call table and its running total.
+///
+/// [`StdHost::unknown_host_call_count`] sits on every host call's hot path, and
+/// every direct host-session call reads it at least twice (`hotspot_api.rs`):
+/// summing the map there made a host call cost O(distinct counted keys). Every
+/// mutation goes through [`Self::count`] (or replaces the whole table through
+/// [`StdHost::rewind_unknown_calls`]), so [`Self::total`] is O(1) and always
+/// equals the sum of the map's values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CountedCalls {
+    calls: BTreeMap<String, usize>,
+    total: usize,
+}
+
+impl CountedCalls {
+    /// Count one call under `key`, keeping the running total in step.
+    pub(crate) fn count(&mut self, key: impl Into<String>) {
+        *self.calls.entry(key.into()).or_default() += 1;
+        self.total += 1;
+        debug_assert_eq!(self.total, self.calls.values().sum::<usize>());
+    }
+
+    /// The sum of every counted call, without walking the table.
+    pub fn total(&self) -> usize {
+        self.total
+    }
+}
+
+impl Deref for CountedCalls {
+    type Target = BTreeMap<String, usize>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.calls
+    }
+}
+
 /// A copy of a host's counted-call record, and of the classes it holds as erroneous
 /// ([`StdHost::unknown_calls_mark`]).
 #[derive(Clone, Debug)]
 pub struct UnknownCallsMark {
-    counted: BTreeMap<String, usize>,
+    counted: CountedCalls,
     last_counted: Option<(MethodRef, usize)>,
     erroneous: std::collections::BTreeSet<String>,
 }
@@ -4528,6 +4561,14 @@ pub struct StdHost {
     /// namespace), by the register handle's key; `None` when the namespace
     /// was not text (`host_ids.rs`).
     deferred_registers: BTreeMap<String, Option<(Value, String)>>,
+    /// The `DeferredRegister`s whose `register(IEventBus)` the host saw: only
+    /// their entries join the registry at the `RegisterEvent`
+    /// (`host_registry.rs`, #721 review).
+    deferred_bus_registered: BTreeSet<String>,
+    /// A `DeferredRegister` handed to a `register(IEventBus)` the host could
+    /// not model (an opaque bus): whether its entries join the registry is
+    /// unknown, so membership for its ids is counted.
+    deferred_bus_unknown: BTreeSet<String>,
     /// The registries this jar built and registered itself
     /// (`FabricRegistryBuilder.buildAndRegister`), by id: the only ones whose
     /// every entry the host saw registered (`registry_contents.rs`).
@@ -4706,7 +4747,7 @@ pub struct StdHost {
     /// skips logging non-event calls in [`Self::record`] that would only be truncated.
     suppress_call_log_depth: usize,
     /// Bounded diagnostics for calls outside the modeled host surface.
-    unknown_host_calls: BTreeMap<String, usize>,
+    unknown_host_calls: CountedCalls,
     /// Runtime outcomes whose Java answer is inherently per-process or order-dependent.
     nondeterministic: BTreeSet<String>,
     /// The threads the jar made and started (`parked_threads.rs`).
@@ -5002,6 +5043,8 @@ impl StdHost {
             packet_types: BTreeMap::new(),
             identifier_objects: BTreeMap::new(),
             deferred_registers: BTreeMap::new(),
+            deferred_bus_registered: BTreeSet::new(),
+            deferred_bus_unknown: BTreeSet::new(),
             jar_registries: BTreeSet::new(),
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
@@ -5078,7 +5121,7 @@ impl StdHost {
             freed_objects: heap::FreedObjects::default(),
             collections_paused: false,
             suppress_call_log_depth: 0,
-            unknown_host_calls: BTreeMap::new(),
+            unknown_host_calls: CountedCalls::default(),
             nondeterministic: BTreeSet::new(),
             threads: parked_threads::ThreadTable::default(),
             strict_unknown_host_calls: false,
@@ -5200,7 +5243,7 @@ impl StdHost {
     }
 
     pub fn unknown_host_call_count(&self) -> usize {
-        self.unknown_host_calls.values().sum()
+        self.unknown_host_calls.total()
     }
 
     /// The counted-call record as it stands, for an embedder that runs a call once to learn
@@ -5221,6 +5264,10 @@ impl StdHost {
     /// Put the counted-call record back to `mark` ([`Self::unknown_calls_mark`]).
     pub fn rewind_unknown_calls(&mut self, mark: UnknownCallsMark) {
         self.unknown_host_calls = mark.counted;
+        debug_assert_eq!(
+            self.unknown_host_calls.total(),
+            self.unknown_host_calls.values().sum::<usize>()
+        );
         self.last_unknown_reference_call = mark.last_counted;
     }
 
@@ -5270,10 +5317,7 @@ impl StdHost {
     /// screen Sunrise cannot draw, a tooltip line it refuses, a game hook re-entered during a
     /// dispatch): the tag says which, the prefix only that a bridge counted it.
     pub fn note_unknown_game_hook(&mut self, method: &str) {
-        *self
-            .unknown_host_calls
-            .entry(format!("bridge: {method}"))
-            .or_default() += 1;
+        self.unknown_host_calls.count(format!("bridge: {method}"));
     }
 
     pub(crate) fn mark_nondeterministic(&mut self, marker: &str) {
@@ -5473,7 +5517,7 @@ impl StdHost {
         // (it was 64 keys) silently dropped every later new method from
         // `unknown_host_call_count()` and the per-phase deltas taken from it.
         let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
-        *self.unknown_host_calls.entry(key).or_default() += 1;
+        self.unknown_host_calls.count(key);
         if result_descriptor(&r.descriptor).starts_with(['L', '[']) {
             self.has_unknown_values = true;
             self.last_unknown_reference_call = Some((r.clone(), self.unknown_host_call_count()));
@@ -8444,10 +8488,7 @@ impl StdHost {
             return;
         }
         if !properties.contains_key(LORE_SETTING) {
-            *self
-                .unknown_host_calls
-                .entry(LORE_UNENCODED.to_owned())
-                .or_default() += 1;
+            self.unknown_host_calls.count(LORE_UNENCODED);
         }
     }
 
@@ -9337,10 +9378,8 @@ impl Host for StdHost {
     }
 
     fn block_placement_unknown(&mut self) {
-        *self
-            .unknown_host_calls
-            .entry("Block#getStateForPlacement (placement hook)".into())
-            .or_default() += 1;
+        self.unknown_host_calls
+            .count("Block#getStateForPlacement (placement hook)");
     }
 
     fn voxel_shape_or_array(
@@ -9399,18 +9438,14 @@ impl Host for StdHost {
         };
         let Some(field) = property.strip_prefix("property/BlockStateProperties.") else {
             self.unknown_block_state_definitions.insert(block.clone());
-            *self
-                .unknown_host_calls
-                .entry("BlockStateProperties custom Property".into())
-                .or_default() += 1;
+            self.unknown_host_calls
+                .count("BlockStateProperties custom Property");
             return Ok(());
         };
         let Some(info) = Self::captured_property(field) else {
             self.unknown_block_state_definitions.insert(block.clone());
-            *self
-                .unknown_host_calls
-                .entry(format!("unknown BlockStateProperties.{field}"))
-                .or_default() += 1;
+            self.unknown_host_calls
+                .count(format!("unknown BlockStateProperties.{field}"));
             return Ok(());
         };
         let name = crate::vanilla_block_state_properties::TABLE
@@ -9432,12 +9467,9 @@ impl Host for StdHost {
                 // this host cannot spell. The duplicate is counted instead, and the block's state
                 // set is left undeclared rather than declared with one copy.
                 self.unknown_block_state_definitions.insert(block.clone());
-                *self
-                    .unknown_host_calls
-                    .entry(format!(
-                        "net/minecraft/world/level/block/state/StateDefinition$Builder#validateProperty duplicate {name}"
-                    ))
-                    .or_default() += 1;
+                self.unknown_host_calls.count(format!(
+                    "net/minecraft/world/level/block/state/StateDefinition$Builder#validateProperty duplicate {name}"
+                ));
                 return Ok(());
             }
             self.block_state_properties
@@ -9453,13 +9485,10 @@ impl Host for StdHost {
             self.unknown_block_state_definitions
                 .insert(block.to_owned());
         }
-        *self
-            .unknown_host_calls
-            .entry(format!(
-                "{}#{}{}",
-                method.owner, method.name, method.descriptor
-            ))
-            .or_default() += 1;
+        self.unknown_host_calls.count(format!(
+            "{}#{}{}",
+            method.owner, method.name, method.descriptor
+        ));
     }
 
     fn finish_block_state_definition(&mut self, block: &Value, builder: &Value) {
@@ -9547,7 +9576,7 @@ impl Host for StdHost {
         &mut self,
     ) -> Option<(
         &mut neoforge_attachments::AttachmentState,
-        &mut BTreeMap<String, usize>,
+        &mut CountedCalls,
     )> {
         Some((&mut self.neoforge_attachments, &mut self.unknown_host_calls))
     }
@@ -9555,14 +9584,10 @@ impl Host for StdHost {
         let firing = self.game_event.as_deref()?;
         events::is_clone_original(firing, text).then_some(firing.context.original.as_ref()?.uuid)
     }
-    fn neoforge_bus(
-        &mut self,
-    ) -> Option<(&mut neoforge_bus::BusState, &mut BTreeMap<String, usize>)> {
+    fn neoforge_bus(&mut self) -> Option<(&mut neoforge_bus::BusState, &mut CountedCalls)> {
         Some((&mut self.neoforge_bus, &mut self.unknown_host_calls))
     }
-    fn neoforge_imc(
-        &mut self,
-    ) -> Option<(&mut neoforge_imc::ImcHandle, &mut BTreeMap<String, usize>)> {
+    fn neoforge_imc(&mut self) -> Option<(&mut neoforge_imc::ImcHandle, &mut CountedCalls)> {
         Some((&mut self.imc, &mut self.unknown_host_calls))
     }
     fn write_console(&mut self, text: &str) {
@@ -14818,32 +14843,56 @@ impl Host for StdHost {
                         .insert(marker.to_owned(), format!("{namespace}:{path}"));
                     return Ok(Value::Void);
                 }
+                // Every answer below is the real record's (`javap -c -p` on the 26.3
+                // jar: `record Type(Identifier id)` with ObjectMethods-generated
+                // members). A type whose id this host never recorded (built
+                // elsewhere) has no known answer: counted, never a guessed id.
                 ("id", "()Lnet/minecraft/resources/Identifier;") => {
-                    let id = self
-                        .packet_types
-                        .get(marker)
-                        .map_or("minecraft:unknown", String::as_str);
+                    let Some(id) = self.packet_types.get(marker) else {
+                        return self.unknown_host_call(r);
+                    };
                     return Ok(identifier_parse(id));
                 }
                 ("toString", "()Ljava/lang/String;") => {
-                    let id = self
-                        .packet_types
-                        .get(marker)
-                        .map_or("minecraft:unknown", String::as_str);
-                    return Ok(Value::Ref(Some(id.to_owned())));
+                    // The record's `Type[id=<Identifier.toString()>]`.
+                    let Some(id) = self.packet_types.get(marker) else {
+                        return self.unknown_host_call(r);
+                    };
+                    return Ok(Value::Ref(Some(format!("Type[id={id}]"))));
                 }
                 ("hashCode", "()I") => {
-                    let id = self
-                        .packet_types
-                        .get(marker)
-                        .map_or("minecraft:unknown", String::as_str);
-                    return Ok(Value::Int(stable_hash(id)));
+                    // A one-field record hashes as `31 * 0 + id.hashCode()`, and
+                    // `Identifier.hashCode()` is `31 * namespace.hashCode() +
+                    // path.hashCode()` (oracle: `cpm_net:hello` is 371580436).
+                    let Some(id) = self.packet_types.get(marker) else {
+                        return self.unknown_host_call(r);
+                    };
+                    return Ok(Value::Int(hash_map_order::identifier_hash(id)));
                 }
                 ("equals", "(Ljava/lang/Object;)Z") => {
-                    // Only a type object: a `String` spelling one's key is not equal.
-                    let other = jar_object::object_key(Self::argument(r, args, 0)?)
-                        .and_then(|other| self.packet_types.get(other));
-                    return Ok(Value::Int((self.packet_types.get(marker) == other) as i32));
+                    let other = Self::argument(r, args, 0)?;
+                    // The same object is always equal to itself.
+                    if expect_ref(other).is_some_and(|key| key == marker) {
+                        return Ok(Value::Int(1));
+                    }
+                    // `instanceof Type` fails for null and for any non-reference.
+                    if !matches!(other, Value::Ref(Some(_)) | Value::Host(_)) {
+                        return Ok(Value::Int(0));
+                    }
+                    // Two recorded types are equal exactly when their ids are.
+                    let other_id = expect_ref(other).and_then(|key| self.packet_types.get(key));
+                    if let (Some(mine), Some(theirs)) = (self.packet_types.get(marker), other_id) {
+                        return Ok(Value::Int((mine == theirs) as i32));
+                    }
+                    // A model-built object of another class is never a `Type`.
+                    if jar_object::object_class(other).is_some_and(|class| {
+                        class != "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type"
+                    }) {
+                        return Ok(Value::Int(0));
+                    }
+                    // An id was never recorded for one side (or `other` may be a
+                    // `Type` this host never saw): counted.
+                    return self.unknown_host_call(r);
                 }
                 _ => {}
             }
@@ -17425,7 +17474,24 @@ impl Host for StdHost {
                 | "net/neoforged/neoforge/registries/DeferredRegister$DataComponents",
                 "register",
                 "(Lnet/neoforged/bus/api/IEventBus;)V",
-            ) => Ok(Value::Void),
+            ) => {
+                // NeoForge's listener is what puts this register's entries into the
+                // registry; a register never handed to a bus never registers them
+                // (`host_registry.rs`, `deferred_register_state`). Only a mod bus
+                // handle the host made is known: the game bus (wrong event) and an
+                // opaque bus leave it unknown, and that membership is counted.
+                if let Some((key, _)) = host_deferred_register::parts(receiver) {
+                    let known_mod_bus = args
+                        .first()
+                        .is_some_and(|bus| crate::host_events::is_game_bus(bus) == Some(false));
+                    if known_mod_bus {
+                        self.deferred_bus_registered.insert(key.to_owned());
+                    } else {
+                        self.deferred_bus_unknown.insert(key.to_owned());
+                    }
+                }
+                Ok(Value::Void)
+            }
             (
                 "net/neoforged/neoforge/registries/RegisterEvent",
                 "register",
@@ -52712,6 +52778,48 @@ mandatory = true
     }
 
     #[test]
+    fn counted_host_call_total_tracks_the_map_after_counting_rewinding_and_clearing() {
+        fn assert_consistent(host: &StdHost, expected: usize) {
+            let sum: usize = host.unknown_host_calls.values().sum();
+            assert_eq!(host.unknown_host_calls.total(), sum);
+            assert_eq!(host.unknown_host_call_count(), sum);
+            assert_eq!(sum, expected);
+        }
+
+        let mut host = StdHost::new();
+        let first = MethodRef {
+            owner: "demo/Unknown".into(),
+            name: "first".into(),
+            descriptor: "()I".into(),
+        };
+        let second = MethodRef {
+            owner: "demo/Unknown".into(),
+            name: "second".into(),
+            descriptor: "()V".into(),
+        };
+        for _ in 0..3 {
+            host.unknown_host_call(&first).unwrap();
+        }
+        host.unknown_host_call(&second).unwrap();
+        assert_consistent(&host, 4);
+
+        let mark = host.unknown_calls_mark();
+        host.unknown_host_call(&first).unwrap();
+        host.unknown_host_call(&second).unwrap();
+        assert_consistent(&host, 6);
+        host.rewind_unknown_calls(mark);
+        assert_consistent(&host, 4);
+
+        host.unknown_host_call(&second).unwrap();
+        assert_consistent(&host, 5);
+
+        let empty = StdHost::new().unknown_calls_mark();
+        host.rewind_unknown_calls(empty);
+        assert_consistent(&host, 0);
+        assert!(host.unknown_host_calls().is_empty());
+    }
+
+    #[test]
     fn standard_host_retains_persistent_class_state_with_bounds() {
         let mut host = StdHost::new();
         let fields = BTreeMap::from([("demo/Entry#COUNTI".to_owned(), Value::Int(7))]);
@@ -57769,10 +57877,117 @@ mandatory = true
             name: "toString".into(),
             descriptor: "()Ljava/lang/String;".into(),
         };
+        // The real record's `toString` is `Type[id=<id>]` (`javap -c -p` on the
+        // 26.3 jar: `record Type(Identifier id)`; oracle `Type[id=cpm_net:hello]`).
+        // This expectation was the bare `demo:ping`, which was wrong.
         assert_eq!(
             host.invoke_instance(&to_string, &type_marker, &[]).unwrap(),
-            Value::Ref(Some("demo:ping".into()))
+            Value::Ref(Some("Type[id=demo:ping]".into()))
         );
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    /// `CustomPacketPayload.Type` members against the real 26.3 game (oracle
+    /// under `unshare -rn`): `new Type(Identifier.tryBuild("cpm_net", "hello"))`
+    /// has `hashCode()` 371580436 and `toString()` `Type[id=cpm_net:hello]`.
+    #[test]
+    fn payload_type_hash_and_text_are_the_real_records() {
+        let type_ref = |name: &str, descriptor: &str| MethodRef {
+            owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let mut host = StdHost::new();
+        let marker = Value::Ref(Some("type/hello".into()));
+        host.invoke_instance(
+            &type_ref("<init>", "(Lnet/minecraft/resources/Identifier;)V"),
+            &marker,
+            &[identifier_value("cpm_net", "hello")],
+        )
+        .unwrap();
+        assert_eq!(
+            host.invoke_instance(&type_ref("hashCode", "()I"), &marker, &[])
+                .unwrap(),
+            Value::Int(371_580_436)
+        );
+        assert_eq!(
+            host.invoke_instance(&type_ref("toString", "()Ljava/lang/String;"), &marker, &[])
+                .unwrap(),
+            Value::Ref(Some("Type[id=cpm_net:hello]".into()))
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    /// `equals` is the record's: equal ids are equal, `null` and a non-reference
+    /// are not, and a type whose id the host never recorded is counted rather
+    /// than guessed equal (it used to compare two unrecorded ids as equal).
+    #[test]
+    fn payload_type_equals_counts_what_it_cannot_know() {
+        let type_ref = |name: &str, descriptor: &str| MethodRef {
+            owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let mut host = StdHost::new();
+        let init = type_ref("<init>", "(Lnet/minecraft/resources/Identifier;)V");
+        let first = Value::Ref(Some("type/first".into()));
+        let twin = Value::Ref(Some("type/twin".into()));
+        let other = Value::Ref(Some("type/other".into()));
+        let unrecorded = Value::Ref(Some("type/unrecorded".into()));
+        let unrecorded_too = Value::Ref(Some("type/unrecorded-too".into()));
+        for (marker, path) in [(&first, "a"), (&twin, "a"), (&other, "b")] {
+            host.invoke_instance(&init, marker, &[identifier_value("demo", path)])
+                .unwrap();
+        }
+        let equals = type_ref("equals", "(Ljava/lang/Object;)Z");
+        let eq = |host: &mut StdHost, receiver: &Value, arg: &Value| {
+            host.invoke_instance(&equals, receiver, std::slice::from_ref(arg))
+                .unwrap()
+        };
+        assert_eq!(eq(&mut host, &first, &twin), Value::Int(1));
+        assert_eq!(eq(&mut host, &first, &first), Value::Int(1));
+        assert_eq!(eq(&mut host, &first, &other), Value::Int(0));
+        assert_eq!(eq(&mut host, &first, &Value::Ref(None)), Value::Int(0));
+        assert_eq!(eq(&mut host, &first, &Value::Int(3)), Value::Int(0));
+        assert_eq!(host.unknown_host_call_count(), 0);
+        // One or both sides unrecorded: counted, each time.
+        eq(&mut host, &first, &unrecorded);
+        assert_eq!(host.unknown_host_call_count(), 1);
+        eq(&mut host, &unrecorded, &first);
+        assert_eq!(host.unknown_host_call_count(), 2);
+        eq(&mut host, &unrecorded, &unrecorded_too);
+        assert_eq!(host.unknown_host_call_count(), 3);
+        // The same unrecorded object is still equal to itself.
+        assert_eq!(eq(&mut host, &unrecorded, &unrecorded), Value::Int(1));
+        assert_eq!(host.unknown_host_call_count(), 3);
+    }
+
+    /// A type with no recorded id never answers `minecraft:unknown`: `id`,
+    /// `toString` and `hashCode` are each counted.
+    #[test]
+    fn payload_type_without_a_recorded_id_is_counted() {
+        let type_ref = |name: &str, descriptor: &str| MethodRef {
+            owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let mut host = StdHost::new();
+        let marker = Value::Ref(Some("type/never-built".into()));
+        for (n, (name, descriptor)) in [
+            ("id", "()Lnet/minecraft/resources/Identifier;"),
+            ("toString", "()Ljava/lang/String;"),
+            ("hashCode", "()I"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let answer = host
+                .invoke_instance(&type_ref(name, descriptor), &marker, &[])
+                .unwrap();
+            assert_eq!(host.unknown_host_call_count(), n + 1, "{name} not counted");
+            assert_ne!(answer, identifier_parse("minecraft:unknown"));
+            assert_ne!(answer, Value::Ref(Some("minecraft:unknown".into())));
+        }
     }
 
     #[test]

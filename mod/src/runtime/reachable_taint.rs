@@ -293,6 +293,14 @@ impl<H: Host> Runtime<'_, H> {
             // Rows retain exact captures even when a callback's printable key
             // has been shortened. Held values cover entries, optionals and pairs.
             if let Value::Host(handle) = &value {
+                // #721 review: a register this opaque callee can reach may have
+                // been handed to `register(IEventBus)` outside the host's view, so
+                // its entries' membership must count, not answer `Unregistered`.
+                if handle.kind() == HostKind::DeferredRegister
+                    && let Some(host) = self.host.as_std_host_mut()
+                {
+                    host.note_deferred_register_escape(handle.key());
+                }
                 if let Some(row) = handle.row() {
                     walk.extend(row.values());
                 } else if handle.kind() == HostKind::Callback {

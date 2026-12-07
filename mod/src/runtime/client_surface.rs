@@ -1551,7 +1551,7 @@ impl StdHost {
         if std::mem::take(&mut self.client.font_refusal_pending) {
             *self.client.font_refusals.entry(key.clone()).or_default() += 1;
         }
-        *self.unknown_host_calls.entry(key).or_default() += 1;
+        self.unknown_host_calls.count(key);
         NativeError::UnknownHostCall(r.clone())
     }
 
