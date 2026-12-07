@@ -60,6 +60,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: count as *mut c_void,
             },
             NativeMethod {
+                name: "markFileUnknown".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: mark_file_unknown as *mut c_void,
+            },
+            NativeMethod {
                 name: "io".into(),
                 sig: "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;[Ljava/lang/String;)Ljava/lang/Object;"
                     .into(),
@@ -80,6 +85,17 @@ extern "system" fn log_refusal(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString
     native::boundary(&mut env, (), |env| {
         if let Ok(text) = env.get_string(&what) {
             bridge::log_refusal(text.into());
+        }
+    });
+}
+
+/// H6 review round 2: a `Files` call `Models` counted on the Java side may have written
+/// `path`, so its contents are unknown to the session from now on.
+extern "system" fn mark_file_unknown(mut env: JNIEnv<'_>, _: JClass<'_>, path: JString<'_>) {
+    native::boundary(&mut env, (), |env| {
+        if let Ok(text) = env.get_string(&path) {
+            let text: String = text.into();
+            with_state(env, |s| s.model_context().mark_file_unknown(&text));
         }
     });
 }
@@ -227,6 +243,22 @@ extern "system" fn model<'l>(
                 "java/nio/file/Files" | "java/io/File" | "java/nio/file/Path"
             );
             let Some(answer) = with_model(env, |s| {
+                if files && whole_file_change(&call) {
+                    // Review round 2: a whole-file change under a stream the session holds
+                    // open is counted, and the file is unknown from now on (the model's
+                    // stream would go on from its own copy). Every path operand is checked,
+                    // so `move` and `copy` mark both ends.
+                    let mut under = false;
+                    for text in path_operands(&call, &values) {
+                        under |= s.model_context().whole_file_change_under_stream(text);
+                    }
+                    if under {
+                        let text = path_operands(&call, &values).next().map(str::to_owned);
+                        return s.host().unknown_operand_call(&call).map(|value| {
+                            Answer::Value(counted_path(&call, text.as_deref(), value))
+                        });
+                    }
+                }
                 if files {
                     s.with_host_io(|host| answer(host, &call, values))
                         .and_then(|answer| answer)
@@ -304,10 +336,10 @@ extern "system" fn io<'l>(
     native::boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
             let call = member(env, owner, name, desc)?;
-            let receiver = if receiver.is_null() {
+            let receiver: Option<String> = if receiver.is_null() {
                 None
             } else {
-                Some(stream_object(env.get_string(&receiver)?.into()))
+                Some(env.get_string(&receiver)?.into())
             };
             let mut forgotten = Vec::new();
             if !forget.is_null() {
@@ -325,7 +357,48 @@ extern "system" fn io<'l>(
                 }
             };
             let Some(outcome) = with_state(env, |s| {
-                stream_call(s, access, &call, receiver, &forgotten, &operands)
+                // `<session>|<marker>`: a marker from another session names nothing here.
+                let session = s.stream_session;
+                let ours = |text: &str| {
+                    text.split_once('|')
+                        .filter(|(number, _)| number.parse() == Ok(session))
+                        .map(|(_, marker)| marker.to_owned())
+                };
+                let forgotten: Vec<String> = forgotten.iter().filter_map(|m| ours(m)).collect();
+                let receiver = match receiver.as_deref() {
+                    None => None,
+                    Some(text) => match ours(text) {
+                        Some(marker) => Some(stream_object(marker)),
+                        // A stand-in from an earlier session: its stream is gone. Counted.
+                        None => {
+                            let (_, ret) = split_method(&call.descriptor);
+                            return s.host().unknown_operand_call(&call).map(|_| {
+                                let answer = if ret == "V" {
+                                    IoAnswer::Null
+                                } else {
+                                    IoAnswer::Counted
+                                };
+                                (answer, vec![None; operands.len()])
+                            });
+                        }
+                    },
+                };
+                stream_call(s, access, &call, receiver, &forgotten, &operands).map(
+                    |(answer, copies)| {
+                        let answer = match answer {
+                            // A stream marker goes back to Java with this session's number.
+                            IoAnswer::Text(marker)
+                                if access == IO_CONSTRUCTOR
+                                    || (access == IO_STATIC
+                                        && call.descriptor.ends_with("Stream;")) =>
+                            {
+                                IoAnswer::Text(format!("{session}|{marker}"))
+                            }
+                            other => other,
+                        };
+                        (answer, copies)
+                    },
+                )
             }) else {
                 return Ok(JObject::null());
             };
@@ -492,7 +565,15 @@ fn stream_call(
     forgotten: &[String],
     operands: &[Operand<'_>],
 ) -> Result<(IoAnswer, Copies), NativeError> {
-    use horizon_native_java::hotspot_api::Access;
+    use horizon_native_java::hotspot_api::{Access, StreamVerdict};
+    for marker in forgotten {
+        s.counted_streams.remove(marker);
+    }
+    let java_marker = receiver.as_ref().and_then(stream_marker);
+    // A stream one of whose calls was counted: every later call on it is counted too.
+    let poisoned = java_marker
+        .as_ref()
+        .and_then(|marker| s.counted_streams.get(marker).cloned());
     let mut ctx = s.model_context();
     for marker in forgotten {
         ctx.forget_stream(&stream_object(marker.clone()));
@@ -526,6 +607,63 @@ fn stream_call(
         values.push(value);
     }
     let (_, ret) = split_method(&call.descriptor);
+    let table_key = match &receiver {
+        Some(Value::Host(handle)) => Some(handle.key().to_owned()),
+        _ => None,
+    };
+    // H6 review round 2: HotSpot answers only the allow-listed calls
+    // (`HostContext::stream_verdict`); every other call is counted.
+    // A poisoned stream's `close` still closes the model's stream when the model has one
+    // (`stream_verdict` answers `close` on any stream it knows), so a later writer on the
+    // file is no second open; a stream only a counted constructor made stays counted.
+    let closes = call.name == "close" && call.descriptor == "()V";
+    let verdict = match &poisoned {
+        Some(_) if closes => ctx.stream_verdict(false, call, table_key.as_deref(), &values),
+        Some(file) => {
+            let mutates = call.name.starts_with("write")
+                || call.name.starts_with("append")
+                || call.name == "flush"
+                || call.name == "close";
+            StreamVerdict::Count {
+                writes: file.clone().filter(|_| mutates),
+                file: file.clone(),
+            }
+        }
+        None => ctx.stream_verdict(
+            access == IO_CONSTRUCTOR,
+            call,
+            table_key.as_deref(),
+            &values,
+        ),
+    };
+    if let StreamVerdict::Count { writes, file } = verdict {
+        ctx.count_stream_call(call, writes.as_deref())?;
+        let answer = if access == IO_CONSTRUCTOR {
+            // Java still makes its stand-in; the session's object only names it, and every
+            // call on it is counted.
+            let object = ctx.allocate(&call.owner)?;
+            ctx.retain(&object);
+            let Some(marker) = stream_marker(&object) else {
+                return Err(NativeError::Metadata(format!(
+                    "unsupported stream object {object:?}"
+                )));
+            };
+            s.counted_streams.insert(marker.clone(), file);
+            IoAnswer::Text(marker)
+        } else {
+            if let Some(marker) = java_marker {
+                s.counted_streams.insert(marker, file);
+            }
+            if ret == "V" {
+                IoAnswer::Null
+            } else {
+                IoAnswer::Counted
+            }
+        };
+        let copies = vec![None; operands.len()];
+        return Ok((answer, copies));
+    }
+    let counted_before = ctx.host().unknown_host_call_count();
     let result = if access == IO_CONSTRUCTOR {
         // The stream object, numbered by the session's allocator and held while Java holds
         // the stream (`FileStreams` sends its marker back in `forget` once it is collected).
@@ -594,6 +732,17 @@ fn stream_call(
             )));
         }
     };
+    // The interpreter counted this call (an open it refuses, a member it cannot follow):
+    // the stream's state is unknown, so every later call on it is counted too.
+    if ctx.host().unknown_host_call_count() > counted_before {
+        let stream = match &answer {
+            IoAnswer::Text(marker) if access == IO_CONSTRUCTOR => Some(marker.clone()),
+            _ => java_marker,
+        };
+        if let Some(stream) = stream {
+            s.counted_streams.entry(stream).or_insert(None);
+        }
+    }
     Ok((answer, copies))
 }
 
@@ -690,6 +839,11 @@ fn answer(host: &mut StdHost, call: &MethodRef, args: Vec<Value>) -> Result<Answ
 
 fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<Answer, NativeError> {
     let (params, _) = split_method(&call.descriptor);
+    // The path's text as Java sent it (`args[0]` becomes a `Path` below).
+    let text = match args.first() {
+        Some(Value::Ref(Some(text))) => Some(text.clone()),
+        _ => None,
+    };
     let path = match args.first() {
         Some(Value::Ref(Some(path))) => Value::Host(HostRef::new(HostKind::Path, path)),
         _ => Value::Ref(None),
@@ -721,8 +875,18 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
         }
         "java/nio/file/Path" => invoke_path(&call.name, &call.descriptor, host)?,
         _ => {
+            // H6 review round 2: a whole-file read of a file a counted call may have written
+            // counts here, before `VfsCalls` would carry the placeholder into its own
+            // `Base64`/stream code.
+            if matches!(call.name.as_str(), "readAllBytes" | "list")
+                && text
+                    .as_deref()
+                    .is_some_and(|text| host.io_file_unknown(text))
+            {
+                return host.unknown_operand_call(call).map(Answer::Value);
+            }
             if let Some(value) = vfs_helper(host, call, &path, &args)? {
-                return file_answer(host, call, value);
+                return file_answer(host, call, counted_path(call, text.as_deref(), value));
             }
             args[0] = path;
             // The native file sites in this branch take lexical paths and empty option arrays.
@@ -746,7 +910,76 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
             )?
         }
     };
-    file_answer(host, call, ret)
+    file_answer(host, call, counted_path(call, text.as_deref(), ret))
+}
+
+/// Whether a `Files`/`File` call replaces, removes or rewrites a whole file: the calls the
+/// interpreter's unknown-file gate counts under an open writer (`io_unknown_file_gate`).
+fn whole_file_change(call: &MethodRef) -> bool {
+    match call.owner.as_str() {
+        "java/nio/file/Files" => matches!(
+            call.name.as_str(),
+            "write"
+                | "writeString"
+                | "delete"
+                | "deleteIfExists"
+                | "move"
+                | "copy"
+                | "createFile"
+                | "newBufferedWriter"
+                | "newByteChannel"
+                | "setLastModifiedTime"
+                | "setAttribute"
+        ),
+        "java/io/File" => matches!(
+            call.name.as_str(),
+            "delete" | "renameTo" | "createNewFile" | "setLastModified"
+        ),
+        _ => false,
+    }
+}
+
+/// The path texts a `Files`/`File` call names: a `File` call's receiver (`values[0]`), and
+/// each `Path` or `File` operand. The bridge sends every operand as its text.
+fn path_operands<'a>(call: &MethodRef, values: &'a [Value]) -> impl Iterator<Item = &'a str> {
+    let (params, _) = split_method(&call.descriptor);
+    let file_receiver = call.owner == "java/io/File";
+    let mut kinds = Vec::with_capacity(values.len());
+    if file_receiver {
+        kinds.push(true);
+    }
+    kinds.extend(
+        params
+            .iter()
+            .map(|param| param == "Ljava/nio/file/Path;" || param == "Ljava/io/File;"),
+    );
+    values
+        .iter()
+        .zip(kinds)
+        .filter_map(|(value, is_path)| match value {
+            Value::Ref(Some(text)) if is_path => Some(text.as_str()),
+            _ => None,
+        })
+}
+
+/// A counted `Files` write or create answers the path it was given, as the JDK's always does
+/// (`write`, `writeString`, `createDirectories`, …): the count stands, and the mod gets the
+/// JDK's own answer rather than a refusal at return.
+fn counted_path(call: &MethodRef, text: Option<&str>, value: Value) -> Value {
+    let counted = matches!(&value, Value::Host(h) if h.kind() == HostKind::UnknownValue);
+    if counted
+        && call.owner == "java/nio/file/Files"
+        && call.descriptor.starts_with("(Ljava/nio/file/Path;")
+        && call.descriptor.ends_with(")Ljava/nio/file/Path;")
+        && matches!(
+            call.name.as_str(),
+            "write" | "writeString" | "createDirectories" | "createDirectory" | "createFile"
+        )
+        && let Some(text) = text
+    {
+        return Value::Ref(Some(text.to_owned()));
+    }
+    value
 }
 
 fn file_answer(host: &StdHost, call: &MethodRef, value: Value) -> Result<Answer, NativeError> {
@@ -1159,44 +1392,323 @@ mod tests {
     }
 
     /// File streams (docs/hotspot/sandbox.md, "File streams"). Each `sandboxprobe/FileProbe`
-    /// method runs on HotSpot and in the interpreter, from hosts seeded alike: the answers, the
-    /// counted calls and the absence of refusals must match. `ANSWERED` probes must also give
-    /// the stated answer with nothing counted, so a model that counted on both sides cannot
-    /// pass for one that answers. No probe may leave a file on the real disk.
+    /// method runs on HotSpot and in the interpreter, from hosts seeded alike. `PROBES` states,
+    /// per probe, HotSpot's answer (JDK 25.0.5's for every answered call, FileProbe's comments),
+    /// the exact calls HotSpot counts, and, where the interpreter gives the same answer, the
+    /// calls it counts. A probe with no counted calls is answered exactly, so a model that
+    /// counted cannot pass for one that answers. `REFUSED` lists the counted numbers and
+    /// `Class`es HotSpot refuses (no placeholder); any other refusal fails. No probe may leave
+    /// a file on the real disk.
     fn file_streams(env: &mut JNIEnv<'_>, jar: &NativeJar, interpreter: &mut StdHost) {
         const PROBE: &str = "sandboxprobe/FileProbe";
-        const ANSWERED: &[(&str, &str)] = &[
-            ("outputBytes", "[1, 2, 3, 65, 66, 67]"),
-            ("outputTruncates", "[7]"),
-            ("inputBytes", "6 10 2[20, 30] 1 [50, -1] -1"),
-            ("wrappedText", "alpha=1|beta=2|null"),
-            ("writerAndReader", "h\u{e9}llobcd!"),
-            ("readerChars", "xtrue"),
-            ("channelOutput", "a=1\nb"),
-            ("channelInput", "chan-1"),
-            // The review round's exact answers, each JDK 25.0.5's own (FileProbe's comments).
-            ("appendAfterStream", "abcd[-61, -87]"),
+        // Review round 2: HotSpot answers an allow-list of calls it can show are exact
+        // (`HostContext::stream_verdict`) and counts everything else. Each row is a probe,
+        // the answer HotSpot gives (JDK 25.0.5's own for every answered call; a counted call
+        // only reports that it returned, "opened"), the exact calls HotSpot counts, and, where
+        // the interpreter is compared, the calls it counts: it must then give the same answer.
+        // `None`: the interpreter is not compared (its stand-ins are its own classes, or the
+        // probe reaches a path it counts wholesale).
+        type Counts = &'static [(&'static str, usize)];
+        // Probes whose counted number or `Class` HotSpot refuses (no placeholder), by count.
+        const REFUSED: &[(&str, usize)] = &[
+            ("readerChecks", 3),
+            ("zeroAndBounds", 4),
+            ("supplementaryRead", 1),
+            ("channelClass", 1),
+        ];
+        const PROBES: &[(&str, &str, Counts, Option<Counts>)] = &[
+            ("outputBytes", "[1, 2, 3, 65, 66, 67]", &[], Some(&[])),
+            ("outputTruncates", "[7]", &[], Some(&[])),
+            ("inputBytes", "6 10 2[20, 30] 1 [50, -1] -1", &[], Some(&[])),
+            (
+                "inputMissing",
+                "opened",
+                &[
+                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileInputStream#close()V", 1),
+                ],
+                Some(&[
+                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileInputStream#close()V", 1),
+                ]),
+            ),
+            (
+                "writeAfterClose",
+                "written",
+                &[("java/io/FileOutputStream#write([B)V", 1)],
+                None,
+            ),
+            ("wrappedText", "alpha=1|beta=2|null", &[], Some(&[])),
+            ("writerAndReader", "héllobcd!", &[], Some(&[])),
+            ("readerChars", "xtrue", &[], Some(&[])),
+            ("channelOutput", "a=1\nb", &[], Some(&[])),
+            ("channelInput", "chan-1", &[], Some(&[])),
+            (
+                "channelCounted",
+                "opened",
+                &[(
+                    "java/nio/file/Files#newOutputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;",
+                    1,
+                )],
+                Some(&[(
+                    "java/nio/file/Files#newOutputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;",
+                    1,
+                )]),
+            ),
+            (
+                "appendCounted",
+                "opened",
+                &[("java/io/FileOutputStream#<init>(Ljava/lang/String;Z)V", 1)],
+                Some(&[("java/io/FileOutputStream#<init>(Ljava/lang/String;Z)V", 1)]),
+            ),
+            ("methodRef", "[5]", &[], None),
+            (
+                "appendAfterStream",
+                "abcd[-61, -87]",
+                &[
+                    (
+                        "java/io/FileWriter#<init>(Ljava/io/File;Ljava/nio/charset/Charset;)V",
+                        1,
+                    ),
+                    ("java/io/FileWriter#close()V", 1),
+                    ("java/io/FileWriter#write(Ljava/lang/String;)V", 1),
+                ],
+                Some(&[]),
+            ),
+            (
+                "readerChecks",
+                "opened|decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused",
+                &[
+                    (
+                        "java/io/FileReader#<init>(Ljava/lang/String;Ljava/nio/charset/Charset;)V",
+                        1,
+                    ),
+                    ("java/io/FileReader#read()I", 1),
+                    ("java/io/FileReader#ready()Z", 1),
+                    ("java/io/FileReader#skip(J)J", 1),
+                ],
+                None,
+            ),
+            (
+                "openChecks",
+                "opened|opened|opened|opened|opened|opened|false",
+                &[
+                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 2),
+                    ("java/io/FileOutputStream#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 2),
+                    (
+                        "java/nio/file/Files#isDirectory(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                ],
+                Some(&[
+                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 2),
+                    ("java/io/FileOutputStream#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 2),
+                    (
+                        "java/nio/file/Files#isDirectory(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                ]),
+            ),
             (
                 "writerChecks",
-                "java.lang.StringIndexOutOfBoundsException: Range [1, 11) out of bounds for length 3|\
-                 java.lang.IndexOutOfBoundsException: null|\
-                 java.lang.NullPointerException: Cannot invoke \"String.length()\" because \"str\" is null|\
-                 java.lang.NullPointerException: Cannot invoke \"String.getChars(int, int, char[], int)\" because \"str\" is null|\
-                 java.io.IOException: Stream closed|java.io.IOException: Stream closed|ok|[65]",
+                "ok|ok|ok|ok|ok|ok|ok|opened",
+                &[
+                    ("java/io/FileInputStream#<init>(Ljava/io/File;)V", 1),
+                    ("java/io/FileWriter#flush()V", 1),
+                    ("java/io/FileWriter#write(I)V", 1),
+                    ("java/io/FileWriter#write(Ljava/lang/String;)V", 2),
+                    ("java/io/FileWriter#write(Ljava/lang/String;II)V", 3),
+                ],
+                None,
             ),
             (
                 "zeroAndBounds",
-                "java.lang.IndexOutOfBoundsException: null|ok|ok|java.lang.IndexOutOfBoundsException: null|\
-                 0|0|java.nio.channels.ClosedChannelException: null",
+                "ok|ok|ok|decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused",
+                &[
+                    ("java/io/FileInputStream#read([B)I", 1),
+                    ("java/io/FileInputStream#read([BII)I", 2),
+                    ("java/io/FileOutputStream#write([B)V", 1),
+                    ("java/io/FileOutputStream#write([BII)V", 2),
+                    ("java/io/InputStream#read()I", 1),
+                ],
+                None,
+            ),
+            (
+                "surrogate",
+                "opened|opened|known",
+                &[
+                    ("java/io/FileReader#<init>(Ljava/io/File;)V", 1),
+                    ("java/io/FileWriter#write(I)V", 1),
+                    ("java/nio/file/Files#size(Ljava/nio/file/Path;)J", 1),
+                ],
+                Some(&[
+                    ("java/io/FileReader#<init>(Ljava/io/File;)V", 1),
+                    ("java/io/FileWriter#write(I)V", 1),
+                    ("java/nio/file/Files#size(Ljava/nio/file/Path;)J", 1),
+                ]),
+            ),
+            (
+                "standInClasses",
+                "java.io.FileOutputStream java.io.FileInputStream java.io.FileWriter true",
+                &[],
+                Some(&[]),
+            ),
+            (
+                "bulkReadChecks",
+                "java.lang.IndexOutOfBoundsException: null|0|java.io.IOException: Stream closed|java.io.IOException: Stream closed",
+                &[],
+                None,
+            ),
+            (
+                "channelWrites",
+                "java.lang.IndexOutOfBoundsException: Range [0, 0 + 5) out of bounds for length 1|ok",
+                &[],
+                Some(&[]),
+            ),
+            (
+                "classByReference",
+                "java.io.FileOutputStream",
+                &[],
+                Some(&[]),
+            ),
+            (
+                "classByReflection",
+                "opened",
+                &[(
+                    "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                    1,
+                )],
+                Some(&[(
+                    "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                    1,
+                )]),
+            ),
+            (
+                "channelClass",
+                "decaf.rt.Refused",
+                &[("java/lang/Object#getClass()Ljava/lang/Class;", 1)],
+                None,
+            ),
+            (
+                "readerCharBuffer",
+                "opened",
+                &[("java/io/FileReader#read(Ljava/nio/CharBuffer;)I", 1)],
+                None,
+            ),
+            (
+                "secondStream",
+                "opened|opened",
+                &[
+                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileOutputStream#<init>(Ljava/lang/String;)V", 1),
+                ],
+                Some(&[
+                    ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileOutputStream#<init>(Ljava/lang/String;)V", 1),
+                ]),
+            ),
+            ("appendCharset", "abcd", &[], Some(&[])),
+            (
+                "nullOpens",
+                "opened|opened",
+                &[
+                    (
+                        "java/io/FileWriter#<init>(Ljava/io/File;Ljava/nio/charset/Charset;)V",
+                        1,
+                    ),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
+                ],
+                Some(&[
+                    (
+                        "java/io/FileWriter#<init>(Ljava/io/File;Ljava/nio/charset/Charset;)V",
+                        1,
+                    ),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
+                ]),
+            ),
+            (
+                "charsetWrite",
+                "opened",
+                &[
+                    ("java/io/FileInputStream#<init>(Ljava/io/File;)V", 1),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ],
+                Some(&[]),
+            ),
+            (
+                "writeUnderStream",
+                "opened|opened",
+                &[
+                    ("java/io/FileInputStream#<init>(Ljava/io/File;)V", 1),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ],
+                Some(&[
+                    ("java/io/FileInputStream#<init>(Ljava/io/File;)V", 1),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ]),
+            ),
+            (
+                "channelOptions",
+                "opened|opened|opened",
+                &[
+                    (
+                        "java/nio/file/Files#createDirectories(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#newOutputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;",
+                        2,
+                    ),
+                ],
+                Some(&[
+                    (
+                        "java/nio/file/Files#createDirectories(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#newOutputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;",
+                        2,
+                    ),
+                ]),
+            ),
+            (
+                "splitPair",
+                "opened",
+                &[("java/io/FileWriter#write(Ljava/lang/String;II)V", 1)],
+                Some(&[("java/io/FileWriter#write(Ljava/lang/String;II)V", 1)]),
+            ),
+            (
+                "supplementaryRead",
+                "decaf.rt.Refused",
+                &[
+                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileReader#close()V", 1),
+                    ("java/io/FileReader#read()I", 1),
+                ],
+                None,
             ),
         ];
-        // Calls whose JDK answer the model cannot give exactly (an OS-worded message, a
-        // charset it does not decode, a lone surrogate's file): both sides must count them.
-        const COUNTED: &[&str] = &["inputMissing", "readerChecks", "openChecks", "surrogate"];
-        // HotSpot answers these exactly where the interpreter counts: a constructor reference
-        // reaches the same model as `new` here, while the interpreter's method-handle path
-        // never reaches its stream model (graded HotSpot-better, as in the Extra loop above).
-        const BETTER: &[(&str, &str)] = &[("methodRef", "[5]")];
         let name = env.new_string(PROBE).unwrap();
         let probe = JClass::from(
             env.call_static_method(
@@ -1211,112 +1723,84 @@ mod tests {
             .unwrap(),
         );
         assert!(!probe.is_null());
-        for (method, answer) in BETTER {
+        let shown = |answer: &Result<Option<String>, String>| match answer {
+            Ok(Some(text)) => text.clone(),
+            Ok(None) => "null".to_owned(),
+            Err(e) => format!("THROWS {e}"),
+        };
+        let table = |counts: &[(String, usize)]| {
+            let rows: Vec<String> = counts
+                .iter()
+                .map(|(key, n)| format!("({key:?}, {n})"))
+                .collect();
+            format!("&[{}]", rows.join(", "))
+        };
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        for (method, answer, counts, interpreter_counts) in PROBES {
             let before = interpreter.unknown_host_calls();
             let (counted, refusal_count) =
                 bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
-            let actual = hotspot(env, &probe, method);
-            let baseline = jar.invoke_method_with_args(PROBE, method, DESC, None, &[], interpreter);
-            let interpreter_counts = delta(&before, interpreter.unknown_host_calls());
+            let hotspot_answer = shown(&hotspot(env, &probe, method));
             let (hotspot_counts, refusals) = bridge::with(|s| {
                 (
                     delta(&counted, s.host().unknown_host_calls()),
                     s.refusals[refusal_count..].to_vec(),
                 )
             });
-            assert_eq!(actual, Ok(Some((*answer).to_owned())), "{method}");
-            assert!(hotspot_counts.is_empty(), "{method}: {hotspot_counts:?}");
-            assert!(refusals.is_empty(), "{method}: {refusals:?}");
-            assert!(
-                !interpreter_counts.is_empty(),
-                "{method}: {baseline:?} is no longer counted; move it to ANSWERED"
-            );
-            eprintln!(
-                "H6REVIEW file {method}: HotSpot-better, interpreter counts {interpreter_counts:?}"
-            );
-        }
-        for method in ANSWERED
-            .iter()
-            .map(|(method, _)| *method)
-            .chain(COUNTED.iter().copied())
-            .chain(["writeAfterClose", "channelCounted", "appendCounted"])
-        {
-            let before = interpreter.unknown_host_calls();
-            let (counted, refusal_count) =
-                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
-            let actual = hotspot(env, &probe, method);
-            let baseline = jar.invoke_method_with_args(PROBE, method, DESC, None, &[], interpreter);
-            let interpreter_counts = delta(&before, interpreter.unknown_host_calls());
-            let (hotspot_counts, refusals) = bridge::with(|s| {
-                (
-                    delta(&counted, s.host().unknown_host_calls()),
-                    s.refusals[refusal_count..].to_vec(),
-                )
-            });
-            let equal = match (&actual, &baseline) {
-                (Ok(value), Ok(Value::Ref(reference))) => value == reference,
-                (
-                    Err(class),
-                    Err(NativeError::UncaughtException {
-                        class: reference, ..
-                    }),
-                ) => class.contains(&reference.replace('/', ".")),
-                _ => false,
+            // A refusal shows in the row as run, except where it is the expected answer: a
+            // counted `Class` has no placeholder (`channelClass`).
+            let expected_refusals = REFUSED
+                .iter()
+                .find(|(name, _)| name == method)
+                .map_or(0, |(_, n)| *n);
+            let refused = if refusals.len() == expected_refusals {
+                String::new()
+            } else {
+                format!(" /* refused: {refusals:?} */")
             };
-            assert!(
-                equal,
-                "{method}: HotSpot {actual:?}, interpreter {baseline:?}"
-            );
-            assert_eq!(hotspot_counts, interpreter_counts, "{method}");
-            assert!(refusals.is_empty(), "{method}: {refusals:?}");
-            if let Some((_, answer)) = ANSWERED.iter().find(|(name, _)| *name == method) {
-                assert_eq!(actual, Ok(Some((*answer).to_owned())), "{method}");
-                assert!(hotspot_counts.is_empty(), "{method}: {hotspot_counts:?}");
-            }
-            if COUNTED.contains(&method) {
-                assert!(
-                    !hotspot_counts.is_empty(),
-                    "{method}: {actual:?} is not counted"
-                );
-            }
-            eprintln!("H6REVIEW file {method}: {actual:?} {hotspot_counts:?}");
-        }
-
-        // HotSpot answers these where the interpreter has nothing to compare: a stand-in's
-        // class is the JDK's (the rewrite maps `getClass`), and the stand-ins' own checks
-        // run before any model call. Each answer is JDK 25.0.5's.
-        for (method, answer) in [
-            (
-                "standInClasses",
-                "java.io.FileOutputStream java.io.FileInputStream java.io.FileWriter \
-                 sun.nio.ch.ChannelOutputStream sun.nio.ch.ChannelInputStream true",
-            ),
-            (
-                "bulkReadChecks",
-                "java.lang.IndexOutOfBoundsException: null|0|java.io.IOException: Stream closed|\
-                 java.io.IOException: Stream closed",
-            ),
-            (
-                "channelWrites",
-                "java.lang.IndexOutOfBoundsException: Range [0, 0 + 5) out of bounds for length 1|ok",
-            ),
-        ] {
-            let (counted, refusal_count) =
-                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
-            assert_eq!(
-                hotspot(env, &probe, method),
-                Ok(Some(answer.to_owned())),
-                "{method}"
-            );
-            let (counts, refusals) = bridge::with(|s| {
-                (
-                    delta(&counted, s.host().unknown_host_calls()),
-                    s.refusals[refusal_count..].to_vec(),
+            // The interpreter runs every probe, so its files follow HotSpot's, but is compared
+            // only where the row says so.
+            let baseline = jar.invoke_method_with_args(PROBE, method, DESC, None, &[], interpreter);
+            let interpreter_run = delta(&before, interpreter.unknown_host_calls());
+            let compared = interpreter_counts.map(|_| {
+                let same =
+                    matches!(&baseline, Ok(Value::Ref(Some(text))) if *text == hotspot_answer);
+                format!(
+                    "Some({}){}",
+                    table(&interpreter_run),
+                    if same {
+                        String::new()
+                    } else {
+                        format!(" /* interpreter: {baseline:?} */")
+                    }
                 )
             });
-            assert!(counts.is_empty(), "{method}: {counts:?}");
-            assert!(refusals.is_empty(), "{method}: {refusals:?}");
+            let row = |answer: &str, hotspot: String, interpreter: Option<String>| {
+                format!(
+                    "({method:?}, {answer:?}, {hotspot}, {}),",
+                    interpreter.unwrap_or_else(|| "None".to_owned())
+                )
+            };
+            let owned = |counts: Counts| -> Vec<(String, usize)> {
+                counts
+                    .iter()
+                    .map(|(key, n)| ((*key).to_owned(), *n))
+                    .collect()
+            };
+            expected.push(row(
+                answer,
+                table(&owned(counts)),
+                interpreter_counts.map(|counts| format!("Some({})", table(&owned(counts)))),
+            ));
+            actual.push(row(&hotspot_answer, table(&hotspot_counts), compared) + &refused);
         }
+        // On a mismatch the message is the whole table as it ran, ready to review row by row.
+        assert!(
+            expected == actual,
+            "file stream probes differ; as run:\n{}",
+            actual.join("\n")
+        );
 
         // Item 1 across ticks: a writer's text must not outlive its close, so an append in a
         // later tick starts from the file as `Files.writeString` left it (JDK: "Zb").
@@ -1338,6 +1822,20 @@ mod tests {
                 "{method}"
             );
         }
+        // Item #6: a stream Java holds across collection points keeps its rows (JDK: "ab").
+        let counted = bridge::with(|s| s.host().unknown_host_calls());
+        for (method, answer) in [("heldOpen", "open"), ("heldClose", "ab")] {
+            bridge::collection_point().unwrap();
+            assert_eq!(
+                hotspot(env, &probe, method),
+                Ok(Some(answer.to_owned())),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            delta(&counted, bridge::with(|s| s.host().unknown_host_calls())),
+            []
+        );
 
         // `getChannel` is counted on both sides. A FileChannel has no Java placeholder, so
         // HotSpot refuses the counted call at return (docs/hotspot/README.md, "counted

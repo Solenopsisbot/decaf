@@ -617,6 +617,394 @@ impl Runtime<'_, StdHost> {
     }
 }
 
+/// The open streams' tables of a finished session, for the session that replaces it
+/// ([`HostSession::finish_keeping_streams`]).
+pub struct SessionStreams(Option<StreamTables>);
+
+/// H6 review round 2 (docs/hotspot/sandbox.md, "File streams"): whether HotSpot answers a
+/// file-stream call from the model, or counts it. HotSpot answers only calls whose answer the
+/// model is shown to give exactly; everything else is counted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamVerdict {
+    /// Run the member in the session's runtime.
+    Answer,
+    /// Count the call. `writes` is the file the JDK call may have changed, which is unknown
+    /// from now on; `file` is the file an output stream writes, which every later counted
+    /// call on the same stream may change.
+    Count {
+        writes: Option<String>,
+        file: Option<String>,
+    },
+}
+
+/// The UTF-8 charset marker `FileStreams` sends (`charset/<name>`).
+const UTF8_MARKER: &str = "charset/UTF-8";
+
+/// Text the stream model answers exactly: no supplementary character (the model's text is a
+/// Rust string, which cannot hold one half of a pair) and no U+FFFD (what a lone surrogate
+/// from Java becomes on the way in).
+fn exact_text(text: &str) -> bool {
+    text.chars().all(|c| c <= '\u{FFFF}' && c != '\u{FFFD}')
+}
+
+fn exact_bytes(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(exact_text)
+}
+
+fn int_operand(args: &[Value], index: usize) -> Option<i64> {
+    match args.get(index)? {
+        Value::Int(value) => Some(i64::from(*value)),
+        Value::Long(value) => Some(*value),
+        _ => None,
+    }
+}
+
+impl HostContext<'_, '_> {
+    /// The file `path` names in the model, canonical.
+    fn stream_path(&self, value: Option<&Value>) -> Option<String> {
+        match value? {
+            Value::Ref(None) => None,
+            value => self.runtime.io_path_of(value),
+        }
+    }
+
+    /// Whether a stream other than `except` is open over `path`: Java gives each its own
+    /// position and buffer, which one shared model sink cannot follow.
+    fn stream_open_on(&self, path: &str, except: Option<&str>) -> bool {
+        let rt = &*self.runtime;
+        rt.io_paths
+            .iter()
+            .chain(rt.io_stream_paths.iter())
+            .any(|(marker, open)| {
+                open == path
+                    && Some(marker.as_str()) != except
+                    && !marker.starts_with('?')
+                    && crate::runtime::jar_object::packaged_key_class(marker) != Some("java/io/File")
+                    && !rt.io_closed.contains(marker)
+            })
+    }
+
+    /// The bytes the model holds for an existing regular file, if any.
+    fn stream_file_bytes(&mut self, path: &str) -> Option<Vec<u8>> {
+        if self.runtime.file_kind(path) != file_attributes::FileKind::RegularFile {
+            return None;
+        }
+        let rt = &*self.runtime;
+        rt.io_file_bytes
+            .get(path)
+            .cloned()
+            .or_else(|| rt.io_files.get(path).map(|text| text.as_bytes().to_vec()))
+    }
+
+    /// Whether an open for reading `path` is answered: a known regular file, nothing else
+    /// open over it, and, for text, bytes that are UTF-8 the model can hold exactly.
+    fn stream_read_open(&mut self, path: &str, text: bool) -> bool {
+        if self.runtime.io_file_unknown(path) || self.stream_open_on(path, None) {
+            return false;
+        }
+        match self.stream_file_bytes(path) {
+            Some(bytes) => !text || exact_bytes(&bytes),
+            None => false,
+        }
+    }
+
+    /// Whether an open for writing `path` is answered: an existing regular file or a new
+    /// file in an existing directory, nothing else open over it, and, for an append, a
+    /// known file whose bytes (for text) are UTF-8 the model can hold exactly. A
+    /// truncating open replaces an unknown file whole, so it is answered.
+    fn stream_write_open(&mut self, path: &str, append: bool, text: bool) -> bool {
+        if self.stream_open_on(path, None) || (append && self.runtime.io_file_unknown(path)) {
+            return false;
+        }
+        match self.runtime.file_kind(path) {
+            file_attributes::FileKind::Directory => false,
+            file_attributes::FileKind::RegularFile => {
+                !append
+                    || !text
+                    || self
+                        .stream_file_bytes(path)
+                        .is_some_and(|bytes| exact_bytes(&bytes))
+            }
+            file_attributes::FileKind::Missing => path
+                .rsplit_once('/')
+                .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
+                .is_some_and(|parent| {
+                    self.runtime.file_kind(parent) == file_attributes::FileKind::Directory
+                }),
+        }
+    }
+
+    /// A valid `(array, off, len)` range over a runtime array operand.
+    fn stream_range(&self, args: &[Value]) -> bool {
+        let Some(length) = args
+            .first()
+            .and_then(|array| self.runtime.owned_array(array))
+            .map(|array| array.len() as i64)
+        else {
+            return false;
+        };
+        match (int_operand(args, 1), int_operand(args, 2)) {
+            (Some(off), Some(len)) => off >= 0 && len >= 0 && off + len <= length,
+            _ => false,
+        }
+    }
+
+    /// The `char` operands of a writer call carry no surrogate.
+    fn stream_chars_exact(&self, args: &[Value], range: Option<(i64, i64)>) -> bool {
+        let Some(chars) = args
+            .first()
+            .and_then(|array| self.runtime.owned_array(array))
+        else {
+            return false;
+        };
+        let (off, len) = range.unwrap_or((0, chars.len() as i64));
+        chars
+            .iter()
+            .skip(off as usize)
+            .take(len as usize)
+            .all(|c| matches!(c, Value::Int(c) if !(0xd800..0xe000).contains(c)))
+    }
+
+    /// H6 review round 2: whether HotSpot answers this file-stream call or counts it. The
+    /// allow-list: an open of a known existing file or a new file in an existing directory,
+    /// plain or appending, with the default or UTF-8 charset; byte and UTF-8 text reads and
+    /// writes with valid operands; `close`; `available`; `skip` with a valid count. Any call
+    /// on a closed stream but `close`, on a stream over a file whose contents are unknown, or
+    /// on a second stream over one file, is counted, as is every member not named here.
+    pub fn stream_verdict(
+        &mut self,
+        constructor: bool,
+        m: &MethodRef,
+        receiver: Option<&str>,
+        args: &[Value],
+    ) -> StreamVerdict {
+        let count = |writes: Option<String>| StreamVerdict::Count {
+            file: writes.clone(),
+            writes,
+        };
+        let owner = m.owner.as_str();
+        let desc = m.descriptor.as_str();
+        if constructor {
+            let path = self.stream_path(args.first());
+            let charset_ok = |index: usize| matches!(args.get(index), Some(Value::Ref(Some(marker))) if marker == UTF8_MARKER);
+            let flag = |index: usize| int_operand(args, index).is_some_and(|flag| flag != 0);
+            let named =
+                desc.starts_with("(Ljava/lang/String;") || desc.starts_with("(Ljava/io/File;");
+            let Some(path) = path.filter(|_| named) else {
+                return count(None);
+            };
+            let rest = &desc[desc.find(';').map_or(0, |at| at + 1)..];
+            return match (owner, rest) {
+                ("java/io/FileInputStream", ")V") => {
+                    if self.stream_read_open(&path, false) {
+                        StreamVerdict::Answer
+                    } else {
+                        count(None)
+                    }
+                }
+                ("java/io/FileReader", ")V") => {
+                    if self.stream_read_open(&path, true) {
+                        StreamVerdict::Answer
+                    } else {
+                        count(None)
+                    }
+                }
+                ("java/io/FileReader", "Ljava/nio/charset/Charset;)V") if charset_ok(1) => {
+                    if self.stream_read_open(&path, true) {
+                        StreamVerdict::Answer
+                    } else {
+                        count(None)
+                    }
+                }
+                ("java/io/FileOutputStream", ")V" | "Z)V") => {
+                    let append = rest == "Z)V" && flag(1);
+                    if self.stream_write_open(&path, append, false) {
+                        StreamVerdict::Answer
+                    } else {
+                        count(Some(path))
+                    }
+                }
+                ("java/io/FileWriter", ")V" | "Z)V") => {
+                    let append = rest == "Z)V" && flag(1);
+                    if self.stream_write_open(&path, append, true) {
+                        StreamVerdict::Answer
+                    } else {
+                        count(Some(path))
+                    }
+                }
+                (
+                    "java/io/FileWriter",
+                    "Ljava/nio/charset/Charset;)V" | "Ljava/nio/charset/Charset;Z)V",
+                ) if charset_ok(1) => {
+                    let append = rest.ends_with("Z)V") && flag(2);
+                    if self.stream_write_open(&path, append, true) {
+                        StreamVerdict::Answer
+                    } else {
+                        count(Some(path))
+                    }
+                }
+                ("java/io/FileOutputStream" | "java/io/FileWriter", _) => count(Some(path)),
+                _ => count(None),
+            };
+        }
+        let Some(marker) = receiver else {
+            // `Files.newInputStream`: only the default open (no options). `newOutputStream`:
+            // no options, or a set the model's create-or-truncate open answers exactly
+            // (`CREATE` and `TRUNCATE_EXISTING`, with any of `WRITE`, `SYNC`, `DSYNC`,
+            // `SPARSE`: Sound Physics' configs). Anything else is counted.
+            let path = self.stream_path(args.first());
+            let default_open = args
+                .get(1)
+                .is_some_and(|options| self.runtime.io_empty_array(options));
+            let truncating_open = default_open
+                || args
+                    .get(1)
+                    .and_then(|options| self.runtime.owned_array(options))
+                    .is_some_and(|options| crate::runtime::open_options::creates_or_truncates(&options));
+            return match (owner, m.name.as_str(), path) {
+                ("java/nio/file/Files", "newInputStream", Some(path)) => {
+                    if default_open && self.stream_read_open(&path, false) {
+                        StreamVerdict::Answer
+                    } else {
+                        count(None)
+                    }
+                }
+                ("java/nio/file/Files", "newOutputStream", Some(path)) => {
+                    if truncating_open && self.stream_write_open(&path, false, false) {
+                        StreamVerdict::Answer
+                    } else {
+                        count(Some(path))
+                    }
+                }
+                _ => count(None),
+            };
+        };
+        let rt = &*self.runtime;
+        let path = rt
+            .io_paths
+            .get(marker)
+            .or_else(|| rt.io_stream_paths.get(marker))
+            .cloned();
+        let output = matches!(
+            owner,
+            "java/io/FileOutputStream" | "java/io/OutputStream" | "java/io/FileWriter"
+        );
+        let mutates = output
+            && (m.name.starts_with("write")
+                || m.name.starts_with("append")
+                || m.name == "flush"
+                || m.name == "close");
+        let counted = || StreamVerdict::Count {
+            writes: path.clone().filter(|_| mutates),
+            file: path.clone().filter(|_| output),
+        };
+        let Some(file) = path.as_deref() else {
+            return counted();
+        };
+        // `close` answers `void` whatever the file holds (Java's encoders replace what they
+        // cannot write), and a second `close` does nothing: the model marks the stream
+        // closed and keeps an unknown file unknown (`io_unknown_file_gate`).
+        if m.name == "close" && desc == "()V" {
+            return StreamVerdict::Answer;
+        }
+        if rt.io_file_unknown(file) || rt.io_closed.contains(marker) {
+            return counted();
+        }
+        let answer = match (owner, m.name.as_str(), desc) {
+            (
+                "java/io/FileOutputStream" | "java/io/OutputStream" | "java/io/FileWriter",
+                "flush",
+                "()V",
+            ) => true,
+            ("java/io/FileOutputStream", "write", "(I)V") => true,
+            ("java/io/FileOutputStream", "write", "([B)V") => args
+                .first()
+                .is_some_and(|array| rt.owned_array(array).is_some()),
+            ("java/io/FileOutputStream" | "java/io/OutputStream", "write", "([BII)V") => {
+                self.stream_range(args)
+            }
+            ("java/io/FileInputStream" | "java/io/InputStream", "read", "()I")
+            | ("java/io/FileInputStream" | "java/io/InputStream", "readAllBytes", "()[B")
+            | ("java/io/FileInputStream" | "java/io/InputStream", "available", "()I") => true,
+            ("java/io/FileInputStream" | "java/io/InputStream", "read", "([B)I") => args
+                .first()
+                .is_some_and(|array| rt.owned_array(array).is_some()),
+            ("java/io/FileInputStream" | "java/io/InputStream", "read", "([BII)I") => {
+                self.stream_range(args)
+            }
+            ("java/io/FileInputStream" | "java/io/InputStream", "skip", "(J)J") => {
+                let size = rt.io_file_bytes.get(file).map_or(0, Vec::len) as i64;
+                let position = rt.io_stream_positions.get(marker).copied().unwrap_or(0) as i64;
+                int_operand(args, 0).is_some_and(|n| n >= 0 && n <= size - position)
+            }
+            ("java/io/FileWriter", "write", "(I)V") => {
+                int_operand(args, 0).is_some_and(|c| !(0xd800..0xe000).contains(&(c & 0xffff)))
+            }
+            ("java/io/FileWriter", "write", "(Ljava/lang/String;)V") => {
+                matches!(args.first(), Some(Value::Ref(Some(text))) if exact_text(text))
+            }
+            ("java/io/FileWriter", "write", "(Ljava/lang/String;II)V") => match args.first() {
+                Some(Value::Ref(Some(text))) if exact_text(text) => {
+                    let units = text.encode_utf16().count() as i64;
+                    matches!(
+                        (int_operand(args, 1), int_operand(args, 2)),
+                        (Some(off), Some(len)) if off >= 0 && len >= 0 && off + len <= units
+                    )
+                }
+                _ => false,
+            },
+            ("java/io/FileWriter", "write", "([C)V") => self.stream_chars_exact(args, None),
+            ("java/io/FileWriter", "write", "([CII)V") => {
+                self.stream_range(args)
+                    && self.stream_chars_exact(args, int_operand(args, 1).zip(int_operand(args, 2)))
+            }
+            ("java/io/FileReader", "read", "()I") | ("java/io/FileReader", "ready", "()Z") => true,
+            ("java/io/FileReader", "skip", "(J)J") => int_operand(args, 0).is_some_and(|n| n >= 0),
+            _ => false,
+        };
+        if answer {
+            StreamVerdict::Answer
+        } else {
+            counted()
+        }
+    }
+
+    /// Count a stream call [`Self::stream_verdict`] did not answer: the file it may have
+    /// changed is unknown from now on, and the call answers its placeholder.
+    pub fn count_stream_call(
+        &mut self,
+        m: &MethodRef,
+        writes: Option<&str>,
+    ) -> Result<Value, NativeError> {
+        if let Some(path) = writes {
+            self.runtime.io_mark_file_unknown(path);
+        }
+        self.runtime.host.unknown_operand_call(m)
+    }
+
+    /// Mark `path` unknown: a call HotSpot counted on the Java side may have written it.
+    pub fn mark_file_unknown(&mut self, path: &str) {
+        let path = host_path::sandbox_canonical(path);
+        self.runtime.io_mark_file_unknown(&path);
+    }
+
+    /// H6 review round 2: whether a whole-file `Files`/`File` change at `path` lands under a
+    /// stream this session holds open. Java's stream keeps its own position (and, for a
+    /// reader, reads what the change left), where the model's stream holds its own copy and
+    /// a writer's sink would put that copy back at `close`. The file is unknown from now on,
+    /// and the caller counts the change. The sandbox runs whole-file models in a runtime of
+    /// their own ([`HostSession::with_host_io`]), which sees the streams' paths but not
+    /// their sinks, so this check is the session's.
+    pub fn whole_file_change_under_stream(&mut self, path: &str) -> bool {
+        let path = host_path::sandbox_canonical(path);
+        if !self.stream_open_on(&path, None) {
+            return false;
+        }
+        self.runtime.io_mark_file_unknown(&path);
+        true
+    }
+}
+
 /// A live model session. Its runtime owns the fields, arrays, class state and
 /// allocation counters for every call in the scope of [`with_host_context`].
 pub struct HostContext<'call, 'host> {
@@ -757,14 +1145,24 @@ impl HostSession {
     /// session's next store would put its stale copy back over what they wrote.
     pub fn with_host_io<R>(&mut self, f: impl FnOnce(&mut StdHost) -> R) -> Result<R, NativeError> {
         let runtime = self.runtime.as_deref_mut().expect("open model session");
+        // A closed stream's row stays in `io_paths` until Java collects the stream; the other
+        // runtime has no `io_closed` to tell it apart from an open one (review round 2: a
+        // whole-file write under an open writer is counted there). It sees only the open ones,
+        // and the closed rows come back after.
+        let (closed, open): (BTreeMap<_, _>, BTreeMap<_, _>) = runtime
+            .io_paths
+            .clone()
+            .into_iter()
+            .partition(|(marker, _)| runtime.io_closed.contains(marker));
         runtime.host.store_persistent_io_state(
-            runtime.io_paths.clone(),
+            open,
             runtime.io_files.clone(),
             runtime.io_file_bytes.clone(),
             runtime.io_dirs.clone(),
         )?;
         let result = f(runtime.host);
-        let (paths, files, file_bytes, dirs) = runtime.host.persistent_io_state();
+        let (mut paths, files, file_bytes, dirs) = runtime.host.persistent_io_state();
+        paths.extend(closed);
         runtime.io_paths = paths;
         runtime.io_files = files;
         runtime.io_file_bytes = file_bytes;
@@ -790,6 +1188,27 @@ impl HostSession {
         let result = self.store();
         self.open();
         result
+    }
+
+    /// [`Self::finish`], keeping the open streams' tables for the session that replaces this
+    /// one mid-run ([`Self::adopt_streams`]): a route bound mid-run must not close, rewind
+    /// or forget a stream Java still holds.
+    pub fn finish_keeping_streams(mut self) -> Result<(StdHost, SessionStreams), NativeError> {
+        self.store()?;
+        let streams = SessionStreams(self.streams.take());
+        // SAFETY: store dropped the last runtime borrowing the allocation.
+        let backing = unsafe { self.backing.0.as_mut() };
+        Ok((std::mem::take(&mut backing.host), streams))
+    }
+
+    /// Take over the stream tables [`Self::finish_keeping_streams`] kept.
+    pub fn adopt_streams(&mut self, streams: SessionStreams) {
+        if let Some(tables) = streams.0 {
+            self.runtime
+                .as_deref_mut()
+                .expect("open model session")
+                .restore_stream_tables(tables);
+        }
     }
 
     /// Commit the last tick and recover the host for ordinary interpreter use.
@@ -1486,6 +1905,42 @@ mod tests {
             Ok(Value::Void)
         })
         .unwrap();
+    }
+
+    /// H6 review round 2 (#6): a session replaced mid-run (a route bound late,
+    /// `ensure_models_bound` in decaf-hotspot) hands its open streams' tables to the next one.
+    #[test]
+    fn replaced_session_keeps_open_stream_tables() {
+        let routes = Arc::new(Routes::default());
+        let mut session = HostSession::new(NativeJar::default(), StdHost::new(), routes.clone());
+        {
+            let ctx = session.enter();
+            ctx.runtime
+                .io_stream_paths
+                .insert("java/io/FileWriter#7".into(), "config/a.txt".into());
+            ctx.runtime
+                .io_writers
+                .insert("file:config/a.txt".into(), "held".into());
+        }
+        let (host, streams) = session.finish_keeping_streams().unwrap();
+        let mut next = HostSession::new(NativeJar::default(), host, routes);
+        assert!(next.enter().runtime.io_writers.is_empty());
+        next.adopt_streams(streams);
+        let ctx = next.enter();
+        assert_eq!(
+            ctx.runtime
+                .io_stream_paths
+                .get("java/io/FileWriter#7")
+                .map(String::as_str),
+            Some("config/a.txt")
+        );
+        assert_eq!(
+            ctx.runtime
+                .io_writers
+                .get("file:config/a.txt")
+                .map(String::as_str),
+            Some("held")
+        );
     }
 
     #[test]

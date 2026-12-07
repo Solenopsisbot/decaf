@@ -153,6 +153,8 @@ final class Models {
                 else if (arg == StandardCharsets.UTF_8) continue;
                 else if (arg instanceof java.nio.charset.Charset) {
                     Boundary.count(owner, name, desc);
+                    // A write in another charset happened, unseen: the file is unknown.
+                    if (writes(name)) Boundary.markFileUnknown(text);
                     return name.equals("readAllLines") ? new java.util.ArrayList<>() : null;
                 }
                 else if (arg instanceof Object[] arr) {
@@ -166,6 +168,7 @@ final class Models {
             if (name.equals("newBufferedWriter")) {
                 if (options != 0) {
                     Boundary.count(owner, name, desc);
+                    Boundary.markFileUnknown(text);
                     return null;
                 }
                 writeText(text, "");
@@ -194,6 +197,11 @@ final class Models {
             return result == null ? null : Path.of((String) result);
         }
         throw Bridge.refuse(owner + "#" + name + desc);
+    }
+
+    /** Whether a {@code Files} method of this name writes the file it names. */
+    private static boolean writes(String name) {
+        return name.equals("write") || name.equals("writeString") || name.equals("newBufferedWriter");
     }
 
     static String pathText(Path path) {

@@ -207,7 +207,9 @@ public final class FileProbe {
 
     /**
      * A counted call answers with a placeholder whose text is no answer at all, so a probe of
-     * one reports only whether it returned or what it threw.
+     * one reports only whether it returned or what it threw. A counted number or {@code Class}
+     * has no placeholder on HotSpot and is refused at the call (`decaf.rt.Refused`, an
+     * {@code Error} the JDK never throws here); the test lists each expected refusal.
      */
     private static String opened(Step step) {
         try {
@@ -215,6 +217,8 @@ public final class FileProbe {
             return "opened";
         } catch (Exception e) {
             return failure(e);
+        } catch (Error e) {
+            return e.getClass().getName();
         }
     }
 
@@ -264,7 +268,9 @@ public final class FileProbe {
         Files.writeString(Path.of("config/h6-fs-closed.txt"), "xy");
         var reader = new FileReader("config/h6-fs-closed.txt");
         reader.close();
-        return latin + "|" + attempt(() -> reader.read()) + "|" + attempt(() -> reader.ready()) + "|" + attempt(() -> reader.skip(1));
+        // HotSpot counts every call on a closed stream but `close` (review round 2), and a
+        // counted number refuses at use, so the probe only asks whether each call returned.
+        return latin + "|" + opened(() -> reader.read()) + "|" + opened(() -> reader.ready()) + "|" + opened(() -> reader.skip(1));
     }
 
     /** Item 4: missing files, directories and missing parents are counted; nothing opens. */
@@ -293,7 +299,8 @@ public final class FileProbe {
                 + attempt(() -> { writer.write("x"); return null; }) + "|"
                 + attempt(() -> { writer.flush(); return null; }) + "|"
                 + attempt(() -> { writer.close(); return null; }) + "|"
-                + Arrays.toString(Files.readAllBytes(path));
+                // HotSpot counted the bad-range writes, so the file is unknown there: open it.
+                + opened(() -> new FileInputStream(path.toFile()));
     }
 
     /** Items 4 and 5: zero-length calls after close, and out-of-range reads and writes. */
@@ -306,12 +313,13 @@ public final class FileProbe {
                 + attempt(() -> { out.write(new byte[0]); return null; });
         Files.write(path, new byte[] {1});
         var in = new FileInputStream(path.toFile());
-        String readRange = attempt(() -> in.read(new byte[1], 0, 5));
+        String readRange = opened(() -> in.read(new byte[1], 0, 5));
         in.close();
         var channel = Files.newInputStream(path);
         channel.close();
-        return outOfRange + "|" + zero + "|" + readRange + "|" + attempt(() -> in.read(new byte[1], 0, 0))
-                + "|" + attempt(() -> in.read(new byte[0])) + "|" + attempt(() -> channel.read());
+        // Counted numbers refuse at use on HotSpot: the reads only report whether they returned.
+        return outOfRange + "|" + zero + "|" + readRange + "|" + opened(() -> in.read(new byte[1], 0, 0))
+                + "|" + opened(() -> in.read(new byte[0])) + "|" + opened(() -> channel.read());
     }
 
     /** Item 4 (counted write): a lone surrogate leaves the file unknown, so later reads count. */
@@ -329,20 +337,134 @@ public final class FileProbe {
         return after + "|" + Files.readString(path);
     }
 
-    /** Item 2: the stand-ins report their JDK classes (HotSpot only; the interpreter's are its own). */
+    /**
+     * Item 2: the stand-ins report their JDK classes (HotSpot only; the interpreter's are its
+     * own). A `Files` channel stream's class is counted instead ({@link #channelClass}).
+     */
     public static String standInClasses() throws Exception {
         Path path = Path.of("config/h6-fs-classes.bin");
         Files.write(path, new byte[] {1});
         try (var out = new FileOutputStream("config/h6-fs-classes-out.bin");
                 var in = new FileInputStream(path.toFile());
-                var writer = new FileWriter("config/h6-fs-classes.txt");
-                OutputStream channelOut = Files.newOutputStream(Path.of("config/h6-fs-classes-chan.bin"));
-                InputStream channelIn = Files.newInputStream(path)) {
+                var writer = new FileWriter("config/h6-fs-classes.txt")) {
             Object any = out;
             return out.getClass().getName() + " " + in.getClass().getName() + " "
-                    + writer.getClass().getName() + " " + channelOut.getClass().getName() + " "
-                    + channelIn.getClass().getName() + " " + (any.getClass() == FileOutputStream.class);
+                    + writer.getClass().getName() + " " + (any.getClass() == FileOutputStream.class);
         }
+    }
+
+    // ---- review round 2: HotSpot answers an allow-list and counts the rest -------------------
+
+    /** `Object::getClass` as a method reference reports the JDK class, as `getClass()` does. */
+    public static String classByReference() throws Exception {
+        java.util.function.Function<Object, Class<?>> classOf = Object::getClass;
+        try (var out = new FileOutputStream("config/h6-fs-ref-class.bin")) {
+            return classOf.apply(out).getName();
+        }
+    }
+
+    /** `getClass` through reflection on a stand-in is counted. */
+    public static String classByReflection() throws Exception {
+        try (var out = new FileOutputStream("config/h6-fs-reflect-class.bin")) {
+            return opened(() -> Object.class.getMethod("getClass").invoke(out));
+        }
+    }
+
+    /**
+     * A `Files` channel stream's class: its JDK class is no superclass of the stand-in, so
+     * HotSpot counts the call, and a counted `Class` has no placeholder: refused at return.
+     */
+    public static String channelClass() throws Exception {
+        try (OutputStream out = Files.newOutputStream(Path.of("config/h6-fs-chan-class.bin"))) {
+            return opened(() -> out.getClass());
+        }
+    }
+
+    /** `Reader.read(CharBuffer)` is counted. */
+    public static String readerCharBuffer() throws Exception {
+        Files.writeString(Path.of("config/h6-fs-cb.txt"), "ab");
+        try (var reader = new FileReader("config/h6-fs-cb.txt")) {
+            return opened(() -> reader.read(java.nio.CharBuffer.allocate(4)));
+        }
+    }
+
+    /** A second stream open on one file is counted, and the file is then unknown. */
+    public static String secondStream() throws Exception {
+        var first = new FileOutputStream("config/h6-fs-second.bin");
+        String second = opened(() -> new FileOutputStream("config/h6-fs-second.bin"));
+        first.close();
+        return second + "|" + opened(() -> new FileInputStream("config/h6-fs-second.bin"));
+    }
+
+    /** Item #1: an appending `FileWriter(File, Charset, boolean)` appends (JDK: "abcd"). */
+    public static String appendCharset() throws Exception {
+        File file = new File("config/h6-fs-append-cs.txt");
+        Files.writeString(file.toPath(), "abc");
+        try (var writer = new FileWriter(file, StandardCharsets.UTF_8, true)) {
+            writer.write("d");
+        }
+        return Files.readString(file.toPath());
+    }
+
+    /** Item #5: a null name or charset is counted (the JDK throws its own NPE). */
+    public static String nullOpens() throws Exception {
+        return opened(() -> new FileWriter((String) null)) + "|"
+                + opened(() -> new FileWriter(new File("config/h6-fs-null.txt"), (java.nio.charset.Charset) null));
+    }
+
+    /** Item #3: a whole-file write in another charset leaves the file unknown. */
+    public static String charsetWrite() throws Exception {
+        Path path = Path.of("config/h6-fs-latin-w.txt");
+        Files.writeString(path, "\u00e9", StandardCharsets.ISO_8859_1);
+        return opened(() -> new FileInputStream(path.toFile()));
+    }
+
+    /** Item #4: a whole-file write under an open stream is counted; the file is then unknown. */
+    public static String writeUnderStream() throws Exception {
+        Path path = Path.of("config/h6-fs-under.txt");
+        OutputStream out = Files.newOutputStream(path);
+        String under = opened(() -> Files.writeString(path, "hello"));
+        out.close();
+        return under + "|" + opened(() -> new FileInputStream(path.toFile()));
+    }
+
+    /** Item #4: `Files.newOutputStream` with an option the model does not answer is counted. */
+    public static String channelOptions() throws Exception {
+        Files.createDirectories(Path.of("config/h6-fs-dir"));
+        return opened(() -> Files.newOutputStream(Path.of("config/h6-fs-nope/x.bin"))) + "|"
+                + opened(() -> Files.newOutputStream(Path.of("config/h6-fs-dir"))) + "|"
+                + opened(() -> Files.newInputStream(Path.of("config/h6-fs-dir")));
+    }
+
+    /** Item #9: a lone half of a surrogate pair through `write(String, int, int)` is counted. */
+    public static String splitPair() throws Exception {
+        try (var writer = new FileWriter("config/h6-fs-split.txt")) {
+            return opened(() -> { writer.write("\uD83D\uDE00", 0, 1); return null; });
+        }
+    }
+
+    /** Items #2 and #9: a supplementary character through `FileReader.read()` is counted. */
+    public static String supplementaryRead() throws Exception {
+        Files.writeString(Path.of("config/h6-fs-sup.txt"), "\uD83D\uDE00x");
+        try (var reader = new FileReader("config/h6-fs-sup.txt")) {
+            return opened(() -> reader.read());
+        }
+    }
+
+    /** Item #6: a stream held across collection points keeps its rows (JDK: "ab"). */
+    private static FileWriter held;
+
+    public static String heldOpen() throws Exception {
+        held = new FileWriter("config/h6-fs-held.txt");
+        held.write("a");
+        return "open";
+    }
+
+    public static String heldClose() throws Exception {
+        held.write("b");
+        held.close();
+        held = null;
+        return Files.readString(Path.of("config/h6-fs-held.txt"));
     }
 
     /** Item 6: the bulk read's checks (HotSpot only; the interpreter counts a bulk read). */
