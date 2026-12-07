@@ -270,7 +270,7 @@ A generated shim may cache the handle in an instance field. Keep every Java obje
 
 ### The route table at pack scale
 
-H3's full surface has about 186,000 member rows. The table used to build a `Route` for every row at install (parameter list, result shape, model flags), keep three more copies of the member's text as a lookup key, and bind every row into H4's model table, which builds and checks each member's call site. That was about 220 MiB of malloc and 1.3 s at install, the same for any pack (H9, `scale.md` item 5), although a pack calls a few thousand of the rows.
+H3's full surface has about 186,000 member rows. The table used to build a `Route` for every row at install (parameter list, result shape, model flags), keep three more copies of the member's text as a lookup key, and bind every row into H4's model table, which builds and checks each member's call site. That was about 220 MiB of malloc and 0.9–1.4 s at install, the same for any pack (H9, `scale.md` item 5), although a pack calls a few thousand of the rows.
 
 Now (`routes.rs`):
 
@@ -283,20 +283,31 @@ Now (`routes.rs`):
 
 **A route linked mid-session still closes and reopens the model session** at the next model call, as it did when that rebuilt the model table: a session's store is where the interpreter runs its collection check, so moving it could move a collection. The reopened session keeps the same model table, so nothing is bound again.
 
-Measured on agentbox standard-4, one sandbox, the before (`origin/hotspot` `46e2d4e83`) and after binaries built side by side and run interleaved, three repetitions of each, medians; H9's harness pack (23-jar base set plus replicas), `lowmem`, no archive. A temporary probe (not committed) timed `State::try_new` and read the handle reaper's on-CPU time from `/proc/self/task/*/schedstat`:
+Measured on agentbox standard-4 in one sandbox. Before is `origin/hotspot` `2f571f301` and after is this branch rebased onto it; the two binaries were built side by side and run interleaved, three repetitions of each, medians. The pack is H9's harness pack (a 23-jar base set plus replicas), `lowmem`, no archive. A temporary probe (not committed) timed `State::try_new` and read the handle reaper's on-CPU time from `/proc/self/task/*/schedstat`:
 
 | N, cache | RSS after entrypoints MiB | `State::try_new` ms | RSS growth in `try_new` MiB | malloc in use MiB | Total s | Reaper CPU ms |
 |---|---|---|---|---|---|---|
-| 10, cold | 548.9 → **313.6** | 1,300 → **163** | +215.8 → **+15.5** | 323 → **125** | 5.79 → **2.99** | 3.3 → 3.1 |
-| 10, warm | 539.7 → **304.4** | 1,372 → **175** | +215.7 → **+15.5** | 327 → **124** | 5.51 → **2.47** | 6.4 → 2.3 |
-| 200, cold | 964.3 → **728.3** | 1,394 → **202** | +182.6 → **+18.1** | 509 → **306** | 28.74 → **24.34** | 37.2 → 35.9 |
-| 200, warm | 923.2 → **682.8** | 1,339 → **234** | +182.6 → **+18.0** | 504 → **302** | 22.36 → **19.54** | 27.2 → 25.5 |
+| 10, cold | 540.1 → **313.7** | 887 → **105** | +215.9 → **+15.9** | 327 → **125** | 3.06 → **1.65** | 2.7 → 1.5 |
+| 10, warm | 540.2 → **304.5** | 875 → **114** | +215.8 → **+15.9** | 327 → **124** | 3.07 → **1.36** | 3.0 → 1.1 |
+| 200, cold | 921.7 → **705.6** | 921 → **131** | +199.0 → **+17.9** | 504 → **306** | 12.53 → **11.23** | 18.1 → 19.5 |
+| 200, warm | 921.9 → **663.0** | 876 → **139** | +198.8 → **+17.8** | 503 → **305** | 10.76 → **8.62** | 14.9 → 13.4 |
 
-RSS ranges were within 0.5 MiB on every side; total-time ranges: 10 cold 5.57–6.23 → 2.96–3.22 s, 200 cold 27.2–28.9 → 24.3–24.8 s. Load average 1.2–1.7. malloc in `try_new` fell from 220.8 to 10.7 MiB; RSS after entrypoints fell by about 235 MiB at every size. The entrypoints themselves got faster too (10 warm: 2.40 → 0.75 s; 200 warm: 8.65 → 6.52 s). The likely reason: a route linked during the entrypoints used to make the next model call rebuild the whole model table, about 0.4 s each time. That cost is gone; this was not profiled separately.
+Ranges (total s): 10 warm 3.01–3.10 → 1.34–1.37; 200 warm 10.64–10.87 → 8.46–8.68. Load average 1.3–1.7. malloc in `try_new` fell from 220.9 to 10.7 MiB. RSS after entrypoints fell by 226–259 MiB at every size, so the fixed floor at 10 mods is now about 305–314 MiB. The entrypoints got faster too (10 warm: 1.39 → 0.37 s; 200 warm: 4.58 → 3.02 s). The likely reason: a route linked during the entrypoints used to make the next model call rebind the whole model table, which is now gone. That was not profiled separately. In one of the three "cold" before-runs at each size the launch found a warm rewrite cache (201 and 3,765 hits). That is a harness artifact of the before side, not an answer, and it pulls the before cold medians down (200 cold before ranged 10.54–13.37 s). The warm rows are the clean comparison.
 
-Every count the harness records was identical before and after for each size and cache: entrypoints, failed entrypoints, counted host calls, bridge refusals, registrations, mod classes defined, parent loads, rewrite-cache hits and classes transformed, and the verdict (200 mods: 244, 89, 308, 36, 131, 4,085, 465). The JVM's own `classes_loaded` moved by one class between repetitions on both sides alike (12,084 and 12,085 before; 12,085 after).
+Every answer count the harness records was identical before and after: entrypoints, failed entrypoints, counted host calls, bridge refusals, registrations, mod classes defined, parent loads, and the verdict (200 mods: 244, 89, 308, 36, 131, 4,085, 465). The JVM's own `classes_loaded` moved by a few classes between repetitions on both sides alike. The same comparison on the previous base (`46e2d4e83`) gave the same counts and the same shape: 549 → 314 and 964 → 728 MiB.
 
-**The handle reaper parks** instead of spinning (the session lock above). During these pack launches its CPU was the same on both sides (3 ms at 10 mods, 25–36 ms at 200): after scale's cut 1 the reaper rarely waits during a launch, so item 9's cost shows only under contention. `bridge::lock_tests` covers that case. A waiter blocked for 300 ms by a holder used under 30 ms of CPU (the test's bound); spinning or yielding, it used most of the 300 ms. Uncontended lock plus unlock (`uncontended_lock_and_unlock_cost`, release build, standard-4): **5.39 ns**, against 4.35 ns for the spin lock it replaced in the same process. That is the one relaxed load of the parked count, plus the test's own `Option` unwrap. `scripts/session_bench.sh` on both trees, interleaved and pinned to one CPU, put every call within run-to-run noise. Five rounds, ns, before → after, boxed / lane: `Component.literal` 11,277 → 11,126 / 8,548 → 9,406; `fromNamespaceAndPath` 9,822 → 10,103 / 7,103 → 7,221; `getX` on `BlockPos.ZERO` 351 → 381 / 355 → 382. Every range overlapped the other side's, and a three-round run moved the same cells in the other direction.
+**H8's board** (`tools/hotspot_parity.py`'s payload, run on both trees in the same sandbox):
+
+```
+$ python3 tools/hotspot_pack_bench.py parity-diff parity-before.json parity-after.json
+70 / 70 jars, 0 differences; counts {"MATCH": 26, "HOTSPOT_BETTER": 0, "HOTSPOT_UNVERIFIED": 9,
+"HOTSPOT_WORSE": 11, "NOT_REACHED": 4, "DIVERGENT": 19, "INTERPRETER_CENSUS_BUG": 1,
+"PROCESS_FAILURE": 0, "UNSTABLE": 0}
+```
+
+The same diff on `46e2d4e83` was also 70 / 70, 0 differences.
+
+**The handle reaper parks** instead of spinning (the session lock above). During these pack launches its CPU was the same on both sides (3 ms at 10 mods, 25–36 ms at 200): after scale's cut 1 the reaper rarely waits during a launch, so item 9's cost shows only under contention. `bridge::lock_tests` covers that case. A waiter blocked for 300 ms by a holder used under 30 ms of CPU (the test's bound); spinning or yielding, it used most of the 300 ms. Uncontended lock plus unlock (`uncontended_lock_and_unlock_cost`, release build, standard-4): **5.39 ns**, against 4.35 ns for the spin lock it replaced in the same process. That is the one relaxed load of the parked count, plus the test's own `Option` unwrap. `scripts/session_bench.sh` ran on both trees, interleaved and pinned to one CPU, three times. Lane stubs and `getX` on `BlockPos.ZERO` were within run-to-run noise every time. **Boxed `Component.literal` may be slower**: 11,662 → 12,222, 11,277 → 11,126 and 6,402 → 7,236 ns (the last two runs five rounds each, the last on `2f571f301`), with ranges that overlap except at their edges. Each answer is a new object that the reaper releases. On one CPU a parked reaper costs the owner an unpark (a futex wake) when it releases the lock, where the old reaper yielded. With more than one CPU, the pack runs above show no such cost. Boxed `fromNamespaceAndPath`, the other reference-answer case, moved both ways (9,822 → 10,103; 6,375 → 6,231).
 
 ## H4: the interpreter's model session
 
