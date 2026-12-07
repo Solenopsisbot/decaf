@@ -242,6 +242,7 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
     }
 
     static InputStream open(URL url) throws IOException {
+        if (loader instanceof decaf.rt.ModClassLoader mod) return mod.openResource(url);
         var connection = url.openConnection();
         connection.setUseCaches(false);
         return connection.getInputStream();

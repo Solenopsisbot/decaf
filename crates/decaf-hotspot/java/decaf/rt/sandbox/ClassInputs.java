@@ -17,8 +17,13 @@ import java.util.zip.CRC32C;
 
 /** Records class resources read for classification, shim resolution and frame computation. */
 public final class ClassInputs {
+    public interface Opener {
+        InputStream open(URL url) throws IOException;
+    }
+
     static final String PLATFORM = "platform";
     private final Function<String, URL> resource;
+    private final Opener opener;
     private final ConcurrentHashMap<String, String> hashes = new ConcurrentHashMap<>();
     /**
      * H7 (docs/hotspot/mixin.md): the woven bytes of classes Mixin changed, by internal name.
@@ -59,7 +64,12 @@ public final class ClassInputs {
     private Predicate<String> childFirst = name -> false;
 
     public ClassInputs(Function<String, URL> resource) {
+        this(resource, ClassInputs::open);
+    }
+
+    public ClassInputs(Function<String, URL> resource, Opener opener) {
         this.resource = resource;
+        this.opener = opener;
     }
 
     public boolean tracking() { return recording.get() != null; }
@@ -179,7 +189,7 @@ public final class ClassInputs {
         if (wovenBytes != null) return wovenBytes;
         URL url = resource.apply(owner + ".class");
         if (url == null) return null;
-        try (var in = open(url)) {
+        try (var in = opener.open(url)) {
             byte[] bytes = in.readAllBytes();
             if (tracking()) hashes.putIfAbsent(owner, weaveValue(owner, fingerprint(url, bytes)));
             return bytes;
@@ -196,13 +206,6 @@ public final class ClassInputs {
         if (name.equals(SELECTION)) return selection == null ? "-" : "mixin:" + selection;
         if (name.startsWith("^")) return PLATFORM;
         if (name.startsWith("@")) return "local";
-        // Answer from memory only when the loader would load this name from a local jar:
-        // a class the parent and a mod jar both hold is loaded from the parent's copy,
-        // so a parent-first name must be resolved through the loader's real lookup.
-        if (cache != null) {
-            String local = cache.localFingerprint(name);
-            if (local != null && childFirst.test(name)) return "mod:" + local;
-        }
         if (Policy.jdk(name)) return PLATFORM;
         URL url = resource.apply(name + ".class");
         if (url == null) return "-";
@@ -218,8 +221,8 @@ public final class ClassInputs {
         return bytes == null ? hashResource(url) : digest(bytes);
     }
 
-    private static String hashResource(URL url) {
-        try (var in = open(url)) {
+    private String hashResource(URL url) {
+        try (var in = opener.open(url)) {
             return digest(in.readAllBytes());
         } catch (IOException e) {
             throw new UncheckedIOException(e);

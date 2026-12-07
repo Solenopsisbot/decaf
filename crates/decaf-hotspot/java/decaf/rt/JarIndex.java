@@ -1,16 +1,20 @@
 package decaf.rt;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.MalformedURLException;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -19,8 +23,11 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
+import java.util.zip.CRC32;
+import java.util.zip.ZipFile;
 
 /**
  * Scale-2 (docs/hotspot/scale.md): {@link ModClassLoader#findResource} through an index from
@@ -68,24 +75,49 @@ final class JarIndex {
     private static final int MAX_JARS = 4096;
     private static final String VERSIONS = "META-INF/versions/";
 
+    /** Maximum simultaneously open {@link JarFile} handles in the read pool (bounds native libzip memory). */
+    private static final int MAX_OPEN_JARS = 16;
+
+    /** One jar's fingerprint and raw manifest Class-Path, captured during indexing. */
+    record Scanned(String fingerprint, String rawClassPath) {}
+
     /** Package (internal, with its trailing {@code /}; {@code ""} for the root) to jar positions. */
     private final Map<String, int[]> packages;
     /** One loader per jar of {@link #order}, made on first use. */
     private final AtomicReferenceArray<URLClassLoader> single;
+    /** Small LRU of open {@link JarFile}s for fast entry reads without retaining hundreds of CENs. */
+    private final LinkedHashMap<Integer, JarFile> openJars = new LinkedHashMap<>(MAX_OPEN_JARS * 2, 0.75f, true);
     private final URL[] order;
+    private final Path[] paths;
     private final String[] prefixes;
+    private final Map<String, Integer> bySource;
+    private Map<Path, Scanned> scanned;
     private volatile boolean closed;
     /** {@link #find} answers given; in check mode, those compared, and the differences. */
     private final AtomicLong finds = new AtomicLong();
     private final AtomicLong lookups = new AtomicLong();
     private final AtomicLong mismatches = new AtomicLong();
 
-    private JarIndex(List<URL> order, Map<String, int[]> packages) {
+    private JarIndex(List<URL> order, List<Path> paths, Map<String, int[]> packages, Map<Path, Scanned> scanned) {
         this.order = order.toArray(URL[]::new);
+        this.paths = paths.toArray(Path[]::new);
         this.packages = packages;
+        this.scanned = scanned;
         this.single = new AtomicReferenceArray<>(this.order.length);
         this.prefixes = new String[this.order.length];
-        for (int i = 0; i < prefixes.length; i++) prefixes[i] = "jar:" + this.order[i] + "!/";
+        this.bySource = new HashMap<>(this.order.length * 2);
+        for (int i = 0; i < prefixes.length; i++) {
+            String src = this.order[i].toExternalForm();
+            prefixes[i] = "jar:" + src + "!/";
+            bySource.putIfAbsent(src, i);
+        }
+    }
+
+    /** Hand the scan metadata captured during indexing to {@code RewriteCache} and release our copy. */
+    Map<Path, Scanned> takeScanned() {
+        Map<Path, Scanned> out = scanned;
+        scanned = null;
+        return out == null ? Map.of() : out;
     }
 
     /** The index for these URLs, or null when it is off or cannot follow them exactly. */
@@ -93,7 +125,9 @@ final class JarIndex {
         if (MODE.equals("off")) return null;
         try {
             var order = new ArrayList<URL>();
+            var paths = new ArrayList<Path>();
             var packages = new HashMap<String, List<Integer>>();
+            var scanned = new HashMap<Path, Scanned>();
             var opened = new HashSet<String>();
             var pending = new ArrayList<URL>(Arrays.asList(urls));
             // URLClassPath keeps its unopened URLs in a stack: a jar's Class-Path URLs are pushed
@@ -118,29 +152,51 @@ final class JarIndex {
                     continue;
                 }
                 if (order.size() == MAX_JARS) return null;
+                Path normalized = path.toAbsolutePath().normalize();
                 int position = order.size();
                 order.add(url);
+                paths.add(normalized);
                 List<URL> classPath;
                 try (var jar = new JarFile(path.toFile(), false)) {
+                    var names = new CRC32();
+                    long hash = Files.size(path);
                     for (var entries = jar.entries(); entries.hasMoreElements();) {
-                        String name = entries.nextElement().getName();
+                        var entry = entries.nextElement();
+                        String name = entry.getName();
                         add(packages, name, position);
                         if (name.startsWith(VERSIONS)) {
                             int slash = name.indexOf('/', VERSIONS.length());
                             if (slash > 0) add(packages, name.substring(slash + 1), position);
                         }
+                        names.update(name.getBytes(StandardCharsets.UTF_8));
+                        hash = hash * 31 + entry.getCrc();
+                        hash = hash * 31 + entry.getSize();
                     }
-                    classPath = classPath(url, jar);
+                    Manifest manifest = jar.getManifest();
+                    String rawClassPath = manifest == null ? null
+                            : manifest.getMainAttributes().getValue(Attributes.Name.CLASS_PATH);
+                    scanned.put(normalized, new Scanned(hex(hash) + hex(names.getValue()),
+                            rawClassPath == null ? "" : rawClassPath));
+                    classPath = classPath(url, rawClassPath);
                 }
                 if (classPath == null) return null;
                 pending.addAll(0, classPath);
             }
             var frozen = new HashMap<String, int[]>(packages.size() * 2);
             packages.forEach((pkg, list) -> frozen.put(pkg, list.stream().mapToInt(Integer::intValue).toArray()));
-            return new JarIndex(order, frozen);
+            return new JarIndex(order, paths, frozen, scanned);
         } catch (IOException | RuntimeException unreadable) {
             return null;
         }
+    }
+
+    private static String hex(long value) {
+        var text = new char[16];
+        for (int i = 15; i >= 0; i--) {
+            text[i] = "0123456789abcdef".charAt((int) (value & 0xF));
+            value >>>= 4;
+        }
+        return new String(text);
     }
 
     private static void add(Map<String, List<Integer>> packages, String entry, int position) {
@@ -181,9 +237,7 @@ final class JarIndex {
      * malformed, which makes {@code URLClassPath} skip the whole jar.
      */
     @SuppressWarnings("deprecation")
-    private static List<URL> classPath(URL base, JarFile jar) throws IOException {
-        Manifest manifest = jar.getManifest();
-        String value = manifest == null ? null : manifest.getMainAttributes().getValue(Attributes.Name.CLASS_PATH);
+    private static List<URL> classPath(URL base, String value) {
         if (value == null) return List.of();
         var out = new ArrayList<URL>();
         var tokens = new StringTokenizer(value);
@@ -250,10 +304,64 @@ final class JarIndex {
         }
     }
 
+    /**
+     * Read a resource from one of this loader's own jars through a small bounded LRU of
+     * loader-scoped {@link JarFile}s (avoiding per-class {@code JarURLConnection} + {@code initCEN}
+     * overhead while bounding native libzip memory and staying isolated from the JDK's shared jar
+     * cache). Entry bytes are read before returning so LRU eviction never races with a reader.
+     * Returns null when the URL is not a simple local jar entry so the caller falls back to
+     * {@code ClassInputs.open}.
+     */
+    InputStream open(URL url) throws IOException {
+        if (closed || !url.getProtocol().equals("jar")) return null;
+        String text = url.toExternalForm();
+        int bang = text.lastIndexOf("!/");
+        if (bang < 0) return null;
+        String entry = text.substring(bang + 2);
+        if (entry.indexOf('%') >= 0) return null;
+        Integer position = bySource.get(text.substring("jar:".length(), bang));
+        if (position == null) return null;
+        byte[] data;
+        synchronized (openJars) {
+            if (closed) return null;
+            JarFile jf = openJars.get(position);
+            if (jf == null) {
+                jf = new JarFile(paths[position].toFile(), false, ZipFile.OPEN_READ, JarFile.runtimeVersion());
+                openJars.put(position, jf);
+                if (openJars.size() > MAX_OPEN_JARS) {
+                    var eldest = openJars.entrySet().iterator();
+                    JarFile evicted = eldest.next().getValue();
+                    eldest.remove();
+                    try {
+                        evicted.close();
+                    } catch (IOException ignored) {
+                        // Evicted read-only jar handle.
+                    }
+                }
+            }
+            JarEntry je = jf.getJarEntry(entry);
+            if (je == null) return null;
+            try (InputStream in = jf.getInputStream(je)) {
+                data = in.readAllBytes();
+            }
+        }
+        return new ByteArrayInputStream(data);
+    }
+
     /** From now on every lookup goes to {@code URLClassLoader} ({@link #UNKNOWN}). */
     void close() throws IOException {
         closed = true;
         IOException first = null;
+        synchronized (openJars) {
+            for (JarFile jf : openJars.values()) {
+                try {
+                    jf.close();
+                } catch (IOException e) {
+                    if (first == null) first = e;
+                }
+            }
+            openJars.clear();
+        }
         synchronized (single) {
             for (int i = 0; i < single.length(); i++) {
                 URLClassLoader loader = single.get(i);

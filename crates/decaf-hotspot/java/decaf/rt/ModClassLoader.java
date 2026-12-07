@@ -69,9 +69,27 @@ public class ModClassLoader extends URLClassLoader {
     /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
     private final Set<String> enumConstants = new HashSet<>();
     private final ShimFields fullFields;
-    private final ClassInputs inputs = new ClassInputs(this::getResource);
+    private final ClassInputs inputs = new ClassInputs(this::getResource, this::openResource);
     private final Rewrite sandbox = new Rewrite(inputs);
     private final RewriteCache rewriteCache;
+    private final ClassFile plainClassFile = ClassFile.of();
+    private final java.util.concurrent.ConcurrentHashMap<ClassDesc, ClassHierarchyResolver.ClassHierarchyInfo> hierarchyCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final ClassHierarchyResolver hierarchyBase = ClassHierarchyResolver.ofResourceParsing(this)
+            .orElse(ClassHierarchyResolver.defaultResolver())
+            .orElse(desc -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object));
+    private final ClassFile rewriteClassFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(type -> {
+        if (type.isClassOrInterface()) {
+            String descriptor = type.descriptorString();
+            inputs.depend(descriptor.substring(1, descriptor.length() - 1));
+        }
+        ClassHierarchyResolver.ClassHierarchyInfo info = hierarchyCache.get(type);
+        if (info == null) {
+            info = hierarchyBase.getClassInfo(type);
+            if (info != null) hierarchyCache.putIfAbsent(type, info);
+        }
+        return info;
+    }));
     private final ClassLoader serviceResources = new ClassLoader(null) {
         @Override
         protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
@@ -115,7 +133,16 @@ public class ModClassLoader extends URLClassLoader {
         // of the game's, is not the parent's library (docs/hotspot/sandbox.md, "Game libraries").
         Rewrite.localClasses(this::definesItself);
         Boundary.initializeLogging();
-        rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass(), cacheContext);
+        Map<Path, RewriteCache.PreScan> preScanned = Map.of();
+        if (index != null) {
+            var raw = index.takeScanned();
+            if (!raw.isEmpty()) {
+                var map = new HashMap<Path, RewriteCache.PreScan>(raw.size() * 2);
+                raw.forEach((p, s) -> map.put(p, new RewriteCache.PreScan(s.fingerprint(), s.rawClassPath())));
+                preScanned = map;
+            }
+        }
+        rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass(), cacheContext, preScanned);
         // Facts are scanned in place: a cold JVM must not load BufferedReader or the regex engine
         // (String.split compiles a Pattern) on the way to the first mod.
         // H3's full-surface facts file (~23 MiB) starts with `# decaf-shims 1 <digest>` on line 1
@@ -276,6 +303,16 @@ public class ModClassLoader extends URLClassLoader {
         }
     }
 
+    /** Open a jar resource through this loader's own {@link JarIndex} pool, falling back to {@link ClassInputs#open}. */
+    public InputStream openResource(URL url) throws IOException {
+        JarIndex idx = this.index;
+        if (idx != null) {
+            InputStream in = idx.open(url);
+            if (in != null) return in;
+        }
+        return ClassInputs.open(url);
+    }
+
     private Class<?> find(String name) throws ClassNotFoundException {
         String path = name.replace('.', '/') + ".class";
         URL url = findResource(path);
@@ -287,7 +324,7 @@ public class ModClassLoader extends URLClassLoader {
             return timedDefine(name, generated);
         }
         byte[] bytes;
-        try (InputStream in = ClassInputs.open(url)) {
+        try (InputStream in = openResource(url)) {
             bytes = in.readAllBytes();
         } catch (IOException e) {
             throw new ClassNotFoundException(name, e);
@@ -305,10 +342,12 @@ public class ModClassLoader extends URLClassLoader {
             Scale.end(Scale.WEAVE);
         }
         if (woven != bytes) {
+            String internal = name.replace('.', '/');
             key += "\nmixin " + ClassInputs.digest(woven);
             // H7: H6's hierarchy queries read the woven class, mixin-added supertypes included.
-            inputs.woven(name.replace('.', '/'), woven);
-            sandbox.woven(name.replace('.', '/'));
+            inputs.woven(internal, woven);
+            sandbox.woven(internal);
+            hierarchyCache.remove(ClassDesc.ofInternalName(internal));
         }
         Scale.begin();
         try {
@@ -462,28 +501,16 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     private byte[] rewriteClass(byte[] bytes) {
-        ClassFile plain = ClassFile.of();
-        ClassModel cm = plain.parse(bytes);
+        ClassModel cm = plainClassFile.parse(bytes);
         sandbox.validate(cm);
         Set<String> methods = rewrittenMethods(cm);
         if (methods.isEmpty()) return bytes;
         transformed++;
         String cls = cm.thisClass().asInternalName();
-        // Stack maps are regenerated; the hierarchy comes from this loader's resources (the
-        // mod, the shims, the JDK). A class absent everywhere (an optional dependency's API)
-        // is merged as a plain Object subclass, which is what the verifier assumes too.
-        ClassHierarchyResolver resolver = ClassHierarchyResolver.ofResourceParsing(this)
-                .orElse(ClassHierarchyResolver.defaultResolver())
-                .orElse(desc -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object));
-        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(type -> {
-            if (type.isClassOrInterface()) {
-                String descriptor = type.descriptorString();
-                inputs.depend(descriptor.substring(1, descriptor.length() - 1));
-            }
-            return resolver.getClassInfo(type);
-        }));
+        // Stack maps are regenerated; the hierarchy comes from this loader's cached resolver
+        // (the mod, the shims, the JDK), recording every queried type as a rewrite dependency.
         Rewrite.Pass sandboxPass = sandbox.forClass(cm);
-        return cf.transformClass(cm, new ClassTransform() {
+        return rewriteClassFile.transformClass(cm, new ClassTransform() {
             @Override
             public void accept(ClassBuilder clb, ClassElement ce) {
                 if (ce instanceof MethodModel mm && methods.contains(methodKey(mm))) {

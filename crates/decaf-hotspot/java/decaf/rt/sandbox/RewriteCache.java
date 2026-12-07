@@ -96,15 +96,21 @@ public final class RewriteCache {
 
     private final Map<Path, JarCache> jars = new LinkedHashMap<>();
     private final Map<String, JarCache> resolved = new HashMap<>();
-    /** Class entries of the loader's own jars: entry name without {@code .class}. */
-    private final Map<String, JarCache> localClasses = new HashMap<>();
     private final ClassInputs inputs;
+
+    /** Jar metadata already collected during {@code JarIndex.of}, avoiding a second full zip scan. */
+    public record PreScan(String fingerprint, String rawClassPath) {}
 
     /**
      * @param context what else decides a rewrite and is not in the jars, the facts or the
      *     transformer: H7's weave context (side, Mixin build, selected configs), or empty
      */
     public RewriteCache(ClassInputs inputs, Path facts, URL[] sources, Class<?> loaderType, String context) {
+        this(inputs, facts, sources, loaderType, context, Map.of());
+    }
+
+    public RewriteCache(ClassInputs inputs, Path facts, URL[] sources, Class<?> loaderType, String context,
+            Map<Path, PreScan> preScanned) {
         this.inputs = inputs;
         String root = System.getProperty("decaf.rewrite.cache");
         if (root != null && (root.isBlank() || root.equals("off")) || sources.length == 0) return;
@@ -124,7 +130,7 @@ public final class RewriteCache {
                 if (!source.getProtocol().equals("file")) return;
                 Path path = Path.of(source.toURI()).toAbsolutePath().normalize();
                 if (!Files.isRegularFile(path)) return;
-                if (!closure(path, new LinkedHashSet<>(), closure, scans, absent)) return;
+                if (!closure(path, new LinkedHashSet<>(), closure, scans, absent, preScanned)) return;
             }
             var pack = new StringBuilder();
             var fingerprints = new LinkedHashMap<Path, String>();
@@ -152,18 +158,13 @@ public final class RewriteCache {
                 var cache = new JarCache(directory.resolve(key + ".jarcache"), inputs, source.getValue());
                 jars.put(source.getKey(), cache);
             }
-            // Resolution order is the closure order: an earlier jar's class shadows a later one.
-            for (Path path : closure) {
-                JarCache cache = jars.get(path);
-                for (String entry : scans.get(path).classes) localClasses.putIfAbsent(entry, cache);
-            }
         } catch (Exception unavailable) {
             jars.clear();
         }
     }
 
-    /** One jar pass: fingerprint, class entries, and the manifest's Class-Path tokens. */
-    private record Scan(String fingerprint, List<String> classes, List<String> classPath) {}
+    /** One jar pass: fingerprint and the manifest's Class-Path tokens. */
+    private record Scan(String fingerprint, List<String> classPath) {}
 
     private static Scan scan(Path path) throws IOException {
         try (var jar = new JarFile(path.toFile(), false)) {
@@ -171,18 +172,14 @@ public final class RewriteCache {
             var classPath = manifest == null ? "" : manifest.getMainAttributes().getValue("Class-Path");
             var names = new CRC32();
             long hash = Files.size(path);
-            var classes = new ArrayList<String>();
             for (var entries = jar.entries(); entries.hasMoreElements();) {
                 var entry = entries.nextElement();
                 String name = entry.getName();
                 names.update(name.getBytes(StandardCharsets.UTF_8));
                 hash = hash * 31 + entry.getCrc();
                 hash = hash * 31 + entry.getSize();
-                if (name.endsWith(".class")) {
-                    classes.add(name.substring(0, name.length() - ".class".length()));
-                }
             }
-            return new Scan(hex(hash) + hex(names.getValue()), classes,
+            return new Scan(hex(hash) + hex(names.getValue()),
                     classPath == null ? List.of() : tokens(classPath));
         }
     }
@@ -218,15 +215,21 @@ public final class RewriteCache {
      * off for every class of every pack that held either mod.
      */
     private static boolean closure(Path path, Set<Path> seen, List<Path> closure, Map<Path, Scan> scans,
-            Set<Path> absent) {
+            Set<Path> absent, Map<Path, PreScan> preScanned) {
         if (!seen.add(path)) return true;
         if (closure.size() == MAX_CLOSURE) return false;
         closure.add(path);
         Scan scan;
-        try {
-            scan = scan(path);
-        } catch (IOException unreadable) {
-            return false;
+        PreScan pre = preScanned.get(path);
+        if (pre != null) {
+            scan = new Scan(pre.fingerprint(),
+                    pre.rawClassPath().isEmpty() ? List.of() : tokens(pre.rawClassPath()));
+        } else {
+            try {
+                scan = scan(path);
+            } catch (IOException unreadable) {
+                return false;
+            }
         }
         scans.put(path, scan);
         List<String> classPath = scan.classPath();
@@ -258,7 +261,7 @@ public final class RewriteCache {
             }
             // A Class-Path entry may name a directory, whose classes this cache cannot fingerprint.
             if (!Files.isRegularFile(linked)) return false;
-            if (!closure(linked, seen, closure, scans, absent)) return false;
+            if (!closure(linked, seen, closure, scans, absent, preScanned)) return false;
         }
         return true;
     }
@@ -309,12 +312,6 @@ public final class RewriteCache {
         }
         resolved.put(source, cache);
         return cache;
-    }
-
-    /** The fingerprint of the local jar holding {@code owner}, an internal name; null for anything else. */
-    String localFingerprint(String owner) {
-        JarCache cache = localClasses.get(owner);
-        return cache == null ? null : cache.fingerprint;
     }
 
     /** H7: the fingerprint of the parent jar or directory a resource comes from, for the weave context. */
