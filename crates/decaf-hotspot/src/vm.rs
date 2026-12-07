@@ -163,6 +163,17 @@ pub fn heap_usage(env: &mut JNIEnv) -> Result<HeapUsage, VmError> {
 /// finalizers and cleaners the collection enqueues run afterwards on the JVM's own threads.
 pub fn trim_heap(env: &mut JNIEnv) -> Result<HeapTrim, VmError> {
     let before = heap_usage(env)?;
+    // Flush and release transient startup/rewrite caches and idle per-jar ZIP handles before
+    // collecting. Best-effort so bare VMs without `decaf.rt.Driver` on the class path still work.
+    let _ = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+        if env
+            .call_static_method("decaf/rt/Driver", "releaseStartupCaches", "()V", &[])
+            .is_err()
+        {
+            let _ = env.exception_clear();
+        }
+        Ok(())
+    });
     let start = std::time::Instant::now();
     env.call_static_method("java/lang/System", "gc", "()V", &[])
         .map_err(VmError::Heap)?;

@@ -38,6 +38,12 @@ public final class Driver {
         return loader.missingLoads();
     }
 
+    /** Release transient startup/rewrite caches on the current mod loader, if one is open. */
+    public static void releaseStartupCaches() {
+        ModClassLoader current = loader;
+        if (current != null) current.releaseStartupCaches();
+    }
+
     /** A class of the mod set by internal name, loaded but not initialized; null if absent. */
     public static Class<?> classFor(String internal) {
         // The bridge's own lookup, not mod code: its miss is the bridge's refusal. An

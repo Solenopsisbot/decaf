@@ -12,6 +12,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -269,6 +271,19 @@ final class JarIndex {
         return null;
     }
 
+    /** {@code findResources(name)}'s answer, or null to fall back to {@code URLClassLoader}. */
+    Enumeration<URL> findAll(String name) {
+        if (closed || name.isEmpty()) return null;
+        int[] jars = packages.get(packageOf(name));
+        if (jars == null) return Collections.emptyEnumeration();
+        var found = new ArrayList<URL>(jars.length);
+        for (int position : jars) {
+            URL url = loader(position).findResource(name);
+            if (url != null && url.toExternalForm().startsWith(prefixes[position])) found.add(url);
+        }
+        return Collections.enumeration(found);
+    }
+
     /** {@link #find}, compared with what {@code URLClassLoader} answered ({@code check} mode). */
     URL check(String name, URL stock) {
         URL indexed = find(name);
@@ -346,6 +361,31 @@ final class JarIndex {
             }
         }
         return new ByteArrayInputStream(data);
+    }
+
+    /** Close idle per-jar loaders and open JarFile handles so their ZIP CEN tables can be freed. */
+    void releaseIdleLoaders() {
+        synchronized (openJars) {
+            for (JarFile jf : openJars.values()) {
+                try {
+                    jf.close();
+                } catch (IOException ignored) {
+                    // Read-only jar handle; reopened on demand.
+                }
+            }
+            openJars.clear();
+        }
+        synchronized (single) {
+            for (int i = 0; i < single.length(); i++) {
+                URLClassLoader loader = single.getAndSet(i, null);
+                if (loader == null) continue;
+                try {
+                    loader.close();
+                } catch (IOException ignored) {
+                    // Read-only single-jar loader; recreated on demand in loader(position).
+                }
+            }
+        }
     }
 
     /** From now on every lookup goes to {@code URLClassLoader} ({@link #UNKNOWN}). */

@@ -74,6 +74,11 @@ public final class ClassInputs {
 
     public boolean tracking() { return recording.get() != null; }
 
+    /** Release memoized dependency hashes after startup; recomputed on demand if a class loads later. */
+    public void clearTransientCaches() {
+        hashes.clear();
+    }
+
     void localJars(RewriteCache cache) { this.cache = cache; }
 
     /** The loader's delegation order: true where it finds {@code internalName} in its own jars first. */

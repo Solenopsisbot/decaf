@@ -361,6 +361,11 @@ public final class RewriteCache {
         jars.values().forEach(JarCache::flush);
     }
 
+    /** Flush dirty caches to disk and release all in-memory rewritten bytecode maps. */
+    public void releaseMemory() {
+        jars.values().forEach(JarCache::release);
+    }
+
     static String jarSource(URL resource) {
         if (resource == null) return "";
         // jar:file:/dir/mod.jar!/pkg/Type.class -> file:/dir/mod.jar. Text only: no connection, no jar cache.
@@ -534,6 +539,10 @@ public final class RewriteCache {
 
         public synchronized void store(String key, Set<String> names, byte[] original, byte[] bytes) {
             if (bytes.length > MAX_CLASS_BYTES) return;
+            if (!loaded) {
+                loaded = true;
+                read();
+            }
             try {
                 for (String name : names) {
                     String value = inputs.hash(name);
@@ -545,6 +554,15 @@ public final class RewriteCache {
                 DIRTY.add(this);
             } catch (UncheckedIOException ignored) {
                 // A failed dependency read makes this class ineligible for reuse.
+            }
+        }
+
+        private synchronized void release() {
+            flush();
+            if (!dirty) {
+                entries.clear();
+                dependencies.clear();
+                loaded = false;
             }
         }
 

@@ -18,10 +18,56 @@ final class ShimFields {
     record Field(int flags, boolean mediated) {}
     record Node(ClassDesc owner, boolean iface, String parent, List<String> interfaces, Map<Key, Field> fields, Set<Key> methods) {}
     record Hit(Node node, Field field) {}
-    record Index(Map<String, Boolean> classes, Set<String> overridden) {}
+    /**
+     * Surface index: the ~21k shim class names are loaded once per parent loader; the ~50k
+     * {@code D } overridden-method rows (~1.55 MiB) are loaded lazily only when a bytecode
+     * rewrite actually runs (warm launches hit the rewrite cache and never need them) and can
+     * be cleared after startup.
+     */
+    static final class Index {
+        private final ClassLoader parent;
+        private final String path;
+        private final Map<String, Boolean> classes;
+        private volatile Set<String> overridden;
+
+        Index(ClassLoader parent, String path, Map<String, Boolean> classes) {
+            this.parent = parent;
+            this.path = path;
+            this.classes = classes;
+        }
+
+        Map<String, Boolean> classes() { return classes; }
+
+        Set<String> overridden() {
+            Set<String> set = overridden;
+            if (set != null) return set;
+            synchronized (this) {
+                if (overridden != null) return overridden;
+                var loaded = new HashSet<String>(16_384);
+                try (var in = parent.getResourceAsStream(path)) {
+                    if (in == null) throw new IOException("shim jar and facts table do not match: " + path);
+                    try (var rows = new BufferedReader(new InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8))) {
+                        for (String row; (row = rows.readLine()) != null; ) {
+                            if (row.startsWith("D ")) loaded.add(row.substring(2));
+                        }
+                    }
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+                overridden = loaded;
+                return loaded;
+            }
+        }
+
+        void clearOverridden() {
+            overridden = null;
+        }
+    }
+
+    private static final ClassFile CLASS_FILE = ClassFile.of();
     private static final Map<ClassLoader, Map<String, Index>> INDEXES = new WeakHashMap<>();
     private final Map<String, Boolean> modClasses = new ConcurrentHashMap<>();
-    private final Set<String> overridden;
+    private final Index index;
     private final ClassLoader loader;
     private final ClassInputs inputs;
     private final Map<String, Boolean> shims;
@@ -30,8 +76,15 @@ final class ShimFields {
     ShimFields(ClassLoader loader, ClassInputs inputs, Index index) {
         this.loader = loader;
         this.inputs = inputs;
-        this.shims = index.classes;
-        this.overridden = index.overridden;
+        this.index = index;
+        this.shims = index.classes();
+    }
+
+    /** Release transient parsed class models and overridden-method index after startup. */
+    void clearTransientCaches() {
+        nodes.clear();
+        modClasses.clear();
+        index.clearOverridden();
     }
 
     /** A single small index per surface and parent loader. The 160k+ route rows stay on the native side. */
@@ -44,11 +97,11 @@ final class ShimFields {
         try (var in = parent.getResourceAsStream(path)) {
             if (in == null) throw new IOException("shim jar and facts table do not match: " + digest);
             try (var rows = new BufferedReader(new InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8))) {
-                index = new Index(new HashMap<>(), new HashSet<>());
+                var classes = new HashMap<String, Boolean>(32_768);
                 for (String row; (row = rows.readLine()) != null; ) {
-                    if (row.startsWith("D ")) index.overridden.add(row.substring(2));
-                    else index.classes.put(row.substring(2), row.charAt(0) == 'I');
+                    if (!row.startsWith("D ")) classes.put(row.substring(2), row.charAt(0) == 'I');
                 }
+                index = new Index(parent, path, classes);
                 byDigest.put(digest, index);
                 return index;
             }
@@ -74,7 +127,7 @@ final class ShimFields {
         if (owner.startsWith("[")) return Optional.empty();
         try (InputStream in = loader.getResourceAsStream(owner + ".class")) {
             if (in == null) return Optional.empty();
-            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            ClassModel cm = CLASS_FILE.parse(in.readAllBytes());
             var fields = new HashMap<Key, Field>();
             var getters = new HashSet<Key>();
             var methods = new HashSet<Key>();
@@ -132,7 +185,7 @@ final class ShimFields {
         var node = node(owner).orElseThrow();
         if (node.methods.contains(key)) {
             boolean virtual = call.opcode() == Opcode.INVOKEVIRTUAL || call.opcode() == Opcode.INVOKEINTERFACE;
-            return virtual && (node.iface || overridden.contains(owner + "#" + key.name + key.descriptor)) ? owner : null;
+            return virtual && (node.iface || index.overridden().contains(owner + "#" + key.name + key.descriptor)) ? owner : null;
         }
         if (declaresShimMethod(node.parent, key, new HashSet<>())
                 || node.interfaces.stream().anyMatch(i -> declaresShimMethod(i, key, new HashSet<>()))) return owner;

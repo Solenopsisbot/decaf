@@ -171,6 +171,9 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             fabric::record_refused_loads(env, plan)?;
         }
         fabric::record_missing_loads(env)?;
+        env.call_static_method("decaf/rt/Driver", "releaseStartupCaches", "()V", &[])
+            .map_err(|_| java_error(env))?;
+        crate::scale::trim_malloc();
         let entry_ms = ms(t);
         let rss_after_entry = rss();
         if args.facts_json {

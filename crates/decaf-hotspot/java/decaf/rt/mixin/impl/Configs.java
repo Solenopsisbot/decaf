@@ -59,6 +59,12 @@ import java.util.Set;
  */
 final class Configs {
     private static final String MIXIN = "Lorg/spongepowered/asm/mixin/Mixin;";
+    private static final Gson GSON = new Gson();
+    private static final ClassFile CLASS_FILE = ClassFile.of();
+    private static final String[] LIST_KEYS = {"mixins", "client", "server"};
+    private static final String[] KNOT_EXCLUDED = {"java.", "javax.", "jdk.", "sun.", "com.sun.",
+            "org.apache.logging.log4j.", "org.spongepowered.", "org.objectweb.asm.",
+            "com.llamalad7.mixinextras."};
     /** Fabric Loader 0.19.3 bundles this mod and adds its config itself (FabricMixinBootstrap). */
     static final String MIXINEXTRAS_ID = "mixinextras";
     static final String MIXINEXTRAS_CONFIG = "mixinextras.init.mixins.json";
@@ -105,30 +111,34 @@ final class Configs {
      * launch, with Fabric's own message: Mixin config names are global.
      */
     void read(String[] rows) throws IOException {
-        Map<String, String> owner = new LinkedHashMap<>();
-        URL extras = loader.getResource(MIXINEXTRAS_CONFIG);
-        boolean extrasAdded = extras == null;
-        for (int i = 0; i + 3 < rows.length; i += 4) {
-            String modId = rows[i], path = rows[i + 1];
-            // Fabric adds the builtin MixinExtras mod's config at its place in mod-id order.
-            if (!extrasAdded && modId.compareTo(MIXINEXTRAS_ID) > 0) {
-                addExtras(owner, extras);
-                extrasAdded = true;
+        try {
+            Map<String, String> owner = new LinkedHashMap<>();
+            URL extras = loader.getResource(MIXINEXTRAS_CONFIG);
+            boolean extrasAdded = extras == null;
+            for (int i = 0; i + 3 < rows.length; i += 4) {
+                String modId = rows[i], path = rows[i + 1];
+                // Fabric adds the builtin MixinExtras mod's config at its place in mod-id order.
+                if (!extrasAdded && modId.compareTo(MIXINEXTRAS_ID) > 0) {
+                    addExtras(owner, extras);
+                    extrasAdded = true;
+                }
+                int compat = Integer.parseInt(rows[i + 2]);
+                int jar = Integer.parseInt(rows[i + 3]);
+                // The host supplies MixinExtras and adds its one config below. A copy a mod
+                // bundles is the same mod id, which Fabric resolves to a single version.
+                if (modId.equals(MIXINEXTRAS_ID)) continue;
+                String previous = owner.putIfAbsent(path, modId);
+                if (previous != null) {
+                    throw new IllegalStateException(String.format(
+                            "Non-unique Mixin config name %s used by the mods %s and %s", path, previous, modId));
+                }
+                URL url = jar >= 0 && jar < urls.length ? java.net.URI.create("jar:" + urls[jar] + "!/" + path).toURL() : loader.getResource(path);
+                add(path, modId, compat, read(url, path));
             }
-            int compat = Integer.parseInt(rows[i + 2]);
-            int jar = Integer.parseInt(rows[i + 3]);
-            // The host supplies MixinExtras and adds its one config below. A copy a mod
-            // bundles is the same mod id, which Fabric resolves to a single version.
-            if (modId.equals(MIXINEXTRAS_ID)) continue;
-            String previous = owner.putIfAbsent(path, modId);
-            if (previous != null) {
-                throw new IllegalStateException(String.format(
-                        "Non-unique Mixin config name %s used by the mods %s and %s", path, previous, modId));
-            }
-            URL url = jar >= 0 && jar < urls.length ? java.net.URI.create("jar:" + urls[jar] + "!/" + path).toURL() : loader.getResource(path);
-            add(path, modId, compat, read(url, path));
+            if (!extrasAdded) addExtras(owner, extras);
+        } finally {
+            targetCache.clear();
         }
-        if (!extrasAdded) addExtras(owner, extras);
     }
 
     private void addExtras(Map<String, String> owner, URL extras) throws IOException {
@@ -153,7 +163,7 @@ final class Configs {
         if (!pkg.isEmpty()) packages.add(pkg + ".");
         boolean required = config.get("required") instanceof JsonElement r && r.isJsonPrimitive() && r.getAsBoolean();
         int keptHere = 0, droppedHere = 0;
-        for (String list : new String[] {"mixins", "client", "server"}) {
+        for (String list : LIST_KEYS) {
             if (!(config.get(list) instanceof JsonArray entries)) continue;
             boolean applies = list.equals("mixins") || list.equals("client") == client;
             JsonArray kept = new JsonArray();
@@ -185,7 +195,7 @@ final class Configs {
         }
         woven += keptHere;
         excluded += droppedHere;
-        byte[] document = new Gson().toJson(config).getBytes(StandardCharsets.UTF_8);
+        byte[] document = GSON.toJson(config).getBytes(StandardCharsets.UTF_8);
         selected.add(new Selected(path, modId, Math.max(compat, 0), document, keptHere, droppedHere));
     }
 
@@ -232,9 +242,7 @@ final class Configs {
      * MixinExtras are the weaver itself.
      */
     static boolean knotTransforms(String name) {
-        for (String prefix : new String[] {"java.", "javax.", "jdk.", "sun.", "com.sun.",
-                "org.apache.logging.log4j.", "org.spongepowered.", "org.objectweb.asm.",
-                "com.llamalad7.mixinextras."}) {
+        for (String prefix : KNOT_EXCLUDED) {
             if (name.startsWith(prefix)) return false;
         }
         return true;
@@ -253,7 +261,7 @@ final class Configs {
             }
             ClassModel model;
             try {
-                model = ClassFile.of().parse(bytes);
+                model = CLASS_FILE.parse(bytes);
             } catch (IllegalArgumentException malformed) {
                 return null;
             }

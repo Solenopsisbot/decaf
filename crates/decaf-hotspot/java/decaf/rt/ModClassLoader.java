@@ -455,6 +455,20 @@ public class ModClassLoader extends URLClassLoader {
         return rewritten;
     }
 
+    /**
+     * Flush and release transient startup/rewrite caches and idle per-jar ZIP handles after mod
+     * initialization. Every cleared structure reloads or recomputes transparently on demand if a
+     * class or resource loads later.
+     */
+    public void releaseStartupCaches() {
+        rewriteCache.releaseMemory();
+        sandbox.clearTransientCaches();
+        inputs.clearTransientCaches();
+        if (fullFields != null) fullFields.clearTransientCaches();
+        hierarchyCache.clear();
+        if (index != null) index.releaseIdleLoaders();
+    }
+
     @Override public void close() throws IOException {
         rewriteCache.flush();
         if (index != null) index.close();
@@ -473,6 +487,15 @@ public class ModClassLoader extends URLClassLoader {
         if (JarIndex.checking()) return index.check(name, super.findResource(name));
         URL url = index.find(name);
         return url == JarIndex.UNKNOWN ? super.findResource(name) : url;
+    }
+
+    /** Route {@code findResources} through {@link JarIndex} too so {@code super.ucp} stays closed. */
+    @Override
+    public Enumeration<URL> findResources(String name) throws IOException {
+        JarIndex idx = this.index;
+        if (idx == null || JarIndex.checking()) return super.findResources(name);
+        Enumeration<URL> found = idx.findAll(name);
+        return found == null ? super.findResources(name) : found;
     }
 
     /**

@@ -54,12 +54,20 @@ public final class Rewrite {
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType,
                     CD_String, CD_String, CD_String, CD_int, CD_int));
 
+    private static final ClassFile CLASS_FILE = ClassFile.of();
     private static final ConcurrentHashMap<String, Optional<Shape>> JDK_SHAPES = new ConcurrentHashMap<>();
 
     private final ClassInputs inputs;
     private final ConcurrentHashMap<String, Shape> shapes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Chain> chains = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Member, Resolution> sites = new ConcurrentHashMap<>();
+
+    /** Release transient class-shape and call-site resolution caches after startup. */
+    public void clearTransientCaches() {
+        shapes.clear();
+        chains.clear();
+        sites.clear();
+    }
 
     /**
      * H7 adversarial round: {@code selecting} holds the declarations a call selects again in
@@ -569,7 +577,7 @@ public final class Rewrite {
     }
 
     private static Shape parseShape(byte[] bytes) {
-        ClassModel model = ClassFile.of().parse(bytes);
+        ClassModel model = CLASS_FILE.parse(bytes);
         List<String> interfaces = model.interfaces().stream().map(c -> c.asInternalName()).toList();
         Set<String> methods = new HashSet<>();
         Set<String> selecting = new HashSet<>();

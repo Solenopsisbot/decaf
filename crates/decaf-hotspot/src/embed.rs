@@ -105,6 +105,8 @@ pub fn prepare_fabric(launch: &FabricLaunch<'_>) -> Result<Prepared, String> {
         .map(String::as_str)
         .collect();
     let (jar, mut host, plan) = fabric::prepare(launch.jars, launch.kind, &game_classes)?;
+    horizon_native_java::release_unused_pool_text();
+    crate::scale::trim_malloc();
     if let Some(version) = launch.game_version {
         host = host.with_game_version(version);
     }
@@ -179,6 +181,9 @@ pub fn start_prepared(
         }
         fabric::record_refused_loads(env, &plan)?;
         fabric::record_missing_loads(env)?;
+        env.call_static_method("decaf/rt/Driver", "releaseStartupCaches", "()V", &[])
+            .map_err(|_| crate::java_error(env))?;
+        crate::scale::trim_malloc();
         Ok((ran, failures))
     })?;
 
