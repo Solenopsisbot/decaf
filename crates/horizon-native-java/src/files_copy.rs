@@ -59,8 +59,14 @@ impl<H: Host> Runtime<'_, H> {
         {
             return Ok(None);
         }
-        let Some(Value::Ref(Some(stream))) = args.first().cloned() else {
-            return Err(thrown("java/lang/NullPointerException", None));
+        // Only a null stream is the JDK's NPE; a stream this model holds no bytes for (a
+        // `ByteArrayInputStream` object, review round 2) is counted below or here.
+        let stream = match args.first() {
+            None | Some(Value::Ref(None)) => {
+                return Err(thrown("java/lang/NullPointerException", None));
+            }
+            Some(Value::Ref(Some(stream))) => stream.clone(),
+            Some(_) => return self.host.unknown_operand_call(r).map(Some),
         };
         let Some(target) = args.get(1).and_then(|value| self.io_path_of(value)) else {
             return Ok(None);

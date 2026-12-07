@@ -331,6 +331,12 @@ impl<H: Host> Runtime<'_, H> {
                 }
             }
             if let Some(key) = host_array::array_key(&value) {
+                // A shared empty array (`<class>#empty`, an unmodelled call's array answer or
+                // decaf-hotspot's empty option arrays) holds nothing: it reaches nothing, and
+                // must not saturate the walk as an unknown reference array would.
+                if host_array::is_shared_empty(key) {
+                    continue;
+                }
                 if let Some(data) = self.arrays.get(key) {
                     walk.extend(data.references());
                 } else if host_array::class_of_key(key).starts_with("[L")
@@ -433,5 +439,37 @@ impl<H: Host> Runtime<'_, H> {
         self.heap_flags |= heap::HEAP_FLAG_UNCERTAIN_COLLECTION;
         self.fields.insert(ALL_UNCERTAIN.into(), Value::Int(1));
         self.host.mark_all_host_collections_uncertain();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A counted call given a shared empty array (`<class>#empty`, as decaf-hotspot's file
+    /// models pass empty option arrays) reaches nothing through it: the walk must not
+    /// saturate, which would make every later array operand count (H6 review round 2).
+    #[test]
+    fn counted_call_with_shared_empty_array_does_not_saturate() {
+        let call = MethodRef {
+            owner: "java/nio/file/Files".into(),
+            name: "isDirectory".into(),
+            descriptor: "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z".into(),
+        };
+        let empty = Value::Host(HostRef::new(
+            HostKind::UnknownArray,
+            "[Ljava/nio/file/LinkOption;#empty",
+        ));
+        NativeJar::default()
+            .with_persistent_runtime(&mut StdHost::new(), &[], |rt| {
+                rt.taint_counted_reachable(
+                    &call,
+                    None,
+                    &[Value::Ref(Some("config/a.txt".into())), empty],
+                );
+                assert!(!rt.fields.contains_key(ALL_UNCERTAIN));
+                Ok(Value::Void)
+            })
+            .unwrap();
     }
 }

@@ -78,7 +78,7 @@ pub(super) fn invoke<H: Host>(
 ) -> Result<Option<Value>, NativeError> {
     match r.owner.as_str() {
         FILES => invoke_files(rt, r, receiver, args, class, method),
-        "java/io/OutputStream" | "java/io/FileOutputStream" => invoke_stream(rt, r, receiver),
+        "java/io/OutputStream" | "java/io/FileOutputStream" => invoke_stream(rt, r, receiver, args),
         OPEN_OPTION => Ok(value_of(r, args)?),
         _ => Ok(None),
     }
@@ -166,6 +166,20 @@ fn invoke_files<H: Host>(
         }
         Verdict::WriteStringOptions => rt.invoke_io(r, receiver, args, class, method),
         Verdict::CreateOrTruncate => {
+            if r.name == "newOutputStream"
+                && let Some(path) = leading.first()
+            {
+                // As `FileOutputStream`'s open: a missing parent or a directory fails with
+                // the OS's words, and a second writer over the file is beyond the model.
+                let path = crate::host_path::sandbox_canonical(crate::host_path::path_text(path));
+                if let Some(counted) = rt.io_open_for_write_checks(r, &path, false, None)? {
+                    return Ok(Some(counted));
+                }
+                if rt.io_open_writer_on(&path, None) {
+                    rt.io_mark_file_unknown(&path);
+                    return Ok(Some(rt.host.unknown_operand_call(r)?));
+                }
+            }
             let opened = rt.invoke_io(r, receiver, args, class, method)?;
             if r.name == "newOutputStream"
                 && let Some(marker) = opened.as_ref().and_then(expect_ref)
@@ -260,17 +274,45 @@ fn invoke_stream<H: Host>(
     rt: &mut Runtime<'_, H>,
     r: &MethodRef,
     receiver: Option<&Value>,
+    args: &[Value],
 ) -> Result<Option<Value>, NativeError> {
-    if !matches!(
-        (r.name.as_str(), r.descriptor.as_str()),
-        ("close" | "flush", "()V")
-    ) {
-        return Ok(None);
-    }
     let Some(marker) = receiver.and_then(expect_ref).cloned() else {
         return Ok(None);
     };
     if !rt.fields.contains_key(&format!("{marker}|{NIO_STREAM}")) {
+        return Ok(None);
+    }
+    if r.name == "write" && rt.io_closed.contains(&marker) {
+        return closed_channel_write(rt, r, args);
+    }
+    // An open channel stream checks a bulk write's range with `Objects.checkFromIndexSize`
+    // (`ChannelOutputStream.write`), whose message names the range; a `FileOutputStream`'s
+    // own check (the rest of the model) has none.
+    if r.name == "write"
+        && r.descriptor == "([BII)V"
+        && let Some(length) = args
+            .first()
+            .and_then(|array| rt.owned_array(array))
+            .map(|array| array.len() as i64)
+    {
+        let int = |index: usize| match args.get(index) {
+            Some(Value::Int(value)) => i64::from(*value),
+            _ => 0,
+        };
+        let (off, len) = (int(1), int(2));
+        if off < 0 || len < 0 || off + len > length {
+            return Err(thrown(
+                "java/lang/IndexOutOfBoundsException",
+                Some(&format!(
+                    "Range [{off}, {off} + {len}) out of bounds for length {length}"
+                )),
+            ));
+        }
+    }
+    if !matches!(
+        (r.name.as_str(), r.descriptor.as_str()),
+        ("close" | "flush", "()V")
+    ) {
         return Ok(None);
     }
     if r.name == "close" {
@@ -278,11 +320,59 @@ fn invoke_stream<H: Host>(
             return Ok(Some(Value::Void));
         }
         rt.io_commit(&marker);
-        rt.io_closed.insert(marker);
+        rt.io_closed.insert(marker.clone());
+        rt.io_release_file_sink(&marker);
     } else {
         rt.io_commit(&marker);
     }
     Ok(Some(Value::Void))
+}
+
+/// A write on a closed `Files.newOutputStream` stream, as JDK 25's
+/// `sun.nio.ch.ChannelOutputStream` answers it: the range first
+/// (`Objects.checkFromIndexSize`'s text), then a zero length returns before the
+/// channel is looked at, then `ClosedChannelException` with no message. A null
+/// array is counted (its NPE text is the JVM's, by local).
+fn closed_channel_write<H: Host>(
+    rt: &mut Runtime<'_, H>,
+    r: &MethodRef,
+    args: &[Value],
+) -> Result<Option<Value>, NativeError> {
+    let closed = || Err(thrown("java/nio/channels/ClosedChannelException", None));
+    match r.descriptor.as_str() {
+        "(I)V" => closed(),
+        "([B)V" | "([BII)V" => {
+            let Some(length) = args
+                .first()
+                .and_then(|array| rt.owned_array(array))
+                .map(|array| array.len() as i64)
+            else {
+                return Ok(Some(rt.host.unknown_operand_call(r)?));
+            };
+            let (off, len) = if r.descriptor == "([BII)V" {
+                let int = |index: usize| match args.get(index) {
+                    Some(Value::Int(value)) => i64::from(*value),
+                    _ => 0,
+                };
+                (int(1), int(2))
+            } else {
+                (0, length)
+            };
+            if off < 0 || len < 0 || off + len > length {
+                return Err(thrown(
+                    "java/lang/IndexOutOfBoundsException",
+                    Some(&format!(
+                        "Range [{off}, {off} + {len}) out of bounds for length {length}"
+                    )),
+                ));
+            }
+            if len == 0 {
+                return Ok(Some(Value::Void));
+            }
+            closed()
+        }
+        _ => Ok(Some(rt.host.unknown_operand_call(r)?)),
+    }
 }
 
 fn thrown(class: &str, message: Option<&str>) -> NativeError {
