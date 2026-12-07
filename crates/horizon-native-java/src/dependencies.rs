@@ -29,7 +29,18 @@ use crate::NativeJar;
 /// - `fabric-command-api-v2`: `CommandRegistrationCallback`, fired with the
 ///   command façade;
 /// - `fabric-resource-loader-v1`: `ResourceLoader.get`; a reload listener is
-///   accepted and never runs (the runtime has no resource reload).
+///   accepted and never runs (the runtime has no resource reload);
+/// - `fabric-resource-loader-v0`: `ResourceManagerHelper.get` and
+///   `registerReloadListener`, answered as `client_reload.rs` answers them
+///   under `fabric-api` (JDK-exact messages; a listener is accepted and never
+///   runs). Fabric API 26.3 still ships this module, deprecated
+///   (`fabric-api:module-lifecycle: deprecated`), and it `depends` on
+///   `fabric-resource-loader-v1`, which the host also provides. Its other
+///   classes (`IdentifiableResourceReloadListener`, the `Simple*ReloadListener`
+///   interfaces, `ResourcePackActivationType`, `ResourceReloadListenerKeys`,
+///   `ModResourcePack`) are interfaces, constants or enum values with no host
+///   behaviour to answer; a call on a pack or helper the host does not
+///   model is counted, not answered.
 ///
 /// Any other module id still has to be a jar: listing it would claim a
 /// surface the host does not model.
@@ -42,6 +53,7 @@ pub const HOST_PROVIDED_MODS: &[&str] = &[
     "fabric-lifecycle-events-v1",
     "fabric-command-api-v2",
     "fabric-resource-loader-v1",
+    "fabric-resource-loader-v0",
     "neoforge",
     "forge",
 ];
@@ -563,6 +575,20 @@ mod tests {
             plan.missing.get(&2).unwrap(),
             &["fabric-rendering-v1".to_owned()]
         );
+    }
+
+    /// Fabric API 26.3 still ships `fabric-resource-loader-v0` (deprecated,
+    /// depends on v1): a jar requiring it is not missing a sibling jar
+    /// (issue #727; midnightlib is the corpus case).
+    #[test]
+    fn fabric_resource_loader_v0_is_the_hosts() {
+        let midnightlib = jar(
+            "midnightlib",
+            &["fabricloader", "fabric-resource-loader-v0"],
+        );
+        let jars = [("midnightlib.jar", &midnightlib)];
+        let plan = plan(&jars);
+        assert!(plan.missing.is_empty(), "missing: {:?}", plan.missing);
     }
 
     #[test]

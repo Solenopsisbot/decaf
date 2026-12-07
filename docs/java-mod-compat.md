@@ -1403,7 +1403,7 @@ and checked against. `java` is Loader's built-in for Java 25 (version `25`; its 
 depends on the JDK vendor and is counted). `minecraft` is the game version the host was seeded
 with, and is counted without one (the game's mod has no API for it at the pinned fork). The
 Fabric API modules the host provides (`fabric-api`, `fabric-api-base`, `fabric-command-api-v2`,
-`fabric-lifecycle-events-v1`, `fabric-resource-loader-v1`) report their own metadata from
+`fabric-lifecycle-events-v1`, `fabric-resource-loader-v1`, `fabric-resource-loader-v0`) report their own metadata from
 `fabric-api-0.165.0+26.3`, the release the host's Fabric API model reproduces (`events.rs`): the
 same departure, for the same reason.
 
