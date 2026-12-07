@@ -398,6 +398,9 @@ final class Policy {
             if (name.equals("<init>")) return type.startsWith("(Ljava/io/FileDescriptor;") ? Action.REFUSE : Action.MODEL;
             return switch (name) {
                 case "getFD", "wait", "notify", "notifyAll" -> Action.COUNT;
+                // Final on Object: a plain call, whose answer the rewrite maps to the JDK
+                // class (`FileStreams.jdkClass`).
+                case "getClass" -> Action.PASS;
                 default -> Action.GUARD;
             };
         }

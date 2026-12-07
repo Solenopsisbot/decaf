@@ -109,6 +109,37 @@ public final class FileStreams {
         return marker;
     }
 
+    /**
+     * What {@code getClass()} answers for {@code type}, as the rewrite emits it after every
+     * {@code getClass()} call in mod code: the JDK class a stand-in stands for, or the class
+     * itself. {@code getClass() == FileOutputStream.class}, {@code getName()} and the like then
+     * see the JDK type. The channel streams' JDK classes are internal to {@code java.base}.
+     */
+    public static Class<?> jdkClass(Class<?> type) {
+        if (type == null || type.getEnclosingClass() != FileStreams.class) return type;
+        if (type == Output.class) return FileOutputStream.class;
+        if (type == Input.class) return FileInputStream.class;
+        if (type == TextOutput.class) return FileWriter.class;
+        if (type == TextInput.class) return FileReader.class;
+        if (type == ChannelOutput.class) return ChannelClasses.OUTPUT;
+        if (type == ChannelInput.class) return ChannelClasses.INPUT;
+        return type;
+    }
+
+    /** {@code sun.nio.ch}'s stream classes, loaded once, without initializing them. */
+    private static final class ChannelClasses {
+        static final Class<?> OUTPUT = load("sun.nio.ch.ChannelOutputStream");
+        static final Class<?> INPUT = load("sun.nio.ch.ChannelInputStream");
+
+        private static Class<?> load(String name) {
+            try {
+                return Class.forName(name, false, null);
+            } catch (ClassNotFoundException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+
     /** Construct the interpreter's object for {@code stream}; its marker. */
     private static String open(Object stream, String owner, String desc, Object... args) {
         Object marker = Boundary.io(CONSTRUCTOR, owner, "<init>", desc, null, operands(args), collected());
@@ -355,15 +386,24 @@ public final class FileStreams {
             marker = open(this, OWNER, desc, args);
         }
 
+        /** Set by {@link #close}: the bulk read below checks it first, as the JDK's does. */
+        private boolean closed;
+
         @Override public int read() { return intCall(marker, OWNER, "read", "()I"); }
         /**
          * The interpreter's reader model answers {@code read()} one character at a time and has
          * no bulk read. A reader's bulk read is defined as the characters {@code read()} would
          * return, so this fills {@code cbuf} from it: what a JDK {@code BufferedReader}, Gson or
-         * {@code readLine} reads through this reader is the interpreter's text.
+         * {@code readLine} reads through this reader is the interpreter's text. The checks come
+         * first and in JDK 25 {@code StreamDecoder.read(char[], int, int)}'s order: closed
+         * ("Stream closed", even for a zero length), then the range (no message), then a zero
+         * length answers 0.
          */
-        @Override public int read(char[] cbuf, int off, int len) {
-            Objects.checkFromIndexSize(off, len, cbuf.length);
+        @Override public int read(char[] cbuf, int off, int len) throws IOException {
+            if (closed) throw new IOException("Stream closed");
+            if (off < 0 || off > cbuf.length || len < 0 || off + len > cbuf.length || off + len < 0) {
+                throw new IndexOutOfBoundsException();
+            }
             if (len == 0) return 0;
             int n = 0;
             while (n < len) {
@@ -373,9 +413,9 @@ public final class FileStreams {
             }
             return n == 0 ? -1 : n;
         }
-        @Override public int read(char[] cbuf) { return read(cbuf, 0, cbuf.length); }
+        @Override public int read(char[] cbuf) throws IOException { return read(cbuf, 0, cbuf.length); }
         /** {@code Reader.read(CharBuffer)}: a bulk read into the buffer's remaining space. */
-        @Override public int read(CharBuffer target) {
+        @Override public int read(CharBuffer target) throws IOException {
             char[] cbuf = new char[target.remaining()];
             int n = read(cbuf, 0, cbuf.length);
             if (n > 0) target.put(cbuf, 0, n);
@@ -383,7 +423,10 @@ public final class FileStreams {
         }
         @Override public boolean ready() { return booleanCall(marker, OWNER, "ready", "()Z"); }
         @Override public long skip(long n) { return longCall(marker, OWNER, "skip", "(J)J", n); }
-        @Override public void close() { call(marker, OWNER, "close", "()V"); }
+        @Override public void close() {
+            closed = true;
+            call(marker, OWNER, "close", "()V");
+        }
         @Override public boolean markSupported() { return booleanCall(marker, OWNER, "markSupported", "()Z"); }
         @Override public void mark(int limit) { call(marker, OWNER, "mark", "(I)V", limit); }
         @Override public void reset() { call(marker, OWNER, "reset", "()V"); }
@@ -428,7 +471,14 @@ public final class FileStreams {
         }
         /** {@code OutputStream.write(b)} is {@code write(b, 0, b.length)}. */
         @Override public void write(byte[] b) { write(b, 0, b.length); }
+        /**
+         * JDK 25 {@code ChannelOutputStream.write}: the range first (with
+         * {@code checkFromIndexSize}'s text), then a zero length returns before the channel is
+         * looked at, even after {@code close}.
+         */
         @Override public void write(byte[] b, int off, int len) {
+            Objects.checkFromIndexSize(off, len, b.length);
+            if (len == 0) return;
             if (closed) {
                 Boundary.counted(OWNER, "write", "([BII)V", void.class);
                 return;

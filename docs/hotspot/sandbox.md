@@ -177,11 +177,40 @@ answers, the exceptions and the counted calls are the interpreter's by construct
   - Reflection on these members goes through the reflection guard and counts.
 - **Composed members.** The interpreter has no `FileReader.read(char[], int, int)`. The stand-in
   composes it from `read()`, which the interpreter answers, so `BufferedReader` over a
-  `FileReader` reads lines exactly. `FileWriter.append` is composed from `write`. The interpreter's
-  `FileReader` ignores its charset argument and does not close; HotSpot follows the interpreter.
-- **Differences left.** `getClass()` on the stream is the stand-in class, not the JDK class. A
-  constructor reference to a modelled class is HotSpot-better: the interpreter's method-handle
-  path never reaches its stream model and counts the stream's calls; HotSpot answers them.
+  `FileReader` reads lines exactly. The stand-in runs the JDK's own checks first: a closed reader
+  throws `IOException("Stream closed")`, then a bad range throws `IndexOutOfBoundsException`
+  with no message, then a zero length answers 0. `FileWriter.append` is composed from `write`.
+- **Exact or counted (review round).** Every answer is the JDK's or the call is counted:
+  - A writer's text and charset belong to the open stream: closing the last stream on a file
+    drops them, so a later writer starts from the file, and a new `FileWriter` encodes UTF-8
+    whatever the last one used. An appending `FileWriter` starts from the file's bytes; if they
+    are not UTF-8, the append's charset is not UTF-8, or the file's contents are unknown, the
+    open is counted.
+  - A counted write (a lone surrogate from `write(int)` or `write(char[])`, an unmodelled open
+    option, a counted append, copy or move) marks its file unknown (`Runtime::io_mark_file_unknown`,
+    an `io_paths` row that persists with the files). Every later call that observes that file
+    counts, until a truncating open, a whole-file write or a delete replaces it.
+  - Opening a missing file, a directory, or a file under a missing parent is counted: the JDK's
+    `FileNotFoundException` message (`"(No such file or directory)"`, `"(Is a directory)"`) comes
+    from the OS. So is an unseeded path outside the modelled directories.
+  - A `FileReader` with a charset other than UTF-8 is counted. After `close`, `read`, `ready`
+    and `skip` throw `IOException("Stream closed")`.
+  - `FileWriter` checks in the JDK's order: a negative length, then a null string (the JDK's
+    helpful NPE text), then the range (`StringIndexOutOfBoundsException("Range [1, 11) out of
+    bounds for length 3")`), then closed (`"Stream closed"`, lower case, unlike
+    `FileOutputStream`'s `"Stream Closed"`); `flush` after close throws too. `write(int)` keeps
+    the low 16 bits (`0x10041` writes `A`).
+  - A zero-length `write(b, 0, 0)` or `write(new byte[0])` after close succeeds, and a
+    zero-length read after close answers 0, as on the JDK. `FileInputStream.read`'s bad range
+    has no message; the channel streams' says `Range [0, 0 + 5) out of bounds for length 1`.
+  - `getClass()` on a stand-in is the JDK class (`java.io.FileOutputStream`,
+    `sun.nio.ch.ChannelOutputStream`): the rewrite follows every `getClass()` call with
+    `FileStreams.jdkClass`, which maps a stand-in class and passes any other.
+  - `raise` throws a null message as null, and a class with no `(String)` constructor
+    (`ClosedChannelException`) is built with its no-arg one.
+- **Differences left.** A constructor reference to a modelled class is HotSpot-better: the
+  interpreter's method-handle path never reaches its stream model and counts the stream's calls;
+  HotSpot answers them.
 
 The differential probe `fixtures/FileProbe.java` checks each modelled member against the
 interpreter, along with the cases above that stay counted or refused (see "Checks and
@@ -425,9 +454,19 @@ hosts seeded alike:
   FileInputStream's `available`/`read`/`read(byte[])`/`skip`/`readAllBytes`/EOF, an `OutputStreamWriter`
   and `BufferedReader` round trip, `FileWriter` with a charset and `write(String, int, int)`, `FileReader`,
   `Files.newOutputStream` under a `PrintWriter`, and `Files.newInputStream`.
-- **Same answer, same exception text:** a missing file (`FileNotFoundException: config/h6-fs-missing.bin`) and
-  a write after close (`IOException: Stream Closed`).
-- **Same counted call:** an appending `FileOutputStream` and `newOutputStream(…, APPEND)`.
+- **Same answer, nothing counted, JDK 25.0.5's text (review round):** an append after a
+  `FileOutputStream` and a charset reset (`appendAfterStream`), `FileWriter`'s range, null,
+  closed and `write(int)` checks (`writerChecks`), and zero-length and out-of-range calls after
+  close (`zeroAndBounds`).
+- **Same answer, same exception text:** a write after close (`IOException: Stream Closed`).
+- **Same counted call:** an appending `FileOutputStream` and `newOutputStream(…, APPEND)`; a
+  missing file, a directory and a missing parent (`inputMissing`, `openChecks`); a non-UTF-8
+  `FileReader` (`readerChecks`); and the reads of a file a lone surrogate made unknown
+  (`surrogate`). Each must count on both sides.
+- **HotSpot only, JDK's answer:** the stand-ins' classes (`standInClasses`), the composed bulk
+  read's checks (`bulkReadChecks`) and the channel stream's range message (`channelWrites`).
+- **Across ticks:** `tickWrite`, `tickReplace`, `tickAppend` with a collection point before each
+  give `Zb` on both sides.
 - **HotSpot-better:** a constructor reference (`methodRef`).
 - **Counted, then refused at return:** `getChannel`.
 - **Refused:** a mod subclass of `FileOutputStream`.

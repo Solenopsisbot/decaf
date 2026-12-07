@@ -593,6 +593,10 @@ impl Runtime<'_, StdHost> {
 
     /// Drop one object's rows: the ones keyed by its marker, and its in-memory sink.
     fn forget_stream_rows(&mut self, marker: &str) {
+        // A collected stream is closed for good (Java never flushed what it buffered): its
+        // file's sink rows go with the last open stream over that file, as at `close`.
+        self.io_closed.insert(marker.to_owned());
+        self.io_release_file_sink(marker);
         let sink = format!("mem:{marker}");
         self.string_readers.remove(marker);
         self.reader_positions_unknown.remove(marker);
