@@ -91,6 +91,12 @@ final class Configs {
     final Map<String, java.util.TreeSet<String>> keptBy = new LinkedHashMap<>();
     int woven;
     int excluded;
+    /**
+     * Why real Mixin must boot for this mod set, one entry per cause (empty: nothing it could
+     * do would change an answer, so {@link DeferredWeaver} may leave it unbooted). See
+     * {@link #deferrable}.
+     */
+    final List<String> blockers = new ArrayList<>();
     /** Every selected config's {@code package} (without trailing dot), for O(depth) lookup. */
     final Set<String> packagePrefixes = new java.util.HashSet<>();
 
@@ -152,7 +158,7 @@ final class Configs {
 
     private static JsonObject read(URL url, String path) throws IOException {
         if (url == null) throw new IOException("Mixin config " + path + " not found");
-        try (InputStream in = Service.open(url)) {
+        try (InputStream in = Reads.open(url)) {
             return JsonParser.parseReader(new InputStreamReader(in, StandardCharsets.UTF_8)).getAsJsonObject();
         }
     }
@@ -195,8 +201,65 @@ final class Configs {
         }
         woven += keptHere;
         excluded += droppedHere;
+        // The host's own MixinExtras config names a plugin that only boots MixinExtras itself;
+        // a booted Mixin runs it, an unbooted one has nothing for it to serve.
+        if (!modId.equals(MIXINEXTRAS_ID)) blockers.addAll(blockedBy(path, config));
         byte[] document = GSON.toJson(config).getBytes(StandardCharsets.UTF_8);
         selected.add(new Selected(path, modId, Math.max(compat, 0), document, keptHere, droppedHere));
+    }
+
+    /** Keys Mixin acts on while it selects a config, even one that lists no mixin. */
+    private static final String[] SELECTION_KEYS = {"plugin", "parent", "requiredFeatures", "selector"};
+    /** The Mixin build on the parent class path ({@code MixinBootstrap.VERSION}, a constant). */
+    private static final String MIXIN_VERSION = "0.8.7";
+
+    /**
+     * What, in the config as {@link #add} filtered it, real Mixin would still do when it
+     * selects it. A config that lists no mixin Mixin applies and sets none of
+     * {@link #SELECTION_KEYS} leaves Mixin nothing to decide, except one thing it checks
+     * first: {@code minVersion} against its own version (a required config that needs a newer
+     * Mixin fails the launch). Those
+     * configs are the ones {@link #deferrable} lets {@link DeferredWeaver} skip.
+     */
+    private List<String> blockedBy(String path, JsonObject config) {
+        List<String> out = new ArrayList<>();
+        for (String key : SELECTION_KEYS) {
+            if (config.has(key)) out.add(path + " sets \"" + key + "\"");
+        }
+        // A level inside the service's JAVA_8..JAVA_25 range only ever logs; an unknown, older or
+        // newer one fails the config in Mixin ("not recognised", "too old", "prohibited").
+        JsonElement level = config.get("compatibilityLevel");
+        if (level != null && !(level.isJsonPrimitive()
+                && level.getAsString().matches("JAVA_(8|9|1[0-9]|2[0-5])"))) {
+            out.add(path + " sets a \"compatibilityLevel\" outside JAVA_8..JAVA_25");
+        }
+        JsonElement min = config.get("minVersion");
+        // A missing minVersion only logs a warning in Mixin. A present one must provably be met.
+        if (min != null && (!min.isJsonPrimitive() || !olderOrSame(min.getAsString(), MIXIN_VERSION))) {
+            out.add(path + " has a \"minVersion\" Mixin " + MIXIN_VERSION + " is not known to meet");
+        }
+        return out;
+    }
+
+    /** Dotted numbers only: {@code 0.8}, {@code 0.8.5}; anything else is not provably older. */
+    private static boolean olderOrSame(String version, String than) {
+        if (!version.matches("\\d{1,9}(\\.\\d{1,9})*")) return false;
+        String[] a = version.split("\\."), b = than.split("\\.");
+        for (int i = 0; i < Math.max(a.length, b.length); i++) {
+            long x = i < a.length ? Long.parseLong(a[i]) : 0, y = i < b.length ? Long.parseLong(b[i]) : 0;
+            if (x != y) return x < y;
+        }
+        return true;
+    }
+
+    /**
+     * Whether no config hands Mixin a mixin to apply and none makes it decide anything: nothing
+     * is woven ({@link #woven} is 0) and {@link #blockers} is empty. Every answer an unbooted
+     * Mixin gives then equals a booted one's, and {@link DeferredWeaver} boots it lazily the
+     * moment one could differ.
+     */
+    boolean deferrable() {
+        return woven == 0 && blockers.isEmpty();
     }
 
     /** Whether the mixin class {@code name} goes to Mixin (class docs). */
@@ -255,7 +318,7 @@ final class Configs {
         return targetCache.computeIfAbsent(mixin, name -> {
             byte[] bytes;
             try {
-                bytes = Service.classBytes(name);
+                bytes = Reads.classBytes(name);
             } catch (ClassNotFoundException | IOException e) {
                 return null;
             }

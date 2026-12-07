@@ -342,7 +342,14 @@ impl Vm {
             })
             .map_err(VmError::ShutdownWorker)?;
         match rx.recv_timeout(deadline) {
-            Ok(result) => result,
+            Ok(result) => {
+                // A launch that recorded a `selective` archive's class list dumps it now that
+                // its VM is gone (docs/hotspot/vm.md, "Selective archive").
+                if result.is_ok() {
+                    crate::archive::finish();
+                }
+                result
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(VmError::ShutdownTimeout),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err(VmError::ShutdownDisconnected)

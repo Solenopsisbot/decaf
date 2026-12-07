@@ -188,6 +188,8 @@ final class FabricClassLoader extends ModClassLoader {
     }
 
     private Class<?> lookUp(String name, boolean resolve) throws ClassNotFoundException {
+        // H7: a weaver that left Mixin unbooted boots it before a mod gets a Mixin class.
+        if (weaving != null) weaving.loading(name);
         Integer index = refused.get(name);
         // H7: with the real Mixin running, a mixin package is Mixin's to enforce, as on Knot.
         // H5a's model of it would refuse the plugin loads Mixin itself makes there.

@@ -117,7 +117,7 @@ callback stack. Native Rust workers use the stack set by their creator. `DECAF_J
 appends whitespace-separated options. Inherited tuning or properties in `JAVA_TOOL_OPTIONS` and `_JAVA_OPTIONS` disable application
 archiving. Archive controls and indirect flag files in those variables cause a configuration error.
 
-Set `DECAF_ARCHIVE_MODE` to `cds` or `aot` and `DECAF_ARCHIVE_DIR` to a host-owned directory.
+Set `DECAF_ARCHIVE_MODE` to `cds`, `aot` or `selective` and `DECAF_ARCHIVE_DIR` to a host-owned directory.
 The archive key binds the JDK release file, canonical JDK home, profile and effective flags,
 ordered classpath, canonical jar paths, timestamps and SHA-256 of every jar. On local Unix
 filesystems, digest records match device, inode, size, nanosecond mtime and nanosecond ctime.
@@ -149,6 +149,18 @@ export DECAF_JVM_PROFILE=lowmem DECAF_ARCHIVE_DIR="$PWD/scratch/cache" DECAF_ARC
 "$rt/archive.sh" cds lowmem "$cp" "$DECAF_ARCHIVE_DIR"
 crates/decaf-hotspot/target/release/decaf-hotspot bare --cp "$cp"
 ```
+
+### Selective mode (`hotspot-floor`)
+
+`selective` trains a static CDS archive of only the classes one launch actually loads, instead of the whole shim jar.
+The first launch with a new key runs without an archive and records its loaded classes (`-XX:DumpLoadedClassList`
+into a private staging directory). `archive::finish()` runs after a clean VM destroy, dumps
+(`-Xshare:dump -XX:SharedClassListFile`) and publishes under the same per-key lock and content digest as `cds`. The
+next launch maps it with `-Xshare:auto`. Key: mode, JDK release file, JDK home, class path, each jar's path, SHA-256
+and mtime, and the JVM flags. A stale key (any of those changed) rebuilds; a missing, damaged or unverifiable archive
+falls back to no archive; a mismatched archive is never mapped. Archives live under `DECAF_ARCHIVE_DIR`, 26–30 MiB
+each, and are never committed or shipped. Measured: 100–290 ms faster, RSS flat to +7 MiB, +2 s on first launch, so
+it is an option and not the default (`scale.md`, "Selective archive and the skipped Mixin bootstrap").
 
 ## Measurements
 

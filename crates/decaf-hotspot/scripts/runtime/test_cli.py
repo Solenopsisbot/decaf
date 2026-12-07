@@ -138,7 +138,9 @@ class CliTests(unittest.TestCase):
         self.assertIn("implicit JVM options present", result.stderr)
 
     def test_replaced_jar_and_mismatch(self):
-        for mode in ("cds", "aot"):
+        # `selective` trains at the first launch's exit, so its archive exists after that launch,
+        # as the others' do after theirs; a replaced jar is another key and trains another archive.
+        for mode in ("cds", "aot", "selective"):
             cache = self.work / mode
             env = dict(DECAF_ARCHIVE_MODE=mode, DECAF_ARCHIVE_DIR=str(cache), DECAF_JVM_PROFILE="lowmem")
             jar = self.shim(1)

@@ -360,7 +360,7 @@ def parity_env(runtime, work):
         env["DECAF_JVM_OPTS"] = f"{opts} -Duser.language=en -Duser.country=US -Duser.timezone=UTC".strip()
         # An application archive (docs/hotspot/scale.md, "Archives") must not change an answer: the
         # board can be run once per mode and compared with `hotspot_pack_bench.py parity-diff`.
-        for key in ("DECAF_ARCHIVE_MODE", "DECAF_ARCHIVE_DIR"):
+        for key in ("DECAF_ARCHIVE_MODE", "DECAF_ARCHIVE_DIR", "DECAF_MIXIN_BOOTSTRAP"):
             if key in os.environ:
                 env[key] = os.environ[key]
     return env
@@ -870,7 +870,7 @@ def main():
     mode.add_argument("--self-test", action="store_true")
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--id", default="decaf-hs-parity", help="with --agentbox: the sandbox id")
-    p.add_argument("--archive", choices=("none", "cds", "aot"), default="none",
+    p.add_argument("--archive", choices=("none", "cds", "aot", "selective"), default="none",
                    help="with --agentbox: run the HotSpot side with an application archive (parity-NN.json)")
     p.add_argument("--timeout", type=int, default=90, help="seconds per process")
     p.add_argument("--corpus", type=Path, default=Path("scratch/parity/corpus"))

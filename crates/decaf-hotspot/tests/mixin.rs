@@ -117,6 +117,9 @@ struct Runtime {
     facts: PathBuf,
     tmp: PathBuf,
     work: PathBuf,
+    /// Boot Mixin eagerly (`DECAF_MIXIN_BOOTSTRAP=eager`), as before the bootstrap could be
+    /// skipped. The skip tests compare a launch with this on and off.
+    eager: std::cell::Cell<bool>,
 }
 
 impl Runtime {
@@ -146,6 +149,7 @@ impl Runtime {
             facts,
             tmp,
             work: work.0.clone(),
+            eager: std::cell::Cell::new(false),
         })
     }
 
@@ -246,6 +250,10 @@ impl Runtime {
             .current_dir(cwd)
             .env("TMPDIR", &self.tmp)
             .env("DECAF_JVM_OPTS", opts)
+            .env(
+                "DECAF_MIXIN_BOOTSTRAP",
+                if self.eager.get() { "eager" } else { "lazy" },
+            )
             .args(["run", "--kind", stage, "--cp"])
             .arg(class_path(parent))
             .arg("--facts")
@@ -3930,4 +3938,250 @@ public class GameMixin {}"#
             "{other_state}: {report}"
         );
     }
+}
+
+// ---- Skipping the Mixin bootstrap (docs/hotspot/mixin.md, "Skipping the bootstrap") ----
+
+/// A mod with one mixin config whose only mixin targets the game (left to H5a, so Mixin is
+/// given nothing), and entrypoints that ask Mixin things.
+const SKIP_SOURCES: &[(&str, &str)] = &[
+    (
+        "skip/Plain.java",
+        "package skip; public class Plain { public static int v() { return 7; } }",
+    ),
+    (
+        "skip/Use.java",
+        "package skip; public class Use { public static int v() { return Plain.v(); } }",
+    ),
+    (
+        "skip/mixin/GameMixin.java",
+        r#"package skip.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+@Mixin(targets = "net.minecraft.server.MinecraftServer")
+public class GameMixin {}"#,
+    ),
+    (
+        "skip/mixin/LateMixin.java",
+        r#"package skip.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(skip.Plain.class)
+public class LateMixin {
+    @Inject(method = "v()I", at = @At("HEAD"), cancellable = true)
+    private static void v(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+    ),
+    (
+        "skip/Quiet.java",
+        r#"package skip; public class Quiet { public static void run() {
+    throw new AssertionError("OBSERVED v=" + Use.v());
+} }"#,
+    ),
+    // The Mixin API a mod can reach, none of it adding a config.
+    (
+        "skip/Api.java",
+        r#"package skip;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.Mixins;
+public class Api { public static void run() {
+    var env = MixinEnvironment.getCurrentEnvironment();
+    throw new AssertionError("OBSERVED phase=" + env.getPhase() + ",side=" + env.getSide()
+            + ",unvisited=" + Mixins.getUnvisitedCount() + ",configs=" + Mixins.getConfigs().size()
+            + ",v=" + Use.v());
+} }"#,
+    ),
+    // A late config: its mixin applies to a class that has not loaded yet.
+    (
+        "skip/Late.java",
+        r#"package skip;
+public class Late { public static void run() {
+    org.spongepowered.asm.mixin.Mixins.addConfiguration("skip.late.mixins.json");
+    throw new AssertionError("OBSERVED v=" + Use.v());
+} }"#,
+    ),
+    // A direct load of a class in a mixin package, which Mixin refuses.
+    (
+        "skip/Direct.java",
+        r#"package skip; public class Direct { public static void run() throws Exception {
+    throw new AssertionError("OBSERVED " + Class.forName("skip.mixin.GameMixin").getName());
+} }"#,
+    ),
+];
+
+fn skip_jar(
+    rt: &Runtime,
+    config: &str,
+    classes: &[&str],
+    extra: Vec<(&str, Vec<u8>)>,
+    stages: &[(&str, &str)],
+) -> PathBuf {
+    let mut files = vec![("skip.mixins.json", config.as_bytes().to_vec())];
+    files.extend(extra);
+    let mut all = vec![
+        "skip/Plain",
+        "skip/Use",
+        "skip/mixin/GameMixin",
+        "skip/mixin/LateMixin",
+        "skip/Quiet",
+        "skip/Api",
+        "skip/Late",
+        "skip/Direct",
+    ];
+    all.extend(classes);
+    let mut entrypoints = serde_json::Map::new();
+    for (stage, class) in [("quiet", "Quiet"), ("api", "Api"), ("late", "Late"), ("direct", "Direct")]
+        .iter()
+        .chain(stages)
+    {
+        entrypoints.insert(stage.to_string(), json!([format!("skip.{class}::run")]));
+    }
+    rt.jar(
+        "skip.jar",
+        json!({"id":"skip","version":"1","mixins":["skip.mixins.json"],"entrypoints":entrypoints}),
+        &all,
+        files,
+    )
+}
+
+const SKIP_CONFIG: &str = r#"{"required":true,"minVersion":"0.8","package":"skip.mixin","mixins":["GameMixin"]}"#;
+const SKIP_LATE: &[u8] = br#"{"required":true,"minVersion":"0.8","package":"skip.mixin","mixins":["LateMixin"]}"#;
+
+/// The Mixin and ASM classes a launch's `-Xlog:class+load` file names.
+fn mixin_classes_loaded(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(" org.spongepowered.asm.") || l.contains(" com.llamalad7.mixinextras."))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Everything a mod can see of a launch is equal: the verdict, what it observed, every counted
+/// call and every refusal. (The report's `mixin` object says which bootstrap ran.)
+fn assert_same_answers(lazy: &Value, eager: &Value) {
+    for key in ["verdict", "failed", "unknown_host_calls", "bridge_refusals", "refused_loads"] {
+        assert_eq!(lazy[key], eager[key], "{key}\nlazy: {lazy}\neager: {eager}");
+    }
+    assert_eq!(observed(lazy), observed(eager), "lazy: {lazy}\neager: {eager}");
+}
+
+/// A pack whose configs weave nothing and name no plugin never boots Mixin: no Mixin, ASM or
+/// MixinExtras class loads, the report says so, and every answer is the eager bootstrap's.
+#[test]
+fn a_pack_that_weaves_nothing_skips_the_bootstrap() {
+    let work = work("skip");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(SKIP_SOURCES);
+    let jar = skip_jar(&rt, SKIP_CONFIG, &[], vec![], &[]);
+    let log = work.0.join("lazy.log");
+    let lazy = rt.launch(
+        &[&jar],
+        "quiet",
+        true,
+        &format!("-Xlog:class+load:file={}", log.display()),
+    );
+    assert_eq!(observed(&lazy), "v=7", "{lazy}");
+    assert_eq!(lazy["mixin"]["bootstrap"], "skipped", "{lazy}");
+    assert_eq!(lazy["mixin"]["left_to_h5a"], 1, "{lazy}");
+    assert_eq!(lazy["mixin"]["woven_classes"], 0, "{lazy}");
+    assert_eq!(mixin_classes_loaded(&log), Vec::<String>::new(), "Mixin loaded: {lazy}");
+
+    rt.eager.set(true);
+    let log = work.0.join("eager.log");
+    let eager = rt.launch(
+        &[&jar],
+        "quiet",
+        true,
+        &format!("-Xlog:class+load:file={}", log.display()),
+    );
+    assert_eq!(eager["mixin"]["bootstrap"], "eager", "{eager}");
+    assert!(mixin_classes_loaded(&log).len() > 100, "{eager}");
+    assert_same_answers(&lazy, &eager);
+    for key in ["mixins", "left_to_h5a", "unwoven_targets", "unwoven_library_targets", "config_order"] {
+        assert_eq!(lazy["mixin"][key], eager["mixin"][key], "{key}");
+    }
+}
+
+/// A config that names a plugin keeps the bootstrap: the plugin's `onLoad` runs before the
+/// first mod class loads, as on Fabric, even though the config's mixin targets the game.
+#[test]
+fn a_pack_with_a_plugin_keeps_the_bootstrap() {
+    let work = work("skip-plugin");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let mut sources: Vec<(&str, String)> = SKIP_SOURCES.iter().map(|(p, t)| (*p, t.to_string())).collect();
+    sources.push((
+        "skip/Plug.java",
+        plugin(r#"Flag.seen = "onLoad " + mixinPackage;"#, "return true;")
+            .replace("package demo;", "package skip;"),
+    ));
+    sources.push((
+        "skip/Flag.java",
+        "package skip; public class Flag { public static String seen = \"never\"; }".into(),
+    ));
+    sources.push((
+        "skip/Seen.java",
+        r#"package skip; public class Seen { public static void run() {
+    throw new AssertionError("OBSERVED " + Flag.seen);
+} }"#
+            .into(),
+    ));
+    let refs: Vec<(&str, &str)> = sources.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    rt.compile(&refs);
+    let config = r#"{"required":true,"minVersion":"0.8","package":"skip.mixin","plugin":"skip.Plug","mixins":["GameMixin"]}"#;
+    let jar = skip_jar(&rt, config, &["skip/Plug", "skip/Flag", "skip/Seen"], vec![], &[("seen", "Seen")]);
+    let log = work.0.join("plugin.log");
+    let report = rt.launch(
+        &[&jar],
+        "seen",
+        true,
+        &format!("-Xlog:class+load:file={}", log.display()),
+    );
+    assert_eq!(report["mixin"]["bootstrap"], "eager", "{report}");
+    assert_eq!(observed(&report), "onLoad skip.mixin", "{report}");
+    assert!(mixin_classes_loaded(&log).len() > 100, "{report}");
+}
+
+/// A mod that calls the Mixin API after the bootstrap was skipped is answered exactly as after
+/// an eager bootstrap, because naming a Mixin class boots it first; the report says it booted
+/// late. A late `Mixins.addConfiguration` still weaves a class that loads afterwards, and a
+/// direct load of a class in a mixin package is refused as real Mixin refuses it.
+#[test]
+fn mixin_api_after_a_skipped_bootstrap_answers_as_eager() {
+    let work = work("skip-api");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(SKIP_SOURCES);
+    let jar = skip_jar(
+        &rt,
+        SKIP_CONFIG,
+        &[],
+        vec![("skip.late.mixins.json", SKIP_LATE.to_vec())],
+        &[],
+    );
+    for (stage, expect) in [("api", "v=7"), ("late", "v=42"), ("direct", "")] {
+        rt.eager.set(false);
+        let lazy = rt.launch(&[&jar], stage, true, "");
+        rt.eager.set(true);
+        let eager = rt.launch(&[&jar], stage, true, "");
+        assert_same_answers(&lazy, &eager);
+        assert_eq!(eager["mixin"]["bootstrap"], "eager", "{stage}: {eager}");
+        assert_eq!(lazy["mixin"]["bootstrap"], "lazy", "{stage}: {lazy}");
+        assert!(
+            observed(&lazy).ends_with(expect),
+            "{stage}: expected ...{expect}: {lazy}"
+        );
+        // The late boot counts nothing the eager one did not.
+        assert_eq!(lazy["mixin"]["woven_classes"], eager["mixin"]["woven_classes"], "{stage}");
+    }
+    // The direct load really was refused (not silently allowed): the same on both.
+    rt.eager.set(false);
+    let direct = rt.launch(&[&jar], "direct", true, "");
+    assert_eq!(observed(&direct), "", "{direct}");
+    assert_ne!(direct["failed"], json!([]), "{direct}");
 }

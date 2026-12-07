@@ -51,13 +51,10 @@ import org.spongepowered.asm.util.ReEntranceLock;
  * </ul>
  *
  * <p>Mixin instantiates this class reflectively ({@code mixin.service}); all state is static
- * and set by {@link MixinWeaver#open} before {@code MixinBootstrap.init()} runs.
+ * and set by {@link Opener#open} ({@link Reads}) before {@code MixinBootstrap.init()} runs.
  */
 public final class Service implements IMixinService, IClassProvider, IClassBytecodeProvider, IClassTracker,
         ITransformerProvider {
-    static volatile URLClassLoader loader;
-    static volatile Weaving.Owners owners;
-    static volatile String side;
     /** Filtered config documents by resource path. */
     static final Map<String, byte[]> configs = new ConcurrentHashMap<>();
     static volatile IMixinTransformer transformer;
@@ -69,7 +66,7 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
     // --- IMixinService ---
 
     @Override public String getName() { return "Decaf/HotSpot"; }
-    @Override public boolean isValid() { return loader != null; }
+    @Override public boolean isValid() { return Reads.loader != null; }
     @Override public void prepare() {}
     @Override public Phase getInitialPhase() { return Phase.PREINIT; }
 
@@ -114,13 +111,13 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
     @Override
     public InputStream getResourceAsStream(String name) {
         String path = name.startsWith("/") ? name.substring(1) : name;
-        refuseDecaf(path, "getResourceAsStream");
+        Reads.refuseDecaf(path, "getResourceAsStream");
         byte[] filtered = configs.get(path);
         if (filtered != null) return new ByteArrayInputStream(filtered);
         try {
-            if (path.endsWith(".class")) return new ByteArrayInputStream(classBytes(path.substring(0, path.length() - 6)));
-            URL url = loader.findResource(path);
-            if (url != null) return open(url);
+            if (path.endsWith(".class")) return new ByteArrayInputStream(Reads.classBytes(path.substring(0, path.length() - 6)));
+            URL url = Reads.loader.findResource(path);
+            if (url != null) return Reads.open(url);
         } catch (ClassNotFoundException | IOException e) {
             return null;
         }
@@ -128,35 +125,7 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
         return host == null ? null : new ByteArrayInputStream(host);
     }
 
-    /**
-     * H7 adversarial round: Decaf's runtime shares the parent class path with Mixin, but a mod
-     * reaching it through Mixin's service (a resource read, a class load) is refused, as H6
-     * refuses a mod's direct use of {@code decaf.rt}.
-     *
-     * <p>Round 2: the check reads the name the way a class path does, so
-     * {@code getClassNode("java/../decaf/rt/Bridge")}, {@code "./decaf/..."}, {@code "/decaf/..."}
-     * and backslashes no longer slip past it. A directory entry on the class path resolves
-     * {@code ..} through the file system.
-     */
-    static void refuseDecaf(String name, String what) {
-        String path = normalized(name).replace('.', '/');
-        if (path.equals("decaf") || path.startsWith("decaf/")) {
-            throw decaf.rt.Bridge.refuse("Mixin service " + what + " " + name);
-        }
-    }
-
-    /** {@code name} with backslashes as slashes and its empty, {@code .} and {@code ..} segments resolved. */
-    static String normalized(String name) {
-        java.util.ArrayDeque<String> segments = new java.util.ArrayDeque<>();
-        for (String segment : name.replace('\\', '/').split("/")) {
-            if (segment.isEmpty() || segment.equals(".")) continue;
-            if (segment.equals("..")) segments.pollLast();
-            else segments.addLast(segment);
-        }
-        return String.join("/", segments) + (name.endsWith("/") ? "/" : "");
-    }
-
-    @Override public String getSideName() { return side; }
+    @Override public String getSideName() { return Reads.side; }
     @Override public CompatibilityLevel getMinCompatibilityLevel() { return CompatibilityLevel.JAVA_8; }
     @Override public CompatibilityLevel getMaxCompatibilityLevel() { return CompatibilityLevel.JAVA_25; }
 
@@ -190,23 +159,23 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
      */
     @Override
     public Class<?> findClass(String name, boolean initialize) throws ClassNotFoundException {
-        refuseDecaf(name, "findClass");
+        Reads.refuseDecaf(name, "findClass");
         String binary = name.replace('/', '.');
         // The weaver's own classes are trusted to construct: Fabric's builtin MixinExtras config
         // names its plugin, com.llamalad7.mixinextras.platform.fabric.MixinExtrasConfigPlugin.
         boolean weaver = binary.startsWith("org.spongepowered.") || binary.startsWith("com.llamalad7.mixinextras.");
-        if (!weaver && owners.owner(binary) != Weaving.MOD) {
-            if (owners.owner(binary) == Weaving.ABSENT) throw new ClassNotFoundException(binary);
+        if (!weaver && Reads.owners.owner(binary) != Weaving.MOD) {
+            if (Reads.owners.owner(binary) == Weaving.ABSENT) throw new ClassNotFoundException(binary);
             throw decaf.rt.Bridge.refuse("Mixin service findClass " + binary
                     + ": a class outside the mods, which Mixin would construct as trusted code");
         }
-        return Class.forName(binary, initialize, loader);
+        return Class.forName(binary, initialize, Reads.loader);
     }
 
     /** Mixin's own platform agents and profiler; Decaf's classes are refused (H7 adversarial round). */
     @Override
     public Class<?> findAgentClass(String name, boolean initialize) throws ClassNotFoundException {
-        refuseDecaf(name, "findAgentClass");
+        Reads.refuseDecaf(name, "findAgentClass");
         return Class.forName(name, initialize, Service.class.getClassLoader());
     }
 
@@ -226,32 +195,14 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
     public ClassNode getClassNode(String name, boolean runTransformers, int readerFlags)
             throws ClassNotFoundException, IOException {
         var node = new ClassNode();
-        new ClassReader(classBytes(name)).accept(node, readerFlags);
+        new ClassReader(Reads.classBytes(name)).accept(node, readerFlags);
         return node;
-    }
-
-    /** The bytes the mod loader would define for {@code name} (dotted or internal), before weaving. */
-    static byte[] classBytes(String name) throws ClassNotFoundException, IOException {
-        // H7 adversarial round: Mixin never reads Decaf's runtime classes for a mod.
-        refuseDecaf(name, "class bytes");
-        URL url = loader.getResource(name.replace('.', '/') + ".class");
-        if (url == null) throw new ClassNotFoundException(name.replace('/', '.'));
-        try (InputStream in = open(url)) {
-            return in.readAllBytes();
-        }
-    }
-
-    static InputStream open(URL url) throws IOException {
-        if (loader instanceof decaf.rt.ModClassLoader mod) return mod.openResource(url);
-        var connection = url.openConnection();
-        connection.setUseCaches(false);
-        return connection.getInputStream();
     }
 
     // --- IClassTracker ---
 
     @Override public void registerInvalidClass(String name) {}
-    @Override public boolean isClassLoaded(String name) { return owners.isLoaded(name); }
+    @Override public boolean isClassLoaded(String name) { return Reads.owners.isLoaded(name); }
     @Override public String getClassRestrictions(String name) { return ""; }
 
     // --- ITransformerProvider ---

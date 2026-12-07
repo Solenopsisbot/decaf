@@ -722,6 +722,35 @@ No jar moved to HOTSPOT_BETTER. As the census predicts, the corpus's mod-class m
 for other reasons first: game-target counts, shim gaps and H2 refusals. The parity cells above stay pinned by
 `tests/mixin.rs` until those clear.
 
+## Skipping the bootstrap (`hotspot-floor`)
+
+Booting Mixin (`MixinBootstrap.init()`, the configs, the INIT/DEFAULT phases) costs about 120 ms and 3 MiB of metaspace
+at ten mods. Most packs weave nothing: their mixins target the game's classes, which are shims Decaf does not weave.
+`impl/Opener` parses every config first (`impl/Configs`); when that proves nothing can need Mixin it returns
+`impl/DeferredWeaver`, a `Weaving` that loads no Mixin type, instead of booting `impl/MixinWeaver`.
+
+**Skipped only when all of these hold**, decided after parsing every config:
+
+- no mixin in any config targets a class the mod loader defines (`woven == 0`);
+- no config (the host's own MixinExtras config excepted) declares `plugin`, `parent`, `requiredFeatures` or `selector`;
+- every `compatibilityLevel` is `JAVA_8`..`JAVA_25` and every `minVersion` is absent or not newer than 0.8.7, so
+  Mixin's own selection checks cannot refuse a config the skipped bootstrap would never have looked at.
+
+Anything else boots eagerly, as before. `DECAF_MIXIN_BOOTSTRAP=eager` forces that for a comparison.
+
+**Booting later.** `FabricClassLoader.lookUp` calls `Weaving.loading(name)` first. A load of any `org.spongepowered.` or
+`com.llamalad7.mixinextras.` class boots Mixin right then, so a mod that calls the Mixin API sees a booted Mixin, as on
+Fabric. So does the first class `weave` or `generate` is asked for in a mixin package or that a config names. The late
+boot seeds the real weaver with the counts the deferred one already made, and refuses (`Refused`, "Mixin: ...") if it
+cannot reproduce an eager boot. `transformedCount` only rises when a mixin is applied, so late selection is identical.
+
+**Honesty.** A deferred weaver answers only what an eager one would: it weaves nothing, `keptTargets` is empty,
+`pluginExact` is true (no plugin exists), and a class a left-out mixin targets is counted on load exactly as before.
+`tests/mixin.rs`: `a_pack_that_weaves_nothing_skips_the_bootstrap`, `a_pack_with_a_plugin_keeps_the_bootstrap`,
+`mixin_api_after_a_skipped_bootstrap_answers_as_eager` (the same fixtures run eager and deferred and the answers are
+compared), and the 49 older Mixin tests pass unchanged on the deferred path. Of the 23 corpus jars used for sizing,
+15 skip; 8 declare a plugin and one more has a woven mixin.
+
 ## NeoForge
 
 `loader/neoforge.rs` has no mixin handling yet. Its loads go through the same `ModClassLoader.findClass` hook.
