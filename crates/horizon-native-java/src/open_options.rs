@@ -279,6 +279,11 @@ fn option_name(marker: &str) -> Option<&'static str> {
         .find(|constant| *constant == name)
 }
 
+/// Whether `marker` is a stream `Files.newOutputStream` opened.
+pub(crate) fn is_nio_stream<H: Host>(rt: &Runtime<'_, H>, marker: &str) -> bool {
+    rt.fields.contains_key(&format!("{marker}|{NIO_STREAM}"))
+}
+
 fn invoke_stream<H: Host>(
     rt: &mut Runtime<'_, H>,
     r: &MethodRef,

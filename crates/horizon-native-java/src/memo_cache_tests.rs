@@ -316,6 +316,7 @@ fn with_test_runtime<R>(
         io_reader_errors: Default::default(),
         scanners: Default::default(),
         io_stream_paths: Default::default(),
+        io_counted_streams: Default::default(),
         io_channel_streams: Default::default(),
         io_writers: Default::default(),
         io_closed: Default::default(),

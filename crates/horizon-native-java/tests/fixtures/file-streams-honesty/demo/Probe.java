@@ -97,7 +97,10 @@ public class Probe {
       Path s=D.resolve("s.txt");
       try (var w=new FileWriter(s.toString())) { w.write(0xD800); }
       String afterSurrogate=quiet(()->Files.readString(s))+"|"+quiet(()->new File(s.toString()).length())
-        +"|"+quiet(()->Files.exists(s))+"|"+quiet(()->new FileReader(s.toString()));
+        +"|"+quiet(()->Files.exists(s))
+        // Review round 3: a counted reader may hold the file open, and a replacing write under
+        // an open stream is counted, so the reader is closed (its close counted) first.
+        +"|"+quiet(()->{try(var r=new FileReader(s.toString())){} return null;});
       // An append over bytes that are not UTF-8: counted, and the file is unknown.
       Path u=D.resolve("u.bin"); Files.write(u,new byte[]{(byte)0xff});
       String latinAppend=quiet(()->new FileWriter(u.toString(),true))+"|"+quiet(()->Files.readAllBytes(u));
