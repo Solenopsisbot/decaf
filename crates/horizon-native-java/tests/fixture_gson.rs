@@ -234,8 +234,8 @@ public final class Probe {
         return writer.toString();
     }
 
-    // A file the invocation never wrote raises the exception Java raises, and
-    // a Java catch block sees it as an `IOException`.
+    // A file the invocation never wrote: Java raises an OS-worded
+    // FileNotFoundException, so the interpreter counts the open.
     public static String missingFile() {
         try {
             FileReader reader = new FileReader(new File("absent.json"));
@@ -483,10 +483,27 @@ fn string_writer_is_an_appendable_gson_can_write_to() {
     assert_eq!(fixture.text("stringWriter"), "[1.0,2.0]");
 }
 
+/// Opening a file the invocation never wrote is counted, not answered: Java's
+/// `FileNotFoundException` message (`"absent.json (No such file or directory)"`)
+/// comes from the OS, so the model cannot give it exactly. The counted open
+/// answers a placeholder reader, which the probe closes and reports as read.
+/// (This test used to expect the model's own `FileNotFoundException`, caught
+/// as "caught"; the file-streams honesty round made the open counted.)
 #[test]
-fn a_missing_file_raises_an_ioexception_a_java_catch_sees() {
+fn a_missing_file_open_is_counted() {
     let fixture = Fixture::build("missing-file");
-    assert_eq!(fixture.text("missingFile"), "caught");
+    let mut host = StdHost::new();
+    let answer = fixture
+        .call_with_host("missingFile", "()Ljava/lang/String;", &[], &mut host)
+        .unwrap();
+    assert_eq!(answer, Value::Ref(Some("read".into())));
+    assert!(
+        host.unknown_host_calls()
+            .iter()
+            .any(|(call, _)| call == "java/io/FileReader#<init>(Ljava/io/File;)V"),
+        "{:?}",
+        host.unknown_host_calls()
+    );
 }
 
 #[test]
