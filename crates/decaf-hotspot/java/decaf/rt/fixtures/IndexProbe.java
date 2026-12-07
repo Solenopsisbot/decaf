@@ -70,6 +70,7 @@ public final class IndexProbe {
         for (List<Path> order : orders) compare(order);
         checkMultiReleaseOpen(mr);
         checkLruAndPostRelease(dir);
+        checkResourceStream(dir, a, b, c, d, mr, dirs);
         checkConcurrentReleaseRace(dir);
         // A directory on the class path is a FileLoader's: the index stays off.
         Files.createDirectories(dir.resolve("classes/a"));
@@ -285,6 +286,13 @@ public final class IndexProbe {
                     throw new AssertionError("resource stream failed after releaseStartupCaches");
                 }
             }
+            if (loader.openJarCount() == 0) {
+                throw new AssertionError("expected getResourceAsStream to open through JarIndex");
+            }
+            loader.releaseStartupCaches();
+            if (loader.openJarCount() != 0) {
+                throw new AssertionError("releaseStartupCaches left open jars: " + loader.openJarCount());
+            }
             List<String> foundResources = urlsToStrings(loader.findResources("common/shared.txt"));
             if (foundResources.size() != total) {
                 throw new AssertionError("ModClassLoader.findResources after release: " + foundResources.size());
@@ -292,6 +300,65 @@ public final class IndexProbe {
         } finally {
             if (oldCache == null) System.clearProperty("decaf.rewrite.cache");
             else System.setProperty("decaf.rewrite.cache", oldCache);
+        }
+    }
+
+    /**
+     * ModClassLoader.getResourceAsStream must match URLClassLoader semantics (normal entries,
+     * multi-release, space/unicode fallback, directory entries, parent resources, null NPE,
+     * missing -> null) while opening mod jars through JarIndex's bounded LRU (0 leaked handles
+     * after releaseStartupCaches()).
+     */
+    private static void checkResourceStream(
+            Path dir, Path a, Path b, Path c, Path d, Path mr, Path dirs) throws Exception {
+        Path parDir = Files.createDirectories(dir.resolve("stream"));
+        var pack = List.of(mr, dirs, a, b, c, d);
+        Path facts = Files.writeString(parDir.resolve("facts"), "");
+        String[] jarStrings = pack.stream().map(Path::toString).toArray(String[]::new);
+        String oldCache = System.setProperty("decaf.rewrite.cache", "off");
+        try (var loader = new ModClassLoader(jarStrings, facts.toString(), IndexProbe.class.getClassLoader())) {
+            boolean threwNpe = false;
+            try {
+                loader.getResourceAsStream(null);
+            } catch (NullPointerException expected) {
+                threwNpe = true;
+            }
+            if (!threwNpe) throw new AssertionError("getResourceAsStream(null) must throw NPE");
+            if (loader.getResourceAsStream("no/such/resource.txt") != null) {
+                throw new AssertionError("missing resource must return null");
+            }
+            // Normal mod entry, multi-release entry, space & unicode (%-encoded fallback), directory, parent.
+            assertStreamEquals(loader, "a/A.class", "a/A.class");
+            assertStreamEquals(loader, "mr/Both.class", "META-INF/versions/11/mr/Both.class");
+            assertStreamEquals(loader, "space name/x.txt", "space name/x.txt");
+            assertStreamEquals(loader, "unicode/café.txt", "unicode/café.txt");
+            assertStreamEquals(loader, "dir/", "");
+            try (InputStream parentIn = loader.getResourceAsStream("java/lang/Object.class")) {
+                if (parentIn == null || parentIn.readAllBytes().length == 0) {
+                    throw new AssertionError("parent resource stream failed");
+                }
+            }
+            if (loader.openJarCount() == 0 || loader.openJarCount() > 16) {
+                throw new AssertionError("unexpected openJarCount: " + loader.openJarCount());
+            }
+            loader.releaseStartupCaches();
+            if (loader.openJarCount() != 0) {
+                throw new AssertionError("openJarCount after release: " + loader.openJarCount());
+            }
+            assertStreamEquals(loader, "d/D.class", "d/D.class");
+        } finally {
+            if (oldCache == null) System.clearProperty("decaf.rewrite.cache");
+            else System.setProperty("decaf.rewrite.cache", oldCache);
+        }
+    }
+
+    private static void assertStreamEquals(ModClassLoader loader, String name, String expected) throws IOException {
+        try (InputStream in = loader.getResourceAsStream(name)) {
+            if (in == null) throw new AssertionError("null stream for " + name);
+            String actual = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            if (!actual.equals(expected)) {
+                throw new AssertionError("getResourceAsStream(" + name + "): got=" + actual + " want=" + expected);
+            }
         }
     }
 

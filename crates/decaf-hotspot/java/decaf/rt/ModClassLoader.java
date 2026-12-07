@@ -499,6 +499,29 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     /**
+     * Route {@code getResourceAsStream} through {@link #openResource} instead of
+     * {@code URLClassLoader}'s default {@code url.openConnection()} (which caches every opened
+     * {@code URLJarFile} permanently in HotSpot's process-global {@code JarFileFactory}).
+     */
+    @Override
+    public InputStream getResourceAsStream(String name) {
+        java.util.Objects.requireNonNull(name);
+        URL url = getResource(name);
+        if (url == null) return null;
+        try {
+            return openResource(url);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** Number of JarFile handles currently cached in {@link #index}'s LRU (0 when none/released). */
+    int openJarCount() {
+        JarIndex idx = this.index;
+        return idx == null ? 0 : idx.openJarCount();
+    }
+
+    /**
      * Scale-2: the index was built for the URLs the constructor was given. A URL added later
      * would change {@code URLClassPath}'s order, so the index steps aside for good. (Nothing
      * adds one today; this keeps the answer exact if something does.)
