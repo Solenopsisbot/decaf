@@ -277,12 +277,28 @@ class HotSpot:
         self.out = out
         self.rewrite = out / "rewrite-cache"
         self.archives = {mode: out / f"archive-{mode}" for mode in ARCHIVES}
+        for directory in self.archives.values():
+            # A sandbox keeps its workspace between runs: start with no archives, so the first launch
+            # of a mode trains (and is timed as such) and the archive's size on disk is its own.
+            shutil.rmtree(directory, ignore_errors=True)
+        # The rewrite cache's directory is the JDK-visible default, ~/.cache/decaf/hotspot/rewrites,
+        # pointed at the one fixed directory above by a symlink. `-Ddecaf.rewrite.cache=DIR` is a JVM
+        # option, and `archive::cacheable` refuses it: with it set every cds/aot launch silently ran
+        # without an archive (vm.md, "Archives were silently off"). The default path needs no option.
+        default = Path(os.path.expanduser("~/.cache/decaf/hotspot/rewrites"))
+        default.parent.mkdir(parents=True, exist_ok=True)
+        if default.is_symlink() or default.is_file():
+            default.unlink()
+        elif default.exists():
+            shutil.rmtree(default)
+        self.rewrite.mkdir(parents=True, exist_ok=True)
+        default.symlink_to(self.rewrite)
 
     def env(self, archive: str, extra="", variant=""):
         env = dict(os.environ)
         env["DECAF_JVM_PROFILE"] = "lowmem"
         env["DECAF_SCALE_GC"] = "1"
-        env["DECAF_JVM_OPTS"] = f"-Ddecaf.rewrite.cache={self.rewrite} {variant} {extra}".strip()
+        env["DECAF_JVM_OPTS"] = f"{variant} {extra}".strip()
         env.pop("DECAF_ARCHIVE_MODE", None)
         if archive != "none":
             env["DECAF_ARCHIVE_MODE"] = archive
@@ -299,21 +315,54 @@ class HotSpot:
     def launch(self, jars, archive="none", label="", extra="", wrap=(), variant="", gc_log=None, args=()):
         report = self.out / "report.json"
         report.unlink(missing_ok=True)
-        if gc_log is not None:
-            gc_log.parent.mkdir(parents=True, exist_ok=True)
-            gc_log.unlink(missing_ok=True)
-            extra = f"{extra} -Xlog:gc:file={gc_log}:timemillis,level,tags".strip()
+        # The GC log goes to one fixed path in every launch (the priming ones too) and is moved to
+        # its per-run name afterwards: the log path is a JVM option, so a different path per run
+        # would give every launch its own archive key and retrain it inside the timed run.
+        current = self.out / "gc-current.log"
+        current.unlink(missing_ok=True)
+        extra = f"{extra} -Xlog:gc:file={current}:timemillis,level,tags".strip()
         cmd = ["unshare", "-rn", "--", *wrap, self.args.bin, "run", "--kind", "fabric", "--facts", self.args.facts,
                "--cp", self.args.cp, "--report-file", report, *args, *jars]
         code, maxrss, wall, out, err = child(cmd, self.env(archive, extra, variant), self.args.timeout)
         self.last_stdout = out
+        if gc_log is not None:
+            gc_log.parent.mkdir(parents=True, exist_ok=True)
+            gc_log.unlink(missing_ok=True)
+            if current.exists():
+                shutil.move(current, gc_log)
         try:
             data = json.loads(report.read_text())
         except (OSError, ValueError) as e:
             data = {"status": "unparsable", "error": str(e)}
         data["_process"] = {"exit": code, "maxrss_kib": maxrss, "wall_s": wall, "stderr_tail": err[-2000:],
-                            "label": label}
+                            "label": label, "archive": archive_evidence(archive, err)}
         return data
+
+
+def archive_evidence(mode: str, stderr: str) -> dict:
+    """What this launch's own stderr says about its application archive: Decaf's "requesting"
+    line (the archive was selected and handed to HotSpot), any "proceeding without" line (it
+    was not), and every line HotSpot itself logged about the archive (`-Xlog:...aot=info` on
+    stderr, plus warnings: a rejected or mismatched archive says so there)."""
+    lines = stderr.splitlines()
+    hotspot = [l for l in lines if not l.startswith("Decaf:") and re.search(r"(?i)\b(aot|cds|archive|shared)", l)]
+    return {"mode": mode,
+            "requested": sum(1 for l in lines if l.startswith("Decaf: requesting")),
+            "without": [l for l in lines if "without application archive" in l],
+            "hotspot": hotspot[:12]}
+
+
+def archive_ok(mode: str, ev: dict) -> bool:
+    """A cds/aot launch used its archive: Decaf asked for it once, never gave up on it, and
+    HotSpot logged no warning about it (HotSpot's own `[warning]` lines name a rejection)."""
+    if mode == "none":
+        return not ev["requested"] and not ev["without"]
+    return ev["requested"] == 1 and not ev["without"] and not any("warning" in l.lower() for l in ev["hotspot"])
+
+
+def archive_bytes(root: Path) -> int:
+    """Bytes of the trained archives under one archive directory (not the shared file digests)."""
+    return sum(f.stat().st_size for f in root.rglob("cache") if f.is_file())
 
 
 def booted(report) -> bool:
@@ -391,6 +440,8 @@ def hotspot_row(r):
         "class_space_mib": sc.get("class_space_used_bytes", 0) / 2**20,
         "code_cache_mib": sc.get("code_cache_used_bytes", 0) / 2**20,
         "wall_s": r.get("_process", {}).get("wall_s"),
+        "archive_ok": archive_ok(r.get("_process", {}).get("archive", {}).get("mode", "none"),
+                                 r.get("_process", {}).get("archive", {"requested": 0, "without": [], "hotspot": []})),
     }
 
 
@@ -539,6 +590,12 @@ def measure(args):
                 r = hs.launch(jars, a, label=f"prime {n} {v} {a}", variant=flags)
                 log(f"prime n={n} {v} {a}: {r.get('status')} {r.get('verdict')} {r['_process']['exit']} "
                     f"{r['_process']['stderr_tail'][-300:] if r['_process']['exit'] else ''}")
+                # First-launch cost: the wall time of a launch that trains (the first prime of a mode)
+                # against one that does not, and what the archive occupies on disk afterwards.
+                result.setdefault("prime", {})[f"{n}/{v}/{a}"] = {
+                    "wall_s": r["_process"]["wall_s"], "total_ms": (r.get("timing") or {}).get("total_ms"),
+                    "jvm_create_ms": (r.get("timing") or {}).get("jvm_create_ms"),
+                    "archive": r["_process"]["archive"], "archive_bytes": archive_bytes(hs.archives[a]) if a != "none" else 0}
         for rep in range(args.reps):
             for (v, flags), a in ((vf, a) for vf in variants.items() for a in modes):
                 hs.clear_cache()
@@ -549,6 +606,8 @@ def measure(args):
                     row.update(gc_row(gc_log))
                     runs[(v, a, c)].append(row)
                     cached = sum(1 for _ in hs.rewrite.iterdir()) if hs.rewrite.exists() else 0
+                    if not row["archive_ok"]:
+                        log(f"ARCHIVE NOT USED n={n} {v} {a} {c} rep{rep}: {r['_process']['archive']}")
                     log(f"n={n} {v} {a} {c} rep{rep}: cache files {cached}, hits {row['cache_hits']}, "
                         f"malloc {row['malloc_mib']:.1f} MiB, heap committed {row['heap_committed_mib']:.1f}, "
                         f"after GC {row['heap_after_gc_mib']:.1f}, gcs {row['gc_count']} ({row['gc_total_ms']:.0f} ms), "
@@ -584,6 +643,25 @@ def measure(args):
             result["interpreter"][str(n)] = {"median": median_row(
                 [{k: v for k, v in r.items() if k not in ("counts", "stderr_tail")} for r in rows]),
                 "counts": [r["counts"] for r in rows], "runs": rows}
+    # Verification launches (unmeasured): the smallest pack once per archive mode with HotSpot's
+    # class-load log, counting the classes read from the archive. `-Xlog:` is cacheable but part
+    # of the archive key, so this retrains once per mode.
+    result["shared_loads"] = {}
+    for a in modes:
+        if a == "none":
+            continue
+        log_file2 = out / f"classload-{a}.log"
+        hs.clear_cache()
+        r = hs.launch(slots[:sizes[0]], a, label=f"verify {a}", variant=next(iter(variants.values())),
+                      extra=f"-Xlog:class+load=info:file={log_file2}")
+        r = hs.launch(slots[:sizes[0]], a, label=f"verify {a}", variant=next(iter(variants.values())),
+                      extra=f"-Xlog:class+load=info:file={log_file2}")
+        text = log_file2.read_text(errors="replace") if log_file2.exists() else ""
+        loads = [l for l in text.splitlines() if " source: " in l]
+        shared = sum(1 for l in loads if "shared objects file" in l)
+        result["shared_loads"][a] = {"loaded": len(loads), "shared": shared, "archive": r["_process"]["archive"],
+                                     "ok": archive_ok(a, r["_process"]["archive"])}
+        log(f"verify {a}: {shared} of {len(loads)} classes from the archive; {r['_process']['archive']}")
     Path(args.result).parent.mkdir(parents=True, exist_ok=True)
     Path(args.result).write_text(json.dumps(result, indent=1))
     print(tables(result))
@@ -818,7 +896,10 @@ mkdir -p $shims
 curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot-shims/70d9b323f/fabric.tgz" -o $shims/fabric.tgz
 echo "75bd864810f6c9b445185368ab89860cc04ed54cc5fd087025fd2171fcd7be1e  $shims/fabric.tgz" | sha256sum -c -
 tar xf $shims/fabric.tgz -C $shims
-CP_H3="$OUT/classes:$shims/shims.jar:$(ls scratch/libs/*.jar | tr '\n' ':')"
+# The archive selector needs jars on the class path (a classes directory makes every cds/aot launch
+# run without an archive): package rt.jar, with the archive trainer, as the launcher does.
+crates/decaf-hotspot/scripts/runtime/package-rt.sh "$OUT/classes" "$OUT/rt.jar"
+CP_H3="$OUT/rt.jar:$shims/shims.jar:$(ls scratch/libs/*.jar | tr '\n' ':')"
 asm=$(ls scratch/libs/asm-9*.jar scratch/libs/asm-commons-9*.jar | tr '\n' ':')
 python3 tools/hotspot_pack_bench.py run --bin "$BIN" --cp "${CP_H3%:}" --facts "$shims/facts.txt" \
   --corpus "$corpus" --asm "${asm%:}" --out scratch/scale-run \

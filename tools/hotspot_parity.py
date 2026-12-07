@@ -358,6 +358,11 @@ def parity_env(runtime, work):
         # HotSpot uses the last -D for a property. Keep tuning flags from the caller.
         opts = os.environ.get("DECAF_JVM_OPTS", "")
         env["DECAF_JVM_OPTS"] = f"{opts} -Duser.language=en -Duser.country=US -Duser.timezone=UTC".strip()
+        # An application archive (docs/hotspot/scale.md, "Archives") must not change an answer: the
+        # board can be run once per mode and compared with `hotspot_pack_bench.py parity-diff`.
+        for key in ("DECAF_ARCHIVE_MODE", "DECAF_ARCHIVE_DIR"):
+            if key in os.environ:
+                env[key] = os.environ[key]
     return env
 
 
@@ -577,7 +582,9 @@ def run(args):
         loader = {"fabric": "fabric", "neoforge": "neoforge", "oracle": "neoforge"}[rel.parts[0]]
         digest = hashlib.sha256(jar.read_bytes()).hexdigest()
         artifact = "servux" if loader == "fabric" and digest == SERVUX else loader
-        cp = os.pathsep.join(map(str, [build / "classes", SHIMS / artifact / "shims.jar", *libs]))
+        # The archive selector needs jars: with DECAF_ARCHIVE_MODE the runtime is `rt.jar`.
+        runtime = build / "rt.jar" if os.environ.get("DECAF_ARCHIVE_MODE") else build / "classes"
+        cp = os.pathsep.join(map(str, [runtime, SHIMS / artifact / "shims.jar", *libs]))
         for kind in stages(jar, loader):
             cmd = [ROOT / "target/fast/horizon-native-java", "--parity-facts"]
             if kind == "main-client":
@@ -614,6 +621,7 @@ def run(args):
 
 
 def agentbox(args):
+    suffix = f"-{args.archive}" if args.archive != "none" else ""
     # These keys are the existing read-only batch inputs. Only the result leaves the VM.
     payload = '''export PATH=/opt/jdk25/bin:/root/.cargo/bin:$PATH
 set -eo pipefail
@@ -637,18 +645,29 @@ tar xf "$archive" -C "scratch/parity-shims/{group}"
 done
 export DECAF_JVM_OPTS="-XX:+UseSerialGC -XX:+UseCompactObjectHeaders -Xmx640m"
 '''
+    if args.archive != "none":
+        # The same board with an application archive (trained on first use, one per shim jar).
+        payload += f'''crates/decaf-hotspot/scripts/runtime/package-rt.sh scratch/build/classes scratch/build/rt.jar
+export DECAF_ARCHIVE_MODE={args.archive} DECAF_ARCHIVE_DIR="$PWD/scratch/results/archive-{args.archive}"
+mkdir -p "$DECAF_ARCHIVE_DIR"
+'''
     for group, count in (("fabric", 40), ("neoforge", 20), ("oracle", 10)):
         payload += f'test "$(find "$corpus/{group}" -name \'*.jar\' | wc -l)" -eq {count}\n'
     payload += shlex.join(["python3", "tools/hotspot_parity.py", "--runs", str(args.runs),
                            "--timeout", str(args.timeout)]) + ' --corpus "$corpus"'
-    subprocess.run(["agentbox", "run", "--id", "decaf-hs-parity", "--snapshot", "decaf-dev",
+    if args.archive != "none":
+        payload += f'''
+cp scratch/results/parity.json scratch/results/parity{suffix}.json
+echo "archives: $(find "$DECAF_ARCHIVE_DIR" -name cache | wc -l) trained, $(du -sh "$DECAF_ARCHIVE_DIR" | cut -f1)"
+'''
+    subprocess.run(["agentbox", "run", "--id", args.id, "--snapshot", "decaf-dev",
                     "--timeout", "90m", "-e", "JAVA_HOME=/opt/jdk25", "-e",
                     "PATH=/opt/jdk25/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin",
                     "-e", "RUSTC_WRAPPER=sccache", "-e", "CARGO_INCREMENTAL=0",
                     "-e", "CARGO_BUILD_JOBS=4", "-e", "CARGO_PROFILE_DEV_DEBUG=0",
                     "-e", "CARGO_PROFILE_TEST_DEBUG=0",
                     "--cache", "cargo-reg-decaf-{{hash:Cargo.lock}}=/root/.cargo/registry,/root/.cargo/git",
-                    "--pull", str(DEFAULT_OUTPUT), "--", payload], cwd=ROOT, check=True)
+                    "--pull", f"scratch/results/parity{suffix}.json", "--", payload], cwd=ROOT, check=True)
 
 
 def self_test():
@@ -850,6 +869,9 @@ def main():
     mode.add_argument("--agentbox", action="store_true", help="build and run the 70 stored jars")
     mode.add_argument("--self-test", action="store_true")
     p.add_argument("--runs", type=int, default=3)
+    p.add_argument("--id", default="decaf-hs-parity", help="with --agentbox: the sandbox id")
+    p.add_argument("--archive", choices=("none", "cds", "aot"), default="none",
+                   help="with --agentbox: run the HotSpot side with an application archive (parity-NN.json)")
     p.add_argument("--timeout", type=int, default=90, help="seconds per process")
     p.add_argument("--corpus", type=Path, default=Path("scratch/parity/corpus"))
     p.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)

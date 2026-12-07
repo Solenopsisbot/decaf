@@ -125,7 +125,10 @@ fn manifest(id: &str, archive: &Path, digests: &Path) -> io::Result<Vec<u8>> {
 /// Arbitrary agents, boot/module paths, extra properties and indirect flag files can change the
 /// training inputs. Only the supported heap, JIT, GC and logging flags are cached, plus the one
 /// property `Vm::create` itself always sets (`-Djava.awt.headless=true`; a caller cannot set
-/// that property, `Vm::create` rejects it). Every option is also part of the archive key.
+/// that property, `Vm::create` rejects it) and the three locale and time-zone pins the parity
+/// board and a launcher use (`tools/hotspot_parity.py`): they change what mods compute, not
+/// which classes load or link, and each is exact, so no other value is cacheable. Every option
+/// is also part of the archive key.
 ///
 /// Every flag a profile (`scripts/runtime/*.opts`) uses must be on this list, or that profile
 /// silently runs without its archive; `profiles_are_cacheable` checks it.
@@ -145,7 +148,12 @@ fn cacheable(options: &[String]) -> io::Result<()> {
         "-XX:MaxHeapFreeRatio=",
         "-XX:-ShrinkHeapInSteps",
     ];
-    const EXACT: [&str; 1] = ["-Djava.awt.headless=true"];
+    const EXACT: [&str; 4] = [
+        "-Djava.awt.headless=true",
+        "-Duser.language=en",
+        "-Duser.country=US",
+        "-Duser.timezone=UTC",
+    ];
     for flag in options {
         if !EXACT.contains(&flag.as_str()) && !PREFIXES.iter().any(|p| flag.starts_with(p)) {
             return Err(io::Error::other(format!("uncacheable VM option {flag}")));
@@ -299,11 +307,22 @@ mod tests {
                 .unwrap()
                 .options;
             options.push("-Djava.awt.headless=true".into());
+            // The parity board's locale pins keep the archive too.
+            options.extend(
+                [
+                    "-Duser.language=en",
+                    "-Duser.country=US",
+                    "-Duser.timezone=UTC",
+                ]
+                .map(String::from),
+            );
             cacheable(&options).unwrap_or_else(|e| panic!("{profile}: {e}"));
         }
         for refused in [
             "-Dsome.property=1",
             "-Djava.awt.headless=false",
+            "-Duser.language=de",
+            "-Duser.timezone=Europe/Berlin",
             "-javaagent:x.jar",
             "-XX:Flags=x",
         ] {
