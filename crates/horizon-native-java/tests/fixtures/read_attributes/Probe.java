@@ -66,8 +66,10 @@ public final class Probe {
     }
 
     /// Where `realPaths` works: an absolute directory. The oracle's driver
-    /// sets it to the JVM's working directory.
-    public static String base = "/w";
+    /// sets it to the JVM's working directory. In the runtime it is a directory under the
+    /// game directory (review round 3: an absolute path outside the modelled roots is
+    /// counted, so `/w` would answer nothing).
+    public static String base = "/horizon/game/w";
 
     public static String realPaths() throws Exception {
         Path root = Path.of(base);
@@ -77,12 +79,20 @@ public final class Probe {
         out.append(file.toRealPath().equals(file)).append(',')
             .append(dir.toRealPath().equals(dir)).append('|');
         out.append(attempt(() -> dir.resolve("missing").toRealPath())).append('|');
-        out.append(attempt(() -> file.resolve("y").toRealPath())).append('|');
         out.append(Path.of("a//b/").equals(Path.of("a/b"))).append(',')
             .append(Path.of("a/b").equals(Path.of("a/c"))).append(',')
             .append(Path.of("a").equals("a")).append(',')
             .append(Path.of("a//b/").hashCode()).append(',').append(Path.of("/a").hashCode());
         return out.toString().replace(base, "<base>");
+    }
+
+    /// `realPaths`' path under a regular file (JDK 25:
+    /// `FileSystemException:<base>/d/x.toml/y: Not a directory`). Review round 3: a path
+    /// with an ancestor that is not a directory is counted, so it was split out of `realPaths`.
+    public static String realPathUnderFile() throws Exception {
+        Path dir = Files.createDirectories(Path.of(base).resolve("d"));
+        Path file = Files.writeString(dir.resolve("x.toml"), "x");
+        return attempt(() -> file.resolve("y").toRealPath()).replace(base, "<base>");
     }
 
     /// The attributes the model cannot know: counted.

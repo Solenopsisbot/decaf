@@ -5,3 +5,10 @@ Java 25 capture (`jdk-25.0.5+8`).
 ```sh
 J=~/ava/jdk/jdk-25.0.5+8/Contents/Home/bin; rm -rf /tmp/nuclass; mkdir /tmp/nuclass; $J/javac -d /tmp/nuclass demo/Probe.java; printf '%s\n' 'import demo.Probe; public class Run { public static void main(String[]x){System.out.print(Probe.rows());}}' >/tmp/Run.java; $J/javac -cp /tmp/nuclass -d /tmp/nuclass /tmp/Run.java; $J/java -cp /tmp/nuclass Run
 ```
+
+Review round 3 moved the probe's files from `/tmp/nu<case>` to `nu-<reader>-<case>` in the
+working directory, one file per reader kind (several kinds leave their reader open, and a
+whole-file write under an open reader is counted):
+the runtime counts a path outside its modelled roots (`/horizon/game`, `config`, `mods`,
+`defaultconfigs`), and every answer here is about decoding, not where the file is. The
+capture names no path, so it stands as it was.

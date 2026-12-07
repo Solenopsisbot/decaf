@@ -74,6 +74,9 @@ fn file_streams_answer_as_java25_or_count() {
                 ),
                 1
             ),
+            // Review round 3: the counted reader over `s.txt` is closed before the replacing
+            // write (a counted stream holds its file until it closes).
+            (calls("java/io/FileReader", "close()V"), 1),
             (
                 calls("java/io/FileWriter", "<init>(Ljava/lang/String;)V"),
                 2
@@ -204,6 +207,97 @@ fn round2_answers_as_java25_or_counts() {
             3,
         ),
         // #4: writeString under an open stream; #7: TRUNCATE_EXISTING over the unknown file.
+        (
+            "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+            2,
+        ),
+    ]
+    .into_iter()
+    .map(|(call, n)| (call.to_owned(), n))
+    .collect();
+    assert_eq!(host.unknown_host_calls(), expected);
+}
+
+const ROUND3: &str = include_str!("fixtures/file-streams-honesty/demo/Round3.java");
+const ROUND3_ORACLE: &str = include_str!("fixtures/file-streams-honesty/java25-round3.txt");
+
+/// Review round 3 (`Round3.java`): `exact()` is JDK 25's text; `counted()` lists the calls the
+/// model now counts rather than answers, with JDK 25's own answer for the two it answers (the
+/// `READ` option's `IllegalArgumentException`, and the file a truncating write made known).
+#[test]
+fn round3_answers_as_java25_or_counts() {
+    let f =
+        javac_fixture::Fixture::build("file-streams-honesty-3", &[("demo/Round3.java", ROUND3)]);
+    let mut host = f.jar.seed_host(StdHost::new());
+    let run = |name: &str, host: &mut StdHost| {
+        text(
+            f.jar
+                .invoke_method_with_args(
+                    "demo/Round3",
+                    name,
+                    "()Ljava/lang/String;",
+                    None,
+                    &[],
+                    host,
+                )
+                .unwrap(),
+        )
+    };
+    assert_eq!(run("exact", &mut host), ROUND3_ORACLE.trim_end());
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![],
+        "exact answers everything"
+    );
+
+    let counted = run("counted", &mut host);
+    assert_eq!(
+        counted,
+        "ok,ok,ok,ok|ok,ok,ok|ok,ok|ok,ok,ok,ok,ok,ok\
+         |java.lang.IllegalArgumentException:READ not allowed,ok,ok,known|ok,ok,ok,ok"
+    );
+    let expected: Vec<(String, usize)> = [
+        // H6: a stat under an open writer.
+        ("java/io/File#length()J", 1),
+        // H3: a NUL, and a path outside the modelled roots (`/etc`); H5: a truncating open
+        // of a path a counted move may have made a directory.
+        ("java/io/FileInputStream#<init>(Ljava/lang/String;)V", 1),
+        ("java/io/FileOutputStream#<init>(Ljava/io/File;)V", 1),
+        // H2: an appending FileOutputStream.
+        ("java/io/FileOutputStream#<init>(Ljava/io/File;Z)V", 1),
+        ("java/io/FileOutputStream#<init>(Ljava/lang/String;)V", 2),
+        // H6: the reader's read after a whole-file write under it.
+        ("java/io/FileReader#read()I", 1),
+        // H3: a regular file as a directory.
+        ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
+        // Two lone surrogates (the files of H5's two cases).
+        ("java/io/FileWriter#write(I)V", 2),
+        // H2: the counted stream's own write and close (the probe holds it as an
+        // `OutputStream`, so the calls name that class).
+        ("java/io/OutputStream#close()V", 1),
+        ("java/io/OutputStream#write(I)V", 1),
+        // H6 under the writer, H3 `/horizon/x.txt`, H5 the moved source.
+        (
+            "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+            3,
+        ),
+        // H5: the listing of a directory below which a path is unknown.
+        (
+            "java/nio/file/Files#list(Ljava/nio/file/Path;)Ljava/util/stream/Stream;",
+            1,
+        ),
+        // H5: a move from a file whose contents are unknown.
+        (
+            "java/nio/file/Files#move(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;",
+            1,
+        ),
+        // H2 after the counted stream, H6 under the writer, H3 the inner `.`, H5 after the
+        // throwing write.
+        (
+            "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+            4,
+        ),
+        // H2 under the counted stream, H6 under the reader.
         (
             "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
             2,

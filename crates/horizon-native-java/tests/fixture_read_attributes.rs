@@ -40,21 +40,59 @@ fn file_kinds_and_read_attributes_answer_like_jdk_25() {
 /// `Path.toRealPath()` of absolute paths, and `Path.equals`/`hashCode`:
 /// `realPaths` printed this on JDK 25
 /// with `base` set to the JVM's working directory. In the runtime `base` stays
-/// `/w`, an absolute directory the probe makes.
+/// `/horizon/game/w`, an absolute directory the probe makes inside the game directory
+/// (review round 3: it was `/w`, which the runtime now counts as outside its roots).
 #[test]
 fn real_paths_answer_like_jdk_25() {
     let fixture = Fixture::build("read-attributes-real", &[("demo/Probe.java", PROBE)]);
     let mut host = fixture.jar.seed_host(StdHost::new());
     assert_eq!(
         fixture.text_on(&mut host, "realPaths"),
-        "true,true|NoSuchFileException:<base>/d/missing|\
-         FileSystemException:<base>/d/x.toml/y: Not a directory|true,false,false,94772,1554"
+        "true,true|NoSuchFileException:<base>/d/missing|true,false,false,94772,1554"
     );
     assert_eq!(
         host.unknown_host_call_count(),
         0,
         "{:?}",
         host.unknown_host_calls()
+    );
+}
+
+/// Review round 3: a path below a regular file is counted (JDK 25 printed
+/// `FileSystemException:<base>/d/x.toml/y: Not a directory`), and the probe's use of the
+/// counted text is refused.
+#[test]
+fn real_path_under_a_file_is_counted() {
+    let fixture = Fixture::build("read-attributes-under-file", &[("demo/Probe.java", PROBE)]);
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let error = fixture
+        .jar
+        .invoke_method_with_args(
+            "demo/Probe",
+            "realPathUnderFile",
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "unknown value from counted host call java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String; was used"
+    );
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![
+            (
+                "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".to_owned(),
+                1
+            ),
+            (
+                "java/nio/file/Path#toRealPath([Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;"
+                    .to_owned(),
+                1
+            ),
+        ]
     );
 }
 
