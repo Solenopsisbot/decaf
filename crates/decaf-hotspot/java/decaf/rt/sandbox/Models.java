@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Translate the JDK carriers of model values. */
 final class Models {
-    private static final Class<?> DEFAULT_PATH = Path.of("").getClass();
+    static final Class<?> DEFAULT_PATH = Path.of("").getClass();
     private static final Map<ClassLoader, SystemValues> SYSTEM = new java.util.WeakHashMap<>();
     private static final java.lang.ref.ReferenceQueue<java.util.Random> DEAD_RANDOMS = new java.lang.ref.ReferenceQueue<>();
     private static final java.util.Set<RandomIdentity> UNSEEDED = new java.util.HashSet<>();
@@ -132,6 +132,12 @@ final class Models {
                 args[0] instanceof ClassLoader) return resource(name, args);
         if (args[0] instanceof File file) {
             String path = file.getPath();
+            // Review round 3: a NUL makes the JDK's `File` invalid (`exists` false, `length` 0,
+            // `mkdir` false, …), and `Path.of` would throw: counted.
+            if (path.indexOf('\0') >= 0) {
+                Class<?> result = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();
+                return Boundary.counted("java/io/File", name, desc, result);
+            }
             Path parsed = Path.of(path);
             return Boundary.model("java/io/File", name, desc, new String[] { parsed.toString() });
         }
@@ -171,16 +177,34 @@ final class Models {
                     Boundary.markFileUnknown(text);
                     return null;
                 }
-                writeText(text, "");
-                return new java.io.BufferedWriter(new java.io.StringWriter() {
-                    @Override public void flush() { writeText(text, toString()); }
-                    @Override public void close() { flush(); }
-                });
+                // Review round 3 (finding 6): the JDK's writer is an encoder over
+                // `newOutputStream(path)`. Here it is a `BufferedWriter` over the `FileWriter`
+                // stand-in for the same file (UTF-8, truncating), so the session holds it open:
+                // a second stream or a whole-file call on the file is counted until it closes,
+                // and the stand-in's own allow-list decides each write (a lone surrogate, which
+                // the JDK's encoder reports, is counted).
+                return new java.io.BufferedWriter(FileStreams.textOutput(new File(text)));
             }
             if (name.equals("newBufferedReader")) {
-                Object data = Boundary.model(owner, "readString", "(Ljava/nio/file/Path;)Ljava/lang/String;",
-                        new String[] {text, null, "0"});
-                return data == null ? null : new java.io.BufferedReader(new java.io.StringReader((String) data));
+                // Review round 3 (finding 6): a missing file answers the model's exact
+                // `NoSuchFileException` (config bootstraps catch it to write defaults); an
+                // existing one is read through the `FileReader` stand-in, which the session
+                // holds open, so a change to the file under it is counted, and which answers
+                // only a known file of valid UTF-8 (the JDK's decoder reports anything else).
+                // A counted check (the file unknown) answers the reader's placeholder.
+                Object exists = Boundary.model(owner, "exists",
+                        "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", new String[] {text, null, "0"});
+                if (exists == null) {
+                    return decaf.rt.Placeholders.forCall(java.io.BufferedReader.class, owner, name, desc);
+                }
+                if (!Boolean.TRUE.equals(exists)) {
+                    Object data = Boundary.model(owner, "readString", "(Ljava/nio/file/Path;)Ljava/lang/String;",
+                            new String[] {text, null, "0"});
+                    if (data == null) {
+                        return decaf.rt.Placeholders.forCall(java.io.BufferedReader.class, owner, name, desc);
+                    }
+                }
+                return new java.io.BufferedReader(FileStreams.textInput(new File(text)));
             }
             Object result = Boundary.model(owner, name, desc, new String[] { text, payload, Integer.toString(options) });
             if (name.equals("readAllLines")) return result == null ? null
@@ -278,12 +302,6 @@ final class Models {
         } catch (java.net.MalformedURLException e) {
             throw Bridge.refuse("cannot carry modeled URL " + marker);
         }
-    }
-
-    private static void writeText(String path, String text) {
-        Boundary.model("java/nio/file/Files", "writeString",
-                "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
-                new String[] {path, text, "0"});
     }
 
     private static Object random(String name, String desc, Object[] args) {
