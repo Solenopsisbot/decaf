@@ -1,0 +1,475 @@
+package decaf.rt.sandbox;
+
+import decaf.rt.Bridge;
+import decaf.rt.Placeholders;
+import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
+import java.io.FileReader;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.invoke.MethodType;
+import java.lang.ref.PhantomReference;
+import java.lang.ref.ReferenceQueue;
+import java.nio.CharBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.Charset;
+import java.nio.file.LinkOption;
+import java.nio.file.OpenOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * H6 (docs/hotspot/sandbox.md, "File streams"): JDK file streams for mod code, answered by the
+ * interpreter's own file model.
+ *
+ * <p>The interpreter answers {@code new FileOutputStream(file)}, {@code FileInputStream},
+ * {@code FileWriter}, {@code FileReader} and {@code Files.newOutputStream}/{@code newInputStream}
+ * from its virtual file system, keeping each stream's open file, position and closed flag in its
+ * runtime. On HotSpot, {@link Rewrite} turns a mod's {@code new FileOutputStream(...)} into
+ * {@code new FileStreams.Output(...)}, the same for the other three, and {@link Models} answers
+ * the two {@code Files} factories with {@link ChannelOutput} and {@link ChannelInput}. Each of
+ * these is a subclass of the JDK type that never opens a host file: its constructor hands the JDK
+ * superclass an invalid {@link FileDescriptor} (no system call), and it overrides every public,
+ * non-final method of the JDK class. Each override runs the same member, by the same owner, name
+ * and descriptor, through {@code Boundary.io} in the model session (H4's {@code HostSession}),
+ * where the interpreter's {@code invoke_io} answers it, counts it, or throws its exception. So a
+ * mod, and a real JDK wrapper around the stream ({@code OutputStreamWriter}, {@code
+ * BufferedReader}, Gson), get the interpreter's answer for every member they can reach.
+ *
+ * <p>The interpreter's stream object is named by its marker, which the Java object keeps. The
+ * session holds it until the Java object is collected: a {@link PhantomReference} queues the
+ * marker, and the next {@code Boundary.io} call tells the session to drop that stream's rows.
+ *
+ * <p>Where an override composes the interpreter's answers instead of passing the member through,
+ * the JDK defines the member that way and the interpreter has no model for it, so the
+ * composition is the JDK's own answer; each such method says so.
+ */
+public final class FileStreams {
+    private FileStreams() {}
+
+    /** {@code Boundary.io}'s answer for a counted call whose interpreter answer is a placeholder. */
+    static final Object COUNTED = new Object();
+
+    static final int VIRTUAL = 0;
+    static final int STATIC = 1;
+    static final int CONSTRUCTOR = 2;
+
+    private static final ReferenceQueue<Object> COLLECTED = new ReferenceQueue<>();
+    private static final Set<Tracked> LIVE = ConcurrentHashMap.newKeySet();
+
+    private static final class Tracked extends PhantomReference<Object> {
+        final String marker;
+
+        Tracked(Object stream, String marker) {
+            super(stream, COLLECTED);
+            this.marker = marker;
+        }
+    }
+
+    /** The JDK classes whose construction {@link Rewrite} turns into these, by internal name. */
+    static String modelledClass(String owner) {
+        return switch (owner) {
+            case "java/io/FileOutputStream" -> "decaf/rt/sandbox/FileStreams$Output";
+            case "java/io/FileInputStream" -> "decaf/rt/sandbox/FileStreams$Input";
+            case "java/io/FileWriter" -> "decaf/rt/sandbox/FileStreams$TextOutput";
+            case "java/io/FileReader" -> "decaf/rt/sandbox/FileStreams$TextInput";
+            default -> null;
+        };
+    }
+
+    /** Whether {@code receiver} is a modelled stream, whose methods answer from the model. */
+    static boolean modelled(Object receiver) {
+        return receiver instanceof Output || receiver instanceof Input || receiver instanceof TextOutput
+                || receiver instanceof TextInput;
+    }
+
+    private static String[] collected() {
+        List<String> out = null;
+        for (var ref = COLLECTED.poll(); ref != null; ref = COLLECTED.poll()) {
+            Tracked tracked = (Tracked) ref;
+            LIVE.remove(tracked);
+            if (out == null) out = new ArrayList<>();
+            out.add(tracked.marker);
+        }
+        return out == null ? null : out.toArray(new String[0]);
+    }
+
+    private static String track(Object stream, String marker) {
+        LIVE.add(new Tracked(stream, marker));
+        return marker;
+    }
+
+    /** Construct the interpreter's object for {@code stream}; its marker. */
+    private static String open(Object stream, String owner, String desc, Object... args) {
+        Object marker = Boundary.io(CONSTRUCTOR, owner, "<init>", desc, null, operands(args), collected());
+        return track(stream, (String) marker);
+    }
+
+    /** One member of the stream named {@code marker}, by the owner the interpreter answers it for. */
+    private static Object call(String marker, String owner, String name, String desc, Object... args) {
+        Object result = Boundary.io(VIRTUAL, owner, name, desc, marker, operands(args), collected());
+        if (result != COUNTED) return result;
+        Class<?> type = MethodType.fromMethodDescriptorString(desc, FileStreams.class.getClassLoader()).returnType();
+        return Placeholders.forCall(type, owner, name, desc);
+    }
+
+    private static int intCall(String marker, String owner, String name, String desc, Object... args) {
+        Object result = call(marker, owner, name, desc, args);
+        return result == null ? 0 : ((Number) result).intValue();
+    }
+
+    private static long longCall(String marker, String owner, String name, String desc, Object... args) {
+        Object result = call(marker, owner, name, desc, args);
+        return result == null ? 0 : ((Number) result).longValue();
+    }
+
+    private static boolean booleanCall(String marker, String owner, String name, String desc) {
+        return Boolean.TRUE.equals(call(marker, owner, name, desc));
+    }
+
+    /** A member whose operand cannot cross to the interpreter (a mod's stream or writer): counted, as the interpreter counts it. */
+    private static long countedLong(String owner, String name, String desc) {
+        return ((Number) Boundary.counted(owner, name, desc, long.class)).longValue();
+    }
+
+    /**
+     * {@code Files.newOutputStream(path, options)} and {@code Files.newInputStream(path, options)}
+     * ({@link Models}): the interpreter checks the options, opens the file or throws, and answers
+     * a stream object, or counts the call (an option set it does not model).
+     */
+    static Object openChannel(String name, String desc, Path path, OpenOption[] options) {
+        String owner = "java/nio/file/Files";
+        Object result = Boundary.io(STATIC, owner, name, desc, null, operands(new Object[] {path, options}),
+                collected());
+        if (result == COUNTED) {
+            Class<?> type = name.equals("newOutputStream") ? OutputStream.class : InputStream.class;
+            return Placeholders.forCall(type, owner, name, desc);
+        }
+        if (result == null) return null;
+        String marker = (String) result;
+        return name.equals("newOutputStream") ? new ChannelOutput(marker) : new ChannelInput(marker);
+    }
+
+    /**
+     * Java operands as {@code Boundary.io} reads them by the member's parameter types: a
+     * {@code File} as its path, a {@code Path} as its text (default file system only), a charset as
+     * the interpreter's {@code charset/<name>} marker, an option array as the options' markers,
+     * any other {@code CharSequence} as its text, and {@code boolean}/{@code char} as an
+     * {@code Integer}.
+     */
+    private static Object[] operands(Object[] args) {
+        Object[] out = new Object[args.length];
+        for (int i = 0; i < args.length; i++) {
+            Object arg = args[i];
+            out[i] = switch (arg) {
+                case null -> null;
+                case String text -> text;
+                case File file -> file.getPath();
+                case Path path -> Models.pathText(path);
+                case Charset charset -> "charset/" + charset.name();
+                case OpenOption[] options -> optionMarkers(options);
+                case Boolean flag -> flag ? 1 : 0;
+                case Character c -> (int) c;
+                case CharSequence text -> text.toString();
+                default -> arg;
+            };
+        }
+        return out;
+    }
+
+    private static String[] optionMarkers(OpenOption[] options) {
+        String[] markers = new String[options.length];
+        for (int i = 0; i < options.length; i++) {
+            markers[i] = switch (options[i]) {
+                case null -> null;
+                case StandardOpenOption option -> "enum/java/nio/file/StandardOpenOption/" + option.name();
+                case LinkOption option -> "enum/java/nio/file/LinkOption/" + option.name();
+                default -> throw Bridge.refuse("java/nio/file/Files (unsupported open option "
+                        + options[i].getClass().getName() + ")");
+            };
+        }
+        return markers;
+    }
+
+    private static String identity(String type, Object stream) {
+        // Object.toString as the JDK class prints it: these classes stand in for it.
+        return type + "@" + Integer.toHexString(stream.hashCode());
+    }
+
+    /** {@code new FileOutputStream(...)}. */
+    public static final class Output extends FileOutputStream {
+        private static final String OWNER = "java/io/FileOutputStream";
+        private final String marker;
+
+        public Output(String name) throws FileNotFoundException { this("(Ljava/lang/String;)V", name); }
+        public Output(String name, boolean append) throws FileNotFoundException {
+            this("(Ljava/lang/String;Z)V", name, append);
+        }
+        public Output(File file) throws FileNotFoundException { this("(Ljava/io/File;)V", file); }
+        public Output(File file, boolean append) throws FileNotFoundException {
+            this("(Ljava/io/File;Z)V", file, append);
+        }
+
+        private Output(String desc, Object... args) {
+            super(new FileDescriptor());
+            marker = open(this, OWNER, desc, args);
+        }
+
+        @Override public void write(int b) { call(marker, OWNER, "write", "(I)V", b); }
+        @Override public void write(byte[] b) { call(marker, OWNER, "write", "([B)V", (Object) b); }
+        @Override public void write(byte[] b, int off, int len) { call(marker, OWNER, "write", "([BII)V", b, off, len); }
+        @Override public void flush() { call(marker, OWNER, "flush", "()V"); }
+        @Override public void close() { call(marker, OWNER, "close", "()V"); }
+        @Override public FileChannel getChannel() {
+            return (FileChannel) call(marker, OWNER, "getChannel", "()Ljava/nio/channels/FileChannel;");
+        }
+        @Override public String toString() { return identity("java.io.FileOutputStream", this); }
+    }
+
+    /** {@code new FileInputStream(...)}. */
+    public static final class Input extends FileInputStream {
+        private static final String OWNER = "java/io/FileInputStream";
+        private final String marker;
+
+        public Input(String name) throws FileNotFoundException { this("(Ljava/lang/String;)V", name); }
+        public Input(File file) throws FileNotFoundException { this("(Ljava/io/File;)V", file); }
+
+        private Input(String desc, Object... args) {
+            super(new FileDescriptor());
+            marker = open(this, OWNER, desc, args);
+        }
+
+        @Override public int read() { return intCall(marker, OWNER, "read", "()I"); }
+        @Override public int read(byte[] b) { return intCall(marker, OWNER, "read", "([B)I", (Object) b); }
+        @Override public int read(byte[] b, int off, int len) {
+            return intCall(marker, OWNER, "read", "([BII)I", b, off, len);
+        }
+        @Override public byte[] readAllBytes() { return (byte[]) call(marker, OWNER, "readAllBytes", "()[B"); }
+        @Override public byte[] readNBytes(int len) { return (byte[]) call(marker, OWNER, "readNBytes", "(I)[B", len); }
+        @Override public int readNBytes(byte[] b, int off, int len) {
+            return intCall(marker, OWNER, "readNBytes", "([BII)I", b, off, len);
+        }
+        @Override public long skip(long n) { return longCall(marker, OWNER, "skip", "(J)J", n); }
+        @Override public void skipNBytes(long n) { call(marker, OWNER, "skipNBytes", "(J)V", n); }
+        @Override public int available() { return intCall(marker, OWNER, "available", "()I"); }
+        @Override public void close() { call(marker, OWNER, "close", "()V"); }
+        @Override public void mark(int limit) { call(marker, OWNER, "mark", "(I)V", limit); }
+        @Override public void reset() { call(marker, OWNER, "reset", "()V"); }
+        @Override public boolean markSupported() { return booleanCall(marker, OWNER, "markSupported", "()Z"); }
+        @Override public long transferTo(OutputStream out) {
+            return countedLong(OWNER, "transferTo", "(Ljava/io/OutputStream;)J");
+        }
+        @Override public FileChannel getChannel() {
+            return (FileChannel) call(marker, OWNER, "getChannel", "()Ljava/nio/channels/FileChannel;");
+        }
+        @Override public String toString() { return identity("java.io.FileInputStream", this); }
+    }
+
+    /** {@code new FileWriter(...)}. */
+    public static final class TextOutput extends FileWriter {
+        private static final String OWNER = "java/io/FileWriter";
+        private final String marker;
+
+        public TextOutput(String name) throws IOException { this("(Ljava/lang/String;)V", name); }
+        public TextOutput(String name, boolean append) throws IOException {
+            this("(Ljava/lang/String;Z)V", name, append);
+        }
+        public TextOutput(File file) throws IOException { this("(Ljava/io/File;)V", file); }
+        public TextOutput(File file, boolean append) throws IOException { this("(Ljava/io/File;Z)V", file, append); }
+        public TextOutput(String name, Charset charset) throws IOException {
+            this("(Ljava/lang/String;Ljava/nio/charset/Charset;)V", name, charset);
+        }
+        public TextOutput(String name, Charset charset, boolean append) throws IOException {
+            this("(Ljava/lang/String;Ljava/nio/charset/Charset;Z)V", name, charset, append);
+        }
+        public TextOutput(File file, Charset charset) throws IOException {
+            this("(Ljava/io/File;Ljava/nio/charset/Charset;)V", file, charset);
+        }
+        public TextOutput(File file, Charset charset, boolean append) throws IOException {
+            this("(Ljava/io/File;Ljava/nio/charset/Charset;Z)V", file, charset, append);
+        }
+
+        private TextOutput(String desc, Object... args) {
+            super(new FileDescriptor());
+            marker = open(this, OWNER, desc, args);
+        }
+
+        @Override public void write(int c) { call(marker, OWNER, "write", "(I)V", c); }
+        @Override public void write(char[] cbuf) { call(marker, OWNER, "write", "([C)V", (Object) cbuf); }
+        @Override public void write(char[] cbuf, int off, int len) {
+            call(marker, OWNER, "write", "([CII)V", cbuf, off, len);
+        }
+        @Override public void write(String str) { call(marker, OWNER, "write", "(Ljava/lang/String;)V", str); }
+        @Override public void write(String str, int off, int len) {
+            call(marker, OWNER, "write", "(Ljava/lang/String;II)V", str, off, len);
+        }
+        /** {@code Writer.append(csq)} is {@code write(String.valueOf(csq))}. */
+        @Override public java.io.Writer append(CharSequence csq) {
+            write(String.valueOf(csq));
+            return this;
+        }
+        /** {@code Writer.append(csq, start, end)}: the subsequence of {@code csq}, or of "null". */
+        @Override public java.io.Writer append(CharSequence csq, int start, int end) {
+            if (csq == null) csq = "null";
+            return append(csq.subSequence(start, end));
+        }
+        /** {@code Writer.append(c)} is {@code write(c)}. */
+        @Override public java.io.Writer append(char c) {
+            write(c);
+            return this;
+        }
+        @Override public void flush() { call(marker, OWNER, "flush", "()V"); }
+        @Override public void close() { call(marker, OWNER, "close", "()V"); }
+        @Override public String getEncoding() {
+            return (String) call(marker, OWNER, "getEncoding", "()Ljava/lang/String;");
+        }
+        @Override public String toString() { return identity("java.io.FileWriter", this); }
+    }
+
+    /** {@code new FileReader(...)}. */
+    public static final class TextInput extends FileReader {
+        private static final String OWNER = "java/io/FileReader";
+        private final String marker;
+
+        public TextInput(String name) throws FileNotFoundException { this("(Ljava/lang/String;)V", name); }
+        public TextInput(File file) throws FileNotFoundException { this("(Ljava/io/File;)V", file); }
+        public TextInput(String name, Charset charset) throws IOException {
+            this("(Ljava/lang/String;Ljava/nio/charset/Charset;)V", name, charset);
+        }
+        public TextInput(File file, Charset charset) throws IOException {
+            this("(Ljava/io/File;Ljava/nio/charset/Charset;)V", file, charset);
+        }
+
+        private TextInput(String desc, Object... args) {
+            super(new FileDescriptor());
+            marker = open(this, OWNER, desc, args);
+        }
+
+        @Override public int read() { return intCall(marker, OWNER, "read", "()I"); }
+        /**
+         * The interpreter's reader model answers {@code read()} one character at a time and has
+         * no bulk read. A reader's bulk read is defined as the characters {@code read()} would
+         * return, so this fills {@code cbuf} from it: what a JDK {@code BufferedReader}, Gson or
+         * {@code readLine} reads through this reader is the interpreter's text.
+         */
+        @Override public int read(char[] cbuf, int off, int len) {
+            Objects.checkFromIndexSize(off, len, cbuf.length);
+            if (len == 0) return 0;
+            int n = 0;
+            while (n < len) {
+                int c = read();
+                if (c < 0) break;
+                cbuf[off + n++] = (char) c;
+            }
+            return n == 0 ? -1 : n;
+        }
+        @Override public int read(char[] cbuf) { return read(cbuf, 0, cbuf.length); }
+        /** {@code Reader.read(CharBuffer)}: a bulk read into the buffer's remaining space. */
+        @Override public int read(CharBuffer target) {
+            char[] cbuf = new char[target.remaining()];
+            int n = read(cbuf, 0, cbuf.length);
+            if (n > 0) target.put(cbuf, 0, n);
+            return n;
+        }
+        @Override public boolean ready() { return booleanCall(marker, OWNER, "ready", "()Z"); }
+        @Override public long skip(long n) { return longCall(marker, OWNER, "skip", "(J)J", n); }
+        @Override public void close() { call(marker, OWNER, "close", "()V"); }
+        @Override public boolean markSupported() { return booleanCall(marker, OWNER, "markSupported", "()Z"); }
+        @Override public void mark(int limit) { call(marker, OWNER, "mark", "(I)V", limit); }
+        @Override public void reset() { call(marker, OWNER, "reset", "()V"); }
+        @Override public long transferTo(java.io.Writer out) {
+            return countedLong(OWNER, "transferTo", "(Ljava/io/Writer;)J");
+        }
+        @Override public String getEncoding() {
+            return (String) call(marker, OWNER, "getEncoding", "()Ljava/lang/String;");
+        }
+        @SuppressWarnings("unchecked")
+        public List<String> readAllLines() {
+            return (List<String>) call(marker, OWNER, "readAllLines", "()Ljava/util/List;");
+        }
+        public String readAllAsString() {
+            return (String) call(marker, OWNER, "readAllAsString", "()Ljava/lang/String;");
+        }
+        @Override public String toString() { return identity("java.io.FileReader", this); }
+    }
+
+    /**
+     * {@code Files.newOutputStream}'s stream. The JDK's is a {@code sun.nio.ch.ChannelOutputStream},
+     * not a {@code FileOutputStream}; the interpreter's object is its {@code FileOutputStream}.
+     * Byte writes go to the interpreter's {@code OutputStream} members, except {@code write(int)},
+     * which is its {@code FileOutputStream} byte write: its {@code OutputStream#write(I)V} writes
+     * a character into the text sink, which this stream never commits. A write after
+     * {@code close} is counted: the JDK throws {@code ClosedChannelException} and the
+     * interpreter an {@code IOException}.
+     */
+    static final class ChannelOutput extends OutputStream {
+        private static final String OWNER = "java/io/OutputStream";
+        private final String marker;
+        private boolean closed;
+
+        ChannelOutput(String marker) { this.marker = track(this, marker); }
+
+        @Override public void write(int b) {
+            if (closed) {
+                Boundary.counted(OWNER, "write", "(I)V", void.class);
+                return;
+            }
+            call(marker, "java/io/FileOutputStream", "write", "(I)V", b);
+        }
+        /** {@code OutputStream.write(b)} is {@code write(b, 0, b.length)}. */
+        @Override public void write(byte[] b) { write(b, 0, b.length); }
+        @Override public void write(byte[] b, int off, int len) {
+            if (closed) {
+                Boundary.counted(OWNER, "write", "([BII)V", void.class);
+                return;
+            }
+            call(marker, OWNER, "write", "([BII)V", b, off, len);
+        }
+        @Override public void flush() { call(marker, OWNER, "flush", "()V"); }
+        @Override public void close() {
+            closed = true;
+            call(marker, OWNER, "close", "()V");
+        }
+        @Override public String toString() { return identity("sun.nio.ch.ChannelOutputStream", this); }
+    }
+
+    /** {@code Files.newInputStream}'s stream: the JDK's is a {@code sun.nio.ch.ChannelInputStream}. */
+    static final class ChannelInput extends InputStream {
+        private static final String OWNER = "java/io/InputStream";
+        private final String marker;
+
+        ChannelInput(String marker) { this.marker = track(this, marker); }
+
+        @Override public int read() { return intCall(marker, OWNER, "read", "()I"); }
+        @Override public int read(byte[] b) { return intCall(marker, OWNER, "read", "([B)I", (Object) b); }
+        @Override public int read(byte[] b, int off, int len) {
+            return intCall(marker, OWNER, "read", "([BII)I", b, off, len);
+        }
+        @Override public byte[] readAllBytes() { return (byte[]) call(marker, OWNER, "readAllBytes", "()[B"); }
+        @Override public byte[] readNBytes(int len) { return (byte[]) call(marker, OWNER, "readNBytes", "(I)[B", len); }
+        @Override public int readNBytes(byte[] b, int off, int len) {
+            return intCall(marker, OWNER, "readNBytes", "([BII)I", b, off, len);
+        }
+        @Override public long skip(long n) { return longCall(marker, OWNER, "skip", "(J)J", n); }
+        @Override public void skipNBytes(long n) { call(marker, OWNER, "skipNBytes", "(J)V", n); }
+        @Override public int available() { return intCall(marker, OWNER, "available", "()I"); }
+        @Override public void close() { call(marker, OWNER, "close", "()V"); }
+        @Override public void mark(int limit) { call(marker, OWNER, "mark", "(I)V", limit); }
+        @Override public void reset() { call(marker, OWNER, "reset", "()V"); }
+        @Override public boolean markSupported() { return booleanCall(marker, OWNER, "markSupported", "()Z"); }
+        @Override public long transferTo(OutputStream out) {
+            return countedLong(OWNER, "transferTo", "(Ljava/io/OutputStream;)J");
+        }
+        @Override public String toString() { return identity("sun.nio.ch.ChannelInputStream", this); }
+    }
+}

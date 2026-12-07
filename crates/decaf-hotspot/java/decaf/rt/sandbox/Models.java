@@ -136,6 +136,11 @@ final class Models {
             return Boundary.model("java/io/File", name, desc, new String[] { parsed.toString() });
         }
         if (owner.equals("java/nio/file/Files")) {
+            // H6 ("File streams" in docs/hotspot/sandbox.md): the stream factories answer from
+            // the model session, where the interpreter keeps the stream's state.
+            if (name.equals("newOutputStream") || name.equals("newInputStream")) {
+                return FileStreams.openChannel(name, desc, (Path) args[0], (java.nio.file.OpenOption[]) args[1]);
+            }
             Path path = (Path) args[0];
             String text = pathText(path);
             String payload = null;
@@ -191,7 +196,7 @@ final class Models {
         throw Bridge.refuse(owner + "#" + name + desc);
     }
 
-    private static String pathText(Path path) {
+    static String pathText(Path path) {
         if (path == null) return null;
         if (path.getClass() != DEFAULT_PATH) throw Bridge.refuse("non-default filesystem Path");
         return path.toString();

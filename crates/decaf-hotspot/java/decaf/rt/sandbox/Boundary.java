@@ -175,6 +175,15 @@ public final class Boundary {
     static native Object model(String owner, String name, String desc, String[] args);
 
     /**
+     * H6 (docs/hotspot/sandbox.md, "File streams"): run one JDK file-stream member in the model
+     * session, as the interpreter runs it: {@link FileStreams}' {@code VIRTUAL} on the stream
+     * named by {@code receiver}, {@code STATIC}, or {@code CONSTRUCTOR}, which answers the new
+     * stream's marker. {@code forget} names streams Java collected since the last call.
+     */
+    static native Object io(int access, String owner, String name, String desc, String receiver,
+            Object[] args, String[] forget);
+
+    /**
      * H7 adversarial round (docs/hotspot/mixin.md): the resource Decaf's host answers for
      * {@code path}, as a mod's {@code ClassLoader.getResourceAsStream} gets it ({@link Models}),
      * for Mixin's service. Null when the host has none.
@@ -234,6 +243,10 @@ public final class Boundary {
         } catch (ReflectiveOperationException | IllegalArgumentException e) {
             return null;
         }
+    }
+
+    private static Object nullReceiver() {
+        throw new NullPointerException();
     }
 
     private static boolean sameReceiverClass(Class<?> expected, Object receiver) {
@@ -321,11 +334,41 @@ public final class Boundary {
         }
 
         private MethodHandle receiverTarget(Object receiver) {
+            if (receiver == null) return nullTarget();
             return targets.get(receiver.getClass());
         }
 
         private boolean runsDirect(Object receiver) {
-            return targets.get(receiver.getClass()) == selectDirect;
+            // A null receiver takes the call as written, so the JVM raises its own
+            // NullPointerException; it selects nothing first (H6, entityculling's TRansition).
+            return receiver == null || targets.get(receiver.getClass()) == selectDirect;
+        }
+
+        private volatile MethodHandle nullTarget;
+
+        /**
+         * The call as written, for a null receiver: the JVM throws its NullPointerException
+         * before it selects a method, so nothing gated runs. A rewritten mod site checks for null
+         * itself first ({@code Rewrite.nullGuard}), so this serves the other ways into a site
+         * (a method reference's forwarder). A member this lookup cannot reach virtually throws
+         * a plain NullPointerException instead, also before anything runs.
+         */
+        private MethodHandle nullTarget() {
+            MethodHandle target = nullTarget;
+            if (target != null) return target;
+            try {
+                target = lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity().asType(type);
+            } catch (ReflectiveOperationException | IllegalArgumentException e) {
+                try {
+                    MethodHandle thrower = MethodHandles.lookup().findStatic(Boundary.class, "nullReceiver",
+                            MethodType.methodType(Object.class));
+                    target = MethodHandles.dropArguments(thrower, 0, type.parameterList()).asType(type);
+                } catch (ReflectiveOperationException impossible) {
+                    throw new AssertionError(impossible);
+                }
+            }
+            nullTarget = target;
+            return target;
         }
 
         /**
@@ -377,7 +420,7 @@ public final class Boundary {
         }
 
         Object invoke(Object[] args) throws Throwable {
-            if (!isStatic) Objects.requireNonNull(args[0]);
+            if (!isStatic && args[0] == null) return nullTarget().invokeWithArguments(args);
             // H2: a counted call's placeholder as the receiver of a gated JDK member is a use,
             // refused as the interpreter refuses an unknown receiver, before any plan runs.
             if (!isStatic && decaf.rt.Placeholders.isPlaceholder(args[0])) {
@@ -436,6 +479,9 @@ public final class Boundary {
                 if (action(target, "<init>", "()V") != Action.PASS || shim(target)) {
                     throw Bridge.refuse(internal(target) + "#<init>()V");
                 }
+            } else if (FileStreams.modelledClass(owner) != null) {
+                // H6 ("File streams"): only a modelled stream answers, from its overrides.
+                if (!isStatic && !FileStreams.modelled(receiver)) return counted(owner, name, desc, result);
             } else if (receiver instanceof Executor || receiver instanceof ThreadFactory ||
                     receiver instanceof java.net.http.HttpClient || receiver instanceof java.net.http.HttpClient.Builder) {
                 if (receiver.getClass() == ThreadPoolExecutor.class) {
