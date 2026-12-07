@@ -214,9 +214,10 @@ impl<T> Locked<T> {
             let me = std::thread::current();
             self.waiters_list().push(me.clone());
             self.parked.fetch_add(1, Ordering::SeqCst);
-            // Registered first, then looked again: a release from here on sees
-            // `parked` and unparks this thread, and an unpark that comes before
-            // the park makes the park return at once.
+            // Registered first, then looked again. A release usually sees `parked` and
+            // unparks this thread, and an unpark that comes before the park makes the
+            // park return at once. The release's relaxed load can miss the count, so
+            // the park is bounded by `PARK_LIMIT`, which caps a missed wake.
             let taken = self.try_take();
             if !taken {
                 std::thread::park_timeout(PARK_LIMIT);

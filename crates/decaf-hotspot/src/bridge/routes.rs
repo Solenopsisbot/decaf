@@ -29,7 +29,7 @@ pub struct RouteSpec {
     pub member: MethodRef,
 }
 
-#[derive(Clone)]
+/// Not `Clone`: a copy would split its once-bound model routes. Share it as `Arc<Route>`.
 pub(super) struct Route {
     pub(super) kind: RouteKind,
     pub(super) member: MethodRef,
