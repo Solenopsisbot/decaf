@@ -443,6 +443,13 @@ impl RuntimeMixinIndex {
     pub(crate) fn linked_index_ptr(&self) -> usize {
         std::sync::Arc::as_ptr(&self.linked) as usize
     }
+
+    /// The shared pack-wide index itself. A test that holds it keeps the allocation alive, so a
+    /// rebuilt index can never reuse its address and pass an identity check by accident.
+    #[cfg(test)]
+    pub(crate) fn linked_index(&self) -> std::sync::Arc<LinkedMixinIndex> {
+        std::sync::Arc::clone(&self.linked)
+    }
 }
 
 /// The table [`RuntimeMixinIndex::meta`] values are interned through.

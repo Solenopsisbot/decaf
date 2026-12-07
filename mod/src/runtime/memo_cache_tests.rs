@@ -1191,14 +1191,21 @@ fn shared_linked_mixin_index_shares_across_primaries_and_overlays_exact_order() 
         );
     });
 
-    // 5. Mutating LinkedClassTable invalidates the cached LinkedMixinIndex.
-    host.link_jar("moda", &primary_a).unwrap();
-    let ptr_after_mutate = with_test_runtime(&primary_b, &mut host, false, |rt| {
-        assert!(rt.is_unloadable_by_name("moda/mixin/FirstOnTargetMixin"));
-        rt.runtime_mixin_index().linked_index_ptr()
+    // 5. Mutating LinkedClassTable invalidates the cached LinkedMixinIndex. The index from
+    //    before the mutation is held alive across it: comparing bare addresses could pass by
+    //    accident when the allocator hands the freed block to the rebuilt index.
+    let before = with_test_runtime(&primary_b, &mut host, false, |rt| {
+        let index = rt.runtime_mixin_index().linked_index();
+        assert_eq!(std::sync::Arc::as_ptr(&index) as usize, ptr_a);
+        index
     });
-    assert_ne!(
-        ptr_a, ptr_after_mutate,
+    host.link_jar("moda", &primary_a).unwrap();
+    let after = with_test_runtime(&primary_b, &mut host, false, |rt| {
+        assert!(rt.is_unloadable_by_name("moda/mixin/FirstOnTargetMixin"));
+        rt.runtime_mixin_index().linked_index()
+    });
+    assert!(
+        !std::sync::Arc::ptr_eq(&before, &after),
         "mutating LinkedClassTable must invalidate the cached LinkedMixinIndex"
     );
 }
