@@ -435,6 +435,19 @@ impl HostSession {
         }
     }
 
+    /// The session's route table, to read an index against it or to hand the
+    /// same table to the session that follows this one.
+    pub fn routes(&self) -> &Arc<Routes> {
+        &self.routes
+    }
+
+    /// The session's route table, to bind a member the first time an embedder
+    /// calls it (H2, `docs/hotspot/bridge.md`). `None` while any other owner
+    /// shares the table: a route bound then would be missing from its copy.
+    pub fn routes_mut(&mut self) -> Option<&mut Routes> {
+        Arc::get_mut(&mut self.routes)
+    }
+
     /// The host, mutably, for as long as the session is borrowed: for an
     /// embedder that makes host calls of its own between model calls, such as a
     /// native bridge's direct paths and its counting checks.

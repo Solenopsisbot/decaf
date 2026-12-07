@@ -128,10 +128,9 @@ pub struct Backend {
     /// H4's model session: the interpreter's heap, class state and clocks, kept
     /// across native calls. It owns the host.
     session: Option<HostSession>,
-    /// H4's table for the session, to turn a route's index into its `RouteId`.
-    model_routes: Arc<ModelRoutes>,
-    /// How many routes the session bound. One linked since then is bound at the
-    /// next model call.
+    /// How many routes the table held when the session opened. A route linked
+    /// since then closes and reopens the session at the next model call, as a
+    /// table that bound every route eagerly did (`State::ensure_models_bound`).
     bound: usize,
     pub neoforge_jar: Option<Arc<NativeJar>>,
     host_only: bool,
@@ -144,13 +143,33 @@ const JAVA_OBJECT_START: usize = (usize::MAX / 2) + 1;
 
 static STATE: Locked<State> = Locked::new(None);
 
-/// The session lock. A native holds it for a fraction of a microsecond and only the
-/// shutdown drain and the reaper ever wait on it, so waiting spins briefly and then
-/// yields instead of parking.
+/// The session lock.
+///
+/// The owner thread holds it for the whole of each native call, which can be a model call of
+/// many microseconds, while Java's handle reaper waits on it to release a handle. A waiter spins
+/// for about a microsecond, which catches the gap between two short calls of an owner calling in
+/// a loop, and then parks until the holder releases it (H9, docs/hotspot/scale.md item 9: the
+/// spin-then-yield wait this replaces burned up to a core for as long as a call ran).
+///
+/// The uncontended path is what it was: taking the lock is one atomic exchange and releasing it
+/// a plain store, plus one relaxed load to see whether anyone is parked (`bench::lock_ns`).
+/// Because that load is not ordered after the store, a release can miss a waiter that was
+/// parking at that instant; a parked waiter therefore also wakes after [`PARK_LIMIT`] and looks
+/// again, so a missed wakeup delays it by at most that, and never loses the lock.
 struct Locked<T> {
     held: AtomicBool,
+    /// Waiters that registered to park. Read on every release.
+    parked: AtomicUsize,
+    /// The parked waiters, for the release to wake. Taken only on the slow paths.
+    waiters: std::sync::Mutex<Vec<std::thread::Thread>>,
     value: std::cell::UnsafeCell<Option<T>>,
 }
+
+/// Spins before a waiter parks. A `spin_loop` hint is tens of cycles, so this is about a
+/// microsecond.
+const SPINS_BEFORE_PARK: u32 = 128;
+/// The longest a parked waiter sleeps before it looks at the lock again (see [`Locked`]).
+const PARK_LIMIT: std::time::Duration = std::time::Duration::from_millis(1);
 
 // SAFETY: the value is reached only by the thread that holds `held`.
 unsafe impl<T: Send> Sync for Locked<T> {}
@@ -159,22 +178,82 @@ impl<T> Locked<T> {
     const fn new(value: Option<T>) -> Self {
         Self {
             held: AtomicBool::new(false),
+            parked: AtomicUsize::new(0),
+            waiters: std::sync::Mutex::new(Vec::new()),
             value: std::cell::UnsafeCell::new(value),
         }
     }
 
+    fn try_take(&self) -> bool {
+        !self.held.swap(true, Ordering::Acquire)
+    }
+
     fn lock(&self) -> Guard<'_, T> {
+        if self.try_take() {
+            return Guard(self);
+        }
+        self.lock_contended();
+        Guard(self)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_contended(&self) {
         let mut spins = 0u32;
         loop {
-            if !self.held.swap(true, Ordering::Acquire) {
-                return Guard(self);
+            // Read before exchanging, so a spinning waiter does not keep taking
+            // the cache line from the holder.
+            if !self.held.load(Ordering::Relaxed) && self.try_take() {
+                return;
             }
-            spins = spins.wrapping_add(1);
-            if spins & 0x3f == 0 {
-                std::thread::yield_now();
-            } else {
+            if spins < SPINS_BEFORE_PARK {
+                spins += 1;
                 std::hint::spin_loop();
+                continue;
             }
+            let me = std::thread::current();
+            self.waiters_list().push(me.clone());
+            self.parked.fetch_add(1, Ordering::SeqCst);
+            // Registered first, then looked again: a release from here on sees
+            // `parked` and unparks this thread, and an unpark that comes before
+            // the park makes the park return at once.
+            let taken = self.try_take();
+            if !taken {
+                std::thread::park_timeout(PARK_LIMIT);
+            }
+            self.parked.fetch_sub(1, Ordering::SeqCst);
+            let mut waiters = self.waiters_list();
+            if let Some(at) = waiters.iter().position(|t| t.id() == me.id()) {
+                waiters.swap_remove(at);
+            }
+            drop(waiters);
+            if taken {
+                return;
+            }
+            // Spin a little again: a woken waiter often finds the lock just
+            // taken by an owner that calls in a loop.
+            spins = SPINS_BEFORE_PARK / 2;
+        }
+    }
+
+    fn waiters_list(&self) -> std::sync::MutexGuard<'_, Vec<std::thread::Thread>> {
+        self.waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn unlock(&self) {
+        self.held.store(false, Ordering::Release);
+        if self.parked.load(Ordering::Relaxed) != 0 {
+            self.wake();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake(&self) {
+        for waiter in self.waiters_list().iter() {
+            waiter.unpark();
         }
     }
 }
@@ -190,9 +269,10 @@ impl<T> Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        self.0.held.store(false, Ordering::Release);
+        self.0.unlock();
     }
 }
+
 const QUIESCED: u8 = 0;
 const STARTING_OR_CLOSING: u8 = 1;
 const ACTIVE: u8 = 2;
@@ -420,33 +500,22 @@ impl State {
     }
 
     /// A session and its route table, or why a row of the table is not a member.
+    ///
+    /// Every row is checked here; the route a row builds, and its model route,
+    /// wait for the row's first call (`routes.rs`).
     pub fn try_new(host: StdHost, facts: Facts) -> Result<Self, String> {
-        let table = facts.members.iter().map(|m| RouteSpec {
-            kind: match (m.field, m.is_static) {
-                (false, false) => RouteKind::Virtual,
-                (false, true) => RouteKind::Static,
-                (true, false) => RouteKind::InstanceField,
-                (true, true) => RouteKind::StaticField,
-            },
-            member: MethodRef {
-                owner: m.owner.clone(),
-                name: m.name.clone(),
-                descriptor: m.desc.clone(),
-            },
-        });
-        let mut routes = Routes::from_table(table)?;
         let facts = Arc::new(facts);
+        let routes = Routes::from_facts(Arc::clone(&facts))?;
         let mut backend = Backend {
             host_calls: 0,
             next_object: 1,
             session: None,
-            model_routes: Arc::default(),
             bound: 0,
             neoforge_jar: None,
             host_only: std::env::var_os("DECAF_HOST_ONLY").is_some(),
             facts: Arc::clone(&facts),
         };
-        backend.open_session(host, &mut routes, &facts)?;
+        backend.open_session(host, Arc::default(), routes.len());
         Ok(Self {
             backend,
             facts,
@@ -483,7 +552,7 @@ impl State {
     pub fn model_call(&mut self, route: i32, args: &[Value]) -> Result<Value, Fail> {
         self.ensure_models_bound()?;
         let route = Arc::clone(self.route(route)?);
-        let model = route.model.ok_or_else(|| {
+        let model = self.backend.models(&route)?.model.ok_or_else(|| {
             let r = &route.member;
             Fail::Refuse(format!(
                 "{}#{}{} has no model route",
@@ -492,7 +561,8 @@ impl State {
         })?;
         let id = self
             .backend
-            .model_routes
+            .session()
+            .routes()
             .get(model)
             .ok_or_else(|| Fail::Refuse("model route is not in the session's table".into()))?;
         self.backend
@@ -502,8 +572,15 @@ impl State {
             .map_err(native_fail)
     }
 
-    /// Bind routes linked since the session was built. Closing a session stores
-    /// its state into the host and opening one adopts it back, so nothing is lost.
+    /// A route linked since the session was built: close the session and open
+    /// it again over the same model table. Closing a session stores its state into
+    /// the host and opening one adopts it back, so nothing is lost.
+    ///
+    /// Routes now bind into the model table at their first call, so the table
+    /// itself needs no rebuild here. The session still closes and reopens at the
+    /// same points it did when this rebuilt the table, because a session's store
+    /// is also where the interpreter runs its collection check: moving it would
+    /// move a collection.
     fn ensure_models_bound(&mut self) -> Result<(), Fail> {
         if self.backend.bound == self.routes.len() {
             return Ok(());
@@ -513,12 +590,12 @@ impl State {
             .session
             .take()
             .ok_or_else(|| Fail::Refuse("the model session is closed".into()))?;
+        let table = Arc::clone(session.routes());
         let host = session
             .finish()
             .map_err(|e| Fail::Refuse(format!("model session: {e}")))?;
-        self.backend
-            .open_session(host, &mut self.routes, &self.facts)
-            .map_err(Fail::Refuse)
+        self.backend.open_session(host, table, self.routes.len());
+        Ok(())
     }
 
     /// A constructor answered with the handle it initialized: from now on the
@@ -1869,29 +1946,29 @@ fn same_constant(value: &Value, constant: &Value) -> bool {
 }
 
 impl Backend {
-    /// Open a session over the host that binds every route of the table.
-    fn open_session(
-        &mut self,
-        host: StdHost,
-        routes: &mut Routes,
-        facts: &Facts,
-    ) -> Result<(), String> {
-        let mut models = ModelRoutes::default();
-        routes.bind_models(&mut models, |owner| {
+    /// Open a session over the host and `table`, the model table routes bind into
+    /// at their first call. `bound` is the size of H2's table at this point.
+    fn open_session(&mut self, host: StdHost, table: Arc<ModelRoutes>, bound: usize) {
+        self.session = Some(HostSession::new(NativeJar::default(), host, table));
+        self.bound = bound;
+    }
+
+    /// `route`'s model routes, bound into the session's table at its first call.
+    fn models(&mut self, route: &Route) -> Result<routes::Models, Fail> {
+        let Self { session, facts, .. } = self;
+        // The session is the table's only owner between calls: `ensure_models_bound`
+        // drops its own handle before it opens the next session.
+        let table = session
+            .as_mut()
+            .ok_or_else(|| Fail::Refuse("the model session is closed".into()))?
+            .routes_mut()
+            .ok_or_else(|| Fail::Refuse("the model route table is shared".into()))?;
+        Ok(route.models(table, |owner| {
             facts
                 .classes
                 .get(owner)
                 .is_some_and(|shim| shim.is_interface)
-        });
-        let model_routes = Arc::new(models);
-        self.session = Some(HostSession::new(
-            NativeJar::default(),
-            host,
-            Arc::clone(&model_routes),
-        ));
-        self.model_routes = model_routes;
-        self.bound = routes.len();
-        Ok(())
+        }))
     }
 
     fn session(&mut self) -> &mut HostSession {
@@ -2074,16 +2151,18 @@ impl Backend {
         // as long as the session has a route for the member; the interpreter's
         // NeoForge census answers these calls through its model. In any run the
         // config builders go there, as the interpreter's Fabric census does.
+        // Only a NeoForge run reads the route's model binding here (binding it
+        // first, as a call through the session would).
+        let has_model = !route.config_model
+            && self.neoforge_jar.is_some()
+            && self.models(route)?.model.is_some();
         let shim_class = |v: &Value| {
             matches!(v, Value::Host(handle) if handle
                 .key()
                 .rsplit_once('#')
                 .is_some_and(|(class, _)| self.facts.classes.contains_key(class)))
         };
-        let model_object = route.config_model
-            || (self.neoforge_jar.is_some()
-                && route.model.is_some()
-                && receiver.is_some_and(shim_class));
+        let model_object = route.config_model || (has_model && receiver.is_some_and(shim_class));
         let jar_object = !model_object && receiver.is_some_and(java_allocated);
         Ok(match receiver {
             Some(recv) if self.host_only || jar_object => Some(
@@ -2109,11 +2188,12 @@ impl Backend {
     ) -> Result<Value, Fail> {
         // A receiver of a known kind is called through its interface member, as
         // the interpreter's own dispatch does: a Fabric event answers `Event#register`.
+        let models = self.models(route)?;
         let model = match (&route.interface_member, receiver) {
             (Some((kind, _)), Some(Value::Host(handle))) if handle.kind() == *kind => {
-                route.interface_model.or(route.model)
+                models.interface.or(models.model)
             }
-            _ => route.model,
+            _ => models.model,
         };
         let model = model.ok_or_else(|| {
             let r = &route.member;
@@ -2123,7 +2203,8 @@ impl Backend {
             ))
         })?;
         let id = self
-            .model_routes
+            .session()
+            .routes()
             .get(model)
             .ok_or_else(|| Fail::Refuse("model route is not in the session's table".into()))?;
         let mut context = self.session().enter();
@@ -2966,4 +3047,134 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
     methods.extend(lanes::natives());
     env.register_native_methods(class, &methods)
         .map_err(|e| format!("RegisterNatives: {e}"))
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::Locked;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// This thread's CPU time, from the scheduler's own accounting.
+    #[cfg(target_os = "linux")]
+    fn thread_cpu() -> Duration {
+        let text = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+        let ns: u64 = text.split_whitespace().next().unwrap().parse().unwrap();
+        Duration::from_nanos(ns)
+    }
+
+    #[test]
+    fn the_lock_excludes_under_contention() {
+        static LOCK: Locked<u64> = Locked::new(Some(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for i in 0..50_000u32 {
+                        let mut guard = LOCK.lock();
+                        let value = guard.as_mut().as_mut().unwrap();
+                        let seen = *value;
+                        if i % 1024 == 0 {
+                            // Hold it long enough that the others park.
+                            std::thread::sleep(Duration::from_micros(50));
+                        }
+                        *value = seen + 1;
+                    }
+                });
+            }
+        });
+        assert_eq!(*LOCK.lock().as_mut(), Some(200_000));
+        assert_eq!(LOCK.parked.load(Ordering::SeqCst), 0);
+        assert!(LOCK.waiters_list().is_empty());
+    }
+
+    /// H9's item 9: a waiter (the reaper) parks while the owner holds the lock for
+    /// a long call, instead of burning a core.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_waiter_parks_while_a_long_call_holds_the_lock() {
+        static LOCK: Locked<u64> = Locked::new(Some(0));
+        let held = AtomicBool::new(false);
+        let hold = Duration::from_millis(300);
+        let (waited, cpu) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _guard = LOCK.lock();
+                held.store(true, Ordering::SeqCst);
+                std::thread::sleep(hold);
+            });
+            scope
+                .spawn(|| {
+                    while !held.load(Ordering::SeqCst) {
+                        std::hint::spin_loop();
+                    }
+                    let (start, cpu) = (Instant::now(), thread_cpu());
+                    *LOCK.lock().as_mut().as_mut().unwrap() += 1;
+                    (start.elapsed(), thread_cpu() - cpu)
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(waited >= hold / 2, "it waited for the holder ({waited:?})");
+        // Spinning or yielding would take most of the 300 ms. Parked, it wakes at most
+        // once per `PARK_LIMIT` to look again.
+        assert!(
+            cpu < Duration::from_millis(30),
+            "the waiter used {cpu:?} of CPU"
+        );
+        assert_eq!(*LOCK.lock().as_mut(), Some(1));
+    }
+
+    /// The lock this replaced, for the comparison below only.
+    struct Spin {
+        held: AtomicBool,
+    }
+
+    impl Spin {
+        fn lock(&self) {
+            let mut spins = 0u32;
+            while self.held.swap(true, Ordering::Acquire) {
+                spins = spins.wrapping_add(1);
+                if spins & 0x3f == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        fn unlock(&self) {
+            self.held.store(false, Ordering::Release);
+        }
+    }
+
+    /// Uncontended lock and unlock, next to the spin lock it replaced. Printed, not
+    /// asserted: run with `--release -- --nocapture` for the figure bridge.md quotes.
+    #[test]
+    fn uncontended_lock_and_unlock_cost() {
+        const N: u32 = 20_000_000;
+        let lock: Locked<u64> = Locked::new(Some(0));
+        let spin = Spin {
+            held: AtomicBool::new(false),
+        };
+        let mut best = (f64::MAX, f64::MAX);
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..N {
+                let mut guard = std::hint::black_box(&lock).lock();
+                *std::hint::black_box(guard.as_mut()).as_mut().unwrap() += 1;
+            }
+            best.0 = best.0.min(start.elapsed().as_nanos() as f64 / f64::from(N));
+            let mut count = 0u64;
+            let start = Instant::now();
+            for _ in 0..N {
+                std::hint::black_box(&spin).lock();
+                count = std::hint::black_box(count + 1);
+                spin.unlock();
+            }
+            best.1 = best.1.min(start.elapsed().as_nanos() as f64 / f64::from(N));
+        }
+        println!(
+            "uncontended lock+unlock: parking lock {:.2} ns, spin lock it replaced {:.2} ns",
+            best.0, best.1
+        );
+    }
 }

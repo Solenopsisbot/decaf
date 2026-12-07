@@ -1,6 +1,6 @@
 # HotSpot bridge
 
-A shim embeds a signed Java `int` route ID. Rust resolves the member signature and its argument and result shapes when it installs the route table. The native receives an ID, reads the linked entry by index, and calls Decaf with the original member and decoded operands.
+A shim embeds a signed Java `int` route ID. Rust checks every member's descriptor when it installs the route table, and resolves a member's argument and result shapes the first time its ID is called ("The route table at pack scale", below). The native receives an ID, reads the linked entry by index, and calls Decaf with the original member and decoded operands.
 
 The bridge's rule is Decaf's: every answer is exactly what the interpreter gives, or the call is counted. A refusal is counted too. Nothing below guesses.
 
@@ -27,7 +27,7 @@ The state's backend is reached as the state's own, so the loader, the sandbox an
 
 A native is answered on a thread the bridge admitted. A Java-managed thread without admission, or a call after the session closed, raises a counted `Refused` and counts in `outside_context_refusals`. The sandbox's natives give the same answer. Mod code can reach one from a thread the bridge did not admit, such as a JDK thread running a callback. The bridge used to fail there with an uncounted `InternalError`; the call is now refused and counted once, in `outside_context_refusals` (or `reentrant_refusals` for a call that came back while the state was borrowed). The `Refused` it throws is marked as already counted, so its constructor does not list it again with the bridge's refusals; the CLI's verdict, the NeoForge census and `embed::take_host` add those counters to the refusals, and before this round they counted a foreign thread's refusal twice. The Java reaper can only release handles, and Rust verifies that the caller is the reaper before inspecting the slab. Every registered JNI entry goes through H1's `decaf_hotspot::native::boundary`, which turns a Rust panic into an `InternalError` unless a Java exception is already pending.
 
-The session lock serializes calls from attached threads and drains in-flight work at shutdown. A native holds it for a fraction of a microsecond and only the shutdown drain and the reaper wait on it, so waiting spins briefly and then yields. An uncontended lock and unlock measured 16 ns with `std::Mutex` and about 5 ns with this lock.
+The session lock serializes calls from attached threads and drains in-flight work at shutdown. The owner holds it for the whole of each native call, a model call included, and the reaper waits on it for every handle it releases. A waiter spins for about a microsecond, which catches the gap between two short calls, and then parks until the holder releases the lock. It used to spin and yield for as long as the holder held it, which burned up to a core during long host calls (H9, `scale.md` item 9). The uncontended path is still an exchange to take the lock and a plain store to release it, plus one relaxed load of the parked-waiter count. Because that load is not ordered after the store, a release can miss a waiter that is parking at that instant, so a parked waiter also wakes every millisecond and looks again: a missed wakeup costs it at most that, never the lock. `std::Mutex` was not used: its release is a second atomic exchange, and an uncontended lock and unlock measured 16 ns with it against about 5 ns here.
 
 ### Refusals
 
@@ -268,6 +268,47 @@ Use `invokeN` for primitive or void results and `objectN` for reference results.
 
 A generated shim may cache the handle in an instance field. Keep every Java object whose handle was passed strongly reachable until the native completes, with `Reference.reachabilityFence` in a `finally` block. When a shim has no handle field, `Bridge.invoke0(route, receiver)` links the receiver and fences it. The boxed `call`, `getStatic`, and `getField` entry points remain for wider signatures and the spike's field accessors.
 
+### The route table at pack scale
+
+H3's full surface has about 186,000 member rows. The table used to build a `Route` for every row at install (parameter list, result shape, model flags), keep three more copies of the member's text as a lookup key, and bind every row into H4's model table, which builds and checks each member's call site. That was about 220 MiB of malloc and 0.9–1.4 s at install, the same for any pack (H9, `scale.md` item 5), although a pack calls a few thousand of the rows.
+
+Now (`routes.rs`):
+
+- **A row is its member's text and nothing else.** For the installed table that is a position in H3's facts, which the session already holds. A row given as a spec (`with_routes`) or linked later (`linkVirtual`, `alias`) keeps its own copy. IDs are what they were: row `i` is the facts' `i`th `M` or `F` row, and a linked row is appended.
+- **The member index holds hashes, not text.** It maps a hash of `(kind, owner, name, descriptor)` to the first row with that member, and every hit is compared with the row's own text, so a collision cannot answer another member; a colliding member goes to a short overflow list. The first row still wins for a duplicate member.
+- **A `Route` is built the first time its ID is read** (`Routes::get`, a `OnceLock` per row), from the same text through the same `Route::new`.
+- **A route's H4 model routes are bound the first time a call needs them** (`Route::models`), into the session's own table, through H4's `HostSession::routes_mut` (the one hook this added to `hotspot_api.rs`). `ModelRoutes::bind` reads only the member and the access, so a member binds, or fails to bind and is refused as having no model route, exactly as it did at install. Only the model indices differ: they follow the order of first calls. They name nothing a mod sees.
+
+**A malformed table is still refused at install, with the same error.** Every fallible step of building a `Route` is one pure function of the row's kind and descriptor (`routes::shape`: the method-descriptor check, `TypeSignature` and the parameter split). `Routes::from_facts` runs it on every row before the session opens, in row order, so the first bad row is the one reported. Each distinct `(method or field, descriptor)` is checked once, which is the same answer because a failure is never remembered. A row that passed cannot fail when its route is built later, and the build says so (`expect`) rather than turning that into a refusal. The tests compare the lazy table with an eager one over the spike's facts, over H3's full facts (`DECAF_FULL_FACTS`) and with every member forced into one hash bucket: every route, every member lookup, `declared` and `link` agree. They also check that each malformed shape gives the same error from both.
+
+**A route linked mid-session still closes and reopens the model session** at the next model call, as it did when that rebuilt the model table: a session's store is where the interpreter runs its collection check, so moving it could move a collection. The reopened session keeps the same model table, so nothing is bound again.
+
+Measured on agentbox standard-4 in one sandbox. Before is `origin/hotspot` `2f571f301` and after is this branch rebased onto it; the two binaries were built side by side and run interleaved, three repetitions of each, medians. The pack is H9's harness pack (a 23-jar base set plus replicas), `lowmem`, no archive. A temporary probe (not committed) timed `State::try_new` and read the handle reaper's on-CPU time from `/proc/self/task/*/schedstat`:
+
+| N, cache | RSS after entrypoints MiB | `State::try_new` ms | RSS growth in `try_new` MiB | malloc in use MiB | Total s | Reaper CPU ms |
+|---|---|---|---|---|---|---|
+| 10, cold | 540.1 → **313.7** | 887 → **105** | +215.9 → **+15.9** | 327 → **125** | 3.06 → **1.65** | 2.7 → 1.5 |
+| 10, warm | 540.2 → **304.5** | 875 → **114** | +215.8 → **+15.9** | 327 → **124** | 3.07 → **1.36** | 3.0 → 1.1 |
+| 200, cold | 921.7 → **705.6** | 921 → **131** | +199.0 → **+17.9** | 504 → **306** | 12.53 → **11.23** | 18.1 → 19.5 |
+| 200, warm | 921.9 → **663.0** | 876 → **139** | +198.8 → **+17.8** | 503 → **305** | 10.76 → **8.62** | 14.9 → 13.4 |
+
+Ranges (total s): 10 warm 3.01–3.10 → 1.34–1.37; 200 warm 10.64–10.87 → 8.46–8.68. Load average 1.3–1.7. malloc in `try_new` fell from 220.9 to 10.7 MiB. RSS after entrypoints fell by 226–259 MiB at every size, so the fixed floor at 10 mods is now about 305–314 MiB. The entrypoints got faster too (10 warm: 1.39 → 0.37 s; 200 warm: 4.58 → 3.02 s). The likely reason: a route linked during the entrypoints used to make the next model call rebind the whole model table, which is now gone. That was not profiled separately. In one of the three "cold" before-runs at each size the launch found a warm rewrite cache (201 and 3,765 hits). That is a harness artifact of the before side, not an answer, and it pulls the before cold medians down (200 cold before ranged 10.54–13.37 s). The warm rows are the clean comparison.
+
+Every answer count the harness records was identical before and after: entrypoints, failed entrypoints, counted host calls, bridge refusals, registrations, mod classes defined, parent loads, and the verdict (200 mods: 244, 89, 308, 36, 131, 4,085, 465). The JVM's own `classes_loaded` moved by a few classes between repetitions on both sides alike. The same comparison on the previous base (`46e2d4e83`) gave the same counts and the same shape: 549 → 314 and 964 → 728 MiB.
+
+**H8's board** (`tools/hotspot_parity.py`'s payload, run on both trees in the same sandbox):
+
+```
+$ python3 tools/hotspot_pack_bench.py parity-diff parity-before.json parity-after.json
+70 / 70 jars, 0 differences; counts {"MATCH": 26, "HOTSPOT_BETTER": 0, "HOTSPOT_UNVERIFIED": 9,
+"HOTSPOT_WORSE": 11, "NOT_REACHED": 4, "DIVERGENT": 19, "INTERPRETER_CENSUS_BUG": 1,
+"PROCESS_FAILURE": 0, "UNSTABLE": 0}
+```
+
+The same diff on `46e2d4e83` was also 70 / 70, 0 differences.
+
+**The handle reaper parks** instead of spinning (the session lock above). During these pack launches its CPU was the same on both sides (3 ms at 10 mods, 25–36 ms at 200): after scale's cut 1 the reaper rarely waits during a launch, so item 9's cost shows only under contention. `bridge::lock_tests` covers that case. A waiter blocked for 300 ms by a holder used under 30 ms of CPU (the test's bound); spinning or yielding, it used most of the 300 ms. Uncontended lock plus unlock (`uncontended_lock_and_unlock_cost`, release build, standard-4): **5.39 ns**, against 4.35 ns for the spin lock it replaced in the same process. That is the one relaxed load of the parked count, plus the test's own `Option` unwrap. `scripts/session_bench.sh` ran on both trees, interleaved and pinned to one CPU, three times. Lane stubs and `getX` on `BlockPos.ZERO` were within run-to-run noise every time. **Boxed `Component.literal` may be slower**: 11,662 → 12,222, 11,277 → 11,126 and 6,402 → 7,236 ns (the last two runs five rounds each, the last on `2f571f301`), with ranges that overlap except at their edges. Each answer is a new object that the reaper releases. On one CPU a parked reaper costs the owner an unpark (a futex wake) when it releases the lock, where the old reaper yielded. With more than one CPU, the pack runs above show no such cost. Boxed `fromNamespaceAndPath`, the other reference-answer case, moved both ways (9,822 → 10,103; 6,375 → 6,231).
+
 ## H4: the interpreter's model session
 
 The state's backend holds H4's `HostSession`. It owns the host and keeps the interpreter's heap, class state and clocks alive across native calls, so a model can keep state from one call to the next: a config builder's heap, a recipe serializer's typed allocation. A native enters the session for its call. Nothing is built per call.
@@ -313,7 +354,7 @@ The slab pins each live value in the resident model heap until its Java wrapper 
 
 A lambda crosses as its callback key. `Lambdas` keeps the key it gave each capturing lambda in a table with weak keys, and the bridge keeps the key of each live lambda handle. When the JVM collects a lambda and the reaper releases its handle, both drop its key. Before, both tables grew by one entry for every capturing lambda that crossed, for the life of the process. A report's `lambdas_crossed` is how many lambdas have crossed and `lambdas_live` how many of them still have a live handle.
 
-**The reaper can fall behind.** Every reference answer that is a new object, such as a `Component.literal` or `fromNamespaceAndPath` result, gets an identity entry, and the entry leaves only when the JVM has collected the object and the reaper has released its handle. Each release takes the session lock, which the owner thread holds for most of every call. While the owner thread keeps calling, the reaper released at most about 400,000 entries a second. A loop that makes three million such answers under a 640 MB heap runs out of Java heap before the reaper catches up: the fixture probe did so with both calls. The rates a mod reaches while playing are far below that. A tight loop that allocates millions of reference answers is an open problem.
+**The reaper can fall behind.** Every reference answer that is a new object, such as a `Component.literal` or `fromNamespaceAndPath` result, gets an identity entry, and the entry leaves only when the JVM has collected the object and the reaper has released its handle. Each release takes the session lock, which the owner thread holds for most of every call. While the owner thread keeps calling, the reaper released at most about 400,000 entries a second. That figure is from the spin-then-yield lock; the parking lock's waiter spins first, and the reference-answer session bench above did not change, but the rate itself was not measured again. A loop that makes three million such answers under a 640 MB heap runs out of Java heap before the reaper catches up: the fixture probe did so with both calls. The rates a mod reaches while playing are far below that. A tight loop that allocates millions of reference answers is an open problem.
 
 Fabric Loader's directory getters keep their `Path` values for the loader's lifetime. The bridge uses the same lexical JDK `Path` carrier as H6 and decodes a Java path back to its path text. An unpaired UTF-16 surrogate refuses because the host stores strings as Rust UTF-8.
 
@@ -463,7 +504,7 @@ A tick boundary after every firing, `bridge::collection_point()`, brought the Ru
 | A native-to-Java upcall, class and method looked up by name | 1,288.3 |
 | A native-to-Java upcall through a cached method ID | 109.3 |
 
-Two cuts were tried on the bridge's own share and measured against the previous binary, interleaved on one pinned CPU: reading the route by borrow instead of an `Arc` clone, and a spin-then-yield session lock. Together they moved the four calls by at most 10 ns, inside run-to-run noise. They are kept because each is correct and neither is slower.
+Two cuts were tried on the bridge's own share and measured against the previous binary, interleaved on one pinned CPU: reading the route by borrow instead of an `Arc` clone, and a spin-then-yield session lock (since replaced by the parking lock, "Session"). Together they moved the four calls by at most 10 ns, inside run-to-run noise. They are kept because each is correct and neither is slower.
 
 A third was tried and dropped: hashing the host's call log only when a call is not a repeat of the previous one. It saved nothing measurable.
 
