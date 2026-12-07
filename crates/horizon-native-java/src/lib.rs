@@ -586,6 +586,14 @@ impl Value {
     }
 }
 
+/// One path a file call names (`Runtime::io_call_path_entries`): its text as Java holds it,
+/// its canonical sandbox path, and whether it is the file of the stream the call is made on.
+struct IoCallPath {
+    raw: String,
+    canonical: String,
+    stream: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MethodRef {
     pub owner: String,
@@ -27398,6 +27406,7 @@ impl NativeJar {
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -27683,6 +27692,7 @@ impl NativeJar {
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -27827,6 +27837,7 @@ impl NativeJar {
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -28085,6 +28096,7 @@ impl NativeJar {
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -30363,6 +30375,10 @@ struct Runtime<'a, H: Host> {
     io_reader_errors: BTreeMap<String, usize>,
     scanners: BTreeMap<String, scanner_model::ScannerState>,
     io_stream_paths: BTreeMap<String, String>,
+    /// File streams whose constructor was counted (review round 3, H2): their path is in
+    /// `io_stream_paths` so later calls on them re-mark it, and every call on them counts,
+    /// `close` included.
+    io_counted_streams: BTreeSet<String>,
     io_channel_streams: BTreeSet<String>,
     /// Text each `java.io` writer this invocation built holds, keyed by its
     /// sink: `file:<path>` for a writer over a virtual file, `mem:<marker>` for
@@ -35592,7 +35608,7 @@ impl<H: Host> Runtime<'_, H> {
         Ok(())
     }
 
-    fn io_path_of(&self, value: &Value) -> Option<String> {
+    pub(crate) fn io_path_of(&self, value: &Value) -> Option<String> {
         if let Some(path) = host_path::path_key(value) {
             return Some(host_path::sandbox_canonical(path));
         }
@@ -35655,41 +35671,156 @@ impl<H: Host> Runtime<'_, H> {
         format!("?unknown-file:{path}")
     }
 
-    /// Whether `path`'s contents are unknown ([`Self::io_unknown_file_key`]). Every call
-    /// that observes such a file is counted until a call replaces it whole (a truncating
-    /// open or write) or deletes it.
-    pub(crate) fn io_file_unknown(&self, path: &str) -> bool {
-        self.io_paths.contains_key(&Self::io_unknown_file_key(path))
+    /// The `io_paths` row marking a virtual path the model no longer knows at all (review
+    /// round 3): a counted call that may have created, removed, moved or replaced it (`copy`,
+    /// `move`, `renameTo`, commons-io, any counted call naming it). Whether it is a file, a
+    /// directory or missing is unknown, so nothing at or below it is answered, and no open
+    /// makes it known again. A [`Self::io_unknown_file_key`] mark only loses the contents.
+    fn io_unknown_path_key(path: &str) -> String {
+        format!("?unknown-path:{path}")
     }
 
+    /// Whether `path` or an ancestor of it carries a mark of either kind.
+    fn io_marked_at_or_above(&self, path: &str, strong_only: bool) -> bool {
+        let path = path.trim_end_matches('/');
+        let path = if path.is_empty() { "/" } else { path };
+        let mut at = path;
+        loop {
+            if self.io_paths.contains_key(&Self::io_unknown_path_key(at)) {
+                return true;
+            }
+            // A file whose contents are unknown above `path` is a file the model cannot
+            // place `path` under: counted as a whole.
+            if (!strong_only || at != path)
+                && self.io_paths.contains_key(&Self::io_unknown_file_key(at))
+            {
+                return true;
+            }
+            if at == "/" {
+                return false;
+            }
+            at = match at.rfind('/') {
+                Some(0) => "/",
+                Some(index) => &at[..index],
+                None => return false,
+            };
+        }
+    }
+
+    /// Whether `path`'s contents are unknown ([`Self::io_unknown_file_key`]), or the path
+    /// itself, or any directory above it ([`Self::io_unknown_path_key`]). Every call that
+    /// observes such a file is counted. A truncating open or write replaces a file whose
+    /// contents alone are unknown ([`Self::io_path_replaceable`]); nothing else makes a mark
+    /// go away.
+    pub(crate) fn io_file_unknown(&self, path: &str) -> bool {
+        self.io_marked_at_or_above(path, false)
+    }
+
+    /// Whether a truncating open of `path` replaces it exactly: nothing above it and nothing
+    /// at it is marked but its contents (review round 3: a path a counted call may have
+    /// turned into a directory, or a parent it may have removed, is counted).
+    pub(crate) fn io_path_replaceable(&self, path: &str) -> bool {
+        !self.io_marked_at_or_above(path, true)
+    }
+
+    /// Mark `path`'s contents unknown: a write the model could not follow reached it.
     pub(crate) fn io_mark_file_unknown(&mut self, path: &str) {
         self.io_paths
             .insert(Self::io_unknown_file_key(path), path.to_owned());
+    }
+
+    /// Mark `path` itself unknown ([`Self::io_unknown_path_key`]).
+    pub(crate) fn io_mark_path_unknown(&mut self, path: &str) {
+        let path = if path.len() > 1 {
+            path.trim_end_matches('/')
+        } else {
+            path
+        };
+        self.io_paths
+            .insert(Self::io_unknown_path_key(path), path.to_owned());
     }
 
     fn io_clear_file_unknown(&mut self, path: &str) {
         self.io_paths.remove(&Self::io_unknown_file_key(path));
     }
 
-    /// Whether any virtual file's contents are unknown ([`Self::io_unknown_file_key`]).
+    /// Whether any virtual path carries a mark of either kind.
     fn io_any_file_unknown(&self) -> bool {
         use std::ops::Bound;
-        self.io_paths
-            .range::<str, _>((Bound::Included("?unknown-file:"), Bound::Unbounded))
-            .next()
-            .is_some_and(|(key, _)| key.starts_with("?unknown-file:"))
+        ["?unknown-file:", "?unknown-path:"].iter().any(|prefix| {
+            self.io_paths
+                .range::<str, _>((Bound::Included(*prefix), Bound::Unbounded))
+                .next()
+                .is_some_and(|(key, _)| key.starts_with(prefix))
+        })
+    }
+
+    /// Whether a mark of either kind lies strictly below directory `path` (a listing of
+    /// `path` names what a counted call may have created or removed).
+    fn io_unknown_below(&self, path: &str) -> bool {
+        let below = format!("{}/", path.trim_end_matches('/'));
+        self.io_paths.iter().any(|(key, value)| {
+            key.starts_with('?')
+                && (key.starts_with("?unknown-file:") || key.starts_with("?unknown-path:"))
+                && (value.starts_with(&below) || path == "/")
+        })
+    }
+
+    /// Review round 3: whether the model answers a call naming `raw`, the path text as Java
+    /// holds it. Anything the lexical model could get wrong is counted:
+    ///
+    /// * a NUL anywhere (the JDK's "Invalid file path" or `InvalidPathException`);
+    /// * a `..` segment, or a `.` segment past the first (`missing/../x` fails in the JDK
+    ///   where the lexical form opens; `file/.` is no directory). A leading `.` is the working
+    ///   directory, which always exists;
+    /// * a path outside the modelled roots (`/horizon/game`, `/horizon/config`, … —
+    ///   `file_attributes::LOADER_DIRECTORIES`): `/etc` and `/root_x` are the host's;
+    /// * a directory above it that is a regular file in the model (the JDK's `ENOTDIR`).
+    ///
+    /// A missing directory above is answered: every model that would create something below
+    /// one counts it already, and a read or a stat of a path below one is exactly missing.
+    /// Unknown marks are [`Self::io_file_unknown`]'s, checked separately.
+    pub(crate) fn io_path_answerable(&mut self, raw: &str) -> bool {
+        if raw.contains('\0') {
+            return false;
+        }
+        let relative = !raw.starts_with('/');
+        for (index, segment) in raw.split('/').enumerate() {
+            match segment {
+                ".." => return false,
+                "." if !(relative && index == 0) => return false,
+                _ => {}
+            }
+        }
+        let canonical = host_path::sandbox_canonical(raw);
+        if !file_attributes::within_modelled_roots(&canonical) {
+            return false;
+        }
+        let mut at = canonical.as_str();
+        while let Some(index) = at.rfind('/') {
+            at = &at[..index];
+            if at.is_empty() || !file_attributes::within_modelled_roots(at) {
+                break;
+            }
+            if self.file_kind(at) == file_attributes::FileKind::RegularFile {
+                return false;
+            }
+        }
+        true
     }
 
     /// The virtual paths a file call names: each `Path` or `File` operand, a `String` that a
     /// file-stream or `File` constructor opens, a `File` or `Path` receiver, and the file a
     /// stream receiver has open. Text operands of other calls (`Files.writeString`'s content)
-    /// are never paths.
-    fn io_call_paths(
+    /// are never paths. Each entry keeps the path's text as Java holds it (review round 3: the
+    /// path rules, [`Self::io_path_answerable`], read the text before `..` is folded away),
+    /// and whether it is the path of the stream the call is made on.
+    fn io_call_path_entries(
         &self,
         r: &MethodRef,
         receiver: Option<&Value>,
         args: &[Value],
-    ) -> Vec<String> {
+    ) -> Vec<IoCallPath> {
         let owner = r.owner.as_str();
         let file_owner = matches!(
             owner,
@@ -35724,31 +35855,45 @@ impl<H: Host> Runtime<'_, H> {
                     | "isAbsolute"
                     | "toURI"
             );
+        let entry = |raw: &str, stream: bool| IoCallPath {
+            raw: raw.to_owned(),
+            canonical: host_path::sandbox_canonical(raw),
+            stream,
+        };
         let mut paths = Vec::new();
         if let Some(receiver) = receiver {
             if let Some(path) = self.file_path(receiver) {
-                if !pure_file_method {
-                    paths.push(host_path::sandbox_canonical(path));
+                // Only `File`'s own members read the file system: a `File` receiver of an
+                // `Object` member (`getClass`, `equals`) names no file (review round 3: the
+                // path rules must not count path arithmetic).
+                if owner == "java/io/File" && !pure_file_method {
+                    paths.push(entry(path, false));
                 }
             } else if let Some(path) = host_path::path_key(receiver) {
                 // A `Path` receiver: only a call that reads the file system names it.
                 if owner == "java/nio/file/Path" && r.name == "toRealPath" {
-                    paths.push(host_path::sandbox_canonical(path));
+                    paths.push(entry(path, false));
                 }
             } else if let Some(marker) =
                 expect_ref(receiver).or_else(|| host_service::stream_marker(receiver))
             {
-                // A stream: the file it has open.
+                // A stream: the file it has open (canonical already, checked at its open).
                 if let Some(path) = self
                     .io_stream_paths
                     .get(marker)
                     .or_else(|| self.io_paths.get(marker))
                 {
-                    paths.push(path.clone());
+                    paths.push(IoCallPath {
+                        raw: path.clone(),
+                        canonical: path.clone(),
+                        stream: true,
+                    });
                 }
             }
         }
-        if !file_owner || pure_file_method {
+        // `Path`'s members are path arithmetic (`resolve`, `compareTo`, `startsWith`) except
+        // `toRealPath`, which takes no path operand: a `Path` call names only its receiver.
+        if !file_owner || pure_file_method || owner == "java/nio/file/Path" {
             return paths;
         }
         let opens_named_file = r.name == "<init>"
@@ -35763,42 +35908,111 @@ impl<H: Host> Runtime<'_, H> {
             if *value == Value::Ref(None) {
                 continue;
             }
-            let named = match param {
-                "Ljava/nio/file/Path;" => {
-                    Some(host_path::sandbox_canonical(host_path::path_text(value)))
-                }
-                "Ljava/io/File;" => self
-                    .file_path(value)
-                    .map(host_path::sandbox_canonical)
-                    .or_else(|| self.io_path_of(value)),
-                "Ljava/lang/String;" if opens_named_file && index == 0 => self.io_path_of(value),
+            let raw = match param {
+                "Ljava/nio/file/Path;" => Some(host_path::path_text(value)),
+                "Ljava/io/File;" => self.file_path(value).or_else(|| self.io_path_raw(value)),
+                "Ljava/lang/String;" if opens_named_file && index == 0 => self.io_path_raw(value),
                 _ => None,
             };
-            paths.extend(named);
+            paths.extend(raw.map(|raw| entry(raw, false)));
         }
         paths
     }
 
-    /// Count a call that observes a file whose contents are unknown
-    /// ([`Self::io_unknown_file_key`]): any `Files`, `File`, commons-io or `toRealPath` call
-    /// naming it, any constructor opening it, and any call on a stream already open over it.
-    /// It runs ahead of every model that reads files (`invoke_library_model`'s attribute and
-    /// commons-io models included). Only an open whose outcome does not depend on what the
+    /// The text of a path operand as Java holds it: a `Path`'s text, or a `String` (or the
+    /// path a `File` marker names).
+    pub(crate) fn io_path_raw<'v>(&'v self, value: &'v Value) -> Option<&'v str> {
+        if let Some(path) = host_path::path_key(value) {
+            return Some(path);
+        }
+        let text = expect_ref(value)?;
+        Some(
+            self.io_paths
+                .get(text)
+                .map_or(text.as_str(), String::as_str),
+        )
+    }
+
+    /// Whether a stream other than `except` is open over canonical `path` in this runtime: a
+    /// writer with the file's sink ([`Self::io_open_writer_on`]), a reader, or a stream a
+    /// counted constructor opened (review round 3: both kept in `io_stream_paths`).
+    pub(crate) fn io_stream_open_on(&self, path: &str, except: Option<&str>) -> bool {
+        self.io_open_writer_on(path, except)
+            || self.io_stream_paths.iter().any(|(marker, open)| {
+                open == path && Some(marker.as_str()) != except && !self.io_closed.contains(marker)
+            })
+    }
+
+    /// Whether a stream that makes a read of canonical `path` inexact is open: a writer
+    /// (its buffer and encoder hold bytes the file does not have yet; the file's sink row
+    /// says so, and a wrapper over a closed stream holds none), an NIO output stream, or a
+    /// stream whose constructor was counted (it may be either, and may hold
+    /// the file open). An open reader alone leaves a read, a stat or a second reader exact:
+    /// the JDK's readers share nothing (review round 3, H6: reads and stats count under an
+    /// open writer; changes count under any open stream, [`Self::io_stream_open_on`]).
+    fn io_inexact_stream_on(&self, path: &str) -> bool {
+        if self.io_open_writer_on(path, None) {
+            return true;
+        }
+        self.io_paths
+            .iter()
+            .chain(self.io_stream_paths.iter())
+            .any(|(marker, open)| {
+                open == path
+                    && !marker.starts_with('?')
+                    && !self.io_closed.contains(marker)
+                    && (self.io_counted_streams.contains(marker)
+                        || open_options::is_nio_stream(self, marker))
+            })
+    }
+
+    /// The early file arm of the dispatcher (review rounds 2 and 3). A `Files`, `File`,
+    /// commons-io, `toRealPath` or file-stream call is counted, before any model reads the
+    /// file system, when
+    ///
+    /// 1. a path it names is not plainly in the model ([`Self::io_path_answerable`]);
+    /// 2. a stream is open over a path it names, other than the stream it is made on: under
+    ///    a change or an open for writing, any stream ([`Self::io_stream_open_on`]); under
+    ///    anything else, a writer or a counted stream ([`Self::io_inexact_stream_on`]). The
+    ///    JDK's writer has its own position and buffer, and an encoder flushes every 8192
+    ///    bytes, so neither a whole-file read nor a stat under it is exact, and a reader
+    ///    reads whatever a change leaves. A change marks the file's contents unknown;
+    /// 3. it lists, walks or deletes a directory below which a path is unknown;
+    /// 4. a path it names is unknown, or lies below an unknown path
+    ///    ([`Self::io_file_unknown`]).
+    ///
+    /// In case 4 a `close` answers (the stream is closed; Java's encoders replace what they
+    /// cannot write rather than throw), and an open whose outcome does not depend on what the
     /// file held (a truncating `FileOutputStream`/`FileWriter`/`PrintWriter`, or a `Files`
-    /// write with the default options or `CREATE`+`TRUNCATE_EXISTING`) is answered, and it
-    /// makes the file known again. A delete is counted, and the mark stays.
+    /// write with the default options or `CREATE`+`TRUNCATE_EXISTING`) on a path whose
+    /// contents alone are unknown ([`Self::io_path_replaceable`]) runs: the second value is
+    /// that path, which the caller makes known again only once the call has returned without
+    /// a count (review round 3: an option check that throws must leave the mark).
+    #[allow(clippy::type_complexity)]
     fn io_unknown_file_gate(
         &mut self,
         r: &MethodRef,
         receiver: Option<&Value>,
         args: &[Value],
-    ) -> Result<Option<Value>, NativeError> {
-        // A whole-file change under an open writer: Java's stream keeps writing at its own
-        // position over what the change left, while this model's sink would put its copy
-        // back at `close` (`Files.newOutputStream`, then `Files.writeString`, then `close`).
-        let whole_file_change = match r.owner.as_str() {
+    ) -> Result<(Option<Value>, Option<String>), NativeError> {
+        let entries = self.io_call_path_entries(r, receiver, args);
+        if entries.is_empty() {
+            return Ok((None, None));
+        }
+        let counted = |rt: &mut Self| rt.host.unknown_operand_call(r).map(|v| (Some(v), None));
+        // 1. A stream's own path was checked when it opened.
+        let mut unanswerable = false;
+        for entry in entries.iter().filter(|entry| !entry.stream) {
+            unanswerable |= !self.io_path_answerable(&entry.raw);
+        }
+        if unanswerable {
+            return counted(self);
+        }
+        let owner = r.owner.as_str();
+        let name = r.name.as_str();
+        let whole_file_change = match owner {
             "java/nio/file/Files" => matches!(
-                r.name.as_str(),
+                name,
                 "write"
                     | "writeString"
                     | "delete"
@@ -35807,55 +36021,78 @@ impl<H: Host> Runtime<'_, H> {
                     | "copy"
                     | "createFile"
                     | "newBufferedWriter"
+                    | "newOutputStream"
                     | "newByteChannel"
                     | "setLastModifiedTime"
                     | "setAttribute"
             ),
             "java/io/File" => matches!(
-                r.name.as_str(),
+                name,
                 "delete" | "renameTo" | "createNewFile" | "setLastModified"
             ),
-            "org/apache/commons/io/FileUtils" => [
-                "write",
-                "delete",
-                "copy",
-                "move",
-                "touch",
-                "forceDelete",
-                "cleanDirectory",
-            ]
-            .iter()
-            .any(|prefix| r.name.starts_with(prefix)),
+            "org/apache/commons/io/FileUtils" => true,
             _ => false,
         };
-        if whole_file_change && self.io_paths.keys().any(|key| !key.starts_with('?')) {
-            let paths = self.io_call_paths(r, receiver, args);
-            if let Some(path) = paths
-                .iter()
-                .find(|path| self.io_open_writer_on(path, None))
-                .cloned()
-            {
-                self.io_mark_file_unknown(&path);
-                return self.host.unknown_operand_call(r).map(Some);
-            }
-        }
-        if !self.io_any_file_unknown() {
-            return Ok(None);
-        }
-        let paths = self.io_call_paths(r, receiver, args);
-        let Some(path) = paths
+        // 2. A stream open over a named path: any stream under a change or a write open, a
+        //    writer (or a counted stream) under anything else.
+        let changes = whole_file_change
+            || (r.name == "<init>"
+                && matches!(
+                    owner,
+                    "java/io/FileOutputStream"
+                        | "java/io/FileWriter"
+                        | "java/io/PrintWriter"
+                        | "java/io/RandomAccessFile"
+                ));
+        if let Some(path) = entries
             .iter()
-            .find(|path| self.io_file_unknown(path))
-            .cloned()
+            .find(|entry| {
+                !entry.stream
+                    && if changes {
+                        self.io_stream_open_on(&entry.canonical, None)
+                    } else {
+                        self.io_inexact_stream_on(&entry.canonical)
+                    }
+            })
+            .map(|entry| entry.canonical.clone())
+        {
+            if whole_file_change {
+                self.io_mark_file_unknown(&path);
+            }
+            return counted(self);
+        }
+        // 3. A listing, a walk or a directory delete over unknown paths below.
+        let reads_below = matches!(
+            (owner, name),
+            (
+                "java/nio/file/Files",
+                "list" | "walk" | "find" | "newDirectoryStream" | "delete" | "deleteIfExists"
+            ) | ("java/io/File", "list" | "listFiles" | "delete")
+        ) || owner == "org/apache/commons/io/FileUtils";
+        if reads_below
+            && entries
+                .iter()
+                .any(|entry| self.io_unknown_below(&entry.canonical))
+        {
+            return counted(self);
+        }
+        // 4. Unknown paths.
+        if !self.io_any_file_unknown() {
+            return Ok((None, None));
+        }
+        let Some(path) = entries
+            .iter()
+            .find(|entry| self.io_file_unknown(&entry.canonical))
+            .map(|entry| entry.canonical.clone())
         else {
-            return Ok(None);
+            return Ok((None, None));
         };
-        // Closing a stream over an unknown file answers (`void`, and Java's encoders replace
-        // what they cannot write rather than throw): the stream is closed, so a later writer
-        // on the path is no second open, and the file stays unknown.
+        // Closing a stream over an unknown file answers: the stream is closed, so a later
+        // writer on the path is no second open, and the file stays unknown.
         if r.name == "close"
             && r.descriptor == "()V"
             && let Some(marker) = receiver.and_then(expect_ref).cloned()
+            && !self.io_counted_streams.contains(&marker)
         {
             if !self.io_closed.contains(&marker) {
                 if self.io_is_writer_marker(&marker) {
@@ -35864,7 +36101,7 @@ impl<H: Host> Runtime<'_, H> {
                     self.io_closed.insert(marker);
                 }
             }
-            return Ok(Some(Value::Void));
+            return Ok((Some(Value::Void), None));
         }
         // `FileWriter(…, boolean)` and `(…, Charset, boolean)`: the flag is the last operand.
         let appending = r.descriptor.ends_with("Z)V")
@@ -35890,9 +36127,9 @@ impl<H: Host> Runtime<'_, H> {
             // No option array: the default `CREATE, TRUNCATE_EXISTING, WRITE`.
             None => true,
         };
-        let replaces = paths.len() == 1
+        let replaces = entries.len() == 1
             && receiver.is_none_or(|_| r.name == "<init>")
-            && match (r.owner.as_str(), r.name.as_str()) {
+            && match (owner, name) {
                 (
                     "java/nio/file/Files",
                     "write" | "writeString" | "newOutputStream" | "newBufferedWriter",
@@ -35903,32 +36140,139 @@ impl<H: Host> Runtime<'_, H> {
                 ) => !appending && Self::io_constructor_names_file(r),
                 _ => false,
             };
-        if replaces {
-            self.io_clear_file_unknown(&path);
-            return Ok(None);
+        if replaces && self.io_path_replaceable(&path) {
+            return Ok((None, Some(path)));
         }
-        self.host.unknown_operand_call(r).map(Some)
+        counted(self)
     }
 
     /// A counted call on files (`post_dispatch_counted_taint`): whatever it named may have
-    /// changed, so every path it names is unknown from now on. A call on a stream this model
-    /// has closed is the exception: Java's closed stream throws before it reaches the file
-    /// (`readNBytes(null, 0, 0)` on a closed `FileInputStream` is counted for its message,
-    /// and the file is as it was).
+    /// changed. Review round 3:
+    ///
+    /// * a path it names (not a stream's) is unknown as a path ([`Self::io_mark_path_unknown`]):
+    ///   a counted `copy`, `move` or delete may have created, replaced or removed it. A file
+    ///   stream constructor only loses the file's contents ([`Self::io_mark_file_unknown`]):
+    ///   an open creates at most a regular file;
+    /// * a counted call on a stream loses its file's contents;
+    /// * a counted file-stream constructor's stream keeps its file in `io_stream_paths`, so a
+    ///   second stream or a whole-file call on the file is counted while it is open
+    ///   ([`Self::io_stream_open_on`]), and every later call on it marks the file again;
+    /// * a counted `close` closes the stream, once it marked the file.
+    ///
+    /// A member that only reads the file system ([`Self::io_read_only_file_call`]) marks
+    /// nothing: it changed nothing. A call on a stream this model has closed marks nothing:
+    /// Java's closed stream throws before it reaches the file (`readNBytes(null, 0, 0)` on a closed `FileInputStream` is
+    /// counted for its message, and the file is as it was).
     fn io_mark_counted_call_paths(
         &mut self,
         r: &MethodRef,
         receiver: Option<&Value>,
         args: &[Value],
     ) {
-        if receiver
-            .and_then(expect_ref)
+        let marker = receiver.and_then(expect_ref).cloned();
+        if marker
+            .as_ref()
             .is_some_and(|marker| self.io_closed.contains(marker))
         {
             return;
         }
-        for path in self.io_call_paths(r, receiver, args) {
-            self.io_mark_file_unknown(&path);
+        let stream_owner = matches!(
+            r.owner.as_str(),
+            "java/io/FileInputStream"
+                | "java/io/FileOutputStream"
+                | "java/io/FileReader"
+                | "java/io/FileWriter"
+                | "java/io/PrintWriter"
+                | "java/io/RandomAccessFile"
+                | "java/util/Scanner"
+        );
+        let opens = r.name == "<init>" && stream_owner && Self::io_constructor_names_file(r);
+        if Self::io_read_only_file_call(r) {
+            return;
+        }
+        let entries = self.io_call_path_entries(r, receiver, args);
+        for entry in &entries {
+            if entry.stream || opens {
+                self.io_mark_file_unknown(&entry.canonical);
+            } else {
+                self.io_mark_path_unknown(&entry.canonical);
+            }
+        }
+        if opens && let (Some(marker), Some(entry)) = (marker.as_ref(), entries.first()) {
+            self.io_stream_paths
+                .insert(marker.clone(), entry.canonical.clone());
+            self.io_counted_streams.insert(marker.clone());
+        }
+        if r.name == "close"
+            && r.descriptor == "()V"
+            && let Some(marker) = marker
+            && entries.iter().any(|entry| entry.stream)
+        {
+            self.io_closed.insert(marker);
+        }
+    }
+
+    /// Members that only read the file system (review round 3): counted, they changed
+    /// nothing, so the paths they name keep what the model knows. Every other counted file
+    /// call marks them ([`Self::io_mark_counted_call_paths`]). decaf-hotspot's
+    /// `Boundary.readOnlyFileMember` keeps the same list.
+    fn io_read_only_file_call(r: &MethodRef) -> bool {
+        match r.owner.as_str() {
+            "java/nio/file/Files" => matches!(
+                r.name.as_str(),
+                "size"
+                    | "exists"
+                    | "notExists"
+                    | "isDirectory"
+                    | "isRegularFile"
+                    | "isSymbolicLink"
+                    | "isReadable"
+                    | "isWritable"
+                    | "isExecutable"
+                    | "isHidden"
+                    | "isSameFile"
+                    | "mismatch"
+                    | "readString"
+                    | "readAllBytes"
+                    | "readAllLines"
+                    | "lines"
+                    | "getLastModifiedTime"
+                    | "getAttribute"
+                    | "readAttributes"
+                    | "getOwner"
+                    | "getPosixFilePermissions"
+                    | "probeContentType"
+                    | "readSymbolicLink"
+                    | "getFileStore"
+                    | "list"
+                    | "walk"
+                    | "find"
+                    | "newDirectoryStream"
+                    | "newInputStream"
+                    | "newBufferedReader"
+            ),
+            "java/io/File" => matches!(
+                r.name.as_str(),
+                "exists"
+                    | "isFile"
+                    | "isDirectory"
+                    | "isHidden"
+                    | "length"
+                    | "lastModified"
+                    | "canRead"
+                    | "canWrite"
+                    | "canExecute"
+                    | "list"
+                    | "listFiles"
+                    | "getCanonicalPath"
+                    | "getCanonicalFile"
+                    | "toURI"
+                    | "getTotalSpace"
+                    | "getFreeSpace"
+                    | "getUsableSpace"
+            ),
+            "java/nio/file/Path" => matches!(r.name.as_str(), "toRealPath" | "toUri"),
+            _ => false,
         }
     }
 
@@ -36636,9 +36980,15 @@ impl<H: Host> Runtime<'_, H> {
                         };
                         let key = host_path::sandbox_canonical(&path);
                         let Some(bytes) = self.io_file_bytes.get(&key) else {
+                            // `FileInputStream` names the `File`'s path as written, not the
+                            // absolute path (review round 3: the probe's relative path).
+                            let shown = args
+                                .first()
+                                .and_then(|v| self.io_path_raw(v))
+                                .map_or(path.clone(), str::to_owned);
                             return Err(NativeError::UncaughtException {
                                 class: "java/io/FileNotFoundException".into(),
-                                message: Some(format!("{} (No such file or directory)", path)),
+                                message: Some(format!("{shown} (No such file or directory)")),
                                 frame: None,
                             });
                         };
@@ -37686,7 +38036,15 @@ impl<H: Host> Runtime<'_, H> {
                             None => self.io_count_sink_write(r, &marker)?,
                         }
                     }
-                    ("write", "(I)V") if r.owner == "java/io/FileOutputStream" => {
+                    // Review round 3: `Files.newOutputStream`'s stream reaches here as
+                    // `OutputStream#write(I)V`: its byte, at the stream's own position, as
+                    // the bulk writes (`io_write_binary`) put theirs (a closed one is
+                    // `open_options::invoke_stream`'s).
+                    ("write", "(I)V")
+                        if r.owner == "java/io/FileOutputStream"
+                            || (r.owner == "java/io/OutputStream"
+                                && open_options::is_nio_stream(self, &marker)) =>
+                    {
                         if is_closed {
                             return Err(NativeError::UncaughtException {
                                 class: "java/io/IOException".into(),
@@ -42422,13 +42780,14 @@ impl<H: Host> Runtime<'_, H> {
             };
         }
         // A file whose contents are unknown (`io_unknown_file_gate`): counted before any
-        // model that reads files can answer from the stale copy.
-        if dispatched.is_none()
-            && !jar_body
-            && let Some(value) =
-                invoke_or_catch!(at, self.io_unknown_file_gate(&r, receiver.as_ref(), &args))
-        {
-            dispatched = Some(value);
+        // model that reads files can answer from the stale copy. A replacing open's path is
+        // made known again only after the call returned (`io_known_after`, below).
+        let mut io_known_after = None;
+        if dispatched.is_none() && !jar_body {
+            let (value, known_after) =
+                invoke_or_catch!(at, self.io_unknown_file_gate(&r, receiver.as_ref(), &args));
+            dispatched = value;
+            io_known_after = known_after;
         }
         // SetFromMap inherits AbstractSet.equals. Handle it at
         // the runtime boundary so an argument whose class is a
@@ -43582,6 +43941,12 @@ impl<H: Host> Runtime<'_, H> {
                 value,
             )
         );
+        // The replacing open returned without a count: the file is what it wrote.
+        if let Some(path) = io_known_after
+            && self.host.counted_unknown_calls() == unknown_before
+        {
+            self.io_clear_file_unknown(&path);
+        }
         if value != Value::Void {
             stack.push(value);
         }
@@ -50260,6 +50625,7 @@ mod tests {
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -50350,6 +50716,7 @@ mod tests {
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -57729,6 +58096,7 @@ mandatory = true
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -57968,6 +58336,7 @@ mandatory = true
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -58175,6 +58544,7 @@ mandatory = true
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -58561,6 +58931,7 @@ mandatory = true
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -58888,6 +59259,7 @@ mandatory = true
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -64358,6 +64730,7 @@ mandatory = true
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -64435,6 +64808,7 @@ mandatory = true
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -64759,6 +65133,7 @@ mandatory = true
             io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
+            io_counted_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),

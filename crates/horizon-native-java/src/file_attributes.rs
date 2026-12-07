@@ -76,6 +76,17 @@ const LOADER_DIRECTORIES: &[&str] = &[
     "/horizon/defaultconfigs",
 ];
 
+/// Whether canonical `path` is one of [`LOADER_DIRECTORIES`] or below one: the part of the
+/// file system the model answers for (review round 3: `/etc`, `/` and `/horizon/x` are not).
+pub(crate) fn within_modelled_roots(path: &str) -> bool {
+    LOADER_DIRECTORIES.iter().any(|root| {
+        path == *root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 /// What [`Runtime::delete_path`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Deletion {

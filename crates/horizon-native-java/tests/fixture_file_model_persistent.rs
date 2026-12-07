@@ -65,6 +65,21 @@ public final class Probe {
         }
     }
 
+    /** {@link #canonical} on paths the model owns: no `..`, a leading `.` only. */
+    public static String canonicalKnown() {
+        try {
+            Files.writeString(Path.of("b"), "x");
+            Path path = Path.of("./b");
+            return new File("./b").getAbsolutePath() + "|"
+                + new File("./b").getCanonicalPath() + "|"
+                + path.toAbsolutePath() + "|" + path.toRealPath() + "|"
+                + new File(".//b").getCanonicalPath() + "|"
+                + Files.readString(Path.of("b"));
+        } catch (IOException error) {
+            return "canonical-failed";
+        }
+    }
+
     public static String openNew() {
         try {
             FileWriter writer = new FileWriter("open.txt");
@@ -137,11 +152,58 @@ fn canonical_paths_are_lexical_and_unclosed_writers_open_files() {
         &[("demo/Probe.java", PROBE)],
     );
     let mut host = fixture.jar.seed_host(StdHost::new());
+    // Review round 3: a path with a `..` segment depends on what each segment names (JDK 25
+    // throws `NoSuchFileException: a/../b` from the write, `a` being missing), so every file
+    // call on one is counted; `getAbsolutePath` is string arithmetic and answers. The first
+    // counted value the probe uses is the canonical path.
+    let error = fixture
+        .jar
+        .invoke_method_with_args(
+            "demo/Probe",
+            "canonical",
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        )
+        .unwrap_err();
     assert_eq!(
-        fixture.text_on(&mut host, "canonical"),
-        "/horizon/game/a/../b|/horizon/game/b|/horizon/game/a/../b|/horizon/game/b|/horizon/game/b|x"
+        error.to_string(),
+        "unknown value from counted host call java/io/File#getCanonicalPath()Ljava/lang/String; was used"
     );
-    assert_eq!(fixture.text_on(&mut host, "openNew"), "true|0");
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![
+            ("java/io/File#getCanonicalPath()Ljava/lang/String;".to_owned(), 2),
+            // The concatenation's `String.valueOf` of the counted `toRealPath` path.
+            ("java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".to_owned(), 1),
+            ("java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;".to_owned(), 1),
+            (
+                "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;"
+                    .to_owned(),
+                1
+            ),
+            ("java/nio/file/Path#toRealPath([Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;".to_owned(), 1),
+        ]
+    );
+    // JDK 25 in a working directory C printed `C/./b|C/b|C/./b|C/b|C/b|x`.
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    assert_eq!(
+        fixture.text_on(&mut host, "canonicalKnown"),
+        "/horizon/game/./b|/horizon/game/b|/horizon/game/./b|/horizon/game/b|/horizon/game/b|x"
+    );
+    assert_eq!(host.unknown_host_calls(), vec![]);
+    // Review round 3 (H6): `exists` and `length` under the writer `openNew` leaves open are
+    // counted (JDK 25: `true|0`, the encoder holding "abc"); the text is the counted
+    // placeholders', so only the table is the answer.
+    fixture.text_on(&mut host, "openNew");
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![
+            ("java/io/File#exists()Z".to_owned(), 1),
+            ("java/io/File#length()J".to_owned(), 1),
+        ]
+    );
     assert_eq!(fixture.text_on(&mut host, "readOpen"), "|0");
     assert_eq!(fixture.text_on(&mut host, "seedExisting"), "seeded");
     assert_eq!(fixture.text_on(&mut host, "openExisting"), "opened");
