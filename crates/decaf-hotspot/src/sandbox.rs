@@ -751,7 +751,7 @@ mod tests {
             .map_err(|_| crate::java_error(&mut env))
             .unwrap();
         let cache_root = env.new_string(scratch.0.to_str().unwrap()).unwrap();
-        for probe in ["check", "classPath"] {
+        for probe in ["check", "classPath", "optplan"] {
             env.call_static_method(
                 "decaf/rt/CacheProbe",
                 probe,

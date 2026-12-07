@@ -24,6 +24,7 @@ import java.util.StringTokenizer;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -87,6 +88,8 @@ final class JarIndex {
     private final Map<String, int[]> packages;
     /** One loader per jar of {@link #order}, made on first use. */
     private final AtomicReferenceArray<URLClassLoader> single;
+    /** Guards {@link #single} lookups (read lock) against {@link #releaseIdleLoaders}/{@link #close} (write lock). */
+    private final ReentrantReadWriteLock loaderLock = new ReentrantReadWriteLock();
     /** Small LRU of open {@link JarFile}s for fast entry reads without retaining hundreds of CENs. */
     private final LinkedHashMap<Integer, JarFile> openJars = new LinkedHashMap<>(MAX_OPEN_JARS * 2, 0.75f, true);
     private final URL[] order;
@@ -264,11 +267,17 @@ final class JarIndex {
         finds.incrementAndGet();
         int[] jars = packages.get(packageOf(name));
         if (jars == null) return null;
-        for (int position : jars) {
-            URL url = loader(position).findResource(name);
-            if (url != null && url.toExternalForm().startsWith(prefixes[position])) return url;
+        loaderLock.readLock().lock();
+        try {
+            if (closed) return UNKNOWN;
+            for (int position : jars) {
+                URL url = loader(position).findResource(name);
+                if (url != null && url.toExternalForm().startsWith(prefixes[position])) return url;
+            }
+            return null;
+        } finally {
+            loaderLock.readLock().unlock();
         }
-        return null;
     }
 
     /** {@code findResources(name)}'s answer, or null to fall back to {@code URLClassLoader}. */
@@ -277,9 +286,15 @@ final class JarIndex {
         int[] jars = packages.get(packageOf(name));
         if (jars == null) return Collections.emptyEnumeration();
         var found = new ArrayList<URL>(jars.length);
-        for (int position : jars) {
-            URL url = loader(position).findResource(name);
-            if (url != null && url.toExternalForm().startsWith(prefixes[position])) found.add(url);
+        loaderLock.readLock().lock();
+        try {
+            if (closed) return null;
+            for (int position : jars) {
+                URL url = loader(position).findResource(name);
+                if (url != null && url.toExternalForm().startsWith(prefixes[position])) found.add(url);
+            }
+        } finally {
+            loaderLock.readLock().unlock();
         }
         return Collections.enumeration(found);
     }
@@ -363,6 +378,12 @@ final class JarIndex {
         return new ByteArrayInputStream(data);
     }
 
+    int openJarCount() {
+        synchronized (openJars) {
+            return openJars.size();
+        }
+    }
+
     /** Close idle per-jar loaders and open JarFile handles so their ZIP CEN tables can be freed. */
     void releaseIdleLoaders() {
         synchronized (openJars) {
@@ -375,23 +396,44 @@ final class JarIndex {
             }
             openJars.clear();
         }
-        synchronized (single) {
-            for (int i = 0; i < single.length(); i++) {
-                URLClassLoader loader = single.getAndSet(i, null);
-                if (loader == null) continue;
-                try {
-                    loader.close();
-                } catch (IOException ignored) {
-                    // Read-only single-jar loader; recreated on demand in loader(position).
+        loaderLock.writeLock().lock();
+        try {
+            synchronized (single) {
+                for (int i = 0; i < single.length(); i++) {
+                    URLClassLoader loader = single.getAndSet(i, null);
+                    if (loader == null) continue;
+                    try {
+                        loader.close();
+                    } catch (IOException ignored) {
+                        // Read-only single-jar loader; recreated on demand in loader(position).
+                    }
                 }
             }
+        } finally {
+            loaderLock.writeLock().unlock();
         }
     }
 
     /** From now on every lookup goes to {@code URLClassLoader} ({@link #UNKNOWN}). */
     void close() throws IOException {
-        closed = true;
         IOException first = null;
+        loaderLock.writeLock().lock();
+        try {
+            closed = true;
+            synchronized (single) {
+                for (int i = 0; i < single.length(); i++) {
+                    URLClassLoader loader = single.getAndSet(i, null);
+                    if (loader == null) continue;
+                    try {
+                        loader.close();
+                    } catch (IOException e) {
+                        if (first == null) first = e;
+                    }
+                }
+            }
+        } finally {
+            loaderLock.writeLock().unlock();
+        }
         synchronized (openJars) {
             for (JarFile jf : openJars.values()) {
                 try {
@@ -401,17 +443,6 @@ final class JarIndex {
                 }
             }
             openJars.clear();
-        }
-        synchronized (single) {
-            for (int i = 0; i < single.length(); i++) {
-                URLClassLoader loader = single.get(i);
-                if (loader == null) continue;
-                try {
-                    loader.close();
-                } catch (IOException e) {
-                    if (first == null) first = e;
-                }
-            }
         }
         if (first != null) throw first;
     }

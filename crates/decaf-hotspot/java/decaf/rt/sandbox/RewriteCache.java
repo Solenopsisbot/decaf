@@ -95,7 +95,7 @@ public final class RewriteCache {
     }
 
     private final Map<Path, JarCache> jars = new LinkedHashMap<>();
-    private final Map<String, JarCache> resolved = new HashMap<>();
+    private final ConcurrentHashMap<String, Optional<JarCache>> resolved = new ConcurrentHashMap<>();
     private final ClassInputs inputs;
 
     /** Jar metadata already collected during {@code JarIndex.of}, avoiding a second full zip scan. */
@@ -303,15 +303,14 @@ public final class RewriteCache {
     }
 
     private JarCache forSource(String source) {
-        if (resolved.containsKey(source)) return resolved.get(source);
-        JarCache cache = null;
-        try {
-            cache = jars.get(Path.of(URI.create(source)).toAbsolutePath().normalize());
-        } catch (Exception notAFile) {
-            // A resource outside the loader's own jars is never cached.
-        }
-        resolved.put(source, cache);
-        return cache;
+        return resolved.computeIfAbsent(source, key -> {
+            try {
+                return Optional.ofNullable(jars.get(Path.of(URI.create(key)).toAbsolutePath().normalize()));
+            } catch (Exception notAFile) {
+                // A resource outside the loader's own jars is never cached.
+                return Optional.empty();
+            }
+        }).orElse(null);
     }
 
     /** H7: the fingerprint of the parent jar or directory a resource comes from, for the weave context. */

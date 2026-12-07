@@ -153,7 +153,7 @@ public class ModClassLoader extends URLClassLoader {
         if (shimDigest != null) {
             var shimIndex = ShimFields.index(parent, shimDigest);
             shims = shimIndex.classes();
-            fullFields = new ShimFields(this, inputs, shimIndex);
+            fullFields = new ShimFields(this, parent, inputs, shimIndex);
             return;
         }
         byte[] raw = Files.readAllBytes(factsPath);
@@ -200,7 +200,7 @@ public class ModClassLoader extends URLClassLoader {
             enumConstants.clear();
             var shimIndex = ShimFields.index(parent, shimDigest);
             shims = shimIndex.classes();
-            fullFields = new ShimFields(this, inputs, shimIndex);
+            fullFields = new ShimFields(this, parent, inputs, shimIndex);
             return;
         }
         fullFields = null;

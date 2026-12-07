@@ -25,20 +25,20 @@ final class ShimFields {
      * be cleared after startup.
      */
     static final class Index {
-        private final ClassLoader parent;
         private final String path;
         private final Map<String, Boolean> classes;
         private volatile Set<String> overridden;
 
-        Index(ClassLoader parent, String path, Map<String, Boolean> classes) {
-            this.parent = parent;
+        Index(String path, Map<String, Boolean> classes) {
             this.path = path;
             this.classes = classes;
         }
 
         Map<String, Boolean> classes() { return classes; }
 
-        Set<String> overridden() {
+        boolean hasOverridden() { return overridden != null; }
+
+        Set<String> overridden(ClassLoader parent) {
             Set<String> set = overridden;
             if (set != null) return set;
             synchronized (this) {
@@ -69,12 +69,14 @@ final class ShimFields {
     private final Map<String, Boolean> modClasses = new ConcurrentHashMap<>();
     private final Index index;
     private final ClassLoader loader;
+    private final ClassLoader parent;
     private final ClassInputs inputs;
     private final Map<String, Boolean> shims;
     private final Map<String, Optional<Node>> nodes = new ConcurrentHashMap<>();
 
-    ShimFields(ClassLoader loader, ClassInputs inputs, Index index) {
+    ShimFields(ClassLoader loader, ClassLoader parent, ClassInputs inputs, Index index) {
         this.loader = loader;
+        this.parent = parent;
         this.inputs = inputs;
         this.index = index;
         this.shims = index.classes();
@@ -101,7 +103,7 @@ final class ShimFields {
                 for (String row; (row = rows.readLine()) != null; ) {
                     if (!row.startsWith("D ")) classes.put(row.substring(2), row.charAt(0) == 'I');
                 }
-                index = new Index(parent, path, classes);
+                index = new Index(path, classes);
                 byDigest.put(digest, index);
                 return index;
             }
@@ -185,7 +187,7 @@ final class ShimFields {
         var node = node(owner).orElseThrow();
         if (node.methods.contains(key)) {
             boolean virtual = call.opcode() == Opcode.INVOKEVIRTUAL || call.opcode() == Opcode.INVOKEINTERFACE;
-            return virtual && (node.iface || index.overridden().contains(owner + "#" + key.name + key.descriptor)) ? owner : null;
+            return virtual && (node.iface || index.overridden(parent).contains(owner + "#" + key.name + key.descriptor)) ? owner : null;
         }
         if (declaresShimMethod(node.parent, key, new HashSet<>())
                 || node.interfaces.stream().anyMatch(i -> declaresShimMethod(i, key, new HashSet<>()))) return owner;

@@ -2,15 +2,25 @@ package decaf.rt;
 
 import static java.lang.constant.ConstantDescs.CD_boolean;
 import static java.lang.constant.ConstantDescs.CD_long;
+import static java.lang.constant.ConstantDescs.CD_void;
 
+import decaf.rt.sandbox.ClassInputs;
+import decaf.rt.sandbox.RewriteCache;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
+import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
+import java.lang.ref.WeakReference;
 import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
@@ -256,6 +266,338 @@ public final class CacheProbe {
             byte[] bytes = loader.transform(caller);
             if (loader.cacheHits != hits) throw new AssertionError("cache hits " + loader.cacheHits + " != " + hits);
             return bytes;
+        }
+    }
+
+    /**
+     * Regression probes for hotspot-optplan review items:
+     * <ul>
+     *   <li>{@code RewriteCache.entryKey} across different PID temp dirs;</li>
+     *   <li>same-named nested jars with different content (no collision);</li>
+     *   <li>woven vs unwoven keys in the same jar cache;</li>
+     *   <li>{@code releaseMemory()} followed by {@code store()} preserving prior entries;</li>
+     *   <li>concurrent {@code RewriteCache.forSource} across parallel loader threads;</li>
+     *   <li>lazy {@code ShimFields} overridden load, clear, reload, and WeakHashMap parent GC.</li>
+     * </ul>
+     */
+    public static void optplan(String scratch) throws Exception {
+        Path root = Files.createDirectory(Path.of(scratch, "optplan-probe"));
+        Path cache = root.resolve("cache");
+        String old = System.setProperty("decaf.rewrite.cache", cache.toString());
+        try {
+            checkNestedPidAndSameNameNoCollision(root);
+            checkWovenVsUnwovenAndReleaseThenStore(root);
+            checkConcurrentForSource(root);
+            checkLazyShimFieldsAndWeakParent(root);
+        } finally {
+            restore(old);
+        }
+    }
+
+    private static void checkNestedPidAndSameNameNoCollision(Path root) throws Exception {
+        Path facts = Files.writeString(root.resolve("facts-nested"), "");
+        var cf = ClassFile.of();
+        ClassDesc base = ClassDesc.of("nestedprobe.Base");
+        byte[] inherited = cf.build(base, cb -> cb.withSuperclass(ClassDesc.of("java.io.File")));
+        byte[] declared = cf.build(base, cb -> cb.withSuperclass(ClassDesc.of("java.io.File"))
+                .withMethodBody("exists", MethodTypeDesc.of(CD_boolean), ClassFile.ACC_PUBLIC,
+                        code -> code.iconst_1().ireturn()));
+        byte[] caller = cf.build(ClassDesc.of("nestedprobe.Caller"), cb -> cb
+                .withMethodBody("call", MethodTypeDesc.of(CD_boolean, base), ClassFile.ACC_STATIC,
+                        code -> code.aload(0).invokevirtual(base, "exists",
+                                MethodTypeDesc.of(CD_boolean)).ireturn()));
+
+        // 1) Identical nested jar extracted under two different PID temp dirs must hit the cache.
+        Path pid1 = Files.createDirectories(root.resolve("decaf-nested-1001"));
+        Path pid2 = Files.createDirectories(root.resolve("decaf-nested-2002"));
+        Path jar1 = pid1.resolve("nested.jar");
+        Path jar2 = pid2.resolve("nested.jar");
+        makeMultiJar(jar1, new String[] {"nestedprobe/Base.class", "nestedprobe/Caller.class"},
+                new byte[][] {inherited, caller});
+        Files.copy(jar1, jar2);
+
+        byte[] rewritten;
+        try (var l1 = new ModClassLoader(new String[] {jar1.toString()}, facts.toString(),
+                CacheProbe.class.getClassLoader())) {
+            URL u1 = l1.findResource("nestedprobe/Caller.class");
+            rewritten = l1.transform(caller, u1);
+            if (l1.cacheHits != 0) throw new AssertionError("cold nested jar expected 0 hits");
+            if (Arrays.equals(rewritten, caller)) throw new AssertionError("expected rewrite for inherited exists()");
+        }
+        try (var l2 = new ModClassLoader(new String[] {jar2.toString()}, facts.toString(),
+                CacheProbe.class.getClassLoader())) {
+            URL u2 = l2.findResource("nestedprobe/Caller.class");
+            byte[] hit = l2.transform(caller, u2);
+            if (l2.cacheHits != 1) {
+                throw new AssertionError("different PID temp dir must hit cache, got hits=" + l2.cacheHits);
+            }
+            if (!Arrays.equals(hit, rewritten)) throw new AssertionError("cached bytes differed across PID dirs");
+        }
+
+        // 2) Same-named nested jar with DIFFERENT content must NEVER collide with jar1's cache entry.
+        Path pid3 = Files.createDirectories(root.resolve("decaf-nested-3003"));
+        Path jarDifferent = pid3.resolve("nested.jar");
+        makeMultiJar(jarDifferent, new String[] {"nestedprobe/Base.class", "nestedprobe/Caller.class"},
+                new byte[][] {declared, caller});
+        try (var l3 = new ModClassLoader(new String[] {jarDifferent.toString()}, facts.toString(),
+                CacheProbe.class.getClassLoader())) {
+            URL u3 = l3.findResource("nestedprobe/Caller.class");
+            byte[] passThrough = l3.transform(caller, u3);
+            if (l3.cacheHits != 0) {
+                throw new AssertionError("different content in same-named jar must miss, got hits=" + l3.cacheHits);
+            }
+            if (!Arrays.equals(passThrough, caller)) {
+                throw new AssertionError("same-named jar with declared exists() must not get rewritten bytes");
+            }
+        }
+        // Re-check jar1's cache entry is still intact and hits cleanly.
+        try (var l1Again = new ModClassLoader(new String[] {jar1.toString()}, facts.toString(),
+                CacheProbe.class.getClassLoader())) {
+            URL u1 = l1Again.findResource("nestedprobe/Caller.class");
+            byte[] hit = l1Again.transform(caller, u1);
+            if (l1Again.cacheHits != 1 || !Arrays.equals(hit, rewritten)) {
+                throw new AssertionError("original jar cache entry corrupted by same-named jar");
+            }
+        }
+
+        // 3) Two same-named jars with different content in the SAME pack get distinct JarCache objects.
+        URL uA = new URL("jar:" + jar1.toUri().toURL().toExternalForm() + "!/nestedprobe/Caller.class");
+        URL uB = new URL("jar:" + jarDifferent.toUri().toURL().toExternalForm() + "!/nestedprobe/Caller.class");
+        var inputs = new ClassInputs(n -> null);
+        var packCache = new RewriteCache(inputs, facts,
+                new URL[] {jar1.toUri().toURL(), jarDifferent.toUri().toURL()},
+                ModClassLoader.class, "");
+        RewriteCache.JarCache jcA = packCache.forClass(RewriteCache.key(uA, null));
+        RewriteCache.JarCache jcB = packCache.forClass(RewriteCache.key(uB, null));
+        if (jcA == null || jcB == null || jcA == jcB) {
+            throw new AssertionError("same-named jars with different content must have distinct JarCaches");
+        }
+        byte[] payA = "payload-A".getBytes(StandardCharsets.UTF_8);
+        byte[] payB = "payload-B".getBytes(StandardCharsets.UTF_8);
+        jcA.store(RewriteCache.key(uA, null), Set.of(), caller, payA);
+        jcB.store(RewriteCache.key(uB, null), Set.of(), caller, payB);
+        packCache.releaseMemory();
+        var packReload = new RewriteCache(new ClassInputs(n -> null), facts,
+                new URL[] {jar1.toUri().toURL(), jarDifferent.toUri().toURL()},
+                ModClassLoader.class, "");
+        byte[] gotA = packReload.forClass(RewriteCache.key(uA, null)).lookup(RewriteCache.key(uA, null), caller);
+        byte[] gotB = packReload.forClass(RewriteCache.key(uB, null)).lookup(RewriteCache.key(uB, null), caller);
+        if (!Arrays.equals(gotA, payA) || !Arrays.equals(gotB, payB)) {
+            throw new AssertionError("same-named jars in same pack collided in cache");
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void checkWovenVsUnwovenAndReleaseThenStore(Path root) throws Exception {
+        Path facts = Files.writeString(root.resolve("facts-woven"), "");
+        Path d1 = Files.createDirectories(root.resolve("woven-pid-1"));
+        Path d2 = Files.createDirectories(root.resolve("woven-pid-2"));
+        Path jar1 = d1.resolve("mod.jar");
+        Path jar2 = d2.resolve("mod.jar");
+        byte[] origA = "orig-A".getBytes(StandardCharsets.UTF_8);
+        byte[] origB = "orig-B".getBytes(StandardCharsets.UTF_8);
+        makeMultiJar(jar1, new String[] {"w/A.class", "w/B.class"}, new byte[][] {origA, origB});
+        Files.copy(jar1, jar2);
+
+        URL u1A = new URL("jar:" + jar1.toUri().toURL().toExternalForm() + "!/w/A.class");
+        URL u1B = new URL("jar:" + jar1.toUri().toURL().toExternalForm() + "!/w/B.class");
+        URL u2A = new URL("jar:" + jar2.toUri().toURL().toExternalForm() + "!/w/A.class");
+        URL u2B = new URL("jar:" + jar2.toUri().toURL().toExternalForm() + "!/w/B.class");
+
+        byte[] unwovenOut = "rewritten-unwoven-A".getBytes(StandardCharsets.UTF_8);
+        byte[] woven1In = "woven-input-1".getBytes(StandardCharsets.UTF_8);
+        byte[] woven1Out = "rewritten-woven-1".getBytes(StandardCharsets.UTF_8);
+        byte[] woven2In = "woven-input-2".getBytes(StandardCharsets.UTF_8);
+        byte[] woven2Out = "rewritten-woven-2".getBytes(StandardCharsets.UTF_8);
+        byte[] outB = "rewritten-B".getBytes(StandardCharsets.UTF_8);
+
+        String kUnwoven1 = RewriteCache.key(u1A, null);
+        String kWoven1a = kUnwoven1 + "\nmixin " + ClassInputs.digest(woven1In);
+        String kWoven1b = kUnwoven1 + "\nmixin " + ClassInputs.digest(woven2In);
+        String kB1 = RewriteCache.key(u1B, null);
+
+        var cache1 = new RewriteCache(new ClassInputs(n -> null), facts,
+                new URL[] {jar1.toUri().toURL()}, ModClassLoader.class, "ctx");
+        var jc1 = cache1.forClass(kUnwoven1);
+        jc1.store(kUnwoven1, Set.of(), origA, unwovenOut);
+        jc1.store(kWoven1a, Set.of(), woven1In, woven1Out);
+        // releaseMemory() flushes {unwoven, woven1} and clears in-memory entries (loaded = false).
+        cache1.releaseMemory();
+        // Subsequent store() on the SAME cache must reload prior entries before writing so none are lost.
+        jc1.store(kWoven1b, Set.of(), woven2In, woven2Out);
+        jc1.store(kB1, Set.of(), origB, outB);
+        cache1.releaseMemory();
+
+        // Reload in a fresh RewriteCache from a DIFFERENT PID directory (jar2) and verify all 4 entries.
+        String kUnwoven2 = RewriteCache.key(u2A, null);
+        String kWoven2a = kUnwoven2 + "\nmixin " + ClassInputs.digest(woven1In);
+        String kWoven2b = kUnwoven2 + "\nmixin " + ClassInputs.digest(woven2In);
+        String kB2 = RewriteCache.key(u2B, null);
+
+        var cache2 = new RewriteCache(new ClassInputs(n -> null), facts,
+                new URL[] {jar2.toUri().toURL()}, ModClassLoader.class, "ctx");
+        var jc2 = cache2.forClass(kUnwoven2);
+        if (!Arrays.equals(jc2.lookup(kUnwoven2, origA), unwovenOut)) {
+            throw new AssertionError("unwoven entry missing or overwritten after releaseMemory()+store()");
+        }
+        if (!Arrays.equals(jc2.lookup(kWoven2a, woven1In), woven1Out)) {
+            throw new AssertionError("woven1 entry missing or collided after releaseMemory()+store()");
+        }
+        if (!Arrays.equals(jc2.lookup(kWoven2b, woven2In), woven2Out)) {
+            throw new AssertionError("woven2 entry missing after releaseMemory()+store()");
+        }
+        if (!Arrays.equals(jc2.lookup(kB2, origB), outB)) {
+            throw new AssertionError("post-release store() entry B missing");
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void checkConcurrentForSource(Path root) throws Exception {
+        Path concDir = Files.createDirectories(root.resolve("concurrent-cache"));
+        Path facts = Files.writeString(concDir.resolve("facts"), "");
+        int nJars = 24;
+        URL[] urls = new URL[nJars];
+        URL[] entryUrls = new URL[nJars];
+        URL[] unknownUrls = new URL[nJars];
+        for (int i = 0; i < nJars; i++) {
+            Path p = concDir.resolve("m" + i + ".jar");
+            makeJar(p, "c/M" + i + ".class", ("m" + i).getBytes(StandardCharsets.UTF_8));
+            urls[i] = p.toUri().toURL();
+            entryUrls[i] = new URL("jar:" + urls[i].toExternalForm() + "!/c/M" + i + ".class");
+            unknownUrls[i] = new URL("jar:file:/nonexistent/other-" + i + ".jar!/c/X" + i + ".class");
+        }
+        var inputs = new ClassInputs(name -> {
+            if (name.startsWith("c/M") && name.endsWith(".class")) {
+                int idx = Integer.parseInt(name.substring(3, name.length() - 6));
+                return entryUrls[idx];
+            }
+            return null;
+        });
+        var cache = new RewriteCache(inputs, facts, urls, ModClassLoader.class, "");
+        int nThreads = 8;
+        var start = new CountDownLatch(1);
+        var failure = new AtomicReference<Throwable>();
+        Thread[] threads = new Thread[nThreads];
+        for (int t = 0; t < nThreads; t++) {
+            final int tid = t;
+            threads[t] = new Thread(() -> {
+                try {
+                    start.await();
+                    for (int iter = 0; iter < 400; iter++) {
+                        int idx = (iter + tid * 7) % nJars;
+                        var prev = inputs.begin();
+                        try {
+                            byte[] b = inputs.bytes("c/M" + idx);
+                            if (b == null) throw new AssertionError("missing bytes for c/M" + idx);
+                        } finally {
+                            inputs.end(prev);
+                        }
+                        if (cache.forClass(RewriteCache.key(entryUrls[idx], null)) == null) {
+                            throw new AssertionError("expected JarCache for local jar " + idx);
+                        }
+                        if (cache.forClass(RewriteCache.key(unknownUrls[idx], null)) != null) {
+                            throw new AssertionError("expected null JarCache for unknown jar " + idx);
+                        }
+                    }
+                } catch (Throwable err) {
+                    failure.compareAndSet(null, err);
+                }
+            }, "rewrite-cache-worker-" + t);
+            threads[t].start();
+        }
+        start.countDown();
+        for (Thread th : threads) th.join();
+        if (failure.get() != null) {
+            throw new AssertionError("concurrent RewriteCache.forSource failed", failure.get());
+        }
+    }
+
+    private static void checkLazyShimFieldsAndWeakParent(Path root) throws Exception {
+        Path shimDir = Files.createDirectories(root.resolve("shim-fields"));
+        String digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        var cf = ClassFile.of();
+        ClassDesc shimDesc = ClassDesc.of("shimprobe.BaseShim");
+        byte[] shimBytes = cf.build(shimDesc, cb -> cb
+                .withFlags(ClassFile.ACC_PUBLIC)
+                .withMethodBody("tick", MethodTypeDesc.of(CD_void), ClassFile.ACC_PUBLIC,
+                        code -> code.return_()));
+        byte[] callerBytes = cf.build(ClassDesc.of("shimprobe.Caller"), cb -> cb
+                .withFlags(ClassFile.ACC_PUBLIC)
+                .withMethodBody("run", MethodTypeDesc.of(CD_void, shimDesc),
+                        ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
+                        code -> code.aload(0).invokevirtual(shimDesc, "tick",
+                                MethodTypeDesc.of(CD_void)).return_()));
+        String indexText = "C shimprobe/BaseShim\nI shimprobe/IfaceShim\nD shimprobe/BaseShim#tick()V\n";
+        Path shimJar = shimDir.resolve("shims.jar");
+        makeMultiJar(shimJar,
+                new String[] {"META-INF/decaf/shims/" + digest, "shimprobe/BaseShim.class"},
+                new byte[][] {indexText.getBytes(StandardCharsets.UTF_8), shimBytes});
+        InvokeInstruction tickCall = cf.parse(callerBytes).methods().getFirst().code().orElseThrow()
+                .elementStream().filter(InvokeInstruction.class::isInstance)
+                .map(InvokeInstruction.class::cast).findFirst().orElseThrow();
+
+        // 1) Lazy load, clear, and reload of ShimFields.Index.overridden.
+        try (var parent = new URLClassLoader(new URL[] {shimJar.toUri().toURL()}, null)) {
+            ShimFields.Index idx = ShimFields.index(parent, digest);
+            if (!Boolean.FALSE.equals(idx.classes().get("shimprobe/BaseShim"))
+                    || !Boolean.TRUE.equals(idx.classes().get("shimprobe/IfaceShim"))) {
+                throw new AssertionError("unexpected ShimFields classes map: " + idx.classes());
+            }
+            if (idx.hasOverridden()) {
+                throw new AssertionError("ShimFields.Index.overridden must be loaded lazily");
+            }
+            var inputs = new ClassInputs(parent::getResource);
+            var sf = new ShimFields(parent, parent, inputs, idx);
+            String routed = sf.routedOwner(tickCall);
+            if (!"shimprobe/BaseShim".equals(routed)) {
+                throw new AssertionError("expected routedOwner=shimprobe/BaseShim, got " + routed);
+            }
+            if (!idx.hasOverridden()) {
+                throw new AssertionError("overridden set should be loaded after routedOwner()");
+            }
+            sf.clearTransientCaches();
+            if (idx.hasOverridden()) {
+                throw new AssertionError("clearTransientCaches() must clear overridden set");
+            }
+            String reloaded = sf.routedOwner(tickCall);
+            if (!"shimprobe/BaseShim".equals(reloaded) || !idx.hasOverridden()) {
+                throw new AssertionError("overridden set failed to reload after clear: " + reloaded);
+            }
+
+            // 2) WeakHashMap entry must NOT be strongly retained by ShimFields.Index.
+            WeakReference<?>[] refs = createWeakShimParent(shimJar, digest);
+            for (int i = 0; i < 30 && (refs[0].get() != null || refs[1].get() != null); i++) {
+                byte[] pressure = new byte[1 << 20];
+                if (pressure.length == 0) break;
+                System.gc();
+                // Access INDEXES so WeakHashMap expunges stale entries once the key is cleared.
+                ShimFields.index(parent, digest);
+                Thread.sleep(10);
+            }
+            if (refs[0].get() != null || refs[1].get() != null) {
+                throw new AssertionError("ShimFields.INDEXES strongly retained parent ClassLoader: parent="
+                        + refs[0].get() + ", index=" + refs[1].get());
+            }
+        }
+    }
+
+    private static WeakReference<?>[] createWeakShimParent(Path shimJar, String digest) throws Exception {
+        URLClassLoader tempParent = new URLClassLoader(new URL[] {shimJar.toUri().toURL()}, null);
+        ShimFields.Index idx = ShimFields.index(tempParent, digest);
+        if (!idx.overridden(tempParent).contains("shimprobe/BaseShim#tick()V")) {
+            throw new AssertionError("temp parent failed to load overridden");
+        }
+        tempParent.close();
+        return new WeakReference<?>[] {new WeakReference<>(tempParent), new WeakReference<>(idx)};
+    }
+
+    private static void makeMultiJar(Path file, String[] names, byte[][] payloads) throws Exception {
+        try (var jar = new JarOutputStream(Files.newOutputStream(file))) {
+            for (int i = 0; i < names.length; i++) {
+                jar.putNextEntry(new JarEntry(names[i]));
+                jar.write(payloads[i]);
+                jar.closeEntry();
+            }
         }
     }
 }

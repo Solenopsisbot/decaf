@@ -287,8 +287,24 @@ fn strings(env: &mut JNIEnv, method: &str) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{mixinextras_matches, side_configs};
+    use super::{config_rows, mixinextras_matches, side_configs};
     use serde_json::json;
+    use std::io::Write;
+    use std::path::Path;
+
+    fn write_fabric_jar(path: &Path, metadata: Option<&str>) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        if let Some(json_text) = metadata {
+            zip.start_file("fabric.mod.json", opts).unwrap();
+            zip.write_all(json_text.as_bytes()).unwrap();
+        } else {
+            zip.start_file("META-INF/MANIFEST.MF", opts).unwrap();
+            zip.write_all(b"Manifest-Version: 1.0\n").unwrap();
+        }
+        zip.finish().unwrap();
+    }
 
     #[test]
     fn only_the_hosts_mixinextras_runs() {
@@ -324,5 +340,81 @@ mod tests {
             side_configs(&metadata, true),
             ["both.json", "client.json", "star.json", "plain.json"]
         );
+    }
+
+    #[test]
+    fn config_rows_parallel_order_and_first_error_are_deterministic() {
+        let dir = std::env::temp_dir().join(format!(
+            "decaf-mixin-config-rows-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 8 valid jars in non-sequential order: verify parallel config_rows preserves exact order
+        // on both server and client sides across repeated runs.
+        let mut paths = Vec::new();
+        for i in 0..8usize {
+            let p = dir.join(format!("mod_{i}.jar"));
+            let meta = json!({
+                "id": format!("mod_{i}"),
+                "version": "1.0.0",
+                "mixins": [
+                    format!("m{i}_both.json"),
+                    {"config": format!("m{i}_server.json"), "environment": "server"},
+                    {"config": format!("m{i}_client.json"), "environment": "client"}
+                ]
+            });
+            write_fabric_jar(&p, Some(&meta.to_string()));
+            paths.push(p.to_string_lossy().into_owned());
+        }
+        let order = [5, 2, 7, 0, 4, 1, 6, 3];
+        for client in [false, true] {
+            let mut expected = Vec::new();
+            for &idx in &order {
+                expected.extend(config_rows(&paths, [idx], client).unwrap());
+            }
+            assert_eq!(expected.len(), order.len() * 2 * 4);
+            for _ in 0..16 {
+                let actual = config_rows(&paths, order.iter().copied(), client).unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+
+        // 8 jars where multiple entries in `order` fail (positions 2, 4, and 6): must always report
+        // the exact first failing jar in `order` regardless of worker thread scheduling.
+        let mut fail_paths = Vec::new();
+        for i in 0..8usize {
+            let p = dir.join(format!("fail_{i}.jar"));
+            match i {
+                // order[2] == 7 -> first error: incompatible bundled MixinExtras
+                7 => write_fabric_jar(
+                    &p,
+                    Some(&json!({"id": "mixinextras", "version": "0.9.0"}).to_string()),
+                ),
+                // order[4] == 4 -> second error: missing fabric.mod.json
+                4 => write_fabric_jar(&p, None),
+                // order[6] == 6 -> third error: malformed JSON
+                6 => write_fabric_jar(&p, Some("{not valid json")),
+                _ => write_fabric_jar(
+                    &p,
+                    Some(&json!({"id": format!("ok_{i}"), "version": "1.0.0"}).to_string()),
+                ),
+            }
+            fail_paths.push(p.to_string_lossy().into_owned());
+        }
+        let first_fail_path = &fail_paths[order[2]];
+        for _ in 0..16 {
+            let err = config_rows(&fail_paths, order.iter().copied(), false).unwrap_err();
+            assert!(
+                err.contains(first_fail_path) && err.contains("MixinExtras 0.9.0"),
+                "expected first-in-order error for {first_fail_path}, got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
