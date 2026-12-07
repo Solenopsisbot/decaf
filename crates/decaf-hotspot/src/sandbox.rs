@@ -896,6 +896,31 @@ fn to_java<'l>(
     }
 }
 
+/// The interpreter's exception as a Java object, with its message exactly: a `null` message
+/// stays `null` (`IndexOutOfBoundsException` from a native read has none), and a class with
+/// no `(String)` constructor (`ClosedChannelException`) is made with its no-argument one when
+/// there is no message. `None` leaves the failure pending for the caller to clear.
+fn java_exception<'l>(
+    env: &mut JNIEnv<'l>,
+    class: &str,
+    message: Option<&str>,
+) -> Option<jni::objects::JThrowable<'l>> {
+    let text = match message {
+        Some(text) => env.new_string(text).ok()?.into(),
+        None => JObject::null(),
+    };
+    let made = env.new_object(class, "(Ljava/lang/String;)V", &[JValue::Object(&text)]);
+    let made = match made {
+        Ok(object) => object,
+        Err(_) if message.is_none() => {
+            env.exception_clear().ok()?;
+            env.new_object(class, "()V", &[]).ok()?
+        }
+        Err(_) => return None,
+    };
+    Some(jni::objects::JThrowable::from(made))
+}
+
 fn raise(env: &mut JNIEnv<'_>, call: &MethodRef, error: NativeError) {
     if let NativeError::UncaughtException { class, message, .. } = &error {
         if class == "java/nio/charset/MalformedInputException"
@@ -908,10 +933,8 @@ fn raise(env: &mut JNIEnv<'_>, call: &MethodRef, error: NativeError) {
             let _ = env.throw(jni::objects::JThrowable::from(exception));
             return;
         }
-        if env
-            .throw_new(class, message.as_deref().unwrap_or_default())
-            .is_ok()
-        {
+        if let Some(exception) = java_exception(env, class, message.as_deref()) {
+            let _ = env.throw(exception);
             return;
         }
         let _ = env.exception_clear();
@@ -1151,7 +1174,25 @@ mod tests {
             ("readerChars", "xtrue"),
             ("channelOutput", "a=1\nb"),
             ("channelInput", "chan-1"),
+            // The review round's exact answers, each JDK 25.0.5's own (FileProbe's comments).
+            ("appendAfterStream", "abcd[-61, -87]"),
+            (
+                "writerChecks",
+                "java.lang.StringIndexOutOfBoundsException: Range [1, 11) out of bounds for length 3|\
+                 java.lang.IndexOutOfBoundsException: null|\
+                 java.lang.NullPointerException: Cannot invoke \"String.length()\" because \"str\" is null|\
+                 java.lang.NullPointerException: Cannot invoke \"String.getChars(int, int, char[], int)\" because \"str\" is null|\
+                 java.io.IOException: Stream closed|java.io.IOException: Stream closed|ok|[65]",
+            ),
+            (
+                "zeroAndBounds",
+                "java.lang.IndexOutOfBoundsException: null|ok|ok|java.lang.IndexOutOfBoundsException: null|\
+                 0|0|java.nio.channels.ClosedChannelException: null",
+            ),
         ];
+        // Calls whose JDK answer the model cannot give exactly (an OS-worded message, a
+        // charset it does not decode, a lone surrogate's file): both sides must count them.
+        const COUNTED: &[&str] = &["inputMissing", "readerChecks", "openChecks", "surrogate"];
         // HotSpot answers these exactly where the interpreter counts: a constructor reference
         // reaches the same model as `new` here, while the interpreter's method-handle path
         // never reaches its stream model (graded HotSpot-better, as in the Extra loop above).
@@ -1194,12 +1235,12 @@ mod tests {
                 "H6REVIEW file {method}: HotSpot-better, interpreter counts {interpreter_counts:?}"
             );
         }
-        for method in ANSWERED.iter().map(|(method, _)| *method).chain([
-            "inputMissing",
-            "writeAfterClose",
-            "channelCounted",
-            "appendCounted",
-        ]) {
+        for method in ANSWERED
+            .iter()
+            .map(|(method, _)| *method)
+            .chain(COUNTED.iter().copied())
+            .chain(["writeAfterClose", "channelCounted", "appendCounted"])
+        {
             let before = interpreter.unknown_host_calls();
             let (counted, refusal_count) =
                 bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
@@ -1232,7 +1273,70 @@ mod tests {
                 assert_eq!(actual, Ok(Some((*answer).to_owned())), "{method}");
                 assert!(hotspot_counts.is_empty(), "{method}: {hotspot_counts:?}");
             }
+            if COUNTED.contains(&method) {
+                assert!(
+                    !hotspot_counts.is_empty(),
+                    "{method}: {actual:?} is not counted"
+                );
+            }
             eprintln!("H6REVIEW file {method}: {actual:?} {hotspot_counts:?}");
+        }
+
+        // HotSpot answers these where the interpreter has nothing to compare: a stand-in's
+        // class is the JDK's (the rewrite maps `getClass`), and the stand-ins' own checks
+        // run before any model call. Each answer is JDK 25.0.5's.
+        for (method, answer) in [
+            (
+                "standInClasses",
+                "java.io.FileOutputStream java.io.FileInputStream java.io.FileWriter \
+                 sun.nio.ch.ChannelOutputStream sun.nio.ch.ChannelInputStream true",
+            ),
+            (
+                "bulkReadChecks",
+                "java.lang.IndexOutOfBoundsException: null|0|java.io.IOException: Stream closed|\
+                 java.io.IOException: Stream closed",
+            ),
+            (
+                "channelWrites",
+                "java.lang.IndexOutOfBoundsException: Range [0, 0 + 5) out of bounds for length 1|ok",
+            ),
+        ] {
+            let (counted, refusal_count) =
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+            assert_eq!(
+                hotspot(env, &probe, method),
+                Ok(Some(answer.to_owned())),
+                "{method}"
+            );
+            let (counts, refusals) = bridge::with(|s| {
+                (
+                    delta(&counted, s.host().unknown_host_calls()),
+                    s.refusals[refusal_count..].to_vec(),
+                )
+            });
+            assert!(counts.is_empty(), "{method}: {counts:?}");
+            assert!(refusals.is_empty(), "{method}: {refusals:?}");
+        }
+
+        // Item 1 across ticks: a writer's text must not outlive its close, so an append in a
+        // later tick starts from the file as `Files.writeString` left it (JDK: "Zb").
+        for (method, answer) in [
+            ("tickWrite", "written"),
+            ("tickReplace", "replaced"),
+            ("tickAppend", "Zb"),
+        ] {
+            bridge::collection_point().unwrap();
+            assert_eq!(
+                hotspot(env, &probe, method),
+                Ok(Some(answer.to_owned())),
+                "{method}"
+            );
+            assert_eq!(
+                jar.invoke_method_with_args(PROBE, method, DESC, None, &[], interpreter)
+                    .unwrap(),
+                Value::Ref(Some(answer.to_owned())),
+                "{method}"
+            );
         }
 
         // `getChannel` is counted on both sides. A FileChannel has no Java placeholder, so

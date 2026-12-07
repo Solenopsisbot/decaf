@@ -108,7 +108,7 @@ public final class Rewrite {
     public boolean needs(CodeElement element) {
         if (placeholderUse(element)) return true; // H2: see placeholderUse
         return switch (element) {
-            case InvokeInstruction i -> site(i).action != Action.PASS;
+            case InvokeInstruction i -> site(i).action != Action.PASS || getClassCall(i);
             case FieldInstruction f -> consoleField(f) || deniedField(f);
             case TypeCheckInstruction t -> executorCast(t);
             case LoadConstantInstruction c -> unsafeConstant(c.constantValue());
@@ -224,7 +224,14 @@ public final class Rewrite {
         switch (element) {
             case InvokeInstruction i -> {
                 Site site = site(i);
-                if (site.action == Action.PASS) return false;
+                if (site.action == Action.PASS) {
+                    if (!getClassCall(i)) return false;
+                    // H6 ("File streams"): a stand-in stream reports the JDK class it stands for.
+                    code.with(i);
+                    code.invokestatic(ClassDesc.of("decaf.rt.sandbox.FileStreams"), "jdkClass",
+                            MethodTypeDesc.of(CD_Class, CD_Class));
+                    return true;
+                }
                 if (site.action == Action.INIT) {
                     initialize(code, site, i.owner().asSymbol());
                 } else if (site.name.equals("<init>") && site.action == Action.MODEL
@@ -340,6 +347,12 @@ public final class Rewrite {
             case InvokeDynamicInstruction i -> guardedBootstrap(i) != null;
             default -> false;
         };
+    }
+
+    /** {@code getClass()} through any owner, which {@link FileStreams#jdkClass} answers for a stand-in. */
+    private static boolean getClassCall(InvokeInstruction i) {
+        return (i.opcode() == Opcode.INVOKEVIRTUAL || i.opcode() == Opcode.INVOKEINTERFACE)
+                && i.name().equalsString("getClass") && i.type().equalsString("()Ljava/lang/Class;");
     }
 
     /** {@code getClass}, {@code toString}, {@code hashCode} and {@code equals} through any owner. */

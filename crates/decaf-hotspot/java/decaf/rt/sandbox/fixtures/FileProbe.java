@@ -190,6 +190,180 @@ public final class FileProbe {
         return (out instanceof FileOutputStream) + " " + (out instanceof OutputStream) + " " + prefix;
     }
 
+    // ---- review round: answers that must be Java's or counted ----------------------------
+
+    interface Step {
+        Object run() throws Exception;
+    }
+
+    private static String attempt(Step step) {
+        try {
+            Object value = step.run();
+            return value == null ? "ok" : String.valueOf(value);
+        } catch (Exception e) {
+            return failure(e);
+        }
+    }
+
+    /**
+     * A counted call answers with a placeholder whose text is no answer at all, so a probe of
+     * one reports only whether it returned or what it threw.
+     */
+    private static String opened(Step step) {
+        try {
+            step.run();
+            return "opened";
+        } catch (Exception e) {
+            return failure(e);
+        }
+    }
+
+    /** Item 1: an appending FileWriter starts from the file, and a new writer from UTF-8. */
+    public static String appendAfterStream() throws Exception {
+        File file = new File("config/h6-fs-append-after.txt");
+        try (var out = new FileOutputStream(file)) {
+            out.write("abc".getBytes(StandardCharsets.UTF_8));
+        }
+        try (var writer = new FileWriter(file, true)) {
+            writer.write("d");
+        }
+        File latin = new File("config/h6-fs-charset.txt");
+        try (var writer = new FileWriter(latin, StandardCharsets.ISO_8859_1)) {
+            writer.write("\u00e9");
+        }
+        try (var writer = new FileWriter(latin)) {
+            writer.write("\u00e9");
+        }
+        return Files.readString(file.toPath()) + Arrays.toString(Files.readAllBytes(latin.toPath()));
+    }
+
+    /** Item 1 across ticks: the test runs these three with a collection point between each. */
+    public static String tickWrite() throws Exception {
+        try (var writer = new FileWriter("config/h6-fs-tick.txt")) {
+            writer.write("a");
+        }
+        return "written";
+    }
+
+    public static String tickReplace() throws Exception {
+        Files.writeString(Path.of("config/h6-fs-tick.txt"), "Z");
+        return "replaced";
+    }
+
+    public static String tickAppend() throws Exception {
+        try (var writer = new FileWriter("config/h6-fs-tick.txt", true)) {
+            writer.write("b");
+        }
+        return Files.readString(Path.of("config/h6-fs-tick.txt"));
+    }
+
+    /** Item 2: a reader charset other than UTF-8 is counted; a closed reader fails. */
+    public static String readerChecks() throws Exception {
+        Files.write(Path.of("config/h6-fs-e9.bin"), new byte[] {(byte) 0xe9});
+        String latin = opened(() -> new FileReader("config/h6-fs-e9.bin", StandardCharsets.ISO_8859_1));
+        Files.writeString(Path.of("config/h6-fs-closed.txt"), "xy");
+        var reader = new FileReader("config/h6-fs-closed.txt");
+        reader.close();
+        return latin + "|" + attempt(() -> reader.read()) + "|" + attempt(() -> reader.ready()) + "|" + attempt(() -> reader.skip(1));
+    }
+
+    /** Item 4: missing files, directories and missing parents are counted; nothing opens. */
+    public static String openChecks() throws Exception {
+        Files.createDirectories(Path.of("config/h6-fs-dir"));
+        return opened(() -> new FileInputStream("config/h6-fs-none.bin")) + "|"
+                + opened(() -> new FileReader("config/h6-fs-none.bin")) + "|"
+                + opened(() -> new FileInputStream("config/h6-fs-dir")) + "|"
+                + opened(() -> new FileWriter("config/h6-fs-nope/x.txt")) + "|"
+                + opened(() -> new FileOutputStream("config/h6-fs-dir")) + "|"
+                + opened(() -> new FileWriter("config/h6-fs-dir")) + "|"
+                + Files.isDirectory(Path.of("config/h6-fs-dir"));
+    }
+
+    /** Item 4: FileWriter's operand checks and closed state, in Java's order and words. */
+    public static String writerChecks() throws Exception {
+        Path path = Path.of("config/h6-fs-writer-checks.txt");
+        var writer = new FileWriter(path.toFile());
+        String range = attempt(() -> { writer.write("abc", 1, 10); return null; });
+        String negative = attempt(() -> { writer.write("abc", 0, -1); return null; });
+        String nothing = attempt(() -> { writer.write((String) null); return null; });
+        String nothing3 = attempt(() -> { writer.write((String) null, 0, 1); return null; });
+        writer.write(0x10041);
+        writer.close();
+        return range + "|" + negative + "|" + nothing + "|" + nothing3 + "|"
+                + attempt(() -> { writer.write("x"); return null; }) + "|"
+                + attempt(() -> { writer.flush(); return null; }) + "|"
+                + attempt(() -> { writer.close(); return null; }) + "|"
+                + Arrays.toString(Files.readAllBytes(path));
+    }
+
+    /** Items 4 and 5: zero-length calls after close, and out-of-range reads and writes. */
+    public static String zeroAndBounds() throws Exception {
+        Path path = Path.of("config/h6-fs-zero.bin");
+        var out = new FileOutputStream(path.toFile());
+        String outOfRange = attempt(() -> { out.write(new byte[1], 0, 5); return null; });
+        out.close();
+        String zero = attempt(() -> { out.write(new byte[1], 0, 0); return null; }) + "|"
+                + attempt(() -> { out.write(new byte[0]); return null; });
+        Files.write(path, new byte[] {1});
+        var in = new FileInputStream(path.toFile());
+        String readRange = attempt(() -> in.read(new byte[1], 0, 5));
+        in.close();
+        var channel = Files.newInputStream(path);
+        channel.close();
+        return outOfRange + "|" + zero + "|" + readRange + "|" + attempt(() -> in.read(new byte[1], 0, 0))
+                + "|" + attempt(() -> in.read(new byte[0])) + "|" + attempt(() -> channel.read());
+    }
+
+    /** Item 4 (counted write): a lone surrogate leaves the file unknown, so later reads count. */
+    public static String surrogate() throws Exception {
+        Path path = Path.of("config/h6-fs-surrogate.txt");
+        try (var writer = new FileWriter(path.toFile())) {
+            writer.write(0xD800);
+        }
+        // A counted String has no placeholder HotSpot can hand back (it refuses at use), so the
+        // later observations are a size and an open, both counted on both sides.
+        String after = opened(() -> Files.size(path)) + "|" + opened(() -> new FileReader(path.toFile()));
+        try (var writer = new FileWriter(path.toFile())) {
+            writer.write("known");
+        }
+        return after + "|" + Files.readString(path);
+    }
+
+    /** Item 2: the stand-ins report their JDK classes (HotSpot only; the interpreter's are its own). */
+    public static String standInClasses() throws Exception {
+        Path path = Path.of("config/h6-fs-classes.bin");
+        Files.write(path, new byte[] {1});
+        try (var out = new FileOutputStream("config/h6-fs-classes-out.bin");
+                var in = new FileInputStream(path.toFile());
+                var writer = new FileWriter("config/h6-fs-classes.txt");
+                OutputStream channelOut = Files.newOutputStream(Path.of("config/h6-fs-classes-chan.bin"));
+                InputStream channelIn = Files.newInputStream(path)) {
+            Object any = out;
+            return out.getClass().getName() + " " + in.getClass().getName() + " "
+                    + writer.getClass().getName() + " " + channelOut.getClass().getName() + " "
+                    + channelIn.getClass().getName() + " " + (any.getClass() == FileOutputStream.class);
+        }
+    }
+
+    /** Item 6: the bulk read's checks (HotSpot only; the interpreter counts a bulk read). */
+    public static String bulkReadChecks() throws Exception {
+        Files.writeString(Path.of("config/h6-fs-bulk.txt"), "xy");
+        var open = new FileReader("config/h6-fs-bulk.txt");
+        String openRange = attempt(() -> open.read(new char[1], 0, 5));
+        String openZero = attempt(() -> open.read(new char[1], 0, 0));
+        open.close();
+        return openRange + "|" + openZero + "|" + attempt(() -> open.read(new char[1], 0, 5)) + "|"
+                + attempt(() -> open.read(new char[1], 0, 0));
+    }
+
+    /** Item 4: Files.newOutputStream's out-of-range write and zero-length write after close. */
+    public static String channelWrites() throws Exception {
+        OutputStream out = Files.newOutputStream(Path.of("config/h6-fs-chan-w.bin"));
+        String range = attempt(() -> { out.write(new byte[1], 0, 5); return null; });
+        out.close();
+        return range + "|" + attempt(() -> { out.write(new byte[0]); return null; });
+    }
+
     // ---- null receivers at boundary sites (entityculling's TRansition) ----------------------
 
     interface Startable {
