@@ -389,7 +389,8 @@ extern "system" fn io<'l>(
                     return Ok(JObject::null());
                 }
             };
-            let Some(outcome) = with_state(env, |s| {
+            // A poisoned session refuses (lazyjars): the streams answer from its model.
+            let Some(outcome) = with_model(env, |s| {
                 // `<session>|<marker>`: a marker from another session names nothing here.
                 let session = s.stream_session;
                 let ours = |text: &str| {

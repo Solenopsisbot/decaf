@@ -1265,8 +1265,12 @@ impl HostSession {
 
     /// [`Self::finish`], keeping the open streams' tables for the session that replaces this
     /// one mid-run ([`Self::adopt_streams`]): a route bound mid-run must not close, rewind
-    /// or forget a stream Java still holds.
+    /// or forget a stream Java still holds. A poisoned session hands nothing on, as
+    /// [`Self::finish`].
     pub fn finish_keeping_streams(mut self) -> Result<(StdHost, SessionStreams), NativeError> {
+        if let Some(why) = &self.poisoned {
+            return Err(Self::poisoned_error(why));
+        }
         self.store()?;
         let streams = SessionStreams(self.streams.take());
         // SAFETY: store dropped the last runtime borrowing the allocation.
