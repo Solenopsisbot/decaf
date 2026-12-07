@@ -126,9 +126,10 @@ a file outside the game directory) is refused at return with `UnknownValueUsed`.
 
 The interpreter models JDK file streams in `invoke_io` and `open_options.rs`: a stream is a
 jar object (`java/io/FileOutputStream#4`) or writer handle whose open file, position, pending
-bytes and closed flag live in per-runtime tables keyed by that object. HotSpot answers the same
-members by running the interpreter's own instruction for them in H4's model session, so the
-answers, the exceptions and the counted calls are the interpreter's by construction.
+bytes and closed flag live in per-runtime tables keyed by that object. HotSpot answers a stream
+call by running the interpreter's own instruction for it in H4's model session, but only for
+the calls on an allow-list it can show are exact (below, "Allow-list"); it counts every other
+call before the interpreter sees it.
 
 - **Who is modelled.** `FileOutputStream`, `FileInputStream`, `FileWriter` and `FileReader`
   (`FileStreams.modelledClass`), and the two `Files` factories `newOutputStream` and
@@ -203,11 +204,52 @@ answers, the exceptions and the counted calls are the interpreter's by construct
   - A zero-length `write(b, 0, 0)` or `write(new byte[0])` after close succeeds, and a
     zero-length read after close answers 0, as on the JDK. `FileInputStream.read`'s bad range
     has no message; the channel streams' says `Range [0, 0 + 5) out of bounds for length 1`.
-  - `getClass()` on a stand-in is the JDK class (`java.io.FileOutputStream`,
-    `sun.nio.ch.ChannelOutputStream`): the rewrite follows every `getClass()` call with
-    `FileStreams.jdkClass`, which maps a stand-in class and passes any other.
+  - `getClass()` on a stand-in is the JDK class (`java.io.FileOutputStream`): the rewrite
+    follows every `getClass()` call with `FileStreams.jdkClass`, which maps a stand-in class and
+    passes any other. `Object::getClass` as a method reference goes through a forwarder
+    (`FileStreams.classOf`) that does the same. A `Files` channel stream's `getClass()` is
+    counted (round 2): its JDK class (`sun.nio.ch.ChannelOutputStream`) is no superclass of
+    the stand-in, so `isInstance` or `cast` on it would answer wrongly.
   - `raise` throws a null message as null, and a class with no `(String)` constructor
     (`ClosedChannelException`) is built with its no-arg one.
+- **Allow-list (review round 2).** `HostContext::stream_verdict` decides each call before
+  the interpreter runs it. HotSpot answers only:
+
+  | Call | Answered when |
+  |---|---|
+  | `FileInputStream(String\|File)`, `FileReader(String\|File)`, `FileReader(…, UTF_8)` | the file is known, exists, is no directory, no other stream is open on it, and (`FileReader`) its bytes are UTF-8 |
+  | `FileOutputStream(String\|File[, boolean])`, `FileWriter(String\|File[, boolean])`, `FileWriter(…, UTF_8[, boolean])` | the path is an existing file or a new one in a modelled directory, no other stream is open on it, and an append starts from a known file (for `FileWriter`, one whose bytes are UTF-8) |
+  | `Files.newInputStream(p)` | no options, under the same conditions as `FileInputStream` |
+  | `Files.newOutputStream(p[, CREATE, TRUNCATE_EXISTING, …])` | no options, or `CREATE` and `TRUNCATE_EXISTING` with only `WRITE`/`SYNC`/`DSYNC`/`SPARSE` (Sound Physics' configs), under the `FileOutputStream` conditions |
+  | `write(int)`, `write(byte[])`, `write(byte[], int, int)` on a byte stream | the stream is open, its file known, the array non-null and the range valid |
+  | `FileWriter.write(int\|String\|String, int, int\|char[]\|char[], int, int)` | open, known file, valid range, and no surrogate anywhere in the text written |
+  | `read()`, `read(byte[])`, `read(byte[], int, int)`, `readAllBytes()`, `available()` | open, known file, valid range |
+  | `skip(long)` | `0 ≤ n ≤` what is left (byte streams), `n ≥ 0` (`FileReader`) |
+  | `FileReader.read()`, `ready()` | open, known file |
+  | `flush()` | open, known file |
+  | `close()` | always: it answers `void` and keeps an unknown file unknown |
+
+  Everything else is counted: other charsets, other open options, null operands, a second
+  stream on a file, a stream on an unknown file, any call on a closed stream other than
+  `close`, out-of-range arguments, surrogates, `read(CharBuffer)` (counted by the stand-in), and
+  reflection or a method handle aimed at a stand-in (`Boundary`'s reflection guard and lookup
+  check). A counted call that returns a number (`read()`, `ready()`, `skip`) or a `Class`
+  has no Java placeholder, so HotSpot refuses it at the call (#705), where the interpreter
+  answers a closed reader's `IOException("Stream closed")`. A counted constructor still makes its stand-in; every call on that stream is counted
+  too (`bridge::State::counted_streams`). A counted call that may write marks its file unknown,
+  and every model that reads a path's state checks the mark first
+  (`Runtime::io_unknown_file_gate`): `Files.isRegularFile`, `isDirectory`, `readAttributes`,
+  `toRealPath`, commons-io, open streams, `delete`, `renameTo`, `copy`, `move` and in-place
+  `writeString`. A delete of an unknown file is counted and keeps the mark. `Models.java`'s
+  whole-file writes in another charset mark their file too (`Boundary.markFileUnknown`). A
+  whole-file change under an open writer (`Files.writeString` while a `newOutputStream` stream is
+  open) is counted and marks the file, because the stream's `close` would put its copy back.
+- **Sessions.** `FileStreams`' collected-marker queue is JVM-wide, and a JVM can host one
+  session after another. The markers HotSpot hands Java are prefixed with the session's number
+  (`"<n>|java/io/FileWriter#3"`, `State::stream_session`), so a marker from another session is
+  counted, never confused with this session's object of the same number. A session replaced
+  mid-run (a route bound late, `ensure_models_bound`) hands its stream tables to the next one
+  (`HostSession::finish_keeping_streams`, `adopt_streams`).
 - **Differences left.** A constructor reference to a modelled class is HotSpot-better: the
   interpreter's method-handle path never reaches its stream model and counts the stream's calls;
   HotSpot answers them.

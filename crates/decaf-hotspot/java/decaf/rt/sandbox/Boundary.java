@@ -74,6 +74,9 @@ public final class Boundary {
      */
     static native int count(String owner, String name, String desc);
 
+    /** H6 review round 2: a counted call may have written {@code path} (its model text). */
+    static native void markFileUnknown(String path);
+
     /**
      * The host answered the counted call with a placeholder (#705). {@link #counted} hands
      * the mod a placeholder object that refuses every use, as the interpreter refuses it.
@@ -440,6 +443,10 @@ public final class Boundary {
             if (receiver instanceof AccessibleObject && receiver instanceof Member member) {
                 if (name.equals("setAccessible") || name.equals("trySetAccessible")) {
                     if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) requireLocal(member.getDeclaringClass());
+                } else if (args.length > 1 && FileStreams.standIn(args[1])) {
+                    // H6 review round 2: reflection on a stand-in stream would see the
+                    // stand-in's own class and members. Counted.
+                    return counted(owner, name, desc, result);
                 } else {
                     var decision = reflectionRule(member).decision(args.length > 1 ? args[1] : null);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
@@ -463,6 +470,11 @@ public final class Boundary {
                     String type = "";
                     for (Object arg : args) {
                         if (arg instanceof MethodType mt) type = mt.toMethodDescriptorString();
+                    }
+                    // H6 review round 2: a handle to `getClass` would see a stand-in stream's
+                    // own class. Counted, like the reflective call.
+                    if (member.equals("getClass") && type.equals("()Ljava/lang/Class;")) {
+                        return counted(owner, name, desc, result);
                     }
                     if ((name.equals("findVirtual") || name.equals("findStatic")) &&
                             !shim(target) && !Policy.internal(internal(target)) &&
@@ -496,7 +508,7 @@ public final class Boundary {
         }
 
         private boolean reflectionPasses(Member member, Object receiver) {
-            if (member == null) return false;
+            if (member == null || FileStreams.standIn(receiver)) return false;
             var decision = reflectionRule(member).decision(receiver);
             return !decision.denied && decision.action == Action.PASS;
         }
