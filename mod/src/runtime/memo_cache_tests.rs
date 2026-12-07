@@ -868,3 +868,337 @@ fn with_woven_classes_invalidates_cached_runtime_answers() {
         );
     });
 }
+
+#[test]
+fn prefix_free_package_prefixes_match_linear_scan() {
+    let raw = vec![
+        "a/b/c/".to_owned(),
+        "a/".to_owned(),
+        "a/b/".to_owned(),
+        "a-b/".to_owned(),
+        "ab/".to_owned(),
+        "a/".to_owned(),
+        "net/mod/mixin/".to_owned(),
+        "net/mod/mixin/client/".to_owned(),
+        "org/other/".to_owned(),
+    ];
+    let mut pruned = raw.clone();
+    crate::runtime::mixin_class_loading::sort_and_prune_prefixes(&mut pruned);
+    assert_eq!(
+        pruned,
+        vec!["a-b/", "a/", "ab/", "net/mod/mixin/", "org/other/"]
+    );
+
+    let probes = [
+        "",
+        "a",
+        "a/",
+        "a/Foo",
+        "a/b/Bar",
+        "a/b/c/Baz",
+        "a-b/Foo",
+        "a-c/Foo",
+        "a.Foo",
+        "aa/Foo",
+        "ab/Foo",
+        "ac/Foo",
+        "net/mod/mixin/A",
+        "net/mod/mixin/client/B",
+        "net/mod/mixin2/C",
+        "org/other/X",
+        "org/other2/X",
+        "zzz/Z",
+    ];
+    for probe in probes {
+        let linear = raw.iter().any(|p| probe.starts_with(p.as_str()));
+        let fast = crate::runtime::mixin_class_loading::matches_prefix_free(&pruned, probe);
+        assert_eq!(fast, linear, "prefix match mismatch for {probe:?}");
+    }
+    assert!(!crate::runtime::mixin_class_loading::matches_prefix_free(
+        &[],
+        "a/Foo"
+    ));
+}
+
+#[test]
+fn shared_linked_mixin_index_shares_across_primaries_and_overlays_exact_order() {
+    let compiled = compile_sources(
+        "shared-linked-mixin-index",
+        &[
+            (
+                "org/spongepowered/asm/mixin/Mixin.java",
+                "package org.spongepowered.asm.mixin;\n\
+                 import java.lang.annotation.*;\n\
+                 @Retention(RetentionPolicy.CLASS)\n\
+                 public @interface Mixin { Class<?>[] value() default {}; }\n",
+            ),
+            (
+                "linked/Target.java",
+                "package linked; public class Target {}\n",
+            ),
+            (
+                "linked/IfaceLinked.java",
+                "package linked; public interface IfaceLinked {}\n",
+            ),
+            (
+                "linked/Base.java",
+                "package linked; public class Base { public int baseField; }\n",
+            ),
+            (
+                "linked/mixin/SharedTargetMixin.java",
+                "package linked.mixin;\n\
+                 import org.spongepowered.asm.mixin.Mixin;\n\
+                 @Mixin(linked.Target.class)\n\
+                 public abstract class SharedTargetMixin implements linked.IfaceLinked {}\n",
+            ),
+            (
+                "linked/mixin/ShadowedMixin.java",
+                "package linked.mixin;\n\
+                 import org.spongepowered.asm.mixin.Mixin;\n\
+                 @Mixin(linked.Target.class)\n\
+                 public abstract class ShadowedMixin implements linked.IfaceLinked {}\n",
+            ),
+            (
+                "linked/mixin/SubBaseMixin.java",
+                "package linked.mixin;\n\
+                 import org.spongepowered.asm.mixin.Mixin;\n\
+                 @Mixin(linked.Target.class)\n\
+                 public abstract class SubBaseMixin extends linked.Base {}\n",
+            ),
+            (
+                "moda/IfaceA.java",
+                "package moda; public interface IfaceA {}\n",
+            ),
+            ("moda/Other.java", "package moda; public class Other {}\n"),
+            (
+                "moda/mixin/FirstOnTargetMixin.java",
+                "package moda.mixin;\n\
+                 import org.spongepowered.asm.mixin.Mixin;\n\
+                 @Mixin(linked.Target.class)\n\
+                 public abstract class FirstOnTargetMixin implements moda.IfaceA {}\n",
+            ),
+            ("modb/Dummy.java", "package modb; public class Dummy {}\n"),
+        ],
+    );
+
+    let shadow_non_mixin = compile_sources(
+        "shared-linked-shadow-non-mixin",
+        &[
+            (
+                "linked/mixin/ShadowedMixin.java",
+                "package linked.mixin; public class ShadowedMixin {}\n",
+            ),
+            (
+                "linked/Base.java",
+                "package linked; public class Base { public int primaryExtraField; }\n",
+            ),
+        ],
+    );
+
+    let shadow_as_other_mixin = compile_sources(
+        "shared-linked-shadow-other-mixin",
+        &[
+            (
+                "org/spongepowered/asm/mixin/Mixin.java",
+                "package org.spongepowered.asm.mixin;\n\
+                 import java.lang.annotation.*;\n\
+                 @Retention(RetentionPolicy.CLASS)\n\
+                 public @interface Mixin { Class<?>[] value() default {}; }\n",
+            ),
+            ("moda/Other.java", "package moda; public class Other {}\n"),
+            (
+                "linked/mixin/ShadowedMixin.java",
+                "package linked.mixin;\n\
+                 import org.spongepowered.asm.mixin.Mixin;\n\
+                 @Mixin(moda.Other.class)\n\
+                 public abstract class ShadowedMixin {}\n",
+            ),
+        ],
+    );
+
+    let linked_mod_json =
+        br#"{"schemaVersion":1,"id":"linkedlib","version":"1.0.0","mixins":["linked.mixins.json"]}"#;
+    let linked_mixin_json = br#"{"required":false,"package":"linked.mixin","mixins":["SharedTargetMixin","ShadowedMixin","SubBaseMixin"]}"#;
+    let mut linked_entries: Vec<(&str, &[u8])> = vec![
+        ("fabric.mod.json", linked_mod_json),
+        ("linked.mixins.json", linked_mixin_json),
+    ];
+    for (name, bytes) in &compiled {
+        if name.starts_with("linked/") {
+            linked_entries.push((name.as_str(), bytes.as_slice()));
+        }
+    }
+    let linked_jar = NativeJar::from_bytes(&pack_jar(&linked_entries)).unwrap();
+
+    let moda_mod_json =
+        br#"{"schemaVersion":1,"id":"moda","version":"1.0.0","mixins":["moda.mixins.json"]}"#;
+    let moda_mixin_json =
+        br#"{"required":false,"package":"moda.mixin","mixins":["FirstOnTargetMixin"]}"#;
+    let mut moda_entries: Vec<(&str, &[u8])> = vec![
+        ("fabric.mod.json", moda_mod_json),
+        ("moda.mixins.json", moda_mixin_json),
+    ];
+    for (name, bytes) in &compiled {
+        if name.starts_with("moda/") {
+            moda_entries.push((name.as_str(), bytes.as_slice()));
+        }
+    }
+    let primary_a = NativeJar::from_bytes(&pack_jar(&moda_entries)).unwrap();
+
+    let modb_mod_json = br#"{"schemaVersion":1,"id":"modb","version":"1.0.0"}"#;
+    let mut modb_entries: Vec<(&str, &[u8])> = vec![("fabric.mod.json", modb_mod_json)];
+    for (name, bytes) in &compiled {
+        if name.starts_with("modb/") {
+            modb_entries.push((name.as_str(), bytes.as_slice()));
+        }
+    }
+    let primary_b = NativeJar::from_bytes(&pack_jar(&modb_entries)).unwrap();
+
+    let shadow_non_mixin_entries: Vec<(&str, &[u8])> = shadow_non_mixin
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let primary_shadow_non_mixin =
+        NativeJar::from_bytes(&pack_jar(&shadow_non_mixin_entries)).unwrap();
+
+    let mut shadow_other_entries: Vec<(&str, &[u8])> = vec![
+        (
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"modc","version":"1.0.0","mixins":["modc.mixins.json"]}"#,
+        ),
+        (
+            "modc.mixins.json",
+            br#"{"required":false,"package":"linked.mixin","mixins":["ShadowedMixin"]}"#,
+        ),
+    ];
+    for (name, bytes) in &shadow_as_other_mixin {
+        if name.starts_with("linked/") || name.starts_with("moda/") {
+            shadow_other_entries.push((name.as_str(), bytes.as_slice()));
+        }
+    }
+    let primary_shadow_other = NativeJar::from_bytes(&pack_jar(&shadow_other_entries)).unwrap();
+
+    let mut host = StdHost::new()
+        .with_environment_type("SERVER")
+        .with_run_loader(RunLoader::Fabric);
+    host.link_jar("linkedlib", &linked_jar).unwrap();
+
+    // 1. Two distinct primaries share the exact same pack-wide LinkedMixinIndex allocation,
+    //    and primary_a places its own mixin FIRST before linked mixins on the shared target.
+    let (ptr_a, targets_a) = with_test_runtime(&primary_a, &mut host, false, |rt| {
+        let targets = rt.mixins_targeting("linked/Target").to_vec();
+        let ptr = rt.runtime_mixin_index().linked_index_ptr();
+        assert!(rt.mixin_adds_interface("linked/Target", "moda/IfaceA"));
+        assert!(rt.mixin_adds_interface("linked/Target", "linked/IfaceLinked"));
+        (ptr, targets)
+    });
+    assert_eq!(
+        targets_a,
+        vec![
+            "moda/mixin/FirstOnTargetMixin",
+            "linked/mixin/ShadowedMixin",
+            "linked/mixin/SharedTargetMixin",
+            "linked/mixin/SubBaseMixin",
+        ]
+    );
+
+    let (ptr_b, targets_b) = with_test_runtime(&primary_b, &mut host, false, |rt| {
+        let targets = rt.mixins_targeting("linked/Target").to_vec();
+        let ptr = rt.runtime_mixin_index().linked_index_ptr();
+        (ptr, targets)
+    });
+    assert_eq!(
+        ptr_a, ptr_b,
+        "distinct primaries on the same LinkedClassTable must share one LinkedMixinIndex"
+    );
+    assert_eq!(
+        targets_b,
+        vec![
+            "linked/mixin/ShadowedMixin",
+            "linked/mixin/SharedTargetMixin",
+            "linked/mixin/SubBaseMixin",
+        ]
+    );
+
+    // 2. Primary shadowing a linked @Mixin with a non-@Mixin removes it from by_target & meta,
+    //    and primary overriding a linked superclass triggers recomputation for affected linked mixins.
+    with_test_runtime(&primary_shadow_non_mixin, &mut host, false, |rt| {
+        assert_eq!(rt.runtime_mixin_index().linked_index_ptr(), ptr_a);
+        assert_eq!(
+            rt.mixins_targeting("linked/Target"),
+            &[
+                "linked/mixin/SharedTargetMixin",
+                "linked/mixin/SubBaseMixin",
+            ]
+        );
+        assert!(rt.mixin_targets("linked/mixin/ShadowedMixin").is_empty());
+        assert_eq!(
+            rt.mixin_targets("linked/mixin/SubBaseMixin"),
+            vec!["linked/Target"]
+        );
+    });
+
+    // 3. Primary shadowing a linked @Mixin with a @Mixin targeting another class removes it
+    //    from the old linked target and adds it to the new target.
+    with_test_runtime(&primary_shadow_other, &mut host, false, |rt| {
+        assert_eq!(rt.runtime_mixin_index().linked_index_ptr(), ptr_a);
+        assert_eq!(
+            rt.mixins_targeting("linked/Target"),
+            &[
+                "linked/mixin/SharedTargetMixin",
+                "linked/mixin/SubBaseMixin",
+            ]
+        );
+        assert_eq!(
+            rt.mixins_targeting("moda/Other"),
+            &["linked/mixin/ShadowedMixin"]
+        );
+        assert_eq!(
+            rt.mixin_targets("linked/mixin/ShadowedMixin"),
+            vec!["moda/Other"]
+        );
+    });
+
+    // 4. Shadowing the sole linked @Mixin with a non-@Mixin leaves has_game_member_mixins() false.
+    let solo_linked_entries: Vec<(&str, &[u8])> = vec![
+        ("fabric.mod.json", linked_mod_json),
+        (
+            "linked.mixins.json",
+            br#"{"required":false,"package":"linked.mixin","mixins":["ShadowedMixin"]}"#,
+        ),
+        (
+            "linked/mixin/ShadowedMixin.class",
+            compiled
+                .iter()
+                .find(|(n, _)| n == "linked/mixin/ShadowedMixin.class")
+                .unwrap()
+                .1
+                .as_slice(),
+        ),
+    ];
+    let solo_linked = NativeJar::from_bytes(&pack_jar(&solo_linked_entries)).unwrap();
+    let mut solo_host = StdHost::new()
+        .with_environment_type("SERVER")
+        .with_run_loader(RunLoader::Fabric);
+    solo_host.link_jar("solo", &solo_linked).unwrap();
+    with_test_runtime(&primary_b, &mut solo_host, false, |rt| {
+        assert!(rt.has_game_member_mixins());
+    });
+    with_test_runtime(&primary_shadow_non_mixin, &mut solo_host, false, |rt| {
+        assert!(
+            !rt.has_game_member_mixins(),
+            "shadowing the sole linked @Mixin with a non-@Mixin class must yield no mixin metadata"
+        );
+    });
+
+    // 5. Mutating LinkedClassTable invalidates the cached LinkedMixinIndex.
+    host.link_jar("moda", &primary_a).unwrap();
+    let ptr_after_mutate = with_test_runtime(&primary_b, &mut host, false, |rt| {
+        assert!(rt.is_unloadable_by_name("moda/mixin/FirstOnTargetMixin"));
+        rt.runtime_mixin_index().linked_index_ptr()
+    });
+    assert_ne!(
+        ptr_a, ptr_after_mutate,
+        "mutating LinkedClassTable must invalidate the cached LinkedMixinIndex"
+    );
+}
