@@ -1,8 +1,19 @@
+//! H2's route table: one row per route ID, in the shim generator's order.
+//!
+//! Shims call by ID, so the table is index-complete from install, but a row is only its member's
+//! text (a position in H3's facts, or its own copy for a row linked later). The [`Route`] a call
+//! reads (parameter list, result shape, the model flags) is built the first time its ID is read,
+//! and the row's H4 model route is bound the first time a call needs it. Every member is still
+//! validated at install, exactly as an eager table did, so a malformed table is refused there
+//! and never at a first call (docs/hotspot/bridge.md, "Route table").
+
+use crate::facts::Facts;
 use horizon_native_java::hotspot_api::{Access, Routes as ModelRoutes};
 use horizon_native_java::{HostKind, MethodRef, Value};
 use jni::signature::TypeSignature;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RouteKind {
@@ -40,12 +51,9 @@ pub(super) struct Route {
     /// Whether any parameter is an array: only then does a call look for a Java
     /// array to import.
     pub(super) has_array_param: bool,
-    /// This route's index in H4's model table, once the session bound it. A
-    /// member H4 cannot bind has none, and the model path refuses it.
-    pub(super) model: Option<i32>,
-    /// The index of this route's interface member (see `interface_member`) in
-    /// the model table: the call the interpreter makes for a receiver of that kind.
-    pub(super) interface_model: Option<i32>,
+    /// This route's indices in H4's model table, bound the first time a call
+    /// needs them ([`Route::models`]).
+    models: OnceLock<Models>,
     pub(super) interface_member: Option<(HostKind, MethodRef)>,
     registration_returns_value: bool,
     /// The real member answers a `String` its receiver (or, for a static field, its class)
@@ -180,22 +188,48 @@ impl Keeps {
     }
 }
 
+/// A route's indices in H4's model table.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Models {
+    /// The member's own model route. A member H4 cannot bind has none, and the
+    /// model path refuses it.
+    pub(super) model: Option<i32>,
+    /// The index of the route's interface member (see `Route::interface_member`)
+    /// in the model table: the call the interpreter makes for a receiver of that kind.
+    pub(super) interface: Option<i32>,
+}
+
+/// The parameter and result types of a member, or why its descriptor is not one.
+///
+/// This is every fallible step of building a [`Route`], and a pure function of the kind and the
+/// descriptor. [`Routes`] runs it for every row when the row enters the table, so building the
+/// route later, at its first call, cannot fail (see [`Routes::get`]).
+fn shape(kind: RouteKind, desc: &str) -> Result<(Vec<String>, String), String> {
+    let (params, result) = match kind {
+        RouteKind::Static | RouteKind::Virtual => {
+            if !desc.starts_with('(') {
+                return Err(format!("invalid method descriptor {desc}"));
+            }
+            TypeSignature::from_str(desc).map_err(|e| e.to_string())?;
+            crate::facts::split_method(desc)
+        }
+        RouteKind::StaticField | RouteKind::InstanceField => {
+            TypeSignature::from_str(format!("(){desc}")).map_err(|e| e.to_string())?;
+            (Vec::new(), desc.to_owned())
+        }
+    };
+    // `Route::new` reads each type's first byte. A descriptor the parser accepts never has an
+    // empty type, but this keeps a panic out of a first call even if that changed.
+    if result.is_empty() || params.iter().any(String::is_empty) {
+        return Err(format!("invalid descriptor {desc}"));
+    }
+    Ok((params, result))
+}
+
 impl Route {
     fn new(spec: RouteSpec) -> Result<Self, String> {
         let desc = &spec.member.descriptor;
-        let (params, result) = match spec.kind {
-            RouteKind::Static | RouteKind::Virtual => {
-                if !desc.starts_with('(') {
-                    return Err(format!("invalid method descriptor {desc}"));
-                }
-                TypeSignature::from_str(desc).map_err(|e| e.to_string())?;
-                crate::facts::split_method(desc)
-            }
-            RouteKind::StaticField | RouteKind::InstanceField => {
-                TypeSignature::from_str(format!("(){desc}")).map_err(|e| e.to_string())?;
-                (Vec::new(), desc.clone())
-            }
-        };
+        let (params, result) = shape(spec.kind, desc)?;
         Ok(Self {
             direct: Direct::new(spec.kind, &spec.member),
             shape_union: spec.kind == RouteKind::Static
@@ -229,8 +263,7 @@ impl Route {
                 ),
             keeps: Keeps::new(spec.kind, &spec.member, &params),
             has_array_param: params.iter().any(|p| p.starts_with('[')),
-            model: None,
-            interface_model: None,
+            models: OnceLock::new(),
             interface_member: (spec.kind == RouteKind::Virtual)
                 .then(|| event_interface(&spec.member))
                 .flatten(),
@@ -247,6 +280,45 @@ impl Route {
             params,
             result: result.into(),
         })
+    }
+
+    /// This route's model routes, bound into `models` (the model session's own
+    /// table) the first time a call asks. Reads bind as field reads: a write has
+    /// no model route yet. `interface` tells whether a shim class is an interface.
+    ///
+    /// A table bound eagerly gave every route the same indices' meaning: the
+    /// member and access are the same, and `ModelRoutes::bind` reads nothing else,
+    /// so binding at first use answers as binding at install did.
+    pub(super) fn models(
+        &self,
+        models: &mut ModelRoutes,
+        interface: impl Fn(&str) -> bool,
+    ) -> Models {
+        if let Some(bound) = self.models.get() {
+            return *bound;
+        }
+        let access = match self.kind {
+            RouteKind::Static => Access::Static,
+            RouteKind::Virtual if self.member.name == "<init>" => Access::Constructor,
+            RouteKind::Virtual if interface(&self.member.owner) => Access::Interface,
+            RouteKind::Virtual => Access::Virtual,
+            RouteKind::StaticField => Access::GetStatic,
+            RouteKind::InstanceField => Access::GetField,
+        };
+        let bind = |models: &mut ModelRoutes, member: &MethodRef| {
+            models
+                .bind(access, member.clone())
+                .ok()
+                .map(|id| id.index())
+        };
+        let bound = Models {
+            model: bind(models, &self.member),
+            interface: self
+                .interface_member
+                .as_ref()
+                .and_then(|(_, member)| bind(models, member)),
+        };
+        *self.models.get_or_init(|| bound)
     }
 
     pub(super) fn reference_result(&self) -> bool {
@@ -303,7 +375,7 @@ fn event_interface(member: &MethodRef) -> Option<(HostKind, MethodRef)> {
 
 /// These exact operand shapes are owned by StdHost. Other shapes keep the
 /// runtime model path, including receiver types that a mod could override.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) enum Direct {
     None,
     Coordinate,
@@ -368,15 +440,93 @@ impl Direct {
     }
 }
 
-type MemberKey = (RouteKind, String, String, String);
+/// Where a row's member text lives.
+enum Text {
+    /// `Facts::members[i]`: a row of the table the session was installed with.
+    Fact(u32),
+    /// Its own copy: a table given as specs (`State::with_routes`) or a row linked later.
+    Own(Box<MethodRef>),
+}
+
+struct Row {
+    kind: RouteKind,
+    text: Text,
+    /// The route, built the first time its ID is read.
+    route: OnceLock<Arc<Route>>,
+}
+
+/// The first row for each `(kind, owner, name, descriptor)`, keyed by a hash of that text. A
+/// hit is checked against the row's own text, so a collision can never answer the wrong row;
+/// a colliding member lands in `overflow`. The text itself is not copied: the rows hold it.
+#[derive(Default)]
+struct MemberIndex {
+    /// Tests only: every key hashes alike, so every lookup goes through `overflow`.
+    #[cfg(test)]
+    collide: bool,
+    hasher: RandomState,
+    first: HashMap<u64, i32, BuildHasherDefault<Prehashed>>,
+    overflow: Vec<(u64, i32)>,
+}
+
+/// The index's keys are already hashes.
+#[derive(Default)]
+struct Prehashed(u64);
+
+impl Hasher for Prehashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 << 8) | u64::from(b);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Routes {
-    entries: Vec<Arc<Route>>,
-    by_member: HashMap<MemberKey, i32>,
+    facts: Arc<Facts>,
+    rows: Vec<Row>,
+    by_member: MemberIndex,
 }
 
 impl Routes {
+    /// The table of a session's facts: row `i` is `facts.members[i]`, as the shim generator
+    /// numbered them. Every row is validated here, as an eagerly built table was; only the
+    /// route each row builds waits for its first call.
+    pub(super) fn from_facts(facts: Arc<Facts>) -> Result<Self, String> {
+        let mut routes = Self {
+            facts: Arc::clone(&facts),
+            rows: Vec::with_capacity(facts.members.len()),
+            by_member: MemberIndex::default(),
+        };
+        // A descriptor's shape depends on nothing else, so each distinct one is checked once.
+        // The first failing row is still the one reported: a failure is never remembered.
+        let mut checked = HashSet::new();
+        for (index, m) in facts.members.iter().enumerate() {
+            let kind = match (m.field, m.is_static) {
+                (false, false) => RouteKind::Virtual,
+                (false, true) => RouteKind::Static,
+                (true, false) => RouteKind::InstanceField,
+                (true, true) => RouteKind::StaticField,
+            };
+            let id = routes.next_id()?;
+            let method = matches!(kind, RouteKind::Static | RouteKind::Virtual);
+            if !checked.contains(&(method, m.desc.as_str())) {
+                shape(kind, &m.desc)?;
+                checked.insert((method, m.desc.as_str()));
+            }
+            let index = u32::try_from(index).map_err(|e| e.to_string())?;
+            routes.push(id, kind, Text::Fact(index));
+        }
+        Ok(routes)
+    }
+
     pub(super) fn from_table(table: impl IntoIterator<Item = RouteSpec>) -> Result<Self, String> {
         let mut routes = Self::default();
         for spec in table {
@@ -385,60 +535,103 @@ impl Routes {
         Ok(routes)
     }
 
+    /// The route with this ID, built on its first read.
     pub(super) fn get(&self, id: i32) -> Option<&Arc<Route>> {
-        self.entries.get(id as usize)
+        let row = self.rows.get(id as usize)?;
+        Some(row.route.get_or_init(|| {
+            let (owner, name, descriptor) = self.text(row);
+            let spec = RouteSpec {
+                kind: row.kind,
+                member: MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            };
+            // `shape` accepted this kind and descriptor when the row entered the table, and it
+            // is the only fallible step of `Route::new`.
+            Arc::new(Route::new(spec).expect("a row's descriptor is validated when it is added"))
+        }))
     }
 
     /// How many routes the table holds.
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        self.rows.len()
+    }
+
+    fn text<'a>(&'a self, row: &'a Row) -> (&'a str, &'a str, &'a str) {
+        match &row.text {
+            Text::Fact(index) => {
+                let m = &self.facts.members[*index as usize];
+                (&m.owner, &m.name, &m.desc)
+            }
+            Text::Own(m) => (&m.owner, &m.name, &m.descriptor),
+        }
+    }
+
+    fn next_id(&self) -> Result<i32, String> {
+        i32::try_from(self.rows.len()).map_err(|e| e.to_string())
+    }
+
+    /// Add a validated row as `id` (the next position), and make it its member's
+    /// first row if no earlier row has the same member.
+    fn push(&mut self, id: i32, kind: RouteKind, text: Text) {
+        debug_assert_eq!(id as usize, self.rows.len());
+        self.rows.push(Row {
+            kind,
+            text,
+            route: OnceLock::new(),
+        });
+        let (owner, name, desc) = self.text(&self.rows[id as usize]);
+        let hash = self.by_member.hash(kind, owner, name, desc);
+        // The new row is not indexed yet, so it cannot find itself.
+        if self.find(hash, kind, owner, name, desc).is_some() {
+            return;
+        }
+        match self.by_member.first.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                self.by_member.overflow.push((hash, id));
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(id);
+            }
+        }
+    }
+
+    fn find(&self, hash: u64, kind: RouteKind, owner: &str, name: &str, desc: &str) -> Option<i32> {
+        let matches = |id: i32| {
+            let row = &self.rows[id as usize];
+            row.kind == kind && self.text(row) == (owner, name, desc)
+        };
+        let first = *self.by_member.first.get(&hash)?;
+        if matches(first) {
+            return Some(first);
+        }
+        self.by_member
+            .overflow
+            .iter()
+            .find(|(h, id)| *h == hash && matches(*id))
+            .map(|(_, id)| *id)
+    }
+
+    fn lookup(&self, kind: RouteKind, owner: &str, name: &str, desc: &str) -> Option<i32> {
+        let hash = self.by_member.hash(kind, owner, name, desc);
+        self.find(hash, kind, owner, name, desc)
     }
 
     fn append(&mut self, spec: RouteSpec) -> Result<i32, String> {
-        let id = i32::try_from(self.entries.len()).map_err(|e| e.to_string())?;
-        let route = Route::new(spec)?;
-        self.by_member
-            .entry(key(route.kind, &route.member))
-            .or_insert(id);
-        self.entries.push(Arc::new(route));
+        let id = self.next_id()?;
+        shape(spec.kind, &spec.member.descriptor)?;
+        self.push(id, spec.kind, Text::Own(Box::new(spec.member)));
         Ok(id)
     }
 
     pub(super) fn link(&mut self, spec: RouteSpec) -> Result<i32, String> {
-        if let Some(id) = self.by_member.get(&key(spec.kind, &spec.member)) {
-            return Ok(*id);
+        let m = &spec.member;
+        if let Some(id) = self.lookup(spec.kind, &m.owner, &m.name, &m.descriptor) {
+            return Ok(id);
         }
         self.append(spec)
-    }
-
-    /// Bind every route into H4's model table and remember each one's index
-    /// there. Reads bind as field reads: a write has no model route yet.
-    pub(super) fn bind_models(
-        &mut self,
-        models: &mut ModelRoutes,
-        interface: impl Fn(&str) -> bool,
-    ) {
-        for entry in &mut self.entries {
-            let route = std::sync::Arc::make_mut(entry);
-            let access = match route.kind {
-                RouteKind::Static => Access::Static,
-                RouteKind::Virtual if route.member.name == "<init>" => Access::Constructor,
-                RouteKind::Virtual if interface(&route.member.owner) => Access::Interface,
-                RouteKind::Virtual => Access::Virtual,
-                RouteKind::StaticField => Access::GetStatic,
-                RouteKind::InstanceField => Access::GetField,
-            };
-            route.model = models
-                .bind(access, route.member.clone())
-                .ok()
-                .map(|id| id.index());
-            if let Some((_, member)) = &route.interface_member {
-                route.interface_model = models
-                    .bind(access, member.clone())
-                    .ok()
-                    .map(|id| id.index());
-            }
-        }
     }
 
     /// The table's first row for a declared method, static or virtual: the ID a
@@ -446,25 +639,18 @@ impl Routes {
     pub(super) fn declared(&self, owner: &str, name: &str, descriptor: &str) -> Option<i32> {
         [RouteKind::Static, RouteKind::Virtual]
             .into_iter()
-            .find_map(|kind| {
-                self.by_member
-                    .get(&key_text(kind, owner, name, descriptor))
-                    .copied()
-            })
+            .find_map(|kind| self.lookup(kind, owner, name, descriptor))
     }
 }
 
-fn key_text(kind: RouteKind, owner: &str, name: &str, descriptor: &str) -> MemberKey {
-    (
-        kind,
-        owner.to_owned(),
-        name.to_owned(),
-        descriptor.to_owned(),
-    )
-}
-
-fn key(kind: RouteKind, method: &MethodRef) -> MemberKey {
-    key_text(kind, &method.owner, &method.name, &method.descriptor)
+impl MemberIndex {
+    fn hash(&self, kind: RouteKind, owner: &str, name: &str, desc: &str) -> u64 {
+        #[cfg(test)]
+        if self.collide {
+            return 7;
+        }
+        self.hasher.hash_one((kind, owner, name, desc))
+    }
 }
 
 /// Accessors whose real body is `getfield; areturn` of a `String` field, so every call on one
@@ -777,6 +963,262 @@ mod tests {
             keeps(builder, "build", &format!("(){attachment_type}"), virtual_),
             Keeps::None
         );
+    }
+
+    fn member(
+        field: bool,
+        is_static: bool,
+        owner: &str,
+        name: &str,
+        desc: &str,
+    ) -> crate::facts::Member {
+        crate::facts::Member {
+            field,
+            is_static,
+            owner: owner.into(),
+            name: name.into(),
+            desc: desc.into(),
+        }
+    }
+
+    fn facts(members: Vec<crate::facts::Member>) -> Arc<Facts> {
+        Arc::new(Facts {
+            members,
+            ..Facts::default()
+        })
+    }
+
+    fn spec_of(m: &crate::facts::Member) -> RouteSpec {
+        RouteSpec {
+            kind: match (m.field, m.is_static) {
+                (false, false) => RouteKind::Virtual,
+                (false, true) => RouteKind::Static,
+                (true, false) => RouteKind::InstanceField,
+                (true, true) => RouteKind::StaticField,
+            },
+            member: MethodRef {
+                owner: m.owner.clone(),
+                name: m.name.clone(),
+                descriptor: m.desc.clone(),
+            },
+        }
+    }
+
+    /// Everything a call reads of a route.
+    fn summary(r: &Route) -> String {
+        format!(
+            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {:?} {} {:?} {} {}",
+            r.kind,
+            r.member,
+            r.params,
+            r.result,
+            r.result_code,
+            r.param_codes,
+            r.direct,
+            r.shape_union,
+            r.config_model,
+            r.neoforge_listener,
+            r.imc_read,
+            r.keeps,
+            r.has_array_param,
+            r.interface_member,
+            r.registration_returns_value,
+            r.stored_string,
+        )
+    }
+
+    type FirstRows = HashMap<(RouteKind, String, String, String), i32>;
+
+    /// The table as it was built before routes were lazy: a `Route` per row, built in
+    /// order, and a map from each member's text to its first row.
+    fn eager(facts: &Facts) -> Result<(Vec<Route>, FirstRows), String> {
+        let mut routes = Vec::new();
+        let mut first = HashMap::new();
+        for m in &facts.members {
+            let id = i32::try_from(routes.len()).map_err(|e| e.to_string())?;
+            let route = Route::new(spec_of(m))?;
+            first
+                .entry((
+                    route.kind,
+                    route.member.owner.clone(),
+                    route.member.name.clone(),
+                    route.member.descriptor.clone(),
+                ))
+                .or_insert(id);
+            routes.push(route);
+        }
+        Ok((routes, first))
+    }
+
+    /// A lazy table answers every ID, every member lookup and every route exactly as the
+    /// eager table did, for a facts file's every row.
+    fn assert_same_as_eager(facts: Arc<Facts>, collide: bool) {
+        let (eager_routes, first) = eager(&facts).expect("an eager table");
+        let mut lazy = Routes::from_facts(Arc::clone(&facts)).expect("a lazy table");
+        if collide {
+            let mut colliding = Routes {
+                facts: Arc::clone(&facts),
+                by_member: MemberIndex {
+                    collide: true,
+                    ..MemberIndex::default()
+                },
+                ..Routes::default()
+            };
+            for (index, m) in facts.members.iter().enumerate() {
+                let id = colliding.next_id().unwrap();
+                colliding.push(id, spec_of(m).kind, Text::Fact(index as u32));
+            }
+            lazy = colliding;
+        }
+        assert_eq!(lazy.len(), eager_routes.len());
+        assert!(
+            lazy.rows.iter().all(|row| row.route.get().is_none()),
+            "nothing is built at install"
+        );
+        for (id, route) in eager_routes.iter().enumerate() {
+            assert_eq!(
+                summary(lazy.get(id as i32).unwrap()),
+                summary(route),
+                "row {id}"
+            );
+        }
+        assert!(lazy.get(eager_routes.len() as i32).is_none());
+        assert!(lazy.get(-1).is_none());
+        for ((kind, owner, name, desc), id) in &first {
+            assert_eq!(lazy.lookup(*kind, owner, name, desc), Some(*id));
+            let declared = [RouteKind::Static, RouteKind::Virtual]
+                .into_iter()
+                .find_map(|k| {
+                    first
+                        .get(&(k, owner.clone(), name.clone(), desc.clone()))
+                        .copied()
+                });
+            assert_eq!(lazy.declared(owner, name, desc), declared);
+            let linked = lazy
+                .link(RouteSpec {
+                    kind: *kind,
+                    member: MethodRef {
+                        owner: owner.clone(),
+                        name: name.clone(),
+                        descriptor: desc.clone(),
+                    },
+                })
+                .unwrap();
+            assert_eq!(linked, *id, "a known member links to its first row");
+        }
+        assert_eq!(
+            lazy.len(),
+            eager_routes.len(),
+            "linking a known member adds no row"
+        );
+    }
+
+    #[test]
+    fn lazy_table_answers_as_the_eager_one_on_the_spike_facts() {
+        for side in ["fabric", "neoforge"] {
+            let path = format!("{}/facts/{side}.txt", env!("CARGO_MANIFEST_DIR"));
+            let facts = Arc::new(Facts::read(&path).unwrap());
+            assert!(facts.members.len() > 1_000);
+            assert_same_as_eager(Arc::clone(&facts), false);
+            assert_same_as_eager(facts, true);
+        }
+    }
+
+    /// H3's full surface (~186,000 rows), when `DECAF_FULL_FACTS` names its `facts.txt`.
+    #[test]
+    fn lazy_table_answers_as_the_eager_one_on_the_full_facts() {
+        let Some(path) = std::env::var_os("DECAF_FULL_FACTS") else {
+            eprintln!("DECAF_FULL_FACTS is not set: skipped");
+            return;
+        };
+        let facts = Arc::new(Facts::read(path.to_str().unwrap()).unwrap());
+        assert!(facts.members.len() > 100_000);
+        assert_same_as_eager(facts, false);
+    }
+
+    #[test]
+    fn a_malformed_table_is_refused_at_install_as_before() {
+        let good = member(false, false, "probe/Owner", "ok", "()V");
+        let cases = [
+            // Not a method descriptor.
+            vec![good.clone(), member(false, true, "probe/Owner", "bad", "I")],
+            // Valid as a field, then the same text as a method: checked per kind.
+            vec![
+                member(true, true, "probe/Owner", "field", "I"),
+                member(false, false, "probe/Owner", "method", "I"),
+            ],
+            // The parser refuses it.
+            vec![
+                good.clone(),
+                member(false, false, "probe/Owner", "bad", "(Q)V"),
+            ],
+            vec![
+                good.clone(),
+                member(true, false, "probe/Owner", "bad", "Lunterminated"),
+            ],
+            vec![good.clone(), member(true, false, "probe/Owner", "bad", "")],
+            // Two bad rows: the first is the one reported, even after a good row of the
+            // same descriptor's other kind.
+            vec![
+                good.clone(),
+                member(false, false, "probe/Owner", "first", "(X)V"),
+                member(false, false, "probe/Owner", "second", "(Y)V"),
+            ],
+        ];
+        for members in cases {
+            let facts = facts(members);
+            let eager = eager(&facts)
+                .map(|_| ())
+                .expect_err("the eager table refuses it");
+            let lazy = Routes::from_facts(Arc::clone(&facts))
+                .map(|_| ())
+                .expect_err("refused at install");
+            assert_eq!(lazy, eager);
+            let specs = Routes::from_table(facts.members.iter().map(spec_of))
+                .map(|_| ())
+                .expect_err("a spec table is refused too");
+            assert_eq!(specs, eager);
+        }
+    }
+
+    #[test]
+    fn model_routes_bind_once_at_first_use() {
+        let facts = facts(vec![
+            member(false, false, "probe/Iface", "run", "()V"),
+            member(false, false, "probe/Owner", "<init>", "()V"),
+            member(true, true, "probe/Owner", "COUNT", "I"),
+            member(
+                false,
+                false,
+                "net/neoforged/bus/EventBus",
+                "addListener",
+                "(Ljava/util/function/Consumer;)V",
+            ),
+        ]);
+        let routes = Routes::from_facts(facts).unwrap();
+        let mut models = ModelRoutes::default();
+        let interface = |owner: &str| owner == "probe/Iface";
+        let first = routes.get(0).unwrap().models(&mut models, interface);
+        assert_eq!(first.model, Some(0));
+        assert_eq!(first.interface, None);
+        // Bound once: asking again binds nothing more.
+        let again = routes.get(0).unwrap().models(&mut models, interface);
+        assert_eq!((again.model, again.interface), (Some(0), None));
+        let bus = routes.get(3).unwrap().models(&mut models, interface);
+        assert_eq!(
+            (bus.model, bus.interface),
+            (Some(1), Some(2)),
+            "the member, then its interface member"
+        );
+        assert_eq!(
+            routes.get(2).unwrap().models(&mut models, interface).model,
+            Some(3)
+        );
+        assert_eq!(
+            routes.get(1).unwrap().models(&mut models, interface).model,
+            Some(4)
+        );
+        assert!(models.get(4).is_some() && models.get(5).is_none());
     }
 
     #[test]
