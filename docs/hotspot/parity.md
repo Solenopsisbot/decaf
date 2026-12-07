@@ -82,6 +82,84 @@ describes the earlier board. The non-MATCH jars fall into these clusters:
   - `entityculling`/TRansition: a `null` receiver at an H6 SELECT site throws a `NullPointerException` from
     `Boundary$Site.runsDirect`. The JVM's own exception should be thrown at the call.
 
+### Runs past an interpreter refusal: verified
+
+Checked on 7 December against `25f4896fe` with the board's jars (same SHA-256), the board's shim release `70d9b323f`,
+and agentbox standard-4. For each jar the interpreter's counted call was traced to its jar frame and its reason, and the
+same call was checked on HotSpot. That meant a run of `decaf-hotspot run --facts-json` and, where a value was in
+question, a probe mod run on both runtimes and on the real 26.3 game jar under `unshare -rn` as the oracle. The trace
+used a temporary `eprintln!` patch, never committed. It logged the jar frame stack at `record_counted_host_call`,
+`mark_host_collection_uncertain` and `deliver_throw`.
+
+| Jar | Interpreter's root counted call | HotSpot at that call | Verdict |
+|---|---|---|---|
+| `fabric/CustomPlayerModels` | `Map#keySet` on `NetHandler.packetS2C`, counted because the order of a `HashMap` keyed by `CustomPacketPayload$Type` is unknown to it (`hash_collections.rs`, `order_unknown`) | Real `HashMap` whose keys hash through the host model's `Type#hashCode`, which answers the wrong value | **HOTSPOT_WRONG** |
+| `fabric/konkrete` | `String#toUpperCase()` on `"fabric"` in `Konkrete.init` +42: the default locale could be Turkish (`i` → `İ`) | Real JDK under the JVM's default locale (`Locale` passes, sandbox.md "Locale and timezone") | HOTSPOT_CORRECT |
+| `fabric/naturally_trimmed` | `Map#entrySet` on `Config.typeAdapters` (`Config$1`, a `HashMap<Type, Object>` keyed by two `Class` objects) in `ManagedConfig.<init>`: identity-hash order | Real `HashMap` over real `Class` keys | HOTSPOT_CORRECT |
+| `neoforge/Bookshelf` | `Codec#xmap` on `Identifier.CODEC` in `LoadConditions.<clinit>`: the DFU model has no `xmap` | DFU's real default `xmap` on the bridge's `Identifier.CODEC` adapter, whose decode is counted | HOTSPOT_CORRECT |
+| `oracle/TerraBlender` | `TomlFormat#instance()` in `Config.parse`: night-config has no model | Real night-config (H6 TAINT library, analysed member by member); its file write `ConfigWriter#write` is counted | HOTSPOT_CORRECT |
+
+**CustomPlayerModels: silent wrong answer.** `NetHandler`'s constructor fills `packetS2C` with
+`new CustomPacketPayload.Type(Identifier.tryBuild("cpm_net", name))` keys. On 26.3, `Type` is `record Type(Identifier id)`,
+so its `hashCode` is `Identifier.hashCode()` (`31 * namespace.hashCode() + path.hashCode()`) and its `toString` is
+`Type[id=<id>]` (`javap` on the 26.3 jar; `ObjectMethods`). On HotSpot the shim's `Type#hashCode`/`toString` go to
+`StdHost` (ShimGen's record members, `callNamed`). Its `CustomPacketPayload$Type` arm (`lib.rs`, the `hashCode` and
+`toString` cases after `"<init>"`) answers `stable_hash(id)`, which is `"ns:path".hashCode()`, and the bare id. Nothing is
+counted. The probe, run on the real game jar and on `decaf-hotspot` with the board's shims:
+
+| Probe step | Real 26.3 game | HotSpot |
+|---|---|---|
+| `new Type(Identifier.tryBuild("cpm_net", "hello")).hashCode()` | `371580436` | `-1183293226` |
+| the same `.toString()` | `Type[id=cpm_net:hello]` | `cpm_net:hello` |
+| `HashMap` of CPM's eight S2C names, in CPM's insertion order, `values()` | `set_skin,hello,plugin,set_scl,get_skin,rec_sfy,srv_anim,rec_evt` | `set_scl,rec_evt,rec_sfy,set_skin,srv_anim,get_skin,hello,plugin` |
+
+So `registerOut` walks the keys in a different order on HotSpot. CPM's `onInitialize` then registers its clientbound
+payloads with `PayloadTypeRegistry.clientboundPlay().register` in that wrong order and fills `clientPackets` in it too,
+while the board reports `ran-clean` with no count. The interpreter answers `Type#hashCode` and `toString` from the same
+arm, so a mod that calls them directly gets the wrong value there too; only its `HashMap` order is counted. The
+`equals` arm also answers `true` for two types whose ids it never recorded (`None == None`), and `id`, `toString` and
+`hashCode` fall back to `minecraft:unknown` for them. Both are guesses.
+
+Not fixed on this branch: the arm is `StdHost` in `crates/horizon-native-java`, frozen except for honesty fixes, and it is
+outside the bridge, H2b and H6. The fix belongs on `main` as an honesty fix, and no open issue covers it. The proposed
+fix: answer `hashCode` with `hash_map_order::identifier_hash(id)`, answer `toString` with `format!("Type[id={id}]")`,
+and count every arm whose marker has no recorded id instead of answering `minecraft:unknown`. Regression values from the
+oracle: `cpm_net:hello` → `371580436`, `cpm:data` → `6136330`, `cpm:set_skin` → `1418592666`, `minecraft:brand` →
+`166430586`. The existing expectation in `standard_host_retains_custom_packet_payload_type_identity` (`toString` →
+`"demo:ping"`) pins the wrong text and must change to `Type[id=demo:ping]`, with the per-file review that edits to
+expectations need. Until then the jar's HotSpot grade is not evidence of anything.
+
+**konkrete.** `MOD_LOADER` is `"fabric"`, the real `FabricPlatformHelper.getPlatformName()` that `ServiceLoader` found.
+`toUpperCase()` uses the default locale. The real game's answer is the player's locale's, and HotSpot's JVM has the
+player's locale in production (the harness pins `en-US` on both runtimes only to compare them). The result is only
+logged. The interpreter's count is the deliberate, documented difference, not a bug.
+
+**naturally_trimmed.** The keys are the classes `FilterRule` and `DisjointedFilterRule`. `Class.hashCode` is an
+identity hash, so the real game's iteration order is itself one of two run-dependent orders, and HotSpot gives one real
+JVM's draw. The loop calls `GsonBuilder.registerTypeAdapter` for two distinct final record types, so every adapter Gson
+later selects is the same in either order. The interpreter's count (marked `java-random-hash-collection-order`) is its
+honest limit. No issue on `main` tracks iteration order over identity-hashed keys.
+
+**Bookshelf.** `Identifier.CODEC` crosses as the bridge's host-backed adapter, which is not counted on read. `xmap` is
+DFU's real default method and only wraps the receiver: the probe sees the real `Codec$2`. Any decode or encode through
+the chain reaches the adapter, and there `Decoder#decode` is counted and its `DataResult` placeholder refuses at return.
+The probe's parse did exactly that, so nothing is answered from a guess. During startup Bookshelf only builds codecs.
+Its HotSpot `ran-hollow` comes from the counted game codec fields (`UUIDUtil#CODEC` and seven more) that it stores. One
+residual, not reached by Bookshelf: `Identifier.CODEC.getClass().getName()` is `decaf.impl.com.mojang.serialization.Codec$$Impl` on
+HotSpot and `com.mojang.serialization.Codec$1` in the game, answered without a count. That gap belongs to every
+host-backed adapter of a library interface (H2/H3). The interpreter's `xmap` count is its DFU model's limit; no issue
+on `main` tracks it.
+
+**TerraBlender.** `TerraBlenderNeoForge.<clinit>` builds `TerraBlenderConfig`. That reads the TOML through the virtual
+filesystem the interpreter shares (`readToml` answers `""` when the read throws), parses it with the real `TomlFormat`,
+and writes it back. night-config's parse and format run as the real library; the write reaches the filesystem and is counted
+(`ConfigWriter#write`), which is why HotSpot is `ran-hollow`. Missing night-config models are the interpreter's own
+limit. No issue on `main` tracks them.
+
+Grades to carry forward: `konkrete` is HOTSPOT_BETTER by policy. `naturally_trimmed`, `Bookshelf` and `TerraBlender`
+reach further on HotSpot with exact answers at the interpreter's stop. `CustomPlayerModels` stays unverified until the
+`Type` model is fixed.
+
 ## Top five observed root causes
 
 Each non-MATCH jar counts once per cause family. The families classify the evidence the run records; the JSON's
