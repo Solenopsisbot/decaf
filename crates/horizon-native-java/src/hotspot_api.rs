@@ -212,18 +212,79 @@ enum DirectModel {
     /// Fabric Loader's own zero-argument getters, which only the host answers:
     /// `getInstance` and the directory reads on its instance.
     FabricLoader,
+    /// `Component.literal(String)` and `Component`/`MutableComponent#getString()`,
+    /// answered by `facade_text::invoke_text`.
+    ComponentText,
+    /// `Vec3i`/`BlockPos`/`MutableBlockPos` coordinate getters (`getX`/`getY`/`getZ`),
+    /// on concrete jar-allocated positions (`jar_server_values`) or host `BlockPos` handles.
+    Vec3iCoord,
 }
 
 impl DirectModel {
     /// Whether the model can count. `Shapes.or` counts a shape it holds no
-    /// geometry for, and the three host leaves count whatever the host counts
-    /// (an identifier or registry entry it does not model). The others only
-    /// allocate, read a spec or build a codec.
+    /// geometry for, `Component.getString()` counts a translation or cycle, and
+    /// the host leaves count whatever the host counts (an identifier or registry
+    /// entry it does not model). The others only allocate, read fields/specs or
+    /// build a codec.
     fn may_count(self) -> bool {
         matches!(
             self,
-            Self::ShapeUnion | Self::IdentifierText | Self::RegistryContains | Self::FabricLoader
+            Self::ShapeUnion
+                | Self::IdentifierText
+                | Self::RegistryContains
+                | Self::FabricLoader
+                | Self::ComponentText
         )
+    }
+
+    /// Every internal class name referenced by the route's owner or descriptor,
+    /// checked against jar definitions, active mixins, and unloadable targets.
+    fn referenced_classes(self, owner: &str) -> &'static [&'static str] {
+        match self {
+            Self::ContentBuilder => {
+                if owner == "net/minecraft/core/component/DataComponentType" {
+                    &[
+                        "net/minecraft/core/component/DataComponentType",
+                        "net/minecraft/core/component/DataComponentType$Builder",
+                    ]
+                } else {
+                    &[
+                        "net/fabricmc/fabric/api/attachment/v1/AttachmentRegistry",
+                        "net/fabricmc/fabric/api/attachment/v1/AttachmentRegistry$Builder",
+                    ]
+                }
+            }
+            Self::StringCodec => &[
+                "net/minecraft/network/codec/ByteBufCodecs",
+                "net/minecraft/network/codec/StreamCodec",
+            ],
+            Self::LoadedSpec => &["net/neoforged/neoforge/common/ModConfigSpec"],
+            Self::EnumCodec => &[
+                "net/minecraft/util/StringRepresentable",
+                "java/util/function/Supplier",
+                "net/minecraft/util/StringRepresentable$EnumCodec",
+            ],
+            Self::ShapeUnion => &[voxel_shape::SHAPES, voxel_shape::VOXEL_SHAPE],
+            Self::IdentifierText => &["net/minecraft/resources/Identifier", "java/lang/String"],
+            Self::RegistryContains => &[
+                "net/minecraft/core/Registry",
+                "net/minecraft/core/DefaultedRegistry",
+                "net/minecraft/resources/Identifier",
+            ],
+            Self::FabricLoader => &["net/fabricmc/loader/api/FabricLoader", "java/nio/file/Path"],
+            Self::ComponentText => &[
+                "net/minecraft/network/chat/Component",
+                "net/minecraft/network/chat/MutableComponent",
+                "net/minecraft/network/chat/FormattedText",
+                "com/mojang/brigadier/Message",
+                "java/lang/String",
+            ],
+            Self::Vec3iCoord => &[
+                "net/minecraft/core/Vec3i",
+                "net/minecraft/core/BlockPos",
+                "net/minecraft/core/BlockPos$MutableBlockPos",
+            ],
+        }
     }
 
     fn resolve(access: Access, m: &MethodRef) -> Option<Self> {
@@ -294,6 +355,27 @@ impl DirectModel {
                 "getGameDir" | "getConfigDir" | "getModsDir",
                 "()Ljava/nio/file/Path;",
             ) => Some(Self::FabricLoader),
+            (
+                Access::Static,
+                "net/minecraft/network/chat/Component",
+                "literal",
+                "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+            )
+            | (
+                Access::Virtual | Access::Interface,
+                "net/minecraft/network/chat/Component"
+                | "net/minecraft/network/chat/MutableComponent",
+                "getString",
+                "()Ljava/lang/String;",
+            ) => Some(Self::ComponentText),
+            (
+                Access::Virtual,
+                "net/minecraft/core/Vec3i"
+                | "net/minecraft/core/BlockPos"
+                | "net/minecraft/core/BlockPos$MutableBlockPos",
+                "getX" | "getY" | "getZ",
+                "()I",
+            ) => Some(Self::Vec3iCoord),
             _ => None,
         }
     }
@@ -329,15 +411,80 @@ pub fn classify(error: NativeError) -> Failure {
 }
 
 impl Runtime<'_, StdHost> {
-    /// Whether a member can be answered from the host alone: this runtime holds
-    /// no jar class and no mixin, and the host has no uncertain collection that
-    /// a read through it would have to count.
-    fn plain_host_site(&self) -> bool {
-        self.classes.is_empty()
+    /// Strict per-target allow-list for [`DirectModel`] dispatch.
+    ///
+    /// Replaces the old whole-runtime `classes.is_empty() && linked.is_empty()`
+    /// gate so direct models fire in multi-mod sessions whenever no hook, shape
+    /// probe, counted string, or unknown-value observation applies and none of
+    /// the classes touched by this route (owner, descriptor types, receiver
+    /// runtime class / declared types, or `java/lang/Object`) is defined in a
+    /// jar, targeted by an active mixin, or unloadable.
+    fn can_direct_dispatch(
+        &self,
+        route: &Route,
+        fast: DirectModel,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> bool {
+        if self.modify_hooks.is_some()
+            || self.anchor_hooks.is_some()
+            || self.invoke_hooks.is_some()
+            || self.host.has_retained_shape_probes()
+            || receiver.is_some_and(is_shape_probe)
+            || args.iter().any(is_shape_probe)
+            || (!self.counted_strings.is_empty() && self.contains_counted_string(receiver, args))
+            || (self.host.has_unknown_values() && unknown_observation::observes(&route.method))
+        {
+            return false;
+        }
+        // Empty-jar fast path (the common Decaf-on-HotSpot `HostSession` case):
+        // no jar classes, no linked classes, no mixins, and no unloadable targets.
+        if self.classes.is_empty()
             && self.linked.is_empty()
-            && !self.has_any_uncertain_collection()
-            && !self.has_game_member_mixins()
             && self.mixin_index.failed_required_targets.is_empty()
+            && !self.has_mixin_package_prefixes()
+            && !self.has_game_member_mixins()
+        {
+            return true;
+        }
+        let site = route.site_name.as_ref();
+        let class_clear = |cls: &str| {
+            !self.classes.contains_key(cls)
+                && !self.linked.contains_key(cls)
+                && !self.has_mixin_for_target(cls)
+                && !self.is_unloadable_reference(site, cls)
+        };
+        if !class_clear("java/lang/Object") {
+            return false;
+        }
+        for &cls in fast.referenced_classes(&route.method.owner) {
+            if !class_clear(cls) {
+                return false;
+            }
+        }
+        if let Some(recv) = receiver {
+            if let Value::Host(handle) = recv {
+                if let Some(cls) = handle.class()
+                    && !class_clear(cls)
+                {
+                    return false;
+                }
+                for &cls in handle.declared_types() {
+                    if !class_clear(cls) {
+                        return false;
+                    }
+                }
+            }
+            if let Some(key) = crate::game_object::handle_key(recv)
+                && self
+                    .game_handle_types(key)
+                    .iter()
+                    .any(|cls| !class_clear(cls))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// The host's answer to a member nothing else models. The session's direct
@@ -707,8 +854,7 @@ impl HostContext<'_, '_> {
         // operands, so an unknown-value argument always takes the general route,
         // which refuses it.
         if let Some(fast) = route.fast
-            && rt.classes.is_empty()
-            && rt.linked.is_empty()
+            && rt.can_direct_dispatch(route, fast, receiver, args)
         {
             let op = route.access.invoke_opcode();
             let unknown_before = rt.host.counted_unknown_calls();
@@ -786,15 +932,20 @@ impl HostContext<'_, '_> {
                 jar_object::object_key(v).and_then(|key| rt.mcs_loaded_answer(key))
             }
             (DirectModel::ShapeUnion, None, [Value::Host(shape), rest])
-                if shape.kind() == HostKind::VoxelShape
-                    && rt.owned_array(rest).is_some_and(|values| {
-                        values.iter().all(|v| {
-                            matches!(v, Value::Host(h) if h.kind() == HostKind::VoxelShape)
-                                && rt.uncertain_identity_root(v, m).is_none()
-                        })
-                    }) =>
+                if shape.kind() == HostKind::VoxelShape =>
             {
-                rt.shape_union(m, args)?
+                rt.pull_array_views();
+                let shapes_ok = rt.owned_array(rest).is_some_and(|values| {
+                    values.iter().all(|v| {
+                        matches!(v, Value::Host(h) if h.kind() == HostKind::VoxelShape)
+                            && rt.uncertain_identity_root(v, m).is_none()
+                    })
+                });
+                if shapes_ok {
+                    rt.shape_union(m, args)?
+                } else {
+                    None
+                }
             }
             // Only an identifier, or a string, is an operand the host knows.
             // Anything else keeps the full instruction.
@@ -803,14 +954,14 @@ impl HostContext<'_, '_> {
                     && args
                         .iter()
                         .all(|arg| matches!(arg, Value::Ref(_)) || identifier(arg))
-                    && rt.plain_host_site() =>
+                    && !rt.has_any_uncertain_collection() =>
             {
                 Some(rt.plain_host_call(m, receiver, args)?)
             }
             (DirectModel::RegistryContains, Some(receiver @ Value::Host(registry)), [key])
                 if registry.kind() == HostKind::Registry
                     && identifier(key)
-                    && rt.plain_host_site() =>
+                    && !rt.has_any_uncertain_collection() =>
             {
                 Some(rt.plain_host_call(m, Some(receiver), args)?)
             }
@@ -819,9 +970,43 @@ impl HostContext<'_, '_> {
             (DirectModel::FabricLoader, receiver, [])
                 if receiver.is_none_or(|receiver| {
                     matches!(receiver, Value::Host(instance) if instance.kind() == HostKind::FabricLoaderInstance)
-                }) && rt.plain_host_site() =>
+                }) && !rt.has_any_uncertain_collection() =>
             {
                 Some(rt.plain_host_call(m, receiver, args)?)
+            }
+            (DirectModel::ComponentText, None, [Value::Ref(_)])
+                if !rt.has_any_uncertain_collection() =>
+            {
+                rt.invoke_text(m, None, args, "", "")?
+            }
+            (DirectModel::ComponentText, Some(v), [])
+                if host_component::is_component(v) && !rt.has_any_uncertain_collection() =>
+            {
+                rt.invoke_text(m, Some(v), args, "", "")?
+            }
+            (DirectModel::Vec3iCoord, Some(v), [])
+                if matches!(
+                    jar_object::object_class(v),
+                    Some(
+                        "net/minecraft/core/Vec3i"
+                            | "net/minecraft/core/BlockPos"
+                            | "net/minecraft/core/BlockPos$MutableBlockPos"
+                    )
+                ) && rt.uncertain_identity_root(v, m).is_none() =>
+            {
+                rt.jar_vec3i_coord(v, &m.name).map(Value::Int)
+            }
+            (DirectModel::Vec3iCoord, Some(Value::Host(pos)), [])
+                if pos.kind() == HostKind::GameValue
+                    && pos.key().starts_with(server_values::BLOCK_POS)
+                    && !rt.has_any_uncertain_collection() =>
+            {
+                server_values::block_pos(pos.key()).and_then(|coords| match m.name.as_str() {
+                    "getX" => Some(Value::Int(coords[0])),
+                    "getY" => Some(Value::Int(coords[1])),
+                    "getZ" => Some(Value::Int(coords[2])),
+                    _ => None,
+                })
             }
             _ => None,
         })
@@ -1536,5 +1721,490 @@ mod tests {
             [(format!("{}#{}{}", or.owner, or.name, or.descriptor), 1)]
         );
         assert_eq!(observe(true), general);
+    }
+
+    fn minimal_class_bytes(name: &str) -> Vec<u8> {
+        fn utf8(out: &mut Vec<u8>, value: &str) {
+            out.push(1);
+            out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            out.extend_from_slice(value.as_bytes());
+        }
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+        out.extend_from_slice(&5u16.to_be_bytes());
+        utf8(&mut out, name); // 1
+        out.extend_from_slice(&[7, 0, 1]); // 2: Class 1
+        utf8(&mut out, "java/lang/Object"); // 3
+        out.extend_from_slice(&[7, 0, 3]); // 4: Class 3
+        out.extend_from_slice(&[0, 0x21, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out
+    }
+
+    /// Minimal `@Mixin(value = { Target.class })` class file with RuntimeInvisibleAnnotations.
+    fn mixin_class_bytes(name: &str, target_internal: &str) -> Vec<u8> {
+        fn utf8(out: &mut Vec<u8>, value: &str) {
+            out.push(1);
+            out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            out.extend_from_slice(value.as_bytes());
+        }
+        let target_desc = format!("L{target_internal};");
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+        out.extend_from_slice(&9u16.to_be_bytes());
+        utf8(&mut out, name); // 1
+        out.extend_from_slice(&[7, 0, 1]); // 2: Class 1
+        utf8(&mut out, "java/lang/Object"); // 3
+        out.extend_from_slice(&[7, 0, 3]); // 4: Class 3
+        utf8(&mut out, "RuntimeInvisibleAnnotations"); // 5
+        utf8(&mut out, "Lorg/spongepowered/asm/mixin/Mixin;"); // 6
+        utf8(&mut out, "value"); // 7
+        utf8(&mut out, &target_desc); // 8
+        // access, this, super, interfaces=0, fields=0, methods=0, attrs=1
+        out.extend_from_slice(&[0, 0x21, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1]);
+        // RuntimeInvisibleAnnotations: 1 annotation { type=#6, 1 pair: #7 -> array[1] of class(#8) }
+        let attr = [
+            0, 1, // num_annotations = 1
+            0, 6, // type_index = #6
+            0, 1, // num_element_value_pairs = 1
+            0, 7, // element_name_index = #7 ("value")
+            b'[', 0, 1, // array of 1 element
+            b'c', 0, 8, // class_info_index = #8
+        ];
+        out.extend_from_slice(&5u16.to_be_bytes());
+        out.extend_from_slice(&(attr.len() as u32).to_be_bytes());
+        out.extend_from_slice(&attr);
+        out
+    }
+
+    fn jar_from_entries(entries: &[(&str, &[u8])]) -> NativeJar {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        NativeJar::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn component_and_vec3i_direct_models_match_general_instruction() {
+        let component = "net/minecraft/network/chat/Component";
+        let mutable = "net/minecraft/network/chat/MutableComponent";
+        let block_pos = "net/minecraft/core/BlockPos";
+        let mut routes = Routes::default();
+        let literal = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            component,
+            "literal",
+            "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+        );
+        let comp_get_string = bind_leaf_and_general(
+            &mut routes,
+            Access::Interface,
+            component,
+            "getString",
+            "()Ljava/lang/String;",
+        );
+        let mut_get_string = bind_leaf_and_general(
+            &mut routes,
+            Access::Virtual,
+            mutable,
+            "getString",
+            "()Ljava/lang/String;",
+        );
+        let bp_init = bind(
+            &mut routes,
+            Access::Constructor,
+            block_pos,
+            "<init>",
+            "(III)V",
+        );
+        let bp_x = bind_leaf_and_general(&mut routes, Access::Virtual, block_pos, "getX", "()I");
+        let bp_y = bind_leaf_and_general(&mut routes, Access::Virtual, block_pos, "getY", "()I");
+        let bp_z = bind_leaf_and_general(&mut routes, Access::Virtual, block_pos, "getZ", "()I");
+
+        let mut host = StdHost::new();
+        let jar = NativeJar::default();
+        with_host_context(&jar, &mut host, &routes, |ctx| {
+            // Component.literal("hi") and Component.literal(null) take direct path and match general.
+            for text in [Value::Ref(Some("hi".into())), Value::Ref(None)] {
+                let frame = ctx.runtime.next_frame_id;
+                let direct = ctx.call(literal.0, None, std::slice::from_ref(&text))?;
+                assert_eq!(ctx.runtime.next_frame_id, frame);
+                let general = ctx.call(literal.1, None, std::slice::from_ref(&text))?;
+                assert!(ctx.runtime.next_frame_id > frame);
+                // Serial differs per allocation; rendered getString matches identically.
+                assert_eq!(
+                    ctx.call(comp_get_string.0, Some(&direct), &[])?,
+                    ctx.call(comp_get_string.1, Some(&general), &[])?,
+                );
+            }
+            // Literal getString takes direct path with 0 counts on both Component
+            // and MutableComponent.
+            let lit = host_component::literal("hello");
+            for pair in [comp_get_string, mut_get_string] {
+                let before_c = ctx.host().unknown_host_call_count();
+                let frame = ctx.runtime.next_frame_id;
+                let direct = ctx.call(pair.0, Some(&lit), &[])?;
+                assert_eq!(ctx.runtime.next_frame_id, frame);
+                assert_eq!(ctx.host().unknown_host_call_count() - before_c, 0);
+                assert_eq!(direct, Value::Ref(Some("hello".into())));
+
+                let before_g = ctx.host().unknown_host_call_count();
+                let general = ctx.call(pair.1, Some(&lit), &[])?;
+                assert!(ctx.runtime.next_frame_id > frame);
+                assert_eq!(ctx.host().unknown_host_call_count() - before_g, 0);
+                assert_eq!(direct, general);
+            }
+            // Concrete jar BlockPos(7, -2, 3) takes direct path and matches general.
+            let made = ctx.call(
+                bp_init,
+                None,
+                &[Value::Int(7), Value::Int(-2), Value::Int(3)],
+            )?;
+            for (pair, expected) in [(bp_x, 7), (bp_y, -2), (bp_z, 3)] {
+                let frame = ctx.runtime.next_frame_id;
+                let direct = ctx.call(pair.0, Some(&made), &[])?;
+                assert_eq!(ctx.runtime.next_frame_id, frame);
+                assert_eq!(direct, Value::Int(expected));
+                let general = ctx.call(pair.1, Some(&made), &[])?;
+                assert_eq!(direct, general);
+            }
+            // Host GameValue BlockPos handle takes direct path and matches general
+            // (checked before counted calls taint the session).
+            let host_pos = Value::Host(HostRef::new(HostKind::GameValue, "block-pos/4,-5,6"));
+            for (pair, expected) in [(bp_x, 4), (bp_y, -5), (bp_z, 6)] {
+                let frame = ctx.runtime.next_frame_id;
+                let direct = ctx.call(pair.0, Some(&host_pos), &[])?;
+                assert_eq!(ctx.runtime.next_frame_id, frame);
+                assert_eq!(direct, Value::Int(expected));
+                let general = ctx.call(pair.1, Some(&host_pos), &[])?;
+                assert_eq!(direct, general);
+            }
+            // Non-component receiver declines to general and matches.
+            let non_comp = Value::Ref(Some("plain".into()));
+            let frame = ctx.runtime.next_frame_id;
+            let direct = format!("{:?}", ctx.call(comp_get_string.0, Some(&non_comp), &[]));
+            assert!(ctx.runtime.next_frame_id > frame);
+            let general = format!("{:?}", ctx.call(comp_get_string.1, Some(&non_comp), &[]));
+            assert_eq!(direct, general);
+
+            // Uninitialized BlockPos (no x/y/z fields) declines to general.
+            let uninit = ctx.allocate(block_pos)?;
+            let frame = ctx.runtime.next_frame_id;
+            let direct = format!("{:?}", ctx.call(bp_x.0, Some(&uninit), &[]));
+            assert!(ctx.runtime.next_frame_id > frame);
+            let general = format!("{:?}", ctx.call(bp_x.1, Some(&uninit), &[]));
+            assert_eq!(direct, general);
+            Ok(Value::Void)
+        })
+        .unwrap();
+
+        // Translatable getString takes direct path and counts/taints identically
+        // to general on both Component and MutableComponent (checked in clean
+        // sessions so the first counted call's taint does not affect the second).
+        let trans = host_component::translatable("chat.greeting");
+        for pair in [comp_get_string, mut_get_string] {
+            let observe = |route: RouteId, expect_direct: bool| {
+                let mut h = StdHost::new();
+                let mut out = None;
+                with_host_context(&jar, &mut h, &routes, |ctx| {
+                    let frame = ctx.runtime.next_frame_id;
+                    let res = ctx.call(route, Some(&trans), &[]);
+                    assert_eq!(ctx.runtime.next_frame_id == frame, expect_direct);
+                    assert!(matches!(res, Err(NativeError::UnknownValueUsed { .. })));
+                    out = Some((
+                        format!("{res:?}"),
+                        ctx.host().unknown_host_calls(),
+                        ctx.runtime.has_any_uncertain_collection(),
+                    ));
+                    Ok(Value::Void)
+                })
+                .unwrap();
+                out.unwrap()
+            };
+            let direct = observe(pair.0, true);
+            let general = observe(pair.1, false);
+            assert_eq!(direct, general);
+            assert_eq!(direct.1.len(), 1);
+        }
+    }
+
+    #[test]
+    fn per_target_allow_list_fires_with_unrelated_mods_and_declines_every_exclusion() {
+        let ident = "net/minecraft/resources/Identifier";
+        let registry = "net/minecraft/core/DefaultedRegistry";
+        let loader = "net/fabricmc/loader/api/FabricLoader";
+        let component = "net/minecraft/network/chat/Component";
+        let block_pos = "net/minecraft/core/BlockPos";
+        let data_comp = "net/minecraft/core/component/DataComponentType";
+        let mut routes = Routes::default();
+        let get_path = bind_leaf_and_general(
+            &mut routes,
+            Access::Virtual,
+            ident,
+            "getPath",
+            "()Ljava/lang/String;",
+        );
+        let from_parts = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            ident,
+            "fromNamespaceAndPath",
+            "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+        );
+        let contains_key = bind_leaf_and_general(
+            &mut routes,
+            Access::Interface,
+            registry,
+            "containsKey",
+            "(Lnet/minecraft/resources/Identifier;)Z",
+        );
+        let get_instance = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            loader,
+            "getInstance",
+            "()Lnet/fabricmc/loader/api/FabricLoader;",
+        );
+        let literal = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            component,
+            "literal",
+            "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+        );
+        let bp_init = bind(
+            &mut routes,
+            Access::Constructor,
+            block_pos,
+            "<init>",
+            "(III)V",
+        );
+        let bp_x = bind_leaf_and_general(&mut routes, Access::Virtual, block_pos, "getX", "()I");
+        let builder = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            data_comp,
+            "builder",
+            "()Lnet/minecraft/core/component/DataComponentType$Builder;",
+        );
+
+        let stone = Value::Host(HostRef::new(HostKind::Identifier, "minecraft:stone"));
+        let unrelated_cls = minimal_class_bytes("demo/Unrelated");
+        let entity_mixin = mixin_class_bytes(
+            "demo/mixin/EntityMixin",
+            "net/minecraft/world/entity/Entity",
+        );
+        let mixin_cfg = br#"{"package":"demo.mixin","mixins":["EntityMixin"]}"#;
+        let mod_json =
+            br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#;
+        let multi_jar = jar_from_entries(&[
+            ("demo/Unrelated.class", &unrelated_cls),
+            ("demo/mixin/EntityMixin.class", &entity_mixin),
+            ("demo.mixins.json", mixin_cfg),
+            ("fabric.mod.json", mod_json),
+        ]);
+        let sibling_cls = minimal_class_bytes("other/Sibling");
+        let sibling_jar = jar_from_entries(&[("other/Sibling.class", &sibling_cls)]);
+
+        let mut host = StdHost::new();
+        host.link_jar("sibling", &sibling_jar).unwrap();
+        let items = host
+            .get_static(&MethodRef {
+                owner: "net/minecraft/core/registries/BuiltInRegistries".into(),
+                name: "ITEM".into(),
+                descriptor: "Lnet/minecraft/core/DefaultedRegistry;".into(),
+            })
+            .unwrap();
+
+        // 1. With unrelated primary classes, linked classes, and an unrelated mixin, every
+        //    DirectModel fires directly (0 frames) and matches general.
+        with_host_context(&multi_jar, &mut host, &routes, |ctx| {
+            assert!(!ctx.runtime.classes.is_empty());
+            assert!(!ctx.runtime.linked.is_empty());
+            assert!(
+                ctx.runtime
+                    .has_mixin_for_target("net/minecraft/world/entity/Entity")
+            );
+            let made_bp = ctx.call(
+                bp_init,
+                None,
+                &[Value::Int(9), Value::Int(1), Value::Int(2)],
+            )?;
+            for (pair, recv, args) in [
+                (get_path, Some(stone.clone()), vec![]),
+                (contains_key, Some(items.clone()), vec![stone.clone()]),
+                (get_instance, None, vec![]),
+                (bp_x, Some(made_bp), vec![]),
+            ] {
+                let frame = ctx.runtime.next_frame_id;
+                let direct = ctx.call(pair.0, recv.as_ref(), &args)?;
+                assert_eq!(ctx.runtime.next_frame_id, frame, "expected direct path");
+                let general = ctx.call(pair.1, recv.as_ref(), &args)?;
+                assert_eq!(direct, general);
+            }
+            // Builder and literal also fire directly (0 frames).
+            let f0 = ctx.runtime.next_frame_id;
+            let _ = ctx.call(builder.0, None, &[])?;
+            assert_eq!(ctx.runtime.next_frame_id, f0);
+            let f1 = ctx.runtime.next_frame_id;
+            let _ = ctx.call(literal.0, None, &[Value::Ref(Some("ok".into()))])?;
+            assert_eq!(ctx.runtime.next_frame_id, f1);
+
+            Ok(Value::Void)
+        })
+        .unwrap();
+
+        let fresh_host = || {
+            let mut h = StdHost::new();
+            h.link_jar("sibling", &sibling_jar).unwrap();
+            h
+        };
+
+        // Exclusion A: counted string operand forces general path (even with clean collections).
+        with_host_context(&multi_jar, &mut fresh_host(), &routes, |ctx| {
+            let tainted = ctx.runtime.new_object("java/lang/String");
+            let tainted_key = jar_object::object_key(&tainted)
+                .expect("allocated string has object key")
+                .to_owned();
+            ctx.runtime.counted_strings.insert(tainted_key);
+            let f = ctx.runtime.next_frame_id;
+            let direct = format!(
+                "{:?}",
+                ctx.call(
+                    from_parts.0,
+                    None,
+                    &[tainted.clone(), Value::Ref(Some("x".into()))]
+                )
+            );
+            assert!(
+                ctx.runtime.next_frame_id > f,
+                "counted string must decline direct path"
+            );
+            let general = format!(
+                "{:?}",
+                ctx.call(from_parts.1, None, &[tainted, Value::Ref(Some("x".into()))])
+            );
+            assert_eq!(direct, general);
+            Ok(Value::Void)
+        })
+        .unwrap();
+
+        // Exclusion B: failed_required_targets containing m.owner forces general path.
+        with_host_context(&multi_jar, &mut fresh_host(), &routes, |ctx| {
+            Arc::make_mut(&mut ctx.runtime.mixin_index.failed_required_targets).insert(
+                ident.to_owned(),
+                crate::interface_mixins::FailedTarget {
+                    reason: "test".to_owned(),
+                    certain: true,
+                },
+            );
+            let f = ctx.runtime.next_frame_id;
+            let direct = format!("{:?}", ctx.call(get_path.0, Some(&stone), &[]));
+            assert!(
+                ctx.runtime.next_frame_id > f,
+                "failed target must decline direct path"
+            );
+            let general = format!("{:?}", ctx.call(get_path.1, Some(&stone), &[]));
+            assert_eq!(direct, general);
+            Ok(Value::Void)
+        })
+        .unwrap();
+
+        // Exclusion C: host unknown values force RegistryContains (observes) to general path.
+        with_host_context(&multi_jar, &mut fresh_host(), &routes, |ctx| {
+            ctx.runtime.host.note_unknown_values();
+            let f = ctx.runtime.next_frame_id;
+            let direct = format!(
+                "{:?}",
+                ctx.call(contains_key.0, Some(&items), std::slice::from_ref(&stone))
+            );
+            assert!(
+                ctx.runtime.next_frame_id > f,
+                "unknown observation must decline direct path"
+            );
+            let general = format!(
+                "{:?}",
+                ctx.call(contains_key.1, Some(&items), std::slice::from_ref(&stone))
+            );
+            assert_eq!(direct, general);
+            Ok(Value::Void)
+        })
+        .unwrap();
+
+        // Exclusion D: uncertain collection forces host leaves to general path.
+        with_host_context(&multi_jar, &mut fresh_host(), &routes, |ctx| {
+            let map = ctx.allocate("java/util/IdentityHashMap")?;
+            ctx.runtime.mark_collection_uncertain(&map);
+            let f = ctx.runtime.next_frame_id;
+            let direct = ctx.call(get_path.0, Some(&stone), &[])?;
+            assert!(
+                ctx.runtime.next_frame_id > f,
+                "uncertain collection must decline direct path"
+            );
+            let general = ctx.call(get_path.1, Some(&stone), &[])?;
+            assert_eq!(direct, general);
+            Ok(Value::Void)
+        })
+        .unwrap();
+
+        // Exclusion E: primary jar defining m.owner declines direct path.
+        let ident_cls = minimal_class_bytes(ident);
+        let owner_jar =
+            jar_from_entries(&[("net/minecraft/resources/Identifier.class", &ident_cls)]);
+        with_host_context(&owner_jar, &mut StdHost::new(), &routes, |ctx| {
+            let f = ctx.runtime.next_frame_id;
+            let direct = format!("{:?}", ctx.call(get_path.0, Some(&stone), &[]));
+            assert!(
+                ctx.runtime.next_frame_id > f,
+                "primary jar owner must decline direct path"
+            );
+            let general = format!("{:?}", ctx.call(get_path.1, Some(&stone), &[]));
+            assert_eq!(direct, general);
+            Ok(Value::Void)
+        })
+        .unwrap();
+
+        // Exclusion F: linked jar defining m.owner declines direct path.
+        let with_linked_owner = jar_from_entries(&[("demo/Unrelated.class", &unrelated_cls)]);
+        let mut linked_host = StdHost::new();
+        linked_host.link_jar("owner", &owner_jar).unwrap();
+        with_host_context(&with_linked_owner, &mut linked_host, &routes, |ctx| {
+            let f = ctx.runtime.next_frame_id;
+            let direct = format!("{:?}", ctx.call(get_path.0, Some(&stone), &[]));
+            assert!(
+                ctx.runtime.next_frame_id > f,
+                "linked jar owner must decline direct path"
+            );
+            let general = format!("{:?}", ctx.call(get_path.1, Some(&stone), &[]));
+            assert_eq!(direct, general);
+            Ok(Value::Void)
+        })
+        .unwrap();
+
+        // Exclusion G: active mixin targeting m.owner declines direct path.
+        let ident_mixin = mixin_class_bytes("demo/mixin/IdentMixin", ident);
+        let ident_cfg = br#"{"package":"demo.mixin","mixins":["IdentMixin"]}"#;
+        let mixin_owner_jar = jar_from_entries(&[
+            ("demo/mixin/IdentMixin.class", &ident_mixin),
+            ("demo.mixins.json", ident_cfg),
+            ("fabric.mod.json", mod_json),
+        ]);
+        with_host_context(&mixin_owner_jar, &mut StdHost::new(), &routes, |ctx| {
+            assert!(ctx.runtime.has_mixin_for_target(ident));
+            let f = ctx.runtime.next_frame_id;
+            let direct = format!("{:?}", ctx.call(get_path.0, Some(&stone), &[]));
+            assert!(
+                ctx.runtime.next_frame_id > f,
+                "mixin on owner must decline direct path"
+            );
+            let general = format!("{:?}", ctx.call(get_path.1, Some(&stone), &[]));
+            assert_eq!(direct, general);
+            Ok(Value::Void)
+        })
+        .unwrap();
     }
 }

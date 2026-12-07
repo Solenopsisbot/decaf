@@ -357,7 +357,7 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// Whether any selected Mixin config (primary or linked) declares a package prefix.
-    fn has_mixin_package_prefixes(&self) -> bool {
+    pub(crate) fn has_mixin_package_prefixes(&self) -> bool {
         !self.primary_mixin_package_prefixes().is_empty()
             || !self.linked_mixin_package_prefixes().is_empty()
     }

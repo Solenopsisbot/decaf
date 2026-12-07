@@ -2409,6 +2409,13 @@ impl<H: Host> Runtime<'_, H> {
         self.runtime_mixin_index().has_any_meta()
     }
 
+    /// Whether any active `@Mixin` or interface-injection mixin targets `target`.
+    pub(super) fn has_mixin_for_target(&self, target: &str) -> bool {
+        let index = self.runtime_mixin_index();
+        !index.mixins_targeting(target).is_empty()
+            || !index.interface_mixins_targeting(target).is_empty()
+    }
+
     /// Dispatch a method call on a game handle through an active interface-injection Mixin
     /// (or redirect a `@Shadow` method on a Mixin class to its target on the host).
     ///

@@ -189,6 +189,36 @@ impl<H: Host> Runtime<'_, H> {
         Some(out)
     }
 
+    /// Read one coordinate (`getX`/`getY`/`getZ`) of a concrete jar-allocated
+    /// `Vec3i`/`BlockPos`/`MutableBlockPos`, returning `None` unless all three
+    /// coordinate fields are present as ints (matching [`Self::coords`]).
+    pub(crate) fn jar_vec3i_coord(&self, value: &Value, method_name: &str) -> Option<i32> {
+        let index = match method_name {
+            "getX" => 0,
+            "getY" => 1,
+            "getZ" => 2,
+            _ => return None,
+        };
+        let receiver = jar_object::instance_key(value)?;
+        let mut key = String::with_capacity(receiver.len() + VEC3I.len() + 4);
+        key.push_str(receiver);
+        key.push('|');
+        key.push_str(VEC3I);
+        key.push('#');
+        let prefix_len = key.len();
+        let mut out = [0; 3];
+        for (slot, name) in out.iter_mut().zip(COORDS) {
+            key.truncate(prefix_len);
+            key.push_str(name);
+            key.push('I');
+            *slot = match self.fields.get(key.as_str())? {
+                Value::Int(coordinate) => *coordinate,
+                _ => return None,
+            };
+        }
+        Some(out[index])
+    }
+
     fn set_coords(&mut self, value: &Value, coords: [Option<i32>; 3]) {
         for (coordinate, name) in coords.into_iter().zip(COORDS) {
             if let (Some(coordinate), Some(key)) = (
