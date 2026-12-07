@@ -2,7 +2,8 @@
 
 ## Scoreboard
 
-Integration base `3abc65f73` (`hotspot-parity-2`, 4 December 2026), Temurin 25.0.5+8 with Serial GC, compact object
+Integration base `46e2d4e83` (rerun 7 December 2026, after H2b, the sandbox fixes, H1's heap tuning and scale-2; the
+previous board was `3abc65f73`), Temurin 25.0.5+8 with Serial GC, compact object
 headers and a 640 MiB maximum Java heap. The suite ran 70 jars three times per runtime on agentbox standard-4
 (4 vCPU, 12 GiB).
 
@@ -14,12 +15,12 @@ jar that both runtimes refuse at the same call no longer grades DIVERGENT on the
 
 | Grade | Fabric | NeoForge | NeoForge oracle | Total |
 |---|---|---|---|---|
-| MATCH | 16 | 6 | 1 | 23 |
+| MATCH | 18 | 6 | 3 | 27 |
 | HOTSPOT_BETTER | 0 | 0 | 0 | 0 |
-| HOTSPOT_UNVERIFIED | 5 | 4 | 0 | 9 |
-| HOTSPOT_WORSE | 6 | 2 | 1 | 9 |
-| NOT_REACHED | 2 | 1 | 1 | 4 |
-| DIVERGENT | 11 | 6 | 7 | 24 |
+| HOTSPOT_UNVERIFIED | 4 | 4 | 1 | 9 |
+| HOTSPOT_WORSE | 8 | 2 | 1 | 11 |
+| NOT_REACHED | 1 | 2 | 1 | 4 |
+| DIVERGENT | 9 | 5 | 4 | 18 |
 | INTERPRETER_CENSUS_BUG | 0 | 1 | 0 | 1 |
 | PROCESS_FAILURE | 0 | 0 | 0 | 0 |
 | UNSTABLE | 0 | 0 | 0 | 0 |
@@ -43,6 +44,36 @@ Nine HOTSPOT_UNVERIFIED outcomes have no verified answer: `BedrockSkins` and `fa
 fewer calls than the interpreter, `baguettelib`, `runes`, `InventoryProfilesNext` (NeoForge), `lithium` (NeoForge) and
 `sodium-extra` (NeoForge) leave unpairable diagnostics, and `armor-stand-poses` and `konkrete` have HotSpot progressing
 past an interpreter refusal.
+
+## Triage of the 7 December board
+
+Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section
+describes the earlier board. The non-MATCH jars fall into these clusters:
+
+- **HotSpot discovers no entrypoint where the interpreter runs one (9 jars):** `midnightlib` (server),
+  `moreculling`, `combat-hitbox`, `InventoryProfilesNext` and `sodium-extra` (Fabric), plus `bannerpoint`,
+  `entity_model_features`, `fancymenu` and `lithium`, which the interpreter then refuses. One of the two runtimes
+  is wrong about which entrypoints Fabric runs for that side. The label "no entrypoint" may also be hiding a
+  dependency refusal. Owner: H5a.
+- **File I/O (8 jars).** The interpreter answers JDK file I/O through its modelled file system, and HotSpot's
+  sandbox refuses or counts it. Refused: `FileOutputStream`, `FileInputStream`, `FileWriter`. Counted:
+  `Files.newOutputStream`, whose counted result is then used. Jars: `clientsort`, `xaerominimap`, `xaeroworldmap`,
+  `sodium` (in a Mixin config plugin), `sound-physics-remastered`, `e4mc` on both loaders, and `PatPat`. These
+  refusals are honest, but they are coverage lost. Owner: H6.
+- **HotSpot runs past an interpreter refusal (5 jars):** `CustomPlayerModels`, `konkrete`, `naturally_trimmed`,
+  `Bookshelf`, `TerraBlender`. The interpreter refuses a JDK call on a tainted value, such as `Map#keySet`,
+  `String#toUpperCase` or `Codec#xmap`. HotSpot runs the real JDK. That is right only if the value came from a
+  real answer and not from a model that the interpreter counted. These are the candidates for silent wrong
+  answers and need a per-jar check.
+- **Both runtimes refuse, at different counted members (#705 coverage):** `balm`, `lithostitched`, `puzzleslib`,
+  `visualworkbench`, `Jade` (NeoForge), `jei`, `GlitchCore`. Both answers are honest; the models differ.
+- **Smaller items:**
+  - `CrashAssistant` (MATCH → WORSE): HotSpot counts `System#setProperty` twice where the interpreter counts it
+    once, and refuses its discarded `String` result at the return.
+  - `runes` (→ WORSE): HotSpot counts `RecipeSerializer#streamCodec` and refuses `monitorenter` on
+    `ContainerComponentManipulators#ALL_MANIPULATORS`. The interpreter runs clean with no counts.
+  - `entityculling`/TRansition: a `null` receiver at an H6 SELECT site throws a `NullPointerException` from
+    `Boundary$Site.runsDirect`. The JVM's own exception should be thrown at the call.
 
 ## Top five observed root causes
 
@@ -179,8 +210,8 @@ before parsing and after its host GC. This is a signed process allocator delta, 
 |---|---|---|---|
 | `fabric/AdvancementScreenshot+26.2-1.2.0.jar` | MATCH | ran-clean / ran-clean |  |
 | `fabric/BedrockSkins-26.3-2.2.0.jar` | HOTSPOT_UNVERIFIED | hollow / hollow |  |
-| `fabric/CrashAssistant-fabric-26.2-26.3-1.11.14.jar` | MATCH | hollow / hollow |  |
-| `fabric/CustomPlayerModels-Fabric-26.3-0.6.27f.jar` | DIVERGENT | refused / refused |  |
+| `fabric/CrashAssistant-fabric-26.2-26.3-1.11.14.jar` | HOTSPOT_WORSE | hollow / refused |  |
+| `fabric/CustomPlayerModels-Fabric-26.3-0.6.27f.jar` | HOTSPOT_UNVERIFIED | refused / ran-clean |  |
 | `fabric/ImmediatelyFast-Fabric-1.17.1+26.3.jar` | MATCH | refused / refused |  |
 | `fabric/InventoryProfilesNext-fabric-26.3-2.3.8.jar` | HOTSPOT_WORSE | hollow / refused |  |
 | `fabric/Jade-mc26.3-Fabric-26.3.5.jar` | MATCH | refused / refused |  |
@@ -189,12 +220,12 @@ before parsing and after its host GC. This is a signed process allocator delta, 
 | `fabric/StringDupersReturn-1.0.0-Fabric-26.3.jar` | MATCH | ran-clean / ran-clean |  |
 | `fabric/appleskin-fabric-mc26.3-3.0.10.jar` | MATCH | ran-clean / ran-clean |  |
 | `fabric/architectury-fabric-22.1.7.jar` | MATCH | ran-clean / ran-clean |  |
-| `fabric/armor-stand-poses-fabric-26.3-1.4.0.jar` | HOTSPOT_UNVERIFIED | refused / hollow |  |
+| `fabric/armor-stand-poses-fabric-26.3-1.4.0.jar` | MATCH | refused / refused |  |
 | `fabric/baguettelib-26.3-Fabric-2.0.8.jar` | HOTSPOT_UNVERIFIED | hollow / hollow |  |
 | `fabric/bannerpoint-fabric-1.2.0+26.3.jar` | DIVERGENT | refused / refused |  |
 | `fabric/clientsort-fabric-3.104.1+26.3.jar` | HOTSPOT_WORSE | ran-clean / refused |  |
 | `fabric/cloth-config-fabric-26.3.161.jar` | MATCH | ran-clean / ran-clean |  |
-| `fabric/collective-26.3.0-8.88.jar` | NOT_REACHED | refused / hollow | decaf entrypoints earlier stop |
+| `fabric/collective-26.3.0-8.88.jar` | MATCH | refused / refused | decaf entrypoints earlier stop |
 | `fabric/combat-hitbox-1.0.11.jar` | HOTSPOT_WORSE | hollow / refused |  |
 | `fabric/e4mc-fabric-6.2.3-modern.jar` | DIVERGENT | refused / refused |  |
 | `fabric/entity_model_features-3.3.15-26.3-fabric.jar` | DIVERGENT | refused / refused |  |
@@ -210,22 +241,22 @@ before parsing and after its host GC. This is a signed process allocator delta, 
 | `fabric/modernregsyncfix-2.0.0.jar` | MATCH | ran-clean / ran-clean |  |
 | `fabric/moreculling-fabric-26.3-1.9.2.jar` | HOTSPOT_WORSE | hollow / refused |  |
 | `fabric/naturally_trimmed-3.6.1+26.3-fabric.jar` | NOT_REACHED | refused / ran-clean | decaf entrypoints earlier stop |
-| `fabric/runes-fabric-1.3.2+26.3.jar` | HOTSPOT_UNVERIFIED | ran-clean / hollow |  |
+| `fabric/runes-fabric-1.3.2+26.3.jar` | HOTSPOT_WORSE | ran-clean / partial |  |
 | `fabric/servux-fabric-26.3-0.12.3.jar` | MATCH | refused / refused |  |
 | `fabric/shogi-fabric-26.3-26.3.0.3.jar` | MATCH | refused / refused |  |
 | `fabric/sodium-extra-fabric-0.9.6+mc26.3.jar` | DIVERGENT | refused / refused |  |
 | `fabric/sodium-fabric-0.9.3+mc26.3.jar` | DIVERGENT | refused / refused |  |
-| `fabric/swinginglanterns-fabric-26.3-2.1.1.jar` | DIVERGENT | refused / refused |  |
+| `fabric/swinginglanterns-fabric-26.3-2.1.1.jar` | MATCH | refused / refused |  |
 | `fabric/takeitout-1.2.1-26.3.jar` | MATCH | ran-clean / ran-clean |  |
 | `neoforge/BadOptimizations-2.4.1-26.3-forge.jar` | MATCH | ran-clean / ran-clean |  |
 | `neoforge/BetterF3-20.0.0-NeoForge-26.3.jar` | MATCH | ran-clean / ran-clean |  |
-| `neoforge/Bookshelf-neoforge-MC26.3-26.3.0.4.jar` | DIVERGENT | refused / refused |  |
+| `neoforge/Bookshelf-neoforge-MC26.3-26.3.0.4.jar` | NOT_REACHED | refused / hollow |  |
 | `neoforge/ImmediatelyFast-NeoForge-1.17.1+26.3.jar` | MATCH | ran-clean / ran-clean |  |
 | `neoforge/InventoryProfilesNext-neoforge-26.3-2.3.8.jar` | HOTSPOT_UNVERIFIED | hollow / hollow |  |
 | `neoforge/Jade-mc26.3-NeoForge-26.3.5.jar` | DIVERGENT | partial / partial |  |
-| `neoforge/NoChatReports-NEOFORGE-26.3-v2.21.0.jar` | HOTSPOT_WORSE | hollow / hollow |  |
+| `neoforge/NoChatReports-NEOFORGE-26.3-v2.21.0.jar` | HOTSPOT_WORSE | hollow / refused |  |
 | `neoforge/chat_heads-1.3.2-neoforge-26.3.jar` | MATCH | ran-clean / ran-clean |  |
-| `neoforge/collective-26.3.0-8.82.jar` | INTERPRETER_CENSUS_BUG | refused / partial | census bug [evidence](#collective-census-bugs) |
+| `neoforge/collective-26.3.0-8.82.jar` | INTERPRETER_CENSUS_BUG | refused / refused | census bug [evidence](#collective-census-bugs) |
 | `neoforge/e4mc-neoforge-6.2.3.jar` | DIVERGENT | refused / refused |  |
 | `neoforge/entity_model_features-3.3.12-26.3-neoforge.jar` | MATCH | ran-clean / ran-clean |  |
 | `neoforge/fancymenu_neoforge_3.9.14_MC_26.3.jar` | HOTSPOT_UNVERIFIED | hollow / ran-clean |  |
@@ -234,15 +265,15 @@ before parsing and after its host GC. This is a signed process allocator delta, 
 | `neoforge/moreculling-neoforge-26.3-1.9.1.jar` | NOT_REACHED | partial / refused | hotspot entrypoints earlier stop |
 | `neoforge/skinlayers3d-neoforge-1.11.4-mc26.3.jar` | MATCH | ran-clean / ran-clean |  |
 | `neoforge/sodium-extra-neoforge-0.9.5+mc26.3.jar` | HOTSPOT_UNVERIFIED | hollow / hollow |  |
-| `neoforge/sound-physics-remastered-neoforge-1.5.2+26.3.jar` | HOTSPOT_WORSE | ran-clean / hollow |  |
+| `neoforge/sound-physics-remastered-neoforge-1.5.2+26.3.jar` | HOTSPOT_WORSE | ran-clean / partial |  |
 | `neoforge/xaerominimap-neoforge-26.3-26.6.2.jar` | DIVERGENT | refused / refused |  |
 | `neoforge/xaeroworldmap-neoforge-26.3-1.47.2.jar` | DIVERGENT | refused / refused |  |
-| `oracle/BiomesOPlenty-neoforge-26.3-26.3.0.0.7.jar` | DIVERGENT | refused / refused |  |
+| `oracle/BiomesOPlenty-neoforge-26.3-26.3.0.0.7.jar` | MATCH | refused / refused |  |
 | `oracle/GlitchCore-neoforge-26.3-26.3.0.0.5.jar` | DIVERGENT | refused / refused |  |
-| `oracle/NaturesCompass-26.3-3.3.1-neoforge.jar` | NOT_REACHED | refused / hollow | decaf entrypoints earlier stop |
-| `oracle/TerraBlender-neoforge-26.3-26.3.0.0.9.jar` | DIVERGENT | refused / refused |  |
+| `oracle/NaturesCompass-26.3-3.3.1-neoforge.jar` | HOTSPOT_UNVERIFIED | hollow / hollow | decaf entrypoints earlier stop |
+| `oracle/TerraBlender-neoforge-26.3-26.3.0.0.9.jar` | NOT_REACHED | refused / hollow |  |
 | `oracle/balm-neoforge-26.3-26.3.0.3.jar` | DIVERGENT | refused / refused |  |
-| `oracle/curios-neoforge-17.0.0+26.3.jar` | DIVERGENT | refused / refused |  |
+| `oracle/curios-neoforge-17.0.0+26.3.jar` | MATCH | refused / refused |  |
 | `oracle/puzzleslib-v26.3.17-mc26.3.x+neoforge.jar` | DIVERGENT | refused / refused |  |
 | `oracle/shogi-neoforge-26.3-26.3.0.3.jar` | MATCH | refused / refused |  |
 | `oracle/visualworkbench-v26.3.0-mc26.3.x+neoforge.jar` | DIVERGENT | refused / refused |  |

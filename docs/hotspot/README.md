@@ -24,7 +24,7 @@ The direct `StdHost` call costs 122–604 ns after `astra/host-call-fastpath`, w
 
 ## Branching
 
-- `hotspot` is the integration branch. Every workstream branches from `origin/hotspot` as `hotspot/<slug>`, and the
+- `hotspot` is the integration branch. Every workstream branches from `origin/hotspot` as `hotspot-<slug>`, and the
   coordinator merges finished work back into `hotspot`. `main` is merged into `hotspot` from time to time.
 - The crate `crates/decaf-hotspot/` stays outside the main workspace (its own `[workspace]` and `Cargo.lock`), so it
   never affects main CI until it's ready.
