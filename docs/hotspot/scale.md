@@ -854,8 +854,9 @@ parse), #2 (the key dedupe) and #10, plus a look at the arena fragmentation lazy
   a `ClassSummary` (`jar_classes.rs`) for each class: access flags, super name, interfaces and class-annotation
   descriptors, all interned. The class's `JarBytes` stay on disk as before. The parsed `ClassFile` is dropped.
   - `@Mixin` classes stay parsed. Every Mixin scan needs all of them.
-  - So do classes whose bytes the lazy read keeps in memory, and every class of an eager read (the interpreter's own
-    loads, `DECAF_LAZY_JARS=off`).
+  - A class whose bytes the lazy read keeps in memory (a tiny entry, or a jar that fell back to memory) is dropped
+    too. Its re-parse reads those bytes from memory, so it cannot be refused.
+  - Every class of an eager read stays parsed (the interpreter's own loads, `DECAF_LAZY_JARS=off`).
 - **The summary answers what resolve asks.** `NativeJar.classes` and `Runtime.classes` are now `JarClasses`: one shared
   slot per class.
   - The nine whole-jar Mixin scans walk `annotated(MIXIN)`, which parses only annotated classes. That is the same set
@@ -888,7 +889,24 @@ parse), #2 (the key dedupe) and #10, plus a look at the arena fragmentation lazy
   (`a_reparse_of_a_jar_changed_on_disk_is_refused_and_counted`).
 - During resolve, `prepare_staged` turns that panic into a refused launch at `load`: "decaf: jar file changed on disk
   during resolve: ...". No host or plan comes back (`a_jar_changed_on_disk_during_resolve_refuses_the_launch`). Any
-  other panic goes on unwinding. After resolve, lazyjars' session poisoning covers it, unchanged.
+  other panic goes on unwinding. During the entrypoints, lazyjars' session poisoning covers it, unchanged.
+- After the entrypoints, the reports read the jar too. `game_listeners` resolves the method of a listener a mod
+  registered as an object, and the census's event facts do the same, so they can parse a dropped class again. On
+  `17d0bae75` the root jar kept every class parsed, so these reads never touched the disk. Now each one goes through
+  `bridge::State::read_jar`. A refused re-parse there:
+  - is counted under the jar key (`decaf: jar file changed on disk after resolve; bridge session poisoned`), once
+    however many reads were refused;
+  - poisons the session;
+  - shows those facts as `{"refused": why}`;
+  - makes the verdict `refused`, while the process still exits 0 with its whole report
+    (`tests/lazy_parse_report.rs`: `run` and `--facts-json`, with and without an earlier refusal during the
+    entrypoints).
+
+  `--facts-json`'s bootstrap read, before the JVM exists, refuses the launch at `load`, as resolve does. An embedder
+  reads through `embed::read_jar`: the refusal is counted in its host and comes back as `Err`, and the mod refuses
+  the jar with it (`engine_hotspot::loaded`).
+- A refused re-parse counts no re-parse and no revival. Both counters move only after a parse succeeded, inside the
+  one-time initialisation, so racing readers count one.
 - Equivalence: `lazy_parse_equivalence` reads a jar both ways and compares each class:
   - the summary must equal the summary of the eager parse;
   - the header must be the same;

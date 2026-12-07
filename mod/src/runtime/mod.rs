@@ -23184,16 +23184,16 @@ impl LinkedClass {
 
     #[track_caller]
     fn get(&self) -> &ClassFile {
-        if let Some(class) = self.class.peek() {
-            return class;
-        }
         // A class `make_dormant` put to sleep, read again: a scale-2 revival, counted as
         // before. (Before that, a class a lazy jar read never kept parsed counts only as a
-        // jar re-parse.)
-        if self.dormant {
-            LINKED_CLASS_REVIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.class.get()
+        // jar re-parse.) Counted by the read that parsed it, after the parse succeeded: a
+        // refused re-parse is not a revival, and racing readers count one.
+        self.class
+            .get_counting(std::panic::Location::caller(), || {
+                if self.dormant {
+                    LINKED_CLASS_REVIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
     }
 }
 

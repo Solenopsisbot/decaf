@@ -261,3 +261,130 @@ fn take_host(state: &mut bridge::State) -> (u64, usize) {
     }
     (state.backend.host_calls, extra.len())
 }
+
+/// lazyparse: run an embedder's `read` of a started jar ([`FabricStart::jar`]: its listeners,
+/// its game hooks) after the session closed.
+///
+/// The root jar's classes were dropped after resolve. A read that needs all of one parses it
+/// again from the jar on disk, and a jar that changed on disk since the start refuses that
+/// re-parse with a panic (`horizon_native_java::jar_bytes`). Here that panic is caught: it is
+/// counted in `host` under `bridge: hotspot: ` + [`bridge::POISONED_BY_JAR`] (once, however
+/// many reads were refused), and `Err` gives the refusal's text. The embedder refuses the jar
+/// with it: nothing it would bind from those reads is known. Any other panic goes on
+/// unwinding.
+pub fn read_jar<R>(host: &mut StdHost, read: impl FnOnce(&mut StdHost) -> R) -> Result<R, String> {
+    let payload = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(host))) {
+        Ok(answer) => return Ok(answer),
+        Err(payload) if horizon_native_java::is_jar_source_refusal(&*payload) => payload,
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
+    let why = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| "a panic without a message".to_owned());
+    // Even dropping a panic payload may unwind.
+    crate::native::catch(|| drop(payload));
+    let what = format!("hotspot: {}", bridge::POISONED_BY_JAR);
+    let key = format!("bridge: {what}");
+    if !host
+        .unknown_host_calls()
+        .iter()
+        .any(|(site, _)| *site == key)
+    {
+        host.note_unknown_game_hook(&what);
+    }
+    Err(format!("{}: {why}", bridge::POISONED_BY_JAR))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    /// A `@Mixin` class with no members, padded by one large pool string so its jar entry is
+    /// big and compressible: a lazy read keeps its bytes on disk.
+    fn mixin_class(padding: &str) -> Vec<u8> {
+        fn utf8(pool: &mut Vec<u8>, text: &str) {
+            pool.push(1);
+            pool.extend_from_slice(&(text.len() as u16).to_be_bytes());
+            pool.extend_from_slice(text.as_bytes());
+        }
+        let mut pool = Vec::new();
+        utf8(&mut pool, "m/HookMixin"); // #1
+        pool.extend_from_slice(&[7, 0, 1]); // #2 class #1
+        utf8(&mut pool, "java/lang/Object"); // #3
+        pool.extend_from_slice(&[7, 0, 3]); // #4 class #3
+        utf8(&mut pool, padding); // #5
+        utf8(&mut pool, "RuntimeInvisibleAnnotations"); // #6
+        utf8(&mut pool, "Lorg/spongepowered/asm/mixin/Mixin;"); // #7
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0, 8];
+        out.extend_from_slice(&pool);
+        // public super, this #2, super #4, no interfaces, fields or methods.
+        out.extend_from_slice(&[0, 0x21, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0]);
+        // One attribute: `@Mixin`, invisible, with no element values.
+        out.extend_from_slice(&[0, 1, 0, 6, 0, 0, 0, 6, 0, 1, 0, 7, 0, 0]);
+        out
+    }
+
+    fn write_jar(path: &std::path::Path, padding: &str) {
+        let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("fabric.mod.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(br#"{"schemaVersion":1,"id":"hooks","version":"1"}"#)
+            .unwrap();
+        zip.start_file("m/HookMixin.class", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&mixin_class(&padding.repeat(400))).unwrap();
+        std::fs::write(path, zip.finish().unwrap().into_inner()).unwrap();
+    }
+
+    /// An embedder's reads of a started jar whose file changed on disk after the start: the
+    /// game-hook scan (which parses the `@Mixin` classes resolve dropped again) is refused,
+    /// counted once in the host, and never unwinds into the embedder; a read that parses
+    /// nothing (the listeners of a host that recorded none) still answers.
+    #[test]
+    fn a_jar_changed_after_the_start_refuses_the_embedders_reads_counted_once() {
+        let dir = std::env::temp_dir().join(format!("decaf-embed-read-jar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hooks.jar");
+        write_jar(&path, "lazyparse embed ");
+        let mut jar = NativeJar::from_path_lazy(&path).unwrap();
+        // As resolve leaves the root jar: every parse dropped, `@Mixin` classes too.
+        assert_eq!(jar.make_classes_dormant(), 1);
+        write_jar(&path, "changed on disk! ");
+
+        let mut host = StdHost::default();
+        let listeners = read_jar(&mut host, |host| host.game_listeners(&jar, true)).unwrap();
+        assert!(listeners.listeners.is_empty());
+        let key = format!("bridge: hotspot: {}", bridge::POISONED_BY_JAR);
+        let counted = |host: &StdHost| {
+            host.unknown_host_calls()
+                .into_iter()
+                .find(|(site, _)| *site == key)
+                .map_or(0, |(_, count)| count)
+        };
+        assert_eq!(counted(&host), 0);
+
+        for _ in 0..2 {
+            let refused = read_jar(&mut host, |_| {
+                jar.plan_load_time_weave_with_game_hooks(horizon_native_java::MixinSide::Server)
+                    .skipped
+                    .len()
+            })
+            .unwrap_err();
+            assert!(refused.starts_with(bridge::POISONED_BY_JAR), "{refused}");
+            assert_eq!(counted(&host), 1, "one changed jar, one count");
+        }
+        let other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_jar(&mut host, |_| -> () { panic!("not a jar refusal") })
+        }));
+        assert!(
+            other.is_err(),
+            "a panic that is not a refusal goes on unwinding"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -324,7 +324,9 @@ pub fn prepare_staged(
 /// trusted: the unwind went through the interpreter's bookkeeping. The whole launch is
 /// refused, at `load` (an unreadable jar), and no host or plan comes back. Any other
 /// panic is not ours to name and goes on unwinding.
-fn refuse_changed_jar<T>(resolve: impl FnOnce() -> Result<T, Refusal>) -> Result<T, Refusal> {
+pub(crate) fn refuse_changed_jar<T>(
+    resolve: impl FnOnce() -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(resolve)) {
         Ok(result) => result,
         Err(payload) if horizon_native_java::is_jar_source_refusal(&*payload) => {

@@ -356,7 +356,17 @@ fn loaded(
         row.reason = Some(failures.join("; "));
         return Err(row);
     }
-    let hooks = withhold(&jar, &mut host);
+    // lazyparse: the jar's classes were dropped after resolve, so these reads may parse one
+    // again from the jar on disk. A jar that changed since the start refuses that, counted in
+    // the host, and the jar is refused: nothing it would bind is known.
+    let hooks = match embed::read_jar(&mut host, |host| withhold(&jar, host)) {
+        Ok(hooks) => hooks,
+        Err(refused) => {
+            row.unknown_host_calls = host.unknown_host_call_count();
+            row.reason = Some(refused);
+            return Err(row);
+        }
+    };
     row.unknown_host_calls = host.unknown_host_call_count();
     row.verdict = runtime::verdict::verdict(ran, failures.len(), row.unknown_host_calls);
     row.reason =

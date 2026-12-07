@@ -15,7 +15,7 @@ pub(super) fn facts_json(
     start: Instant,
 ) -> Value {
     let registrations = verdict::registration_facts(state.backend.host());
-    let events = verdict::event_facts(state.backend.host(), jar, server);
+    let events = event_facts(state, jar, server);
     // The Fabric loader reports the interpreted bootstrap as its own phase. A
     // throwing bootstrap callback prevents entrypoints, which then never ran.
     let mut phases = Vec::new();
@@ -70,6 +70,16 @@ pub(super) fn neoforge_facts_json(
     census(state, jar, server, ran, failures, phases, missing, start)
 }
 
+/// The host's event facts over `jar` (`verdict::event_facts`), read through
+/// [`State::read_jar`]: a refused re-parse of a dropped class (lazyparse, a jar changed on
+/// disk) gives `{"refused": why}` in their place, counted, and the census's verdict is
+/// `refused`.
+fn event_facts(state: &mut State, jar: &NativeJar, server: bool) -> Value {
+    state
+        .read_jar(|state| verdict::event_facts(state.backend.host(), jar, server))
+        .unwrap_or_else(|refused| json!({ "refused": refused }))
+}
+
 /// One lifecycle phase as the census records it: what failed in it, and the
 /// host's registrations and listeners as they stood when it ended.
 pub(super) fn phase_json(
@@ -80,7 +90,7 @@ pub(super) fn phase_json(
     failures: Vec<String>,
 ) -> Value {
     let registrations = verdict::registration_facts(state.backend.host());
-    let events = verdict::event_facts(state.backend.host(), jar, server);
+    let events = event_facts(state, jar, server);
     json!({"stage": stage, "failures": failures, "registrations": registrations, "events": events})
 }
 
@@ -97,6 +107,9 @@ fn census(
     missing: Vec<String>,
     start: Instant,
 ) -> Value {
+    // Read first: a refused re-parse (lazyparse, a jar changed on disk) is counted and
+    // refuses the verdict, so the counts and the label below include it.
+    let events = event_facts(state, jar, server);
     let counted: std::collections::BTreeMap<_, _> = state.unknown_calls().into_iter().collect();
     let outside = super::bridge::outside_context_refusals();
     // A re-entrant call refused by the bridge is counted too.
@@ -104,8 +117,13 @@ fn census(
         + state.refusals.len()
         + outside
         + super::bridge::reentrant_refusals();
-    let label = verdict::verdict(ran, failures.len(), n);
-    let reason = if !failures.is_empty() {
+    let label = match state.report_refused() {
+        Some(_) => "refused",
+        None => verdict::verdict(ran, failures.len(), n),
+    };
+    let reason = if let Some(refused) = state.report_refused() {
+        Some(refused.to_owned())
+    } else if !failures.is_empty() {
         Some(failures.join("\n"))
     } else if ran == 0 {
         Some("no entrypoint".into())
@@ -116,7 +134,6 @@ fn census(
     };
     // The route-table bridge keeps the host in its backend.
     let registrations = verdict::registration_facts(state.backend.host());
-    let events = verdict::event_facts(state.backend.host(), jar, server);
     json!({
         "schema_version": 2, "phases": phases,
         "bridge_diagnostics": state.refusals, "outside_context_refusals": outside,

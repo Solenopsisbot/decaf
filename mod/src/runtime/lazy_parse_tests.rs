@@ -344,9 +344,18 @@ fn a_reparse_of_a_jar_changed_on_disk_is_refused_and_counted() {
 
     for _ in 0..2 {
         let refusals = jar_source_refusals();
+        let counted = std::sync::atomic::AtomicUsize::new(0);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            plain.get().name.clone()
+            plain
+                .get_counting(std::panic::Location::caller(), || {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                })
+                .name
+                .clone()
         }));
+        // A refused re-parse is no re-parse: the caller's count (a linked table's revivals)
+        // does not move.
+        assert_eq!(counted.load(std::sync::atomic::Ordering::Relaxed), 0);
         let payload = caught.expect_err("a changed jar is never parsed again");
         assert!(is_jar_source_refusal(&*payload));
         assert!(jar_source_refusals() > refusals, "the refusal is counted");
@@ -354,5 +363,37 @@ fn a_reparse_of_a_jar_changed_on_disk_is_refused_and_counted() {
     }
     // Summaries were taken at load, so they still answer what the jar held then.
     assert_eq!(plain.header().super_name, "java/lang/Object");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Threads that race to read the same dropped class parse it once between them, all get that
+/// one parse, and the caller's count (a linked table's revivals) moves by one.
+#[test]
+fn racing_reads_of_a_dropped_class_parse_and_count_it_once() {
+    let dir = scratch("racing");
+    let specs = specs();
+    let refs: Vec<(&Spec, bool)> = specs.iter().map(|(s, d)| (s, *d)).collect();
+    let path = write(&dir, "pack.jar", &jar(&refs));
+    let lazy = NativeJar::from_path_lazy(&path).unwrap();
+    let plain = lazy.classes.slot("demo/Plain").unwrap().clone();
+    assert!(plain.peek().is_none());
+    let counted = std::sync::atomic::AtomicUsize::new(0);
+    let barrier = std::sync::Barrier::new(8);
+    let parses: Vec<usize> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let class = plain.get_counting(std::panic::Location::caller(), || {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    });
+                    std::ptr::from_ref(class) as usize
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(parses.windows(2).all(|w| w[0] == w[1]), "one shared parse");
+    assert_eq!(counted.load(std::sync::atomic::Ordering::Relaxed), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }

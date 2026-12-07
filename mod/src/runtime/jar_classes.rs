@@ -358,18 +358,35 @@ impl JarClasses {
 impl JarClass {
     /// [`Self::get`] attributing a re-parse to `caller` (an iterator's creator).
     fn get_from(&self, caller: &'static std::panic::Location<'static>) -> &ClassFile {
+        self.get_counting(caller, || {})
+    }
+
+    /// [`Self::get_from`], calling `reparsed` once if this call is the one that parsed the
+    /// class again (a caller's own counter, such as a linked table's revivals).
+    ///
+    /// Everything is counted only after the parse succeeded, and inside the one-time
+    /// initialisation: a refused re-parse (a jar that changed on disk panics out of
+    /// [`ClassFile::reparse`]) counts nothing and leaves the class unparsed, and two threads
+    /// that race to read the same class count one re-parse between them.
+    pub(crate) fn get_counting(
+        &self,
+        caller: &'static std::panic::Location<'static>,
+        reparsed: impl FnOnce(),
+    ) -> &ClassFile {
         if let Some(class) = self.0.parsed.get() {
             return class;
         }
         self.0.parsed.get_or_init(|| {
-            REPARSES.fetch_add(1, Ordering::Relaxed);
-            trace_reparse(caller);
-            ClassFile::reparse(
+            let class = ClassFile::reparse(
                 self.0
                     .raw
                     .as_ref()
                     .expect("an unparsed jar class keeps its bytes"),
-            )
+            );
+            REPARSES.fetch_add(1, Ordering::Relaxed);
+            trace_reparse(caller);
+            reparsed();
+            class
         })
     }
 }
