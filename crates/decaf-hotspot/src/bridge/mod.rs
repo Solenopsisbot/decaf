@@ -159,7 +159,20 @@ pub struct State {
     /// leave with its handle (`handle_released`), so the table stays as large as the live
     /// receivers that were read.
     stored_strings: HashMap<i64, Vec<(i32, String, GlobalRef)>>,
+    /// H6 review round 2 (docs/hotspot/sandbox.md, "File streams"): the streams one of whose
+    /// calls was counted, by marker, with the file each may write. What such a stream holds
+    /// (its position, its buffer, whether it is open) is unknown, so every later call on it
+    /// is counted too. A stream leaves when Java collects it; the set ends with the session.
+    pub counted_streams: HashMap<String, Option<String>>,
+    /// This session's number among the sessions of the process. `FileStreams` keeps a
+    /// stream's marker with it (`<session>|<marker>`), so a stand-in that outlives its
+    /// session never reaches the next session's stream of the same number (review round 2:
+    /// the phantom queue and the allocation numbers are per JVM, the tables per session).
+    pub stream_session: u64,
 }
+
+/// The next [`State::stream_session`].
+static STREAM_SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct ModelPin {
     value: Value,
@@ -661,6 +674,8 @@ impl State {
             poison_counts: BTreeMap::new(),
             report_refused: None,
             stored_strings: HashMap::new(),
+            counted_streams: HashMap::new(),
+            stream_session: STREAM_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -718,10 +733,13 @@ impl State {
             .take()
             .ok_or_else(|| Fail::Refuse("the model session is closed".into()))?;
         let table = Arc::clone(session.routes());
-        let host = session
-            .finish()
+        // H6: the open file streams belong to Java objects that outlive this session, so
+        // their tables move to the next one (review round 2: they were dropped here).
+        let (host, streams) = session
+            .finish_keeping_streams()
             .map_err(|e| Fail::Refuse(format!("model session: {e}")))?;
         self.backend.open_session(host, table, self.routes.len());
+        self.backend.session().adopt_streams(streams);
         Ok(())
     }
 

@@ -87,6 +87,11 @@ public final class FileStreams {
         };
     }
 
+    /** Whether {@code receiver} is any stand-in, a {@code Files} channel stream's included. */
+    static boolean standIn(Object receiver) {
+        return modelled(receiver) || receiver instanceof ChannelOutput || receiver instanceof ChannelInput;
+    }
+
     /** Whether {@code receiver} is a modelled stream, whose methods answer from the model. */
     static boolean modelled(Object receiver) {
         return receiver instanceof Output || receiver instanceof Input || receiver instanceof TextOutput
@@ -121,23 +126,18 @@ public final class FileStreams {
         if (type == Input.class) return FileInputStream.class;
         if (type == TextOutput.class) return FileWriter.class;
         if (type == TextInput.class) return FileReader.class;
-        if (type == ChannelOutput.class) return ChannelClasses.OUTPUT;
-        if (type == ChannelInput.class) return ChannelClasses.INPUT;
+        // The channel streams' JDK classes (`sun.nio.ch.ChannelOutputStream`) are not their
+        // superclasses, so `isInstance`, `cast` and the like on the mapped class would answer
+        // wrongly: counted instead (review round 2).
+        if (type == ChannelOutput.class || type == ChannelInput.class) {
+            return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
+        }
         return type;
     }
 
-    /** {@code sun.nio.ch}'s stream classes, loaded once, without initializing them. */
-    private static final class ChannelClasses {
-        static final Class<?> OUTPUT = load("sun.nio.ch.ChannelOutputStream");
-        static final Class<?> INPUT = load("sun.nio.ch.ChannelInputStream");
-
-        private static Class<?> load(String name) {
-            try {
-                return Class.forName(name, false, null);
-            } catch (ClassNotFoundException e) {
-                throw new IllegalStateException(e);
-            }
-        }
+    /** {@code Object::getClass} as a method reference ({@code Rewrite}'s forwarder). */
+    public static Class<?> classOf(Object receiver) {
+        return jdkClass(receiver.getClass());
     }
 
     /** Construct the interpreter's object for {@code stream}; its marker. */
@@ -414,12 +414,12 @@ public final class FileStreams {
             return n == 0 ? -1 : n;
         }
         @Override public int read(char[] cbuf) throws IOException { return read(cbuf, 0, cbuf.length); }
-        /** {@code Reader.read(CharBuffer)}: a bulk read into the buffer's remaining space. */
-        @Override public int read(CharBuffer target) throws IOException {
-            char[] cbuf = new char[target.remaining()];
-            int n = read(cbuf, 0, cbuf.length);
-            if (n > 0) target.put(cbuf, 0, n);
-            return n;
+        /**
+         * {@code Reader.read(CharBuffer)}: counted. The JDK checks a read-only buffer before it
+         * reads, and its order against the closed check and end of file is the decoder's own.
+         */
+        @Override public int read(CharBuffer target) {
+            return ((Number) Boundary.counted(OWNER, "read", "(Ljava/nio/CharBuffer;)I", int.class)).intValue();
         }
         @Override public boolean ready() { return booleanCall(marker, OWNER, "ready", "()Z"); }
         @Override public long skip(long n) { return longCall(marker, OWNER, "skip", "(J)J", n); }

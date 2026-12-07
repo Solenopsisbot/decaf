@@ -260,6 +260,15 @@ fn check(elements: &[Value], method: &str) -> Verdict {
     Verdict::Unmodelled
 }
 
+/// Whether `Files.newOutputStream` with these options is the model's create-or-truncate
+/// open, exactly as JDK 25 opens it (HotSpot's stream allow-list, `hotspot_api.rs`).
+pub(crate) fn creates_or_truncates(elements: &[Value]) -> bool {
+    matches!(
+        check(elements, "newOutputStream"),
+        Verdict::CreateOrTruncate
+    )
+}
+
 /// The constant a `StandardOpenOption` marker names.
 fn option_name(marker: &str) -> Option<&'static str> {
     let name = marker.strip_prefix("enum/")?.strip_prefix(OPEN_OPTION)?;

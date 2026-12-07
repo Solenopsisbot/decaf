@@ -236,6 +236,14 @@ public final class Rewrite {
                         refuse(code, f.site.key());
                         return;
                     }
+                    if (f.site.action == Action.PASS && f.site.name.equals("getClass")) {
+                        // `Object::getClass`: the stand-in streams' JDK class (lambdaSite).
+                        code.loadLocal(TypeKind.REFERENCE, code.parameterSlot(0));
+                        code.invokestatic(ClassDesc.of("decaf.rt.sandbox.FileStreams"), "classOf",
+                                MethodTypeDesc.of(CD_Class, CD_Object));
+                        code.areturn();
+                        return;
+                    }
                     for (int i = 0; i < f.type.parameterCount(); i++) {
                         code.loadLocal(TypeKind.from(f.type.parameterType(i)), code.parameterSlot(i));
                     }
@@ -565,6 +573,12 @@ public final class Rewrite {
                     case SPECIAL, INTERFACE_SPECIAL, CONSTRUCTOR -> 2;
                     default -> 0;
                 });
+        // H6 review round 2: `Object::getClass` as a method reference reports a stand-in's
+        // JDK class too, through a forwarder (`FileStreams.classOf`).
+        if (site.action == Action.PASS && h.kind() == DirectMethodHandleDesc.Kind.VIRTUAL
+                && h.methodName().equals("getClass") && h.lookupDescriptor().equals("()Ljava/lang/Class;")) {
+            return site;
+        }
         return site.action == Action.PASS ? null : site;
     }
 
