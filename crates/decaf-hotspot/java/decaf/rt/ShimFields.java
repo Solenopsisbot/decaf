@@ -9,6 +9,7 @@ import java.io.*;
 import java.lang.classfile.*;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.constant.*;
+import java.lang.ref.WeakReference;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -19,22 +20,65 @@ final class ShimFields {
     record Node(ClassDesc owner, boolean iface, String parent, List<String> interfaces, Map<Key, Field> fields, Set<Key> methods) {}
     record Hit(Node node, Field field) {}
     /**
-     * Surface index: the ~21k shim class names are loaded once per parent loader; the ~50k
-     * {@code D } overridden-method rows (~1.55 MiB) are loaded lazily only when a bytecode
-     * rewrite actually runs (warm launches hit the rewrite cache and never need them) and can
-     * be cleared after startup.
+     * Surface index: validates the shim surface marker up front, answers {@link #isShim} directly
+     * from Rust's mmap'd facts table when a bridge session with matching digest is active (avoiding
+     * ~2 MiB of Java heap for ~21k shim class names), and loads both the class map and the ~50k
+     * {@code D } overridden-method rows lazily on demand. Neither table retains the parent loader
+     * strongly so {@link #INDEXES} remains collectable.
      */
     static final class Index {
         private final String path;
-        private final Map<String, Boolean> classes;
+        private final String digest;
+        private final WeakReference<ClassLoader> parentRef;
+        private volatile Map<String, Boolean> classes;
         private volatile Set<String> overridden;
 
-        Index(String path, Map<String, Boolean> classes) {
+        Index(String path, String digest, ClassLoader parent) {
             this.path = path;
-            this.classes = classes;
+            this.digest = digest;
+            this.parentRef = new WeakReference<>(parent);
         }
 
-        Map<String, Boolean> classes() { return classes; }
+        boolean hasClasses() { return classes != null; }
+
+        Map<String, Boolean> classes() {
+            ClassLoader parent = parentRef.get();
+            if (parent == null) throw new IllegalStateException("parent class loader was collected");
+            return classes(parent);
+        }
+
+        Map<String, Boolean> classes(ClassLoader parent) {
+            Map<String, Boolean> map = classes;
+            if (map != null) return map;
+            synchronized (this) {
+                if (classes != null) return classes;
+                var loaded = new HashMap<String, Boolean>(32_768);
+                try (var in = parent.getResourceAsStream(path)) {
+                    if (in == null) throw new IOException("shim jar and facts table do not match: " + path);
+                    try (var rows = new BufferedReader(new InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8))) {
+                        for (String row; (row = rows.readLine()) != null; ) {
+                            if (!row.startsWith("D ")) loaded.put(row.substring(2), row.charAt(0) == 'I');
+                        }
+                    }
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+                classes = loaded;
+                return loaded;
+            }
+        }
+
+        boolean isShim(ClassLoader parent, String internalName) {
+            Map<String, Boolean> map = classes;
+            if (map != null) return map.containsKey(internalName);
+            int nativeAnswer = Bridge.tryIsShim(digest, internalName);
+            if (nativeAnswer >= 0) return nativeAnswer != 0;
+            return classes(parent).containsKey(internalName);
+        }
+
+        void clearClasses() {
+            classes = null;
+        }
 
         boolean hasOverridden() { return overridden != null; }
 
@@ -71,7 +115,6 @@ final class ShimFields {
     private final ClassLoader loader;
     private final ClassLoader parent;
     private final ClassInputs inputs;
-    private final Map<String, Boolean> shims;
     private final Map<String, Optional<Node>> nodes = new ConcurrentHashMap<>();
 
     ShimFields(ClassLoader loader, ClassLoader parent, ClassInputs inputs, Index index) {
@@ -79,13 +122,17 @@ final class ShimFields {
         this.parent = parent;
         this.inputs = inputs;
         this.index = index;
-        this.shims = index.classes();
     }
 
-    /** Release transient parsed class models and overridden-method index after startup. */
+    boolean isShim(String owner) {
+        return index.isShim(parent, owner);
+    }
+
+    /** Release transient parsed class models and lazily-loaded surface tables after startup. */
     void clearTransientCaches() {
         nodes.clear();
         modClasses.clear();
+        index.clearClasses();
         index.clearOverridden();
     }
 
@@ -96,18 +143,12 @@ final class ShimFields {
         var index = byDigest.get(digest);
         if (index != null) return index;
         String path = "META-INF/decaf/shims/" + digest;
-        try (var in = parent.getResourceAsStream(path)) {
-            if (in == null) throw new IOException("shim jar and facts table do not match: " + digest);
-            try (var rows = new BufferedReader(new InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8))) {
-                var classes = new HashMap<String, Boolean>(32_768);
-                for (String row; (row = rows.readLine()) != null; ) {
-                    if (!row.startsWith("D ")) classes.put(row.substring(2), row.charAt(0) == 'I');
-                }
-                index = new Index(path, classes);
-                byDigest.put(digest, index);
-                return index;
-            }
+        if (parent.getResource(path) == null) {
+            throw new IOException("shim jar and facts table do not match: " + digest);
         }
+        index = new Index(path, digest, parent);
+        byDigest.put(digest, index);
+        return index;
     }
 
     /** 64 lowercase hex characters. A hand-written test: the regex engine costs a cold JVM more. */
@@ -135,7 +176,7 @@ final class ShimFields {
             var methods = new HashSet<Key>();
             for (var m : cm.methods()) methods.add(new Key(m.methodName().stringValue(), m.methodType().stringValue()));
             // Only a parent-defined shim has generated accessors. A mod may hide a field.
-            if (shims.containsKey(owner)) {
+            if (isShim(owner)) {
                 for (var m : cm.methods()) {
                     String name = m.methodName().stringValue();
                     if (name.startsWith("$decaf$get$") && (m.flags().flagsMask() & ACC_SYNTHETIC) != 0)
@@ -176,7 +217,7 @@ final class ShimFields {
         var key = new Key(call.name().stringValue(), call.type().stringValue());
         // Decaf walks the mod's own superclasses until it finds a body or leaves the mod.
         var seen = new HashSet<String>();
-        while (!shims.containsKey(owner)) {
+        while (!isShim(owner)) {
             inputs.dependLocal(owner);
             if (!seen.add(owner) || !(loader instanceof ModClassLoader mods)
                     || !modClasses.computeIfAbsent(owner, n -> mods.findResource(n + ".class") != null)) return null;
@@ -195,7 +236,7 @@ final class ShimFields {
     }
 
     private boolean declaresShimMethod(String name, Key key, Set<String> seen) {
-        if (!shims.containsKey(name) || !seen.add(name)) return false;
+        if (!isShim(name) || !seen.add(name)) return false;
         Node n = node(name).orElseThrow();
         return n.methods.contains(key) || declaresShimMethod(n.parent, key, seen)
                 || n.interfaces.stream().anyMatch(i -> declaresShimMethod(i, key, seen));

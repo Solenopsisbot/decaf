@@ -24,12 +24,10 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     let facts = facts::Facts::read(&args.facts);
     // NeoForge runs go through `loader::neoforge::run`; this path is Fabric only.
     let (jar, host, mut fabric, bootstrap) = {
-        let game_classes: Vec<_> = facts
-            .iter()
-            .flat_map(|f| f.classes.keys())
-            .filter(|name| name.starts_with("net/minecraft/"))
-            .map(String::as_str)
-            .collect();
+        let game_classes: Vec<&str> = facts
+            .as_ref()
+            .map(facts::Facts::minecraft_classes)
+            .unwrap_or_default();
         // `--facts-json`'s bootstrap phase reads the jar's listeners, which can parse a
         // dropped class again (lazyparse). That read is resolve's: a jar that changed on disk
         // by now refuses the launch at `load`, as it does during resolve.

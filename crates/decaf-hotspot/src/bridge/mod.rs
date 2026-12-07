@@ -296,6 +296,11 @@ impl<T> Locked<T> {
 struct Guard<'a, T>(&'a Locked<T>);
 
 impl<T> Guard<'_, T> {
+    fn as_ref(&self) -> &Option<T> {
+        // SAFETY: the guard holds the lock.
+        unsafe { &*self.0.value.get() }
+    }
+
     fn as_mut(&mut self) -> &mut Option<T> {
         // SAFETY: the guard holds the lock.
         unsafe { &mut *self.0.value.get() }
@@ -1080,7 +1085,7 @@ impl State {
         ty: &str,
     ) -> Result<(), Fail> {
         if !self.carriers.contains_key(carrier) {
-            let class = match self.facts.classes.get(carrier) {
+            let class = match self.facts.class(carrier) {
                 Some(s) if !s.needs_adapter => carrier.to_owned(),
                 _ => format!("decaf/impl/{carrier}$$Impl"),
             };
@@ -1503,7 +1508,7 @@ impl State {
             horizon_native_java::callback_test_token(&lambda)
         } else if let (Some(name), true) = (
             self.handle_string_field(env, h, |f| f.enum_name.0)?,
-            self.facts.classes.get(&cls).is_some_and(|c| c.is_enum),
+            self.facts.class(&cls).is_some_and(|c| c.is_enum),
         ) {
             self.enum_constant(&cls, &name)?
         } else {
@@ -1673,28 +1678,27 @@ impl State {
                 }
                 handle
                     .class()
-                    .filter(|class| self.facts.classes.contains_key(*class))
+                    .filter(|class| self.facts.contains_class(class))
                     .or_else(|| {
                         (declared == "java/lang/Object").then_some(())?;
                         handle
                             .declared_types()
                             .iter()
                             .copied()
-                            .find(|class| self.facts.classes.contains_key(*class))
+                            .find(|class| self.facts.contains_class(class))
                     })
             }
             _ => None,
         };
         let carrier = runtime_class.unwrap_or(declared);
         // A shim enum: the constant whose host value this is.
-        if let Some(shim) = self
+        if let Some(constants) = self
             .facts
-            .classes
-            .get(carrier)
+            .class(carrier)
             .filter(|c| c.is_enum)
-            .cloned()
+            .map(|c| c.constants().map(str::to_owned).collect::<Vec<_>>())
         {
-            for name in &shim.constants {
+            for name in &constants {
                 let constant = self.enum_constant(carrier, name)?;
                 if !same_constant(&value, &constant) {
                     continue;
@@ -1761,7 +1765,7 @@ impl State {
                 return Ok(obj);
             }
         }
-        let shim = match self.facts.classes.get(declared) {
+        let shim = match self.facts.class(declared) {
             Some(class) if class.is_enum => return Err(Fail::Placeholder(call)),
             Some(_) => true,
             None => false,
@@ -2286,10 +2290,7 @@ impl Backend {
             .routes_mut()
             .ok_or_else(|| Fail::Refuse("the model route table is shared".into()))?;
         Ok(route.models(table, |owner| {
-            facts
-                .classes
-                .get(owner)
-                .is_some_and(|shim| shim.is_interface)
+            facts.class(owner).is_some_and(|shim| shim.is_interface)
         }))
     }
 
@@ -2487,7 +2488,7 @@ impl Backend {
             matches!(v, Value::Host(handle) if handle
                 .key()
                 .rsplit_once('#')
-                .is_some_and(|(class, _)| self.facts.classes.contains_key(class)))
+                .is_some_and(|(class, _)| self.facts.contains_class(class)))
         };
         let model_object = route.config_model || (has_model && receiver.is_some_and(shim_class));
         let jar_object = !model_object && receiver.is_some_and(java_allocated);
@@ -3331,6 +3332,33 @@ pub fn scope<'l, T>(
     result
 }
 
+/// `Bridge.isShim`: check whether `internal_name` is a shim class of surface `digest`
+/// directly from Rust's mmap'd `Facts` table, returning `1` (shim), `0` (not a shim),
+/// or `-1` when no bridge session with matching `digest` is installed.
+extern "system" fn is_shim(
+    mut env: JNIEnv,
+    _class: JClass,
+    digest: JString,
+    internal_name: JString,
+) -> jint {
+    let Ok(digest): Result<String, _> = env.get_string(&digest).map(Into::into) else {
+        let _ = env.exception_clear();
+        return -1;
+    };
+    let Ok(name): Result<String, _> = env.get_string(&internal_name).map(Into::into) else {
+        let _ = env.exception_clear();
+        return -1;
+    };
+    let guard = STATE.lock();
+    let Some(state) = guard.as_ref() else {
+        return -1;
+    };
+    if state.facts.full_surface_digest() != Some(digest.as_str()) {
+        return -1;
+    }
+    i32::from(state.facts.contains_class(&name))
+}
+
 fn native(name: &str, sig: &str, fn_ptr: *mut std::ffi::c_void) -> jni::NativeMethod {
     jni::NativeMethod {
         name: name.into(),
@@ -3380,6 +3408,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "declaredRoute",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
             declared_route as *mut std::ffi::c_void,
+        ),
+        native(
+            "isShim",
+            "(Ljava/lang/String;Ljava/lang/String;)I",
+            is_shim as *mut std::ffi::c_void,
         ),
         native(
             "bindHandle",

@@ -132,19 +132,15 @@ fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<(Installation, JLongArray<'
     ];
     let mut facts = Facts::default();
     // Return the Identifier through a Java stub the fixture can instantiate.
-    facts
-        .classes
-        .insert("net/minecraft/resources/Identifier".into(), Shim::default());
-    facts.classes.insert(
-        "net/minecraft/network/chat/MutableComponent".into(),
+    facts.insert_class("net/minecraft/resources/Identifier", Shim::default());
+    facts.insert_class(
+        "net/minecraft/network/chat/MutableComponent",
         Shim::default(),
     );
     // A concrete shim class that is not final: its placeholder is a generated subclass.
-    facts
-        .classes
-        .insert("net/minecraft/core/Vec3i".into(), Shim::default());
-    facts.classes.insert(
-        "net/fabricmc/api/EnvType".into(),
+    facts.insert_class("net/minecraft/core/Vec3i", Shim::default());
+    facts.insert_class(
+        "net/fabricmc/api/EnvType",
         Shim {
             is_enum: true,
             constants: vec!["CLIENT".into(), "SERVER".into()],

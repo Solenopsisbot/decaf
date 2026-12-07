@@ -98,12 +98,7 @@ pub struct Prepared {
 /// this thread's native stack.
 pub fn prepare_fabric(launch: &FabricLaunch<'_>) -> Result<Prepared, String> {
     let facts = facts::Facts::read(launch.facts)?;
-    let game_classes: Vec<&str> = facts
-        .classes
-        .keys()
-        .filter(|name| name.starts_with("net/minecraft/"))
-        .map(String::as_str)
-        .collect();
+    let game_classes = facts.minecraft_classes();
     let (jar, mut host, plan) = fabric::prepare(launch.jars, launch.kind, &game_classes)?;
     horizon_native_java::release_unused_pool_text();
     crate::scale::trim_malloc();

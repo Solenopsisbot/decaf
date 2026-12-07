@@ -152,7 +152,7 @@ public class ModClassLoader extends URLClassLoader {
         String shimDigest = readFullSurfaceDigest(factsPath);
         if (shimDigest != null) {
             var shimIndex = ShimFields.index(parent, shimDigest);
-            shims = shimIndex.classes();
+            shims = null;
             fullFields = new ShimFields(this, parent, inputs, shimIndex);
             return;
         }
@@ -199,7 +199,7 @@ public class ModClassLoader extends URLClassLoader {
         if (shimDigest != null) {
             enumConstants.clear();
             var shimIndex = ShimFields.index(parent, shimDigest);
-            shims = shimIndex.classes();
+            shims = null;
             fullFields = new ShimFields(this, parent, inputs, shimIndex);
             return;
         }
@@ -589,7 +589,7 @@ public class ModClassLoader extends URLClassLoader {
      */
     private boolean definesItself(String internalName) {
         return definesItself.computeIfAbsent(internalName, name -> {
-            if (shims.containsKey(name)) return true;
+            if (isShim(name)) return true;
             String path = name + ".class";
             if (childFirst(name)) return findResource(path) != null;
             return getParent().getResource(path) == null && findResource(path) != null;
@@ -597,7 +597,7 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     public boolean isShim(String name) {
-        return shims.containsKey(name);
+        return fullFields != null ? fullFields.isShim(name) : shims.containsKey(name);
     }
 
     public <T> ServiceLoader<T> localServices(Class<T> service) {
