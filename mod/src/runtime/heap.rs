@@ -804,6 +804,11 @@ fn collectable(marker: &str) -> bool {
     if marker.starts_with(GAME_OBJECT_PREFIX) {
         return false;
     }
+    // An `io_paths` mark (`?unknown-file:<path>`, `Runtime::io_unknown_file_key`) is no
+    // object: no allocation key starts with `?`, and its path may end in `#1`.
+    if marker.starts_with('?') {
+        return false;
+    }
     // `new` names an object `<class>#<n>` (`Runtime::new_object`): the
     // common case, checked first.
     if marker.rsplit_once('#').is_some_and(|(class, number)| {
@@ -2362,6 +2367,15 @@ mod tests {
 
     fn text(value: &str) -> Value {
         Value::Ref(Some(value.to_owned()))
+    }
+
+    /// An unknown-file mark is no object even when its file name ends in `#<digits>`:
+    /// pruning it would make the file known again.
+    #[test]
+    fn unknown_file_marks_are_never_collected() {
+        assert!(!collectable("?unknown-file:/x#1"));
+        assert!(!collectable("?unknown-file:hon/a.txt"));
+        assert!(collectable("demo/Node#1"));
     }
 
     fn field(object: &str, name: &str) -> String {
