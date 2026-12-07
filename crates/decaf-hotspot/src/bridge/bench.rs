@@ -1075,6 +1075,8 @@ mod tests {
                     assert!(s.pinned_object(first).is_some());
                     assert_eq!(s.model_pin_count(), 1);
                 });
+                // Plan #9: non-capturing ConstantCallSite fast path + capturing slow path + altMetafactory.
+                call(env, "checkLambdaFastAndSlowPaths", "()V", &[]);
                 // Lambdas a mod crosses are given back when the JVM collects them:
                 // neither side's table grows with the number crossed.
                 let crossed = with(|s| s.lambdas_crossed());

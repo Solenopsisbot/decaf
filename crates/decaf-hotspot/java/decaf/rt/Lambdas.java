@@ -1,6 +1,7 @@
 package decaf.rt;
 
 import java.lang.invoke.CallSite;
+import java.lang.invoke.ConstantCallSite;
 import java.lang.invoke.LambdaConversionException;
 import java.lang.invoke.LambdaMetafactory;
 import java.lang.invoke.MethodHandle;
@@ -12,6 +13,7 @@ import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.WeakHashMap;
 
 /**
  * The bootstrap {@link ModClassLoader} puts on every mod {@code invokedynamic} that used
@@ -29,8 +31,63 @@ import java.util.Map;
 public final class Lambdas {
     private Lambdas() {}
 
-    /** Per lambda class (one per call site): the key's head and tail, and whether it captures. */
-    private static final Map<Class<?>, Object[]> SITES = new java.util.concurrent.ConcurrentHashMap<>();
+    /**
+     * Per lambda class (one per call site): raw metadata already interned or cached on {@link Class},
+     * holding no {@link Class} reference so {@link #SITES}'s weak keys can be collected when a
+     * {@link ModClassLoader} unloads. Formatted key strings are built lazily only if the lambda
+     * actually crosses into the host via {@link #keyOf}.
+     */
+    private static final class Site {
+        final String source;
+        final int site;
+        final String ifaceName;
+        final String targetOwnerOrOverride;
+        final String targetName;
+        final String targetDesc;
+        final boolean fresh;
+        private volatile String tail;
+        private volatile String fixedKey;
+
+        Site(String source, int site, String ifaceName, String targetOwnerOrOverride,
+                String targetName, String targetDesc, boolean fresh) {
+            this.source = source;
+            this.site = site;
+            this.ifaceName = ifaceName;
+            this.targetOwnerOrOverride = targetOwnerOrOverride;
+            this.targetName = targetName;
+            this.targetDesc = targetDesc;
+            this.fresh = fresh;
+        }
+
+        private String tail() {
+            String t = tail;
+            if (t != null) return t;
+            String target = targetName == null ? targetOwnerOrOverride
+                    : targetOwnerOrOverride.replace('.', '/') + "#" + targetName + targetDesc;
+            t = ":" + ifaceName.replace('.', '/') + ":" + target + ":";
+            tail = t;
+            return t;
+        }
+
+        String fixedKey() {
+            String k = fixedKey;
+            if (k != null) return k;
+            k = source + ":" + site + tail();
+            fixedKey = k;
+            return k;
+        }
+
+        String freshKey(long eval) {
+            return source + ":" + site + "~" + eval + tail();
+        }
+    }
+
+    /**
+     * Plan #9: weak-keyed map from generated lambda class to its compact {@link Site} metadata
+     * (no strong {@link Class} values, avoiding both {@link ModClassLoader} retention and
+     * {@code ClassValue}'s per-class 32-slot {@code ClassValueMap} array overhead).
+     */
+    private static final Map<Class<?>, Site> SITES = new WeakHashMap<>();
     /**
      * Keys already given to capturing lambda objects that crossed into the host.
      * The keys are weak: once the JVM collects a lambda, its key is dropped, so
@@ -106,7 +163,7 @@ public final class Lambdas {
         try {
             NOTE = MethodHandles.lookup().findStatic(Lambdas.class, "note",
                     MethodType.methodType(Object.class, Object.class, java.lang.invoke.MutableCallSite.class,
-                            MethodHandle.class, String.class, String.class, boolean.class));
+                            MethodHandle.class, Site.class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -122,17 +179,28 @@ public final class Lambdas {
 
     /** The interpreter-compatible key of a lambda object, or null. */
     static String keyOf(Object o) {
-        Object[] site = SITES.get(o.getClass());
-        if (site == null) return null;
-        if (!(Boolean) site[2]) return (String) site[0] + site[1];
+        Class<?> cls = o.getClass();
+        if (!cls.isSynthetic()) return null;
+        Site s;
+        synchronized (SITES) {
+            s = SITES.get(cls);
+        }
+        if (s == null) return null;
+        if (!s.fresh) return s.fixedKey();
         synchronized (FRESH) {
             String key = FRESH.get(new StrongKey(o));
             if (key == null) {
                 expunge();
-                key = site[0] + "~" + (++evaluation) + site[1];
+                key = s.freshKey(++evaluation);
                 FRESH.put(new WeakKey(o), key);
             }
             return key;
+        }
+    }
+
+    private static void remember(Class<?> cls, Site site) {
+        synchronized (SITES) {
+            SITES.putIfAbsent(cls, site);
         }
     }
 
@@ -140,9 +208,8 @@ public final class Lambdas {
      * The first object a call site makes: remember its class's key, then relink the site to
      * the plain target, so steady-state lambda creation costs exactly what it does in Java.
      */
-    static Object note(Object lambda, java.lang.invoke.MutableCallSite cs, MethodHandle plain,
-            String head, String tail, boolean fresh) {
-        SITES.putIfAbsent(lambda.getClass(), new Object[] {head, tail, fresh});
+    static Object note(Object lambda, java.lang.invoke.MutableCallSite cs, MethodHandle plain, Site site) {
+        remember(lambda.getClass(), site);
         cs.setTarget(plain);
         return lambda;
     }
@@ -156,23 +223,41 @@ public final class Lambdas {
         int n = args.length;
         String originalTarget = (String) args[n - 4];
         String source = (String) args[n - 3];
-        int site = (Integer) args[n - 2];
+        int siteIndex = (Integer) args[n - 2];
         boolean alt = "alt".equals(args[n - 1]);
         Object[] original = Arrays.copyOf(args, n - 4);
         CallSite real = alt
                 ? LambdaMetafactory.altMetafactory(caller, name, factoryType, original)
                 : LambdaMetafactory.metafactory(caller, name, factoryType, (MethodType) original[0],
                         (MethodHandle) original[1], (MethodType) original[2]);
-        MethodHandleInfo info = caller.revealDirect((MethodHandle) original[1]);
-        String target = info.getDeclaringClass().getName().replace('.', '/') + "#" + info.getName()
-                + info.getMethodType().toMethodDescriptorString();
-        if (!originalTarget.isEmpty()) target = originalTarget;
-        String iface = factoryType.returnType().getName().replace('.', '/');
-        String head = source + ":" + site;
-        String tail = ":" + iface + ":" + target + ":";
         boolean fresh = factoryType.parameterCount() > 0;
+        Site site;
+        if (!originalTarget.isEmpty()) {
+            site = new Site(source, siteIndex, factoryType.returnType().getName(),
+                    originalTarget, null, null, fresh);
+        } else {
+            MethodHandleInfo info = caller.revealDirect((MethodHandle) original[1]);
+            site = new Site(source, siteIndex, factoryType.returnType().getName(),
+                    info.getDeclaringClass().getName(), info.getName(),
+                    info.getMethodType().toMethodDescriptorString(), fresh);
+        }
+        // Plan #9 strict allow-list: a non-capturing lambda linked as a ConstantCallSite already
+        // holds its pre-instantiated singleton handle. Reading that constant executes no mod code,
+        // registers the site's metadata directly on the hidden lambda class, and avoids wrapping
+        // the call site in a MutableCallSite + bound filterReturnValue LambdaForm.
+        if (!fresh && real instanceof ConstantCallSite) {
+            try {
+                Object singleton = real.getTarget().invoke();
+                if (singleton != null && singleton.getClass().isSynthetic()) {
+                    remember(singleton.getClass(), site);
+                    return real;
+                }
+            } catch (Throwable ignored) {
+                // Fall through to the exact MutableCallSite + note wrapper below.
+            }
+        }
         java.lang.invoke.MutableCallSite cs = new java.lang.invoke.MutableCallSite(factoryType);
-        MethodHandle note = MethodHandles.insertArguments(NOTE, 1, cs, real.getTarget(), head, tail, fresh)
+        MethodHandle note = MethodHandles.insertArguments(NOTE, 1, cs, real.getTarget(), site)
                 .asType(MethodType.methodType(factoryType.returnType(), factoryType.returnType()));
         cs.setTarget(MethodHandles.filterReturnValue(real.getTarget(), note));
         return cs;

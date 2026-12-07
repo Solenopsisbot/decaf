@@ -188,6 +188,89 @@ public final class BridgeProbe {
         held = null;
     }
 
+    static void noop() {}
+
+    /**
+     * Plan #9: verify both the non-capturing ConstantCallSite fast path and the capturing
+     * MutableCallSite slow path (including altMetafactory, originalTarget override, and
+     * non-lambda objects).
+     */
+    static void checkLambdaFastAndSlowPaths() throws Throwable {
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodType sam = MethodType.methodType(void.class);
+
+        // 1) Non-capturing metafactory takes the ConstantCallSite allow-list path.
+        MethodHandle noopTarget = lookup.findStatic(BridgeProbe.class, "noop", sam);
+        CallSite nonCap = Lambdas.metafactory(lookup, "run", MethodType.methodType(Runnable.class),
+                sam, noopTarget, sam, "", "decaf/rt/BridgeProbe#check", 7, "meta");
+        check(nonCap instanceof java.lang.invoke.ConstantCallSite,
+                "non-capturing lambda must return ConstantCallSite directly, got " + nonCap.getClass());
+        Runnable r1 = (Runnable) nonCap.getTarget().invokeExact();
+        Runnable r2 = (Runnable) nonCap.getTarget().invokeExact();
+        check(r1 == r2, "non-capturing lambda must return singleton");
+        String wantNonCap = "decaf/rt/BridgeProbe#check:7:java/lang/Runnable:decaf/rt/BridgeProbe#noop()V:";
+        check(wantNonCap.equals(Lambdas.keyOf(r1)), "unexpected non-capturing key: " + Lambdas.keyOf(r1));
+        check(wantNonCap.equals(Lambdas.keyOf(r2)), "repeated keyOf must match");
+
+        // 2) Original target override on non-capturing fast path.
+        CallSite overridden = Lambdas.metafactory(lookup, "run", MethodType.methodType(Runnable.class),
+                sam, noopTarget, sam, "custom/Target#m()V", "decaf/rt/BridgeProbe#check", 9, "meta");
+        check(overridden instanceof java.lang.invoke.ConstantCallSite,
+                "overridden non-capturing lambda must return ConstantCallSite");
+        Runnable ro = (Runnable) overridden.getTarget().invokeExact();
+        String wantOver = "decaf/rt/BridgeProbe#check:9:java/lang/Runnable:custom/Target#m()V:";
+        check(wantOver.equals(Lambdas.keyOf(ro)), "unexpected overridden key: " + Lambdas.keyOf(ro));
+
+        // 3) Capturing metafactory takes the MutableCallSite slow path and relinks after first call.
+        MethodHandle capTarget = lookup.findStatic(BridgeProbe.class, "touch",
+                MethodType.methodType(void.class, int[].class));
+        CallSite cap = Lambdas.metafactory(lookup, "run",
+                MethodType.methodType(Runnable.class, int[].class),
+                sam, capTarget, sam, "", "decaf/rt/BridgeProbe#cap", 11, "meta");
+        check(cap instanceof java.lang.invoke.MutableCallSite,
+                "capturing lambda must use MutableCallSite, got " + cap.getClass());
+        MethodHandle beforeRelink = cap.getTarget();
+        Runnable c1 = (Runnable) cap.dynamicInvoker().invokeExact(new int[] {1});
+        MethodHandle afterRelink = cap.getTarget();
+        check(beforeRelink != afterRelink, "capturing call site must relink after first invocation");
+        Runnable c2 = (Runnable) cap.dynamicInvoker().invokeExact(new int[] {2});
+        String k1 = Lambdas.keyOf(c1);
+        String k2 = Lambdas.keyOf(c2);
+        String capTail = ":java/lang/Runnable:decaf/rt/BridgeProbe#touch([I)V:";
+        check(k1 != null && k1.startsWith("decaf/rt/BridgeProbe#cap:11~") && k1.endsWith(capTail),
+                "unexpected capturing key 1: " + k1);
+        check(k2 != null && k2.startsWith("decaf/rt/BridgeProbe#cap:11~") && k2.endsWith(capTail),
+                "unexpected capturing key 2: " + k2);
+        check(!k1.equals(k2), "distinct capturing evaluations must get distinct keys");
+        check(k1.equals(Lambdas.keyOf(c1)), "same capturing instance must keep its key");
+
+        // 4) altMetafactory (serializable): non-capturing and capturing both preserve exact keys.
+        CallSite altNonCap = Lambdas.metafactory(lookup, "run", MethodType.methodType(Runnable.class),
+                sam, noopTarget, sam, java.lang.invoke.LambdaMetafactory.FLAG_SERIALIZABLE,
+                "", "decaf/rt/BridgeProbe#alt", 13, "alt");
+        Runnable a1 = (Runnable) altNonCap.dynamicInvoker().invokeExact();
+        check(a1 instanceof java.io.Serializable, "altMetafactory non-capturing must be Serializable");
+        String wantAlt = "decaf/rt/BridgeProbe#alt:13:java/lang/Runnable:decaf/rt/BridgeProbe#noop()V:";
+        check(wantAlt.equals(Lambdas.keyOf(a1)), "unexpected alt non-capturing key: " + Lambdas.keyOf(a1));
+
+        CallSite altCap = Lambdas.metafactory(lookup, "run",
+                MethodType.methodType(Runnable.class, int[].class),
+                sam, capTarget, sam, java.lang.invoke.LambdaMetafactory.FLAG_SERIALIZABLE,
+                "", "decaf/rt/BridgeProbe#altCap", 15, "alt");
+        check(altCap instanceof java.lang.invoke.MutableCallSite, "capturing altMetafactory must use MutableCallSite");
+        Runnable ac = (Runnable) altCap.dynamicInvoker().invokeExact(new int[] {3});
+        check(ac instanceof java.io.Serializable, "altMetafactory capturing must be Serializable");
+        String kac = Lambdas.keyOf(ac);
+        check(kac != null && kac.startsWith("decaf/rt/BridgeProbe#altCap:15~") && kac.endsWith(capTail),
+                "unexpected alt capturing key: " + kac);
+
+        // 5) Non-lambda objects answer null without populating SITES.
+        check(Lambdas.keyOf(new Object()) == null, "plain Object must have null lambda key");
+        check(Lambdas.keyOf("text") == null, "String must have null lambda key");
+        Runnable anon = new Runnable() { @Override public void run() {} };
+        check(Lambdas.keyOf(anon) == null, "anonymous class must have null lambda key");
+    }
+
     static void touch(int[] box) {
         box[0]++;
     }
