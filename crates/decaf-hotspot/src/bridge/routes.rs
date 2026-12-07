@@ -11,7 +11,7 @@ use crate::facts::Facts;
 use horizon_native_java::hotspot_api::{Access, Routes as ModelRoutes};
 use horizon_native_java::{HostKind, MethodRef, Value};
 use jni::signature::TypeSignature;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::{Arc, OnceLock};
 
@@ -496,19 +496,21 @@ pub(super) struct Routes {
 }
 
 impl Routes {
-    /// The table of a session's facts: row `i` is `facts.members[i]`, as the shim generator
+    /// The table of a session's facts: row `i` is `facts.member(i)`, as the shim generator
     /// numbered them. Every row is validated here, as an eagerly built table was; only the
     /// route each row builds waits for its first call.
     pub(super) fn from_facts(facts: Arc<Facts>) -> Result<Self, String> {
+        let count = facts.member_count();
         let mut routes = Self {
             facts: Arc::clone(&facts),
-            rows: Vec::with_capacity(facts.members.len()),
-            by_member: MemberIndex::default(),
+            rows: Vec::with_capacity(count),
+            by_member: MemberIndex::with_capacity(count),
         };
-        // A descriptor's shape depends on nothing else, so each distinct one is checked once.
-        // The first failing row is still the one reported: a failure is never remembered.
-        let mut checked = HashSet::new();
-        for (index, m) in facts.members.iter().enumerate() {
+        // A descriptor's shape depends on nothing else, so each distinct interned descriptor is
+        // checked once per kind (bit 1 = method, bit 2 = field). The first failing row is still
+        // the one reported: a failure is never remembered.
+        let mut checked = vec![0u8; facts.string_count()];
+        for (index, m) in facts.members().enumerate() {
             let kind = match (m.field, m.is_static) {
                 (false, false) => RouteKind::Virtual,
                 (false, true) => RouteKind::Static,
@@ -516,10 +518,15 @@ impl Routes {
                 (true, true) => RouteKind::StaticField,
             };
             let id = routes.next_id()?;
-            let method = matches!(kind, RouteKind::Static | RouteKind::Virtual);
-            if !checked.contains(&(method, m.desc.as_str())) {
-                shape(kind, &m.desc)?;
-                checked.insert((method, m.desc.as_str()));
+            let bit = if matches!(kind, RouteKind::Static | RouteKind::Virtual) {
+                1u8
+            } else {
+                2u8
+            };
+            let slot = &mut checked[m.desc_id as usize];
+            if *slot & bit == 0 {
+                shape(kind, m.desc)?;
+                *slot |= bit;
             }
             let index = u32::try_from(index).map_err(|e| e.to_string())?;
             routes.push(id, kind, Text::Fact(index));
@@ -562,8 +569,8 @@ impl Routes {
     fn text<'a>(&'a self, row: &'a Row) -> (&'a str, &'a str, &'a str) {
         match &row.text {
             Text::Fact(index) => {
-                let m = &self.facts.members[*index as usize];
-                (&m.owner, &m.name, &m.desc)
+                let m = self.facts.member(*index as usize);
+                (m.owner, m.name, m.desc)
             }
             Text::Own(m) => (&m.owner, &m.name, &m.descriptor),
         }
@@ -644,6 +651,16 @@ impl Routes {
 }
 
 impl MemberIndex {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            #[cfg(test)]
+            collide: false,
+            hasher: RandomState::default(),
+            first: HashMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default()),
+            overflow: Vec::new(),
+        }
+    }
+
     fn hash(&self, kind: RouteKind, owner: &str, name: &str, desc: &str) -> u64 {
         #[cfg(test)]
         if self.collide {
@@ -965,14 +982,17 @@ mod tests {
         );
     }
 
-    fn member(
+    #[derive(Clone)]
+    struct TestMember {
         field: bool,
         is_static: bool,
-        owner: &str,
-        name: &str,
-        desc: &str,
-    ) -> crate::facts::Member {
-        crate::facts::Member {
+        owner: String,
+        name: String,
+        desc: String,
+    }
+
+    fn member(field: bool, is_static: bool, owner: &str, name: &str, desc: &str) -> TestMember {
+        TestMember {
             field,
             is_static,
             owner: owner.into(),
@@ -981,14 +1001,15 @@ mod tests {
         }
     }
 
-    fn facts(members: Vec<crate::facts::Member>) -> Arc<Facts> {
-        Arc::new(Facts {
-            members,
-            ..Facts::default()
-        })
+    fn facts(members: Vec<TestMember>) -> Arc<Facts> {
+        let mut table = Facts::default();
+        for m in members {
+            table.push_member(m.field, m.is_static, &m.owner, &m.name, &m.desc);
+        }
+        Arc::new(table)
     }
 
-    fn spec_of(m: &crate::facts::Member) -> RouteSpec {
+    fn spec_of(m: crate::facts::MemberRef<'_>) -> RouteSpec {
         RouteSpec {
             kind: match (m.field, m.is_static) {
                 (false, false) => RouteKind::Virtual,
@@ -997,9 +1018,9 @@ mod tests {
                 (true, true) => RouteKind::StaticField,
             },
             member: MethodRef {
-                owner: m.owner.clone(),
-                name: m.name.clone(),
-                descriptor: m.desc.clone(),
+                owner: m.owner.to_owned(),
+                name: m.name.to_owned(),
+                descriptor: m.desc.to_owned(),
             },
         }
     }
@@ -1034,7 +1055,7 @@ mod tests {
     fn eager(facts: &Facts) -> Result<(Vec<Route>, FirstRows), String> {
         let mut routes = Vec::new();
         let mut first = HashMap::new();
-        for m in &facts.members {
+        for m in facts.members() {
             let id = i32::try_from(routes.len()).map_err(|e| e.to_string())?;
             let route = Route::new(spec_of(m))?;
             first
@@ -1064,7 +1085,7 @@ mod tests {
                 },
                 ..Routes::default()
             };
-            for (index, m) in facts.members.iter().enumerate() {
+            for (index, m) in facts.members().enumerate() {
                 let id = colliding.next_id().unwrap();
                 colliding.push(id, spec_of(m).kind, Text::Fact(index as u32));
             }
@@ -1118,7 +1139,7 @@ mod tests {
         for side in ["fabric", "neoforge"] {
             let path = format!("{}/facts/{side}.txt", env!("CARGO_MANIFEST_DIR"));
             let facts = Arc::new(Facts::read(&path).unwrap());
-            assert!(facts.members.len() > 1_000);
+            assert!(facts.member_count() > 1_000);
             assert_same_as_eager(Arc::clone(&facts), false);
             assert_same_as_eager(facts, true);
         }
@@ -1132,7 +1153,7 @@ mod tests {
             return;
         };
         let facts = Arc::new(Facts::read(path.to_str().unwrap()).unwrap());
-        assert!(facts.members.len() > 100_000);
+        assert!(facts.member_count() > 100_000);
         assert_same_as_eager(facts, false);
     }
 
@@ -1174,7 +1195,7 @@ mod tests {
                 .map(|_| ())
                 .expect_err("refused at install");
             assert_eq!(lazy, eager);
-            let specs = Routes::from_table(facts.members.iter().map(spec_of))
+            let specs = Routes::from_table(facts.members().map(spec_of))
                 .map(|_| ())
                 .expect_err("a spec table is refused too");
             assert_eq!(specs, eager);
