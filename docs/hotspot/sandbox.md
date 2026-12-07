@@ -171,16 +171,20 @@ call before the interpreter sees it.
   - `getChannel` and `transferTo` are counted by the interpreter. `getChannel`'s `FileChannel`
     has no Java placeholder, so HotSpot refuses it at return (e4mc's
     `getChannel().transferFrom`).
-  - Whatever the interpreter counts stays counted, e.g. an appending `FileOutputStream` and
-    `Files.newOutputStream(…, APPEND)`.
+  - Whatever the interpreter counts stays counted, e.g. an appending `FileOutputStream` (both
+    sides, review round 3) and `Files.newOutputStream(…, APPEND)`.
   - A modelled member called on a receiver that is not a stand-in counts. This covers a mod
     subclass instance and a stream object from elsewhere typed as `FileOutputStream`.
   - Reflection on these members goes through the reflection guard and counts.
 - **Composed members.** The interpreter has no `FileReader.read(char[], int, int)`. The stand-in
   composes it from `read()`, which the interpreter answers, so `BufferedReader` over a
-  `FileReader` reads lines exactly. The stand-in runs the JDK's own checks first: a closed reader
-  throws `IOException("Stream closed")`, then a bad range throws `IndexOutOfBoundsException`
-  with no message, then a zero length answers 0. `FileWriter.append` is composed from `write`.
+  `FileReader` reads lines exactly. Review round 3: no JDK check runs in Java first. The stand-in
+  asks the session (`Boundary.io` with `VERDICT`), which answers only an open reader over a
+  known file with a non-null array and a valid range and counts anything else; then a zero
+  length answers 0. `FileWriter.append(csq, start, end)` sends a `String`'s range to the model
+  as `write(str, start, end - start)` (answered only for a range inside the text, where
+  `subSequence` would not have thrown); any other `CharSequence` is counted and poisons the
+  stream. The channel streams send every write as it is, a null array included.
 - **Exact or counted (review round).** Every answer is the JDK's or the call is counted:
   - A writer's text and charset belong to the open stream: closing the last stream on a file
     drops them, so a later writer starts from the file, and a new `FileWriter` encodes UTF-8
@@ -201,9 +205,11 @@ call before the interpreter sees it.
     bounds for length 3")`), then closed (`"Stream closed"`, lower case, unlike
     `FileOutputStream`'s `"Stream Closed"`); `flush` after close throws too. `write(int)` keeps
     the low 16 bits (`0x10041` writes `A`).
-  - A zero-length `write(b, 0, 0)` or `write(new byte[0])` after close succeeds, and a
-    zero-length read after close answers 0, as on the JDK. `FileInputStream.read`'s bad range
-    has no message; the channel streams' says `Range [0, 0 + 5) out of bounds for length 1`.
+  - In the interpreter, a zero-length `write(b, 0, 0)` or `write(new byte[0])` after close
+    succeeds, and a zero-length read after close answers 0, as on the JDK.
+    `FileInputStream.read`'s bad range has no message; the channel streams' says
+    `Range [0, 0 + 5) out of bounds for length 1`. HotSpot counts every call on a closed
+    stream but `close`, and every bad range (review round 3).
   - `getClass()` on a stand-in is the JDK class (`java.io.FileOutputStream`): the rewrite
     follows every `getClass()` call with `FileStreams.jdkClass`, which maps a stand-in class and
     passes any other. `Object::getClass` as a method reference goes through a forwarder
@@ -212,13 +218,19 @@ call before the interpreter sees it.
     the stand-in, so `isInstance` or `cast` on it would answer wrongly.
   - `raise` throws a null message as null, and a class with no `(String)` constructor
     (`ClosedChannelException`) is built with its no-arg one.
-- **Allow-list (review round 2).** `HostContext::stream_verdict` decides each call before
-  the interpreter runs it. HotSpot answers only:
+- **Allow-list (review rounds 2 and 3).** `HostContext::stream_verdict` decides each call
+  before the interpreter runs it. Every path an open names must first be *plain*
+  (`Runtime::io_path_answerable`): no NUL, no `..` segment, no `.` segment but a leading one,
+  inside the modelled roots (`/horizon/game`, `/horizon/config`, `/horizon/mods`,
+  `/horizon/defaultconfigs`), and no regular file above it. HotSpot answers only:
 
   | Call | Answered when |
   |---|---|
-  | `FileInputStream(String\|File)`, `FileReader(String\|File)`, `FileReader(…, UTF_8)` | the file is known, exists, is no directory, no other stream is open on it, and (`FileReader`) its bytes are UTF-8 |
-  | `FileOutputStream(String\|File[, boolean])`, `FileWriter(String\|File[, boolean])`, `FileWriter(…, UTF_8[, boolean])` | the path is an existing file or a new one in a modelled directory, no other stream is open on it, and an append starts from a known file (for `FileWriter`, one whose bytes are UTF-8) |
+  | `FileInputStream(String\|File)`, `FileReader(String\|File)`, `FileReader(…, UTF_8)` | the path is plain, the file is known, exists, is no directory, nothing at or above it is unknown, no other stream is open on it, and (`FileReader`) its bytes are UTF-8 |
+  | `FileOutputStream(String\|File)`, `FileOutputStream(…, false)` | the path is plain and an existing file or a new one in a modelled directory, no other stream is open on it, and nothing above it is unknown and the path itself at most has unknown contents |
+  | `FileWriter(String\|File[, boolean])`, `FileWriter(…, UTF_8[, boolean])` | as `FileOutputStream`, and an append starts from a known file whose bytes are UTF-8 |
+  | `Files.newBufferedReader(p[, UTF_8])` | a `BufferedReader` over the `FileReader` stand-in for `p` (a missing file answers the model's `NoSuchFileException`) |
+  | `Files.newBufferedWriter(p[, UTF_8])` | no options: a `BufferedWriter` over the `FileWriter` stand-in for `p` |
   | `Files.newInputStream(p)` | no options, under the same conditions as `FileInputStream` |
   | `Files.newOutputStream(p[, CREATE, TRUNCATE_EXISTING, …])` | no options, or `CREATE` and `TRUNCATE_EXISTING` with only `WRITE`/`SYNC`/`DSYNC`/`SPARSE` (Sound Physics' configs), under the `FileOutputStream` conditions |
   | `write(int)`, `write(byte[])`, `write(byte[], int, int)` on a byte stream | the stream is open, its file known, the array non-null and the range valid |
@@ -226,8 +238,9 @@ call before the interpreter sees it.
   | `read()`, `read(byte[])`, `read(byte[], int, int)`, `readAllBytes()`, `available()` | open, known file, valid range |
   | `skip(long)` | `0 ≤ n ≤` what is left (byte streams), `n ≥ 0` (`FileReader`) |
   | `FileReader.read()`, `ready()` | open, known file |
+  | `FileReader.read(char[], int, int)`, `read(char[])` | open, known file, non-null array, valid range (then composed from `read()`) |
   | `flush()` | open, known file |
-  | `close()` | always: it answers `void` and keeps an unknown file unknown |
+  | `close()` | a stream the model holds: it answers `void` and keeps an unknown file unknown. A stream whose constructor was counted closes counted, and its file stays unknown |
 
   Everything else is counted: other charsets, other open options, null operands, a second
   stream on a file, a stream on an unknown file, any call on a closed stream other than
@@ -244,6 +257,41 @@ call before the interpreter sees it.
   whole-file writes in another charset mark their file too (`Boundary.markFileUnknown`). A
   whole-file change under an open writer (`Files.writeString` while a `newOutputStream` stream is
   open) is counted and marks the file, because the stream's `close` would put its copy back.
+- **Count by default (review round 3).** The third review found answers that were only exact
+  if the JDK was modelled further; each is counted instead.
+  - *Counted calls mark what they name.* `Files.copy`, `move`, `newByteChannel`,
+    `setLastModifiedTime`, `setAttribute`, `File.renameTo`, `setLastModified`, commons-io and
+    every other counted call (`Policy` COUNT, a counted reflective call) mark each `Path` or
+    `File` operand, and each one in an array or a plain JDK list, unknown *as a path*
+    (`Boundary.markOperands` → `HostContext::mark_path_unknown`, an `?unknown-path:` row):
+    whether it is a file, a directory or missing is unknown, so nothing at or below it is
+    answered, a listing of its parent is counted, and no open makes it known again. A path of
+    another file system, a mod's own `Path`/`File` class, or a file API's other collection
+    marks `/`, which is every path. The interpreter's counted calls do the same
+    (`Runtime::io_mark_counted_call_paths`), except that a counted file-stream constructor or
+    stream call only loses the file's contents (an open creates at most a regular file).
+  - *Counted streams keep their file.* A stream whose constructor was counted keeps the file
+    it names in `io_stream_paths`, so it is a stream open on that file for the one-stream rule
+    and the whole-file checks until it closes or is collected; every later call on it marks
+    the file's contents unknown again, its `close` included.
+  - *Open streams.* While any stream (reader, writer, counted) is open on a file, a whole-file
+    read, stat, change or second open of it is counted: the JDK's encoder flushes every 8192
+    bytes on its own, and its reader reads what a change left. A change also marks the file.
+    The interpreter (`Runtime::io_unknown_file_gate`) keeps the finding's narrower form: a
+    change or an open for writing counts under any open stream, a read, stat or second reader
+    only under a writer or a counted stream (`Runtime::io_inexact_stream_on`). JDK readers
+    share nothing, and `Properties.load(Files.newInputStream(p))` leaves its reader open.
+    HotSpot counts under any stream, as before.
+  - *Unknown marks clear only on success.* A replacing open or write of a file whose contents
+    alone are unknown makes it known again only after the call returned without a count (an
+    option check that throws, such as `READ` with `TRUNCATE_EXISTING`, leaves the mark).
+  - *Buffered readers and writers* are stand-in streams (see the table), not snapshots.
+  - *No checks in Java first* (see "Composed members"); a `File` path holding a NUL is counted.
+  - *Reflection.* `MethodHandles.Lookup.unreflect` of `getClass` is counted like
+    `findVirtual`'s handle; a counted reflective call on a stand-in poisons it
+    (`FileStreams.poison`) and marks its file.
+  - *Interpreter.* `Files.newOutputStream(p).write(int)` (`OutputStream#write(I)V`) writes the
+    byte at the stream's position, as the bulk writes do.
 - **Sessions.** `FileStreams`' collected-marker queue is JVM-wide, and a JVM can host one
   session after another. The markers HotSpot hands Java are prefixed with the session's number
   (`"<n>|java/io/FileWriter#3"`, `State::stream_session`), so a marker from another session is

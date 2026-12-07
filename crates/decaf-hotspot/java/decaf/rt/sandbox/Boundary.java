@@ -78,6 +78,93 @@ public final class Boundary {
     static native void markFileUnknown(String path);
 
     /**
+     * H6 review round 3: a counted call named {@code path} (its model text), so what is there,
+     * and below it, is unknown to the session from now on: a counted {@code Files.copy},
+     * {@code move}, {@code File.renameTo} or commons-io call may have created, replaced or
+     * removed it. {@code "/"} marks every path.
+     */
+    static native void markPathUnknown(String path);
+
+    /**
+     * H6 review round 3 (finding 1): mark every file a counted call names. A {@code Path} (by
+     * its text; one of another file system marks every path), a {@code File}, and each
+     * {@code Path} or {@code File} in an array or a plain JDK list operand. Any other
+     * collection is not iterated (that could run mod code): a file API's marks every path. A
+     * {@code Path} or {@code File} of a class of its own marks every path too. Only the
+     * receiver of a {@code Path} member is left alone ({@code toUri}, {@code register} read
+     * nothing). Constructors never reach here: a counted constructor is refused.
+     */
+    /**
+     * Members that only read the file system (review round 3): counted, they ran nowhere and
+     * changed nothing, so the paths they name keep what the session knows. Every other
+     * counted file call marks its paths ({@link #markOperands}); the interpreter keeps the
+     * same list ({@code Runtime::io_read_only_file_call}).
+     */
+    static boolean readOnlyFileMember(String owner, String name) {
+        return switch (owner) {
+            case "java/nio/file/Files" -> switch (name) {
+                case "size", "exists", "notExists", "isDirectory", "isRegularFile", "isSymbolicLink",
+                        "isReadable", "isWritable", "isExecutable", "isHidden", "isSameFile", "mismatch",
+                        "readString", "readAllBytes", "readAllLines", "lines", "getLastModifiedTime",
+                        "getAttribute", "readAttributes", "getOwner", "getPosixFilePermissions",
+                        "probeContentType", "readSymbolicLink", "getFileStore", "list", "walk", "find",
+                        "newDirectoryStream", "newInputStream", "newBufferedReader" -> true;
+                default -> false;
+            };
+            case "java/io/File" -> switch (name) {
+                case "exists", "isFile", "isDirectory", "isHidden", "length", "lastModified", "canRead",
+                        "canWrite", "canExecute", "list", "listFiles", "getCanonicalPath",
+                        "getCanonicalFile", "toURI", "getTotalSpace", "getFreeSpace", "getUsableSpace" -> true;
+                default -> false;
+            };
+            case "java/nio/file/Path" -> name.equals("toRealPath") || name.equals("toUri");
+            default -> false;
+        };
+    }
+
+    static void markOperands(String owner, String name, boolean isStatic, Object[] args) {
+        if (readOnlyFileMember(owner, name)) return;
+        int from = !isStatic && owner.equals("java/nio/file/Path") ? 1 : 0;
+        boolean files = owner.startsWith("java/nio/file/") || owner.startsWith("java/io/")
+                || owner.startsWith("org/apache/commons/io/");
+        for (int i = from; i < args.length; i++) markOperand(args[i], true, files);
+    }
+
+    private static void markOperand(Object arg, boolean nested, boolean files) {
+        switch (arg) {
+            case null -> { }
+            // A path of another class (another file system, or a mod's own) is not read: its
+            // methods are its own code. It marks every path.
+            case java.nio.file.Path path -> markPathUnknown(
+                    path.getClass() == Models.DEFAULT_PATH ? path.toString() : "/");
+            case java.io.File file -> markPathUnknown(file.getClass() == java.io.File.class ? file.getPath() : "/");
+            case Object[] array when nested -> {
+                for (Object element : array) {
+                    if (element instanceof java.nio.file.Path || element instanceof java.io.File) {
+                        markOperand(element, false, files);
+                    }
+                }
+            }
+            case Iterable<?> items when nested && files -> {
+                // Iterating runs the collection's own code: only the JDK's plain lists are
+                // read. Any other collection a file API takes may hold any path.
+                String type = items.getClass().getName();
+                if (!type.equals("java.util.ArrayList") && !type.equals("java.util.Arrays$ArrayList")
+                        && !type.startsWith("java.util.ImmutableCollections$")) {
+                    markPathUnknown("/");
+                    return;
+                }
+                for (Object element : items) {
+                    if (element instanceof java.nio.file.Path || element instanceof java.io.File) {
+                        markOperand(element, false, files);
+                    }
+                }
+            }
+            default -> { }
+        }
+    }
+
+    /**
      * The host answered the counted call with a placeholder (#705). {@link #counted} hands
      * the mod a placeholder object that refuses every use, as the interpreter refuses it.
      */
@@ -430,7 +517,10 @@ public final class Boundary {
                 throw decaf.rt.Placeholders.used(args[0], owner + "#" + name + desc);
             }
             return switch (plan) {
-                case COUNT -> counted(owner, name, desc, result);
+                case COUNT -> {
+                    markOperands(owner, name, isStatic, args);
+                    yield counted(owner, name, desc, result);
+                }
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
                 case MODEL -> Models.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args);
                 case GUARD -> guarded(args);
@@ -445,12 +535,20 @@ public final class Boundary {
                     if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) requireLocal(member.getDeclaringClass());
                 } else if (args.length > 1 && FileStreams.standIn(args[1])) {
                     // H6 review round 2: reflection on a stand-in stream would see the
-                    // stand-in's own class and members. Counted.
+                    // stand-in's own class and members. Counted. Review round 3: the call may
+                    // have written through the stream, so the stream is poisoned (every later
+                    // call counted) and its file's contents are unknown.
+                    FileStreams.poison(args[1]);
                     return counted(owner, name, desc, result);
                 } else {
                     var decision = reflectionRule(member).decision(args.length > 1 ? args[1] : null);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
-                    if (decision.action != Action.PASS) return counted(owner, name, desc, result);
+                    if (decision.action != Action.PASS) {
+                        // Review round 3: a counted reflective call names its files as a
+                        // direct one does (`Method.invoke(null, src, dst)` for `Files.copy`).
+                        markOperands(owner, name, isStatic, args);
+                        return counted(owner, name, desc, result);
+                    }
                 }
             } else if (isStatic && owner.startsWith("java/lang/reflect/") && name.equals("setAccessible")) {
                 if (Boolean.TRUE.equals(args[1])) {
@@ -460,6 +558,12 @@ public final class Boundary {
                 }
             } else if (receiver instanceof MethodHandles.Lookup) {
                 if (args[1] instanceof Member target) {
+                    // Review round 3: `unreflect(Object.class.getMethod("getClass"))` is the
+                    // handle `findVirtual` counts below: it would see a stand-in's own class.
+                    if (target instanceof Method method && method.getName().equals("getClass")
+                            && method.getParameterCount() == 0) {
+                        return counted(owner, name, desc, result);
+                    }
                     if (memberAction(target) != Action.PASS || shim(target.getDeclaringClass())) {
                         throw Bridge.refuse(memberKey(target));
                     }

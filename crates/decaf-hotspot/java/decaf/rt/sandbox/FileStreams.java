@@ -24,7 +24,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -63,6 +62,10 @@ public final class FileStreams {
     static final int VIRTUAL = 0;
     static final int STATIC = 1;
     static final int CONSTRUCTOR = 2;
+    /** Review round 3: decide the member without running it (sandbox.rs {@code IO_VERDICT}). */
+    static final int VERDICT = 3;
+    /** Review round 3: the stream was reached by reflection (sandbox.rs {@code IO_POISON}). */
+    static final int POISON = 4;
 
     private static final ReferenceQueue<Object> COLLECTED = new ReferenceQueue<>();
     private static final Set<Tracked> LIVE = ConcurrentHashMap.newKeySet();
@@ -138,6 +141,62 @@ public final class FileStreams {
     /** {@code Object::getClass} as a method reference ({@code Rewrite}'s forwarder). */
     public static Class<?> classOf(Object receiver) {
         return jdkClass(receiver.getClass());
+    }
+
+    /**
+     * Review round 3 (finding 8): a counted reflective call reached {@code stream}. What it did
+     * is unknown, so every later call on the stream is counted, and its file's contents are
+     * unknown to the session.
+     */
+    static void poison(Object stream) {
+        String marker = switch (stream) {
+            case Output s -> s.marker;
+            case Input s -> s.marker;
+            case TextOutput s -> s.marker;
+            case TextInput s -> s.marker;
+            case ChannelOutput s -> s.marker;
+            case ChannelInput s -> s.marker;
+            default -> null;
+        };
+        if (marker != null) {
+            Boundary.io(POISON, "java/lang/Object", "poison", "()V", marker, new Object[0], collected());
+        }
+    }
+
+    /**
+     * Review round 3 (finding 4): whether the session answers this member of the stream
+     * ({@code HostContext::stream_verdict}), asked before Java runs any of the JDK's own steps
+     * for it (a check, a loop over {@code read()}). A member it does not answer is counted
+     * there, and its result is the counted call's ({@link #COUNTED}).
+     */
+    private static Object verdict(String marker, String owner, String name, String desc, Object... args) {
+        return Boundary.io(VERDICT, owner, name, desc, marker, operands(args), collected());
+    }
+
+    /**
+     * Review round 3: the stand-ins {@code Files.newBufferedWriter} and {@code newBufferedReader}
+     * wrap ({@link Models}). Their constructors declare the JDK's checked exceptions; one the
+     * session raises passes through unchanged.
+     */
+    static FileWriter textOutput(File file) {
+        try {
+            return new TextOutput(file);
+        } catch (IOException e) {
+            throw FileStreams.<RuntimeException>sneaky(e);
+        }
+    }
+
+    static FileReader textInput(File file) {
+        try {
+            return new TextInput(file);
+        } catch (IOException e) {
+            throw FileStreams.<RuntimeException>sneaky(e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> T sneaky(Throwable t) throws T {
+        throw (T) t;
     }
 
     /** Construct the interpreter's object for {@code stream}; its marker. */
@@ -349,10 +408,23 @@ public final class FileStreams {
             write(String.valueOf(csq));
             return this;
         }
-        /** {@code Writer.append(csq, start, end)}: the subsequence of {@code csq}, or of "null". */
+        /**
+         * {@code Writer.append(csq, start, end)}: the subsequence of {@code csq}, or of "null".
+         * Review round 3: nothing runs before the session decides. A {@code String}'s range
+         * goes to the model as {@code write(str, start, end - start)}, which answers only an
+         * open stream and a range inside the text (so {@code subSequence} would not have
+         * thrown); any other {@code CharSequence} is the mod's own code: counted, and the
+         * stream poisoned.
+         */
         @Override public java.io.Writer append(CharSequence csq, int start, int end) {
             if (csq == null) csq = "null";
-            return append(csq.subSequence(start, end));
+            if (!(csq instanceof String text)) {
+                Boundary.counted(OWNER, "append", "(Ljava/lang/CharSequence;II)Ljava/io/Writer;", java.io.Writer.class);
+                poison(this);
+                return this;
+            }
+            call(marker, OWNER, "write", "(Ljava/lang/String;II)V", text, start, end - start);
+            return this;
         }
         /** {@code Writer.append(c)} is {@code write(c)}. */
         @Override public java.io.Writer append(char c) {
@@ -386,23 +458,22 @@ public final class FileStreams {
             marker = open(this, OWNER, desc, args);
         }
 
-        /** Set by {@link #close}: the bulk read below checks it first, as the JDK's does. */
-        private boolean closed;
-
         @Override public int read() { return intCall(marker, OWNER, "read", "()I"); }
         /**
          * The interpreter's reader model answers {@code read()} one character at a time and has
          * no bulk read. A reader's bulk read is defined as the characters {@code read()} would
          * return, so this fills {@code cbuf} from it: what a JDK {@code BufferedReader}, Gson or
-         * {@code readLine} reads through this reader is the interpreter's text. The checks come
-         * first and in JDK 25 {@code StreamDecoder.read(char[], int, int)}'s order: closed
-         * ("Stream closed", even for a zero length), then the range (no message), then a zero
-         * length answers 0.
+         * {@code readLine} reads through this reader is the interpreter's text. Review round 3:
+         * the session decides first ({@link #verdict}): it answers only an open, known reader
+         * and a valid range, so the JDK's own checks (closed, range, null) never run here; a
+         * zero length then answers 0.
          */
         @Override public int read(char[] cbuf, int off, int len) throws IOException {
-            if (closed) throw new IOException("Stream closed");
-            if (off < 0 || off > cbuf.length || len < 0 || off + len > cbuf.length || off + len < 0) {
-                throw new IndexOutOfBoundsException();
+            Object decided = verdict(marker, OWNER, "read", "([CII)I", cbuf, off, len);
+            if (decided != Boolean.TRUE) {
+                Object counted = decided == COUNTED
+                        ? Placeholders.forCall(int.class, OWNER, "read", "([CII)I") : decided;
+                return counted == null ? 0 : ((Number) counted).intValue();
             }
             if (len == 0) return 0;
             int n = 0;
@@ -413,7 +484,10 @@ public final class FileStreams {
             }
             return n == 0 ? -1 : n;
         }
-        @Override public int read(char[] cbuf) throws IOException { return read(cbuf, 0, cbuf.length); }
+        /** {@code Reader.read(cbuf)} is {@code read(cbuf, 0, cbuf.length)}; a null array is counted there. */
+        @Override public int read(char[] cbuf) throws IOException {
+            return read(cbuf, 0, cbuf == null ? 0 : cbuf.length);
+        }
         /**
          * {@code Reader.read(CharBuffer)}: counted. The JDK checks a read-only buffer before it
          * reads, and its order against the closed check and end of file is the decoder's own.
@@ -423,10 +497,7 @@ public final class FileStreams {
         }
         @Override public boolean ready() { return booleanCall(marker, OWNER, "ready", "()Z"); }
         @Override public long skip(long n) { return longCall(marker, OWNER, "skip", "(J)J", n); }
-        @Override public void close() {
-            closed = true;
-            call(marker, OWNER, "close", "()V");
-        }
+        @Override public void close() { call(marker, OWNER, "close", "()V"); }
         @Override public boolean markSupported() { return booleanCall(marker, OWNER, "markSupported", "()Z"); }
         @Override public void mark(int limit) { call(marker, OWNER, "mark", "(I)V", limit); }
         @Override public void reset() { call(marker, OWNER, "reset", "()V"); }
@@ -458,38 +529,26 @@ public final class FileStreams {
     static final class ChannelOutput extends OutputStream {
         private static final String OWNER = "java/io/OutputStream";
         private final String marker;
-        private boolean closed;
 
         ChannelOutput(String marker) { this.marker = track(this, marker); }
 
-        @Override public void write(int b) {
-            if (closed) {
-                Boundary.counted(OWNER, "write", "(I)V", void.class);
-                return;
-            }
-            call(marker, "java/io/FileOutputStream", "write", "(I)V", b);
-        }
-        /** {@code OutputStream.write(b)} is {@code write(b, 0, b.length)}. */
-        @Override public void write(byte[] b) { write(b, 0, b.length); }
         /**
-         * JDK 25 {@code ChannelOutputStream.write}: the range first (with
-         * {@code checkFromIndexSize}'s text), then a zero length returns before the channel is
-         * looked at, even after {@code close}.
+         * Review round 3: every member goes to the session as it is; the session answers an
+         * open, known stream and a valid range only, and counts the rest (a closed stream, a
+         * null array, a bad range), so no JDK check runs in Java first.
          */
-        @Override public void write(byte[] b, int off, int len) {
-            Objects.checkFromIndexSize(off, len, b.length);
-            if (len == 0) return;
-            if (closed) {
-                Boundary.counted(OWNER, "write", "([BII)V", void.class);
+        @Override public void write(int b) { call(marker, "java/io/FileOutputStream", "write", "(I)V", b); }
+        /** {@code OutputStream.write(b)} is {@code write(b, 0, b.length)}; a null array is counted. */
+        @Override public void write(byte[] b) {
+            if (b == null) {
+                call(marker, OWNER, "write", "([B)V", (Object) null);
                 return;
             }
-            call(marker, OWNER, "write", "([BII)V", b, off, len);
+            write(b, 0, b.length);
         }
+        @Override public void write(byte[] b, int off, int len) { call(marker, OWNER, "write", "([BII)V", b, off, len); }
         @Override public void flush() { call(marker, OWNER, "flush", "()V"); }
-        @Override public void close() {
-            closed = true;
-            call(marker, OWNER, "close", "()V");
-        }
+        @Override public void close() { call(marker, OWNER, "close", "()V"); }
         @Override public String toString() { return identity("sun.nio.ch.ChannelOutputStream", this); }
     }
 
