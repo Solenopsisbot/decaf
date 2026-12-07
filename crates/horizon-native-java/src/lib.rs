@@ -23030,6 +23030,10 @@ pub struct LinkedClassTable {
     /// class names, so interface-injection Mixins from linked jars honour the exact same
     /// config, side, and plugin gating as primary jars.
     mixin_configs: Vec<LinkedMixinConfigSet>,
+    /// Platform-package class names shipped by any linked jar that declared Mixin configs
+    /// (platform classes are excluded from [`Self::classes`], so this preserves exact
+    /// membership for [`Self::in_any_mixin_config_jar`]).
+    platform_mixin_config_classes: BTreeSet<String>,
     /// Monotonic identity bumped on every mutation; `0` for an empty table.
     cache_id: u64,
     /// The names in [`Self::classes`] whose class carries a `@Mixin` annotation, each with
@@ -23041,6 +23045,12 @@ pub struct LinkedClassTable {
     /// The metadata the runtime Mixin indexes built for these classes, shared by every
     /// primary jar's index and cleared by every mutation (scale-2).
     linked_meta: interface_mixins::LinkedMetaMemo,
+    /// Pack-wide linked Mixin indexes keyed by `(side, require_config, host_precedence)`,
+    /// shared by every primary jar's overlay index and cleared by every mutation.
+    linked_mixin_indexes: interface_mixins::LinkedMixinIndexCache,
+    /// Sorted, prefix-free Mixin package prefixes across linked jars per physical side
+    /// (`[Server, Client]`), cleared by every mutation.
+    linked_package_prefixes: [std::sync::OnceLock<Arc<Vec<String>>>; 2],
 }
 
 pub use pool_text::release_unused as release_unused_pool_text;
@@ -23061,6 +23071,8 @@ struct LinkedClass {
     parsed: std::sync::OnceLock<ClassFile>,
     /// Set only while `parsed` may be empty.
     raw: Option<Arc<JarBytes>>,
+    /// Whether any linked jar with Mixin configs declared this class name.
+    in_mixin_config_jar: bool,
 }
 
 impl LinkedClass {
@@ -23068,6 +23080,7 @@ impl LinkedClass {
         Self {
             parsed: std::sync::OnceLock::from(class),
             raw: None,
+            in_mixin_config_jar: false,
         }
     }
 
@@ -23148,6 +23161,13 @@ impl LinkedClassTable {
                     mixin_plugins::ConfigPlugins::default(),
                 )
             };
+            for name in jar.classes.keys() {
+                if let Some(entry) = self.classes.get_mut(name) {
+                    entry.in_mixin_config_jar = true;
+                } else {
+                    self.platform_mixin_config_classes.insert(name.clone());
+                }
+            }
             self.mixin_configs.push(LinkedMixinConfigSet {
                 configs,
                 config_sides: jar.mixin_config_sides(),
@@ -23277,6 +23297,8 @@ impl LinkedClassTable {
     pub(crate) fn bump_cache_id(&mut self) {
         self.mixin_annotated = std::sync::OnceLock::new();
         self.linked_meta = interface_mixins::LinkedMetaMemo::default();
+        self.linked_mixin_indexes = interface_mixins::LinkedMixinIndexCache::default();
+        self.linked_package_prefixes = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
         self.cache_id = next_linked_table_id();
     }
 
@@ -23306,6 +23328,7 @@ impl LinkedClassTable {
             *entry = LinkedClass {
                 parsed: std::sync::OnceLock::new(),
                 raw: Some(raw),
+                in_mixin_config_jar: entry.in_mixin_config_jar,
             };
             slept += 1;
         }
@@ -23315,6 +23338,59 @@ impl LinkedClassTable {
     /// See [`interface_mixins::LinkedMetaMemo`].
     pub(crate) fn linked_meta_memo(&self) -> &interface_mixins::LinkedMetaMemo {
         &self.linked_meta
+    }
+
+    /// Whether any linked jar that declared Mixin configs shipped `class`.
+    pub(crate) fn in_any_mixin_config_jar(&self, class: &str) -> bool {
+        self.classes
+            .get(class)
+            .is_some_and(|entry| entry.in_mixin_config_jar)
+            || self.platform_mixin_config_classes.contains(class)
+    }
+
+    /// Sorted, prefix-free internal-name prefixes (`demo/`) of every linked Mixin config
+    /// selected on `side`, computed once per linked table and cleared on mutation.
+    pub(crate) fn mixin_package_prefixes(&self, side: MixinSide) -> &[String] {
+        let slot = match side {
+            MixinSide::Server => &self.linked_package_prefixes[0],
+            MixinSide::Client => &self.linked_package_prefixes[1],
+        };
+        slot.get_or_init(|| {
+            let mut prefixes = Vec::new();
+            for set in &self.mixin_configs {
+                prefixes.extend(mixin_class_loading::selected_mixin_package_prefixes(
+                    &set.configs,
+                    &set.config_sides,
+                    side,
+                ));
+            }
+            mixin_class_loading::sort_and_prune_prefixes(&mut prefixes);
+            Arc::new(prefixes)
+        })
+        .as_slice()
+    }
+
+    /// Pack-wide linked half of [`interface_mixins::RuntimeMixinIndex`], built once per
+    /// `(table, side, require_config, host_precedence)` and shared across every primary
+    /// jar's overlay index.
+    pub(crate) fn mixin_index<H: Host>(
+        &self,
+        side: Option<MixinSide>,
+        require_config: bool,
+        host: &H,
+    ) -> Arc<interface_mixins::LinkedMixinIndex> {
+        let Some(precedence) = host.class_precedence_key() else {
+            return Arc::new(interface_mixins::LinkedMixinIndex::build(
+                self,
+                side,
+                require_config,
+                host,
+            ));
+        };
+        self.linked_mixin_indexes
+            .get_or_insert((side, require_config, precedence), || {
+                interface_mixins::LinkedMixinIndex::build(self, side, require_config, host)
+            })
     }
 
     pub(crate) fn mixin_config_sets(&self) -> &[LinkedMixinConfigSet] {

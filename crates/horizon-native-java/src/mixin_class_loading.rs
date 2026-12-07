@@ -289,31 +289,83 @@ impl NativeJar {
     }
 }
 
+/// Internal-name prefixes (`demo/`) of every Mixin config in `configs` selected on `side`.
+pub(crate) fn selected_mixin_package_prefixes(
+    configs: &[MixinConfig],
+    sides: &BTreeMap<String, MixinSide>,
+    side: MixinSide,
+) -> Vec<String> {
+    configs
+        .iter()
+        .filter(|config| sides.get(&config.path).is_none_or(|only| *only == side))
+        .filter_map(|config| config.package.as_deref())
+        .filter(|package| !package.is_empty())
+        .map(|package| format!("{}/", package.replace('.', "/").trim_end_matches('/')))
+        .collect()
+}
+
+/// Sort `prefixes` and drop any entry already covered by a shorter prefix, leaving a
+/// strictly sorted, prefix-free list suitable for `O(log P)` [`matches_prefix_free`].
+pub(crate) fn sort_and_prune_prefixes(prefixes: &mut Vec<String>) {
+    prefixes.sort();
+    let mut write = 0;
+    for read in 0..prefixes.len() {
+        let redundant = write > 0 && prefixes[read].starts_with(prefixes[write - 1].as_str());
+        if !redundant {
+            if write != read {
+                prefixes.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    prefixes.truncate(write);
+}
+
+/// Whether `name` begins with any prefix in a sorted, prefix-free slice (`O(log P)`).
+pub(crate) fn matches_prefix_free(prefixes: &[String], name: &str) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
+    let idx = prefixes.partition_point(|prefix| prefix.as_str() <= name);
+    idx > 0 && name.starts_with(prefixes[idx - 1].as_str())
+}
+
 impl<H: Host> Runtime<'_, H> {
-    /// The internal-name prefixes (`demo/`) of every Mixin config selected on this side,
-    /// the primary jar's and each linked jar's.
-    fn mixin_package_prefixes(&self) -> &[String] {
+    /// Sorted, prefix-free internal-name prefixes (`demo/`) of the primary jar's Mixin
+    /// configs selected on this side.
+    fn primary_mixin_package_prefixes(&self) -> &[String] {
         self.mixin_index.cache.package_prefixes.get_or_init(|| {
             let Some(side) = self.mixin_index.side else {
                 return Vec::new();
             };
-            let selected = |configs: &[MixinConfig], sides: &BTreeMap<String, MixinSide>| {
-                configs
-                    .iter()
-                    .filter(|config| sides.get(&config.path).is_none_or(|only| *only == side))
-                    .filter_map(|config| config.package.as_deref())
-                    .filter(|package| !package.is_empty())
-                    .map(|package| format!("{}/", package.replace('.', "/").trim_end_matches('/')))
-                    .collect::<Vec<_>>()
-            };
-            let mut prefixes = selected(&self.mixin_index.configs, &self.mixin_index.config_sides);
-            for set in self.linked.mixin_config_sets() {
-                prefixes.extend(selected(&set.configs, &set.config_sides));
-            }
-            prefixes.sort();
-            prefixes.dedup();
+            let mut prefixes = selected_mixin_package_prefixes(
+                &self.mixin_index.configs,
+                &self.mixin_index.config_sides,
+                side,
+            );
+            sort_and_prune_prefixes(&mut prefixes);
             prefixes
         })
+    }
+
+    /// Sorted, prefix-free internal-name prefixes (`demo/`) of every linked jar's Mixin
+    /// configs selected on this side, shared across all primary jars on the same linked table.
+    fn linked_mixin_package_prefixes(&self) -> &[String] {
+        self.mixin_index
+            .side
+            .map_or(&[], |side| self.linked.mixin_package_prefixes(side))
+    }
+
+    /// Whether any selected Mixin config (primary or linked) declares a package prefix.
+    fn has_mixin_package_prefixes(&self) -> bool {
+        !self.primary_mixin_package_prefixes().is_empty()
+            || !self.linked_mixin_package_prefixes().is_empty()
+    }
+
+    /// Whether `name` falls under any selected Mixin config's package (primary or linked).
+    fn matches_mixin_package_prefix(&self, name: &str) -> bool {
+        matches_prefix_free(self.primary_mixin_package_prefixes(), name)
+            || matches_prefix_free(self.linked_mixin_package_prefixes(), name)
     }
 
     /// Whether loading class `name` (internal name; an array loads its element class) by
@@ -392,11 +444,7 @@ impl<H: Host> Runtime<'_, H> {
 
     /// Mixin's own refusal ([`Self::is_unloadable_by_name`]'s first half).
     fn in_refused_mixin_package(&self, name: &str) -> bool {
-        if !self
-            .mixin_package_prefixes()
-            .iter()
-            .any(|prefix| name.starts_with(prefix.as_str()))
-        {
+        if !self.matches_mixin_package_prefix(name) {
             return false;
         }
         if let Ok(guard) = self.mixin_index.cache.refused_mixin_package.read()
@@ -437,7 +485,7 @@ impl<H: Host> Runtime<'_, H> {
                 LoadFailure::Unknown
             };
         }
-        if self.mixin_package_prefixes().is_empty() && failed.is_empty() {
+        if !self.has_mixin_package_prefixes() && failed.is_empty() {
             return LoadFailure::Loads;
         }
         if depth >= MAX_SUPERCLASS_WALK {
@@ -603,11 +651,7 @@ impl<H: Host> Runtime<'_, H> {
                 side,
             )
             .is_some()
-        }) || self
-            .linked
-            .mixin_config_sets()
-            .iter()
-            .any(|set| set.classes.iter().any(|listed| listed == class));
+        }) || self.linked.in_any_mixin_config_jar(class);
         all_accessors && listed
     }
 
@@ -659,7 +703,7 @@ impl<H: Host> Runtime<'_, H> {
         file: &ClassFile,
     ) -> Option<Arc<BTreeSet<u16>>> {
         if crate::mixin_plugins::running_config_plugins()
-            || (self.mixin_package_prefixes().is_empty()
+            || (!self.has_mixin_package_prefixes()
                 && self.mixin_index.failed_required_targets.is_empty())
         {
             return None;

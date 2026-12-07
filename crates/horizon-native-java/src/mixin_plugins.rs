@@ -320,11 +320,11 @@ impl NativeJar {
         } else {
             MixinSide::Server
         };
-        let configs = self.mixin_configs();
+        let configs = self.cached_mixin_configs_arc();
         if configs.iter().all(|config| config.plugin.is_none()) {
             return;
         }
-        let config_sides = self.mixin_config_sides();
+        let config_sides = self.cached_mixin_config_sides_arc();
         for (index, config) in configs.iter().enumerate() {
             let Some(plugin) = config.plugin.as_deref() else {
                 continue;
@@ -334,11 +334,11 @@ impl NativeJar {
                 || config_sides
                     .get(&config.path)
                     .is_some_and(|only| *only != side)
-                || host.persistent_class_state().1.contains(&owner)
+                || host.persistent_class_state_shared().1.contains(&owner)
             {
                 continue;
             }
-            let (fields, initialized) = host.persistent_class_state();
+            let (fields, initialized) = host.persistent_class_state_shared();
             // A copy of the heap to roll back to; the host keeps its own.
             let heap = host.take_persistent_heap();
             if let Some(heap) = &heap {
@@ -353,7 +353,7 @@ impl NativeJar {
                 self.plugin_session(config, plugin, index, &configs, side, &mut *paused)
             };
             if session.report.refused.is_some() {
-                let _ = host.store_persistent_class_state(fields, initialized);
+                let _ = host.store_persistent_class_state_shared(fields, initialized);
                 if let Some(mut heap) = heap {
                     // Keys are never handed out twice: the restored heap goes
                     // on from the numbers the session reached.
