@@ -14820,32 +14820,56 @@ impl Host for StdHost {
                         .insert(marker.to_owned(), format!("{namespace}:{path}"));
                     return Ok(Value::Void);
                 }
+                // Every answer below is the real record's (`javap -c -p` on the 26.3
+                // jar: `record Type(Identifier id)` with ObjectMethods-generated
+                // members). A type whose id this host never recorded (built
+                // elsewhere) has no known answer: counted, never a guessed id.
                 ("id", "()Lnet/minecraft/resources/Identifier;") => {
-                    let id = self
-                        .packet_types
-                        .get(marker)
-                        .map_or("minecraft:unknown", String::as_str);
+                    let Some(id) = self.packet_types.get(marker) else {
+                        return self.unknown_host_call(r);
+                    };
                     return Ok(identifier_parse(id));
                 }
                 ("toString", "()Ljava/lang/String;") => {
-                    let id = self
-                        .packet_types
-                        .get(marker)
-                        .map_or("minecraft:unknown", String::as_str);
-                    return Ok(Value::Ref(Some(id.to_owned())));
+                    // The record's `Type[id=<Identifier.toString()>]`.
+                    let Some(id) = self.packet_types.get(marker) else {
+                        return self.unknown_host_call(r);
+                    };
+                    return Ok(Value::Ref(Some(format!("Type[id={id}]"))));
                 }
                 ("hashCode", "()I") => {
-                    let id = self
-                        .packet_types
-                        .get(marker)
-                        .map_or("minecraft:unknown", String::as_str);
-                    return Ok(Value::Int(stable_hash(id)));
+                    // A one-field record hashes as `31 * 0 + id.hashCode()`, and
+                    // `Identifier.hashCode()` is `31 * namespace.hashCode() +
+                    // path.hashCode()` (oracle: `cpm_net:hello` is 371580436).
+                    let Some(id) = self.packet_types.get(marker) else {
+                        return self.unknown_host_call(r);
+                    };
+                    return Ok(Value::Int(hash_map_order::identifier_hash(id)));
                 }
                 ("equals", "(Ljava/lang/Object;)Z") => {
-                    // Only a type object: a `String` spelling one's key is not equal.
-                    let other = jar_object::object_key(Self::argument(r, args, 0)?)
-                        .and_then(|other| self.packet_types.get(other));
-                    return Ok(Value::Int((self.packet_types.get(marker) == other) as i32));
+                    let other = Self::argument(r, args, 0)?;
+                    // The same object is always equal to itself.
+                    if expect_ref(other).is_some_and(|key| key == marker) {
+                        return Ok(Value::Int(1));
+                    }
+                    // `instanceof Type` fails for null and for any non-reference.
+                    if !matches!(other, Value::Ref(Some(_)) | Value::Host(_)) {
+                        return Ok(Value::Int(0));
+                    }
+                    // Two recorded types are equal exactly when their ids are.
+                    let other_id = expect_ref(other).and_then(|key| self.packet_types.get(key));
+                    if let (Some(mine), Some(theirs)) = (self.packet_types.get(marker), other_id) {
+                        return Ok(Value::Int((mine == theirs) as i32));
+                    }
+                    // A model-built object of another class is never a `Type`.
+                    if jar_object::object_class(other).is_some_and(|class| {
+                        class != "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type"
+                    }) {
+                        return Ok(Value::Int(0));
+                    }
+                    // An id was never recorded for one side (or `other` may be a
+                    // `Type` this host never saw): counted.
+                    return self.unknown_host_call(r);
                 }
                 _ => {}
             }
@@ -57559,10 +57583,117 @@ mandatory = true
             name: "toString".into(),
             descriptor: "()Ljava/lang/String;".into(),
         };
+        // The real record's `toString` is `Type[id=<id>]` (`javap -c -p` on the
+        // 26.3 jar: `record Type(Identifier id)`; oracle `Type[id=cpm_net:hello]`).
+        // This expectation was the bare `demo:ping`, which was wrong.
         assert_eq!(
             host.invoke_instance(&to_string, &type_marker, &[]).unwrap(),
-            Value::Ref(Some("demo:ping".into()))
+            Value::Ref(Some("Type[id=demo:ping]".into()))
         );
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    /// `CustomPacketPayload.Type` members against the real 26.3 game (oracle
+    /// under `unshare -rn`): `new Type(Identifier.tryBuild("cpm_net", "hello"))`
+    /// has `hashCode()` 371580436 and `toString()` `Type[id=cpm_net:hello]`.
+    #[test]
+    fn payload_type_hash_and_text_are_the_real_records() {
+        let type_ref = |name: &str, descriptor: &str| MethodRef {
+            owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let mut host = StdHost::new();
+        let marker = Value::Ref(Some("type/hello".into()));
+        host.invoke_instance(
+            &type_ref("<init>", "(Lnet/minecraft/resources/Identifier;)V"),
+            &marker,
+            &[identifier_value("cpm_net", "hello")],
+        )
+        .unwrap();
+        assert_eq!(
+            host.invoke_instance(&type_ref("hashCode", "()I"), &marker, &[])
+                .unwrap(),
+            Value::Int(371_580_436)
+        );
+        assert_eq!(
+            host.invoke_instance(&type_ref("toString", "()Ljava/lang/String;"), &marker, &[])
+                .unwrap(),
+            Value::Ref(Some("Type[id=cpm_net:hello]".into()))
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    /// `equals` is the record's: equal ids are equal, `null` and a non-reference
+    /// are not, and a type whose id the host never recorded is counted rather
+    /// than guessed equal (it used to compare two unrecorded ids as equal).
+    #[test]
+    fn payload_type_equals_counts_what_it_cannot_know() {
+        let type_ref = |name: &str, descriptor: &str| MethodRef {
+            owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let mut host = StdHost::new();
+        let init = type_ref("<init>", "(Lnet/minecraft/resources/Identifier;)V");
+        let first = Value::Ref(Some("type/first".into()));
+        let twin = Value::Ref(Some("type/twin".into()));
+        let other = Value::Ref(Some("type/other".into()));
+        let unrecorded = Value::Ref(Some("type/unrecorded".into()));
+        let unrecorded_too = Value::Ref(Some("type/unrecorded-too".into()));
+        for (marker, path) in [(&first, "a"), (&twin, "a"), (&other, "b")] {
+            host.invoke_instance(&init, marker, &[identifier_value("demo", path)])
+                .unwrap();
+        }
+        let equals = type_ref("equals", "(Ljava/lang/Object;)Z");
+        let eq = |host: &mut StdHost, receiver: &Value, arg: &Value| {
+            host.invoke_instance(&equals, receiver, std::slice::from_ref(arg))
+                .unwrap()
+        };
+        assert_eq!(eq(&mut host, &first, &twin), Value::Int(1));
+        assert_eq!(eq(&mut host, &first, &first), Value::Int(1));
+        assert_eq!(eq(&mut host, &first, &other), Value::Int(0));
+        assert_eq!(eq(&mut host, &first, &Value::Ref(None)), Value::Int(0));
+        assert_eq!(eq(&mut host, &first, &Value::Int(3)), Value::Int(0));
+        assert_eq!(host.unknown_host_call_count(), 0);
+        // One or both sides unrecorded: counted, each time.
+        eq(&mut host, &first, &unrecorded);
+        assert_eq!(host.unknown_host_call_count(), 1);
+        eq(&mut host, &unrecorded, &first);
+        assert_eq!(host.unknown_host_call_count(), 2);
+        eq(&mut host, &unrecorded, &unrecorded_too);
+        assert_eq!(host.unknown_host_call_count(), 3);
+        // The same unrecorded object is still equal to itself.
+        assert_eq!(eq(&mut host, &unrecorded, &unrecorded), Value::Int(1));
+        assert_eq!(host.unknown_host_call_count(), 3);
+    }
+
+    /// A type with no recorded id never answers `minecraft:unknown`: `id`,
+    /// `toString` and `hashCode` are each counted.
+    #[test]
+    fn payload_type_without_a_recorded_id_is_counted() {
+        let type_ref = |name: &str, descriptor: &str| MethodRef {
+            owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let mut host = StdHost::new();
+        let marker = Value::Ref(Some("type/never-built".into()));
+        for (n, (name, descriptor)) in [
+            ("id", "()Lnet/minecraft/resources/Identifier;"),
+            ("toString", "()Ljava/lang/String;"),
+            ("hashCode", "()I"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let answer = host
+                .invoke_instance(&type_ref(name, descriptor), &marker, &[])
+                .unwrap();
+            assert_eq!(host.unknown_host_call_count(), n + 1, "{name} not counted");
+            assert_ne!(answer, identifier_parse("minecraft:unknown"));
+            assert_ne!(answer, Value::Ref(Some("minecraft:unknown".into())));
+        }
     }
 
     #[test]
