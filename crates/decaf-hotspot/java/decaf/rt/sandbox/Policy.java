@@ -25,7 +25,7 @@ final class Policy {
             case "exists", "notExists", "isReadable", "isDirectory", "isRegularFile", "isSymbolicLink",
                     "isExecutable", "readString", "readAllBytes", "readAllLines", "newBufferedReader",
                     "newBufferedWriter", "list", "writeString", "write", "createFile", "createDirectory",
-                    "createDirectories", "delete", "deleteIfExists" -> true;
+                    "createDirectories", "delete", "deleteIfExists", "newOutputStream", "newInputStream" -> true;
             default -> false;
         };
     }
@@ -389,9 +389,19 @@ final class Policy {
                 name.equals("concat") && streamConcatOwner(owner))) {
             return Action.MODEL;
         }
+        // H6 ("File streams" in docs/hotspot/sandbox.md): these four constructors make
+        // FileStreams' modelled streams (Rewrite swaps the class), except the one over a
+        // FileDescriptor, which names a host file. A member on one runs only on a modelled
+        // stream (Boundary's GUARD), whose overrides answer from the interpreter's model;
+        // anything else counts, as before. getFD is final, so no stream can answer it.
+        if (FileStreams.modelledClass(owner) != null) {
+            if (name.equals("<init>")) return type.startsWith("(Ljava/io/FileDescriptor;") ? Action.REFUSE : Action.MODEL;
+            return switch (name) {
+                case "getFD", "wait", "notify", "notifyAll" -> Action.COUNT;
+                default -> Action.GUARD;
+            };
+        }
         if (owner.startsWith("java/util/zip/ZipFile") || owner.startsWith("java/util/jar/JarFile") ||
-                owner.startsWith("java/io/FileInputStream") || owner.startsWith("java/io/FileOutputStream") ||
-                owner.startsWith("java/io/FileReader") || owner.startsWith("java/io/FileWriter") ||
                 owner.startsWith("java/io/RandomAccessFile") || owner.startsWith("java/io/ObjectInput") ||
                 owner.startsWith("java/io/ObjectOutput") || owner.equals("java/io/FileDescriptor") ||
                 name.equals("<init>") && (owner.equals("java/io/PrintWriter") ||

@@ -2458,6 +2458,18 @@ impl Backend {
         self.session().host_mut()
     }
 
+    /// H6 (docs/hotspot/sandbox.md, "File streams"): the session's model context, for the
+    /// sandbox's JDK file streams, whose state lives in the session's runtime.
+    pub fn model_context(&mut self) -> hotspot_api::HostContext<'_, 'static> {
+        self.session().enter()
+    }
+
+    /// H6: the host with the session's virtual files published to it, for the sandbox's
+    /// whole-file `Files`/`File` models, which run in a runtime of their own.
+    pub fn with_host_io<R>(&mut self, f: impl FnOnce(&mut StdHost) -> R) -> Result<R, NativeError> {
+        self.session().with_host_io(f)
+    }
+
     /// A tick boundary: the session stores its state and lets the interpreter collect.
     fn collection_point(&mut self) -> Result<(), Fail> {
         self.session()

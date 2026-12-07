@@ -60,6 +60,12 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: count as *mut c_void,
             },
             NativeMethod {
+                name: "io".into(),
+                sig: "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;[Ljava/lang/String;)Ljava/lang/Object;"
+                    .into(),
+                fn_ptr: io as *mut c_void,
+            },
+            NativeMethod {
                 name: "model".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Object;"
                     .into(),
@@ -214,7 +220,20 @@ extern "system" fn model<'l>(
                 env.delete_local_ref(arg)?;
                 values.push(Value::Ref(value));
             }
-            let Some(answer) = with_model(env, |s| answer(s.host(), &call, values)) else {
+            // H6 ("File streams" in docs/hotspot/sandbox.md): a whole-file model runs in a
+            // runtime of its own, so it sees and leaves the files the session's streams use.
+            let files = matches!(
+                call.owner.as_str(),
+                "java/nio/file/Files" | "java/io/File" | "java/nio/file/Path"
+            );
+            let Some(answer) = with_model(env, |s| {
+                if files {
+                    s.with_host_io(|host| answer(host, &call, values))
+                        .and_then(|answer| answer)
+                } else {
+                    answer(s.host(), &call, values)
+                }
+            }) else {
                 return Ok(JObject::null());
             };
             match answer {
@@ -236,6 +255,385 @@ extern "system" fn model<'l>(
             }
         }
     })
+}
+
+// ---- H6: JDK file streams (docs/hotspot/sandbox.md, "File streams") ----------------------
+
+/// How `Boundary.io` reaches a member: `FileStreams`' `VIRTUAL`, `STATIC`, `CONSTRUCTOR`.
+const IO_STATIC: i32 = 1;
+const IO_CONSTRUCTOR: i32 = 2;
+
+/// One operand of a stream call, read from Java by the member's declared parameter type.
+enum Operand<'l> {
+    Value(Value),
+    /// A `byte[]`/`char[]` the call may write into: imported as a model array, copied back.
+    Bytes(JByteArray<'l>, Vec<i8>),
+    Chars(jni::objects::JCharArray<'l>, Vec<u16>),
+    /// A reference array of plain values (`OpenOption[]`, as `StandardOpenOption` markers).
+    Array(String, Vec<Value>),
+}
+
+/// The Java answer of a stream call.
+enum IoAnswer {
+    Null,
+    Text(String),
+    Int(i32),
+    Bool(bool),
+    Long(i64),
+    Bytes(Vec<u8>),
+    /// The interpreter counted the call and answered a placeholder (#705): `FileStreams`
+    /// hands the mod a placeholder of the declared type, or refuses at return.
+    Counted,
+}
+
+/// `Boundary.io`: run one JDK file-stream member through the model session's interpreter,
+/// as the interpreter runs it for a mod. `receiver` is the stream's model marker (`null` for
+/// a static member or a constructor); `forget` names the markers of streams Java collected.
+#[allow(clippy::too_many_arguments)]
+extern "system" fn io<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    access: i32,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+    receiver: JString<'l>,
+    args: JObjectArray<'l>,
+    forget: JObjectArray<'l>,
+) -> jobject {
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        let result = (|| -> jni::errors::Result<JObject<'l>> {
+            let call = member(env, owner, name, desc)?;
+            let receiver = if receiver.is_null() {
+                None
+            } else {
+                Some(stream_object(env.get_string(&receiver)?.into()))
+            };
+            let mut forgotten = Vec::new();
+            if !forget.is_null() {
+                for i in 0..env.get_array_length(&forget)? {
+                    let marker = JString::from(env.get_object_array_element(&forget, i)?);
+                    forgotten.push(String::from(env.get_string(&marker)?));
+                    env.delete_local_ref(marker)?;
+                }
+            }
+            let operands = match operands(env, &call, &args)? {
+                Ok(operands) => operands,
+                Err(why) => {
+                    raise(env, &call, NativeError::Metadata(why));
+                    return Ok(JObject::null());
+                }
+            };
+            let Some(outcome) = with_state(env, |s| {
+                stream_call(s, access, &call, receiver, &forgotten, &operands)
+            }) else {
+                return Ok(JObject::null());
+            };
+            match outcome {
+                Ok((answer, copies)) => {
+                    for (operand, values) in operands.iter().zip(copies) {
+                        match (operand, values) {
+                            (Operand::Bytes(array, _), Some(values)) => {
+                                let bytes: Vec<i8> =
+                                    values.iter().map(|v| int_of(v) as i8).collect();
+                                env.set_byte_array_region(array, 0, &bytes)?;
+                            }
+                            (Operand::Chars(array, _), Some(values)) => {
+                                let chars: Vec<u16> =
+                                    values.iter().map(|v| int_of(v) as u16).collect();
+                                env.set_char_array_region(array, 0, &chars)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    io_answer(env, answer)
+                }
+                Err(e) => {
+                    raise(env, &call, e);
+                    Ok(JObject::null())
+                }
+            }
+        })();
+        match result {
+            Ok(o) => o.into_raw(),
+            Err(e) => {
+                if !env.exception_check().unwrap_or(true) {
+                    let _ = env.throw_new("decaf/rt/Refused", e.to_string());
+                }
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+fn int_of(value: &Value) -> i32 {
+    match value {
+        Value::Int(i) => *i,
+        _ => 0,
+    }
+}
+
+/// Read the Java operands by the member's declared parameter types. `FileStreams` passes a
+/// `File` as its path text, a `Path` as its text, a `Charset` as its interpreter marker
+/// (`charset/<name>`), an `OpenOption[]` as the options' markers, and every `int`-like
+/// primitive as an `Integer`. `Err` names an operand this crossing cannot carry.
+fn operands<'l>(
+    env: &mut JNIEnv<'l>,
+    call: &MethodRef,
+    args: &JObjectArray<'l>,
+) -> jni::errors::Result<Result<Vec<Operand<'l>>, String>> {
+    let (params, _) = split_method(&call.descriptor);
+    let count = if args.is_null() {
+        0
+    } else {
+        env.get_array_length(args)?
+    };
+    if count as usize != params.len() {
+        return Ok(Err(format!("{} operands for {}", count, call.descriptor)));
+    }
+    let mut out = Vec::with_capacity(params.len());
+    for (i, param) in params.iter().enumerate() {
+        let arg = env.get_object_array_element(args, i as i32)?;
+        let text =
+            |env: &mut JNIEnv<'l>, arg: &JObject<'l>| -> jni::errors::Result<Option<String>> {
+                if arg.is_null() {
+                    return Ok(None);
+                }
+                let local = JString::from(env.new_local_ref(arg)?);
+                let text = env.get_string(&local)?.into();
+                env.delete_local_ref(local)?;
+                Ok(Some(text))
+            };
+        let operand = match param.as_str() {
+            "Ljava/lang/String;"
+            | "Ljava/lang/CharSequence;"
+            | "Ljava/io/File;"
+            | "Ljava/nio/charset/Charset;" => Operand::Value(Value::Ref(text(env, &arg)?)),
+            "Ljava/nio/file/Path;" => Operand::Value(match text(env, &arg)? {
+                Some(path) => Value::Host(HostRef::new(HostKind::Path, path)),
+                None => Value::Ref(None),
+            }),
+            "I" | "Z" | "C" | "S" | "B" => Operand::Value(Value::Int(
+                env.call_method(&arg, "intValue", "()I", &[])?.i()?,
+            )),
+            "J" => Operand::Value(Value::Long(
+                env.call_method(&arg, "longValue", "()J", &[])?.j()?,
+            )),
+            "[B" if arg.is_null() => Operand::Value(Value::Ref(None)),
+            "[B" => {
+                let array = JByteArray::from(arg);
+                let len = env.get_array_length(&array)?;
+                let mut bytes = vec![0i8; len as usize];
+                env.get_byte_array_region(&array, 0, &mut bytes)?;
+                Operand::Bytes(array, bytes)
+            }
+            "[C" if arg.is_null() => Operand::Value(Value::Ref(None)),
+            "[C" => {
+                let array = jni::objects::JCharArray::from(arg);
+                let len = env.get_array_length(&array)?;
+                let mut chars = vec![0u16; len as usize];
+                env.get_char_array_region(&array, 0, &mut chars)?;
+                Operand::Chars(array, chars)
+            }
+            descriptor if descriptor.starts_with("[L") && arg.is_null() => {
+                Operand::Value(Value::Ref(None))
+            }
+            descriptor if descriptor.starts_with("[L") => {
+                let array = JObjectArray::from(env.new_local_ref(&arg)?);
+                let mut values = Vec::new();
+                for j in 0..env.get_array_length(&array)? {
+                    let element = env.get_object_array_element(&array, j)?;
+                    values.push(Value::Ref(text(env, &element)?));
+                    env.delete_local_ref(element)?;
+                }
+                Operand::Array(descriptor.to_owned(), values)
+            }
+            other => return Ok(Err(format!("unsupported stream operand {other}"))),
+        };
+        out.push(operand);
+    }
+    Ok(Ok(out))
+}
+
+type Copies = Vec<Option<Vec<Value>>>;
+
+/// The interpreter keeps a file stream as a jar object (`java/io/FileReader#3`), or as a writer
+/// handle for its modelled writers (`java/io/FileWriter#7`), and keys every stream table by
+/// that allocation key. Java holds the stream's marker, the key with a `writer:` prefix for a
+/// writer handle (an allocation key never holds a colon), and sends it back as the receiver,
+/// which becomes the same handle again here.
+fn stream_object(marker: String) -> Value {
+    match marker.strip_prefix(WRITER_MARKER) {
+        Some(key) => Value::Host(HostRef::new(HostKind::Writer, key)),
+        None => Value::Host(HostRef::new(HostKind::JarObject, marker)),
+    }
+}
+
+const WRITER_MARKER: &str = "writer:";
+
+/// The marker of a stream object the session answered, if `value` is one.
+fn stream_marker(value: &Value) -> Option<String> {
+    match value {
+        Value::Host(h) if h.kind() == HostKind::JarObject => Some(h.key().to_owned()),
+        Value::Host(h) if h.kind() == HostKind::Writer => {
+            Some(format!("{WRITER_MARKER}{}", h.key()))
+        }
+        _ => None,
+    }
+}
+
+/// The call itself, under the session lock: import the operands, run the member in the
+/// session's runtime, read back what it wrote into array operands, and shape the answer.
+fn stream_call(
+    s: &mut bridge::State,
+    access: i32,
+    call: &MethodRef,
+    receiver: Option<Value>,
+    forgotten: &[String],
+    operands: &[Operand<'_>],
+) -> Result<(IoAnswer, Copies), NativeError> {
+    use horizon_native_java::hotspot_api::Access;
+    let mut ctx = s.model_context();
+    for marker in forgotten {
+        ctx.forget_stream(&stream_object(marker.clone()));
+    }
+    let mut values = Vec::with_capacity(operands.len());
+    let mut arrays = Vec::with_capacity(operands.len());
+    for operand in operands {
+        let value = match operand {
+            Operand::Value(value) => value.clone(),
+            Operand::Bytes(_, bytes) => {
+                let array = ctx.array(
+                    "[B",
+                    bytes.iter().map(|b| Value::Int(i32::from(*b))).collect(),
+                )?;
+                arrays.push(Some(array.clone()));
+                values.push(array);
+                continue;
+            }
+            Operand::Chars(_, chars) => {
+                let array = ctx.array(
+                    "[C",
+                    chars.iter().map(|c| Value::Int(i32::from(*c))).collect(),
+                )?;
+                arrays.push(Some(array.clone()));
+                values.push(array);
+                continue;
+            }
+            Operand::Array(descriptor, elements) => ctx.array(descriptor, elements.clone())?,
+        };
+        arrays.push(None);
+        values.push(value);
+    }
+    let (_, ret) = split_method(&call.descriptor);
+    let result = if access == IO_CONSTRUCTOR {
+        // The stream object, numbered by the session's allocator and held while Java holds
+        // the stream (`FileStreams` sends its marker back in `forget` once it is collected).
+        let object = ctx.allocate(&call.owner)?;
+        ctx.retain(&object);
+        match ctx.call_member(Access::Constructor, call.clone(), Some(&object), &values) {
+            Ok(other) if stream_marker(&other).is_some() && other != object => {
+                ctx.retain(&other);
+                ctx.forget_stream(&object);
+                other
+            }
+            Ok(_) => object,
+            Err(e) => {
+                ctx.forget_stream(&object);
+                return Err(e);
+            }
+        }
+    } else {
+        let access = match (access, receiver.is_some()) {
+            (IO_STATIC, _) => Access::Static,
+            _ => Access::Virtual,
+        };
+        let value = ctx.call_member(access, call.clone(), receiver.as_ref(), &values)?;
+        // A static factory (`Files.newOutputStream`) answers a new stream object.
+        if access == Access::Static && stream_marker(&value).is_some() {
+            ctx.retain(&value);
+        }
+        value
+    };
+    let copies = arrays
+        .iter()
+        .map(|array| {
+            array
+                .as_ref()
+                .and_then(|array| ctx.array_elements(array).map(|values| values.into_owned()))
+        })
+        .collect();
+    let marker = stream_marker(&result);
+    let answer = match (&result, ret.as_str(), marker) {
+        // The constructed stream's marker, which Java keeps for every later call.
+        (_, _, Some(marker)) if access == IO_CONSTRUCTOR => IoAnswer::Text(marker),
+        (other, _, _) if access == IO_CONSTRUCTOR => {
+            return Err(NativeError::Metadata(format!(
+                "unsupported stream object {other:?}"
+            )));
+        }
+        (Value::Host(h), _, _) if h.kind() == HostKind::UnknownValue => IoAnswer::Counted,
+        // A stream a static factory opened (`Files.newOutputStream`): its marker.
+        (_, ret, Some(marker)) if ret.starts_with('L') => IoAnswer::Text(marker),
+        (_, "V", _) | (Value::Void, _, _) | (Value::Ref(None), _, _) => IoAnswer::Null,
+        (Value::Int(i), "Z", _) => IoAnswer::Bool(*i != 0),
+        (Value::Int(i), "I" | "C" | "S" | "B", _) => IoAnswer::Int(*i),
+        (Value::Long(l), "J", _) => IoAnswer::Long(*l),
+        (array, "[B", _) => match ctx.array_elements(array) {
+            Some(values) => IoAnswer::Bytes(values.iter().map(|v| int_of(v) as u8).collect()),
+            None => {
+                return Err(NativeError::Metadata(format!(
+                    "unsupported stream result {array:?}"
+                )));
+            }
+        },
+        (Value::Ref(Some(text)), ret, _) if ret.starts_with('L') => IoAnswer::Text(text.clone()),
+        (other, _, _) => {
+            return Err(NativeError::Metadata(format!(
+                "unsupported stream result {other:?}"
+            )));
+        }
+    };
+    Ok((answer, copies))
+}
+
+fn io_answer<'l>(env: &mut JNIEnv<'l>, answer: IoAnswer) -> jni::errors::Result<JObject<'l>> {
+    match answer {
+        IoAnswer::Null => Ok(JObject::null()),
+        IoAnswer::Text(text) => Ok(env.new_string(text)?.into()),
+        IoAnswer::Bytes(bytes) => Ok(env.byte_array_from_slice(&bytes)?.into()),
+        IoAnswer::Int(i) => env
+            .call_static_method(
+                "java/lang/Integer",
+                "valueOf",
+                "(I)Ljava/lang/Integer;",
+                &[JValue::Int(i)],
+            )?
+            .l(),
+        IoAnswer::Bool(b) => env
+            .call_static_method(
+                "java/lang/Boolean",
+                "valueOf",
+                "(Z)Ljava/lang/Boolean;",
+                &[JValue::Bool(u8::from(b))],
+            )?
+            .l(),
+        IoAnswer::Long(l) => env
+            .call_static_method(
+                "java/lang/Long",
+                "valueOf",
+                "(J)Ljava/lang/Long;",
+                &[JValue::Long(l)],
+            )?
+            .l(),
+        IoAnswer::Counted => env
+            .get_static_field(
+                "decaf/rt/sandbox/FileStreams",
+                "COUNTED",
+                "Ljava/lang/Object;",
+            )?
+            .l(),
+    }
 }
 
 enum Answer {
@@ -641,6 +1039,7 @@ mod tests {
                 mods.to_str().unwrap(),
                 rt.join("sandbox/fixtures/Probe.java").to_str().unwrap(),
                 rt.join("sandbox/fixtures/Extra.java").to_str().unwrap(),
+                rt.join("sandbox/fixtures/FileProbe.java").to_str().unwrap(),
             ],
         );
         let jar = scratch.0.join("probe.jar");
@@ -722,6 +1121,196 @@ mod tests {
             return Ok(None);
         }
         Ok(Some(env.get_string(&answer.into()).unwrap().into()))
+    }
+
+    /// Counted calls that `after` adds to `before`, per call.
+    fn delta(before: &[(String, usize)], after: Vec<(String, usize)>) -> Vec<(String, usize)> {
+        let before: std::collections::BTreeMap<_, _> = before.iter().cloned().collect();
+        after
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let change = value.saturating_sub(before.get(&key).copied().unwrap_or(0));
+                (change != 0).then_some((key, change))
+            })
+            .collect()
+    }
+
+    /// File streams (docs/hotspot/sandbox.md, "File streams"). Each `sandboxprobe/FileProbe`
+    /// method runs on HotSpot and in the interpreter, from hosts seeded alike: the answers, the
+    /// counted calls and the absence of refusals must match. `ANSWERED` probes must also give
+    /// the stated answer with nothing counted, so a model that counted on both sides cannot
+    /// pass for one that answers. No probe may leave a file on the real disk.
+    fn file_streams(env: &mut JNIEnv<'_>, jar: &NativeJar, interpreter: &mut StdHost) {
+        const PROBE: &str = "sandboxprobe/FileProbe";
+        const ANSWERED: &[(&str, &str)] = &[
+            ("outputBytes", "[1, 2, 3, 65, 66, 67]"),
+            ("outputTruncates", "[7]"),
+            ("inputBytes", "6 10 2[20, 30] 1 [50, -1] -1"),
+            ("wrappedText", "alpha=1|beta=2|null"),
+            ("writerAndReader", "h\u{e9}llobcd!"),
+            ("readerChars", "xtrue"),
+            ("channelOutput", "a=1\nb"),
+            ("channelInput", "chan-1"),
+        ];
+        // HotSpot answers these exactly where the interpreter counts: a constructor reference
+        // reaches the same model as `new` here, while the interpreter's method-handle path
+        // never reaches its stream model (graded HotSpot-better, as in the Extra loop above).
+        const BETTER: &[(&str, &str)] = &[("methodRef", "[5]")];
+        let name = env.new_string(PROBE).unwrap();
+        let probe = JClass::from(
+            env.call_static_method(
+                "decaf/rt/Driver",
+                "classFor",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&name)],
+            )
+            .map_err(|_| crate::java_error(env))
+            .unwrap()
+            .l()
+            .unwrap(),
+        );
+        assert!(!probe.is_null());
+        for (method, answer) in BETTER {
+            let before = interpreter.unknown_host_calls();
+            let (counted, refusal_count) =
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+            let actual = hotspot(env, &probe, method);
+            let baseline = jar.invoke_method_with_args(PROBE, method, DESC, None, &[], interpreter);
+            let interpreter_counts = delta(&before, interpreter.unknown_host_calls());
+            let (hotspot_counts, refusals) = bridge::with(|s| {
+                (
+                    delta(&counted, s.host().unknown_host_calls()),
+                    s.refusals[refusal_count..].to_vec(),
+                )
+            });
+            assert_eq!(actual, Ok(Some((*answer).to_owned())), "{method}");
+            assert!(hotspot_counts.is_empty(), "{method}: {hotspot_counts:?}");
+            assert!(refusals.is_empty(), "{method}: {refusals:?}");
+            assert!(
+                !interpreter_counts.is_empty(),
+                "{method}: {baseline:?} is no longer counted; move it to ANSWERED"
+            );
+            eprintln!(
+                "H6REVIEW file {method}: HotSpot-better, interpreter counts {interpreter_counts:?}"
+            );
+        }
+        for method in ANSWERED.iter().map(|(method, _)| *method).chain([
+            "inputMissing",
+            "writeAfterClose",
+            "channelCounted",
+            "appendCounted",
+        ]) {
+            let before = interpreter.unknown_host_calls();
+            let (counted, refusal_count) =
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+            let actual = hotspot(env, &probe, method);
+            let baseline = jar.invoke_method_with_args(PROBE, method, DESC, None, &[], interpreter);
+            let interpreter_counts = delta(&before, interpreter.unknown_host_calls());
+            let (hotspot_counts, refusals) = bridge::with(|s| {
+                (
+                    delta(&counted, s.host().unknown_host_calls()),
+                    s.refusals[refusal_count..].to_vec(),
+                )
+            });
+            let equal = match (&actual, &baseline) {
+                (Ok(value), Ok(Value::Ref(reference))) => value == reference,
+                (
+                    Err(class),
+                    Err(NativeError::UncaughtException {
+                        class: reference, ..
+                    }),
+                ) => class.contains(&reference.replace('/', ".")),
+                _ => false,
+            };
+            assert!(
+                equal,
+                "{method}: HotSpot {actual:?}, interpreter {baseline:?}"
+            );
+            assert_eq!(hotspot_counts, interpreter_counts, "{method}");
+            assert!(refusals.is_empty(), "{method}: {refusals:?}");
+            if let Some((_, answer)) = ANSWERED.iter().find(|(name, _)| *name == method) {
+                assert_eq!(actual, Ok(Some((*answer).to_owned())), "{method}");
+                assert!(hotspot_counts.is_empty(), "{method}: {hotspot_counts:?}");
+            }
+            eprintln!("H6REVIEW file {method}: {actual:?} {hotspot_counts:?}");
+        }
+
+        // `getChannel` is counted on both sides. A FileChannel has no Java placeholder, so
+        // HotSpot refuses the counted call at return (docs/hotspot/README.md, "counted
+        // placeholders"), as for every #705 call of such a type; the interpreter carries its
+        // placeholder, which the probe drops.
+        let before = interpreter.unknown_host_calls();
+        let refusal_count = bridge::with(|s| s.refusals.len());
+        let refused = hotspot(env, &probe, "channelOfStream");
+        assert!(
+            refused.as_ref().is_err_and(|e| e
+                .contains("java/io/FileOutputStream#getChannel()Ljava/nio/channels/FileChannel;")),
+            "{refused:?}"
+        );
+        assert_eq!(bridge::with(|s| s.refusals.len()), refusal_count + 1);
+        assert_eq!(
+            jar.invoke_method_with_args(PROBE, "channelOfStream", DESC, None, &[], interpreter)
+                .unwrap(),
+            Value::Ref(Some("done".into()))
+        );
+        assert_eq!(
+            delta(&before, interpreter.unknown_host_calls()),
+            [(
+                "java/io/FileOutputStream#getChannel()Ljava/nio/channels/FileChannel;".to_owned(),
+                1
+            )]
+        );
+
+        // The stand-in is a FileOutputStream to the mod, toString included.
+        assert_eq!(
+            hotspot(env, &probe, "identityChecks"),
+            Ok(Some("true true true".to_owned()))
+        );
+        // A mod's own subclass would open the stream through its super constructor, which
+        // the model cannot stand in for: refused, as before.
+        let before = bridge::with(|s| s.refusals.len());
+        let refused = hotspot(env, &probe, "subclassRefused");
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("java/io/FileOutputStream#<init>")),
+            "{refused:?}"
+        );
+        assert_eq!(bridge::with(|s| s.refusals.len()), before + 1);
+
+        // A null receiver at a boundary site raises the JVM's own NPE at the call, with the
+        // message HotSpot gives the class as loaded (entityculling's TRansition): the first
+        // frame is the probe, not Boundary. The loader drops local variable tables when it
+        // rewrites (`ModClassLoader#rewrite`), so the JVM names the local by slot.
+        for (method, message) in [
+            (
+                "nullSelect",
+                "Cannot invoke \"sandboxprobe.FileProbe$Startable.start()\" because \"<local0>\" is null @sandboxprobe.FileProbe",
+            ),
+            (
+                "nullCounted",
+                "Cannot invoke \"java.lang.Thread.start()\" because \"<local0>\" is null @sandboxprobe.FileProbe",
+            ),
+            (
+                "nullGuarded",
+                "Cannot invoke \"java.io.FileOutputStream.write(byte[], int, int)\" because \"<local0>\" is null @sandboxprobe.FileProbe",
+            ),
+        ] {
+            assert_eq!(
+                hotspot(env, &probe, method),
+                Ok(Some(message.to_owned())),
+                "{method}"
+            );
+        }
+
+        let leaked = std::fs::read_dir("config")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("h6-fs-"))
+            .collect::<Vec<_>>();
+        assert!(leaked.is_empty(), "host files: {leaked:?}");
     }
 
     #[test]
@@ -809,16 +1398,6 @@ mod tests {
         assert!(!class.is_null(), "fixture must transform and link");
         let class = JClass::from(class);
         let mut interpreter = seeded(&jar);
-        fn delta(before: &[(String, usize)], after: Vec<(String, usize)>) -> Vec<(String, usize)> {
-            let before: std::collections::BTreeMap<_, _> = before.iter().cloned().collect();
-            after
-                .into_iter()
-                .filter_map(|(key, value)| {
-                    let change = value.saturating_sub(before.get(&key).copied().unwrap_or(0));
-                    (change != 0).then_some((key, change))
-                })
-                .collect()
-        }
 
         let extra_name = env.new_string("sandboxprobe/Extra").unwrap();
         let extra = JClass::from(
@@ -1568,9 +2147,11 @@ mod tests {
             );
         }
 
-        assert!(
-            hotspot(&mut env, &class, "directFileReader")
-                .is_err_and(|e| e.contains("java/io/FileReader#<init>"))
+        // File streams (docs/hotspot/sandbox.md, "File streams"): a FileReader is answered by
+        // the session's own model, as the interpreter answers it.
+        assert_eq!(
+            hotspot(&mut env, &class, "directFileReader"),
+            Ok(Some("k".to_owned()))
         );
         assert_eq!(
             jar.invoke_method_with_args(
@@ -1584,6 +2165,7 @@ mod tests {
             .unwrap(),
             Value::Ref(Some("k".into())),
         );
+        file_streams(&mut env, &jar, &mut interpreter);
 
         for (method, failure) in [
             ("caughtNativeStage", Some("java/lang/System#loadLibrary")),
