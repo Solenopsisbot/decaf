@@ -165,6 +165,15 @@ guava's COUNT-family `util/concurrent` `ExecutionError`), plus a `com/google/com
 past the scope agreed for this round, so it is not landed; the tables are unchanged and the netty answers above stand
 until that call is made.
 
+**Landed in `hotspot-librarygen` (2026-12-08).** The sink rule is in, with `LibraryGen.INERT`, an allow-list of
+COUNT-family members read and found inert (sandbox.md, "COUNT families the jars hold"). Guava's table is unchanged,
+and 841 `io/netty/buffer[/search]` members move (782 PASS → COUNT, 59 PASS → REFUSE). `encodeString` now counts.
+`AbstractByteBufAllocator#buffer`, `Unpooled.buffer` and `ByteBufAllocator.DEFAULT.buffer(16)` still pass: their
+effect sits behind abstract dispatch onto a host-built allocator, a gap the sink rule cannot reach (sandbox.md,
+"Remaining gaps"). The board was run before and after in one round (`parity-librarygen-{before,after}-2026-12-08.json`).
+No row changed: all 70 jars have the same grade, verdict, stops and counted calls, so no corpus jar's run reaches a
+member that moved.
+
 ## Triage of the 7 December board
 
 Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section

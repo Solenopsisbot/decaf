@@ -3538,11 +3538,6 @@ fn parent_library_calls_are_gated() {
             "ref=returned",
             "org/apache/commons/io/FileUtils#touch(Ljava/io/File;)V",
         ),
-        (
-            "netty",
-            "netty=returned",
-            "io/netty/buffer/ByteBufUtil#encodeString(Lio/netty/buffer/ByteBufAllocator;Ljava/nio/CharBuffer;Ljava/nio/charset/Charset;)Lio/netty/buffer/ByteBuf;",
-        ),
     ] {
         let cwd = work.0.join(format!("cwd-{stage}"));
         fs::create_dir_all(&cwd).unwrap();
@@ -3566,6 +3561,11 @@ fn parent_library_calls_are_gated() {
         (
             "oshi",
             "oshi/util/ExecutingCommand#runNative(Ljava/lang/String;)Ljava/util/List;",
+        ),
+        // Counted: its placeholder buffer refuses when the bridge sees it used.
+        (
+            "netty",
+            "io/netty/buffer/ByteBufUtil#encodeString(Lio/netty/buffer/ByteBufAllocator;Ljava/nio/CharBuffer;Ljava/nio/charset/Charset;)Lio/netty/buffer/ByteBuf;",
         ),
         ("memory", "org/lwjgl/system/MemoryUtil#nmemAlloc(J)J"),
         ("jna", "com/sun/jna/Memory#<init>(J)V"),

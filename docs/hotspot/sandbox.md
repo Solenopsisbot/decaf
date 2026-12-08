@@ -221,9 +221,9 @@ A name is only a library while the parent defines it. A mod that bundles its own
 analysis over the libraries' bytecode:
 - edges are static and special calls (exact), virtual and interface calls (symbolic owner), and the method
   handles of `invokedynamic` sites;
-- sinks are JDK members whose `Policy.direct` action is not PASS, calls into COUNT and REFUSE families and into
-  unanalysed TAINT packages, and members that take an `Executor` (except inside Guava `util.concurrent`, which is
-  COUNT as a whole);
+- sinks are JDK members whose `Policy.direct` action is not PASS, calls into COUNT and REFUSE families (whether or
+  not the jars hold them) and into unanalysed TAINT packages, and members that take an `Executor` (except inside
+  Guava `util.concurrent`, which is COUNT as a whole);
 - a class with a tainted override that a caller cannot see (a hidden instance subclass) taints that class's
   constructors, to a fixpoint;
 - a member reaching a REFUSE sink refuses, otherwise it counts; a tainted constructor always refuses.
@@ -236,11 +236,36 @@ stream or channel, Gson's reflective binding, and `Unsafe` on an object with an 
 analysed (they run once, at the library's first use, for the host as well); `LibraryGen --list` prints them as
 `CLINIT` lines.
 
-From the harness's pinned jars it gates a little over 2,000 members. The corpus's mods use three of them, all real
+**COUNT families the jars hold (hotspot-librarygen, 2026-12-08).** Before this round a call into a COUNT or REFUSE
+class the jars contained was walked like library code: netty-common (`io/netty/util/`, COUNT) beside the TAINT
+`io/netty/buffer/`, Guava `util/concurrent` beside `cache/`. So `ByteBufUtil#encodeString` passed although it
+allocates off-heap from `ByteBufAllocator.DEFAULT` and uses `CharsetUtil`'s thread-local encoder cache. Such a
+call is now a sink, and the edge is still walked, so a refused sink further in still refuses. `LibraryGen.INERT`
+is the allow-list of COUNT-family members read whole and found to have no host effect: exact classes or exact
+members with descriptors, each with a one-line reason, never a prefix. An entry is a leaf (not walked into),
+changes only the analysis (a mod's own call into netty-common still counts), and `LibraryGen` fails on an entry
+the jars don't hold. It holds Guava's `ExecutionError`, `UncheckedExecutionException`, the completed and settable
+futures, `directExecutor`, `getUninterruptibly`, `ListenableFuture#addListener` and `Futures#transform` (the
+members `LocalCache` uses, each the counterpart of a `CompletableFuture` member Policy passes). For netty it holds
+`IllegalReferenceCountException`, `ObjectUtil`, `MathUtil`, `SWARUtil`, `RefCnt`, the abstract
+`ReferenceCounted#refCnt`/`release`, `PlatformDependent`'s configuration flags and VarHandle getters, and a few
+pure `StringUtil`/`AsciiString` members. Recyclers, leak trackers, `CharsetUtil`'s coders, `FastThreadLocal`,
+direct buffers, `allocateUninitializedArray`, `PlatformDependent`'s Unsafe array accessors (the protected
+`_getByte` family reaches them with an unchecked index) and `ByteProcessor#process` (a caller callback) stay sinks.
+
+The result: Guava's table is unchanged; 841 netty members move (782 PASS → COUNT, 59 PASS → REFUSE, all in
+`io/netty/buffer` and `io/netty/buffer/search`). `AbstractByteBuf`'s `getCharSequence`, `toString(Charset)`,
+`forEachByte` and `setCharSequence` reach such sinks and override abstract `ByteBuf` members, so every buffer
+constructor refuses and the factories count (`Unpooled#wrappedBuffer([B)`, `copiedBuffer`, `compositeBuffer`).
+Reads and writes on an existing buffer (`getByte`, `readInt`, `writeBytes`) still pass. The
+`AdvancedLeakAware*` buffers (363 members) count throughout; their methods record into the global leak detector.
+
+From the harness's pinned jars it gates a little under 2,900 members (2,032 counted, 831 refused). The corpus's mods use three of them, all real
 effects: night-config's `GenericBuilder#build` (BetterF3, NeoForge's configs), netty's
 `Unpooled#wrappedBuffer(ByteBuffer)` (refused, e4mc) and fastutil's `IntArrays#stabilize` (sodium). `new Gson()`,
 `GsonBuilder#create`, `ImmutableList.of`, `CacheBuilder#build`, `IntArrayList`, `RecordCodecBuilder`,
-`LoggerFactory.getLogger`, `LogManager.getLogger`, `new Matrix4f` and `Unpooled.buffer` all pass.
+`LoggerFactory.getLogger`, `LogManager.getLogger` and `new Matrix4f` all pass. `Unpooled.buffer` passes too,
+but only through the abstract-dispatch gap below.
 
 `scripts/fetch_gamelibs.sh` (sourced by `fetch_inputs.sh`) fetches oshi, JNA and LWJGL by pinned SHA-256 for the
 checks:
@@ -258,6 +283,13 @@ Remaining gaps:
 - The tables come from the harness's pinned library versions. A real game's different version of a TAINT library
   is classified by the old table; a library family the harness lacks counts whole.
 - A parent class outside every family passes. The coverage test guards the harness's jars only.
+- Abstract dispatch onto an object no gated call built. The dangerous-class rule taints constructors, so it
+  assumes a mod gets a library object whose methods reach the host only from a gated call. Static singletons
+  (`ByteBufAllocator.DEFAULT`, `Unpooled.ALLOC`, built in static initializers) and buffers the game hands a mod
+  break that: `ByteBufAllocator.DEFAULT.buffer(16)` is the abstract `ByteBufAllocator#buffer(I)` and passes, and so
+  do `ByteBuf#release()` on a pooled game buffer and `Unpooled.buffer()`. Closing it needs a receiver-aware rule
+  (taint the declarations a host-built dangerous class overrides), which would also count most `ByteBuf` reads,
+  since the `AdvancedLeakAware*` overrides record on every call.
 - Static initializers run unchecked, once. Gson's built-in `InetAddress` adapter resolves a name in
   `fromJson(…, InetAddress.class)`; netty's and log4j's bootstrap read properties and files.
 - Library reads of the environment and clock, and library console output, are not counted.
