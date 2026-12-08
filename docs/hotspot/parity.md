@@ -348,6 +348,45 @@ shim (`net.minecraft.client.Minecraft`) is refused now that the `bridge/mod.rs` 
 | `oracle/NaturesCompass-26.3-3.3.1-neoforge.jar` | HOTSPOT_UNVERIFIED | NOT_REACHED | `BlockPos#CODEC` (DFU codec absent from frozen shims) is now a `#705` placeholder on HotSpot, refusing on `Codec#listOf()`. |
 | `oracle/balm-neoforge-26.3-26.3.0.3.jar` | MATCH | DIVERGENT | `Identifier#CODEC` (exact class `com/mojang/serialization/Codec$1`, absent from frozen shims) is now a `#705` placeholder on HotSpot, refusing on `Codec#fieldOf`. |
 
+Note also that in Round 3 `fabric/Jade-mc26.3-Fabric-26.3.5.jar` (still `HOTSPOT_WORSE` in R3) went from 0 HotSpot counts
+in R2 to 3 counts in R3 because `BlockHitResult#STREAM_CODEC` and its downstream `StreamCodec#composite` /
+`PayloadTypeRegistry#register` calls were no longer silently answered with unverified synthetic carriers.
+
+### Round 4 hardening board (`hotspot-gamemodels-r2`, B1–B5 + NB1–NB4)
+
+Round 4 (on the same `7fbb6b8ba` base, shims `70d9b323f`, 70 jars × 3 runs, Temurin 25, saved as
+`parity-hotspot-gamemodels-r4.json`) keyed `ByteBufCodecs$N` and `ItemStack$1..2` anonymous class numbers on loader
+(Fabric/vanilla 26.3 vs NeoForge 26.3.0.101), added `HostKind::StreamCodecOperation` and `ResourceKey` to
+`requires_exact_shim`, replaced `exact_shim_has_unguarded_defaults` with an explicit allow-list
+(`is_verified_exact_shim`), added `OPAQUE_CODEC_CLASS_SIDE` and expanded `STREAM_CODEC_CLASS_SIDE` to all static
+stream-codec classes, switched `Carriers.java` to query `Facts` (`Carriers.isShimClass`) for every ancestor and
+interface (0 leaked defaults and 0 leaked non-shim superclass methods across all 7,333 Fabric and 7,180 NeoForge
+carrierable shims in `70d9b323f`), and replaced the bare `ACC_FINAL` fallback with `Carriers.isSafeFinalShim`:
+
+| Grade | Rebased R2 (`e6e55d26f`) | Round 3 (`13b5a12a7`) | Round 4 (`hotspot-gamemodels-r2`) |
+|---|---|---|---|
+| MATCH | 25 | 22 | **22** |
+| HOTSPOT_BETTER | 0 | 0 | 0 |
+| HOTSPOT_UNVERIFIED | 10 | 9 | **9** |
+| HOTSPOT_WORSE | 12 | 10 | **9** |
+| NOT_REACHED | 4 | 7 | **8** |
+| DIVERGENT | 18 | 21 | **21** |
+| INTERPRETER_CENSUS_BUG | 1 | 1 | 1 |
+| PROCESS_FAILURE | 0 | 0 | 0 |
+| UNSTABLE | 0 | 0 | 0 |
+
+Exactly one jar changed grade between Round 3 and Round 4, and three others gained one honest count — all four from
+moving `HostKind::StreamCodecOperation` (`ByteBufCodecs.list()`) into `requires_exact_shim` (B2) so HotSpot hands out a
+counted `#705` placeholder instead of a synthetic `UnknownClassCarrier`:
+
+- **`fabric/Jade-mc26.3-Fabric-26.3.5.jar`**: `HOTSPOT_WORSE` → **`NOT_REACHED`** (2 HotSpot counts: `ByteBufCodecs#list()`
+  and 4-arg `StreamCodec#composite`; stops honestly at `StreamCodec$CodecOperation#apply` on the `#705` placeholder
+  rather than continuing to `LogUtils`).
+- **`neoforge/Jade-mc26.3-NeoForge-26.3.5.jar`**: `DIVERGENT` → `DIVERGENT` (its `NetworkSetup` stop now refuses the
+  `ByteBufCodecs#list()` `#705` placeholder at `StreamCodec$CodecOperation#apply`).
+- **`fabric/shogi-fabric-26.3-26.3.0.3.jar`** and **`oracle/shogi-neoforge-26.3-26.3.0.3.jar`**: both stay `MATCH`
+  (each adds 1 honest `ByteBufCodecs#list()` count alongside `StreamCodec#dispatch`).
+
 ## Triage of the 7 December board
 
 Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section
