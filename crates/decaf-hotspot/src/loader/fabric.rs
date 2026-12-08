@@ -2,7 +2,7 @@
 //! archive is both a class path entry and an entrypoint provider.
 use horizon_native_java::{
     BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactMod, FabricExactOrigin, Host, MethodRef,
-    MixinSide, MixinSkipReason, NativeJar, SelectedArchive, StdHost, dependencies,
+    MixinSide, MixinSkipReason, NativeJar, StdHost, dependencies,
     run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
@@ -569,6 +569,184 @@ fn env_disabled_answers(
     })
 }
 
+/// The mods Fabric Loader 0.20.1 itself puts in every set on this host: the 26.3 server log
+/// lists `fabricloader 0.20.1`, `java 25`, `minecraft 26.3` and the loader's nested
+/// `mixinextras 0.5.5` (by id and by its alias). Decaf runs the game Fabric would, on JDK 25.
+const BUILTIN_MODS: &[(&str, &str)] = &[
+    ("fabricloader", "0.20.1"),
+    ("java", "25"),
+    ("minecraft", "26.3"),
+    ("mixinextras", crate::mixin::MIXINEXTRAS_VERSION),
+    (
+        "com_github_llamalad7_mixinextras",
+        crate::mixin::MIXINEXTRAS_VERSION,
+    ),
+];
+
+/// Whether `version` satisfies the `depends`/`breaks` value `range`, as Fabric's
+/// `VersionPredicate` decides it, or `None` when Decaf cannot say for certain. Two readers
+/// answer: horizon-native-java's resolver reader, which also reads Fabric's `StringVersion`s,
+/// and H7's `compat::admits`, checked against the real loader on the semantic subset. Where
+/// both answer they must agree; a disagreement is `None`, and the caller refuses.
+fn range_holds(range: &Value, version: Option<&str>) -> Option<bool> {
+    let answer = horizon_native_java::fabric_range_matches(range, version)?;
+    match version.and_then(|version| crate::mixin::compat::admits(range, version)) {
+        Some(other) if other != answer => None,
+        _ => Some(answer),
+    }
+}
+
+/// One mod in the final set, as [`final_set_problem`] reads it.
+struct FinalMod<'a> {
+    jar: &'a NativeJar,
+    /// Its `fabric.mod.json`, as `mixin::fabric_metadata` reads it, or why that failed.
+    metadata: Result<Value, String>,
+    origin: &'a str,
+    /// For a nested archive, its identity and every candidate that nests it (`None` is a
+    /// root, `Some` another archive's hash); empty and `None` for a root jar.
+    hash: Option<u64>,
+    parents: &'a [Option<u64>],
+}
+
+/// Real pack: check the final set the way Fabric Loader 0.20.1's solver requires it to be, and
+/// say why not. This runs after selection, on every root and selected nested mod.
+///
+/// - every `depends` entry is satisfied, within its range, by a selected mod (by id or a
+///   `provides` alias), a loader builtin ([`BUILTIN_MODS`]), a host-provided candidate Decaf
+///   proved Fabric selects, or a mod that does not load on this side
+///   ([`env_disabled_answers`]);
+/// - no `breaks` entry matches any of them, or any host-provided candidate whether proved or
+///   not;
+/// - every selected nested mod has a selected parent;
+/// - no document declares a schema version other than 1, the only one Decaf reads.
+///
+/// A range Decaf cannot read the way Fabric does refuses. This may refuse sets Fabric runs
+/// (a nested mod Fabric leaves out because it breaks something; a range outside the readers'
+/// grammar), but it never passes a set Fabric refuses, with one documented exception. An id
+/// the host itself provides (`dependencies::is_host_provided`, Fabric API's modules) that no
+/// candidate in the pack has at all is answered by the host's own Fabric API surface. Real
+/// Fabric would refuse "requires fabric-api, which is missing", but Decaf stands in for an
+/// installed Fabric API, and the single-mod board corpus depends on that. Once a pack has a
+/// candidate for the id, only that candidate's version answers.
+///
+/// Every refusal names the mod, the id and the range, in mod-id order.
+fn final_set_problem(
+    mods: &[FinalMod<'_>],
+    host_candidates: &[horizon_native_java::HostCandidate],
+    discovered_keys: &BTreeSet<String>,
+    env_disabled: &[(String, Option<String>)],
+) -> Option<String> {
+    let selected_hashes: BTreeSet<u64> = mods.iter().filter_map(|m| m.hash).collect();
+    // Every provider in the final set: builtins, then selected mods by id and alias.
+    let mut providers: Vec<(&str, Option<&str>)> = BUILTIN_MODS
+        .iter()
+        .map(|(id, version)| (*id, Some(*version)))
+        .collect();
+    for m in mods {
+        let version = m.jar.fabric_version.as_deref();
+        for key in m.jar.fabric_id.iter().chain(&m.jar.fabric_provides) {
+            providers.push((key.as_str(), version));
+        }
+    }
+    for m in mods {
+        let name = format!(
+            "{} {} ({})",
+            m.jar.fabric_id.as_deref().unwrap_or("jar"),
+            m.jar.fabric_version.as_deref().unwrap_or("?"),
+            m.origin
+        );
+        if m.hash.is_some()
+            && !m
+                .parents
+                .iter()
+                .any(|parent| parent.is_none_or(|hash| selected_hashes.contains(&hash)))
+        {
+            return Some(format!(
+                "{name} is nested only in mods that are not selected; Fabric selects a nested mod only with a parent"
+            ));
+        }
+        let metadata = match &m.metadata {
+            Ok(metadata) => metadata,
+            Err(e) => return Some(format!("{name}: {e}")),
+        };
+        // A document with no `schemaVersion` is Fabric's V0 format, which Decaf still reads
+        // as V1 everywhere (a known gap, docs/hotspot/fabric.md); only a declared version
+        // other than 1 refuses here.
+        if let Some(version) = metadata.get("schemaVersion")
+            && version.as_u64() != Some(1)
+        {
+            return Some(format!(
+                "{name}: fabric.mod.json schema version {version}; Decaf reads only schema version 1"
+            ));
+        }
+        let empty = serde_json::Map::new();
+        for kind in ["depends", "breaks"] {
+            let Some(entries) = metadata.get(kind).map_or(Some(&empty), Value::as_object) else {
+                return Some(format!("{name}: `{kind}` is not an object"));
+            };
+            for (id, range) in entries {
+                let found: Vec<Option<bool>> = providers
+                    .iter()
+                    .filter(|(key, _)| key == id)
+                    .map(|(_, version)| range_holds(range, *version))
+                    .collect();
+                if kind == "breaks" {
+                    let host = host_candidates
+                        .iter()
+                        .filter(|c| c.keys.iter().any(|key| key == id))
+                        .map(|c| range_holds(range, c.version.as_deref()));
+                    if found
+                        .into_iter()
+                        .chain(host)
+                        .any(|holds| holds != Some(false))
+                    {
+                        return Some(format!(
+                            "{name} breaks {id} {range}, and the set has a {id} it matches or Decaf cannot read the range"
+                        ));
+                    }
+                    continue;
+                }
+                if found.contains(&Some(true)) {
+                    continue;
+                }
+                if found.contains(&None) {
+                    return Some(format!(
+                        "{name} requires {id} {range}; Decaf cannot read the range against the {id} in the set"
+                    ));
+                }
+                if !found.is_empty() {
+                    return Some(format!(
+                        "{name} requires {id} {range}, but only the wrong version is present"
+                    ));
+                }
+                let host: Vec<_> = host_candidates
+                    .iter()
+                    .filter(|c| c.keys.iter().any(|key| key == id))
+                    .collect();
+                if host.is_empty() && dependencies::HOST_PROVIDED_MODS.contains(&id.as_str()) {
+                    continue;
+                }
+                if host
+                    .iter()
+                    .any(|c| c.proven && range_holds(range, c.version.as_deref()) == Some(true))
+                {
+                    continue;
+                }
+                if !host.is_empty() {
+                    return Some(format!(
+                        "{name} requires {id} {range}; Decaf cannot prove Fabric selects a {id} that matches"
+                    ));
+                }
+                if env_disabled_answers(id, metadata, discovered_keys, env_disabled) {
+                    continue;
+                }
+                return Some(format!("{name} requires {id} {range}, which is missing"));
+            }
+        }
+    }
+    None
+}
+
 fn resolve(
     paths: &[String],
     kind: &str,
@@ -601,22 +779,29 @@ fn resolve(
     let mut urls: Vec<String> = root_paths.iter().map(|s| s.to_string()).collect();
     let mut origins = urls.clone();
     let mut providers: Vec<_> = root_jars.iter().map(Cow::Borrowed).collect();
-    let selection = NativeJar::selected_fabric_archives(&root_jars, side)
+    // The client-only roots go in too: a nested `depends` on one may be a suggestion to
+    // Fabric, so it must not prune the dependent (`env_disabled_answers`).
+    let selection = NativeJar::selected_fabric_archives(&root_jars, side, &env_disabled)
         .map_err(|e| Refusal::at("resolve", e))?;
-    env_disabled.extend(selection.env_disabled);
+    let env_disabled = selection.env_disabled;
     let discovered_keys = selection.discovered_keys;
     // hotspot-modmeta: where Fabric Loader 0.20.1 says each container came from, for the ones
     // Decaf can place exactly (`exact_fabric_mods`). Indexed like `providers`.
     let mut exact_origins: Vec<Option<FabricExactOrigin>> =
         root_paths.iter().map(|path| root_origin(path)).collect();
-    for archive in selection.archives {
-        let SelectedArchive {
-            jar,
-            bytes,
-            origin,
-            entry,
-            direct_parents,
-        } = archive;
+    let host_candidates = selection.host_candidates;
+    // Per provider: the nested archive's identity and parents, for the final-set check. Roots
+    // have neither.
+    let mut links: Vec<(Option<u64>, Vec<Option<u64>>)> =
+        root_jars.iter().map(|_| (None, Vec::new())).collect();
+    for horizon_native_java::PackArchive {
+        jar,
+        bytes,
+        origin,
+        hash,
+        parents,
+    } in selection.archives
+    {
         let file = archives_dir.join(format!("{}.jar", urls.len()));
         fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
         // hotspot-mixinextras-jij: a nested older MixinExtras that Fabric provably drops for
@@ -646,13 +831,9 @@ fn resolve(
         urls.push(file.to_string_lossy().into_owned());
         origins.push(origin);
         providers.push(Cow::Owned(jar));
-        exact_origins.push(match direct_parents.as_slice() {
-            [parent] if !parent.is_empty() => Some(FabricExactOrigin::Nested {
-                parent: parent.clone(),
-                entry,
-            }),
-            _ => None,
-        });
+        links.push((Some(hash), parents));
+        // A nested archive's parents are not placed here yet (counted).
+        exact_origins.push(None);
     }
     steps.mark("nested");
     let mut nodes = providers
@@ -738,6 +919,28 @@ fn resolve(
             crate::mixin::RowsError::Metadata(reason) => Refusal::at("load", reason),
         })?;
     steps.mark("mixin_rows");
+    // Real pack: the set must be one Fabric's solver accepts (ranges, `breaks`, parents). The
+    // narrower refusals above (missing ids, MixinExtras providers and ranges) keep their own
+    // messages. Still before any mod code runs.
+    let final_mods: Vec<FinalMod<'_>> = nodes
+        .iter()
+        .map(|(i, _)| FinalMod {
+            jar: &providers[*i],
+            metadata: crate::mixin::fabric_metadata(&urls[*i]),
+            origin: &origins[*i],
+            hash: links[*i].0,
+            parents: &links[*i].1,
+        })
+        .collect();
+    if let Some(problem) = final_set_problem(
+        &final_mods,
+        &host_candidates,
+        &discovered_keys,
+        &env_disabled,
+    ) {
+        return Err(Refusal::at("resolve", problem));
+    }
+    drop(final_mods);
     let links: Vec<_> = providers
         .iter()
         .enumerate()
@@ -2070,6 +2273,479 @@ mod tests {
         }
     }
 
+    /// What Decaf does with a [`ResolveCase`], against Fabric's answer.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Decaf {
+        /// Launches exactly Fabric's set, less the nested host-provided modules the host serves
+        /// itself (Fabric API's modules).
+        Same,
+        /// Refuses at `resolve`. Allowed whatever Fabric does: Decaf may refuse more.
+        Refuses,
+        /// Fabric refuses "requires fabric-api, which is missing"; the host's own Fabric API
+        /// surface stands in for it, and Decaf launches (`final_set_problem`'s one documented
+        /// exception).
+        HostStandsIn,
+    }
+
+    /// One real-pack resolve scenario: a mods folder, Fabric Loader 0.20.1's answer
+    /// (`tests/oracle/RealpackOracle.java resolve <dir> SERVER`, builtins and entrypoint
+    /// lines left out: `id version root|nested` per selected mod, sorted, or `error`), and what
+    /// Decaf does.
+    struct ResolveCase {
+        name: &'static str,
+        fabric: &'static [&'static str],
+        decaf: Decaf,
+        jars: Vec<(&'static str, Vec<u8>)>,
+    }
+
+    /// The real-pack review round's resolver shapes (B1-B4 and the final-set check), each
+    /// recorded from the real loader. A root gets a `main` entrypoint so Decaf has a stage to
+    /// plan; Fabric does not load entrypoint classes to resolve.
+    fn resolve_cases() -> Vec<ResolveCase> {
+        fn mod_json(id: &str, version: &str, extra: Value) -> Value {
+            let mut metadata = json!({"schemaVersion": 1, "id": id, "version": version});
+            for (key, value) in extra.as_object().unwrap() {
+                metadata[key] = value.clone();
+            }
+            metadata
+        }
+        fn jar(metadata: Value, children: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut metadata = metadata;
+            if !children.is_empty() {
+                metadata["jars"] = children
+                    .iter()
+                    .map(|(name, _)| json!({"file": format!("META-INF/jars/{name}.jar")}))
+                    .collect();
+            }
+            let paths: Vec<String> = children
+                .iter()
+                .map(|(name, _)| format!("META-INF/jars/{name}.jar"))
+                .collect();
+            let files: Vec<(&str, &[u8])> = paths
+                .iter()
+                .zip(children)
+                .map(|(path, (_, bytes))| (path.as_str(), *bytes))
+                .collect();
+            archive(metadata, &files)
+        }
+        let root = |id: &str, version: &str, extra: Value, children: &[(&str, &[u8])]| {
+            let mut metadata = mod_json(id, version, extra);
+            metadata["entrypoints"] = json!({"main": [format!("x.{id}")]});
+            jar(metadata, children)
+        };
+        let leaf = |id: &str, version: &str, extra: Value| jar(mod_json(id, version, extra), &[]);
+        let none = json!({});
+        // The same bytes, nested under two parents (B2).
+        let shared_leaf = leaf("leaf", "1", none.clone());
+        let mid = jar(
+            mod_json("mid", "1", json!({"depends": {"nope": "*"}})),
+            &[("leaf", &shared_leaf)],
+        );
+        let host_case = |base: Value| {
+            vec![
+                (
+                    "fabric-api",
+                    root(
+                        "fabric-api",
+                        "0.168.0",
+                        none.clone(),
+                        &[("base", &leaf("fabric-api-base", "2.1.0", base))],
+                    ),
+                ),
+                (
+                    "aa",
+                    root(
+                        "aa",
+                        "1",
+                        none.clone(),
+                        &[("lib", &leaf("aaa_lib", "1.0.0", none.clone()))],
+                    ),
+                ),
+                (
+                    "bb",
+                    root(
+                        "bb",
+                        "1",
+                        none.clone(),
+                        &[(
+                            "lib",
+                            &leaf(
+                                "aaa_lib",
+                                "2.0.0",
+                                json!({"depends": {"fabric-api-base": "*"}}),
+                            ),
+                        )],
+                    ),
+                ),
+            ]
+        };
+        let pair = |a: Value, b_version: &str, b: Value| {
+            vec![
+                ("aa", root("aa", "1", a, &[])),
+                ("bb", root("bb", b_version, b, &[])),
+            ]
+        };
+        vec![
+            // B1: a module needing a Fabric API id, with no Fabric API anywhere, is left out.
+            ResolveCase {
+                name: "host_module_without_fabric_api",
+                fabric: &["cca 8 root"],
+                decaf: Decaf::Same,
+                jars: vec![(
+                    "cca",
+                    root(
+                        "cca",
+                        "8",
+                        none.clone(),
+                        &[(
+                            "base",
+                            &leaf(
+                                "cca-base",
+                                "8",
+                                json!({"depends": {"fabric-api-base": "*"}}),
+                            ),
+                        )],
+                    ),
+                )],
+            },
+            // B2: a child goes with its only parent; another live parent keeps it.
+            ResolveCase {
+                name: "orphan_of_pruned_parent",
+                fabric: &["rr 1 root"],
+                decaf: Decaf::Same,
+                jars: vec![("rr", root("rr", "1", none.clone(), &[("mid", &mid)]))],
+            },
+            ResolveCase {
+                name: "child_with_a_live_parent",
+                fabric: &["leaf 1 nested", "r1 1 root", "r2 1 root"],
+                decaf: Decaf::Same,
+                jars: vec![
+                    ("r1", root("r1", "1", none.clone(), &[("mid", &mid)])),
+                    (
+                        "r2",
+                        root("r2", "1", none.clone(), &[("leaf", &shared_leaf)]),
+                    ),
+                ],
+            },
+            // B3: a `depends` on a client-only root is a suggestion on a server.
+            ResolveCase {
+                name: "depends_on_client_only_root",
+                fabric: &["helper 1 nested", "srv 1 root"],
+                decaf: Decaf::Same,
+                jars: vec![
+                    (
+                        "client",
+                        root("client", "1", json!({"environment": "client"}), &[]),
+                    ),
+                    (
+                        "srv",
+                        root(
+                            "srv",
+                            "1",
+                            json!({"depends": {"client": "*"}}),
+                            &[(
+                                "helper",
+                                &leaf("helper", "1", json!({"depends": {"client": "*"}})),
+                            )],
+                        ),
+                    ),
+                ],
+            },
+            // B4: only a host-provided candidate Fabric selects answers a `depends`.
+            ResolveCase {
+                name: "unprovable_host_candidate",
+                fabric: &[
+                    "aa 1 root",
+                    "aaa_lib 1.0.0 nested",
+                    "bb 1 root",
+                    "fabric-api 0.168.0 root",
+                ],
+                decaf: Decaf::Same,
+                jars: host_case(json!({"depends": {"nope": "*"}})),
+            },
+            ResolveCase {
+                name: "proven_host_candidate",
+                fabric: &[
+                    "aa 1 root",
+                    "aaa_lib 2.0.0 nested",
+                    "bb 1 root",
+                    "fabric-api 0.168.0 root",
+                    "fabric-api-base 2.1.0 nested",
+                ],
+                decaf: Decaf::Same,
+                jars: host_case(none.clone()),
+            },
+            // The final-set check: ranges, `breaks`, builtins and aliases.
+            ResolveCase {
+                name: "depends_range_not_met",
+                fabric: &["error"],
+                decaf: Decaf::Refuses,
+                jars: pair(json!({"depends": {"bb": ">=2"}}), "1", none.clone()),
+            },
+            ResolveCase {
+                name: "depends_range_met",
+                fabric: &["aa 1 root", "bb 1.5 root"],
+                decaf: Decaf::Same,
+                jars: pair(json!({"depends": {"bb": ">=1 <2"}}), "1.5", none.clone()),
+            },
+            ResolveCase {
+                name: "breaks_matches",
+                fabric: &["error"],
+                decaf: Decaf::Refuses,
+                jars: pair(json!({"breaks": {"bb": "*"}}), "1", none.clone()),
+            },
+            ResolveCase {
+                name: "breaks_misses",
+                fabric: &["aa 1 root", "bb 1.0 root"],
+                decaf: Decaf::Same,
+                jars: pair(json!({"breaks": {"bb": "<1"}}), "1.0", none.clone()),
+            },
+            ResolveCase {
+                name: "nested_version_too_old",
+                fabric: &["error"],
+                decaf: Decaf::Refuses,
+                jars: vec![
+                    (
+                        "aa",
+                        root(
+                            "aa",
+                            "1",
+                            none.clone(),
+                            &[("lib", &leaf("lib", "1.0", none.clone()))],
+                        ),
+                    ),
+                    (
+                        "cc",
+                        root("cc", "1", json!({"depends": {"lib": ">=2"}}), &[]),
+                    ),
+                ],
+            },
+            ResolveCase {
+                name: "builtin_range_not_met",
+                fabric: &["error"],
+                decaf: Decaf::Refuses,
+                jars: vec![(
+                    "aa",
+                    root("aa", "1", json!({"depends": {"minecraft": ">=27"}}), &[]),
+                )],
+            },
+            ResolveCase {
+                name: "builtin_ranges_met",
+                fabric: &["aa 1 root"],
+                decaf: Decaf::Same,
+                jars: vec![(
+                    "aa",
+                    root(
+                        "aa",
+                        "1",
+                        json!({"depends": {"minecraft": "~26.3", "fabricloader": ">=0.20",
+                                           "java": ">=21", "mixinextras": ">=0.5"}}),
+                        &[],
+                    ),
+                )],
+            },
+            ResolveCase {
+                name: "provides_answers_range",
+                fabric: &["aa 1 root", "bb 2.1 root"],
+                decaf: Decaf::Same,
+                jars: pair(
+                    json!({"depends": {"alias": ">=2"}}),
+                    "2.1",
+                    json!({"provides": ["alias"]}),
+                ),
+            },
+            ResolveCase {
+                name: "fabric_api_absent",
+                fabric: &["error"],
+                decaf: Decaf::HostStandsIn,
+                jars: vec![(
+                    "aa",
+                    root("aa", "1", json!({"depends": {"fabric-api": "*"}}), &[]),
+                )],
+            },
+            // Fabric leaves out a nested mod that breaks its own root; Decaf selects it and
+            // then refuses the set (more than Fabric, never less).
+            ResolveCase {
+                name: "nested_breaks_root",
+                fabric: &["aa 1 root"],
+                decaf: Decaf::Refuses,
+                jars: vec![(
+                    "aa",
+                    root(
+                        "aa",
+                        "1",
+                        none.clone(),
+                        &[("lib", &leaf("lib", "1", json!({"breaks": {"aa": "*"}})))],
+                    ),
+                )],
+            },
+        ]
+    }
+
+    /// Write a case's jars to `<dir>/<name>/mods` and return their paths, sorted.
+    fn resolve_folder(dir: &Archives, case: &ResolveCase) -> Vec<String> {
+        let mods = dir.0.join(case.name).join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let mut paths: Vec<String> = case
+            .jars
+            .iter()
+            .map(|(name, bytes)| {
+                let path = mods.join(format!("{name}.jar"));
+                fs::write(&path, bytes).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Real pack (review round): Decaf launches exactly Fabric's set or refuses at resolve, and
+    /// never launches a set Fabric refuses, except where the host stands in for Fabric API
+    /// ([`Decaf::HostStandsIn`]).
+    #[test]
+    fn resolve_cases_launch_fabrics_set_or_refuse() {
+        let dir = Archives::new().unwrap();
+        for case in resolve_cases() {
+            let paths = resolve_folder(&dir, &case);
+            let outcome = prepare_staged(&paths, "main", &[], false);
+            match (case.decaf, outcome) {
+                (Decaf::Same, Ok((_, _, plan))) => {
+                    let mut selected: Vec<String> = plan
+                        .paths
+                        .iter()
+                        .map(|path| {
+                            let metadata = crate::mixin::fabric_metadata(path).unwrap();
+                            let id = metadata["id"].as_str().unwrap().to_owned();
+                            let version = metadata["version"].as_str().unwrap().to_owned();
+                            format!("{id} {version}")
+                        })
+                        .collect();
+                    selected.sort();
+                    let expected: Vec<String> = case
+                        .fabric
+                        .iter()
+                        .filter(|line| {
+                            let id = line.split(' ').next().unwrap();
+                            !(line.ends_with(" nested")
+                                && dependencies::HOST_PROVIDED_MODS.contains(&id))
+                        })
+                        .map(|line| line.rsplit_once(' ').unwrap().0.to_owned())
+                        .collect();
+                    assert_eq!(selected, expected, "{}", case.name);
+                }
+                (Decaf::Refuses, Err(refusal)) => {
+                    assert_eq!(
+                        refusal.stage, "resolve",
+                        "{}: {}",
+                        case.name, refusal.reason
+                    );
+                }
+                (Decaf::HostStandsIn, Ok(_)) => {
+                    assert_eq!(case.fabric, ["error"], "{}", case.name);
+                }
+                (expected, Ok(_)) => panic!("{}: launched, expected {expected:?}", case.name),
+                (expected, Err(refusal)) => panic!(
+                    "{}: refused ({} {}), expected {expected:?}",
+                    case.name, refusal.stage, refusal.reason
+                ),
+            }
+        }
+    }
+
+    /// The `fabric` column above against the real Fabric Loader 0.20.1
+    /// (`tests/oracle/RealpackOracle.java resolve`, server side). Needs
+    /// `DECAF_FABRIC_LOADER_JAR`, `DECAF_FABRIC_ASM_CP` and `java`. Pure loader code: no game
+    /// classes, no network (run it under `unshare -rn` anyway).
+    #[test]
+    #[ignore = "needs DECAF_FABRIC_LOADER_JAR, DECAF_FABRIC_ASM_CP and java"]
+    fn resolve_cases_are_fabric_loaders_answer() {
+        let loader = std::env::var("DECAF_FABRIC_LOADER_JAR").expect("DECAF_FABRIC_LOADER_JAR");
+        let asm = std::env::var("DECAF_FABRIC_ASM_CP").expect("DECAF_FABRIC_ASM_CP");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/oracle/RealpackOracle.java");
+        let dir = Archives::new().unwrap();
+        for case in resolve_cases() {
+            resolve_folder(&dir, &case);
+            let output = std::process::Command::new("java")
+                .arg("-cp")
+                .arg(format!("{loader}:{asm}"))
+                .arg(&source)
+                .arg("resolve")
+                .arg(dir.0.join(case.name).join("mods"))
+                .arg("SERVER")
+                .output()
+                .expect("run java");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{}: {stdout}{}",
+                case.name,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut answer: Vec<&str> = if stdout.starts_with("error") {
+                vec!["error"]
+            } else {
+                stdout
+                    .lines()
+                    .filter(|line| {
+                        let id = line.split(' ').next().unwrap_or("");
+                        !line.starts_with("ep ")
+                            && !BUILTIN_MODS.iter().any(|(builtin, _)| *builtin == id)
+                    })
+                    .collect()
+            };
+            answer.sort();
+            assert_eq!(answer, case.fabric, "{}: {stdout}", case.name);
+        }
+    }
+
+    /// `env_disabled_answers` is a strict allow-list: schema version 1, an id nothing on this
+    /// side has, a disabled mod of exactly that id, and a range that provably matches its
+    /// version. Each other shape leaves the dependency missing.
+    #[test]
+    fn env_disabled_answers_only_a_matching_disabled_mod_of_an_undiscovered_id() {
+        let metadata = json!({"schemaVersion": 1, "depends": {"keys": ">=1"}});
+        let disabled = [("keys".to_owned(), Some("1.1.0".to_owned()))];
+        let nothing = BTreeSet::new();
+        assert!(env_disabled_answers("keys", &metadata, &nothing, &disabled));
+        // A version the range leaves out, or none at all.
+        let old = [("keys".to_owned(), Some("0.9".to_owned()))];
+        assert!(!env_disabled_answers("keys", &metadata, &nothing, &old));
+        let unversioned = [("keys".to_owned(), None)];
+        assert!(!env_disabled_answers(
+            "keys",
+            &metadata,
+            &nothing,
+            &unversioned
+        ));
+        // A candidate on this side has the id (`findCompatibleSet` keeps the dependency hard).
+        let discovered = BTreeSet::from(["keys".to_owned()]);
+        assert!(!env_disabled_answers(
+            "keys",
+            &metadata,
+            &discovered,
+            &disabled
+        ));
+        // Not schema version 1 (the downgrade is for schema versions below 2; Decaf reads
+        // only 1 exactly).
+        let v0 = json!({"depends": {"keys": ">=1"}});
+        assert!(!env_disabled_answers("keys", &v0, &nothing, &disabled));
+        // Another id, a different spelling, or no `depends` entry for it.
+        let other = [("Keys".to_owned(), Some("1.1.0".to_owned()))];
+        assert!(!env_disabled_answers("keys", &metadata, &nothing, &other));
+        assert!(!env_disabled_answers(
+            "absent", &metadata, &nothing, &disabled
+        ));
+        // A range Decaf cannot read.
+        let unreadable = json!({"schemaVersion": 1, "depends": {"keys": 7}});
+        assert!(!env_disabled_answers(
+            "keys",
+            &unreadable,
+            &nothing,
+            &disabled
+        ));
+    }
+
     #[test]
     fn dependencies_a_sibling_alias_or_the_host_answers_do_not_refuse() {
         let dir = Archives::new().unwrap();
@@ -2088,7 +2764,7 @@ mod tests {
             "entrypoints":{"main":["x.User"]}}),
         );
         let (_, _, plan) = prepare(&[lib, user], "main", &[], false).unwrap();
-        // The dependency runs first.
+        // Mod-id order: `lib` sorts before `user`.
         assert_eq!(
             plan.entries
                 .iter()

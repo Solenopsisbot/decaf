@@ -300,7 +300,7 @@ mod neoforge_loader;
 mod neoforge_payload;
 mod neoforge_subscribe;
 mod nested_jars;
-pub use nested_jars::SelectedArchive;
+pub use nested_jars::{HostCandidate, PackArchive, PackSelection, fabric_range_matches};
 mod night_config;
 mod null_checks;
 mod object_methods;

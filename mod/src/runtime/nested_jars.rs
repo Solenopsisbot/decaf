@@ -41,13 +41,10 @@ pub struct NestedCandidate {
     pub hash: u64,
     /// Parent candidates, nearest first, for Fabric's recursive tie-break.
     parent_chain: Vec<(String, Option<String>, usize)>,
-    /// The mod ids of the jars that declare this entry directly, one per distinct parent, in the
-    /// order Decaf's walk met them. Fabric Loader 0.20.1 keeps one candidate per nested hash and
-    /// adds every parent to it (`ModCandidateImpl.addParent`); its `ModContainerImpl` names the
-    /// first of those parents in a `NESTED` origin. That order comes from parallel discovery, so
-    /// the HotSpot launcher answers the origin only when there is exactly one
-    /// (`docs/hotspot/fabric.md`, "ModContainer metadata").
-    pub direct_parents: Vec<String>,
+    /// Real pack: the candidates that nest this one directly, by [`Self::hash`]; `None` is a
+    /// root jar. Fabric Loader 0.20.1 selects a nested mod only while one of its parents is
+    /// selected (`ModSolver`'s `isAnyParentSelected`), so a parent left out takes it along.
+    pub parents: Vec<Option<u64>>,
     /// NeoForge JarJar's `group:artifact` identity, when declared.
     pub neoforge_coordinate: Option<String>,
     /// JarJar's selected artifact version and requested Maven range.
@@ -153,6 +150,9 @@ fn candidates_for_side(jar: &NativeJar, side: &str) -> Vec<NestedCandidate> {
     discover(jar, side, None, &mut |_| {}, &mut PackDiscovery::default())
 }
 
+/// The MixinExtras version Fabric Loader 0.20.1 nests and answers `mixinextras` with.
+const LOADER_MIXINEXTRAS_VERSION: &str = "0.5.5";
+
 /// Real pack: what whole-pack discovery (`pack_roots` given) saw besides the candidates it
 /// returns. Fabric Loader 0.20.1's resolver still reads both kinds; Decaf needs them to give
 /// the same answers.
@@ -161,7 +161,7 @@ pub struct PackDiscovery {
     /// Nested candidates whose id the host provides (`dependencies::is_host_provided`). Discovery
     /// drops them, because the host answers for that module, but they were in Fabric's
     /// candidate set: a `depends` they satisfy is satisfiable there.
-    host_dropped: Vec<NativeJar>,
+    host_dropped: Vec<HostDropped>,
     /// Id and version of each nested candidate that does not load on this side
     /// (`ModDiscoverer` puts it in `envDisabledMods`, keyed by `getId()` alone, at bytecode
     /// offsets 795-822). `ModResolver.findCompatibleSet` turns a `depends` such a candidate's
@@ -170,15 +170,48 @@ pub struct PackDiscovery {
     env_disabled: Vec<(String, Option<String>)>,
 }
 
+/// Real pack: one selected nested archive.
+pub struct PackArchive {
+    pub jar: NativeJar,
+    /// The original ZIP bytes.
+    pub bytes: Vec<u8>,
+    /// `parent!entry`, for messages.
+    pub origin: String,
+    /// The archive's identity, as [`PackArchive::parents`] of another archive names it.
+    pub hash: u64,
+    /// Every candidate that nests these bytes: `None` is a root jar, `Some` another nested
+    /// archive's [`PackArchive::hash`]. Fabric selects it only while one of them is selected.
+    pub parents: Vec<Option<u64>>,
+}
+
+/// Real pack: a host-provided nested candidate discovery dropped, as the final-set check reads it.
+pub struct HostCandidate {
+    /// Its id and `provides` aliases.
+    pub keys: Vec<String>,
+    pub version: Option<String>,
+    /// Whether Decaf proved Fabric selects it ([`proven_host_dropped`]). Only a proven one may
+    /// answer a `depends`; any one may match a `breaks`.
+    pub proven: bool,
+}
+
+/// Real pack: a nested candidate whole-pack discovery dropped because the host provides its id.
+pub struct HostDropped {
+    pub jar: NativeJar,
+    /// The candidate that nests it, by hash; `None` is a root jar.
+    pub parent: Option<u64>,
+}
+
 /// Real pack: the nested archives Decaf selects for a whole Fabric pack, and what the rest of
 /// Fabric's resolver needs from discovery to answer like Fabric Loader 0.20.1.
 pub struct PackSelection {
-    /// Each selected nested archive (jar, ZIP bytes, origin, entry, direct parents), in
-    /// class-path order.
-    pub archives: Vec<SelectedArchive>,
-    /// Id and version of every nested candidate that does not load on this side. The caller
-    /// adds the root jars that do not.
+    /// Each selected nested archive, in class-path order.
+    pub archives: Vec<PackArchive>,
+    /// Id and version of every candidate that does not load on this side: the nested ones
+    /// discovery found and the roots the caller passed in.
     pub env_disabled: Vec<(String, Option<String>)>,
+    /// The host-provided nested candidates discovery dropped (Fabric API's modules), with
+    /// whether Decaf proved Fabric selects each one ([`proven_host_dropped`]).
+    pub host_candidates: Vec<HostCandidate>,
     /// Every id and `provides` alias of a candidate that loads on this side, selected or not:
     /// roots, nested candidates, the host-provided ones discovery dropped, and the ones
     /// selection pruned. `findCompatibleSet` only downgrades a `depends` on an id none of these
@@ -210,6 +243,7 @@ fn discover(
         pack_roots: Option<&[NativeJar]>,
         record_archive: &mut impl FnMut(&[u8]),
         seen: &mut PackDiscovery,
+        parent_hash: Option<u64>,
     ) {
         // ModDiscoverer.computeJarFile/computeJarStream returns a candidate
         // without scanning its declared jars when the parent metadata does
@@ -248,9 +282,8 @@ fn discover(
                         candidate.parent_chain.push(parent.clone());
                     }
                 }
-                let direct = candidate_id(jar);
-                if !candidate.direct_parents.contains(&direct) {
-                    candidate.direct_parents.push(direct);
+                if !candidate.parents.contains(&parent_hash) {
+                    candidate.parents.push(parent_hash);
                 }
                 continue;
             }
@@ -280,7 +313,10 @@ fn discover(
                     .as_deref()
                     .is_some_and(crate::runtime::dependencies::is_host_provided)
                 {
-                    seen.host_dropped.push(nested);
+                    seen.host_dropped.push(HostDropped {
+                        jar: nested,
+                        parent: parent_hash,
+                    });
                     continue;
                 }
                 if roots.iter().any(|r| r.fabric_id == nested.fabric_id) {
@@ -301,7 +337,7 @@ fn discover(
                 order: *ordinal,
                 hash,
                 parent_chain: parent_chain.to_vec(),
-                direct_parents: vec![candidate_id(jar)],
+                parents: vec![parent_hash],
                 neoforge_coordinate,
                 neoforge_artifact_version,
                 neoforge_version_range,
@@ -325,6 +361,7 @@ fn discover(
                 pack_roots,
                 record_archive,
                 seen,
+                Some(hash),
             );
         }
     }
@@ -340,6 +377,7 @@ fn discover(
         pack_roots,
         record_archive,
         seen,
+        None,
     );
     out
 }
@@ -1000,47 +1038,179 @@ fn select_fabric_candidates_with_roots(
     select_fabric_candidates_in_pack(fabric, roots, None)
 }
 
-/// Real pack: dependency ids no candidate need provide, because Fabric Loader 0.20.1 or the
-/// host answers them. `parse_metadata` already drops `java`, `minecraft` and `fabricloader`
-/// from `required_mods`; the loader's nested MixinExtras answers its id and alias, and the
-/// host answers `dependencies::is_host_provided`. A nested candidate requiring one of these is
-/// never pruned by [`prune_unsatisfiable_nested`]: the resolver decides it as before.
+/// Real pack: the dependency ids Fabric Loader 0.20.1 itself answers with a builtin mod. Only
+/// the true builtins count. `parse_metadata` already drops `java`, `minecraft` and
+/// `fabricloader` from `required_mods` (the final-set check in decaf-hotspot reads their
+/// ranges), and the loader's nested MixinExtras answers its id and alias. The real loader's
+/// mod list is exactly these: its 26.3 server log lists `fabricloader 0.20.1`, `java 25`,
+/// `minecraft 26.3` and `mixinextras 0.5.5`.
+///
+/// The ids the host answers for (`dependencies::is_host_provided`, Fabric API's modules) are
+/// not builtins of the real loader. Fabric has them only when a candidate provides them, so
+/// they count here only through a candidate ([`proven_host_dropped`] for the ones discovery
+/// dropped). Cardinal Components API with no Fabric API: the real loader selects none of the
+/// nested modules that need `fabric-api-base`.
 fn answered_without_candidate(id: &str) -> bool {
-    crate::runtime::dependencies::is_host_provided(id)
-        || matches!(
-            id,
-            "mixinextras" | "com_github_llamalad7_mixinextras" | "fabric-loader"
-        )
+    matches!(id, "mixinextras" | "com_github_llamalad7_mixinextras")
 }
 
-/// Real pack: drop the nested candidates Fabric Loader 0.20.1 provably never selects, because
-/// a `depends` of theirs names an id no candidate in the whole discovery set has.
+/// Real pack: whether a candidate is still reachable. Fabric Loader 0.20.1's `ModSolver` selects
+/// a nested candidate only while one of its parents is selected (`isAnyParentSelected`), so a
+/// candidate whose every parent was left out is left out too. `None` is a root jar, which is
+/// always there. Deduplication by hash merged every parent into [`NestedCandidate::parents`].
+fn has_live_parent(parents: &[Option<u64>], alive: &std::collections::BTreeSet<u64>) -> bool {
+    parents
+        .iter()
+        .any(|parent| parent.is_none_or(|hash| alive.contains(&hash)))
+}
+
+/// Real pack: the host-provided candidates whole-pack discovery dropped that are provably in
+/// Fabric's selected set, so that a `depends` or constraint they answer can be counted.
+///
+/// Strict allow-list. One counts only when its parent is still reachable; every hard
+/// dependency of its own has a provider (a live candidate, a root, a builtin, or another proven
+/// host candidate) whose version its range provably matches; and none of its `breaks` or
+/// `conflicts` provably misses every candidate. Anything Decaf cannot read leaves it unproven,
+/// and the caller then refuses or prunes as if it were not there. Repeats until nothing changes,
+/// since one host candidate can prove another (Fabric API's modules depend on its base).
+fn proven_host_dropped<'a>(
+    fabric: &'a [NestedCandidate],
+    roots: &'a [NativeJar],
+    pack: &'a PackDiscovery,
+) -> Vec<&'a NativeJar> {
+    let alive = fabric
+        .iter()
+        .map(|candidate| candidate.hash)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut proven = vec![false; pack.host_dropped.len()];
+    loop {
+        let providers = fabric
+            .iter()
+            .map(|candidate| &candidate.jar)
+            .chain(roots)
+            .chain(
+                pack.host_dropped
+                    .iter()
+                    .zip(&proven)
+                    .filter(|(_, proven)| **proven)
+                    .map(|(dropped, _)| &dropped.jar),
+            )
+            .collect::<Vec<_>>();
+        let mut changed = false;
+        for (index, dropped) in pack.host_dropped.iter().enumerate() {
+            if proven[index] || !has_live_parent(&[dropped.parent], &alive) {
+                continue;
+            }
+            if host_candidate_provably_selectable(&dropped.jar, &providers) {
+                proven[index] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    pack.host_dropped
+        .iter()
+        .zip(proven)
+        .filter(|(_, proven)| *proven)
+        .map(|(dropped, _)| &dropped.jar)
+        .collect()
+}
+
+/// Whether every hard dependency of `jar` has a provider among `providers` (or the loader's
+/// builtin MixinExtras) whose version the declared range provably matches, and no `breaks` or
+/// `conflicts` entry of `jar` provably misses every provider. See [`proven_host_dropped`].
+fn host_candidate_provably_selectable(jar: &NativeJar, providers: &[&NativeJar]) -> bool {
+    let Some(document) = jar
+        .resource_bytes
+        .get("fabric.mod.json")
+        .and_then(|bytes| crate::runtime::fabric_json::fabric_mod_json(bytes).ok())
+    else {
+        return false;
+    };
+    let empty = serde_json::Map::new();
+    let Some(depends) = document
+        .get("depends")
+        .map_or(Some(&empty), serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    for required in &jar.required_mods {
+        let Some(range) = depends.get(required) else {
+            return false;
+        };
+        let answered = if answered_without_candidate(required) {
+            fabric_range_matches_value(range, Some(LOADER_MIXINEXTRAS_VERSION)) == Some(true)
+        } else {
+            providers.iter().any(|provider| {
+                candidate_keys_for_jar(provider)
+                    .iter()
+                    .any(|key| key == required)
+                    && fabric_range_matches_value(range, candidate_version(provider).as_deref())
+                        == Some(true)
+            })
+        };
+        if !answered {
+            return false;
+        }
+    }
+    for kind in ["breaks", "conflicts"] {
+        let Some(entries) = document.get(kind) else {
+            continue;
+        };
+        let Some(entries) = entries.as_object() else {
+            return false;
+        };
+        for (id, range) in entries {
+            for provider in providers {
+                if candidate_keys_for_jar(provider).iter().any(|key| key == id)
+                    && fabric_range_matches_value(range, candidate_version(provider).as_deref())
+                        != Some(false)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Real pack: drop the nested candidates Fabric Loader 0.20.1 provably never selects. That is
+/// one with a `depends` that no candidate in the whole discovery set provides, or one whose
+/// every parent is itself left out.
 ///
 /// Every nested candidate is optional to Fabric's `ModSolver` (only roots are mandatory), so
 /// one whose hard dependency has no provider at all is left out and the launch goes on.
 /// Checked against the real loader (`tests/oracle/RealpackOracle.java resolve`): Cardinal
 /// Components API 8.0.0 on its own, with no Fabric API, selects only its root
 /// `cardinal-components` and leaves out the nested `cardinal-components-block` and the other
-/// modules that need `fabric-api-lookup-api-v1` or `fabric-networking-api-v1`. Dropping one
-/// can leave a dependent of it with no provider, so this repeats until nothing changes.
+/// modules that need `fabric-api-base`, `fabric-api-lookup-api-v1` or
+/// `fabric-networking-api-v1`. A nested candidate is selected only while one of its parents is
+/// (`isAnyParentSelected`), so dropping a candidate drops the children it alone nests.
+/// Dropping one can also leave a dependent of it with no provider, so this repeats until
+/// nothing changes.
 ///
-/// Only the case with no provider is decided. A provider whose version does not match, an
-/// id the loader or host answers ([`answered_without_candidate`]), or an id a candidate that
-/// does not load on this side has (which `findCompatibleSet` may downgrade to a suggestion)
-/// keeps the candidate, and the resolver below decides or refuses it as before. Ids compare
-/// ignoring ASCII case, as `dependencies::plan` does, so this never drops a candidate the
-/// plan would count as satisfied.
+/// Only the case with no provider is decided here. A provider whose version does not match,
+/// an id only a candidate that does not load on this side has (which `findCompatibleSet` may
+/// downgrade to a suggestion), or ids that differ only in ASCII case keep the candidate. The
+/// resolver and decaf-hotspot's final-set check then decide or refuse it. Keeping one Fabric
+/// drops is never silent: its unmet dependency refuses there.
 fn prune_unsatisfiable_nested(
     fabric: &mut Vec<NestedCandidate>,
     roots: &[NativeJar],
     pack: &PackDiscovery,
 ) {
     loop {
+        let alive = fabric
+            .iter()
+            .map(|candidate| candidate.hash)
+            .collect::<std::collections::BTreeSet<_>>();
         let keys = fabric
             .iter()
             .map(|candidate| &candidate.jar)
             .chain(roots)
-            .chain(&pack.host_dropped)
+            .chain(proven_host_dropped(fabric, roots, pack))
             .flat_map(candidate_keys_for_jar)
             .map(|key| key.to_ascii_lowercase())
             .chain(
@@ -1051,11 +1221,10 @@ fn prune_unsatisfiable_nested(
             .collect::<std::collections::BTreeSet<_>>();
         let before = fabric.len();
         fabric.retain(|candidate| {
-            candidate
-                .jar
-                .required_mods
-                .iter()
-                .all(|id| answered_without_candidate(id) || keys.contains(&id.to_ascii_lowercase()))
+            has_live_parent(&candidate.parents, &alive)
+                && candidate.jar.required_mods.iter().all(|id| {
+                    answered_without_candidate(id) || keys.contains(&id.to_ascii_lowercase())
+                })
         });
         if fabric.len() == before {
             return;
@@ -1091,6 +1260,10 @@ fn select_fabric_candidates_in_pack(
                 .iter()
                 .all(|key| !root_keys.contains(key))
     });
+    // Real pack: a candidate dropped for overlapping a root takes the children only it nests.
+    if let Some(pack) = pack {
+        prune_unsatisfiable_nested(&mut fabric, roots, pack);
+    }
     // `net.fabricmc.loader.impl.discovery.ModResolver.findCompatibleSet` invokes
     // `preselectMod` at offsets 458-501; `ModResolver.preselectMod` invokes
     // `ModResolver.selectMod` at offsets 0-6, and `selectMod`'s put/throw branches
@@ -1137,14 +1310,29 @@ fn select_fabric_candidates_in_pack(
         // Fabric's set too. They constrain the newest copy and can satisfy its `depends`
         // (Fabric API's networking module, `"fabric-api-base": "*"`, beside Simple Voice
         // Chat's older nested copy: the real loader selects it with Fabric API's base).
+        // Only the ones provably selected count as providers. An unproven one with a
+        // constraint on this id may or may not be in Fabric's set, so it refuses instead of
+        // being ignored.
+        let proven = pack.map_or_else(Vec::new, |pack| proven_host_dropped(&fabric, roots, pack));
         let all_candidates = fabric
             .iter()
             .map(|candidate| &candidate.jar)
             .chain(roots.iter())
-            .chain(pack.into_iter().flat_map(|pack| &pack.host_dropped))
+            .chain(proven.iter().copied())
             .collect::<Vec<_>>();
         if let Some(reason) = constraint_blocks_forced_newest(&id, &newest, &all_candidates) {
             return Err(reason);
+        }
+        if let Some(pack) = pack
+            && let Some(unproven) = pack.host_dropped.iter().find(|dropped| {
+                !proven.iter().any(|jar| std::ptr::eq(*jar, &dropped.jar))
+                    && host_candidate_constrains(&dropped.jar, &id, &newest.jar)
+            })
+        {
+            return Err(format!(
+                "Fabric's mod resolver would decide version constraints for {id}: {} declares one, and Decaf cannot prove whether Fabric selects it",
+                candidate_id(&unproven.jar)
+            ));
         }
         // An older copy that nests jars of its own is not forced out: Fabric Loader 0.20.1's
         // `ModSolver` prefers the set that loads more mods, so it takes the older copy and
@@ -1290,6 +1478,27 @@ fn constraint_blocks_forced_newest(
         }
     }
     None
+}
+
+/// Whether `jar`'s `depends`, `breaks` or `conflicts` names any id or alias of `newest` (the
+/// copy of `id` forced newest), or `jar`'s document cannot be read.
+fn host_candidate_constrains(jar: &NativeJar, id: &str, newest: &NativeJar) -> bool {
+    let Some(document) = jar
+        .resource_bytes
+        .get("fabric.mod.json")
+        .and_then(|bytes| crate::runtime::fabric_json::fabric_mod_json(bytes).ok())
+    else {
+        return true;
+    };
+    let keys = candidate_keys_for_jar(newest);
+    debug_assert!(keys.iter().any(|key| key == id));
+    ["depends", "breaks", "conflicts"].iter().any(|kind| {
+        document.get(*kind).is_some_and(|entries| {
+            entries
+                .as_object()
+                .is_none_or(|entries| entries.keys().any(|key| keys.contains(key)))
+        })
+    })
 }
 
 fn candidate_keys_for_jar(jar: &NativeJar) -> Vec<String> {
@@ -1556,6 +1765,13 @@ fn fabric_predicate_matches(range: &str, version: Option<&str>) -> Option<bool> 
     }))
 }
 
+/// Whether `version` satisfies the `fabric.mod.json` dependency value `value` (one predicate
+/// string, or an array of them, any of which may match), as Fabric Loader 0.20.1's
+/// `VersionPredicate` decides it. `None` when Decaf cannot read the value the way Fabric does.
+pub fn fabric_range_matches(value: &serde_json::Value, version: Option<&str>) -> Option<bool> {
+    fabric_range_matches_value(value, version)
+}
+
 fn fabric_range_matches_value(value: &serde_json::Value, version: Option<&str>) -> Option<bool> {
     match value {
         serde_json::Value::String(range) => fabric_predicate_matches(range, version),
@@ -1626,11 +1842,19 @@ impl NativeJar {
     /// Parsed jar and original ZIP bytes for each nested archive selected on this physical
     /// side, in class-path order, with what Fabric's resolver reads besides (see
     /// [`PackSelection`]). ZIP names are never interpreted as filesystem paths.
-    pub fn selected_fabric_archives(roots: &[Self], side: &str) -> Result<PackSelection, String> {
+    pub fn selected_fabric_archives(
+        roots: &[Self],
+        side: &str,
+        env_disabled_roots: &[(String, Option<String>)],
+    ) -> Result<PackSelection, String> {
         let mut bytes = Vec::new();
         let mut candidates = Vec::<NestedCandidate>::new();
         let mut seen = std::collections::BTreeMap::<u64, usize>::new();
         let mut pack = PackDiscovery::default();
+        // A root that does not load on this side is in `envDisabledMods` like a nested one
+        // (B3): a nested `depends` on it may be downgraded to a suggestion, so it does not
+        // prune.
+        pack.env_disabled.extend(env_disabled_roots.iter().cloned());
         for root in roots {
             let mut archives = Vec::new();
             for mut candidate in discover(
@@ -1648,9 +1872,9 @@ impl NativeJar {
                             existing.parent_chain.push(parent);
                         }
                     }
-                    for parent in candidate.direct_parents {
-                        if !existing.direct_parents.contains(&parent) {
-                            existing.direct_parents.push(parent);
+                    for parent in candidate.parents {
+                        if !existing.parents.contains(&parent) {
+                            existing.parents.push(parent);
                         }
                     }
                     continue;
@@ -1665,40 +1889,38 @@ impl NativeJar {
             .iter()
             .map(|c| &c.jar)
             .chain(roots)
-            .chain(&pack.host_dropped)
+            .chain(pack.host_dropped.iter().map(|dropped| &dropped.jar))
             .flat_map(candidate_keys_for_jar)
             .collect();
         let mut winners = select_fabric_candidates_in_pack(candidates, roots, Some(&pack))?;
         winners.sort_by_key(|c| c.order);
+        let proven = proven_host_dropped(&winners, roots, &pack);
+        let host_candidates = pack
+            .host_dropped
+            .iter()
+            .map(|dropped| HostCandidate {
+                keys: candidate_keys_for_jar(&dropped.jar),
+                version: candidate_version(&dropped.jar),
+                proven: proven.iter().any(|jar| std::ptr::eq(*jar, &dropped.jar)),
+            })
+            .collect();
         let archives = winners
             .into_iter()
-            .map(|c| SelectedArchive {
+            .map(|c| PackArchive {
                 origin: format!("{}!{}", c.parent, c.entry),
                 bytes: std::mem::take(&mut bytes[c.order]),
+                hash: c.hash,
+                parents: c.parents,
                 jar: c.jar,
-                entry: c.entry,
-                direct_parents: c.direct_parents,
             })
             .collect();
         Ok(PackSelection {
             archives,
             env_disabled: pack.env_disabled,
+            host_candidates,
             discovered_keys,
         })
     }
-}
-
-/// One nested archive [`NativeJar::selected_fabric_archives`] selected.
-pub struct SelectedArchive {
-    pub jar: NativeJar,
-    pub bytes: Vec<u8>,
-    /// `<parent chain>!<entry>`, the archive's class-path origin.
-    pub origin: String,
-    /// The `jars[].file` entry name in its parent, which is the zip entry's name: Fabric's
-    /// `ModCandidateImpl.localPath` (`ZipEntry.getName()` in `ModScanTask.computeNestedMods`).
-    pub entry: String,
-    /// See [`NestedCandidate::direct_parents`].
-    pub direct_parents: Vec<String>,
 }
 
 fn select_candidates(
@@ -1965,70 +2187,6 @@ mod tests {
         let selected = select_checked(&outer).unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].jar.fabric_id.as_deref(), Some("shared-lib"));
-    }
-
-    /// Every jar that bundles the same nested bytes is one of its direct parents, once, in the
-    /// order the walk met it: across root jars (`selected_fabric_archives`'s merge)
-    /// and within one root's walk (`discover`'s by-hash merge). A NESTED origin is answered only
-    /// for a single parent (`loader/fabric.rs`), so a lost parent would answer a wrong origin.
-    #[test]
-    fn a_nested_archive_keeps_every_direct_parent() {
-        let fabric = |id: &str, jars: &str| {
-            format!(r#"{{"schemaVersion":1,"id":"{id}","version":"1","jars":[{jars}]}}"#)
-        };
-        let leaf = zip_bytes(&jar(&[("fabric.mod.json", fabric("leaf", "").as_bytes())]));
-        let shared = zip_bytes(&jar(&[(
-            "fabric.mod.json",
-            fabric("shared", "").as_bytes(),
-        )]));
-        let only = zip_bytes(&jar(&[("fabric.mod.json", fabric("only", "").as_bytes())]));
-        let mid = |id: &str| {
-            zip_bytes(&jar(&[
-                (
-                    "fabric.mod.json",
-                    fabric(id, r#"{"file":"META-INF/jars/leaf.jar"}"#).as_bytes(),
-                ),
-                ("META-INF/jars/leaf.jar", &leaf),
-            ]))
-        };
-        let (mid_a, mid_b) = (mid("mid-a"), mid("mid-b"));
-        let first = jar(&[
-            (
-                "fabric.mod.json",
-                fabric(
-                    "first",
-                    r#"{"file":"META-INF/jars/a.jar"},{"file":"META-INF/jars/b.jar"},{"file":"META-INF/jars/shared.jar"},{"file":"META-INF/jars/only.jar"}"#,
-                )
-                .as_bytes(),
-            ),
-            ("META-INF/jars/a.jar", &mid_a),
-            ("META-INF/jars/b.jar", &mid_b),
-            ("META-INF/jars/shared.jar", &shared),
-            ("META-INF/jars/only.jar", &only),
-        ]);
-        let second = jar(&[
-            (
-                "fabric.mod.json",
-                fabric("second", r#"{"file":"META-INF/jars/shared.jar"}"#).as_bytes(),
-            ),
-            ("META-INF/jars/shared.jar", &shared),
-        ]);
-        let parents: BTreeMap<String, Vec<String>> =
-            NativeJar::selected_fabric_archives(&[first, second], "SERVER")
-                .unwrap()
-                .archives
-                .into_iter()
-                .map(|a| (a.jar.fabric_id.clone().unwrap(), a.direct_parents))
-                .collect();
-        let strings = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(parents["leaf"], strings(&["mid-a", "mid-b"]), "{parents:?}");
-        assert_eq!(
-            parents["shared"],
-            strings(&["first", "second"]),
-            "{parents:?}"
-        );
-        assert_eq!(parents["only"], strings(&["first"]), "{parents:?}");
-        assert_eq!(parents["mid-a"], strings(&["first"]), "{parents:?}");
     }
 
     #[test]
@@ -2671,7 +2829,7 @@ mod tests {
                         order: *order,
                         hash: 0,
                         parent_chain,
-                        direct_parents: Vec::new(),
+                        parents: vec![None],
                         neoforge_coordinate: None,
                         neoforge_artifact_version: None,
                         neoforge_version_range: None,
@@ -2811,7 +2969,7 @@ mod tests {
         let mut ids: Vec<&str> = selection
             .archives
             .iter()
-            .filter_map(|a| a.jar.fabric_id.as_deref())
+            .filter_map(|archive| archive.jar.fabric_id.as_deref())
             .collect();
         ids.sort();
         ids
@@ -2839,15 +2997,16 @@ mod tests {
                 ),
             ],
         );
-        let selection = NativeJar::selected_fabric_archives(&[root], "SERVER").unwrap();
+        let selection = NativeJar::selected_fabric_archives(&[root], "SERVER", &[]).unwrap();
         assert_eq!(selected_ids(&selection), ["cca-base"]);
         assert!(selection.discovered_keys.contains("cca-block"));
     }
 
     /// Real pack: whole-pack discovery drops a nested `fabric-api-base` (the host answers it),
     /// but Fabric's resolver saw it. Fabric API's newer networking module, `"fabric-api-base":
-    /// "*"`, beside Simple Voice Chat's older copy, is selected as the real loader selects it;
-    /// with no `fabric-api-base` anywhere, Decaf still cannot prove the dependency.
+    /// "*"`, beside Simple Voice Chat's older copy, is selected as the real loader selects it.
+    /// With no `fabric-api-base` anywhere, neither copy can be selected (B1: the host's ids are
+    /// not loader builtins), so both are left out, as Fabric leaves them out.
     #[test]
     fn pack_selection_proves_a_dependency_on_a_dropped_host_candidate() {
         let networking = |version: &str| {
@@ -2875,11 +3034,16 @@ mod tests {
             ],
         );
         let selection =
-            NativeJar::selected_fabric_archives(&[voice.clone(), api], "SERVER").unwrap();
+            NativeJar::selected_fabric_archives(&[voice.clone(), api], "SERVER", &[]).unwrap();
         let versions: Vec<_> = selection
             .archives
             .iter()
-            .map(|a| (a.jar.fabric_id.clone(), a.jar.fabric_version.clone()))
+            .map(|archive| {
+                (
+                    archive.jar.fabric_id.clone(),
+                    archive.jar.fabric_version.clone(),
+                )
+            })
             .collect();
         assert_eq!(
             versions,
@@ -2900,11 +3064,166 @@ mod tests {
             r#"{"schemaVersion":1,"id":"fabric-api","version":"0.168.0"}"#,
             &[("networking", &new)],
         );
-        let err = NativeJar::selected_fabric_archives(&[voice, api_without_base], "SERVER")
-            .err()
-            .unwrap();
+        let selection =
+            NativeJar::selected_fabric_archives(&[voice, api_without_base], "SERVER", &[]).unwrap();
+        assert!(selected_ids(&selection).is_empty());
+    }
+
+    /// B1 (`RealpackOracle resolve`, `host_module_without_fabric_api`): a nested module that
+    /// needs a Fabric API id, in a pack with no Fabric API, is left out. The host answering
+    /// for Fabric API does not make the real loader select it.
+    #[test]
+    fn pack_selection_leaves_out_a_module_needing_absent_fabric_api() {
+        let root = pack_root(
+            r#"{"schemaVersion":1,"id":"cca","version":"8"}"#,
+            &[(
+                "base",
+                r#"{"schemaVersion":1,"id":"cca-base","version":"8","depends":{"fabric-api-base":"*"}}"#,
+            )],
+        );
+        let selection = NativeJar::selected_fabric_archives(&[root], "SERVER", &[]).unwrap();
+        assert!(selected_ids(&selection).is_empty());
+    }
+
+    /// B2 (`orphan_of_pruned_parent`, `child_with_a_live_parent`): a nested mod is selected
+    /// only while a parent is. Pruning `mid` takes its only child `leaf` along; the same `leaf`
+    /// bytes nested in a second root keep it, through deduplication across roots.
+    #[test]
+    fn pack_selection_drops_a_child_whose_parents_are_all_left_out() {
+        let leaf = zip_bytes(&jar(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"leaf","version":"1"}"#.as_slice(),
+        )]));
+        let mid = zip_bytes(&jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"mid","version":"1","depends":{"nope":"*"},"jars":[{"file":"META-INF/jars/leaf.jar"}]}"#.as_slice(),
+            ),
+            ("META-INF/jars/leaf.jar", &leaf),
+        ]));
+        let r1 = jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"r1","version":"1","jars":[{"file":"META-INF/jars/mid.jar"}]}"#.as_slice(),
+            ),
+            ("META-INF/jars/mid.jar", &mid),
+        ]);
+        let r2 = jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"r2","version":"1","jars":[{"file":"META-INF/jars/leaf.jar"}]}"#.as_slice(),
+            ),
+            ("META-INF/jars/leaf.jar", &leaf),
+        ]);
+        let alone =
+            NativeJar::selected_fabric_archives(std::slice::from_ref(&r1), "SERVER", &[]).unwrap();
+        assert!(selected_ids(&alone).is_empty());
+        let both = NativeJar::selected_fabric_archives(&[r1, r2], "SERVER", &[]).unwrap();
+        assert_eq!(selected_ids(&both), ["leaf"]);
+        assert!(both.archives[0].parents.contains(&None));
+    }
+
+    /// B3 (`depends_on_client_only_root`): on a server, a nested `depends` on a client-only
+    /// root does not prune the dependent; Fabric turns it into a suggestion and loads it.
+    #[test]
+    fn pack_selection_keeps_a_module_depending_on_a_client_only_root() {
+        let root = pack_root(
+            r#"{"schemaVersion":1,"id":"srv","version":"1"}"#,
+            &[(
+                "helper",
+                r#"{"schemaVersion":1,"id":"helper","version":"1","depends":{"client":"*"}}"#,
+            )],
+        );
+        let without =
+            NativeJar::selected_fabric_archives(std::slice::from_ref(&root), "SERVER", &[])
+                .unwrap();
+        assert!(selected_ids(&without).is_empty());
+        let disabled = [("client".to_owned(), Some("1".to_owned()))];
+        let selection = NativeJar::selected_fabric_archives(&[root], "SERVER", &disabled).unwrap();
+        assert_eq!(selected_ids(&selection), ["helper"]);
+        assert_eq!(selection.env_disabled, disabled);
+    }
+
+    /// B4 (`unprovable_host_candidate`, `proven_host_candidate`): a host-provided candidate
+    /// answers a `depends` only when Decaf proves Fabric selects it. `fabric-api-base` needing
+    /// a missing mod is never selected, so `aaa_lib` 2.0.0, which needs it, is left out and
+    /// 1.0.0 is selected, as the real loader selects it. A selectable base selects 2.0.0.
+    #[test]
+    fn pack_selection_counts_only_proven_host_candidates() {
+        let api = |base: &str| {
+            pack_root(
+                r#"{"schemaVersion":1,"id":"fabric-api","version":"0.168.0"}"#,
+                &[("base", base)],
+            )
+        };
+        let aa = pack_root(
+            r#"{"schemaVersion":1,"id":"aa","version":"1"}"#,
+            &[(
+                "lib",
+                r#"{"schemaVersion":1,"id":"aaa_lib","version":"1.0.0"}"#,
+            )],
+        );
+        let bb = pack_root(
+            r#"{"schemaVersion":1,"id":"bb","version":"1"}"#,
+            &[(
+                "lib",
+                r#"{"schemaVersion":1,"id":"aaa_lib","version":"2.0.0","depends":{"fabric-api-base":"*"}}"#,
+            )],
+        );
+        let versions = |selection: &PackSelection| {
+            selection
+                .archives
+                .iter()
+                .map(|archive| archive.jar.fabric_version.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        let unprovable = api(
+            r#"{"schemaVersion":1,"id":"fabric-api-base","version":"2.1.0","depends":{"nope":"*"}}"#,
+        );
+        let selection = NativeJar::selected_fabric_archives(
+            &[unprovable, aa.clone(), bb.clone()],
+            "SERVER",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(versions(&selection), ["1.0.0"]);
+        assert!(!selection.host_candidates[0].proven);
+        let proven = api(r#"{"schemaVersion":1,"id":"fabric-api-base","version":"2.1.0"}"#);
+        let selection =
+            NativeJar::selected_fabric_archives(&[proven, aa, bb], "SERVER", &[]).unwrap();
+        assert_eq!(versions(&selection), ["2.0.0"]);
+        assert!(selection.host_candidates[0].proven);
+    }
+
+    /// B4: an unproven host-provided candidate with a constraint on the id being forced newest
+    /// may or may not be in Fabric's set, so the choice refuses instead of ignoring it.
+    #[test]
+    fn an_unproven_host_candidate_constraining_a_forced_copy_refuses() {
+        let api = pack_root(
+            r#"{"schemaVersion":1,"id":"fabric-api","version":"0.168.0"}"#,
+            &[(
+                "base",
+                r#"{"schemaVersion":1,"id":"fabric-api-base","version":"2.1.0","depends":{"nope":"*"},"breaks":{"aaa_lib":">=2"}}"#,
+            )],
+        );
+        let lib = |root: &str, version: &str| {
+            pack_root(
+                &format!(r#"{{"schemaVersion":1,"id":"{root}","version":"1"}}"#),
+                &[(
+                    "lib",
+                    &format!(r#"{{"schemaVersion":1,"id":"aaa_lib","version":"{version}"}}"#),
+                )],
+            )
+        };
+        let err = NativeJar::selected_fabric_archives(
+            &[api, lib("aa", "1.0.0"), lib("bb", "2.0.0")],
+            "SERVER",
+            &[],
+        )
+        .err()
+        .unwrap();
         assert!(
-            err.contains("cannot prove dependency fabric-api-base"),
+            err.contains("cannot prove whether Fabric selects it"),
             "{err}"
         );
     }
