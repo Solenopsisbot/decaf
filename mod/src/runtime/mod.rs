@@ -65556,10 +65556,14 @@ mandatory = true
         assert_eq!(class_of_value(&Value::Ref(None)), None);
     }
 
+    /// Fabric reads a document that starts with `schemaVersion` once, so a BOM is fine; one it
+    /// reads twice fails on the BOM (`fabric_json`).
     #[test]
     fn metadata_strips_a_utf8_bom() {
+        assert!(parse_metadata("\u{feff}{\"id\":\"demo\",\"version\":\"1\"}").is_err());
         let (id, version, entrypoints, required) =
-            parse_metadata("\u{feff}{\"id\":\"demo\",\"version\":\"1\"}").unwrap();
+            parse_metadata("\u{feff}{\"schemaVersion\":1,\"id\":\"demo\",\"version\":\"1\"}")
+                .unwrap();
         assert_eq!(id.as_deref(), Some("demo"));
         assert_eq!(version.as_deref(), Some("1"));
         assert!(entrypoints.is_empty());

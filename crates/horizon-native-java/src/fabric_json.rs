@@ -10,7 +10,10 @@
 //! value:
 //!
 //! - a raw U+0000..U+001F inside a string, keys included, becomes its escape;
-//! - a leading byte-order mark (U+FEFF) is dropped;
+//! - a leading byte-order mark (U+FEFF) is dropped, but only when Fabric reads the document
+//!   once: its first key other than `$schema` is `schemaVersion`. Otherwise
+//!   `ModMetadataParser.readModMetadata` rewinds the reader to read it again, and Gson then
+//!   fails on the BOM, so Decaf refuses;
 //! - the escape `\'` reads as `'`;
 //! - a backslash followed by a raw line feed reads as a line feed;
 //! - anything after the root object (garbage, whitespace, a second object) is ignored.
@@ -29,6 +32,12 @@
 //! - A document nested deeper than `serde_json`'s limit.
 //! - A `\u` escape that is a lone surrogate.
 //! - A root that is not an object, which Fabric refuses too.
+//! - A `schemaVersion` that is not an integer literal. Fabric refuses a string, and reads a
+//!   number with `nextInt`, which takes `1.0` but not `1.5`; Decaf refuses every non-integer.
+//!
+//! Fabric's V1 parser also refuses a `custom` that is not an object ("Custom values must be in
+//! an object"), and so does Decaf. A document with no `schemaVersion` goes to the V0 parser,
+//! which ignores `custom`.
 //!
 //! Invalid UTF-8 never reaches this reader as text: Fabric replaces it with U+FFFD and Decaf
 //! does not model that replacement. [`fabric_mod_json`] refuses it.
@@ -53,6 +62,7 @@ pub fn fabric_mod_json(bytes: &[u8]) -> Result<Value, String> {
 
 /// [`fabric_mod_json`] for a document already decoded as UTF-8.
 pub fn fabric_mod_json_text(text: &str) -> Result<Value, String> {
+    let bom = text.starts_with('\u{feff}');
     let text = lenient_json_text(text);
     // Fabric reads one root value and ignores whatever follows it: take the first value off
     // the stream and never ask for the end of input.
@@ -61,10 +71,33 @@ pub fn fabric_mod_json_text(text: &str) -> Result<Value, String> {
         .next()
         .ok_or_else(|| "fabric.mod.json is empty".to_owned())?
         .map_err(|e| e.to_string())?;
-    if !value.is_object() {
+    let Some(root) = value.as_object() else {
         return Err("the root of fabric.mod.json is not an object".to_owned());
-    }
+    };
     refuse_duplicate_keys(&text)?;
+    // `ModMetadataParser.readModMetadata` (javap): the first key other than `$schema`
+    // (`IGNORED_KEYS`) is `schemaVersion`, or Fabric rewinds and reads the document again.
+    // Key order is the document's (`serde_json`'s `preserve_order`).
+    let read_once = root
+        .keys()
+        .find(|key| *key != "$schema")
+        .map(String::as_str)
+        == Some("schemaVersion");
+    if bom && !read_once {
+        return Err(
+            "a byte-order mark before a document Fabric reads twice (`schemaVersion` missing or not the first key); Fabric's reader fails on the rewind"
+                .to_owned(),
+        );
+    }
+    let schema = match root.get("schemaVersion") {
+        None => 0,
+        Some(version) => version.as_u64().ok_or_else(|| {
+            format!("\"schemaVersion\" is {version}, not an integer; Decaf reads only an integer")
+        })?,
+    };
+    if schema == 1 && root.get("custom").is_some_and(|custom| !custom.is_object()) {
+        return Err("Custom values must be in an object".to_owned());
+    }
     Ok(value)
 }
 
@@ -247,9 +280,19 @@ mod tests {
                 "del\u{7f}",
             ),
             (
-                b"\xef\xbb\xbf{\"id\":\"demo\",\"description\":\"bom\"}",
+                b"\xef\xbb\xbf{\"schemaVersion\":1,\"id\":\"demo\",\"version\":\"1\",\"description\":\"bom\"}",
                 "demo",
                 "bom",
+            ),
+            (
+                b"\xef\xbb\xbf{\"$schema\":\"x\",\"schemaVersion\":1,\"id\":\"demo\",\"description\":\"bom\"}",
+                "demo",
+                "bom",
+            ),
+            (
+                b"{\"id\":\"demo\",\"description\":\"v0\",\"custom\":[1]}",
+                "demo",
+                "v0",
             ),
             (br#"{"id":"demo","description":"it\'s"}"#, "demo", "it's"),
             (
@@ -310,6 +353,16 @@ mod tests {
             b"{\"id\":\"demo\\u12\"}",
             b"{\"id\":}",
             b"{\"id\":\"a\\\rb\"}",
+            // A BOM, then a rewind: `schemaVersion` missing, or not the first key.
+            b"\xef\xbb\xbf{\"id\":\"demo\",\"description\":\"bom\"}",
+            b"\xef\xbb\xbf{\"id\":\"demo\",\"schemaVersion\":1}",
+            // A V1 `custom` that is not an object.
+            b"{\"schemaVersion\":1,\"id\":\"demo\",\"custom\":[1]}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\",\"custom\":null}",
+            b"{\"id\":\"demo\",\"custom\":\"x\",\"schemaVersion\":1}",
+            // A `schemaVersion` that is not a number, or not an integer.
+            b"{\"schemaVersion\":\"1\",\"id\":\"demo\"}",
+            b"{\"id\":\"demo\",\"schemaVersion\":1.5}",
         ];
         for bytes in rejected {
             assert!(

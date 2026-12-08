@@ -289,8 +289,15 @@ impl NativeJar {
             .resource_bytes
             .get("fabric.mod.json")
             .ok_or_else(|| crate::NativeError::Metadata("missing fabric.mod.json".into()))?;
-        let (fabric_id, fabric_version, _, required_mods) =
-            crate::parse_metadata(&String::from_utf8_lossy(bytes))?;
+        // The shared reader's strict UTF-8 rule (`fabric_json::fabric_mod_json`): Fabric
+        // replaces invalid bytes and Decaf does not model that, so it refuses, not reads
+        // a lossy copy.
+        let text = std::str::from_utf8(bytes).map_err(|e| {
+            crate::NativeError::Metadata(format!(
+                "fabric.mod.json is not UTF-8 ({e}); Fabric replaces it and Decaf does not model the replacement"
+            ))
+        })?;
+        let (fabric_id, fabric_version, _, required_mods) = crate::parse_metadata(text)?;
         Ok(Self {
             fabric_id,
             fabric_version,
