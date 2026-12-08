@@ -3,8 +3,8 @@ import net.fabricmc.loader.api.metadata.version.VersionPredicate;
 
 /**
  * The real Fabric Loader's answer to "does version {@code args[0]} satisfy each range?", for
- * {@code loader::fabric::predicate_holds} (src/loader/fabric.rs). Run with the source launcher
- * and the real loader jar, which is never committed:
+ * {@code mixin::compat::admits} (src/mixin/compat.rs, whose tests hold the table this checks).
+ * Run with the source launcher and the real loader jar, which is never committed:
  *
  * <pre>java -cp fabric-loader-0.20.1.jar PredicateOracle.java 0.5.5 '>=0.5.5' '~0.4.0' ...</pre>
  *
