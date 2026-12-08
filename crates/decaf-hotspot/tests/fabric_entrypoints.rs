@@ -1085,7 +1085,10 @@ public class Charsets {
     let oracle = String::from_utf8(oracle.stdout).unwrap();
     let mut lines = oracle.lines();
     let checked: usize = lines.next().unwrap().parse().unwrap();
-    assert!(checked > 10_000, "displayName checked in only {checked} pairs");
+    assert!(
+        checked > 10_000,
+        "displayName checked in only {checked} pairs"
+    );
     let expected = lines.next().unwrap().to_string();
     // The JDK's own answers, not this test's guesses: pin a few so a wrong oracle shows.
     assert!(
@@ -1179,8 +1182,9 @@ public class Main {{
         assert!(
             census["reason"]
                 .as_str()
-                .is_some_and(|why| why
-                    .contains(&format!("unknown value from counted host call {call} was used"))),
+                .is_some_and(|why| why.contains(&format!(
+                    "unknown value from counted host call {call} was used"
+                ))),
             "{census}"
         );
     }
