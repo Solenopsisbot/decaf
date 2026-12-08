@@ -755,7 +755,8 @@ mod tests {
             for source in std::fs::read_dir(dir).unwrap() {
                 let path = source.unwrap().path();
                 if path.is_dir() {
-                    if path.ends_with("mixin/impl") {
+                    // decaf.rt.logging.impl needs the logging jars, which no parent here serves.
+                    if path.ends_with("mixin/impl") || path.ends_with("logging/impl") {
                         continue;
                     }
                     java_sources(&path, out);

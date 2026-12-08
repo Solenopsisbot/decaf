@@ -763,6 +763,7 @@ fn build_surface(work: &Path) {
             text.ends_with(".java")
                 && !text.contains("/fixtures/")
                 && !text.contains("/mixin/impl/")
+                && !text.contains("/logging/impl/")
         })
         .collect();
     sources.extend(

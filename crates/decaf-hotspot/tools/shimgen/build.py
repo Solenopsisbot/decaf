@@ -101,9 +101,10 @@ def main():
         classes = stage / 'classes'
         runtime = here.parents[1] / 'java/decaf/rt'
         # H7's decaf.rt.mixin.impl compiles only against the Mixin jars, and generating shims
-        # does not use it, so it is left out as tests/neoforge/build.sh leaves it out.
+        # does not use it, so it is left out as tests/neoforge/build.sh leaves it out; so is
+        # decaf.rt.logging.impl, which compiles only against the logging jars.
         sources = [p for p in sorted(runtime.rglob('*.java'))
-                   if 'mixin/impl' not in p.relative_to(runtime).as_posix()]
+                   if not any(part in p.relative_to(runtime).as_posix() for part in ('mixin/impl', 'logging/impl'))]
         subprocess.run(['javac', '--release', '25', '-d', classes, *sources,
                         *sorted(here.glob('*.java'))], check=True)
         inputs, origins = [], []

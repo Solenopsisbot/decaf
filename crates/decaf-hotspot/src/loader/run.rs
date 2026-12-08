@@ -173,6 +173,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             open_ms = ms(t);
             rss_after_open = rss();
         } else {
+            super::install_game_logging(env, if server { "SERVER" } else { "CLIENT" })?;
             let mut paths = vec![path.display().to_string()];
             extract_nested(&path, &nested_dir, &mut paths)?;
             let jjars = jstrings(env, &paths)?;

@@ -565,7 +565,7 @@ is a library's. Five kinds:
 - **REFUSE**: raw memory and native code, `org.lwjgl.system` (`MemoryUtil`), oshi (its `util.tuples` pass) and
   JNA. No count can describe what they did.
 - **COUNT**: libraries for the host. Guava `io` and `util.concurrent`, commons-io, netty except its buffers,
-  log4j `core` (the appenders), the rest of `org.apache` but commons-lang3, the rest of LWJGL, and the real game's
+  log4j `core` (the appenders; "Game logging"), the rest of `org.apache` but commons-lang3, the rest of LWJGL, and the real game's
   libraries the harness has no jars for (authlib, Jackson, ICU, jopt-simple, lz4 and so on). Every member counts;
   every constructor refuses, since a constructor has no value to count.
   Minecraft's `com.mojang:logging` (`LogUtils`) is
@@ -573,7 +573,7 @@ is a library's. Five kinds:
   sees the class as on a real server. It stays COUNT: `LogUtils.getLogger()` answers a log4j-backed logger there,
   and the parent's slf4j has no provider (it binds NOP), so running it would answer wrongly.
 - **TAINT**: in-memory libraries with a few members that reach the host. Guava's other packages, Gson, fastutil,
-  JOML, slf4j, the log4j API, netty buffers, commons-lang3, brigadier, DataFixerUpper, Mojang serialization and
+  JOML, slf4j, the log4j API and its slf4j binding, netty buffers, commons-lang3, brigadier, DataFixerUpper, Mojang serialization and
   night-config. `LibraryMembers` lists the members that count or refuse, and everything else in an analysed
   package passes. A TAINT package the generator never saw counts.
   One stopgap sits on top, from the real-pack review round: a mod's own call to any member of slf4j's
@@ -642,7 +642,8 @@ From the harness's pinned jars it gates a little under 2,900 members (2,032 coun
 effects: night-config's `GenericBuilder#build` (BetterF3, NeoForge's configs), netty's
 `Unpooled#wrappedBuffer(ByteBuffer)` (refused, e4mc) and fastutil's `IntArrays#stabilize` (sodium). `new Gson()`,
 `GsonBuilder#create`, `ImmutableList.of`, `CacheBuilder#build`, `IntArrayList`, `RecordCodecBuilder`,
-`LoggerFactory.getLogger`, `LogManager.getLogger` and `new Matrix4f` all pass. `Unpooled.buffer` passes too,
+`LoggerFactory.getLogger`, `LogManager.getLogger` (the game's real binding, "Game logging") and `new Matrix4f`
+all pass. `Unpooled.buffer` passes too,
 but only through the abstract-dispatch gap below.
 
 `scripts/fetch_gamelibs.sh` (sourced by `fetch_inputs.sh`) fetches oshi, JNA and LWJGL by pinned SHA-256 for the
@@ -673,6 +674,110 @@ Remaining gaps:
 - Library reads of the environment and clock, and library console output, are not counted.
 - Gson can construct any class with a no-argument constructor, mod or JDK. Constructing a gated JDK class that way
   runs its constructor unchecked.
+
+## Game logging
+
+Minecraft binds slf4j to Log4j: `log4j-slf4j2-impl` and `log4j-core` sit on its class path next to `slf4j-api` and
+`log4j-api`. The parent class path used to have only the two APIs. slf4j then handed a mod `NOPLogger` (name
+`NOP`, every level off, arguments never formatted), `BasicMarker` and an MDC that forgot every value, and log4j-api
+fell back to its `SimpleLogger`. Those answers passed, and the game gives none of them. A stopgap on
+`hotspot-realpack-loader` (`LibraryPolicy.slf4jBinding`) counted every mod call into `LoggerFactory`, `MarkerFactory`
+and `MDC`. This section is the real fix.
+
+**The jars.** `scripts/fetch_logging.sh` (sourced by `fetch_inputs.sh`) puts `log4j-core` and `log4j-slf4j2-impl`
+2.26.0 in `scratch/libs`, pinned by SHA-256, and checks that the `log4j-api` 2.26.0 and `slf4j-api` 2.0.17 from
+`libs.tgz` are the game's. The versions and hashes come from the real Fabric 26.3 server's library list
+(`crates/horizon-native-java/src/fabric_server_bootstrap_classes_26_3.txt`), and NeoForge 26.3.0.101's
+`unix_args.txt` names the same versions. Maven Central's jars are byte-identical to the game's. Nothing is
+fetched from Mojang.
+
+**The configuration.** `decaf.rt.logging.GameLogging` installs what the real launcher installs. Each
+configuration is built with Log4j's own classes (levels, `MarkerFilter`, `ThresholdFilter`, `RegexFilter`,
+`PatternLayout`), so Log4j itself makes every level and filter decision. The launcher picks it, and the choice
+differs by loader and side:
+
+| `GameLogging.Config` | Who uses it | Real source |
+|---|---|---|
+| `SERVER` | A vanilla or Fabric dedicated server (`fabric::Plan::open`, side `SERVER`) | `log4j2.xml` in Mojang's `com.mojang:logging:1.7.12`, which Log4j finds on the class path (nothing sets `log4j.configurationFile`). Root INFO with a `NETWORK_PACKETS` DENY marker filter. Appenders: SysOut, File, ServerGuiConsole, Tracy |
+| `FML_SERVER` | A NeoForge dedicated server (`loader::neoforge`) | FML's `net/neoforged/fml/startup/log4j2.xml` (fancymodloader loader 12.0.12), installed by `Entrypoint.overwriteLoggingConfiguration`, which also sets `log4j2.disable.jmx`. Root ALL; configuration filters: WARN and above ACCEPT, twelve markers DENY, `FORGEMOD`/`LOADING`/`CORE` ACCEPT. INFO for `com.mojang`, `net.minecraft` and FML's `ClassTransformer`; netty's two regex filters. Console, ServerGuiConsole and File at INFO, DebugFile at DEBUG. The `${sys:forge.logging.*}` lookups take their defaults |
+| `CLIENT` | Either loader's client (`--kind client`, `fabric-client`) | The launcher's `-Dlog4j.configurationFile=client-1.21.2.xml` (the 26.3 version JSON's `logging.client`), which FML keeps. Root INFO with the same marker filter. Appenders: SysOut (`LegacyXMLLayout`), File, Tracy |
+
+A launcher installs its configuration before the first mod loader opens. `Boundary.initializeLogging`, which every
+`ModClassLoader` runs, falls back to the dedicated server's configuration for whichever loader's shims the parent
+serves.
+
+**Silent appenders.** Each real appender becomes `Log4jBinding.Silent`, with the same name, level and layout
+pattern. It formats each event exactly as the real appender does and then writes the text nowhere. Formatting is
+the part a mod can observe. Log4j calls the mod's objects while it formats: `toString` of a parameter it
+formats lazily, a mod `Message`'s `getFormattedMessage` once per appender, and a mod `Throwable`'s `getMessage`,
+`getLocalizedMessage` and `getStackTrace` once per appender that renders it. The stand-ins differ from the real
+appenders only where a mod cannot look:
+- the bytes go nowhere: no console, no `logs/latest.log`, no GUI queue;
+- Tracy is left out. On a server, and on a client without `--tracy`, it has no listener, and
+  `LogListeners.Target.post` returns before formatting;
+- FML's `%highlightForge` and terminalconsoleappender's `%minecraftFormatting` only rewrite the text their inner
+  pattern produced, so the inner pattern is kept. FML's `%tEx` is `Log4jBinding.FmlThrowable`: core's
+  `ThrowableProxy` rendering, as FML's converter calls it, with a plain text renderer in place of FML's
+  `ExtraDataTextRenderer` (which only appends transformer audit text);
+- Mojang's `LegacyXMLLayout` is `Log4jBinding.legacyXml`: the calls it makes on the event, in order;
+- there is no JVM shutdown hook. Decaf owns the process's shutdown.
+
+The appenders also format the event's timestamp and thread name. A mod never sees that text.
+
+**Why the answers are the game's.** `tests/logging/LogRows.java` asks 74 questions. They cover logger names and
+classes, every level with and without the game's markers, how often each argument, message and throwable is
+formatted (counted by the probe's own `toString`, `getFormattedMessage` and `getStackTrace`), event-builder
+classes, marker identity and links, the MDC and Log4j's `ThreadContext`. `tests/logging/oracle/oracle.sh` ran
+the probe as a mod on the real Fabric 26.3 server and the real NeoForge 26.3.0.101 server (each under
+`unshare -rn`), and under the launcher's client configuration. Its rows are `tests/logging/*.txt`, and the three
+configurations differ a lot. A Fabric server never formats a debug argument and renders a throwable three times
+(`3/3/3`). On NeoForge, debug and trace are on, marker filters decide, and a throwable is read `5/4/5`. The
+client's XML layout asks a `MultiformatMessage` for its formats. `tests/game_logging.rs` installs each
+configuration in a plain JVM and gets every row exactly, with nothing on stdout or stderr.
+`fabric_mods_log_through_the_games_log4j` (tests/mixin.rs) and `neoforge_mods_log_through_fmls_configuration`
+(tests/neoforge.rs) run the same probe as a Decaf mod and get every row but the counted ones below.
+
+**Nothing a mod supplies changes it.** `GameLogging.install` runs on the parent with the parent as the thread's
+context loader. It sets the `ConfigurationFactory` programmatically, so Log4j never looks up `log4j2.xml`,
+`log4j2-test.xml` or a `log4j2.configurationFile`, and every context gets the same configuration, including one a
+later call creates. Log4j's properties (`log4j2.component.properties`), its provider and plugin registries, and
+slf4j's provider, MDC adapter and marker factory are all read and bound there, once, from the parent. A mod's
+own copies are never consulted. `a_mods_logging_configuration_changes_nothing` bundles a `log4j2.xml`, a
+`log4j2-test.xml`, a component properties file that names another configuration, factory, context selector and
+context factory, and service files for both providers. Every answer stays the same, and nothing prints.
+`log4j-core` stays a COUNT family: a mod cannot reach `LoggerContext`, `Configuration`, `Configurator`, an
+appender or a `LoggerConfig` except through a counted call.
+
+**Counted state.** Some answers come from the game's logging state at that moment, not from the configuration, so
+they count (`LibraryPolicy.gameLoggingState`):
+- `LogManager.getContext`, `getFactory`, `setFactory` and `shutdown`, every `LoggerContextFactory` and
+  `spi.LoggerContext` member, and the adapter's routes to a context (`AbstractLoggerAdapter`'s and
+  `Log4jLoggerFactory`'s `getContext`, `getLoggerContexts`, `getLoggersInContext`, `contextShutdown` and `close`).
+  Which context a caller gets is the context selector's choice (FML's `MLClassLoaderContextSelector`), and a context
+  answers `hasLogger` for the game's loggers;
+- `LogManager.exists`, `MarkerManager.exists` and `clear`, and `IMarkerFactory.exists` and `detachMarker`: which
+  loggers and markers the game has made so far;
+- `StatusLogger.getStatusData`: the launch's buffered status messages.
+
+**Markers the game links.** Named markers live in one global registry, and the game links some of them.
+`net.minecraft.network.Connection`'s static initializer makes `NETWORK_PACKETS` a child of `NETWORK`, and
+`PACKET_RECEIVED` and `PACKET_SENT` children of `NETWORK_PACKETS`. On both real servers none of these links exists
+yet when mods initialize (the oracle's `link.*` rows). They appear once anything loads `Connection`, which another
+mod's code may do, and they change `contains`, `hasReferences` and the `NETWORK_PACKETS` filter's decision for a
+child. Decaf runs no game class initializers. A mod's lookup by one of those three names therefore counts
+(`GameMarkers`, a MODEL on `MarkerFactory.getMarker`, `IMarkerFactory.getMarker`, `Log4jMarkerFactory.getMarker`
+and `getLog4jMarker`, and the `MarkerManager.getMarker` overloads), and every other lookup runs as is. On
+NeoForge, FML's `Logging` class gives `FORGEMOD` the parent `LOADING` before any mod loads, so the `FML_SERVER`
+install does the same (the real server answers `FORGEMOD[ LOADING ]`).
+
+Remaining gaps:
+- A mod's own `org.slf4j.Marker` implementation (not the binding's `Log4jMarker`) passed to a logger is converted
+  through the registry by its name inside `Log4jLogger`, which no site sees. One named `PACKET_SENT` or
+  `PACKET_RECEIVED` gets a filter decision that depends on whether `Connection` has loaded.
+- Cross-mod state: one mod's markers, `ThreadContext` entries and logger levels are visible to the next mod in the
+  same JVM, as in the game. Decaf's per-jar verdicts run each mod alone.
+- Log4j's `PropertiesUtil` reads the host's system properties, as the other libraries' reads of the environment do
+  ("Game libraries").
 
 ## Scope and remaining gaps
 

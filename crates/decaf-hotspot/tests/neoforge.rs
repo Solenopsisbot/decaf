@@ -384,3 +384,124 @@ fn interpreter_binary(root: &Path) -> PathBuf {
         .next_back()
         .expect("native probe executable")
 }
+
+/// Game logging (docs/hotspot/sandbox.md, "Game logging"): a NeoForge mod's constructor reads
+/// the rows of `tests/logging/LogRows.java` through FML's logging configuration, which Decaf
+/// installs for a NeoForge server (root ALL, FML's marker filters, `FORGEMOD` a child of
+/// `LOADING`). Every row is the real NeoForge 26.3.0.101 server's, but the ones whose calls
+/// Decaf counts. Needs the logging jars of `scripts/fetch_logging.sh` (`scratch/libs`).
+#[test]
+fn neoforge_mods_log_through_fmls_configuration() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let libs = std::env::var_os("DECAF_MIXIN_LIBS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("../../scratch/libs"));
+    let jars: Vec<PathBuf> = [
+        "log4j-api-2.26.0.jar",
+        "log4j-core-2.26.0.jar",
+        "log4j-slf4j2-impl-2.26.0.jar",
+        "slf4j-api-2.0.17.jar",
+    ]
+    .iter()
+    .map(|name| libs.join(name))
+    .collect();
+    if jars.iter().any(|jar| !jar.is_file()) {
+        let note = format!("skipped: no logging jars in {}", libs.display());
+        assert!(std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(), "{note}");
+        eprintln!("{note}");
+        return;
+    }
+    let temp = build();
+    let work = temp.path();
+    let jars_cp = std::env::join_paths(&jars).unwrap().into_string().unwrap();
+    let javac = |cp: &str, out: &str, sources: &[PathBuf]| {
+        let result = Command::new("javac")
+            .current_dir(work)
+            .args([
+                "--release",
+                "25",
+                "-nowarn",
+                "-proc:none",
+                "-cp",
+                cp,
+                "-d",
+                out,
+            ])
+            .args(sources)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    // tests/neoforge/build.sh leaves the binding out; this parent serves the logging jars.
+    javac(
+        &format!("runtime:{jars_cp}"),
+        "logging-impl",
+        &[root.join("java/decaf/rt/logging/impl/Log4jBinding.java")],
+    );
+    fs::create_dir_all(work.join("probe-src")).unwrap();
+    let mod_class = work.join("probe-src/NeoProbe.java");
+    fs::write(
+        &mod_class,
+        "package probe; @net.neoforged.fml.common.Mod(\"logprobe\") public class NeoProbe { \
+         public NeoProbe() { throw new AssertionError(\"OBSERVED \" + LogRows.rows(false).replace('\\n', ';')); } }",
+    )
+    .unwrap();
+    javac(
+        &format!("annotations:{jars_cp}"),
+        "probe/classes",
+        &[root.join("tests/logging/LogRows.java"), mod_class],
+    );
+    fs::create_dir_all(work.join("probe/classes/META-INF")).unwrap();
+    fs::write(
+        work.join("probe/classes/META-INF/neoforge.mods.toml"),
+        "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"logprobe\"\nversion=\"1\"\n",
+    )
+    .unwrap();
+    let jarred = Command::new("jar")
+        .current_dir(work)
+        .args(["cf", "logprobe.jar", "-C", "probe/classes", "."])
+        .status()
+        .unwrap();
+    assert!(jarred.success());
+
+    let report = report(
+        Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+            .current_dir(work)
+            .args(["run", "--kind", "neoforge", "--facts"])
+            .arg(root.join("tests/neoforge/facts.txt"))
+            .args(["--cp", &format!("runtime:logging-impl:shims:{jars_cp}")])
+            .arg("logprobe.jar"),
+    );
+    const COUNTED: [&str; 8] = [
+        "link.NETWORK_PACKETS",
+        "link.PACKET_RECEIVED",
+        "link.PACKET_SENT",
+        "slf4j.levels.NETWORK_PACKETS",
+        "format.info.NETWORK_PACKETS",
+        "format.warn.NETWORK_PACKETS",
+        "log4j.format.NETWORK_PACKETS",
+        "marker.exists",
+    ];
+    let expected: String = fs::read_to_string(root.join("tests/logging/neoforge-server.txt"))
+        .unwrap()
+        .lines()
+        .filter(|line| !COUNTED.contains(&line.split('=').next().unwrap()))
+        .map(|line| format!("{line};"))
+        .collect();
+    let failures = failed(&report);
+    assert_eq!(failures.len(), 1, "{report}");
+    let seen = failures[0]
+        .split("OBSERVED ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(seen, expected, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        Value::Array(vec![]),
+        "{report}"
+    );
+}

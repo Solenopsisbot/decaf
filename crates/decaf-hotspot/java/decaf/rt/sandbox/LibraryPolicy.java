@@ -55,6 +55,8 @@ final class LibraryPolicy {
         {"io/netty/", Family.COUNT},
         {"org/apache/logging/log4j/core/", Family.COUNT},
         {"org/apache/logging/log4j/", Family.TAINT},
+        // log4j-slf4j2-impl, the game's slf4j binding (decaf.rt.logging.GameLogging).
+        {"org/apache/logging/slf4j/", Family.TAINT},
         {"org/apache/commons/lang3/", Family.TAINT},
         {"org/apache/", Family.COUNT},
         {"org/lwjgl/", Family.COUNT},
@@ -130,7 +132,9 @@ final class LibraryPolicy {
             case PASS -> Action.PASS;
             case COUNT -> counted(name);
             case TAINT -> {
-                if (slf4jBinding(owner)) yield counted(name);
+                if (gameLoggingState(owner, name)) yield counted(name);
+                // A marker lookup by name counts for the names the game links (GameMarkers).
+                if (GameMarkers.lookup(owner, name)) yield Action.MODEL;
                 int slash = owner.lastIndexOf('/');
                 if (!LibraryMembers.analysed(owner.substring(0, Math.max(slash, 0)))) yield counted(name);
                 yield LibraryMembers.action(owner, name, type);
@@ -139,23 +143,54 @@ final class LibraryPolicy {
     }
 
     /**
-     * Stopgap (real-pack review): slf4j's static entry points whose answer depends on the bound
-     * provider. The real game binds slf4j to Log4j ({@code log4j-slf4j2-impl}); Decaf's parent
-     * class path has slf4j-api with no provider, so {@code LoggerFactory.getLogger} hands out
-     * {@code NOPLogger} (wrong {@code getName}, {@code isXEnabled} and {@code getClass}),
-     * {@code MarkerFactory} a {@code BasicMarker} instead of Log4j's, and {@code MDC} the
-     * {@code NOPMDCAdapter}, which forgets every value. A mod's own call to any member of these
-     * classes counts, so the run says it got a placeholder rather than running clean on a NOP
-     * answer. Exact classes and their nested classes ({@code MDC$MDCCloseable}); the rest of
-     * slf4j hands out nothing provider-bound and stays with {@link LibraryMembers}. Gated here,
-     * not as a COUNT family, so {@code LibraryGen}'s analysis of library code is unchanged:
-     * library code that reaches these still passes, which is the gap this stopgap leaves.
+     * Logging members whose answer is the game's logging state rather than the call's
+     * (docs/hotspot/sandbox.md, "Game logging"). Decaf binds slf4j to the game's Log4j with the
+     * game's levels and filters ({@code decaf.rt.logging.GameLogging}), so a logger, its levels,
+     * a marker and the MDC answer as in the game. These do not:
+     * <ul>
+     * <li>{@code LogManager.getContext} (every overload), {@code getFactory}, {@code setFactory}
+     *     and {@code shutdown}, and the {@code LoggerContextFactory} they reach: which
+     *     {@code LoggerContext} a caller gets depends on the launcher's context selector (FML's
+     *     {@code MLClassLoaderContextSelector} gives game-layer classes their own), and a context
+     *     for a new class loader or configuration location reads a configuration; a shutdown stops
+     *     the game's logging.
+     * <li>{@code LogManager.exists}, {@code MarkerManager.exists} and slf4j's
+     *     {@code IMarkerFactory.exists} and {@code detachMarker}: whether the game already made a
+     *     logger or marker by that name (Minecraft's {@code Connection} makes {@code NETWORK} and
+     *     {@code NETWORK_PACKETS} when it first loads).
+     * <li>{@code StatusLogger.getStatusData}: the status messages the launch buffered so far.
+     * <li>Every member of {@code spi.LoggerContext}, and the binding's ways to one:
+     *     {@code AbstractLoggerAdapter}'s (and so {@code Log4jLoggerFactory}'s) {@code getContext},
+     *     {@code getLoggerContexts}, {@code getLoggersInContext}, {@code contextShutdown} and
+     *     {@code close}. A context answers {@code hasLogger} for the game's loggers, holds the
+     *     game's shared objects ({@code putObject}), and closing the adapter drops the loggers the
+     *     game holds.
+     * <li>{@code MarkerManager.clear}: it empties the registry the game's markers live in.
+     * </ul>
+     * Matched on the declaring owner: a call through a mod's subclass or implementation resolves
+     * to the library class that declares the member ({@code Rewrite#resolve}, a gated parent), so
+     * {@code class L extends LogManager} reaches the same rule; a mod's own override is the mod's
+     * code and runs as such.
      */
-    static boolean slf4jBinding(String owner) {
-        for (String bound : new String[] {"org/slf4j/LoggerFactory", "org/slf4j/MarkerFactory", "org/slf4j/MDC"}) {
-            if (owner.equals(bound) || owner.startsWith(bound + "$")) return true;
-        }
-        return false;
+    static boolean gameLoggingState(String owner, String name) {
+        return switch (owner) {
+            case "org/apache/logging/log4j/LogManager" -> switch (name) {
+                case "getContext", "getFactory", "setFactory", "shutdown", "exists" -> true;
+                default -> false;
+            };
+            case "org/apache/logging/log4j/spi/LoggerContextFactory" -> true;
+            case "org/apache/logging/log4j/MarkerManager" -> name.equals("exists") || name.equals("clear");
+            case "org/apache/logging/log4j/spi/LoggerContext" -> true;
+            case "org/apache/logging/log4j/spi/AbstractLoggerAdapter", "org/apache/logging/slf4j/Log4jLoggerFactory" ->
+                    switch (name) {
+                        case "getContext", "getLoggerContexts", "getLoggersInContext", "contextShutdown", "close" -> true;
+                        default -> false;
+                    };
+            case "org/slf4j/IMarkerFactory", "org/apache/logging/slf4j/Log4jMarkerFactory" ->
+                    name.equals("exists") || name.equals("detachMarker");
+            case "org/apache/logging/log4j/status/StatusLogger" -> name.equals("getStatusData");
+            default -> false;
+        };
     }
 
     /** A counted member; a constructor has no value to count, so it refuses. */

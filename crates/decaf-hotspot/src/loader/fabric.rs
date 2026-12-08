@@ -166,6 +166,14 @@ impl Plan {
     /// entrypoints the same way (docs/hotspot/mixin.md, "For launchers").
     pub fn open(&mut self, env: &mut JNIEnv, facts: &JObject) -> Result<(), String> {
         crate::mixin::register(env)?;
+        // Fabric leaves Log4j to Mojang's log4j2.xml on a server and the launcher's
+        // client-1.21.2.xml on a client (docs/hotspot/sandbox.md, "Game logging").
+        let logging = if self.side == "CLIENT" {
+            "CLIENT"
+        } else {
+            "SERVER"
+        };
+        super::install_game_logging(env, logging)?;
         let jars = crate::jstrings(env, &self.paths)?;
         let refused = crate::jstrings(env, &self.refused_classes)?;
         let counted = crate::jstrings(env, &self.counted_classes)?;

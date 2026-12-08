@@ -90,6 +90,8 @@ pub fn run(
         let _session = bridge::install(state);
 
         let t = Instant::now();
+        // FML installs its own log4j2.xml on a server; a client keeps the launcher's.
+        super::install_game_logging(env, if server { "FML_SERVER" } else { "CLIENT" })?;
         let jjars = crate::jstrings(env, &paths.paths)?;
         let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
         env.call_static_method(

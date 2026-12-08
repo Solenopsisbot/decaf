@@ -13,3 +13,5 @@ curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_U
 # The real Fabric Loader 0.20.1 that selects every Fabric launch's mods (`loader::real`), pinned;
 # kept out of scratch/libs (never on a JVM class path). Exports DECAF_FABRIC_RESOLVER_CP.
 . crates/decaf-hotspot/scripts/fetch_loader.sh scratch/loader scratch/libs
+# The game's slf4j binding: log4j-core and log4j-slf4j2-impl 2.26.0, pinned (fetch_logging.sh).
+. crates/decaf-hotspot/scripts/fetch_logging.sh scratch/libs

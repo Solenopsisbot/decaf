@@ -12,6 +12,8 @@ Nature's Compass returns `ran-hollow` on both runtimes with the same seven count
 4. Bind holders, post `FMLCommonSetupEvent`, then post the side-specific setup event. Run the deferred queue after each stage. General registry, config-loading and other registration-event subscriptions stay counted by event class, following Decaf's lifecycle model. Calls on a `ModConfigSpec.Builder` and `ModContainer.registerConfig` use the host's config model. The loader does not manufacture a `ModConfigEvent.Loading`.
 5. Post IMC enqueue and process, load complete, and finally `RegisterPayloadHandlersEvent`. The final event goes to each container one priority at a time. Lifecycle callbacks and deferred work run with their container active. IMC uses the host's queue and loaded-mod check. Message filtering calls the actual Java predicate and returns a JDK stream of host-backed message records.
 
+Before the loader opens, slf4j is bound to the game's Log4j with FML's own server configuration (root ALL, FML's marker filters, `FORGEMOD` a child of `LOADING`), so a mod's logger answers as on the real NeoForge server ([sandbox.md](sandbox.md), "Game logging").
+
 The embedding borrows bridge state only while consulting the model. It releases the borrow before calling a mod's constructor, listener, supplier, IMC predicate or deferred task. This permits callbacks to register more listeners or work. Game listeners are retained for the embedding and reported by event name. Game ticks and a full multi-root pack boot are outside this probe. [Loading stages](../../crates/horizon-native-java/src/neoforge_lifecycle.rs) · [Subscriber injection](../../crates/horizon-native-java/src/neoforge_inject.rs) · [Game registration pass](../../mod/src/content.rs)
 
 ## Library mod results

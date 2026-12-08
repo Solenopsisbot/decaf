@@ -1386,7 +1386,7 @@ mod tests {
             b"sandboxprobe.Probe$LocalProvider\n",
         )
         .unwrap();
-        let files = [rt.clone(), rt.join("sandbox")]
+        let files = [rt.clone(), rt.join("sandbox"), rt.join("logging")]
             .into_iter()
             .flat_map(|dir| std::fs::read_dir(dir).unwrap())
             .map(|e| e.unwrap().path())

@@ -129,13 +129,27 @@ impl Runtime {
             fs::create_dir(dir).unwrap();
         }
         let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
-        let sources: Vec<PathBuf> = ["", "sandbox", "fabric", "mixin", "mixin/impl"]
+        // The game's logging binding (decaf.rt.logging.impl) compiles against the logging jars
+        // fetch_logging.sh puts next to Mixin, as scripts/build.sh compiles it. Without them a
+        // test that serves the logging APIs to its mods fails in GameLogging, not on NOP answers.
+        let parent = parent_library_jars(&libs);
+        let logging = ["log4j-core-", "log4j-slf4j2-impl-"].iter().all(|prefix| {
+            parent.iter().any(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(prefix))
+            })
+        });
+        let dirs = ["", "sandbox", "fabric", "mixin", "mixin/impl", "logging"];
+        let sources: Vec<PathBuf> = dirs
             .into_iter()
+            .chain(logging.then_some("logging/impl"))
             .flat_map(|dir| fs::read_dir(rt.join(dir)).unwrap())
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
             .collect();
-        let libs_cp = class_path(&libs.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+        let compile_cp = if logging { &parent } else { &libs };
+        let libs_cp = class_path(&compile_cp.iter().map(PathBuf::as_path).collect::<Vec<_>>());
         javac(&["-cp", &libs_cp], &sources, &classes);
         let facts = work.0.join("facts.txt");
         fs::write(&facts, "").unwrap();
@@ -242,6 +256,31 @@ impl Runtime {
     }
 
     fn run(&self, cwd: &Path, jars: &[&Path], stage: &str, parent: &[&Path], opts: &str) -> Value {
+        self.run_output(cwd, jars, stage, parent, opts).0
+    }
+
+    /// [`Runtime::launch_with`], with the process's stdout and stderr as well as its report.
+    fn launch_output(
+        &self,
+        cwd: &Path,
+        jars: &[&Path],
+        stage: &str,
+        extra: &[PathBuf],
+    ) -> (Value, String, String) {
+        let mut parent = vec![self.classes.as_path()];
+        parent.extend(self.libs.iter().map(PathBuf::as_path));
+        parent.extend(extra.iter().map(PathBuf::as_path));
+        self.run_output(cwd, jars, stage, &parent, "")
+    }
+
+    fn run_output(
+        &self,
+        cwd: &Path,
+        jars: &[&Path],
+        stage: &str,
+        parent: &[&Path],
+        opts: &str,
+    ) -> (Value, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
             .current_dir(cwd)
             .env("TMPDIR", &self.tmp)
@@ -258,8 +297,13 @@ impl Runtime {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        serde_json::from_slice::<Value>(&out.stdout)
-            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+        let report = serde_json::from_slice::<Value>(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+        (
+            report,
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
     }
 }
 
@@ -3329,7 +3373,7 @@ fn gated_members_cover_the_running_jdk() {
 /// The runtime classes plus one generator from `sandbox/fixtures`, compiled into `work`.
 fn generator_classes(work: &Work, libs: &[PathBuf], generator: &str) -> PathBuf {
     let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
-    let sources: Vec<PathBuf> = ["", "sandbox"]
+    let sources: Vec<PathBuf> = ["", "sandbox", "logging"]
         .into_iter()
         .flat_map(|dir| fs::read_dir(rt.join(dir)).unwrap())
         .map(|entry| entry.unwrap().path())
@@ -3677,6 +3721,218 @@ fn parent_library_calls_are_gated() {
     let report = rt.launch_with(&cwd, &[&jar], "pure", &extra, "");
     assert_eq!(observed(&report), "pure=[a, b][1, 2, 3]71.0x!", "{report}");
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+}
+
+/// Game logging (docs/hotspot/sandbox.md, "Game logging"): the probe in `tests/logging`, as a
+/// Fabric mod on the parent's logging libraries, compiled into `rt`, in a jar with `extra`
+/// resources.
+fn logging_probe(
+    rt: &Runtime,
+    libs: &[PathBuf],
+    file: &str,
+    extra: Vec<(&str, Vec<u8>)>,
+) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logging");
+    let rows = fs::read_to_string(dir.join("LogRows.java")).unwrap();
+    let probe = fs::read_to_string(dir.join("DecafProbe.java")).unwrap();
+    rt.compile_with(
+        &[
+            ("probe/LogRows.java", &rows),
+            ("probe/DecafProbe.java", &probe),
+        ],
+        libs,
+    );
+    let classes = [
+        "probe/LogRows",
+        "probe/LogRows$Counted",
+        "probe/LogRows$Boom",
+        "probe/LogRows$Msg",
+        "probe/LogRows$MultiMsg",
+        "probe/DecafProbe",
+    ];
+    rt.jar(
+        file,
+        json!({"id":"logprobe","version":"1","entrypoints":{
+            "main":["probe.DecafProbe::rows"],
+            "client":["probe.DecafProbe::rows"],
+            "loud":["probe.DecafProbe::loud"],
+            "counted":["probe.DecafProbe::counted"],
+        }}),
+        &classes,
+        extra,
+    )
+}
+
+/// The real game's rows (`tests/logging/<file>`) a Decaf mod reads, ';'-separated as
+/// `DecafProbe.rows` reports them: all but the rows whose calls Decaf counts.
+fn logging_rows(file: &str) -> String {
+    const COUNTED: [&str; 8] = [
+        "link.NETWORK_PACKETS",
+        "link.PACKET_RECEIVED",
+        "link.PACKET_SENT",
+        "slf4j.levels.NETWORK_PACKETS",
+        "format.info.NETWORK_PACKETS",
+        "format.warn.NETWORK_PACKETS",
+        "log4j.format.NETWORK_PACKETS",
+        "marker.exists",
+    ];
+    let text = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/logging")
+            .join(file),
+    )
+    .unwrap();
+    text.lines()
+        .filter(|line| !COUNTED.contains(&line.split('=').next().unwrap()))
+        .map(|line| format!("{line};"))
+        .collect()
+}
+
+/// Game logging: a Fabric mod's slf4j `Logger` is the game's `Log4jLogger` with the game's
+/// levels and filters, its markers and MDC are Log4j's, and Log4j formats the mod's arguments,
+/// messages and throwables exactly as often as the real server's appenders do (or, on the
+/// client side, the launcher's client configuration). Every row is the real game's
+/// (`tests/game_logging.rs` checks the rest against the same oracle outside the sandbox).
+#[test]
+fn fabric_mods_log_through_the_games_log4j() {
+    let work = work("logging");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let jar = logging_probe(&rt, &extra, "logprobe.jar", vec![]);
+    for (stage, file) in [("main", "fabric-server.txt"), ("client", "client.txt")] {
+        let cwd = work.0.join(format!("cwd-{stage}"));
+        fs::create_dir_all(&cwd).unwrap();
+        let report = rt.launch_with(&cwd, &[&jar], stage, &extra, "");
+        assert_eq!(observed(&report), logging_rows(file), "{stage}: {report}");
+        assert_eq!(report["unknown_host_calls"], json!([]), "{stage}: {report}");
+        assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
+    }
+}
+
+/// Game logging: Decaf configured Log4j and bound slf4j before any mod loaded, so a mod's own
+/// Log4j configuration (`log4j2.xml`, `log4j2-test.xml`, `log4j2.component.properties` naming
+/// another configuration, factory and context selector) and its own slf4j and Log4j providers
+/// change no answer.
+#[test]
+fn a_mods_logging_configuration_changes_nothing() {
+    let work = work("logging-config");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let config = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="TRACE">
+  <Appenders><Console name="Out" target="SYSTEM_OUT"><PatternLayout pattern="MOD %msg%n"/></Console></Appenders>
+  <Loggers><Root level="TRACE"><AppenderRef ref="Out"/></Root></Loggers>
+</Configuration>"#;
+    let properties = b"log4j2.configurationFile=log4j2-test.xml\n\
+log4j2.level=TRACE\n\
+log4j2.contextSelector=org.apache.logging.log4j.core.selector.BasicContextSelector\n\
+log4j2.configurationFactory=org.apache.logging.log4j.core.config.xml.XmlConfigurationFactory\n\
+log4j2.loggerContextFactory=org.apache.logging.log4j.simple.SimpleLoggerContextFactory\n\
+log4j2.statusLoggerLevel=TRACE\n";
+    let jar = logging_probe(
+        &rt,
+        &extra,
+        "configured.jar",
+        vec![
+            ("log4j2.xml", config.to_vec()),
+            ("log4j2-test.xml", config.to_vec()),
+            ("log4j2.component.properties", properties.to_vec()),
+            (
+                "log4j2.simplelog.properties",
+                b"org.apache.logging.log4j.simplelog.level=TRACE\n".to_vec(),
+            ),
+            (
+                "META-INF/services/org.slf4j.spi.SLF4JServiceProvider",
+                b"probe.NoSuchProvider\n".to_vec(),
+            ),
+            (
+                "META-INF/services/org.apache.logging.log4j.spi.Provider",
+                b"probe.NoSuchProvider\n".to_vec(),
+            ),
+        ],
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let (report, stdout, stderr) = rt.launch_output(&cwd, &[&jar], "main", &extra);
+    assert_eq!(
+        observed(&report),
+        logging_rows("fabric-server.txt"),
+        "{report}"
+    );
+    assert!(!stdout.contains("MOD "), "{stdout}");
+    assert!(
+        !stderr.contains("MOD ") && !stderr.contains("SLF4J"),
+        "{stderr}"
+    );
+}
+
+/// Game logging: whatever the game's appenders would print, a mod's logging prints nothing to
+/// the process's stdout or stderr: every level, slf4j and Log4j, throwables and markers.
+#[test]
+fn a_mods_logging_prints_nothing() {
+    let work = work("logging-quiet");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let jar = logging_probe(&rt, &extra, "loud.jar", vec![]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let (report, stdout, stderr) = rt.launch_output(&cwd, &[&jar], "loud", &extra);
+    assert_eq!(observed(&report), "loud", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    assert!(!stdout.contains("decaf-probe-token"), "{stdout}");
+    assert!(!stderr.contains("decaf-probe-token"), "{stderr}");
+    assert!(
+        !stderr.contains("StatusLogger") && !stderr.contains("SLF4J"),
+        "{stderr}"
+    );
+    assert_eq!(files_under(&cwd), Vec::<String>::new(), "{report}");
+}
+
+/// Game logging: the members whose answer is the game's logging state count, and none runs:
+/// a lookup of a marker Minecraft links, `exists`, `getContext`, the adapter's contexts, the
+/// status buffer, clearing the marker registry and Log4j core's `Configurator`. Afterwards the
+/// registry still holds the mod's marker and the levels are the game's.
+#[test]
+fn game_logging_state_counts() {
+    let work = work("logging-counted");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let jar = logging_probe(&rt, &extra, "counted.jar", vec![]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "counted", &extra, "");
+    assert_eq!(observed(&report), "after=false/true", "{report}");
+    let calls = report["unknown_host_calls"].to_string();
+    for member in [
+        "org/slf4j/MarkerFactory#getMarker(Ljava/lang/String;)Lorg/slf4j/Marker;",
+        "org/apache/logging/log4j/MarkerManager#getMarker(Ljava/lang/String;)Lorg/apache/logging/log4j/Marker;",
+        "org/slf4j/IMarkerFactory#exists(Ljava/lang/String;)Z",
+        "org/apache/logging/log4j/LogManager#getContext(Z)",
+        "org/apache/logging/log4j/MarkerManager#clear()V",
+        "org/apache/logging/log4j/status/StatusLogger#getStatusData()",
+        "org/apache/logging/slf4j/Log4jLoggerFactory#getLoggerContexts()",
+        "org/apache/logging/log4j/core/config/Configurator#setRootLevel(",
+    ] {
+        assert!(calls.contains(member), "{member}: {report}");
+    }
+    // The two lookups of a mod's own marker ran: only the linked names counted.
+    assert_eq!(calls.matches("#getMarker(").count(), 2, "{report}");
 }
 
 const SELECTION_SOURCES: &[(&str, &str)] = &[

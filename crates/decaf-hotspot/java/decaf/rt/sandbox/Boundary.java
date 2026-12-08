@@ -241,6 +241,10 @@ public final class Boundary {
     /** Install a root handler before loading a mod. JVM startup rejects user logging configuration. */
     public static synchronized void initializeLogging() throws java.io.IOException {
         if (loggingReady) return;
+        // The game's slf4j/Log4j binding, before any mod class loads (docs/hotspot/sandbox.md,
+        // "Game logging"). A launcher has already installed its side's configuration; anything
+        // else that opens a loader gets the dedicated server's.
+        decaf.rt.logging.GameLogging.ensure();
         var manager = java.util.logging.LogManager.getLogManager();
         manager.readConfiguration(new java.io.ByteArrayInputStream(new byte[0]));
         var root = java.util.logging.Logger.getLogger("");
@@ -539,7 +543,9 @@ public final class Boundary {
             return switch (plan) {
                 case COUNT -> counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
-                case MODEL -> Models.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args);
+                case MODEL -> GameMarkers.lookup(owner, name)
+                        ? GameMarkers.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args)
+                        : Models.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args);
                 case GUARD -> guarded(args);
                 case PASS, INIT, SELECT -> throw new AssertionError("unclassified sandbox site");
             };

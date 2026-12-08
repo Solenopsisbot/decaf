@@ -47,8 +47,10 @@ def exercise(work, hotspot, interpreter=None):
             assert b'BODY_SHOULD_NEVER_SURVIVE' not in z.read(name), name
     runtime, recording = work / 'rt', work / 'recording'
     # H7's decaf.rt.mixin.impl compiles only against the Mixin jars; the fixture runs no Mixin.
+    # decaf.rt.logging.impl needs the logging jars; the fixture's parent has none.
     run('javac', '--release', '25', '-d', runtime,
-        *[p for p in sorted(rt.rglob('*.java')) if 'mixin/impl' not in p.relative_to(rt).as_posix()])
+        *[p for p in sorted(rt.rglob('*.java'))
+          if not any(part in p.relative_to(rt).as_posix() for part in ('mixin/impl', 'logging/impl'))])
     run('javac', '--release', '25', '-cp', runtime, '-d', recording, here / 'SpikeShimGen.java', here / 'BridgeLanes.java', src / 'LaneProbe.java',
         src / 'Bridge.java', src / 'Refused.java', src / 'Run.java')
     cp = os.pathsep.join(map(str, [runtime, out / 'shims.jar', lib]))
