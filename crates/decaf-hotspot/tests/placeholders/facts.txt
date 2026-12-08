@@ -16,3 +16,10 @@ M 0x0009 fixture/api/Sources thing ()Lfixture/api/Thing; known
 M 0x0009 fixture/api/Sources token ()Lfixture/api/Token; known
 M 0x0009 fixture/api/Sources weigh (Lfixture/api/Thing;)I known
 M 0x0009 fixture/api/Sources label ()Ljava/lang/String; known
+C 0x0021 net/fabricmc/fabric/impl/fixture/ModuleInit java/lang/Object - known
+M 0x0001 net/fabricmc/fabric/impl/fixture/ModuleInit <init> ()V known
+M 0x0001 net/fabricmc/fabric/impl/fixture/ModuleInit onInitialize ()V known
+M 0x0009 net/fabricmc/fabric/impl/fixture/ModuleInit init ()V known
+C 0x0021 fixture/api/Init java/lang/Object - known
+M 0x0001 fixture/api/Init <init> ()V known
+M 0x0001 fixture/api/Init onInitialize ()V known

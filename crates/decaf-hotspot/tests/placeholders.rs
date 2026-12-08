@@ -524,6 +524,79 @@ fn final_jdk_types_still_refuse_at_return() {
     );
 }
 
+/// Real pack: a Fabric API module nested in fabric-api.jar declares entrypoints whose classes
+/// the host serves as generated shims (`net.fabricmc.fabric.` loads parent-first, so the
+/// module's own copy never runs). Before this, all 18 such entrypoints in the real pack
+/// failed with "entrypoint class outside the selected mod set". Now each is counted as a
+/// host effect Decaf skipped: neither the module's code nor the shim runs. An entrypoint
+/// naming a host class that is not a Fabric API shim still fails.
+#[test]
+fn fabric_api_module_entrypoints_are_counted() {
+    let work = tempfile::tempdir().unwrap();
+    let work = work.path();
+    build_surface(work);
+    // The module's own class, as fabric-api's nested jar carries it: it must never run.
+    let dir = work.join("module");
+    let source = dir.join("src/net/fabricmc/fabric/impl/fixture/ModuleInit.java");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(
+        &source,
+        r#"package net.fabricmc.fabric.impl.fixture;
+public class ModuleInit {
+    public void onInitialize() { throw new AssertionError("OBSERVED module code ran"); }
+    public static void init() { throw new AssertionError("OBSERVED module code ran"); }
+}"#,
+    )
+    .unwrap();
+    let classes = dir.join("classes");
+    run(Command::new("javac")
+        .args(["--release", "25", "-d"])
+        .arg(&classes)
+        .arg(&source));
+    let module = |name: &str, entrypoints: &str| {
+        fs::write(
+            classes.join("fabric.mod.json"),
+            format!(
+                r#"{{"schemaVersion":1,"id":"{name}","version":"1","entrypoints":{{"main":{entrypoints}}}}}"#
+            ),
+        )
+        .unwrap();
+        let jar = dir.join(format!("{name}.jar"));
+        run(Command::new("jar")
+            .arg("cf")
+            .arg(&jar)
+            .arg("-C")
+            .arg(&classes)
+            .arg("."));
+        jar
+    };
+    let jar = module(
+        "fabric-fixture-v1",
+        r#"["net.fabricmc.fabric.impl.fixture.ModuleInit","net.fabricmc.fabric.impl.fixture.ModuleInit::init"]"#,
+    );
+    let report = hotspot(work, &jar, &[]);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        serde_json::json!([
+            ["net/fabricmc/fabric/impl/fixture/ModuleInit#init()V", 1],
+            [
+                "net/fabricmc/fabric/impl/fixture/ModuleInit#onInitialize()V",
+                1
+            ]
+        ]),
+        "{report}"
+    );
+    let jar = module("not-fabric-api", r#"["fixture.api.Init"]"#);
+    let report = hotspot(work, &jar, &[]);
+    assert!(
+        report["failed"]
+            .to_string()
+            .contains("entrypoint class outside the selected mod set: fixture.api.Init"),
+        "{report}"
+    );
+}
+
 /// The guard's load-time cost, in classes rewritten: with
 /// `-Ddecaf.placeholders.unguarded=true` a method whose only rewrite is the guard is left
 /// alone, and the guarded scenario then answers its null check silently (the gap the

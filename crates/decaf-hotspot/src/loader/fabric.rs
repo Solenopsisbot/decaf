@@ -527,6 +527,46 @@ fn exact_fabric_mods(
         exact.insert("fabricloader".to_owned(), FabricExactMod::fabric_loader());
     }
     exact
+/// Real pack: whether Fabric Loader 0.20.1 ignores the `depends` entry `id` of the jar whose
+/// `fabric.mod.json` is `metadata`, because only a mod that does not load on this side has it.
+///
+/// `ModResolver.findCompatibleSet` (bytecode offsets 24-262) goes through every candidate of
+/// schema version below 2. For each positive dependency that is not already a suggestion, it
+/// checks two things. First, the id is not a key of the map `ModPrioSorter.sort` filled with
+/// the id and `provides` of every candidate that loads on this side. Second, a candidate in
+/// `envDisabledMods.get(id)` has a version the dependency matches. If both hold, it sets the
+/// dependency's kind to SUGGESTS, and the solver no longer requires it. `envDisabledMods`
+/// is keyed by id alone (`ModDiscoverer`, offsets 795-822). It holds every root and nested
+/// candidate that does not load on this side, but not the children of one, which discovery
+/// never opens.
+///
+/// Checked against the real loader (`tests/oracle/RealpackOracle.java resolve`): Emotecraft
+/// with Fabric API on a server depends on `fabric-key-mapping-api-v1`, `fabric-rendering-v1`
+/// and `fabric-sound-api-v1`. Fabric API nests those as client-only modules, and the real
+/// server loads the pack without them.
+///
+/// Strict allow-list: schema version exactly 1, `id` exactly not in `discovered_keys`, and
+/// a range `compat::admits` reads as matching. Any other shape stays missing and refuses.
+fn env_disabled_answers(
+    id: &str,
+    metadata: &Value,
+    discovered_keys: &BTreeSet<String>,
+    env_disabled: &[(String, Option<String>)],
+) -> bool {
+    if metadata.get("schemaVersion").and_then(Value::as_u64) != Some(1)
+        || discovered_keys.contains(id)
+    {
+        return false;
+    }
+    let Some(range) = metadata.get("depends").and_then(|depends| depends.get(id)) else {
+        return false;
+    };
+    env_disabled.iter().any(|(disabled, version)| {
+        disabled == id
+            && version
+                .as_deref()
+                .is_some_and(|version| crate::mixin::compat::admits(range, version) == Some(true))
+    })
 }
 
 fn resolve(
@@ -540,6 +580,9 @@ fn resolve(
     let (client, stages) = stages(kind);
     let side = if client { "CLIENT" } else { "SERVER" };
     let mut roots = Vec::new();
+    // Real pack: the root jars that do not load on this side, which Fabric's `ModDiscoverer`
+    // keeps in `envDisabledMods` (see `env_disabled_answers`).
+    let mut env_disabled = Vec::new();
     for (path, jar) in paths.iter().zip(parse_roots(paths)) {
         let jar = jar?;
         if !jar.has_fabric_metadata() {
@@ -547,6 +590,8 @@ fn resolve(
         }
         if client || !jar.client_side_only {
             roots.push((path.as_str(), jar));
+        } else if let Some(id) = &jar.fabric_id {
+            env_disabled.push((id.clone(), jar.fabric_version.clone()));
         }
     }
     steps.mark("parse");
@@ -556,13 +601,15 @@ fn resolve(
     let mut urls: Vec<String> = root_paths.iter().map(|s| s.to_string()).collect();
     let mut origins = urls.clone();
     let mut providers: Vec<_> = root_jars.iter().map(Cow::Borrowed).collect();
+    let selection = NativeJar::selected_fabric_archives(&root_jars, side)
+        .map_err(|e| Refusal::at("resolve", e))?;
+    env_disabled.extend(selection.env_disabled);
+    let discovered_keys = selection.discovered_keys;
     // hotspot-modmeta: where Fabric Loader 0.20.1 says each container came from, for the ones
     // Decaf can place exactly (`exact_fabric_mods`). Indexed like `providers`.
     let mut exact_origins: Vec<Option<FabricExactOrigin>> =
         root_paths.iter().map(|path| root_origin(path)).collect();
-    for archive in NativeJar::selected_fabric_archives_with_parents(&root_jars, side)
-        .map_err(|e| Refusal::at("resolve", e))?
-    {
+    for archive in selection.archives {
         let SelectedArchive {
             jar,
             bytes,
@@ -617,8 +664,9 @@ fn resolve(
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // ModResolver sorts selected providers by id. Apply Decaf's dependency-first plan
-    // with that tie break. A universal archive contributes only its Fabric identity.
+    // ModResolver sorts selected providers by id; entrypoints run in this order (below). The
+    // dependency plan uses it as its tie break. A universal archive contributes only its
+    // Fabric identity.
     nodes.sort_by(|(_, a), (_, b)| a.fabric_id.cmp(&b.fabric_id));
     let graph = dependencies::plan(
         &nodes
@@ -639,9 +687,10 @@ fn resolve(
             .iter()
             .map(String::as_str)
             .filter(|id| {
-                !metadata
-                    .as_ref()
-                    .is_some_and(|m| loader_builtin_answers(id, m))
+                !metadata.as_ref().is_some_and(|m| {
+                    loader_builtin_answers(id, m)
+                        || env_disabled_answers(id, m, &discovered_keys, &env_disabled)
+                })
             })
             .collect();
         (!left.is_empty()).then_some((index, left))
@@ -788,8 +837,14 @@ fn resolve(
     let mut declarations = Vec::new();
     let mut nested_entrypoints = false;
     let mut slots = Vec::new();
+    // Real pack: Fabric Loader 0.20.1 runs a stage's entrypoints in `getModsInternal()`
+    // order, which is `ModResolver`'s mod-id order (no shuffle outside a dev launch), then
+    // declaration order within a mod: not dependency-first. `RealpackOracle resolve` against
+    // the real loader prints that order (WorldEdit with Fabric API: fabric-events-interaction,
+    // fabric-lifecycle-events, fabric-networking's two, worldedit, worldeditcui); `nodes` is
+    // sorted the same way above.
     for stage in stages {
-        for &node in &graph.order {
+        for node in 0..nodes.len() {
             let provider = &providers[nodes[node].0];
             let entries = provider.discover_entrypoints_on(stage, side);
             nested_entrypoints |= nodes[node].0 >= root_jars.len() && !entries.is_empty();
@@ -1118,15 +1173,17 @@ mod tests {
         assert_eq!(plan.paths.len(), 3);
         assert_eq!(fs::read(&plan.paths[1]).unwrap(), mid);
         assert_eq!(fs::read(&plan.paths[2]).unwrap(), leaf);
+        // Real pack: each stage runs in mod-id order as Fabric Loader 0.20.1 runs it, so `aaa`
+        // runs before `leaf` although it depends on it (through the alias `compat`).
         assert_eq!(
             plan.entries
                 .iter()
                 .map(|(k, e)| (k.as_str(), e.class.as_str(), e.method.as_deref()))
                 .collect::<Vec<_>>(),
             [
+                ("main", "x.Root", None),
                 ("main", "x.Leaf", Some("one")),
                 ("main", "x.Leaf", Some("two")),
-                ("main", "x.Root", None),
                 ("server", "x.Server", None)
             ]
         );

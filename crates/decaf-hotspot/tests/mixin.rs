@@ -474,6 +474,48 @@ public class Check {
     assert_clean(&rt.launch(&[&jar], "woven", true, &opts));
 }
 
+/// Real pack: Fabric Loader 0.20.1 runs a stage's entrypoints in mod-id order (its
+/// `ModResolver` sorts the selected mods by id), not dependency-first: `alpha`, which depends on
+/// `zeta`, runs first. `RealpackOracle resolve` prints that order for the real pack (WorldEdit
+/// after Fabric API's modules, then WorldEdit CUI). Before this, Decaf ran `zeta` first.
+#[test]
+fn entrypoints_run_in_mod_id_order() {
+    let work = work("order");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "demo/Z.java",
+            r#"package demo; public class Z {
+    public static String order = "";
+    public static void run() { order += "z"; if (order.length() == 2) throw new AssertionError("OBSERVED " + order); }
+}"#,
+        ),
+        (
+            "demo/A.java",
+            r#"package demo; public class A {
+    public static void run() { Z.order += "a"; if (Z.order.length() == 2) throw new AssertionError("OBSERVED " + Z.order); }
+}"#,
+        ),
+    ]);
+    let zeta = rt.jar(
+        "zeta.jar",
+        json!({"id":"zeta","version":"1","entrypoints":{"main":["demo.Z::run"]}}),
+        &["demo/Z"],
+        vec![],
+    );
+    let alpha = rt.jar(
+        "alpha.jar",
+        json!({"id":"alpha","version":"1","depends":{"zeta":"*"},
+            "entrypoints":{"main":["demo.A::run"]}}),
+        &["demo/A"],
+        vec![],
+    );
+    let report = rt.launch(&[&zeta, &alpha], "main", false, "");
+    assert_eq!(observed(&report), "az", "{report}");
+}
+
 /// A mixin in one mod targets a class of another (#714). The interpreter weaves nothing
 /// there and counts nothing; HotSpot weaves it, sibling jar or nested.
 #[test]

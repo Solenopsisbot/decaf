@@ -95,13 +95,15 @@ public final class Entrypoints {
 
     // Bind the optional H6 hook in the trusted runtime loader. Only its absence
     // disables it. A present but broken hook is an initialization failure.
-    private static final MethodHandle BEFORE, AFTER;
+    private static final MethodHandle BEFORE, AFTER, COUNT;
     static {
-        MethodHandle before = null, after = null;
+        MethodHandle before = null, after = null, count = null;
         try {
             var boundary = Class.forName("decaf.rt.sandbox.Boundary", false, Entrypoints.class.getClassLoader());
             before = MethodHandles.publicLookup().findStatic(boundary, "refusalCount", MethodType.methodType(int.class));
             after = MethodHandles.publicLookup().findStatic(boundary, "refusalAt", MethodType.methodType(String.class,int.class));
+            count = MethodHandles.publicLookup().findStatic(boundary, "countTrusted",
+                    MethodType.methodType(void.class, String.class, String.class, String.class));
         } catch (ClassNotFoundException absent) {
             // Standalone runtime without H6.
         } catch (ReflectiveOperationException e) {
@@ -109,6 +111,37 @@ public final class Entrypoints {
         }
         BEFORE = before;
         AFTER = after;
+        COUNT = count;
+    }
+
+    /** The package every Fabric API module's classes live in; see {@link #hostShim}. */
+    private static final String FABRIC_API_PACKAGE = "net.fabricmc.fabric.";
+
+    /**
+     * Real pack: whether {@code cls}, the class an entrypoint names, is one of the host's
+     * generated Fabric API shims, so its entrypoint is counted rather than refused. All three
+     * conditions are an allow-list:
+     * <ul>
+     * <li>the name is in Fabric API's package ({@code net.fabricmc.fabric.}), which
+     * {@code FabricClassLoader} delegates parent-first, so a nested Fabric API module's own copy
+     * of the class never loads and the host's stands in for it;</li>
+     * <li>the class was defined by the runtime's parent (the host shims jar), not by the mod
+     * loader or the JDK;</li>
+     * <li>it declares the private-chain constructor {@code (decaf.rt.Marker)} that only
+     * {@code ShimGen} emits, so it is a generated shim whose every method routes to the host.</li>
+     * </ul>
+     * Anything else that resolves outside the mod set still refuses.
+     */
+    private static boolean hostShim(Class<?> cls) {
+        if (!cls.getName().startsWith(FABRIC_API_PACKAGE) || cls.getClassLoader() != Driver.loader.getParent()) {
+            return false;
+        }
+        try {
+            cls.getDeclaredConstructor(decaf.rt.Marker.class);
+            return true;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
     }
 
     public static String invoke(String binaryName, String method, int slot) throws Throwable {
@@ -118,10 +151,29 @@ public final class Entrypoints {
         return refusal == null ? outcome : refusal;
     }
 
+    /** Whether the host shim {@code cls} itself declares the no-argument {@code void method()}. */
+    private static boolean declaresEntrypoint(Class<?> cls, String method) {
+        try {
+            return cls.getDeclaredMethod(method).getReturnType() == void.class;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
     private static String run(String binaryName, String method, int slot) {
         try {
             Class<?> cls = Class.forName(binaryName, false, Driver.loader);
             if (cls.getClassLoader() != Driver.loader) {
+                // Real pack: a Fabric API module nested in fabric-api.jar declares entrypoints
+                // (NetworkingImpl::init, CommonPacketsImpl::init and so on) whose classes the
+                // host serves. Real Fabric runs that code against the real game. Decaf runs
+                // neither the real code nor the shim (the shim would call the host for an answer
+                // to a call the mod never made). It counts the entrypoint as a host effect it
+                // skipped, so the run still says it is incomplete.
+                if (COUNT != null && hostShim(cls) && declaresEntrypoint(cls, method)) {
+                    COUNT.invokeExact(binaryName.replace('.', '/'), method, "()V");
+                    return null;
+                }
                 return "entrypoint class outside the selected mod set: " + binaryName;
             }
             var lookup = MethodHandles.privateLookupIn(cls, MethodHandles.lookup());
