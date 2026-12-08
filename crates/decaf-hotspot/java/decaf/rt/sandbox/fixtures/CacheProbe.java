@@ -290,6 +290,7 @@ public final class CacheProbe {
             checkConcurrentForSource(root);
             checkLazyShimFieldsAndWeakParent(root);
             checkBigPackAndIntegrity(root);
+            checkSymlinkAndFifoEntries(root);
         } finally {
             restore(old);
         }
@@ -419,6 +420,111 @@ public final class CacheProbe {
         } finally {
             System.setProperty("decaf.rewrite.cache", prevProp);
         }
+    }
+
+    /**
+     * A {@code .jarcache} path that is a symlink, or a FIFO, must never be served or followed:
+     * <ul>
+     *   <li>a pre-existing symlink to forged bytes outside the cache dir misses (no hit, target untouched);
+     *   <li>a consulted entry swapped mid-launch for a symlink to identical bytes poisons the launch;
+     *   <li>a FIFO, or a symlink to one, misses promptly instead of blocking {@code open(2)} forever.
+     * </ul>
+     */
+    private static void checkSymlinkAndFifoEntries(Path root) throws Exception {
+        Path dir = Files.createDirectories(root.resolve("symlink-fifo"));
+        Path cacheDir = dir.resolve("cache");
+        Path outside = Files.createDirectories(dir.resolve("outside"));
+        Path facts = Files.writeString(dir.resolve("facts"), "");
+        var cf = ClassFile.of();
+        ClassDesc base = ClassDesc.of("linkprobe.Base");
+        byte[] inherited = cf.build(base, cb -> cb.withSuperclass(ClassDesc.of("java.io.File")));
+        byte[] caller = cf.build(ClassDesc.of("linkprobe.Caller"), cb -> cb
+                .withMethodBody("call", MethodTypeDesc.of(CD_boolean, base), ClassFile.ACC_STATIC,
+                        code -> code.aload(0).invokevirtual(base, "exists",
+                                MethodTypeDesc.of(CD_boolean)).ireturn()));
+        Path mod = dir.resolve("mod.jar");
+        makeMultiJar(mod, new String[] {"linkprobe/Base.class", "linkprobe/Caller.class"},
+                new byte[][] {inherited, caller});
+        String[] jars = {mod.toString()};
+        String prev = System.setProperty("decaf.rewrite.cache", cacheDir.toString());
+        try {
+            // Cold run writes one real entry; remember its bytes and path.
+            byte[] rewritten;
+            try (var cold = new ModClassLoader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
+                rewritten = cold.transform(caller, cold.findResource("linkprobe/Caller.class"));
+                if (Arrays.equals(rewritten, caller)) throw new AssertionError("symlink probe caller must rewrite");
+            }
+            Path entry;
+            try (var files = Files.list(cacheDir)) {
+                entry = files.filter(p -> p.toString().endsWith(".jarcache")).findFirst().orElseThrow();
+            }
+            byte[] genuine = Files.readAllBytes(entry);
+
+            // 1) Pre-existing symlink to a byte-identical file outside the cache dir: not followed.
+            Path external = Files.write(outside.resolve("forged.jarcache"), genuine);
+            var stamp = java.nio.file.attribute.FileTime.fromMillis(1_000_000L);
+            Files.setLastModifiedTime(external, stamp);
+            Files.delete(entry);
+            Files.createSymbolicLink(entry, external);
+            try (var l = new ModClassLoader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
+                byte[] res = l.transform(caller, l.findResource("linkprobe/Caller.class"));
+                if (l.cacheHits != 0) throw new AssertionError("symlinked .jarcache was served: hits=" + l.cacheHits);
+                if (!Arrays.equals(res, rewritten)) throw new AssertionError("symlink fallback bytes differ");
+            }
+            if (!Files.getLastModifiedTime(external).equals(stamp)) {
+                throw new AssertionError("touch() followed the symlink and re-dated its target");
+            }
+            if (!Arrays.equals(Files.readAllBytes(external), genuine)) {
+                throw new AssertionError("symlink target was modified");
+            }
+
+            // 2) A consulted regular entry swapped mid-launch for a symlink to identical bytes poisons.
+            Files.deleteIfExists(entry);
+            Files.write(entry, genuine);
+            try (var l = new ModClassLoader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
+                l.transform(caller, l.findResource("linkprobe/Caller.class"));
+                if (l.cacheHits != 1) throw new AssertionError("regular entry expected 1 hit, got " + l.cacheHits);
+                Files.delete(entry);
+                Files.createSymbolicLink(entry, external);
+                if (l.verifyRewriteCache() == null) {
+                    throw new AssertionError("mid-launch symlink swap was not detected");
+                }
+                Files.delete(entry);
+                Files.write(entry, genuine);
+            }
+
+            // 3) A FIFO, and a symlink to a FIFO, must miss promptly rather than hang in open(2).
+            Path fifo = outside.resolve("pipe");
+            mkfifo(fifo);
+            for (int round = 0; round < 2; round++) {
+                Files.deleteIfExists(entry);
+                if (round == 0) mkfifo(entry);
+                else Files.createSymbolicLink(entry, fifo);
+                var result = new AtomicReference<Object>();
+                Thread t = new Thread(() -> {
+                    try (var l = new ModClassLoader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
+                        byte[] res = l.transform(caller, l.findResource("linkprobe/Caller.class"));
+                        result.set(l.cacheHits == 0 && Arrays.equals(res, rewritten) ? "ok"
+                                : "hits=" + l.cacheHits);
+                    } catch (Throwable e) {
+                        result.set(e);
+                    }
+                }, "cacheprobe-fifo");
+                t.setDaemon(true); // a regression leaves it blocked in open(2); don't keep the JVM alive
+                t.start();
+                t.join(20_000);
+                String what = round == 0 ? "FIFO" : "symlink to FIFO";
+                if (t.isAlive()) throw new AssertionError(what + " .jarcache blocked the launch");
+                if (!"ok".equals(result.get())) throw new AssertionError(what + " .jarcache: " + result.get());
+            }
+        } finally {
+            restore(prev);
+        }
+    }
+
+    private static void mkfifo(Path path) throws Exception {
+        var p = new ProcessBuilder("mkfifo", path.toString()).inheritIO().start();
+        if (p.waitFor() != 0) throw new AssertionError("mkfifo failed for " + path);
     }
 
     private static void checkNestedPidAndSameNameNoCollision(Path root) throws Exception {

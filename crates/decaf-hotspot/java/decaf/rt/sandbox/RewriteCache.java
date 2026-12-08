@@ -15,9 +15,12 @@ import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributeView;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -578,9 +581,33 @@ public final class RewriteCache {
         return value;
     }
 
-    /** Read one regular file through a single open channel so size and bytes share one inode. */
+    /**
+     * Open a cache file for reading only if it is a plain regular file, or return null.
+     *
+     * <p>A symlink at a {@code .jarcache} path would let bytes from outside the cache directory be
+     * served as a warm hit, and the end-of-launch re-check would follow the same link and pass. A
+     * FIFO (or a link to one) blocks {@code open(2)} forever. So the path is {@code lstat}ed first,
+     * which never opens a FIFO, and then opened with {@code NOFOLLOW_LINKS}, so a symlink swapped in
+     * after the {@code lstat} fails with {@code ELOOP} instead of being followed.
+     *
+     * <p>Residual: a regular file swapped for a FIFO in the gap between the two calls can still block
+     * the open. Doing that needs a writer racing this process inside the cache directory, and it
+     * produces a hang, never a served byte. Java exposes neither {@code O_NONBLOCK} nor {@code fstat}
+     * on a {@code FileChannel} to close the gap.
+     */
+    private static FileChannel openRegular(Path file) throws IOException {
+        var attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attrs.isRegularFile()) return null;
+        return FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+    }
+
+    /**
+     * Read one regular file through a single open channel so size and bytes share one inode.
+     * Returns null for a file that is not a plain regular file (see {@link #openRegular}).
+     */
     private static byte[] readFileBytes(Path file) throws IOException {
-        try (var ch = FileChannel.open(file, StandardOpenOption.READ)) {
+        try (var ch = openRegular(file)) {
+            if (ch == null) return null;
             long size = ch.size();
             if (size < MIN_FILE_BYTES || size > MAX_FILE_BYTES) return null;
             byte[] bytes = new byte[(int) size];
@@ -758,7 +785,10 @@ public final class RewriteCache {
         private synchronized String verifyOnDisk(byte[] buf) {
             Snapshot expected = this.snapshot;
             if (expected == null) return null;
-            try (var ch = FileChannel.open(file, StandardOpenOption.READ)) {
+            try (var ch = openRegular(file)) {
+                if (ch == null) {
+                    return "rewrite cache is no longer a regular file mid-launch: " + file;
+                }
                 long size = ch.size();
                 if (size != expected.size) {
                     return "rewrite cache size changed mid-launch: " + file
@@ -884,10 +914,12 @@ public final class RewriteCache {
         }
     }
 
+    /** Mark an entry recently used for eviction. Never follows a symlink to touch its target. */
     private static void touch(Path file) {
         try {
-            Files.setLastModifiedTime(file, FileTime.fromMillis(System.currentTimeMillis()));
-        } catch (IOException ignored) {}
+            Files.getFileAttributeView(file, BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+                    .setTimes(FileTime.fromMillis(System.currentTimeMillis()), null, null);
+        } catch (IOException | UnsupportedOperationException ignored) {}
     }
 
     private record Entry(Path file, long size, FileTime used) {}
@@ -900,13 +932,17 @@ public final class RewriteCache {
             for (Path file : files) {
                 try {
                     String name = file.getFileName().toString();
+                    // lstat only: a symlink's target is never sized, dated or deleted here, and
+                    // anything that is not a plain regular file is left alone (reads refuse it).
+                    var attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                    if (!attrs.isRegularFile()) continue;
                     if (name.startsWith("decaf-rewrite-") && name.endsWith(".part")) {
-                        if (Files.getLastModifiedTime(file).toMillis() < now - PART_LIFETIME_MS) {
+                        if (attrs.lastModifiedTime().toMillis() < now - PART_LIFETIME_MS) {
                             Files.deleteIfExists(file);
                         }
                     } else if (name.endsWith(".jarcache")) {
-                        long size = Files.size(file);
-                        entries.add(new Entry(file, size, Files.getLastModifiedTime(file)));
+                        long size = attrs.size();
+                        entries.add(new Entry(file, size, attrs.lastModifiedTime()));
                         total += size;
                     }
                 } catch (java.nio.file.NoSuchFileException ignored) {
