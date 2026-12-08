@@ -1567,6 +1567,52 @@ a booting pack are the last two rows' refusals.
 | 9 | `fabric.mod.json` with a control character, refused by strict JSON (BCLib's; real Fabric reads it) | 4 (BCLib, BetterEnd, BetterNether, WorldWeaver) | | Parse `fabric.mod.json` the way Fabric's lenient reader does. |
 | 10 | Pack limits: `linked class table cannot hold more than 256 jars` (3 mods dropped: SmartBrainLib, Fusion, ZConfig), and the same 256 in `RewriteCache.MAX_CLOSURE`, which turns the rewrite cache off past ~150 real mods | 3 dropped, and every pack ≥ ~150 | | Raise or remove both limits. The second one costs a warm start its saving (22–30% of a cold start at 120 and synthetic 168). |
 
+#### After the real-pack loader round (rows 1, 5, 8, 9)
+
+*Re-run 2026-12-09 on `hotspot-realpack-loader` (base `04bf71153`), same harness, surface and settings, verdicts and
+greedy phases only (no interpreter column). Raw: [`verdicts-loader-round.json`](realpack-results/verdicts-loader-round.json),
+[`greedy-loader-round.json`](realpack-results/greedy-loader-round.json).* Every loader answer below was checked against
+the real `fabric-loader-0.20.1.jar` with `crates/decaf-hotspot/tests/oracle/RealpackOracle.java`, under `unshare -rn`.
+
+- **Row 1, `LogUtils`.** Fixed. The parent class path has Minecraft's own `com.mojang:logging` 1.7.12, as the real
+  server's does (pinned, from agentbox storage, never from Mojang). It stays COUNT: `LogUtils.getLogger()` answers a
+  log4j-backed logger on the real server. The parent's slf4j finds no provider and binds NOP, so running the real
+  method would answer wrongly. No `BootstrapMethodError` is left in the verdicts (18 first stops before). The 11 mods
+  move to their next stop, and Balm's four dependents with them (NetherPortalFix runs clean). Seven mods now stop on
+  the counted logger itself: Architectury, Better Combat and Immersive Melodies are hollow, and Veinminer, Naturalist,
+  Advanced Netherite and Better Compatibility Checker use it. Next fix: the game's `log4j-slf4j2-impl` and
+  `log4j-core` on the parent, so slf4j binds what the real server binds. Then `LogUtils` could run.
+- **Row 5, Fabric API.** Fixed. Fabric API's 18 entrypoints are now counted, not failed (16), or fail on their own
+  next stop (2: `BiomeModifiersImpl` on a counted `Codec#dispatch`, `ModProtocolInit`). See [fabric.md](fabric.md),
+  "Real-pack resolver rules". The resolver now proves `fabric-api-base` from the module Fabric API nests. Simple
+  Voice Chat, WorldEdit and Trade Cycling resolve (Trade Cycling is hollow, its first stop Fabric API's counted
+  `CommonPacketsImpl#init()V`). Cardinal Components API resolves alone, as on the real loader, and runs partial.
+  Entrypoints run in mod-id order, as on the real loader.
+- **Row 8, missing dependencies.** All 9 are the real loader's answer for the launch the verdict phase makes, which
+  is the mod and its Modrinth closure without Fabric API. Debugify, trek and the two Moog's mods need
+  `fabric-resource-loader-v0`, and Emotecraft needs the networking module, both of which only Fabric API supplies.
+  Chef's Delight, BiomesOPlenty and TslatEntityStatus are missing a mod no jar in the pack provides. These stay
+  refused. With Fabric API in the pack, Debugify and Moog's resolve on both loaders. Emotecraft's client-only module
+  dependencies are ignored on a server, as `ModResolver` ignores them. Emotecraft now joins the bootable pack.
+  `fabric-resource-loader-v0` is not added to `HOST_PROVIDED_MODS`: that would accept Debugify alone, which the real
+  loader refuses.
+- **Row 9, strict JSON.** Fixed. `fabric.mod.json` is read with exactly the leniencies Fabric's reader has
+  ([fabric.md](fabric.md), "`fabric.mod.json`"). BCLib, BetterEnd, BetterNether and WorldWeaver now resolve and
+  are refused at their next stop. WorldWeaver's nested `wover` module has a mixin into `CherryFoliagePlacer.<clinit>`, which uses a counted `IntProviders#codec` answer (a game member, row 3's kind).
+
+Verdicts, before → after: clean 26 → 27, hollow 12 → 16, partial 97 → 93, refused 52 → 51 (the census counts
+"no fabric entrypoint" as refused, as before). The changes:
+- 4 partial → hollow: Architectury, Better Combat, Immersive Melodies, Trade Cycling.
+- 1 partial → clean: NetherPortalFix.
+- 1 refused → partial: Cardinal Components.
+
+Across all 200 launches, entrypoints went 182 → 186, failed 131 → 110, and counted 296 → 353 (counted calls now
+reached past the old stops).
+
+The bootable pack is now **162** mods, not 168. Emotecraft, Simple Voice Chat and WorldEdit join it. The 9 later mods
+it loses all stop at row 10's `linked class table cannot hold more than 256 jars`: the three new mods bring their
+nested jars, and the pack reaches 256 jars earlier. That limit is now what caps the real pack.
+
 Smaller groups: Mixin selection refused on a JDK/loader member (`System#getLogger`, `FabricLoader#INSTANCE`,
 `MethodHandles#privateLookupIn`, `Charset#encode`; 2 each), the equal-version library tie-break (c2me: two jars
 bundle `exp4j`), a `ServiceConfigurationError` in ServerCore's platform service, `Component#getString` in JEI,
