@@ -99,6 +99,33 @@ public abstract class MapCodec<A> {
     }
 }"#,
         ),
+        // Non-DFU library interface with a default method (B4: brigadier ArgumentType#getExamples).
+        write_file(
+            &lib_src.join("com/mojang/brigadier/arguments/ArgumentType.java"),
+            r#"package com.mojang.brigadier.arguments;
+public interface ArgumentType<T> {
+    T parse(String input);
+    default String getExamples() { return "LEAKED_BRIGADIER_DEFAULT"; }
+}"#,
+        ),
+        // Stateless non-shim concrete superclass (B4: concrete method must be overridden).
+        write_file(
+            &lib_src.join("com/mojang/datafixers/DataFixStateless.java"),
+            r#"package com.mojang.datafixers;
+public abstract class DataFixStateless {
+    public String getRule() { return "LEAKED_NON_SHIM_SUPER_CONCRETE"; }
+    public abstract String fixName();
+}"#,
+        ),
+        // Stateful non-shim superclass (B4/B5: must be refused by Carriers and isSafeFinalShim).
+        write_file(
+            &lib_src.join("com/mojang/datafixers/StatefulExternalBase.java"),
+            r#"package com.mojang.datafixers;
+public abstract class StatefulExternalBase {
+    private int externalState = 42;
+    public int readState() { return externalState; }
+}"#,
+        ),
     ];
     run(Command::new("javac")
         .args(["--release", "25", "-d"])
@@ -131,9 +158,25 @@ M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl compareTo (Ln
 M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl compareTo (Ljava/lang/Object;)I known
 C 0x0601 net/minecraft/network/codec/StreamCodec java/lang/Object - known
 M 0x0001 net/minecraft/network/codec/StreamCodec cast ()Lnet/minecraft/network/codec/StreamCodec; known
+C 0x0601 net/minecraft/network/codec/StreamCodec$CodecOperation java/lang/Object - known
+M 0x0401 net/minecraft/network/codec/StreamCodec$CodecOperation apply (Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec; known
 C 0x0601 net/minecraft/network/codec/ByteBufCodecs java/lang/Object - known
 M 0x0009 net/minecraft/network/codec/ByteBufCodecs lenientJson (I)Lnet/minecraft/network/codec/StreamCodec; known
+M 0x0009 net/minecraft/network/codec/ByteBufCodecs byteArray (I)Lnet/minecraft/network/codec/StreamCodec; known
+M 0x0009 net/minecraft/network/codec/ByteBufCodecs list ()Lnet/minecraft/network/codec/StreamCodec$CodecOperation; known
+C 0x0020 net/minecraft/network/codec/ByteBufCodecs$11 java/lang/Object net/minecraft/network/codec/StreamCodec known
+C 0x0020 net/minecraft/network/codec/ByteBufCodecs$20 java/lang/Object net/minecraft/network/codec/StreamCodec known
 C 0x0020 net/minecraft/network/codec/ByteBufCodecs$37 java/lang/Object net/minecraft/network/codec/StreamCodec known
+C 0x0001 net/minecraft/commands/BrigadierShim java/lang/Object com/mojang/brigadier/arguments/ArgumentType known
+M 0x0001 net/minecraft/commands/BrigadierShim parse (Ljava/lang/String;)Ljava/lang/Object; known
+C 0x0001 net/minecraft/util/datafix/StatelessFixShim com/mojang/datafixers/DataFixStateless - known
+M 0x0001 net/minecraft/util/datafix/StatelessFixShim fixName ()Ljava/lang/String; known
+C 0x0001 net/minecraft/util/datafix/StatefulFixShim com/mojang/datafixers/StatefulExternalBase - known
+C 0x0011 net/minecraft/network/SafeFinalShim java/lang/Object - known
+M 0x0001 net/minecraft/network/SafeFinalShim tag ()Ljava/lang/String; known
+C 0x0011 net/minecraft/network/UnsafeFinalStatefulShim com/mojang/datafixers/StatefulExternalBase - known
+C 0x0011 net/minecraft/network/UnsafeFinalDefaultShim java/lang/Object java/util/function/Predicate known
+M 0x0001 net/minecraft/network/UnsafeFinalDefaultShim test (Ljava/lang/Object;)Z known
 C 0x0001 net/minecraft/resources/Identifier java/lang/Object - known
 F 0x0019 net/minecraft/resources/Identifier CODEC Lcom/mojang/serialization/Codec; known
 M 0x0009 net/minecraft/resources/Identifier fromNamespaceAndPath (Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier; known
@@ -168,6 +211,12 @@ F 0x0019 net/minecraft/core/registries/BuiltInRegistries ITEM Lnet/minecraft/cor
 C 0x0001 net/neoforged/neoforge/registries/NeoForgeRegistries java/lang/Object - known
 F 0x0019 net/neoforged/neoforge/registries/NeoForgeRegistries FLUID_TYPES Lnet/minecraft/core/Registry; known
 F 0x0019 net/neoforged/neoforge/registries/NeoForgeRegistries ATTACHMENT_TYPES Lnet/minecraft/core/Registry; known
+C 0x4031 net/neoforged/api/distmarker/Dist java/lang/Enum - known
+E net/neoforged/api/distmarker/Dist CLIENT 0
+E net/neoforged/api/distmarker/Dist DEDICATED_SERVER 1
+C 0x0601 net/neoforged/bus/api/IEventBus java/lang/Object - known
+C 0x0421 net/neoforged/fml/ModContainer java/lang/Object - known
+C 0x2601 net/neoforged/fml/common/Mod java/lang/Object java/lang/annotation/Annotation known
 C 0x0001 net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate java/lang/Object - known
 F 0x0019 net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate CODEC Lcom/mojang/serialization/Codec; known
 C 0x0001 net/minecraft/world/level/block/state/BlockState java/lang/Object - known
@@ -252,6 +301,9 @@ public class SemanticVersionImpl extends net.fabricmc.loader.util.version.Semant
             &api_src.join("net/minecraft/network/codec/StreamCodec.java"),
             r#"package net.minecraft.network.codec;
 public interface StreamCodec<B, V> {
+    interface CodecOperation<B, S, T> {
+        StreamCodec<B, T> apply(StreamCodec<B, S> codec);
+    }
     default <O> StreamCodec<B, O> cast() { throw new AssertionError(); }
 }"#,
         ),
@@ -260,6 +312,8 @@ public interface StreamCodec<B, V> {
             r#"package net.minecraft.network.codec;
 public interface ByteBufCodecs {
     static StreamCodec<Object, Object> lenientJson(int maxLen) { throw new AssertionError(); }
+    static StreamCodec<Object, byte[]> byteArray(int maxLen) { throw new AssertionError(); }
+    static <B, V> StreamCodec.CodecOperation<B, V, java.util.List<V>> list() { throw new AssertionError(); }
 }"#,
         ),
         write_file(
@@ -351,6 +405,14 @@ public class NeoForgeRegistries {
     public static final Registry<Object> FLUID_TYPES = null;
     public static final Registry<Object> ATTACHMENT_TYPES = null;
 }"#,
+        ),
+        write_file(
+            &api_src.join("net/neoforged/fml/common/Mod.java"),
+            r#"package net.neoforged.fml.common;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE)
+public @interface Mod { String value(); }"#,
         ),
         write_file(
             &api_src.join("net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate.java"),
@@ -1409,6 +1471,316 @@ fn preexisting_loader_carrier_f1_f3_target_after_exact_shim_migration() {
     );
     let hs = hotspot(s, &jar);
     assert_eq!(hs["failed"], serde_json::json!([]), "{hs}");
+}
+
+fn neoforge_mod_jar(s: &Surface, name: &str, body: &str) -> PathBuf {
+    let dir = s.dir.join(name);
+    let classes = dir.join("classes");
+    fs::create_dir_all(classes.join("META-INF")).unwrap();
+    fs::create_dir_all(classes.join("probe")).unwrap();
+    let mod_id = name.replace('-', "_");
+    fs::write(
+        classes.join("META-INF/neoforge.mods.toml"),
+        format!(
+            r#"modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+[[mods]]
+modId="{mod_id}"
+version="1.0.0"
+displayName="{mod_id}"
+"#
+        ),
+    )
+    .unwrap();
+    let source = dir.join("NfMod.java");
+    fs::write(
+        &source,
+        format!(
+            r#"package probe;
+import net.minecraft.network.codec.*;
+import net.neoforged.fml.common.Mod;
+@Mod("{mod_id}")
+public class NfMod {{
+    static void check(boolean cond, String msg) {{
+        if (!cond) throw new IllegalStateException("assertion failed: " + msg);
+    }}
+    public NfMod() {{
+        {body}
+    }}
+}}"#
+        ),
+    )
+    .unwrap();
+    let cp = format!(
+        "{}:{}",
+        s.dir.join("api").display(),
+        s.dir.join("libs").display()
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp", &cp, "-d"])
+        .arg(&classes)
+        .arg(&source));
+    let jar = dir.join(format!("{name}.jar"));
+    run(Command::new("jar")
+        .arg("cf")
+        .arg(&jar)
+        .arg("-C")
+        .arg(&classes)
+        .arg("."));
+    jar
+}
+
+fn neoforge_interpreter(jar: &Path) -> (Result<(), NativeError>, Vec<(String, usize)>) {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let jar = NativeJar::from_path(jar).unwrap();
+                let mut host = jar
+                    .try_seed_host(StdHost::with_counted_history().with_environment_type("SERVER"))
+                    .unwrap();
+                let entries = jar.discover_entrypoints_on("neoforge", "SERVER");
+                assert_eq!(entries.len(), 1);
+                let entry = &entries[0];
+                let result = jar
+                    .execute(&entry.class, entry.method.as_deref(), "neoforge", &mut host)
+                    .map(|_| ());
+                let mut counted = host.unknown_host_calls();
+                counted.sort();
+                (result, counted)
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+}
+
+fn neoforge_hotspot(s: &Surface, jar: &Path) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    command
+        .current_dir(&s.dir)
+        .args(["run", "--kind", "neoforge", "--facts"])
+        .arg(&s.facts)
+        .args(["--cp", "runtime:shims:libs"])
+        .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off");
+    let output = command.arg(jar).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: Value = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "{command:?}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    assert!(output.status.success(), "{command:?}: {report}");
+    report
+}
+
+/// B1: Fabric `ByteBufCodecs.byteArray(16)` materializes as exact `ByteBufCodecs$11` and NeoForge
+/// `ByteBufCodecs.byteArray(16)` materializes as exact `ByteBufCodecs$20` on BOTH HotSpot and
+/// interpreter (0 counts). When `DECAF_FABRIC_SHIMS_JAR` and `DECAF_NEOFORGE_SHIMS_JAR` are set,
+/// verifies EVERY mapped `ByteBufCodecs$N` and `ItemStack$1..2` entry against the real classes'
+/// `EnclosingMethod` attributes so no anonymous class number is hand-copied unverified.
+#[test]
+fn b1_stream_codec_loader_numbering_and_enclosing_method_verification() {
+    let s = surface();
+    // 1. Fabric mod jar: byteArray -> $11, lenientJson -> $37.
+    let fabric_jar = mod_jar(
+        s,
+        "b1_stream_codec_fabric",
+        "1.0.0",
+        r#"
+        StreamCodec<?, ?> ba = ByteBufCodecs.byteArray(16);
+        check("net.minecraft.network.codec.ByteBufCodecs$11".equals(ba.getClass().getName()),
+            "fabric byteArray class=" + ba.getClass().getName());
+        StreamCodec<?, ?> lj = ByteBufCodecs.lenientJson(64);
+        check("net.minecraft.network.codec.ByteBufCodecs$37".equals(lj.getClass().getName()),
+            "fabric lenientJson class=" + lj.getClass().getName());
+        "#,
+    );
+    let hs = hotspot(s, &fabric_jar);
+    assert_eq!(hs["failed"], serde_json::json!([]), "{hs}");
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "fabric hotspot counted: {:?}",
+        hotspot_counts(&hs)
+    );
+    let (dc_res, dc_counts) = interpreter(&fabric_jar);
+    assert!(dc_res.is_ok(), "fabric interpreter failed: {dc_res:?}");
+    assert!(
+        dc_counts.is_empty(),
+        "fabric interpreter counted: {dc_counts:?}"
+    );
+
+    // 2. NeoForge mod jar: byteArray -> $20, lenientJson -> $37.
+    let nf_jar = neoforge_mod_jar(
+        s,
+        "b1_stream_codec_neoforge",
+        r#"
+        StreamCodec<?, ?> ba = ByteBufCodecs.byteArray(16);
+        check("net.minecraft.network.codec.ByteBufCodecs$20".equals(ba.getClass().getName()),
+            "neoforge byteArray class=" + ba.getClass().getName());
+        StreamCodec<?, ?> lj = ByteBufCodecs.lenientJson(64);
+        check("net.minecraft.network.codec.ByteBufCodecs$37".equals(lj.getClass().getName()),
+            "neoforge lenientJson class=" + lj.getClass().getName());
+        "#,
+    );
+    let nf_hs = neoforge_hotspot(s, &nf_jar);
+    assert_eq!(nf_hs["failed"], serde_json::json!([]), "{nf_hs}");
+    assert!(
+        hotspot_counts(&nf_hs).is_empty(),
+        "neoforge hotspot counted: {:?}",
+        hotspot_counts(&nf_hs)
+    );
+    let (nf_dc_res, nf_dc_counts) = neoforge_interpreter(&nf_jar);
+    assert!(
+        nf_dc_res.is_ok(),
+        "neoforge interpreter failed: {nf_dc_res:?}"
+    );
+    assert!(
+        nf_dc_counts.is_empty(),
+        "neoforge interpreter counted: {nf_dc_counts:?}"
+    );
+
+    // 3. Optional full `EnclosingMethod` audit against real `70d9b323f/{fabric,neoforge}/shims.jar`.
+    for (env_var, expected) in [
+        (
+            "DECAF_FABRIC_SHIMS_JAR",
+            &[
+                ("net/minecraft/network/codec/ByteBufCodecs$11", "byteArray"),
+                ("net/minecraft/network/codec/ByteBufCodecs$14", "stringUtf8"),
+                (
+                    "net/minecraft/network/codec/ByteBufCodecs$16",
+                    "fixedBitSet",
+                ),
+                ("net/minecraft/network/codec/ByteBufCodecs$18", "tagCodec"),
+                ("net/minecraft/network/codec/ByteBufCodecs$19", "fromCodec"),
+                (
+                    "net/minecraft/network/codec/ByteBufCodecs$20",
+                    "fromCodecWithRegistries",
+                ),
+                ("net/minecraft/network/codec/ByteBufCodecs$25", "optional"),
+                ("net/minecraft/network/codec/ByteBufCodecs$26", "collection"),
+                (
+                    "net/minecraft/network/codec/ByteBufCodecs$27",
+                    "fixedSizeCollection",
+                ),
+                ("net/minecraft/network/codec/ByteBufCodecs$28", "map"),
+                ("net/minecraft/network/codec/ByteBufCodecs$29", "either"),
+                ("net/minecraft/network/codec/ByteBufCodecs$31", "idMapper"),
+                ("net/minecraft/network/codec/ByteBufCodecs$32", "registry"),
+                ("net/minecraft/network/codec/ByteBufCodecs$33", "holder"),
+                ("net/minecraft/network/codec/ByteBufCodecs$34", "holderSet"),
+                (
+                    "net/minecraft/network/codec/ByteBufCodecs$37",
+                    "lenientJson",
+                ),
+                (
+                    "net/minecraft/world/item/ItemStack$1",
+                    "createOptionalStreamCodec",
+                ),
+                ("net/minecraft/world/item/ItemStack$2", "ItemStack"),
+            ][..],
+        ),
+        (
+            "DECAF_NEOFORGE_SHIMS_JAR",
+            &[
+                ("net/minecraft/network/codec/ByteBufCodecs$20", "byteArray"),
+                ("net/minecraft/network/codec/ByteBufCodecs$21", "stringUtf8"),
+                (
+                    "net/minecraft/network/codec/ByteBufCodecs$22",
+                    "fixedBitSet",
+                ),
+                ("net/minecraft/network/codec/ByteBufCodecs$24", "tagCodec"),
+                ("net/minecraft/network/codec/ByteBufCodecs$25", "fromCodec"),
+                (
+                    "net/minecraft/network/codec/ByteBufCodecs$26",
+                    "fromCodecWithRegistries",
+                ),
+                ("net/minecraft/network/codec/ByteBufCodecs$27", "optional"),
+                ("net/minecraft/network/codec/ByteBufCodecs$28", "collection"),
+                (
+                    "net/minecraft/network/codec/ByteBufCodecs$29",
+                    "fixedSizeCollection",
+                ),
+                ("net/minecraft/network/codec/ByteBufCodecs$30", "map"),
+                ("net/minecraft/network/codec/ByteBufCodecs$31", "either"),
+                ("net/minecraft/network/codec/ByteBufCodecs$33", "idMapper"),
+                ("net/minecraft/network/codec/ByteBufCodecs$34", "registry"),
+                ("net/minecraft/network/codec/ByteBufCodecs$35", "holder"),
+                ("net/minecraft/network/codec/ByteBufCodecs$36", "holderSet"),
+                (
+                    "net/minecraft/network/codec/ByteBufCodecs$37",
+                    "lenientJson",
+                ),
+                ("net/minecraft/world/item/ItemStack$1", "ItemStack"),
+                (
+                    "net/minecraft/world/item/ItemStack$2",
+                    "createOptionalStreamCodec",
+                ),
+            ][..],
+        ),
+    ] {
+        let Ok(jar_path) = std::env::var(env_var) else {
+            continue;
+        };
+        for &(cls, expected_enclosing) in expected {
+            let out = Command::new("javap")
+                .args(["-cp", &jar_path, "-v", &cls.replace('/', ".")])
+                .output()
+                .expect("javap");
+            assert!(out.status.success(), "javap failed on {cls}");
+            let text = String::from_utf8_lossy(&out.stdout);
+            let enc = text
+                .lines()
+                .find(|l| l.contains("EnclosingMethod:"))
+                .unwrap_or_else(|| panic!("no EnclosingMethod in {cls}"));
+            assert!(
+                enc.contains(expected_enclosing),
+                "{env_var} {cls}: expected EnclosingMethod containing {expected_enclosing:?}, got {enc}"
+            );
+        }
+    }
+}
+
+/// B2: `HostKind::StreamCodecOperation` (`ByteBufCodecs.list()`) is in `requires_exact_shim`, so
+/// HotSpot returns a #705 placeholder (never a dynamic carrier whose `getClass()` leaks a carrier
+/// name with 0 counts); both runtimes count and refuse on `.getClass()`.
+#[test]
+fn b2_stream_codec_operation_is_placeholder_on_hotspot_and_counted_on_interpreter() {
+    let s = surface();
+    let jar = mod_jar(
+        s,
+        "b2_codec_op",
+        "1.0.0",
+        r#"
+        Object op = ByteBufCodecs.list();
+        Class<?> c = op.getClass();
+        check(false, "must refuse before reaching here: " + c.getName());
+        "#,
+    );
+    let hs = hotspot(s, &jar);
+    assert!(
+        !hs["failed"].as_array().unwrap().is_empty(),
+        "HotSpot must refuse StreamCodecOperation#getClass via #705 placeholder: {hs}"
+    );
+    let hs_counts = hotspot_counts(&hs);
+    assert!(
+        hs_counts
+            .iter()
+            .any(|(m, _)| m.contains("ByteBufCodecs#list")),
+        "HotSpot must count ByteBufCodecs#list: {hs_counts:?} (hs={hs})"
+    );
+    let (dc_res, dc_unknown) = interpreter(&jar);
+    assert!(dc_res.is_err(), "interpreter must refuse getClass");
+    assert!(
+        dc_unknown.iter().any(|(m, _)| m.contains("#getClass")),
+        "interpreter must count getClass: {dc_unknown:?}"
+    );
 }
 
 fn run(command: &mut Command) {

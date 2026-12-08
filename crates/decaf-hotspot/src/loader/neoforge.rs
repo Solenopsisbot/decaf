@@ -58,7 +58,8 @@ pub fn run(
     let mut host = jar.try_seed_host(
         StdHost::new()
             .with_environment_type(side)
-            .with_metadata_only_classpath(),
+            .with_metadata_only_classpath()
+            .with_neoforge_game_classes(true),
     )?;
     let mut paths = ClassPath::new();
     paths.add(&jar, &path, side)?;

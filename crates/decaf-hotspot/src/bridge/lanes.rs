@@ -187,9 +187,10 @@ macro_rules! lane {
                     }
                     let arrays = s.lane_arrays(env, &route, args)?;
                     let answer = dispatch(&mut s.backend, &s.handles, &route, recv, args, &arrays)?;
-                    // As on the boxed path: a loader metadata or origin answer with no exact
-                    // shim class crosses as a counted placeholder.
+                    // As on the boxed path: a loader metadata/origin or game-model answer with no
+                    // exact shim class crosses as a counted placeholder.
                     let answer = s.count_unshimmed_loader(&route, answer)?;
+                    let answer = s.downgrade_unshimmed_answer(&route, answer)?;
                     if route.is_constructor {
                         s.install_constructor(&route, recv, &answer)?;
                     }

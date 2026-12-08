@@ -1360,4 +1360,436 @@ mod tests {
         unsafe { vm.destroy() }.unwrap();
         std::fs::remove_dir_all(out).unwrap();
     }
+
+    #[test]
+    fn b4_b5_nb2_carrier_safety_and_optional_full_shims_scan() {
+        // Dedicated child JVM (one HotSpot VM per process).
+        if std::env::var_os("DECAF_CARRIER_SCAN_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "bridge::bench::tests::b4_b5_nb2_carrier_safety_and_optional_full_shims_scan",
+                    "--nocapture",
+                ])
+                .env("DECAF_CARRIER_SCAN_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if std::env::var_os("DECAF_SCAN_SHIMS_JAR").is_some() {
+                for line in stdout.lines().filter(|l| l.contains("[B4B5Scanner]")) {
+                    println!("{line}");
+                }
+            }
+            return;
+        }
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let out = crate_dir.join(format!("../../scratch/carrier-scan-{}", std::process::id()));
+        let src = out.join("src");
+        let classes = out.join("classes");
+        std::fs::create_dir_all(&classes).unwrap();
+
+        fn write_java(base: &Path, rel: &str, content: &str) -> PathBuf {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            path
+        }
+
+        let mut sources = Vec::new();
+        fn java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if path.ends_with("mixin/impl") {
+                        continue;
+                    }
+                    java_sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "java") {
+                    out.push(path);
+                }
+            }
+        }
+        java_sources(&crate_dir.join("java/decaf/rt"), &mut sources);
+
+        // External non-shim library classes (NOT in Facts).
+        sources.push(write_java(
+            &src,
+            "com/mojang/brigadier/arguments/ArgumentType.java",
+            r#"package com.mojang.brigadier.arguments;
+public interface ArgumentType<T> {
+    T parse(String input);
+    default String getExamples() { return "LEAKED_BRIGADIER_DEFAULT"; }
+}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "com/mojang/datafixers/DataFixStateless.java",
+            r#"package com.mojang.datafixers;
+public abstract class DataFixStateless {
+    public String getRule() { return "LEAKED_NON_SHIM_SUPER_CONCRETE"; }
+    public abstract String fixName();
+}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "com/mojang/datafixers/StatefulExternalBase.java",
+            r#"package com.mojang.datafixers;
+public abstract class StatefulExternalBase {
+    private int externalState = 42;
+    public int readState() { return externalState; }
+}"#,
+        ));
+
+        // Synthetic shim classes (inserted into Facts below).
+        sources.push(write_java(
+            &src,
+            "net/minecraft/commands/BrigadierShim.java",
+            r#"package net.minecraft.commands;
+import com.mojang.brigadier.arguments.ArgumentType;
+public class BrigadierShim implements ArgumentType<Object> {
+    public Object parse(String input) { return null; }
+}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "net/minecraft/util/datafix/StatelessFixShim.java",
+            r#"package net.minecraft.util.datafix;
+import com.mojang.datafixers.DataFixStateless;
+public class StatelessFixShim extends DataFixStateless {
+    public String fixName() { return "shim"; }
+}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "net/minecraft/util/datafix/StatefulFixShim.java",
+            r#"package net.minecraft.util.datafix;
+import com.mojang.datafixers.StatefulExternalBase;
+public class StatefulFixShim extends StatefulExternalBase {}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "net/minecraft/network/SafeFinalShim.java",
+            r#"package net.minecraft.network;
+public final class SafeFinalShim {
+    public String tag() { return "ok"; }
+}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "net/minecraft/network/SafeFinalRecordShim.java",
+            r#"package net.minecraft.network;
+public record SafeFinalRecordShim(String id) {}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "net/minecraft/network/UnsafeFinalStatefulShim.java",
+            r#"package net.minecraft.network;
+import com.mojang.datafixers.StatefulExternalBase;
+public final class UnsafeFinalStatefulShim extends StatefulExternalBase {}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "net/minecraft/network/UnsafeFinalDefaultShim.java",
+            r#"package net.minecraft.network;
+import java.util.function.Predicate;
+public final class UnsafeFinalDefaultShim implements Predicate<Object> {
+    public boolean test(Object o) { return false; }
+}"#,
+        ));
+
+        sources.push(write_java(
+            &src,
+            "decaf/rt/B4B5Scanner.java",
+            r##"package decaf.rt;
+import java.lang.constant.ClassDesc;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.*;
+import java.util.*;
+
+public final class B4B5Scanner {
+    public enum SmallEnum { ONLY }
+
+    public static void runSynthetic() throws Exception {
+        String[] shims = new String[] {
+            "net/minecraft/commands/BrigadierShim",
+            "net/minecraft/util/datafix/StatelessFixShim",
+            "net/minecraft/util/datafix/StatefulFixShim",
+            "net/minecraft/network/SafeFinalShim",
+            "net/minecraft/network/SafeFinalRecordShim",
+            "net/minecraft/network/UnsafeFinalStatefulShim",
+            "net/minecraft/network/UnsafeFinalDefaultShim"
+        };
+
+        // 1. Verify Carriers.isShimClass reflects Facts accurately.
+        if (!Carriers.isShimClass("net/minecraft/commands/BrigadierShim")) {
+            throw new AssertionError("BrigadierShim must be a shim");
+        }
+        if (Carriers.isShimClass("com/mojang/brigadier/arguments/ArgumentType")) {
+            throw new AssertionError("ArgumentType must NOT be a shim");
+        }
+        if (Carriers.isShimClass("com/mojang/datafixers/DataFixStateless")) {
+            throw new AssertionError("DataFixStateless must NOT be a shim");
+        }
+
+        // 2. B4: BrigadierShim#getExamples and StatelessFixShim#getRule are overridden on carrier;
+        //    StatefulFixShim refuses carrier generation (null).
+        Object brig = Carriers.make("net/minecraft/commands/BrigadierShim", true, new String[0], new boolean[0], true);
+        if (brig == null) throw new AssertionError("B4: BrigadierShim carrier must generate");
+        if (brig.getClass().getMethod("getExamples").getDeclaringClass() != brig.getClass()) {
+            throw new AssertionError("B4: BrigadierShim#getExamples must be overridden on carrier");
+        }
+        Object fix = Carriers.make("net/minecraft/util/datafix/StatelessFixShim", true, new String[0], new boolean[0], true);
+        if (fix == null) throw new AssertionError("B4: StatelessFixShim carrier must generate");
+        if (fix.getClass().getMethod("getRule").getDeclaringClass() != fix.getClass()) {
+            throw new AssertionError("B4: StatelessFixShim#getRule must be overridden on carrier");
+        }
+        Object stateful = Carriers.make("net/minecraft/util/datafix/StatefulFixShim", true, new String[0], new boolean[0], true);
+        if (stateful != null) {
+            throw new AssertionError("B4: StatefulFixShim (stateful external superclass) must return null");
+        }
+
+        // 3. Scan every synthetic shim for zero leaks.
+        scanShimList(shims, false);
+
+        // 4. B5: isSafeFinalShim admits SafeFinalShim + SafeFinalRecordShim and rejects unsafe/non-final shims.
+        if (!Carriers.isSafeFinalShim("net/minecraft/network/SafeFinalShim")) {
+            throw new AssertionError("B5: SafeFinalShim must be admitted");
+        }
+        if (!Carriers.isSafeFinalShim("net/minecraft/network/SafeFinalRecordShim")) {
+            throw new AssertionError("B5: SafeFinalRecordShim must be admitted");
+        }
+        if (Carriers.isSafeFinalShim("net/minecraft/network/UnsafeFinalStatefulShim")) {
+            throw new AssertionError("B5: UnsafeFinalStatefulShim must be rejected");
+        }
+        if (Carriers.isSafeFinalShim("net/minecraft/network/UnsafeFinalDefaultShim")) {
+            throw new AssertionError("B5: UnsafeFinalDefaultShim must be rejected");
+        }
+        if (Carriers.isSafeFinalShim("net/minecraft/commands/BrigadierShim")) {
+            throw new AssertionError("B5: non-final shim must be rejected");
+        }
+
+        // 5. NB2: negative restartIndex throws IllegalArgumentException, removed EnumDesc is skipped cleanly.
+        try {
+            Carriers.typeSwitch(brig, -1, MethodHandles.lookup(), new Object[0]);
+            throw new AssertionError("NB2: negative restartIndex must throw IllegalArgumentException");
+        } catch (IllegalArgumentException expected) {}
+
+        var missing = Enum.EnumDesc.of(ClassDesc.of(SmallEnum.class.getName()), "REMOVED_CONSTANT");
+        int idx = Carriers.typeSwitch(brig, 0, MethodHandles.lookup(), new Object[] { missing, Object.class });
+        if (idx != 1) {
+            throw new AssertionError("NB2: expected fallback to Object.class at index 1, got " + idx);
+        }
+    }
+
+    public static void scanShimList(String[] shimNames, boolean verbose) {
+        int carrierable = 0;
+        int generated = 0;
+        int refused = 0;
+        int missingDeps = 0;
+        int finalAdmitted = 0;
+        int finalRejected = 0;
+        for (String internal : shimNames) {
+            Class<?> cls;
+            try {
+                cls = Class.forName(internal.replace('/', '.'), false, B4B5Scanner.class.getClassLoader());
+            } catch (Throwable missing) {
+                missingDeps++;
+                continue;
+            }
+            if (cls.isEnum() || cls.isAnnotation() || cls.isHidden()) continue;
+            int mods = cls.getModifiers();
+            if (Modifier.isFinal(mods) && !cls.isInterface()) {
+                if (Carriers.isSafeFinalShim(internal)) {
+                    finalAdmitted++;
+                    // Double-check invariant: no non-shim superclass except Record/Object, no unguarded non-shim defaults.
+                    for (Class<?> s = cls.getSuperclass(); s != null && s != Object.class; s = s.getSuperclass()) {
+                        if (s != Record.class && !Carriers.isShim(s)) {
+                            throw new AssertionError("B5 LEAKED non-shim super on admitted final shim: " + internal + " -> " + s.getName());
+                        }
+                    }
+                    try {
+                        for (Method m : cls.getMethods()) {
+                            int mm = m.getModifiers();
+                            if (Modifier.isStatic(mm) || m.getDeclaringClass() == Object.class) continue;
+                            Class<?> decl = m.getDeclaringClass();
+                            if (decl.isInterface() && m.isDefault() && !Carriers.isShim(decl)) {
+                                throw new AssertionError("B5 LEAKED default on admitted final shim: " + internal + " -> " + decl.getName() + "#" + m.getName());
+                            }
+                        }
+                    } catch (Throwable missing) {
+                        missingDeps++;
+                    }
+                } else {
+                    finalRejected++;
+                }
+                continue;
+            }
+            if (!Modifier.isPublic(mods) || cls.isSealed()) continue;
+            carrierable++;
+            Object inst = Carriers.make(internal, true, new String[0], new boolean[0], true);
+            if (inst == null) {
+                refused++;
+                continue;
+            }
+            generated++;
+            Class<?> carrier = inst.getClass();
+            Method[] methods;
+            try {
+                methods = carrier.getMethods();
+            } catch (Throwable missing) {
+                missingDeps++;
+                continue;
+            }
+            for (Method m : methods) {
+                int mm = m.getModifiers();
+                if (Modifier.isStatic(mm) || m.getDeclaringClass() == Object.class) continue;
+                Class<?> decl = m.getDeclaringClass();
+                if (decl == carrier || Carriers.isShim(decl)) continue;
+                if (decl.isInterface() && m.isDefault()) {
+                    throw new AssertionError("B4 LEAKED default: " + internal + " -> " + decl.getName() + "#" + m.getName());
+                }
+                if (!decl.isInterface()) {
+                    throw new AssertionError("B4 LEAKED non-shim super method: " + internal + " -> " + decl.getName() + "#" + m.getName());
+                }
+            }
+        }
+        if (verbose) {
+            System.out.println("[B4B5Scanner] carrierable=" + carrierable
+                    + " generated=" + generated + " refused=" + refused
+                    + " missingDeps=" + missingDeps
+                    + " finalAdmitted=" + finalAdmitted + " finalRejected=" + finalRejected);
+        }
+    }
+}
+"##,
+        ));
+
+        let mut javac = Command::new("javac");
+        javac.args(["--release", "25", "-d"]).arg(&classes);
+        for path in &sources {
+            javac.arg(path);
+        }
+        let status = javac.output().unwrap();
+        assert!(
+            status.status.success(),
+            "javac failed:\n{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let mut cp_parts = vec![classes.to_string_lossy().into_owned()];
+        let external_shims: Vec<String> = match std::env::var("DECAF_SCAN_SHIMS_JAR") {
+            Ok(jar_path) if !jar_path.is_empty() => {
+                cp_parts.push(jar_path.clone());
+                if let Ok(libs_cp) = std::env::var("DECAF_SCAN_LIBS_CP")
+                    && !libs_cp.is_empty()
+                {
+                    cp_parts.push(libs_cp);
+                }
+                let list = Command::new("jar")
+                    .args(["tf", &jar_path])
+                    .output()
+                    .expect("jar tf");
+                assert!(list.status.success(), "jar tf failed on {jar_path}");
+                String::from_utf8_lossy(&list.stdout)
+                    .lines()
+                    .filter_map(|line| {
+                        let trimmed = line.trim();
+                        if trimmed.ends_with(".class") && !trimmed.ends_with("module-info.class") {
+                            Some(trimmed.trim_end_matches(".class").to_owned())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+
+        use decaf_hotspot::vm::{Vm, VmConfig};
+        let cp = cp_parts.join(":");
+        let mut config = VmConfig::from_env(&cp).unwrap();
+        config
+            .options
+            .push("--enable-native-access=ALL-UNNAMED".into());
+        let vm = Vm::create(&config).unwrap();
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references are released before detaching.
+        let mut env = unsafe { attachment.raw_env() };
+
+        let result = super::super::scope(&mut env, |env| -> Result<(), String> {
+            crate::sandbox::register(env)?;
+            let mut facts = Facts::default();
+            for name in [
+                "net/minecraft/commands/BrigadierShim",
+                "net/minecraft/util/datafix/StatelessFixShim",
+                "net/minecraft/util/datafix/StatefulFixShim",
+                "net/minecraft/network/SafeFinalShim",
+                "net/minecraft/network/SafeFinalRecordShim",
+                "net/minecraft/network/UnsafeFinalStatefulShim",
+                "net/minecraft/network/UnsafeFinalDefaultShim",
+            ] {
+                facts.insert_class(name, Shim::default());
+            }
+            for name in &external_shims {
+                facts.insert_class(name, Shim::default());
+            }
+            let host = StdHost::with_counted_history().with_environment_type("SERVER");
+            let state = State::try_new(host, facts)?;
+            let _session = super::super::install(state);
+
+            // Re-entrancy check: Carriers.isShimClass must answer cleanly while STATE is locked.
+            let is_shim_under_lock = with(|_| {
+                let s = env
+                    .new_string("net/minecraft/commands/BrigadierShim")
+                    .unwrap();
+                env.call_static_method(
+                    "decaf/rt/Carriers",
+                    "isShimClass",
+                    "(Ljava/lang/String;)Z",
+                    &[JValue::Object(&s)],
+                )
+                .unwrap()
+                .z()
+                .unwrap()
+            });
+            assert!(
+                is_shim_under_lock,
+                "Carriers.isShimClass must succeed while STATE is held"
+            );
+
+            env.call_static_method("decaf/rt/B4B5Scanner", "runSynthetic", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+
+            if !external_shims.is_empty() {
+                let str_cls = env.find_class("java/lang/String").unwrap();
+                let arr = env
+                    .new_object_array(external_shims.len() as i32, str_cls, JObject::null())
+                    .unwrap();
+                for (i, name) in external_shims.iter().enumerate() {
+                    let js = env.new_string(name).unwrap();
+                    env.set_object_array_element(&arr, i as i32, &js).unwrap();
+                    env.delete_local_ref(js).unwrap();
+                }
+                env.call_static_method(
+                    "decaf/rt/B4B5Scanner",
+                    "scanShimList",
+                    "([Ljava/lang/String;Z)V",
+                    &[JValue::Object(&arr), JValue::Bool(1)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+                env.delete_local_ref(arr).unwrap();
+            }
+            Ok(())
+        });
+        assert!(result.is_ok(), "B4/B5/NB2 scanner failed: {result:?}");
+        attachment.detach().unwrap();
+        // SAFETY: all references and attachments have been released.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
 }

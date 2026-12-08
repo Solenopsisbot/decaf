@@ -92,7 +92,73 @@ public final class Carriers {
             List<Boolean> interfaceIsShim, boolean unknownClass) {}
 
     private static final ConcurrentHashMap<Spec, Class<?>> CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Spec> NAME_OWNERS = new ConcurrentHashMap<>();
     private static final Class<?> NONE = Void.class;
+
+    /** Called on bridge shutdown so a later session with a different shim surface starts clean. */
+    static void reset() {
+        CACHE.clear();
+        NAME_OWNERS.clear();
+    }
+
+    /**
+     * Native check backed by Rust's immutable session {@code Facts} table without taking
+     * {@code STATE}, so carrier generation can distinguish shim classes from external
+     * library/JDK ancestors and interfaces without deadlocking.
+     */
+    static native boolean isShimClass(String internalName);
+
+    static boolean isShim(Class<?> cls) {
+        if (cls == null || cls.isPrimitive() || cls.isArray()) return false;
+        try {
+            return isShimClass(internal(cls));
+        } catch (UnsatisfiedLinkError unavailable) {
+            return false;
+        }
+    }
+
+    /**
+     * B5: whether {@code internalName} is a {@code final} concrete shim whose entire superclass
+     * chain up to {@code Object} consists only of shims (or stateless {@code java.lang.Record})
+     * and which inherits no unguarded non-shim interface {@code default} methods.
+     */
+    static boolean isSafeFinalShim(String internalName) {
+        try {
+            Class<?> cls = load(internalName);
+            if (cls == null || cls.isInterface() || cls.isEnum()
+                    || !Modifier.isFinal(cls.getModifiers()) || !isShim(cls)) {
+                return false;
+            }
+            for (Class<?> s = cls.getSuperclass(); s != null && s != Object.class; s = s.getSuperclass()) {
+                if (s == Record.class) continue;
+                if (!isShim(s)) return false;
+            }
+            Set<String> shimConcrete = new HashSet<>();
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                if (!isShim(c)) continue;
+                for (Method m : c.getDeclaredMethods()) {
+                    int mod = m.getModifiers();
+                    if (!Modifier.isStatic(mod) && !Modifier.isAbstract(mod) && !Modifier.isPrivate(mod)) {
+                        shimConcrete.add(m.getName() + descriptor(m));
+                    }
+                }
+            }
+            for (Class<?> iface : allInterfaces(cls)) {
+                if (isShim(iface)) continue;
+                for (Method m : iface.getDeclaredMethods()) {
+                    int mod = m.getModifiers();
+                    if (m.isDefault() && !Modifier.isStatic(mod) && !Modifier.isPrivate(mod)) {
+                        if (!shimConcrete.contains(m.getName() + descriptor(m))) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
 
     /**
      * Called by Rust ({@code bridge/mod.rs::encode_value}): allocate a carrier for a host value
@@ -268,21 +334,23 @@ public final class Carriers {
 
     /** Called by {@link Placeholders#typeSwitch} when the selector is an unknown-class carrier. */
     static int typeSwitch(Object selector, int restartIndex, MethodHandles.Lookup lookup, Object[] labels) {
-        if (restartIndex < 0) restartIndex = 0;
+        if (restartIndex < 0) {
+            throw new IllegalArgumentException("restartIndex < 0: " + restartIndex);
+        }
         for (int i = restartIndex; i < labels.length; i++) {
             Object label = labels[i];
             if (label instanceof Class<?> c) {
                 if (classIsInstance(c, selector)) return i;
             } else if (label instanceof Enum.EnumDesc<?> ed) {
                 // F5: match enum-constant labels against the real enum class and constant,
-                // never against Enum$EnumDesc.
+                // never against Enum$EnumDesc. Skip removed/unresolvable constants like JDK.
                 String desc = ed.constantType().descriptorString();
                 String enumInternal = desc.substring(1, desc.length() - 1);
                 if (Bridge.carrierInstanceOf(selector, enumInternal)) {
                     Object constant;
                     try {
                         constant = ed.resolveConstantDesc(lookup);
-                    } catch (ReflectiveOperationException unavailable) {
+                    } catch (ReflectiveOperationException | IllegalArgumentException unavailable) {
                         continue;
                     }
                     if (selector == constant || Bridge.hostEquals(selector, constant)) {
@@ -349,19 +417,77 @@ public final class Carriers {
         return PACKAGE + primary.getName() + "$$Carrier$" + Long.toUnsignedString(hash, 16);
     }
 
-    private static Class<?> generate(Spec spec) {
-        String name = carrierName(spec);
+    private static boolean hasInstanceFields(Class<?> c) {
+        for (Field f : c.getDeclaredFields()) {
+            if (!Modifier.isStatic(f.getModifiers())) return true;
+        }
+        return false;
+    }
 
-        Set<String> finals = new HashSet<>(JDK_FINAL);
-        Set<String> concreteInSuper = new HashSet<>();
-        for (Class<?> c = spec.superclass; c != null && c != Object.class; c = c.getSuperclass()) {
-            for (Method m : ordered(c.getDeclaredMethods())) {
-                int mod = m.getModifiers();
-                if (Modifier.isStatic(mod) || Modifier.isPrivate(mod)) continue;
-                String sig = m.getName() + descriptor(m);
-                if (Modifier.isFinal(mod)) finals.add(sig);
-                if (!Modifier.isAbstract(mod)) concreteInSuper.add(sig);
+    private static boolean hasAccessibleInstanceFields(Class<?> c) {
+        for (Field f : c.getDeclaredFields()) {
+            int mod = f.getModifiers();
+            if (!Modifier.isStatic(mod) && (Modifier.isPublic(mod) || Modifier.isProtected(mod))) {
+                return true;
             }
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code c} is a direct {@code SpikeShimGen} {@code $$Impl}-backed {@code java.*}
+     * class (such as {@code java.util.concurrent.CompletableFuture}) where the JVM forbids
+     * split-package access to package-private members and every public/protected method is
+     * overridable and overridden by the carrier.
+     */
+    private static boolean isJdkLibraryAdapter(Spec spec, Class<?> c) {
+        return !spec.superclassIsShim
+                && c == spec.superclass
+                && c.getName().startsWith("java.")
+                && load("decaf/impl/" + internal(c) + "$$Impl") != null;
+    }
+
+    private static Class<?> generate(Spec spec) {
+        // B4: verify every non-shim superclass ancestor has no unguarded state or unoverridable
+        // concrete methods. Decide shim vs non-shim strictly from Facts.
+        Set<String> finals = new HashSet<>(JDK_FINAL);
+        Set<String> concreteInShimSuper = new HashSet<>();
+        for (Class<?> c = spec.superclass; c != null && c != Object.class; c = c.getSuperclass()) {
+            boolean cIsShim = isShim(c);
+            if (!cIsShim) {
+                boolean jdkAdapter = isJdkLibraryAdapter(spec, c);
+                if (hasAccessibleInstanceFields(c) || (!jdkAdapter && hasInstanceFields(c))) {
+                    throw new IllegalStateException("stateful non-shim ancestor " + c.getName());
+                }
+                for (Method m : ordered(c.getDeclaredMethods())) {
+                    int mod = m.getModifiers();
+                    if (Modifier.isStatic(mod) || Modifier.isPrivate(mod)) continue;
+                    boolean accessible = Modifier.isPublic(mod) || Modifier.isProtected(mod);
+                    String sig = m.getName() + descriptor(m);
+                    if (Modifier.isFinal(mod) && !JDK_FINAL.contains(sig)) {
+                        if (accessible || !jdkAdapter) {
+                            throw new IllegalStateException("final method on non-shim ancestor " + c.getName() + "." + sig);
+                        }
+                    }
+                    if (!Modifier.isAbstract(mod) && !accessible && !jdkAdapter) {
+                        throw new IllegalStateException("package-private concrete method on non-shim ancestor " + c.getName() + "." + sig);
+                    }
+                }
+            } else {
+                for (Method m : ordered(c.getDeclaredMethods())) {
+                    int mod = m.getModifiers();
+                    if (Modifier.isStatic(mod) || Modifier.isPrivate(mod)) continue;
+                    String sig = m.getName() + descriptor(m);
+                    if (Modifier.isFinal(mod)) finals.add(sig);
+                    if (!Modifier.isAbstract(mod)) concreteInShimSuper.add(sig);
+                }
+            }
+        }
+
+        String name = carrierName(spec);
+        Spec existing = NAME_OWNERS.putIfAbsent(name, spec);
+        if (existing != null && !existing.equals(spec)) {
+            throw new IllegalStateException("carrier name hash collision: " + name);
         }
 
         List<ClassDesc> ifaceDescs = new ArrayList<>(spec.interfaces.size() + 1);
@@ -400,64 +526,41 @@ public final class Carriers {
                         .ireturn());
             }
 
-            // 2. Superclass methods.
+            // 2. Superclass methods: decide per-ancestor from Facts (isShim).
             if (spec.superclass != Object.class) {
-                if (!spec.superclassIsShim) {
-                    // Library class (MapCodec): override every overridable non-synthetic method.
-                    for (Class<?> c = spec.superclass; c != null && c != Object.class; c = c.getSuperclass()) {
-                        for (Method m : ordered(c.getDeclaredMethods())) {
-                            int mod = m.getModifiers();
-                            if (Modifier.isStatic(mod) || Modifier.isFinal(mod) || Modifier.isPrivate(mod)
-                                    || m.isSynthetic() || !(Modifier.isPublic(mod) || Modifier.isProtected(mod))) {
-                                continue;
-                            }
-                            emitNamed(cb, m, emitted, finals, Modifier.isPublic(mod) ? ACC_PUBLIC : ACC_PROTECTED);
+                for (Class<?> c = spec.superclass; c != null && c != Object.class; c = c.getSuperclass()) {
+                    boolean cIsShim = isShim(c);
+                    for (Method m : ordered(c.getDeclaredMethods())) {
+                        int mod = m.getModifiers();
+                        if (Modifier.isStatic(mod) || Modifier.isFinal(mod) || Modifier.isPrivate(mod)) {
+                            continue;
                         }
-                    }
-                } else {
-                    // Shim class: concrete methods are already bridge stubs; implement any abstract ones.
-                    for (Class<?> c = spec.superclass; c != null && c != Object.class; c = c.getSuperclass()) {
-                        for (Method m : ordered(c.getDeclaredMethods())) {
-                            int mod = m.getModifiers();
-                            if (!Modifier.isAbstract(mod) || Modifier.isStatic(mod) || Modifier.isPrivate(mod)) {
-                                continue;
-                            }
-                            String sig = m.getName() + descriptor(m);
-                            if (concreteInSuper.contains(sig)) continue;
+                        String sig = m.getName() + descriptor(m);
+                        if (cIsShim) {
+                            // Shim ancestor: concrete methods are already bridge stubs; implement abstract ones.
+                            if (!Modifier.isAbstract(mod) || concreteInShimSuper.contains(sig)) continue;
                             if (!Modifier.isPublic(mod) && !Modifier.isProtected(mod)) {
                                 throw new IllegalStateException("package-private abstract " + c.getName() + "." + sig);
                             }
+                            emitNamed(cb, m, emitted, finals, Modifier.isPublic(mod) ? ACC_PUBLIC : ACC_PROTECTED);
+                        } else {
+                            // Non-shim ancestor (stateless): override every overridable method (concrete or abstract)
+                            // unless a shim subclass already overrides it.
+                            if (m.isSynthetic() || concreteInShimSuper.contains(sig)) continue;
+                            if (!Modifier.isPublic(mod) && !Modifier.isProtected(mod)) continue;
                             emitNamed(cb, m, emitted, finals, Modifier.isPublic(mod) ? ACC_PUBLIC : ACC_PROTECTED);
                         }
                     }
                 }
                 for (Class<?> iface : allInterfaces(spec.superclass)) {
-                    emitInterfaceMethods(cb, iface, isLibraryInterface(iface), emitted, finals, concreteInSuper);
+                    emitInterfaceMethods(cb, iface, !isShim(iface), emitted, finals, concreteInShimSuper);
                 }
             }
 
-            // 3. Implemented interfaces.
-            for (int i = 0; i < spec.interfaces.size(); i++) {
-                Class<?> iface = spec.interfaces.get(i);
-                boolean isShim = spec.interfaceIsShim.get(i);
-                if (!isShim) {
-                    // Library/JDK interface (Codec, List, Map, Iterator, Supplier, etc.):
-                    // override every non-static public method (including defaults) so host models answer.
-                    for (Method m : ordered(iface.getMethods())) {
-                        int mod = m.getModifiers();
-                        if (Modifier.isStatic(mod) || Modifier.isFinal(mod)) continue;
-                        String sig = m.getName() + descriptor(m);
-                        if (concreteInSuper.contains(sig)) continue;
-                        emitNamed(cb, m, emitted, finals, ACC_PUBLIC);
-                    }
-                } else {
-                    // Shim interface: shim default methods are already bridge stubs, while
-                    // inherited JDK/library superinterface defaults (e.g. Predicate.negate,
-                    // Iterable.spliterator) must also route to the host model (F4).
-                    for (Class<?> superIface : allInterfaces(iface)) {
-                        emitInterfaceMethods(cb, superIface, isLibraryInterface(superIface),
-                                emitted, finals, concreteInSuper);
-                    }
+            // 3. Implemented interfaces (and all transitive superinterfaces): decide per-interface from Facts.
+            for (Class<?> iface : spec.interfaces) {
+                for (Class<?> superIface : allInterfaces(iface)) {
+                    emitInterfaceMethods(cb, superIface, !isShim(superIface), emitted, finals, concreteInShimSuper);
                 }
             }
         });
@@ -478,21 +581,14 @@ public final class Carriers {
         return base;
     }
 
-    private static boolean isLibraryInterface(Class<?> iface) {
-        ClassLoader cl = iface.getClassLoader();
-        if (cl == null || cl == ClassLoader.getPlatformClassLoader()) return true;
-        String name = iface.getName();
-        return name.startsWith("com.mojang.serialization.") || name.startsWith("com.mojang.datafixers.");
-    }
-
     private static void emitInterfaceMethods(ClassBuilder cb, Class<?> iface, boolean includeDefaults,
-            Set<String> emitted, Set<String> finals, Set<String> concreteInSuper) {
+            Set<String> emitted, Set<String> finals, Set<String> concreteInShimSuper) {
         for (Method m : ordered(iface.getDeclaredMethods())) {
             int mod = m.getModifiers();
             if (Modifier.isStatic(mod) || Modifier.isPrivate(mod) || Modifier.isFinal(mod)) continue;
             if (!Modifier.isAbstract(mod) && (!includeDefaults || !m.isDefault())) continue;
             String sig = m.getName() + descriptor(m);
-            if (concreteInSuper.contains(sig)) continue;
+            if (concreteInShimSuper.contains(sig)) continue;
             if (!Modifier.isPublic(mod) && !Modifier.isProtected(mod)) {
                 throw new IllegalStateException("package-private abstract " + iface.getName() + "." + sig);
             }

@@ -205,6 +205,9 @@ pub struct Backend {
 const JAVA_OBJECT_START: usize = (usize::MAX / 2) + 1;
 
 static STATE: Locked<State> = Locked::new(None);
+/// Immutable session facts mirror read by `Carriers.isShimClass` without locking `STATE`,
+/// so carrier class generation (invoked while `STATE` is held) never deadlocks.
+static ACTIVE_FACTS: std::sync::Mutex<Option<Arc<Facts>>> = std::sync::Mutex::new(None);
 
 /// The session lock.
 ///
@@ -407,6 +410,7 @@ pub struct Installation {
 }
 
 pub fn install(state: State) -> Installation {
+    *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));
     *STATE.lock().as_mut() = Some(state);
     REENTRANT_REFUSALS.store(0, Ordering::Relaxed);
     OUTSIDE_CONTEXT.store(0, Ordering::Relaxed);
@@ -421,6 +425,7 @@ impl Drop for Installation {
         // Natives still registered refuse from here on. Java's own tables are
         // cleared by `scope`, which joins the reaper on an attached owner.
         LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
+        *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(mut state) = STATE.lock().as_mut().take() {
             state.backend.finish();
         }
@@ -1675,17 +1680,36 @@ impl State {
 
     // ---- Value → Java ----------------------------------------------------------------------
 
-    /// Returns the exact concrete shim class for `handle` if it is known, present in `facts` as a
-    /// non-adapter shim, and free of unguarded inherited library defaults.
+    /// Returns the exact concrete shim class for `handle` if it is known, in the explicit
+    /// verified-exact-shim allow-list (B2), and present in `facts` as a non-adapter shim.
     fn exact_shim_class<'a>(&self, handle: &'a HostRef) -> Option<&'a str> {
         let exact = handle.class()?;
-        if exact_shim_has_unguarded_defaults(exact) {
+        if !is_verified_exact_shim(exact) {
             return None;
         }
         self.facts
             .class(exact)
             .filter(|s| !s.needs_adapter)
             .map(|_| exact)
+    }
+
+    /// Exact-class-or-placeholder downgrade shared by both `boxed_answer` and `lanes.rs`:
+    /// any handle in a touched game-model family whose exact runtime class is unknown,
+    /// missing from `facts`, or not in `is_verified_exact_shim` is counted at the producing
+    /// member and becomes a #705 placeholder rather than an `UnknownClassCarrier`.
+    fn downgrade_unshimmed_answer(&mut self, route: &Route, answer: Value) -> Result<Value, Fail> {
+        if let Value::Host(handle) = &answer
+            && requires_exact_shim(handle.kind())
+            && self.exact_shim_class(handle).is_none()
+        {
+            self.backend
+                .session()
+                .enter()
+                .record_unknown_host_call(&route.member)
+                .map_err(native_fail)?;
+            return Ok(placeholder_value(&route.member));
+        }
+        Ok(answer)
     }
 
     fn encode_value<'l>(
@@ -1888,25 +1912,27 @@ impl State {
             }
             let obj = self.make_dynamic_carrier(env, declared, extra_types, unknown_class)?;
             if obj.is_null() {
-                // `Carriers.make` cannot subclass a `final` concrete shim class (e.g.
-                // `Identifier`, `Minecraft`, `SoundEvent`, `FMLLoader`). Only when the
-                // declared shim itself is `final` (never for sealed non-final shims) is the
-                // concrete shim class guaranteed to be the exact runtime class.
+                // B5: `Carriers.make` cannot subclass a `final` concrete shim class (e.g.
+                // `Identifier`, `SoundEvent`, `FMLLoader`). Only allow bare allocation when
+                // `Carriers.isSafeFinalShim` verifies: final concrete shim, every superclass up
+                // to `Object` is a shim (or stateless `java.lang.Record`), and no unguarded
+                // non-shim interface `default` methods are inherited. Stateful external
+                // superclasses (`FakeConnection`, `ButtonList`, `FormattedException`), sealed
+                // non-final shims, and shims inheriting unguarded defaults all refuse cleanly.
                 if let Some(s) = self.facts.class(declared)
                     && !s.needs_adapter
                 {
-                    let is_final = match env.find_class(declared) {
-                        Ok(jclass) => {
-                            let mods = env.call_method(&jclass, "getModifiers", "()I", &[])?.i()?;
-                            env.delete_local_ref(jclass)?;
-                            (mods & 0x0010) != 0
-                        }
-                        Err(_) => {
-                            env.exception_clear()?;
-                            false
-                        }
-                    };
-                    if is_final {
+                    let declared_str = env.new_string(declared)?;
+                    let safe = env
+                        .call_static_method(
+                            "decaf/rt/Carriers",
+                            "isSafeFinalShim",
+                            "(Ljava/lang/String;)Z",
+                            &[JValue::Object(&declared_str)],
+                        )?
+                        .z()?;
+                    env.delete_local_ref(declared_str)?;
+                    if safe {
                         self.require_carrier(env, declared, &value, declared)?;
                         let obj = {
                             let class = &self.carriers[declared];
@@ -2254,24 +2280,7 @@ impl State {
             .backend
             .dispatch(&route, receiver.as_ref(), &args, &arrays)?;
         let answer = self.count_unshimmed_loader(&route, answer)?;
-        // Exact-class-or-placeholder allow-list for the game-model families: a handle
-        // whose exact runtime class is missing from the shim surface (or inherits
-        // unguarded library defaults on frozen `70d9b323f`, e.g. `StringRepresentable$EnumCodec`)
-        // is counted at the producing member and crosses as a #705 placeholder rather than an
-        // `UnknownClassCarrier`.
-        let answer = if let Value::Host(handle) = &answer
-            && requires_exact_shim(handle.kind())
-            && self.exact_shim_class(handle).is_none()
-        {
-            self.backend
-                .session()
-                .enter()
-                .record_unknown_host_call(&route.member)
-                .map_err(native_fail)?;
-            placeholder_value(&route.member)
-        } else {
-            answer
-        };
+        let answer = self.downgrade_unshimmed_answer(&route, answer)?;
         // Only a constructor and a route whose model keeps an argument need the
         // operands' handle IDs. Finding them is a reverse-index lookup per
         // operand, which every other call would pay for nothing.
@@ -3278,18 +3287,19 @@ fn placeholder_call(value: &Value) -> Option<String> {
     }
 }
 
-/// The interpreter's placeholder for the counted call `call` (`unknown_value` in
-/// `horizon-native-java`'s `lib.rs`): its key is `[owner, name, descriptor]` as JSON.
-/// Families touched by `hotspot-gamemodels` where HotSpot enforces the exact-class-or-placeholder
-/// allow-list: a value becomes a live object only when its exact runtime class is known and exists
-/// as a concrete shim in `facts` without unguarded library defaults. Pre-existing loader
-/// `ClassRule::Unknown` kinds keep using `Carriers` until migrated to exact shims separately.
+/// Every kind in the game-model families touched by `hotspot-gamemodels` (codecs, stream codecs,
+/// stream codec operations, registries, registry keys, Fabric versions, DFU codecs/either):
+/// HotSpot enforces the exact-class-or-placeholder allow-list so no value in these families can
+/// reach a synthetic `UnknownClassCarrier`. Pre-existing loader `ClassRule::Unknown` kinds stay
+/// on `Carriers` until migrated separately.
 fn requires_exact_shim(kind: HostKind) -> bool {
     matches!(
         kind,
         HostKind::OpaqueCodec
             | HostKind::StreamCodec
+            | HostKind::StreamCodecOperation
             | HostKind::Registry
+            | HostKind::ResourceKey
             | HostKind::FabricVersion
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
@@ -3297,12 +3307,39 @@ fn requires_exact_shim(kind: HostKind) -> bool {
     )
 }
 
-/// Exact shim classes present in frozen `70d9b323f` whose inherited library defaults run uncounted
-/// on the hollow shim (F4). `StringRepresentable$EnumCodec` inherits DFU `Codec` defaults
-/// (`fieldOf`, `optionalFieldOf`, `xmap`, ...) unguarded and therefore stays a placeholder on
-/// HotSpot until shims override those defaults.
-fn exact_shim_has_unguarded_defaults(class: &str) -> bool {
-    class == "net/minecraft/util/StringRepresentable$EnumCodec"
+/// Explicit allow-list (B2) of exact shim classes verified against 26.3 / NeoForge 26.3.0.101 /
+/// Fabric Loader 0.20.1 (`javap`) to have no unguarded inherited library default methods and to
+/// match the real runtime hierarchy. Any other class (including `StringRepresentable$EnumCodec`,
+/// which inherits unguarded DFU `Codec` defaults on frozen `70d9b323f`) stays a #705 placeholder
+/// on HotSpot.
+fn is_verified_exact_shim(class: &str) -> bool {
+    if matches!(
+        class,
+        "net/minecraft/resources/ResourceKey"
+            | "net/minecraft/core/MappedRegistry"
+            | "net/minecraft/core/DefaultedMappedRegistry"
+            | "net/fabricmc/loader/impl/util/version/SemanticVersionImpl"
+            | "net/minecraft/network/protocol/common/custom/CustomPacketPayload$1"
+            | "net/minecraft/world/item/ItemStack$1"
+            | "net/minecraft/world/item/ItemStack$2"
+            | "net/minecraft/core/UUIDUtil$1"
+            | "net/minecraft/core/BlockPos$1"
+    ) {
+        return true;
+    }
+    if let Some(n) = class
+        .strip_prefix("net/minecraft/network/codec/StreamCodec$")
+        .and_then(|s| s.parse::<u8>().ok())
+    {
+        return (1..=20).contains(&n);
+    }
+    if let Some(n) = class
+        .strip_prefix("net/minecraft/network/codec/ByteBufCodecs$")
+        .and_then(|s| s.parse::<u8>().ok())
+    {
+        return (1..=37).contains(&n);
+    }
+    false
 }
 
 fn placeholder_value(call: &MethodRef) -> Value {
@@ -3784,6 +3821,7 @@ pub fn scope<'l, T>(
     }));
 
     LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
+    *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let mut state = STATE.lock().as_mut().take();
     if let Some(state) = state.as_mut() {
         state.backend.finish();
@@ -3796,6 +3834,12 @@ pub fn scope<'l, T>(
         .exception_check()
         .unwrap_or(false)
         .then(|| crate::java_error(env));
+    if let Ok(carriers) = env.find_class("decaf/rt/Carriers") {
+        let _ = env.call_static_method(&carriers, "reset", "()V", &[]);
+        let _ = env.delete_local_ref(carriers);
+    } else {
+        let _ = env.exception_clear();
+    }
     let stopped = env
         .call_static_method(&class, "shutdown", "()V", &[])
         .map_err(|e| format!("bridge shutdown: {e}: {}", crate::java_error(env)));
@@ -3850,6 +3894,30 @@ extern "system" fn is_shim(
             return -1;
         }
         i32::from(state.facts.contains_class(&name))
+    })
+}
+
+/// `Carriers.isShimClass`: check whether `internal_name` is a shim class in the active
+/// session's immutable `Facts` table without taking `STATE`, so `Carriers.make` and
+/// `Carriers.isSafeFinalShim` can inspect ancestor/interface shim membership safely.
+extern "system" fn carrier_is_shim_class(
+    mut env: JNIEnv,
+    _class: JClass,
+    internal_name: JString,
+) -> jni::sys::jboolean {
+    decaf_hotspot::native::boundary(&mut env, 0, |env| {
+        if internal_name.is_null() {
+            return 0;
+        }
+        let Ok(name): Result<String, _> = env.get_string(&internal_name).map(Into::into) else {
+            let _ = env.exception_clear();
+            return 0;
+        };
+        let facts = ACTIVE_FACTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        u8::from(facts.is_some_and(|f| f.contains_class(&name)))
     })
 }
 
@@ -3935,6 +4003,18 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
     methods.extend(lanes::natives());
     env.register_native_methods(class, &methods)
         .map_err(|e| format!("RegisterNatives: {e}"))?;
+    if let Ok(carriers) = env.find_class("decaf/rt/Carriers") {
+        let carrier_methods = [native(
+            "isShimClass",
+            "(Ljava/lang/String;)Z",
+            carrier_is_shim_class as *mut std::ffi::c_void,
+        )];
+        env.register_native_methods(&carriers, &carrier_methods)
+            .map_err(|e| format!("RegisterNatives(Carriers): {e}"))?;
+        let _ = env.delete_local_ref(carriers);
+    } else {
+        let _ = env.exception_clear();
+    }
     env.call_static_method(class, "nativesRegistered", "()V", &[])
         .map_err(|e| format!("Bridge.nativesRegistered: {e}: {}", crate::java_error(env)))?;
     Ok(())
@@ -4161,6 +4241,61 @@ mod lock_tests {
         // Repeated verification keeps a single count.
         assert!(state.verify_facts().is_err());
         assert_eq!(state.poison_count(), 1);
+    }
+
+    #[test]
+    fn b2_exact_shim_allowlist_covers_stream_codec_op_and_rejects_unverified() {
+        use horizon_native_java::HostKind;
+        // B2: StreamCodecOperation and ResourceKey require exact shims just like OpaqueCodec/StreamCodec/Registry/FabricVersion.
+        for kind in [
+            HostKind::OpaqueCodec,
+            HostKind::StreamCodec,
+            HostKind::StreamCodecOperation,
+            HostKind::Registry,
+            HostKind::ResourceKey,
+            HostKind::FabricVersion,
+        ] {
+            assert!(
+                super::requires_exact_shim(kind),
+                "{kind:?} must require an exact shim"
+            );
+        }
+        // Explicit verified exact-shim allow-list admits only audited classes.
+        for verified in [
+            "net/minecraft/core/MappedRegistry",
+            "net/minecraft/core/DefaultedMappedRegistry",
+            "net/fabricmc/loader/impl/util/version/SemanticVersionImpl",
+            "net/minecraft/network/codec/ByteBufCodecs$11",
+            "net/minecraft/network/codec/ByteBufCodecs$20",
+            "net/minecraft/network/codec/ByteBufCodecs$37",
+            "net/minecraft/network/codec/StreamCodec$4",
+            "net/minecraft/world/item/ItemStack$1",
+            "net/minecraft/world/item/ItemStack$2",
+            "net/minecraft/core/UUIDUtil$1",
+            "net/minecraft/core/BlockPos$1",
+            "net/minecraft/network/protocol/common/custom/CustomPacketPayload$1",
+            "net/minecraft/resources/ResourceKey",
+        ] {
+            assert!(
+                super::is_verified_exact_shim(verified),
+                "{verified} should be in verified exact-shim allow-list"
+            );
+        }
+        // Unverified or unguarded-default classes must be rejected by the allow-list.
+        for rejected in [
+            "net/minecraft/util/StringRepresentable$EnumCodec",
+            "com/mojang/serialization/MapCodec$MapCodecCodec",
+            "com/mojang/serialization/Codec$RecursiveCodec",
+            "net/minecraft/network/codec/StreamCodec$CodecOperation",
+            "net/minecraft/network/codec/ByteBufCodecs$38",
+            "net/minecraft/network/codec/StreamCodec$21",
+            "net/minecraft/core/SomeUnverifiedRegistry",
+        ] {
+            assert!(
+                !super::is_verified_exact_shim(rejected),
+                "{rejected} must NOT be in verified exact-shim allow-list"
+            );
+        }
     }
 }
 
