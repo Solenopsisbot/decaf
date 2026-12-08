@@ -49,8 +49,9 @@ past an interpreter refusal.
 
 Base `906ac7d9a` (hotspot after the lazyparse merge), against `hotspot-compat`. Both boards were run on 8 December with
 the same harness, shims `70d9b323f`, 70 jars, three runs each, on agentbox standard-4. Saved as
-`parity-906ac7d9a-2026-12-08.json` and `parity-hotspot-compat-eac3253e4-2026-12-08.json`. The runtime is unchanged
-since `eac3253e4`; `f54d9faea` is rustfmt only.
+`parity-906ac7d9a-2026-12-08.json` and `parity-hotspot-compat-eac3253e4-2026-12-08.json`. The board was run again on
+`0e27de971`, after the generated tables were regenerated (`26b9856f3`), and every row, verdict, stop and count was
+identical (`parity-hotspot-compat-final-2026-12-08.json`).
 
 | Grade | Before (F / NF / oracle) | After (F / NF / oracle) |
 |---|---|---|
