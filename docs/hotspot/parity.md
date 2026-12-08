@@ -220,39 +220,46 @@ The 12 jar rows whose first HotSpot stop is a counted game/loader member's place
 
 ### After-change board (`hotspot-gamemodels` vs `e61e42e98`)
 
-Both boards ran on 8 December 2026 with the same harness (`tools/hotspot_parity.py --agentbox`, shims `70d9b323f`,
-70 jars × 3 runs, Temurin 25, agentbox `standard-4`): `parity-e61e42e98-base.json` vs
-`parity-hotspot-gamemodels-after.json` (head `110546b08`, the four model commits + rustfmt).
+All three boards ran on 8 December 2026 with the same harness (`tools/hotspot_parity.py --agentbox`, shims `70d9b323f`,
+70 jars × 3 runs, Temurin 25, agentbox `standard-4`): `parity-e61e42e98-base.json` (base `e61e42e98`),
+`parity-hotspot-gamemodels-after.json` (`110546b08`, initial four model families), and
+`parity-hotspot-gamemodels-fix.json` (`d31d2c168`, after the MERGE-AFTER-FIXES review round routing synthetic carrier
+`Object` methods, interface methods, and `instanceof`/`checkcast`/`getClass` through the host model, plus B1/B2/B4 fixes).
 
-| Grade | Before (`e61e42e98`) | After (`110546b08`) |
-|---|---|---|
-| MATCH | 26 | 22 |
-| HOTSPOT_BETTER | 0 | 0 |
-| HOTSPOT_UNVERIFIED | 10 | 11 |
-| HOTSPOT_WORSE | 10 | 12 |
-| NOT_REACHED | 4 | 5 |
-| DIVERGENT | 19 | 19 |
-| INTERPRETER_CENSUS_BUG | 1 | 1 |
-| PROCESS_FAILURE | 0 | 0 |
-| UNSTABLE | 0 | 0 |
-
-Thirteen of 70 rows changed; every changed row progressed further or eliminated counted calls, and none became wrong
-(the four `MATCH` rows that moved were previously refused-matches on a counted placeholder and now run further on one or
-both runtimes until reaching a later gap):
-
-| Jar | Before (grade; dc / hs) | After (grade; dc / hs) | Why it changed |
+| Grade | Before (`e61e42e98`) | Initial (`110546b08`) | After review fixes (`d31d2c168`) |
 |---|---|---|---|
-| `fabric/armor-stand-poses-fabric-26.3-1.4.0.jar` | MATCH (`refused` / `refused`) | HOTSPOT_UNVERIFIED (`refused` / **`ran-clean`**) | `ComponentSerialization#CODEC` is modelled (family 3). HotSpot runs DFU's `optionalFieldOf` on the bridge adapter and finishes clean with 0 stops and 0 counts; the interpreter advances one step and stops at `Codec#optionalFieldOf`. |
+| MATCH | 26 | 22 | **25** |
+| HOTSPOT_BETTER | 0 | 0 | 0 |
+| HOTSPOT_UNVERIFIED | 10 | 11 | **10** |
+| HOTSPOT_WORSE | 10 | 12 | 12 |
+| NOT_REACHED | 4 | 5 | **4** |
+| DIVERGENT | 19 | 19 | **18** |
+| INTERPRETER_CENSUS_BUG | 1 | 1 | 1 |
+| PROCESS_FAILURE | 0 | 0 | 0 |
+| UNSTABLE | 0 | 0 | 0 |
+
+Fifteen of 70 rows changed between `e61e42e98` and `d31d2c168`. Compared with `110546b08`, the review fix round moved
+six rows where a synthetic `HostCarrier` now routes `Object#hashCode` or unmodelled DFU `Codec` `default` methods
+(`fieldOf`, `optionalFieldOf`, `xmap`) through the host model instead of inheriting `Object`/DFU bodies on a hollow
+carrier; four of those rows gave back unverified HotSpot progress (`armor-stand-poses`, `Bookshelf`, `balm`,
+`lithostitched`), turning three of them (`armor-stand-poses`, `Bookshelf`, `balm`) into exact `MATCH`es, and the two
+`collective` jars now honestly count two `Object#hashCode()` calls on host carriers:
+
+| Jar | Before (`e61e42e98`) | After (`d31d2c168`) | Why it changed |
+|---|---|---|---|
+| `fabric/armor-stand-poses-fabric-26.3-1.4.0.jar` | MATCH (`refused` / `refused`) | **MATCH** (`refused` / `refused`) | `ComponentSerialization#CODEC` is modelled (family 3), advancing both runtimes to `Codec#optionalFieldOf(String)`. In `110546b08` HotSpot ran DFU's `default` `optionalFieldOf` on the synthetic `Codec$$Impl` (`HOTSPOT_UNVERIFIED` `ran-clean`); `d31d2c168` routes it through the host model so both runtimes count and refuse identically. |
 | `fabric/BedrockSkins-26.3-2.2.0.jar` | HOTSPOT_UNVERIFIED (`hollow` / `hollow`, 8 counts) | HOTSPOT_UNVERIFIED (`hollow` / **`ran-clean`**, 0 counts) | `ByteBufCodecs#byteArray(I)` is modelled (family 2), removing all 8 HotSpot counts (`byteArray`, `StreamCodec#composite`, `PayloadTypeRegistry#register`). |
-| `neoforge/Bookshelf-neoforge-MC26.3-26.3.0.4.jar` | NOT_REACHED (`refused` / `hollow`, 10 unpaired) | NOT_REACHED (`refused` / `hollow`, 2 unpaired) | All 8 counted game `Codec` fields (`UUIDUtil#CODEC`, `ComponentSerialization#CODEC`, `ExtraCodecs#VECTOR3F`, `MobEffectInstance#CODEC`, `AttributeModifier#CODEC`, `AttributeModifier$Operation#CODEC`, `ItemStack#CODEC`, `BlockState#FULL_CODEC`) are now answered cleanly (family 3); only the two `no game event fires` listeners remain. |
+| `fabric/collective-26.3.0-8.88.jar` | MATCH (`refused` / `refused`, 1 HS count) | MATCH (`refused` / `refused`, 3 HS counts) | Same grade, verdict, 8 events, and stop (`URL#openConnection`); HotSpot gains `java/lang/Object#hashCode()I: 2` because two `hashCode()` calls on host carriers inside JDK collections now route through `HostCarrier` and count instead of returning synthetic JVM identity hashes. |
+| `neoforge/Bookshelf-neoforge-MC26.3-26.3.0.4.jar` | NOT_REACHED (`refused` / `hollow`, 10 unpaired) | **MATCH** (`refused` / `refused`) | Family 3 clears all 8 counted game `Codec` fields, and `d31d2c168` routes `Codec#xmap` through the host model instead of inheriting DFU's `default` `xmap` on a synthetic carrier — giving back HotSpot's unverified hollow run to match the interpreter's exact `Codec#xmap` stop. |
+| `neoforge/collective-26.3.0-8.82.jar` | INTERPRETER_CENSUS_BUG (`refused` / `refused`, 2 HS counts) | INTERPRETER_CENSUS_BUG (`refused` / `refused`, 4 HS counts) | Same as `fabric/collective`: same grade and stops; HotSpot gains `java/lang/Object#hashCode()I: 2` where two carrier `hashCode()` calls now honestly count. |
 | `neoforge/Jade-mc26.3-NeoForge-26.3.5.jar` | DIVERGENT (`partial` / `partial`, 7 counts) | DIVERGENT (`partial` / `partial`, 0 counts) | `ByteBufCodecs#idMapper` is modelled (family 2), removing all 7 HotSpot counted calls (`idMapper`, `composite`, `apply`, `PayloadRegistrar#playToServer`) and the interpreter's `NetworkSetup` stop. |
 | `fabric/Jade-mc26.3-Fabric-26.3.5.jar` | MATCH (`refused` / `refused`, 9 counts) | HOTSPOT_WORSE (`hollow` / `refused`, 0 counts) | `ByteBufCodecs#registry` and `idMapper` are modelled (family 2). Both runtimes pass codec setup with 0 counted calls and register `register_commands` and `server_started`; the interpreter completes (`hollow`) while HotSpot reaches a later classloader gap (`ClassNotFoundException: com.mojang.logging.LogUtils` in `Jade.<clinit>`). |
 | `fabric/shogi-fabric-26.3-26.3.0.3.jar` | MATCH (`refused` / `refused`) | MATCH (`refused` / `refused`) | Both runtimes pass `ByteBufCodecs#lenientJson(I)` and `StreamCodec#cast()` (family 2) and now match on the next unmodelled codec combinator, `StreamCodec#dispatch(Function, Function)`. |
 | `oracle/shogi-neoforge-26.3-26.3.0.3.jar` | MATCH (`refused` / `refused`) | MATCH (`refused` / `refused`) | Same as `fabric/shogi`: both runtimes pass `ByteBufCodecs#lenientJson(I)` and `StreamCodec#cast()`, now matching at `StreamCodec#dispatch`. |
-| `oracle/balm-neoforge-26.3-26.3.0.3.jar` | DIVERGENT (`refused` / `refused`, 0 regs, 1 event) | DIVERGENT (`refused` / `refused`, **3 regs, 3 events**) | `NeoForgeRegistries#CONDITION_SERIALIZERS` is modelled (family 1). HotSpot registers 3 entries (including `neoforge:condition_codecs/balm`) and 2 more events (`player_join`, `player_leave`) before stopping later on `Capabilities$Item#BLOCK`. |
+| `oracle/balm-neoforge-26.3-26.3.0.3.jar` | DIVERGENT (`refused` / `refused`, 0 regs, 1 event) | **MATCH** (`refused` / `refused`, 0 regs, 1 event) | `NeoForgeRegistries#CONDITION_SERIALIZERS` is modelled (family 1). In `110546b08` HotSpot also inherited DFU's `default` `Codec#fieldOf` on a synthetic carrier to run ahead to 3 regs / 3 events (`DIVERGENT`); `d31d2c168` routes `Codec#fieldOf` through the host model so both runtimes stop identically at `Codec#fieldOf(String)` with 0 regs and 1 event (`register_commands`). |
 | `oracle/curios-neoforge-17.0.0+26.3.jar` | MATCH (`refused` / `refused`, 3 regs, 0 events) | NOT_REACHED (`partial` / `refused`, **5 regs, 1+ events**) | `NeoForgeRegistries$Keys#ATTACHMENT_TYPES` is modelled (family 1). Both runtimes pass `DeferredRegister#create` with 0 counted calls, grow registrations 3 → 5, and register events (`register_commands` on HotSpot; 4 events on interpreter); HotSpot stops later at an unshimmed library return type (`ImmutablePair` / `Pair: no shim class`). |
 | `oracle/BiomesOPlenty-neoforge-26.3-26.3.0.0.7.jar` | MATCH (`refused` / `refused`) | DIVERGENT (`refused` / `refused`) | `NeoForgeRegistries$Keys#FLUID_TYPES` is modelled (family 1). Both runtimes pass `DeferredRegister#create` with 0 counted calls and reach the mod's real missing dependency (`NoClassDefFoundError: glitchcore/config/Config` on HotSpot; `glitchcore/util/Environment#getConfigPath` on interpreter). |
-| `neoforge/lithostitched-2.0.6-neoforge-26.3.jar` | DIVERGENT (`refused` / `refused`, 2 unpaired) | DIVERGENT (`refused` / `refused`, 0 unpaired) | `BlockState#CODEC` and `BlockPredicate#CODEC` are modelled (family 3). HotSpot clears both unpaired counts and advances to `DeferredRegister#makeRegistry`. |
+| `neoforge/lithostitched-2.0.6-neoforge-26.3.jar` | DIVERGENT (`refused` / `refused`, 2 unpaired) | DIVERGENT (`refused` / `refused`, 0 unpaired) | `BlockState#CODEC` and `BlockPredicate#CODEC` are modelled (family 3), clearing both unpaired counts. After `d31d2c168`, `Codec#fieldOf(String)` on the carrier routes through the host model and counts instead of running DFU's `default` `fieldOf` (giving back `110546b08`'s advance to `Registry#byNameCodec`). |
 | `fabric/lithium-fabric-0.26.4+mc26.3.jar` | DIVERGENT (`refused` / `refused`) | HOTSPOT_WORSE (`hollow` / `refused`) | Fabric `SemanticVersion` parser (family 4) answers `ModMetadata#getVersion()` for `0.26.4+mc26.3`, letting the interpreter complete (`hollow`); HotSpot still stops earlier on `FileInputStream` in its Mixin config plugin (file I/O, owned by `hotspot-fileio`). |
 | `fabric/sodium-fabric-0.9.3+mc26.3.jar` | DIVERGENT (`refused` / `refused`) | DIVERGENT (`refused` / `refused`) | Fabric `SemanticVersion` parser (family 4) answers `ModMetadata#getVersion()` for `0.9.3+mc26.3`, advancing the interpreter past `getVersion()` to `DebugScreenEntries#ENTRIES_BY_ID`. |
 
