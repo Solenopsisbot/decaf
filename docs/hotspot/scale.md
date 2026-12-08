@@ -1557,7 +1557,7 @@ a booting pack are the last two rows' refusals.
 | 1 | `BootstrapMethodError <- ClassNotFoundException: com.mojang.logging.LogUtils`: a mod's static initialiser needs Mojang's logging library, which is not on the shim class path. | 11 (+4 cascade: Balm's dependents Waystones, NetherPortalFix, CraftingTweaks, HardcoreRevival) | Balm, Veinminer, ResourcefulConfig, Controlify, Lootr | Put `com.mojang.logging` on the class path or in the shims. One fix unblocks the most mods. |
 | 2 | Cascade from Puzzles Lib: `NoClassDefFoundError: Could not initialize class fuzs.puzzleslib.common.impl.core.proxy.ProxyImpl`. The root is Puzzles Lib's own stop, a bridge encoding refusal (`Host(JarObject …) declared java/lang/Object: no shim class`). | 10 (+2 more on `ModUtils`) | Easy Anvils, Easy Magic, Leaves Be Gone, Stoneworks, Trading Post | Encode a `JarObject` declared `Object`. |
 | 3 | Counted game members whose answer a mod uses: `BlockBehaviour$Properties#mapColor/sound/strength/noOcclusion/instrument` | 8 (+3 `BlockState#CODEC`, 2 `Block#stateDefinition`, more) | Macaw's family, AnimalFeedingTrough, Cobblefurnies | Model `BlockBehaviour.Properties` builders (H4). 33 mods stop on some game member in total. |
-| 4 | `ModContainerImpl#getMetadata` / `#getOrigin` / `ModMetadata#getVersion` | 13 (+3 more in Mixin selection) | forge-config-api-port, REI, JamLib, Serilum's mods (Starter Kit, Double Doors, Tree Harvester), Carpet | Answer the loader's `ModContainer` metadata from the resolved mod set. |
+| 4 | `ModContainerImpl#getMetadata` / `#getOrigin` / `ModMetadata#getVersion` | 13 (+3 more in Mixin selection) | forge-config-api-port, REI, JamLib, Serilum's mods (Starter Kit, Double Doors, Tree Harvester), Carpet | Done in `hotspot-modmeta` (see "Row 4 after `hotspot-modmeta`" below). `getVersion` waits on `hotspot-gamemodels-r2`'s `SemanticVersionImpl`. |
 | 5 | Fabric API's nested modules: `entrypoint class outside the selected mod set`, and the resolver's `cannot prove dependency fabric-api-base` | 4 + 3 pack-level (simple-voice-chat, worldedit, trade-cycling) | fabric-api (all 18 entrypoints fail in every launch holding it) | Run nested-jar entrypoints. Every real pack has Fabric API. |
 | 6 | File I/O: `FileOutputStream#<init>`, `Files#newOutputStream` / `#newInputStream`, `FileWriter` | 10 (+4 in Mixin selection) | Xaero's maps, Sound Physics, TerraBlender, e4mc, FarmersDelight | `hotspot-fileio`. |
 | 7 | Mixin selection refused on the Mixin API: `MixinEnvironment#getActiveTransformer` (`IMixinTransformer` `instanceof` / `checkcast`) | 4 (+1 weave failure) | c2me, spark, NotEnoughCrashes, Do a Barrel Roll | Answer `getActiveTransformer`/`MixinService#getService` in selection. |
@@ -1575,6 +1575,31 @@ loader API, 2 JDK, 4 others such as `MethodHandles#privateLookupIn` and a `Servi
 parses, 3 mods dropped with a refused dependency, 3 at the 256-jar limit, 1 missing dependency, 1 jar with no
 `fabric.mod.json`. Real Fabric stops a whole launch on any one of them, so the real-pack numbers above are for the
 largest pack this base can boot, not for the pack as chosen.
+
+### Row 4 after `hotspot-modmeta`
+
+`hotspot-modmeta` (2026-12-09) answers `ModContainer` metadata and origin exactly as Fabric Loader 0.20.1 does, or
+counts them ([fabric.md](fabric.md), "ModContainer metadata"). Verdicts were re-run on base d9efe1f1a and on the
+branch, both runs in the same session on the same jars (agentbox storage `realpack-modrinth-26.3/jars`). Of the 13
+mods whose first stop was row 4:
+
+| Mod | Before | After |
+|---|---|---|
+| forge-config-api-port | `getMetadata` (then `getId`) | **ran-clean** |
+| Villager Names (Serilum) | `getOrigin().toString()` | `PrintWriter(File, Charset)` (file I/O, row 6) |
+| Starter Kit (Serilum) | `getOrigin().toString()` | `File#listFiles` (file I/O, row 6) |
+| Double Doors, Tree Harvester, Difficulty Lock (Serilum) | `getOrigin().toString()` | `URL#openConnection` (network; refused offline) |
+| JamLib, RightClickHarvest | `getMetadata` (then `getId`) | `getVersion` on the loader's own `fabricloader` (gamemodels-r2) |
+| REI | `getMetadata` (then `getVersion`) | `getVersion` on `minecraft`'s `BuiltinMetadataWrapper` |
+| ping-wheel, Carpet, modernfix (Mixin selection) | `getMetadata` (then `getVersion`) | `getVersion` (gamemodels-r2) |
+| servercore (Mixin selection) | `ServiceConfigurationError` <- `getMetadata` | the same `ServiceConfigurationError`, now <- `getVersion` |
+
+So 6 of the 13 leave row 4: one runs clean and five move to file I/O or the network. The other 7 now stop one or two
+calls later, at `getVersion`, which `hotspot-gamemodels-r2`'s exact `SemanticVersionImpl` answers. Two other verdicts
+changed. vmp-fabric's Mixin selection loops `getAllMods()` calling `getCustomValue`, which is counted (it returns a
+`CustomValueImpl` Decaf does not model), so it now stops there instead of at file I/O. It is refused either way.
+fabric-api counts one more key (`AbstractModMetadata#getCustomValue`) behind the `getMetadata` it no longer counts,
+with the same first stop. The greedy pack keeps 172 mods, up from 171 on the same base: debugify now boots.
 
 ### Reproducing
 
