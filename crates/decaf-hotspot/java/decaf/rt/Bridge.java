@@ -38,6 +38,32 @@ public final class Bridge {
         return call(route, receiver, args);
     }
 
+    private static final Object[] NO_ARGS = new Object[0];
+
+    /** Route {@code Object#toString} on a host carrier to the host model. */
+    public static String hostToString(Object self) {
+        return (String) callNamed("java/lang/Object", "toString", "()Ljava/lang/String;", self, NO_ARGS);
+    }
+
+    /** Route {@code Object#equals} on a host carrier to the host model. */
+    public static boolean hostEquals(Object self, Object other) {
+        return unZ(callNamed("java/lang/Object", "equals", "(Ljava/lang/Object;)Z", self, new Object[] {other}));
+    }
+
+    /** Route {@code Object#hashCode} on a host carrier to the host model. */
+    public static int hostHashCode(Object self) {
+        return unI(callNamed("java/lang/Object", "hashCode", "()I", self, NO_ARGS));
+    }
+
+    /** Answer {@code operand instanceof targetInternal} for an {@link UnknownClassCarrier}. */
+    public static native boolean carrierInstanceOf(Object operand, String targetInternal);
+
+    /** Check {@code (targetInternal) operand} for an {@link UnknownClassCarrier}. */
+    public static native void carrierCheckCast(Object operand, String targetInternal);
+
+    /** Handle {@code receiver.getClass()} for an {@link UnknownClassCarrier} (counts and refuses). */
+    public static native void carrierGetClass(Object receiver);
+
     // Lanes are described in docs/hotspot/bridge.md. The caller keeps every
     // object whose handle it passes strongly reachable across the native.
     public static native long invoke0(int route, long receiver);

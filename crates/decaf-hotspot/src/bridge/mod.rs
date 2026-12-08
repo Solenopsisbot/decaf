@@ -32,7 +32,7 @@ use jni::objects::{
     JIntArray, JLongArray, JObject, JObjectArray, JShortArray, JStaticMethodID, JString,
     JThrowable, JValue,
 };
-use jni::sys::{jint, jlong, jobject};
+use jni::sys::{jboolean, jint, jlong, jobject};
 use routes::{Keeps, Route, Routes};
 pub use routes::{RouteKind, RouteSpec};
 use std::cell::Cell;
@@ -1696,30 +1696,44 @@ impl State {
         {
             return Ok(env.new_string(s)?.into());
         }
-        let runtime_class = match &value {
-            Value::Host(handle) => {
-                if let Some(obj) = self.encode_jdk_value(env, handle, &value)? {
-                    if !self.is_instance_of(env, &obj, declared)? {
-                        return Err(Fail::Refuse(format!("{handle:?} does not implement {ty}")));
-                    }
-                    self.adopt(env, &obj, value)?;
-                    return Ok(obj);
+        let mut exact_concrete_shim: Option<&str> = None;
+        let mut needs_dynamic_carrier = false;
+        let mut unknown_class = false;
+        let mut extra_types: &[&str] = &[];
+        if let Value::Host(handle) = &value {
+            if let Some(obj) = self.encode_jdk_value(env, handle, &value)? {
+                if !self.is_instance_of(env, &obj, declared)? {
+                    return Err(Fail::Refuse(format!("{handle:?} does not implement {ty}")));
                 }
-                handle
-                    .class()
-                    .filter(|class| self.facts.contains_class(class))
-                    .or_else(|| {
-                        (declared == "java/lang/Object").then_some(())?;
-                        handle
-                            .declared_types()
-                            .iter()
-                            .copied()
-                            .find(|class| self.facts.contains_class(class))
-                    })
+                self.adopt(env, &obj, value)?;
+                return Ok(obj);
             }
-            _ => None,
-        };
-        let carrier = runtime_class.unwrap_or(declared);
+            if let Some(exact) = handle.class() {
+                if let Some(s) = self.facts.class(exact) {
+                    if !s.needs_adapter {
+                        exact_concrete_shim = Some(exact);
+                    } else {
+                        needs_dynamic_carrier = true;
+                        unknown_class = true;
+                        extra_types = handle.declared_types();
+                    }
+                } else {
+                    // The exact runtime class is absent from the shims (for example
+                    // `ByteBufCodecs$37` or a JDK collection view): materialize as a dynamic
+                    // carrier implementing `UnknownClassCarrier` so Object methods and type
+                    // checks route through the host model instead of inheriting Object's.
+                    needs_dynamic_carrier = true;
+                    unknown_class = true;
+                    extra_types = handle.declared_types();
+                }
+            } else {
+                // `ClassRule::Unknown`: never hand out a bare `$$Impl` or unguarded carrier.
+                needs_dynamic_carrier = true;
+                unknown_class = true;
+                extra_types = handle.declared_types();
+            }
+        }
+        let carrier = exact_concrete_shim.unwrap_or(declared);
         // A shim enum: the constant whose host value this is.
         if let Some(constants) = self
             .facts
@@ -1749,6 +1763,42 @@ impl State {
                 "{value:?} is none of {declared}'s constants"
             )));
         }
+        if needs_dynamic_carrier {
+            // Initialize any non-interface shim classes Carriers may subclass before taking
+            // Unsafe.allocateInstance inside Carriers.make, so <clinit> runs with the lock free.
+            if self.facts.class(declared).is_some_and(|s| !s.is_interface) {
+                self.require_initialized(declared)?;
+            }
+            for &extra in extra_types {
+                if self.facts.class(extra).is_some_and(|s| !s.needs_adapter) {
+                    self.require_initialized(extra)?;
+                }
+            }
+            let obj = self.make_dynamic_carrier(env, declared, extra_types, unknown_class)?;
+            if obj.is_null() {
+                if let Some(s) = self.facts.class(declared)
+                    && !s.needs_adapter
+                {
+                    self.require_carrier(env, declared, &value, declared)?;
+                    let obj = {
+                        let class = &self.carriers[declared];
+                        env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?
+                    };
+                    self.adopt(env, &obj, value)?;
+                    return Ok(obj);
+                }
+                return Err(Fail::Refuse(format!(
+                    "{value:?} declared {ty}: no shim class"
+                )));
+            }
+            if !self.is_instance_of(env, &obj, declared)? {
+                return Err(Fail::Refuse(format!(
+                    "carrier for {value:?} does not implement {ty}"
+                )));
+            }
+            self.adopt(env, &obj, value)?;
+            return Ok(obj);
+        }
         // Allocating from the class may run its initializer.
         self.require_carrier(env, carrier, &value, declared)?;
         let (obj, same_class) = {
@@ -1764,6 +1814,51 @@ impl State {
         }
         self.adopt(env, &obj, value)?;
         Ok(obj)
+    }
+
+    fn make_dynamic_carrier<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        declared: &str,
+        extra_types: &[&str],
+        unknown_class: bool,
+    ) -> Result<JObject<'l>, Fail> {
+        let declared_name = env.new_string(declared)?;
+        let declared_is_shim = self.facts.contains_class(declared);
+        let extra_names = env.new_object_array(
+            extra_types.len() as i32,
+            "java/lang/String",
+            JObject::null(),
+        )?;
+        let extra_flags = env.new_boolean_array(extra_types.len() as i32)?;
+        let mut flags = Vec::with_capacity(extra_types.len());
+        for (i, &extra) in extra_types.iter().enumerate() {
+            let s = env.new_string(extra)?;
+            env.set_object_array_element(&extra_names, i as i32, &s)?;
+            env.delete_local_ref(s)?;
+            flags.push(u8::from(self.facts.contains_class(extra)));
+        }
+        if !flags.is_empty() {
+            env.set_boolean_array_region(&extra_flags, 0, &flags)?;
+        }
+        let made = self.upcall(
+            env,
+            Upcall::MakeCarrier,
+            &[
+                JValue::Object(&declared_name).as_jni(),
+                JValue::Bool(declared_is_shim.into()).as_jni(),
+                JValue::Object(&extra_names).as_jni(),
+                JValue::Object(&extra_flags).as_jni(),
+                JValue::Bool(unknown_class.into()).as_jni(),
+            ],
+        );
+        env.delete_local_ref(declared_name)?;
+        env.delete_local_ref(extra_names)?;
+        env.delete_local_ref(extra_flags)?;
+        match made? {
+            Answer::Object(obj) => Ok(obj),
+            Answer::Long(_) => Err(Fail::Jni),
+        }
     }
 
     /// A counted call's placeholder (`HostKind::UnknownValue`) as a Java object of the
@@ -2160,6 +2255,7 @@ enum Upcall {
     PathOf,
     OptionalEmpty,
     OptionalOf,
+    MakeCarrier,
 }
 
 impl Upcall {
@@ -2210,6 +2306,11 @@ impl Upcall {
                 "java/util/Optional",
                 "of",
                 "(Ljava/lang/Object;)Ljava/util/Optional;",
+            ),
+            Self::MakeCarrier => (
+                "decaf/rt/Carriers",
+                "make",
+                "(Ljava/lang/String;Z[Ljava/lang/String;[ZZ)Ljava/lang/Object;",
             ),
         }
     }
@@ -3109,6 +3210,97 @@ extern "system" fn link_virtual<'l>(
     )
 }
 
+extern "system" fn carrier_instance_of<'l>(
+    mut env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    operand: JObject<'l>,
+    target: JString<'l>,
+) -> jboolean {
+    native_call(
+        &mut env,
+        0,
+        |_| "carrier instanceof".into(),
+        |s, env| {
+            if operand.is_null() {
+                return Ok(0);
+            }
+            let wanted: String = env.get_string(&target)?.into();
+            let value = s.decode_value(env, &operand, "Ljava/lang/Object;")?;
+            if !matches!(&value, Value::Host(h) if h.kind() != HostKind::JarObject) {
+                return Ok(jboolean::from(s.is_instance_of(env, &operand, &wanted)?));
+            }
+            let answer = s
+                .backend
+                .session()
+                .enter()
+                .carrier_instance_of(&value, &wanted)
+                .map_err(native_fail)?;
+            Ok(jboolean::from(answer))
+        },
+    )
+}
+
+extern "system" fn carrier_check_cast<'l>(
+    mut env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    operand: JObject<'l>,
+    target: JString<'l>,
+) {
+    native_call(
+        &mut env,
+        (),
+        |_| "carrier checkcast".into(),
+        |s, env| {
+            if operand.is_null() {
+                return Ok(());
+            }
+            let wanted: String = env.get_string(&target)?.into();
+            let value = s.decode_value(env, &operand, "Ljava/lang/Object;")?;
+            if !matches!(&value, Value::Host(h) if h.kind() != HostKind::JarObject) {
+                return Ok(());
+            }
+            if let Some(call) = s
+                .backend
+                .session()
+                .enter()
+                .carrier_check_cast(&value, &wanted)
+                .map_err(native_fail)?
+            {
+                return Err(Fail::Placeholder(call));
+            }
+            Ok(())
+        },
+    );
+}
+
+extern "system" fn carrier_get_class<'l>(
+    mut env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    receiver: JObject<'l>,
+) {
+    native_call(
+        &mut env,
+        (),
+        |_| "java/lang/Object#getClass()Ljava/lang/Class;".into(),
+        |s, env| {
+            if receiver.is_null() {
+                return Ok(());
+            }
+            let value = s.decode_value(env, &receiver, "Ljava/lang/Object;")?;
+            if !matches!(&value, Value::Host(h) if h.kind() != HostKind::JarObject) {
+                return Ok(());
+            }
+            let call = s
+                .backend
+                .session()
+                .enter()
+                .carrier_get_class(&value)
+                .map_err(native_fail)?;
+            Err(Fail::Placeholder(call))
+        },
+    );
+}
+
 extern "system" fn get_static<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, id: jint) -> jobject {
     native_object(
         &mut env,
@@ -3418,6 +3610,21 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "linkVirtual",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
             link_virtual as *mut std::ffi::c_void,
+        ),
+        native(
+            "carrierInstanceOf",
+            "(Ljava/lang/Object;Ljava/lang/String;)Z",
+            carrier_instance_of as *mut std::ffi::c_void,
+        ),
+        native(
+            "carrierCheckCast",
+            "(Ljava/lang/Object;Ljava/lang/String;)V",
+            carrier_check_cast as *mut std::ffi::c_void,
+        ),
+        native(
+            "carrierGetClass",
+            "(Ljava/lang/Object;)V",
+            carrier_get_class as *mut std::ffi::c_void,
         ),
         native(
             "getStatic",
