@@ -210,35 +210,70 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
     );
     // `full.jar` is written below with the probe's classes; the oracle needs only its path.
     fs::write(mods.join("full.jar"), b"").unwrap();
-    // `stdout.encoding` pins UTF-8 whatever the box's locale (a POSIX locale prints `é` as `?`).
-    let oracle = Command::new("java")
-        .arg("-Dstdout.encoding=UTF-8")
-        .arg("-cp")
-        .arg(format!("{}:{loader}", oracle_classes.display()))
-        .arg("Oracle")
-        .args(oracle_args(&mods))
-        // The loader writes `fabricloader.log` to its working directory: keep it out of the tree.
-        .current_dir(&work.0)
-        .output()
-        .unwrap();
-    assert!(
-        oracle.status.success(),
-        "{}",
-        String::from_utf8_lossy(&oracle.stderr)
-    );
-    // The loader's own log lines (`[hh:mm:ss] [WARN] ...`, e.g. the non-semver `abc` warning)
-    // share stdout and carry a timestamp: dropped.
-    let oracle: String = String::from_utf8(oracle.stdout)
-        .unwrap()
-        .replace(mods.to_str().unwrap(), "MODS")
-        .lines()
-        .filter(|line| !is_loader_log(line))
-        .map(|line| format!("{line}\n"))
-        .collect();
+    let run_oracle = |args: Vec<String>| -> String {
+        // `stdout.encoding` pins UTF-8 whatever the box's locale (a POSIX locale prints `é` as
+        // `?`).
+        let oracle = Command::new("java")
+            .arg("-Dstdout.encoding=UTF-8")
+            .arg("-cp")
+            .arg(format!("{}:{loader}", oracle_classes.display()))
+            .arg("Oracle")
+            .args(args)
+            // The loader writes `fabricloader.log` to its working directory: keep it out of the
+            // tree.
+            .current_dir(&work.0)
+            .output()
+            .unwrap();
+        assert!(
+            oracle.status.success(),
+            "{}",
+            String::from_utf8_lossy(&oracle.stderr)
+        );
+        // The loader's own log lines (`[hh:mm:ss] [WARN] ...`, e.g. the non-semver `abc`
+        // warning) share stdout and carry a timestamp: dropped.
+        String::from_utf8(oracle.stdout)
+            .unwrap()
+            .replace(mods.to_str().unwrap(), "MODS")
+            .lines()
+            .filter(|line| !is_loader_log(line))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    };
+    let oracle = run_oracle(oracle_args(&mods));
     assert_eq!(
         oracle,
         fs::read_to_string(Path::new(CASES).join("expected.txt")).unwrap(),
         "the real loader no longer prints tests/modmeta/expected.txt"
+    );
+
+    // The loader's own `fabricloader` mod, from the real jar's own `fabric.mod.json` (the
+    // document `fabric_exact.rs` embeds): no expected file, the jar is the reference. Its
+    // origin is the real loader jar's path, which HotSpot counts, so its lines are left out.
+    let loader_json = work.0.join("fabricloader.json");
+    {
+        let mut archive = zip::ZipArchive::new(fs::File::open(&inputs.loader).unwrap()).unwrap();
+        let mut document = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive.by_name("fabric.mod.json").unwrap(),
+            &mut document,
+        )
+        .unwrap();
+        fs::write(&loader_json, document).unwrap();
+    }
+    let loader_lines: String = run_oracle(vec![
+        "plain".into(),
+        "loader".into(),
+        loader_json.to_str().unwrap().into(),
+        loader.into(),
+    ])
+    .lines()
+    .filter(|line| !line.contains(" origin."))
+    .map(|line| format!("{line}\n"))
+    .collect();
+    assert!(
+        loader_lines.contains("loader meta.name = Fabric Loader\n")
+            && loader_lines.contains("loader container.toString = fabricloader 0.20.1\n"),
+        "{loader_lines}"
     );
 
     // 2. The probe: what HotSpot answers must be the oracle's lines for the cases the launch
@@ -246,6 +281,7 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
     // version crosses as `SemanticVersionImpl`), with the real paths back in.
     let expected: String = oracle
         .lines()
+        .chain(loader_lines.lines())
         .filter(|line| !line.starts_with("client ") && !line.contains(" version."))
         .map(|line| format!("{}\n", line.replace("MODS", mods.to_str().unwrap())))
         .collect();
@@ -271,6 +307,7 @@ public class Probe implements ModInitializer {{
         for (String[] c : cases) {{
             actual.append(Lines.render(c[0], FabricLoader.getInstance().getModContainer(c[1]).get(), false));
         }}
+        actual.append(Lines.render("loader", FabricLoader.getInstance().getModContainer("fabricloader").get(), false, false));
         if (!actual.toString().equals(EXPECTED)) throw new AssertionError(actual.toString());
         // Every container answers its metadata's class and id, as Servux's
         // `StringUtils.getModVersion` needs when it loops `getAllMods()`. `java` and
@@ -307,6 +344,7 @@ public class Counted implements DedicatedServerModInitializer {
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getVersion();
         kept = loader.getModContainer("minecraft").get().getMetadata().getContact();
         kept = loader.getModContainer("modmeta_full").get().getRootPaths();
+        kept = loader.getModContainer("fabricloader").get().getOrigin();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
     }
 }"#,
@@ -364,6 +402,11 @@ public class Counted implements DedicatedServerModInitializer {
             ),
             (
                 "net/fabricmc/loader/impl/ModContainerImpl#getRootPaths()Ljava/util/List;".to_owned(),
+                1
+            ),
+            (
+                "net/fabricmc/loader/impl/ModContainerImpl#getOrigin()Lnet/fabricmc/loader/api/metadata/ModOrigin;"
+                    .to_owned(),
                 1
             ),
             (

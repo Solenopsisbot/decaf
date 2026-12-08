@@ -19,6 +19,14 @@ public final class Lines {
      * call is counted and the probe leaves it out.
      */
     public static String render(String name, ModContainer container, boolean withVersion) {
+        return render(name, container, withVersion, true);
+    }
+
+    /**
+     * `withOrigin` false leaves out `getOrigin()`'s lines, for a container whose origin HotSpot
+     * counts (the loader's own `fabricloader`: Decaf has no real loader jar path).
+     */
+    public static String render(String name, ModContainer container, boolean withVersion, boolean withOrigin) {
         StringBuilder out = new StringBuilder();
         ModMetadata meta = container.getMetadata();
         line(out, name, "container.class", container.getClass().getName());
@@ -36,14 +44,16 @@ public final class Lines {
         for (String key : CUSTOM) {
             line(out, name, "meta.containsCustomValue(" + key + ")", String.valueOf(meta.containsCustomValue(key)));
         }
-        ModOrigin origin = container.getOrigin();
-        line(out, name, "origin.class", origin.getClass().getName());
-        line(out, name, "origin.same", String.valueOf(origin == container.getOrigin()));
-        line(out, name, "origin.kind", String.valueOf(origin.getKind()));
-        line(out, name, "origin.toString", origin.toString());
-        if (origin.getKind() == ModOrigin.Kind.NESTED) {
-            line(out, name, "origin.parentModId", origin.getParentModId());
-            line(out, name, "origin.parentSubLocation", origin.getParentSubLocation());
+        if (withOrigin) {
+            ModOrigin origin = container.getOrigin();
+            line(out, name, "origin.class", origin.getClass().getName());
+            line(out, name, "origin.same", String.valueOf(origin == container.getOrigin()));
+            line(out, name, "origin.kind", String.valueOf(origin.getKind()));
+            line(out, name, "origin.toString", origin.toString());
+            if (origin.getKind() == ModOrigin.Kind.NESTED) {
+                line(out, name, "origin.parentModId", origin.getParentModId());
+                line(out, name, "origin.parentSubLocation", origin.getParentSubLocation());
+            }
         }
         if (withVersion) {
             line(out, name, "version.class", meta.getVersion().getClass().getName());

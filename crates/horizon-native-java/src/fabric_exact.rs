@@ -24,7 +24,11 @@
 //!   added in parallel-discovery order, and the container names the first, so the launcher
 //!   leaves it out.
 //!
-//! A mod not handed over (the loader's built-ins `java`, `minecraft`, `fabricloader`,
+//! The loader's own `fabricloader` mod is handed over too ([`FabricExactMod::fabric_loader`]):
+//! its metadata is the 0.20.1 jar's own document, verbatim, so it is exact, and its origin (the
+//! real loader jar's path) is counted.
+//!
+//! A mod not handed over (the loader's built-ins `java`, `minecraft`,
 //! `mixinextras`, the Fabric API ids the host provides, an ambiguous Jar-in-Jar copy) keeps its
 //! container, and Decaf has no exact copy of the object 0.20.1 builds for it. Two things about
 //! that object are certain all the same, its class and its id, and a mod that loops
@@ -118,12 +122,43 @@ pub enum FabricExactOrigin {
     Nested { parent: String, entry: String },
 }
 
-/// One mod the launcher can place exactly: its own `fabric.mod.json` and its origin.
+/// One mod the launcher can place exactly: its own `fabric.mod.json` and its origin, `None`
+/// where Decaf has no exact copy of it (`getOrigin` is counted then).
 #[derive(Clone, Debug)]
 pub struct FabricExactMod {
     pub document: serde_json::Value,
-    pub origin: FabricExactOrigin,
+    pub origin: Option<FabricExactOrigin>,
 }
+
+/// Fabric Loader 0.20.1's own `fabric.mod.json` (Apache-2.0), verbatim from
+/// `fabric-loader-0.20.1.jar`: the document its `fabricloader` container's `V1ModMetadata` is
+/// parsed from. `crates/decaf-hotspot/tests/fabric_modmeta.rs` reads the same file out of the
+/// real jar and checks every answer against the real loader's.
+const FABRIC_LOADER_0_20_1: &str = r#"{
+  "schemaVersion": 1,
+  "id": "fabricloader",
+  "name": "Fabric Loader",
+  "version": "0.20.1",
+  "environment": "*",
+  "description": "The base mod loader.",
+  "contact": {
+    "homepage": "https://fabricmc.net",
+    "irc": "ircs://irc.esper.net:6697/fabric",
+    "issues": "https://github.com/FabricMC/fabric-loader/issues",
+    "sources": "https://github.com/FabricMC/fabric-loader"
+  },
+  "license": "Apache-2.0",
+  "icon": "assets/fabricloader/icon.png",
+  "authors": [
+    "FabricMC"
+  ],
+  "jars": [
+    {
+      "file": "META-INF/jars/mixinextras-fabric-0.5.5.jar"
+    }
+  ]
+}
+"#;
 
 impl FabricExactMod {
     /// The mod read from its jar's `fabric.mod.json` bytes, or `None` for a document Decaf's
@@ -135,7 +170,21 @@ impl FabricExactMod {
         (fields.get("schemaVersion")?.as_i64()? == 1
             && fields.get("id")?.as_str()? == id
             && fields.get("version")?.is_string())
-        .then_some(Self { document, origin })
+        .then_some(Self {
+            document,
+            origin: Some(origin),
+        })
+    }
+
+    /// The loader's own `fabricloader` mod: its metadata is exact, from the 0.20.1 jar's own
+    /// document. Its origin is a `PATH` over the real loader jar, which a Decaf run does not
+    /// have, so `getOrigin` stays counted.
+    pub fn fabric_loader() -> Self {
+        Self {
+            document: serde_json::from_str(FABRIC_LOADER_0_20_1)
+                .expect("Fabric Loader 0.20.1's fabric.mod.json parses"),
+            origin: None,
+        }
     }
 }
 
@@ -302,7 +351,7 @@ impl StdHost {
                 },
             },
             ("getOrigin", "()Lnet/fabricmc/loader/api/metadata/ModOrigin;") => {
-                match self.exact_mod(&id).map(|exact| exact.origin.clone()) {
+                match self.exact_mod(&id).and_then(|exact| exact.origin.clone()) {
                     Some(exact) => Ok(origin(&id, &exact)),
                     None => self.unknown_host_call(r),
                 }
@@ -317,8 +366,7 @@ impl StdHost {
     /// when Decaf cannot say. That object's class and id are certain even where its other members
     /// are not (`id_only` in [`Self::exact_metadata_call`]):
     /// - `java` and `minecraft` are game-provider built-ins;
-    /// - any other container whose document is schema 1 (the loader's own `fabricloader`, its
-    ///   nested `mixinextras`, the Fabric API modules the host provides, a Jar-in-Jar copy with
+    /// - any other container whose document is schema 1 (the loader's nested `mixinextras`, the Fabric API modules the host provides, a Jar-in-Jar copy with
     ///   two parents) is parsed by `V1ModMetadataParser`, whatever the rest of the document.
     fn id_only_metadata_class(&self, id: &str) -> Option<bool> {
         if BUILTIN_WRAPPED_IDS.contains(&id) {
@@ -859,6 +907,63 @@ mod tests {
             ),
             &[],
         );
+    }
+
+    /// `fabricloader` answers from the 0.20.1 jar's own document; its origin is counted.
+    #[test]
+    fn the_loader_mod_is_exact_but_its_origin_is_counted() {
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::from([(
+            "fabricloader".to_owned(),
+            FabricExactMod::fabric_loader(),
+        )]));
+        let container = loader::container("fabricloader", None);
+        let m = host
+            .fabric_exact_instance(
+                &call(
+                    CONTAINER_IMPL,
+                    "getMetadata",
+                    "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
+                ),
+                &container,
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        for (name, expected) in [
+            ("getId", "fabricloader"),
+            ("getName", "Fabric Loader"),
+            ("getDescription", "The base mod loader."),
+            ("getType", "fabric"),
+        ] {
+            assert_eq!(
+                host.fabric_exact_instance(
+                    &call(V1_MOD_METADATA, name, "()Ljava/lang/String;"),
+                    &m,
+                    &[]
+                )
+                .unwrap()
+                .unwrap(),
+                text(expected)
+            );
+        }
+        assert_eq!(
+            host.exact_container_version("fabricloader"),
+            Some(Some("0.20.1".into()))
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+        host.fabric_exact_instance(
+            &call(
+                CONTAINER_IMPL,
+                "getOrigin",
+                "()Lnet/fabricmc/loader/api/metadata/ModOrigin;",
+            ),
+            &container,
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 1);
     }
 
     /// A document Fabric reads as something else is never handed over.

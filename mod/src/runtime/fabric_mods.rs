@@ -280,7 +280,10 @@ impl StdHost {
 
     /// A jar container's metadata document: one recorded for the run, or the
     /// host's own `fabric.mod.json` resource when it names `id`.
-    pub(crate) fn fabric_document(&self, id: &str) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
+    pub(crate) fn fabric_document(
+        &self,
+        id: &str,
+    ) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
         if let Some(document) = self.fabric_metadata.get(id) {
             return Some(std::borrow::Cow::Borrowed(document));
         }

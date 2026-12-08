@@ -515,6 +515,11 @@ fn exact_fabric_mods(
             exact.insert(id.to_owned(), found);
         }
     }
+    // The loader's own mod: its metadata is the 0.20.1 jar's own document (exact), its origin
+    // counted. A jar of the run claiming the id is the resolver's case, not answered here.
+    if !seen.contains("fabricloader") {
+        exact.insert("fabricloader".to_owned(), FabricExactMod::fabric_loader());
+    }
     exact
 }
 
