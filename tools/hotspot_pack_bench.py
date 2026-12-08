@@ -402,6 +402,14 @@ def select_base(hs: HotSpot, corpus: Path, log):
 # Measurements
 # --------------------------------------------------------------------------------------
 
+def woven_count(r):
+    """Classes Mixin wove: the report holds a list of names, or (real packs) just a count."""
+    woven = (r.get("mixin") or {}).get("woven_classes") if isinstance(r.get("mixin"), dict) else None
+    if isinstance(woven, int):
+        return woven
+    return len(woven or []) if isinstance(r.get("mixin"), dict) else None
+
+
 def hotspot_row(r):
     """One run's measurements, flattened."""
     t = r.get("timing", {})
@@ -416,7 +424,7 @@ def hotspot_row(r):
         "entrypoints": len(r.get("entrypoints", [])), "failed": len(r.get("failed", [])),
         "counted": r.get("unknown_host_call_count"), "refusals": len(r.get("bridge_refusals", [])),
         "registrations": len(r.get("registrations", [])),
-        "mixin_woven": len((r.get("mixin") or {}).get("woven_classes") or []) if isinstance(r.get("mixin"), dict) else None,
+        "mixin_woven": woven_count(r),
         "total_ms": t.get("total_ms"), "resolve_ms": t.get("seed_ms"), "jvm_create_ms": t.get("jvm_create_ms"),
         "open_ms": t.get("open_ms"), "entry_ms": entry,
         "loader_ms": phases.get("loader"), "mixin_select_ms": (phases.get("mixin_open") or 0)

@@ -1380,3 +1380,212 @@ corpus and H3's pinned shims from agentbox storage, and writes replicas, per-run
 under `scratch/scale-run/`. One full report per size is kept as `report-<n>-none-warm.json`. Nothing
 it writes is committed.
 
+
+## Real pack: about 200 distinct Modrinth Fabric mods
+
+
+*Measured 2026-12-08/09 on `origin/hotspot` `314207140` (plus the harness in this branch), `lowmem`, no archive,
+agentbox `standard-4` (`decaf-dev`, JDK 25), every game-side process under `unshare -rn`. Raw results:
+[`realpack-results/`](realpack-results/) (`verdicts.json`, `greedy.json`, `measure.json`, and
+`synthetic-same-commit.json`, the synthetic pack re-run on the same commit in the same session).*
+
+Everything above uses the 22-jar corpus base set plus ASM-relocated replicas. This section uses real, distinct mods
+with their real dependencies. The result is not "the N=200 numbers, again":
+
+- **Only 168 of 200 real mods can be in one pack that boots.** 32 are refused before an entrypoint runs, and real
+  Fabric would stop the whole launch on any one of them. [What stops first](#what-stops-first) lists them.
+- **Past some size between 120 and 168 mods the rewrite cache turns off.** The pack's jars plus the nested jars inside
+  them (Fabric API alone carries 45) pass `RewriteCache.MAX_CLOSURE = 256`, which turns the cache off for every class.
+  At 168 real mods a warm launch is as slow as a cold one (9.07 s against 8.90 s). Synthetic replicas share their
+  nested jars, so the synthetic 168 and 200 packs stay under the limit and never see this.
+- **Memory per mod is about 15% higher** (0.59 against 0.52 MiB of GC-RSS per mod, 31/32 → 168) and the floor is
+  ~13 MiB higher, with the same JVM, the same facts and the same code. Where it goes is below.
+
+### The pack
+
+[`crates/decaf-hotspot/scripts/realpack.manifest.json`](../../crates/decaf-hotspot/scripts/realpack.manifest.json),
+fetched and hash-checked by `crates/decaf-hotspot/scripts/fetch_realpack.sh DIR` (`realpack.py fetch`). Jars are not
+committed.
+
+| | |
+|---|---|
+| Source | Modrinth public API for the choice, `cdn.modrinth.com` for every download, generic User-Agent. No Minecraft jars and no Mojang service. |
+| Selection | Fabric projects with a Minecraft 26.3 version, in download order, skipping `server_side: unsupported` (126 client-only projects skipped in the ranking: Sodium, Iris and the like are refused on a dedicated server by design), newest release per project, then required dependencies, recursively. |
+| Mods | 200 distinct projects, 200 jars, 550 MiB (median 0.53 MiB, largest BetterEnd at 90.6 MiB). 179 chosen by download rank (ranks 1–311 of the ranking, with the skipped client-only ones), 21 pulled in only as a dependency. 49 mods are required by at least one other mod. |
+| Dependencies | `pulled_by` in the manifest names every mod that requires each project. Fabric API (45 nested module jars) is required by 121 of them. One required dependency has no 26.3 Fabric version (`qsl`, wanted by `spawn-animations`) and is left out. |
+| Verification | All 200 downloads matched the API's sha512 and size in the sandbox. The fetch script refuses any URL not on `cdn.modrinth.com`. |
+
+The jars sit in agentbox storage `realpack-modrinth-26.3/jars` (484 MiB), so a later run need not download them.
+
+### How it was measured
+
+`tools/hotspot_realpack_bench.py` (reports: `tools/hotspot_realpack_report.py`), on top of `hotspot_pack_bench.py`'s
+launcher and row extraction, so a column means what it does above.
+
+1. **Verdicts.** Per mod: one launch of the mod with its required-dependency closure and one of the closure alone.
+   The mod's verdict is the difference: new entrypoints, new failed entrypoints, new counted calls, new refusals.
+   Fabric API's own entrypoints fail in every launch that holds it, so a launch's verdict alone would say "partial"
+   for everything. The interpreter gets the same pairs (`pack-memory-slope shared`).
+2. **The bootable pack.** Mods in download order, each with the dependencies it needs; a group is kept only if the
+   pack still boots (`booted: true`), as `select_base` does. 168 of 200 are kept.
+3. **Measurement.** Dependency-closed prefixes of the bootable pack (9, 31, 84, 120 and 168 mods; 10 and 32 cut a
+   dependency pair). Three reps, interleaved: each rep runs every size in turn, a resolve-only launch
+   (`DECAF_RESOLVE_ONLY`, `DECAF_RESOLVE_SMAPS`), then pure cold (facts and rewrite caches emptied), cold (facts
+   kept) and warm. Cells are medians of 3. The synthetic pack was re-run on the same commit in the same session
+   (`hotspot_pack_bench.py --agentbox --sizes 10,32,84,168,200`, cold there means cached facts, as "cold" here).
+
+Noise: min to max on wall time is 1–11% of the median within a cell (most under 5%; cold at 168 is the widest,
+10.7%). RSS entry is steady to ~2 MiB up to 120 mods, but at 168 it spread 20 MiB in three reps (cold 279.4, 299.2 and
+299.3; warm 280.1 to 299.2), so the 168-mod RSS cells are good to about ±10 MiB. The gaps to the synthetic pack
+(30 to 70 MiB) are outside that.
+
+### Numbers
+
+Real pack (median of 3, `lowmem`):
+
+| N | Mode | Total ms | Seed / open / entry ms | RSS entry MiB | GC-RSS MiB | Peak MiB | Live heap MiB | Metaspace MiB | malloc MiB | ep / fail / counted / refused / reg |
+|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 9 | pure cold | 2,498 | 1,255 / 454 / 750 | 144.2 | 129.9 | 146.1 | 10.2 | 13.2 | 19.9 | 25/23/23/3/1 |
+| 9 | cold | 2,195 | 962 / 452 / 754 | 141.9 | 128.2 | 144.0 | 10.5 | 13.2 | 19.9 | same |
+| 9 | warm | 1,884 | 1,034 / 464 / 335 | 130.0 | 123.0 | 132.1 | 10.0 | 13.0 | 19.5 | same |
+| 31 | pure cold | 4,498 | 2,048 / 622 / 1,789 | 190.0 | 156.6 | 191.3 | 14.3 | 21.8 | 29.6 | 45/35/104/8/3 |
+| 31 | cold | 4,139 | 1,781 / 609 / 1,676 | 188.3 | 155.1 | 189.6 | 14.3 | 21.8 | 29.5 | same |
+| 31 | warm | 3,212 | 1,787 / 631 / 727 | 161.9 | 149.6 | 163.2 | 12.8 | 21.5 | 29.6 | same |
+| 84 | pure cold | 6,507 | 2,753 / 789 / 2,878 | 238.6 | 193.1 | 240.8 | 20.1 | 29.2 | 44.1 | 103/69/159/19/16 |
+| 84 | cold | 6,301 | 2,616 / 779 / 2,839 | 238.2 | 191.3 | 240.3 | 20.2 | 29.2 | 44.1 | same |
+| 84 | warm | 4,702 | 2,599 / 811 / 1,269 | 203.1 | 184.6 | 204.8 | 17.8 | 29.0 | 44.1 | same |
+| 120 | pure cold | 8,159 | 3,579 / 898 / 3,642 | 292.1 | 235.5 | 294.3 | 22.8 | 33.3 | 57.1 | 134/94/220/20/45 |
+| 120 | cold | 7,818 | 3,362 / 896 / 3,555 | 276.8 | 220.6 | 280.5 | 22.8 | 33.3 | 56.8 | same |
+| 120 | warm | 6,055 | 3,446 / 940 / 1,641 | 240.9 | 217.1 | 244.6 | 20.5 | 33.0 | 57.1 | same |
+| 168 | pure cold | 9,068 | 3,935 / 974 / 4,147 | 292.5 | 237.7 | 299.8 | 24.4 | 37.6 | 60.8 | 174/126/301/25/168 |
+| 168 | cold | 8,901 | 3,711 / 974 / 4,111 | 299.2 | 237.6 | 302.4 | 24.4 | 37.6 | 60.8 | same |
+| 168 | warm | 9,073 | 3,889 / 1,007 / 4,140 | 291.6 | 230.8 | 299.0 | 24.4 | 37.6 | 60.8 | same |
+
+Every launch is `ran-partial`. The census is identical across reps and modes. Mixin wove 2 classes at 168.
+
+Resolve-only (`DECAF_RESOLVE_ONLY=1`, no JVM):
+
+| N | Resolve ms | RSS MiB | Peak HWM MiB | malloc MiB | Dormant / revived / reparsed |
+|---:|---:|---:|---:|---:|---|
+| 9 | 991 | 34.1 | 112.4 | 2.3 | 5,887 / 0 / 2 |
+| 31 | 1,878 | 40.9 | 132.8 | 5.9 | 19,405 / 0 / 35 |
+| 84 | 2,514 | 52.7 | 162.1 | 12.2 | 28,928 / 0 / 50 |
+| 120 | 3,379 | 79.7 | 206.1 | 23.0 | 35,598 / 0 / 53 |
+| 168 | 3,682 | 74.0 | 221.7 | 29.0 | 38,172 / 0 / 64 |
+
+#### Against the synthetic pack
+
+At 168 mods, cold (facts cached), same commit and session; synthetic 200 for scale, and pass 3's published 200-mod
+figure (`optimisation-plan-3.md` §5.3, final `dfe19e5ef`, a different session) for reference. The 168-mod RSS cells are good to ±10 MiB (see Noise).
+
+| | Real 168 | Synthetic 168 | Synthetic 200 | Pass 3 doc, 200 |
+|---|---:|---:|---:|---:|
+| Total ms, cold | 8,901 | 6,812 | 8,198 | 9,751 |
+| Total ms, warm | 9,073 (cache off) | 4,751 | 5,746 | 6,122 |
+| Resolve ms (in a full launch) | 3,711 | 2,231 | 2,831 | n/a |
+| RSS entry MiB, cold | 299.2 | 262.3 | 283.4 | 276.8 |
+| RSS entry MiB, warm | 291.6 | 224.6 | 247.1 | 241.3 |
+| GC-RSS MiB, cold | 237.6 | 208.9 | 216.0 | 209.9 |
+| GC-RSS MiB, warm | 230.8 | 202.2 | 221.3 | 212.9 |
+| Peak MiB, cold | 302.4 | 264.6 | 290.3 | 283.3 |
+| Live heap MiB | 24.4 | 23.3 | 25.8 | 25.8 |
+| Metaspace MiB | 37.6 | 36.9 | 41.1 | n/a |
+| malloc MiB | 60.8 | 50.3 | 51.8 | 55.2 |
+| Resolve-only RSS / peak / malloc MiB | 74.0 / 221.7 / 29.0 | n/a | n/a | 49.8 / 131.2 / 18.7 |
+| Mod classes defined | 2,684 | 3,449 | 4,096 | n/a |
+| Entrypoints / failed | 174 / 126 | 206 / 73 | 244 / 89 | 247 / 91 |
+
+Slopes (cold, medians; 31 to 168 real, 32 to 168 synthetic): GC-RSS 0.59 against 0.52 MiB per mod, RSS entry 0.81
+against 0.75, total time 35 against 34 ms. Over the whole range (9 to 168) the real slope is 0.69 MiB of GC-RSS per
+mod, against 0.59 for the synthetic 10 to 168, because the real pack's first nine mods already cost 128 MiB of
+GC-RSS against 115 for the synthetic ten.
+
+#### Where the per-mod slope differs, and why
+
+What the measurements show, and what they do not:
+
+- **A higher floor.** The real pack's first mod is Fabric API: ~50 nested module jars, 32 Mixin configs, 18
+  entrypoints that all fail ("outside the selected mod set"). Nine real mods cost 128 MiB GC-RSS against 115 for ten
+  synthetic ones. The synthetic pack has no Fabric API.
+- **The Rust side grows faster.** malloc at 168 is 60.8 MiB against 50.3 MiB, and resolve-only malloc is 29.0 MiB
+  with 38,172 dormant classes against pass 3's 18.7 MiB at 200 with 54,894. Real jars carry more per class
+  (resources, Mixin configs, annotations, service files, large non-class payloads) and less of it is classes. This
+  explains about 10 of the ~29 MiB GC-RSS gap at 168 (live heap and metaspace add another ~2).
+- **The JVM side is the same.** Live heap is 24.4 against 23.3 MiB, and metaspace 37.6 against 36.9 MiB: fewer classes
+  get defined (2,684 against 3,449) because 126 of 174 real entrypoints stop early.
+- **Not attributed:** the other ~16 MiB of GC-RSS, and RSS minus GC-RSS is 62 MiB against 53. A guess, unverified: file
+  pages of the 550 MiB of jars the process touches while resolving and defining. The resolve-only runs set
+  `DECAF_RESOLVE_SMAPS`, but this section did not read its breakdown.
+- **Time.** Resolve is 3.7 s against 2.2 s (bigger, more varied jars), and the entry phase is 4.1 s against 3.9 s.
+  Warm launches lose the rewrite cache entirely past `MAX_CLOSURE`, so warm time at 168 is the cold time.
+
+### Verdicts
+
+Each mod with its required dependencies, alone (the closure alone subtracted). "No entrypoint" is a library or a
+Mixin-only mod (Cloth Config, FerriteCore): the single-launch harness reports it as refused (`no fabric entrypoint`),
+but in a pack it is fine, and the bootable pack keeps most of them. "Client-only" is refused by Fabric's own side
+check, which Decaf reproduces.
+
+| Verdict | HotSpot | Interpreter |
+|---|---:|---:|
+| clean | 26 | 28 |
+| hollow | 12 | 25 |
+| partial | 97 | 103 |
+| refused | 31 | 4 |
+| no entrypoint (library or Mixin-only) | 29 | 35 |
+| client-only (skipped on a server) | 5 | 5 |
+
+The interpreter column uses the same diff, from `pack-memory-slope shared`. Pairs: partial/partial 80, clean/clean
+22, no-entrypoint/no-entrypoint 27, hollow/hollow 7, **refused/partial 15** and **refused/hollow 4** (the HotSpot
+refusals the interpreter runs past, mostly Mixin selection and resolve), partial/hollow 13, hollow/partial 4. The
+interpreter reads no nested jars and does not weave Mixin, so Fabric API's modules and most Mixin-selection stops
+do not exist for it. Its answer is not necessarily more correct. Pack-level, the interpreter on the 168-mod
+bootable pack links 138 jars (30 refused), runs 25 entrypoints, fails 95, counts 1,299, and ends at 697 MiB RSS
+in 7.9 s (HotSpot: 299 MiB, 8.9 s). On all 200 it links 102 and ends at 966 MiB. The interpreter is not the better
+comparison for these: it runs a fraction of the code.
+
+The bootable pack is `ran-partial`: 174 entrypoints, 126 failed, 301 counted calls, 25 bridge refusals, 168
+registrations.
+
+### What stops first
+
+First stop of every partial, hollow or refused mod, grouped as `parity.md` groups them. The 32 mods that cannot be in
+a booting pack are the last two rows' refusals.
+
+| # | Cause (first stop) | Mods | Examples | Next fix |
+|---|---|---:|---|---|
+| 1 | `BootstrapMethodError <- ClassNotFoundException: com.mojang.logging.LogUtils`: a mod's static initialiser needs Mojang's logging library, which is not on the shim class path. | 11 (+4 cascade: Balm's dependents Waystones, NetherPortalFix, CraftingTweaks, HardcoreRevival) | Balm, Veinminer, ResourcefulConfig, Controlify, Lootr | Put `com.mojang.logging` on the class path or in the shims. One fix unblocks the most mods. |
+| 2 | Cascade from Puzzles Lib: `NoClassDefFoundError: Could not initialize class fuzs.puzzleslib.common.impl.core.proxy.ProxyImpl`. The root is Puzzles Lib's own stop, a bridge encoding refusal (`Host(JarObject …) declared java/lang/Object: no shim class`). | 10 (+2 more on `ModUtils`) | Easy Anvils, Easy Magic, Leaves Be Gone, Stoneworks, Trading Post | Encode a `JarObject` declared `Object`. |
+| 3 | Counted game members whose answer a mod uses: `BlockBehaviour$Properties#mapColor/sound/strength/noOcclusion/instrument` | 8 (+3 `BlockState#CODEC`, 2 `Block#stateDefinition`, more) | Macaw's family, AnimalFeedingTrough, Cobblefurnies | Model `BlockBehaviour.Properties` builders (H4). 33 mods stop on some game member in total. |
+| 4 | `ModContainerImpl#getMetadata` / `#getOrigin` / `ModMetadata#getVersion` | 13 (+3 more in Mixin selection) | forge-config-api-port, REI, JamLib, Serilum's mods (Starter Kit, Double Doors, Tree Harvester), Carpet | Answer the loader's `ModContainer` metadata from the resolved mod set. |
+| 5 | Fabric API's nested modules: `entrypoint class outside the selected mod set`, and the resolver's `cannot prove dependency fabric-api-base` | 4 + 3 pack-level (simple-voice-chat, worldedit, trade-cycling) | fabric-api (all 18 entrypoints fail in every launch holding it) | Run nested-jar entrypoints. Every real pack has Fabric API. |
+| 6 | File I/O: `FileOutputStream#<init>`, `Files#newOutputStream` / `#newInputStream`, `FileWriter` | 10 (+4 in Mixin selection) | Xaero's maps, Sound Physics, TerraBlender, e4mc, FarmersDelight | `hotspot-fileio`. |
+| 7 | Mixin selection refused on the Mixin API: `MixinEnvironment#getActiveTransformer` (`IMixinTransformer` `instanceof` / `checkcast`) | 4 (+1 weave failure) | c2me, spark, NotEnoughCrashes, Do a Barrel Roll | Answer `getActiveTransformer`/`MixinService#getService` in selection. |
+| 8 | Missing dependency at resolve: `requires fabric-resource-loader-v0` (4: debugify, trek, two Moog's), `farmersdelight`, `forgeconfigapiport`, `terrablender`, key-mapping/rendering/sound API ids | 9 | Debugify, Emotecraft, Chef's Delight, BiomesOPlenty | Decide which Fabric API module ids the host answers (a policy choice, as `parity.md` row 5). Some may be right refusals; not checked against real Fabric. |
+| 9 | `fabric.mod.json` with a control character, refused by strict JSON (BCLib's; real Fabric reads it) | 4 (BCLib, BetterEnd, BetterNether, WorldWeaver) | | Parse `fabric.mod.json` the way Fabric's lenient reader does. |
+| 10 | Pack limits: `linked class table cannot hold more than 256 jars` (3 mods dropped: SmartBrainLib, Fusion, ZConfig), and the same 256 in `RewriteCache.MAX_CLOSURE`, which turns the rewrite cache off past ~150 real mods | 3 dropped, and every pack ≥ ~150 | | Raise or remove both limits. The second one costs a warm start its saving (22–30% of a cold start at 120 and synthetic 168). |
+
+Smaller groups: Mixin selection refused on a JDK/loader member (`System#getLogger`, `FabricLoader#INSTANCE`,
+`MethodHandles#privateLookupIn`, `Charset#encode`; 2 each), the equal-version library tie-break (c2me: two jars
+bundle `exp4j`), a `ServiceConfigurationError` in ServerCore's platform service, `Component#getString` in JEI,
+`Codec#fieldOf` on game CODEC fields, and `System#setProperty` (FancyMenu, Krypton; `parity.md` row 3).
+
+Why the pack stops at 168: the pack-level refusals are 16 Mixin-selection refusals (4 file I/O, 3 Mixin API, 3
+loader API, 2 JDK, 4 others such as `MethodHandles#privateLookupIn` and a `ServiceConfigurationError`), 4 resolver refusals (3 Fabric API dependency proofs, 1 equal-version tie-break), 4 strict-JSON
+parses, 3 mods dropped with a refused dependency, 3 at the 256-jar limit, 1 missing dependency, 1 jar with no
+`fabric.mod.json`. Real Fabric stops a whole launch on any one of them, so the real-pack numbers above are for the
+largest pack this base can boot, not for the pack as chosen.
+
+### Reproducing
+
+```bash
+# in the agentbox (snapshot decaf-dev); PHASES is verdicts,greedy or measure
+crates/decaf-hotspot/scripts/fetch_realpack.sh scratch/realpack/jars
+python3 tools/hotspot_realpack_bench.py --phase verdicts,greedy,measure --bin "$BIN" --cp "$CP" --facts "$FACTS" \
+  --jars scratch/realpack/jars --manifest crates/decaf-hotspot/scripts/realpack.manifest.json \
+  --interpreter target/release/examples/pack-memory-slope --sizes 10,32,84,120,168 --reps 3
+python3 tools/hotspot_realpack_report.py scratch/realpack-run
+```
+
+`realpack.py resolve` rebuilds the manifest from Modrinth's current state (it will pick newer versions);
+the committed manifest is what the measurements use.
