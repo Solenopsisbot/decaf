@@ -35939,6 +35939,9 @@ impl<H: Host> Runtime<'_, H> {
         if let Some(value) = stream_codec::static_call(r, args) {
             return Ok(Some(value));
         }
+        if let Some(result) = stream_codec::runtime_static_call(r, args) {
+            return result.map(Some);
+        }
         if let Some(value) = receiver
             .and_then(|receiver| stream_codec::runtime_instance_call(self, r, Some(receiver), args))
         {

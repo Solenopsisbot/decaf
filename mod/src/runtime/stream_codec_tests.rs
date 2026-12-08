@@ -226,3 +226,182 @@ fn cast_returns_the_same_codec_object() {
         .unwrap();
     assert_eq!(answer, codec);
 }
+
+// Expected classes, null handling, distinctness, and cast() identity verified against
+// Minecraft 26.3 (`26.3.jar`) under `unshare -rn` (OracleVanilla, 2026-12-08).
+#[test]
+fn byte_buf_codecs_pure_factories_match_26_3_oracle() {
+    use crate::runtime::host_ref::{HostKind, HostRef};
+    const BB: &str = "net/minecraft/network/codec/ByteBufCodecs";
+    let method = |name: &str, desc: &str| crate::runtime::MethodRef {
+        owner: BB.into(),
+        name: name.into(),
+        descriptor: desc.into(),
+    };
+    let int_codec = crate::runtime::host_codec::static_codec(
+        crate::runtime::stream_codec::STREAM_CODEC,
+        BB,
+        "INT",
+    );
+    let item_key = crate::runtime::host_ids::registry_key_of("minecraft:item");
+
+    let cases: &[(&str, &str, Vec<Value>, &str)] = &[
+        (
+            "byteArray",
+            "(I)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![Value::Int(-1)],
+            "net/minecraft/network/codec/ByteBufCodecs$11",
+        ),
+        (
+            "byteArray",
+            "(I)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![Value::Int(16)],
+            "net/minecraft/network/codec/ByteBufCodecs$11",
+        ),
+        (
+            "fixedBitSet",
+            "(I)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![Value::Int(-1)],
+            "net/minecraft/network/codec/ByteBufCodecs$16",
+        ),
+        (
+            "either",
+            "(Lnet/minecraft/network/codec/StreamCodec;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![Value::Ref(None), Value::Ref(None)],
+            "net/minecraft/network/codec/ByteBufCodecs$29",
+        ),
+        (
+            "idMapper",
+            "(Ljava/util/function/IntFunction;Ljava/util/function/ToIntFunction;)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![Value::Ref(None), Value::Ref(None)],
+            "net/minecraft/network/codec/ByteBufCodecs$31",
+        ),
+        (
+            "registry",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![item_key.clone()],
+            "net/minecraft/network/codec/ByteBufCodecs$32",
+        ),
+        (
+            "registry",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![Value::Ref(None)],
+            "net/minecraft/network/codec/ByteBufCodecs$32",
+        ),
+        (
+            "holderRegistry",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![Value::Ref(None)],
+            "net/minecraft/network/codec/ByteBufCodecs$32",
+        ),
+        (
+            "holder",
+            "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![item_key.clone(), int_codec.clone()],
+            "net/minecraft/network/codec/ByteBufCodecs$33",
+        ),
+        (
+            "holder",
+            "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![Value::Ref(None), Value::Ref(None)],
+            "net/minecraft/network/codec/ByteBufCodecs$33",
+        ),
+        (
+            "holderSet",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![Value::Ref(None)],
+            "net/minecraft/network/codec/ByteBufCodecs$34",
+        ),
+        (
+            "lenientJson",
+            "(I)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![Value::Int(i32::MIN)],
+            "net/minecraft/network/codec/ByteBufCodecs$37",
+        ),
+        (
+            "lenientJson",
+            "(I)Lnet/minecraft/network/codec/StreamCodec;",
+            vec![Value::Int(32767)],
+            "net/minecraft/network/codec/ByteBufCodecs$37",
+        ),
+    ];
+
+    let cast = crate::runtime::MethodRef {
+        owner: crate::runtime::stream_codec::STREAM_CODEC.into(),
+        name: "cast".into(),
+        descriptor: "()Lnet/minecraft/network/codec/StreamCodec;".into(),
+    };
+    let encode = crate::runtime::MethodRef {
+        owner: crate::runtime::stream_codec::STREAM_CODEC.into(),
+        name: "encode".into(),
+        descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)V".into(),
+    };
+
+    for (name, desc, args, expected_class) in cases {
+        let m = method(name, desc);
+        let first = crate::runtime::stream_codec::static_call(&m, args)
+            .unwrap_or_else(|| panic!("{name}{desc} should be modelled"));
+        let second = crate::runtime::stream_codec::static_call(&m, args).unwrap();
+        assert_ne!(first, second, "{name} must allocate a fresh object per call");
+        let Value::Host(h) = &first else {
+            panic!("expected StreamCodec handle");
+        };
+        assert_eq!(h.kind(), HostKind::StreamCodec);
+        assert_eq!(h.class(), Some(*expected_class), "{name}");
+        assert_eq!(
+            crate::runtime::stream_codec::instance_call(&cast, &first, &[])
+                .unwrap()
+                .unwrap(),
+            first,
+            "{name}.cast() == this"
+        );
+        // `encode` on these codecs must stay unmodelled (counted).
+        assert!(
+            crate::runtime::stream_codec::instance_call(
+                &encode,
+                &first,
+                &[Value::Ref(None), Value::Ref(None)],
+            )
+            .is_none(),
+            "{name}.encode must stay counted"
+        );
+    }
+
+    // `idMapper(IdMap)` calls `Objects.requireNonNull(map)`: null throws NPE,
+    // placeholder refuses, non-null returns `ByteBufCodecs$31`.
+    let id_map_m = method(
+        "idMapper",
+        "(Lnet/minecraft/core/IdMap;)Lnet/minecraft/network/codec/StreamCodec;",
+    );
+    let err = crate::runtime::stream_codec::runtime_static_call(&id_map_m, &[Value::Ref(None)])
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::runtime::NativeError::UncaughtException { ref class, message: None, .. }
+            if class == "java/lang/NullPointerException"
+    ));
+    let placeholder = Value::Host(HostRef::new(
+        HostKind::UnknownValue,
+        r#"["demo/Foo","bar","()Lnet/minecraft/core/IdMap;"]"#,
+    ));
+    assert!(
+        crate::runtime::stream_codec::runtime_static_call(&id_map_m, &[placeholder])
+            .unwrap()
+            .is_err(),
+        "placeholder IdMap must refuse instead of assuming non-null"
+    );
+    let valid = crate::runtime::stream_codec::runtime_static_call(
+        &id_map_m,
+        &[crate::runtime::host_registry::registry("minecraft:block")],
+    )
+    .unwrap()
+    .unwrap();
+    let Value::Host(h) = valid else {
+        panic!("expected StreamCodec handle");
+    };
+    assert_eq!(
+        h.class(),
+        Some("net/minecraft/network/codec/ByteBufCodecs$31")
+    );
+}
