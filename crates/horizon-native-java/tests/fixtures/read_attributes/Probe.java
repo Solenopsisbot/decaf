@@ -59,10 +59,19 @@ public final class Probe {
         Files.createDirectory(Path.of("g"));
         Files.move(Path.of("g"), Path.of("h"));
         out.append(is(Path.of("g"))).append(',').append(is(Path.of("h"))).append('|');
-        out.append(kind(Path.of("."))).append(',').append(is(Path.of(""))).append('|');
+        // Round 4, rule 2: `.` and the empty path are never answered (`dotPaths`).
         out.append(java.util.stream.Stream.of(a, nested, missing)
             .filter(Files::isDirectory).toList().size());
         return out.toString();
+    }
+
+    /// Round 4, rule 2: the working directory as `.` and as the empty path (JDK 25: a
+    /// directory, `true,false,false,false` and `true/false`) are counted, not answered.
+    public static String dotPaths() throws Exception {
+        Files.readAttributes(Path.of("."), BasicFileAttributes.class);
+        Files.isDirectory(Path.of(""));
+        Files.isRegularFile(Path.of(""));
+        return "counted";
     }
 
     /// Where `realPaths` works: an absolute directory. The oracle's driver

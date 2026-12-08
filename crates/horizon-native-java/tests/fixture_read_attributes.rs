@@ -26,14 +26,39 @@ fn file_kinds_and_read_attributes_answer_like_jdk_25() {
          UnsupportedOperationException:null|\
          NullPointerException:Cannot invoke \"java.nio.file.Path.getFileSystem()\" because \"path\" is null|\
          NullPointerException:Cannot invoke \"java.nio.file.Path.getFileSystem()\" because \"path\" is null|\
-         false|false/false,NoSuchFileException:f|false/false,true/false|\
-         true,false,false,false,true/false|1"
+         false|false/false,NoSuchFileException:f|false/false,true/false|1"
     );
     assert_eq!(
         host.unknown_host_call_count(),
         0,
         "{:?}",
         host.unknown_host_calls()
+    );
+    // Round 4, rule 2: `.` and the empty path, which `run` used to answer (JDK 25:
+    // `true,false,false,false` and `true/false`), are counted. A fresh host: the first count
+    // is a read, which sets no epoch, but the probes stay independent anyway.
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    assert_eq!(fixture.text_on(&mut host, "dotPaths"), "counted");
+    let calls = host.unknown_host_calls();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                "java/nio/file/Files#isDirectory(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z"
+                    .to_owned(),
+                1
+            ),
+            (
+                "java/nio/file/Files#isRegularFile(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z"
+                    .to_owned(),
+                1
+            ),
+            (
+                "java/nio/file/Files#readAttributes(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;"
+                    .to_owned(),
+                1
+            ),
+        ]
     );
 }
 

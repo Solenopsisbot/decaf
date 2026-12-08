@@ -53,5 +53,7 @@ fn files_vfs_matches_java25_oracle() {
         ))
     );
     // Counted: `SYNC`, `DSYNC` and `WRITE` over an existing file (Java overwrites in place).
-    assert_eq!(h.unknown_host_calls(), &[("java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;".into(), 3)]);
+    // Round 4, the epoch: after the counted `SYNC` write every file call counts, so the plain
+    // `writeString(inPlace, "abc")` that sets up the last row is counted too (4, was 3).
+    assert_eq!(h.unknown_host_calls(), &[("java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;".into(), 4)]);
 }

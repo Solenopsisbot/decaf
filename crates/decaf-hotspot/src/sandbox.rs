@@ -60,11 +60,6 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: count as *mut c_void,
             },
             NativeMethod {
-                name: "markFileUnknown".into(),
-                sig: "(Ljava/lang/String;)V".into(),
-                fn_ptr: mark_file_unknown as *mut c_void,
-            },
-            NativeMethod {
                 name: "markPathUnknown".into(),
                 sig: "(Ljava/lang/String;)V".into(),
                 fn_ptr: mark_path_unknown as *mut c_void,
@@ -94,25 +89,14 @@ extern "system" fn log_refusal(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString
     });
 }
 
-/// H6 review round 2: a `Files` call `Models` counted on the Java side may have written
-/// `path`, so its contents are unknown to the session from now on.
-extern "system" fn mark_file_unknown(mut env: JNIEnv<'_>, _: JClass<'_>, path: JString<'_>) {
-    native::boundary(&mut env, (), |env| {
-        if let Ok(text) = env.get_string(&path) {
-            let text: String = text.into();
-            with_state(env, |s| s.model_context().mark_file_unknown(&text));
-        }
-    });
-}
-
-/// Review round 3 (finding 1): a call HotSpot counted named `path` (a `Path`, `File` or path
-/// text operand of `Files.copy`, `move`, `File.renameTo`, commons-io, …), so the path, and
-/// everything below it, is unknown to the session from now on. `/` marks every path.
+/// Round 4, rule 1: `Boundary.markOperands` found a counted call whose operands name files,
+/// and marks `/`, the epoch: every path is unknown to the session from now on. A poisoned
+/// session refuses the mark (review round 3, L1: it changes the model).
 extern "system" fn mark_path_unknown(mut env: JNIEnv<'_>, _: JClass<'_>, path: JString<'_>) {
     native::boundary(&mut env, (), |env| {
         if let Ok(text) = env.get_string(&path) {
             let text: String = text.into();
-            with_state(env, |s| s.model_context().mark_path_unknown(&text));
+            with_model(env, |s| s.model_context().mark_path_unknown(&text));
         }
     });
 }
@@ -202,7 +186,12 @@ extern "system" fn count<'l>(
         let Ok(call) = member(env, owner, name, desc) else {
             return 0;
         };
-        let Some(answer) = with_model(env, |s| s.host().unknown_operand_call(&call)) else {
+        let Some(answer) = with_model(env, |s| {
+            let answer = s.host().unknown_operand_call(&call);
+            // Round 4, rule 1: a counted member that can touch files sets the epoch.
+            s.model_context().note_counted_call(&call);
+            answer
+        }) else {
             return 0;
         };
         match answer {
@@ -260,36 +249,13 @@ extern "system" fn model<'l>(
                 "java/nio/file/Files" | "java/io/File" | "java/nio/file/Path"
             );
             let Some(answer) = with_model(env, |s| {
-                if files && !pure_path_call(&call) {
-                    // Review round 2: a whole-file change under a stream the session holds
-                    // open is counted, and the file is unknown from now on (the model's
-                    // stream would go on from its own copy). Review round 3: a whole-file
-                    // read or stat under one is counted too (the JDK's encoder flushes every
-                    // 8192 bytes on its own). Every path operand is checked, so `move` and
-                    // `copy` mark both ends.
-                    let change = whole_file_change(&call);
-                    let mut under = false;
-                    for text in path_operands(&call, &values) {
-                        let mut ctx = s.model_context();
-                        under |= if change {
-                            ctx.whole_file_change_under_stream(text)
-                        } else {
-                            ctx.stream_open_on_path(text)
-                        };
-                    }
-                    if under {
-                        let text = path_operands(&call, &values).next().map(str::to_owned);
-                        return s.host().unknown_operand_call(&call).map(|value| {
-                            Answer::Value(counted_path(&call, text.as_deref(), value))
-                        });
-                    }
+                let counted_before = s.host().unknown_host_call_count();
+                let answer = model_answer(s, &call, files, values);
+                // Round 4, rule 1: a counted `Files`/`File` change sets the epoch.
+                if s.host().unknown_host_call_count() > counted_before {
+                    s.model_context().note_counted_call(&call);
                 }
-                if files {
-                    s.with_host_io(|host| answer(host, &call, values))
-                        .and_then(|answer| answer)
-                } else {
-                    answer(s.host(), &call, values)
-                }
+                answer
             }) else {
                 return Ok(JObject::null());
             };
@@ -312,6 +278,46 @@ extern "system" fn model<'l>(
             }
         }
     })
+}
+
+/// `Boundary.model`'s answer for `call`, from the session: a `Files`, `File` or `Path` call
+/// (`files`) through [`HostSession::with_host_io`], after the stream rules.
+fn model_answer(
+    s: &mut bridge::State,
+    call: &MethodRef,
+    files: bool,
+    values: Vec<Value>,
+) -> Result<Answer, NativeError> {
+    if files && !pure_path_call(call) {
+        // Review round 2: a whole-file change under a stream the session holds open is
+        // counted, and the file is unknown from now on (the model's stream would go on from
+        // its own copy). Review round 3: a whole-file read or stat under one is counted too
+        // (round 4, rule 4: any operation on a path a stream holds open). Every path operand
+        // is checked, so `move` and `copy` mark both ends.
+        let change = whole_file_change(call);
+        let mut under = false;
+        for text in path_operands(call, &values) {
+            let mut ctx = s.model_context();
+            under |= if change {
+                ctx.whole_file_change_under_stream(text)
+            } else {
+                ctx.stream_open_on_path(text)
+            };
+        }
+        if under {
+            let text = path_operands(call, &values).next().map(str::to_owned);
+            return s
+                .host()
+                .unknown_operand_call(call)
+                .map(|value| Answer::Value(counted_path(call, text.as_deref(), value)));
+        }
+    }
+    if files {
+        s.with_host_io(|host| answer(host, call, values))
+            .and_then(|answer| answer)
+    } else {
+        answer(s.host(), call, values)
+    }
 }
 
 // ---- H6: JDK file streams (docs/hotspot/sandbox.md, "File streams") ----------------------
@@ -410,6 +416,8 @@ extern "system" fn io<'l>(
                         }
                         None => {
                             let (_, ret) = split_method(&call.descriptor);
+                            // Round 4, rule 1: every stream member is in the I/O family.
+                            s.model_context().note_counted_call(&call);
                             return s.host().unknown_operand_call(&call).map(|_| {
                                 let answer = if ret == "V" {
                                     IoAnswer::Null
@@ -628,6 +636,9 @@ fn stream_call(
         if let Some(path) = &file {
             ctx.mark_file_unknown(path);
         }
+        // Round 4, rule 1: a counted reflective call reached a stream; what it did is
+        // anyone's guess.
+        ctx.mark_path_unknown("/");
         if let Some(marker) = java_marker {
             s.counted_streams.insert(marker, file);
         }
@@ -693,6 +704,8 @@ fn stream_call(
     };
     if let StreamVerdict::Count { writes, file } = verdict {
         ctx.count_stream_call(call, writes.as_deref())?;
+        // Round 4, rule 1: a counted stream call (every stream member is in the I/O family).
+        ctx.note_counted_call(call);
         if closes && let Some(key) = &table_key {
             ctx.mark_stream_closed(key);
         }
@@ -814,6 +827,7 @@ fn stream_call(
     // The interpreter counted this call (an open it refuses, a member it cannot follow):
     // the stream's state is unknown, so every later call on it is counted too.
     if ctx.host().unknown_host_call_count() > counted_before {
+        ctx.note_counted_call(call);
         let stream = match &answer {
             IoAnswer::Text(marker) if access == IO_CONSTRUCTOR => Some(marker.clone()),
             _ => java_marker,
@@ -1090,13 +1104,14 @@ fn vfs_helper(
     let (name, descriptor) = match call.name.as_str() {
         "list" => ("list", "(Ljava/nio/file/Path;)Ljava/util/List;"),
         "readAllBytes" => ("readBytes", "(Ljava/nio/file/Path;)Ljava/lang/String;"),
+        // Round 4 (review round 3, M3): `Files.write(path, lines)` wrote an empty file here,
+        // as `Models` does not send the lines. Counted (and the epoch set) instead.
         "write"
             if call
                 .descriptor
-                .starts_with("(Ljava/nio/file/Path;Ljava/lang/Iterable;")
-                && !call.descriptor.contains("Ljava/nio/charset/Charset;") =>
+                .starts_with("(Ljava/nio/file/Path;Ljava/lang/Iterable;") =>
         {
-            ("writeLines", "(Ljava/nio/file/Path;I)Ljava/nio/file/Path;")
+            return host.unknown_operand_call(call).map(Some);
         }
         "writeString" | "write" => {
             let name =
@@ -1123,11 +1138,7 @@ fn vfs_helper(
             Some(Value::Ref(Some(text))) => text.parse().unwrap_or_default(),
             _ => 0,
         };
-        if name == "writeLines" {
-            vec![path.clone(), Value::Int(flags)]
-        } else {
-            vec![path.clone(), args[1].clone(), Value::Int(flags)]
-        }
+        vec![path.clone(), args[1].clone(), Value::Int(flags)]
     };
     VFS.get()
         .expect("VFS helper installed with sandbox natives")
@@ -1501,7 +1512,9 @@ mod tests {
         // Probes whose counted number or `Class` HotSpot refuses (no placeholder), by count.
         const REFUSED: &[(&str, usize)] = &[
             ("readerChecks", 3),
-            ("zeroAndBounds", 4),
+            ("zeroAndBounds", 3),
+            ("appendAfterStream", 1),
+            ("surrogate", 1),
             ("supplementaryRead", 1),
             ("channelClass", 1),
             // Review round 3: a counted `String`, `int` or `MethodHandle` has no placeholder.
@@ -1516,8 +1529,69 @@ mod tests {
             ("r3NullChars", 1),
             ("r3UnderStreams", 1),
             ("r3Reflection", 2),
+            // Round 4: a counted `String`, writer or array, under the epoch or the strict path
+            // rule.
+            ("r4Epoch", 1),
+            ("r4NullPath", 1),
+            ("r4SurrogateFile", 1),
+            ("r4StrictPaths", 2),
         ];
         const PROBES: &[(&str, &str, Counts, Option<Counts>)] = &[
+            // Round 4 first, filled in from the table as run.
+            (
+                "r4Epoch",
+                "opened|decaf.rt.Refused",
+                &[
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "r4NullPath",
+                "decaf.rt.Refused",
+                &[(
+                    "java/nio/file/Files#newBufferedWriter(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/BufferedWriter;",
+                    1,
+                )],
+                None,
+            ),
+            (
+                "r4SurrogateFile",
+                "decaf.rt.Refused",
+                &[("java/io/File#listFiles()[Ljava/io/File;", 1)],
+                None,
+            ),
+            (
+                "r4Writes",
+                "opened|opened|opened",
+                &[
+                    (
+                        "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        2,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "r4StrictPaths",
+                "decaf.rt.Refused|decaf.rt.Refused",
+                &[(
+                    "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                    2,
+                )],
+                None,
+            ),
             ("outputBytes", "[1, 2, 3, 65, 66, 67]", &[], Some(&[])),
             ("outputTruncates", "[7]", &[], Some(&[])),
             ("inputBytes", "6 10 2[20, 30] 1 [50, -1] -1", &[], Some(&[])),
@@ -1563,30 +1637,45 @@ mod tests {
                 Some(&[("java/io/FileOutputStream#<init>(Ljava/lang/String;Z)V", 1)]),
             ),
             ("methodRef", "[5]", &[], None),
+            // Round 4: HotSpot counts the Latin-1 writer (off its allow-list), which sets the epoch:
+            // the plain `FileWriter` after it and the read of its bytes are counted too, so the
+            // appended file is read before it. The interpreter answers the bytes (JDK 25:
+            // `[-61, -87]`), so the two answers differ and are not compared.
             (
                 "appendAfterStream",
-                "abcd[-61, -87]",
+                "abcd|decaf.rt.Refused",
                 &[
+                    ("java/io/FileWriter#<init>(Ljava/io/File;)V", 1),
                     (
                         "java/io/FileWriter#<init>(Ljava/io/File;Ljava/nio/charset/Charset;)V",
                         1,
                     ),
-                    ("java/io/FileWriter#close()V", 1),
-                    ("java/io/FileWriter#write(Ljava/lang/String;)V", 1),
+                    ("java/io/FileWriter#close()V", 2),
+                    ("java/io/FileWriter#write(Ljava/lang/String;)V", 2),
+                    (
+                        "java/nio/file/Files#readAllBytes(Ljava/nio/file/Path;)[B",
+                        1,
+                    ),
                 ],
-                Some(&[]),
+                None,
             ),
             (
                 "readerChecks",
                 "opened|decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused",
                 &[
+                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
                     (
                         "java/io/FileReader#<init>(Ljava/lang/String;Ljava/nio/charset/Charset;)V",
                         1,
                     ),
+                    ("java/io/FileReader#close()V", 1),
                     ("java/io/FileReader#read()I", 1),
                     ("java/io/FileReader#ready()Z", 1),
                     ("java/io/FileReader#skip(J)J", 1),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
                 ],
                 None,
             ),
@@ -1626,33 +1715,51 @@ mod tests {
                 ],
                 None,
             ),
+            // Round 4: the counted out-of-range write sets the epoch, so the `Files.write`, the reopen
+            // (and its close) and the channel open after it are counted; the channel's read is
+            // no longer reached (its open is a placeholder), so three refusals, not four.
             (
                 "zeroAndBounds",
                 "ok|ok|ok|decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused",
                 &[
+                    ("java/io/FileInputStream#<init>(Ljava/io/File;)V", 1),
+                    ("java/io/FileInputStream#close()V", 1),
                     ("java/io/FileInputStream#read([B)I", 1),
                     ("java/io/FileInputStream#read([BII)I", 2),
                     ("java/io/FileOutputStream#write([B)V", 1),
                     ("java/io/FileOutputStream#write([BII)V", 2),
-                    ("java/io/InputStream#read()I", 1),
+                    (
+                        "java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#write(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
                 ],
                 None,
             ),
+            // Round 4, rule 3: the replacing writer is a write onto an unknown target (counted, with
+            // its write and close), so the read after it is counted (JDK 25: "known"). HotSpot
+            // refuses the counted `String`; the interpreter returns a placeholder, so the answers
+            // differ and are not compared.
             (
                 "surrogate",
-                "opened|opened|known",
+                "opened|opened|decaf.rt.Refused",
                 &[
                     ("java/io/FileReader#<init>(Ljava/io/File;)V", 1),
                     ("java/io/FileReader#close()V", 1),
+                    ("java/io/FileWriter#<init>(Ljava/io/File;)V", 1),
+                    ("java/io/FileWriter#close()V", 1),
                     ("java/io/FileWriter#write(I)V", 1),
+                    ("java/io/FileWriter#write(Ljava/lang/String;)V", 1),
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
                     ("java/nio/file/Files#size(Ljava/nio/file/Path;)J", 1),
                 ],
-                Some(&[
-                    ("java/io/FileReader#<init>(Ljava/io/File;)V", 1),
-                    ("java/io/FileReader#close()V", 1),
-                    ("java/io/FileWriter#write(I)V", 1),
-                    ("java/nio/file/Files#size(Ljava/nio/file/Path;)J", 1),
-                ]),
+                None,
             ),
             (
                 "standInClasses",
@@ -1787,10 +1894,6 @@ mod tests {
                 "opened|opened|opened",
                 &[
                     (
-                        "java/nio/file/Files#createDirectories(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
-                        1,
-                    ),
-                    (
                         "java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
                         1,
                     ),
@@ -1800,10 +1903,6 @@ mod tests {
                     ),
                 ],
                 Some(&[
-                    (
-                        "java/nio/file/Files#createDirectories(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
-                        1,
-                    ),
                     (
                         "java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
                         1,
@@ -1927,6 +2026,8 @@ mod tests {
                 "r3NoJavaChecks",
                 "opened|opened|opened",
                 &[
+                    ("java/io/FileWriter#<init>(Ljava/io/File;)V", 1),
+                    ("java/io/FileWriter#close()V", 1),
                     ("java/io/FileWriter#write(Ljava/lang/String;II)V", 1),
                     ("java/io/OutputStream#write([B)V", 1),
                     ("java/io/OutputStream#write([BII)V", 1),
@@ -1958,18 +2059,25 @@ mod tests {
                 ],
                 None,
             ),
+            // Round 4: the reader half is its own probe (`r3BufferedReader`): the second stream
+            // counted here sets the epoch, which made the reader half's calls count.
             (
                 "r3Buffered",
-                "opened|one,two,null|opened",
+                "opened",
                 &[
                     ("java/io/FileOutputStream#<init>(Ljava/io/File;)V", 1),
                     ("java/io/FileOutputStream#close()V", 1),
                     ("java/io/FileWriter#write([CII)V", 1),
-                    (
-                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
-                        1,
-                    ),
                 ],
+                None,
+            ),
+            (
+                "r3BufferedReader",
+                "one,two,null|opened",
+                &[(
+                    "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                    1,
+                )],
                 None,
             ),
             (
@@ -2023,6 +2131,10 @@ mod tests {
         let mut expected = Vec::new();
         let mut actual = Vec::new();
         for (method, answer, counts, interpreter_counts) in PROBES {
+            // Round 4: a counted file call sets the epoch for the rest of the session. Each
+            // probe is a scenario of its own, so it starts with no marks on either side.
+            bridge::with(|s| s.model_context().reset_file_marks_for_test());
+            interpreter.reset_file_marks_for_test();
             let before = interpreter.unknown_host_calls();
             let (counted, refusal_count) =
                 bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
@@ -2081,9 +2193,18 @@ mod tests {
             actual.push(row(&hotspot_answer, table(&hotspot_counts), compared) + &refused);
         }
         // On a mismatch the message is the whole table as it ran, ready to review row by row.
+        // The rows that differ come first (expected, then as run), so a large table's one
+        // changed row is not lost in it.
+        let differing: Vec<String> = expected
+            .iter()
+            .zip(&actual)
+            .filter(|(e, a)| e != a)
+            .map(|(e, a)| format!("expected: {e}\nas run:   {a}"))
+            .collect();
         assert!(
             expected == actual,
-            "file stream probes differ; as run:\n{}",
+            "file stream probes differ:\n{}\n\nwhole table as run:\n{}",
+            differing.join("\n"),
             actual.join("\n")
         );
 
@@ -2723,6 +2844,10 @@ mod tests {
             ("defaultParallelMap", "counted"),
             ("defaultPreferences", "true"),
         ] {
+            // Round 4: a counted file call sets the epoch for the rest of the session. Each
+            // probe is a scenario of its own, so it starts with no marks on either side.
+            bridge::with(|s| s.model_context().reset_file_marks_for_test());
+            interpreter.reset_file_marks_for_test();
             let before = interpreter.unknown_host_calls();
             let (counted, refused) =
                 bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
@@ -2754,6 +2879,33 @@ mod tests {
                     s.refusals[refused..].to_vec(),
                 )
             });
+            if method == "fileWriteLines" {
+                // Round 4 (R3-M3): `Files.write(path, lines)` is counted on both runtimes (the
+                // model stored an empty file; JDK 25 reads back "a\nb\n"), so the read after it
+                // is counted too: HotSpot refuses that counted `String` at its return, and the
+                // interpreter hands back its placeholder.
+                let read = "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;";
+                let counts = vec![
+                    (read.to_owned(), 1),
+                    (
+                        "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;"
+                            .to_owned(),
+                        1,
+                    ),
+                ];
+                assert_eq!(
+                    actual,
+                    Err(format!("decaf.rt.Refused: {}", refused_at(read)))
+                );
+                assert_eq!(refusals, [refused_at(read)]);
+                assert!(
+                    matches!(&reference, Ok(Value::Host(handle)) if handle.kind() == HostKind::UnknownValue),
+                    "{reference:?}"
+                );
+                assert_eq!(hotspot_counts, counts);
+                assert_eq!(interpreter_counts, counts);
+                continue;
+            }
             if method == "date" {
                 assert_eq!(actual, Ok(Some("0".into())));
                 assert_eq!(hotspot_counts, [("java/util/Date#<init>()V".into(), 1)]);
@@ -3035,7 +3187,10 @@ mod tests {
         }
 
         // File streams (docs/hotspot/sandbox.md, "File streams"): a FileReader is answered by
-        // the session's own model, as the interpreter answers it.
+        // the session's own model, as the interpreter answers it. Round 4: a scenario of its
+        // own, so the epoch an earlier probe's counted file call set is cleared first.
+        bridge::with(|s| s.model_context().reset_file_marks_for_test());
+        interpreter.reset_file_marks_for_test();
         assert_eq!(
             hotspot(&mut env, &class, "directFileReader"),
             Ok(Some("k".to_owned()))

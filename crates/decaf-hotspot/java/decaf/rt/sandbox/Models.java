@@ -133,13 +133,12 @@ final class Models {
         if (args[0] instanceof File file) {
             String path = file.getPath();
             // Review round 3: a NUL makes the JDK's `File` invalid (`exists` false, `length` 0,
-            // `mkdir` false, …), and `Path.of` would throw: counted.
-            if (path.indexOf('\0') >= 0) {
-                Class<?> result = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();
-                return Boundary.counted("java/io/File", name, desc, result);
-            }
-            Path parsed = Path.of(path);
-            return Boundary.model("java/io/File", name, desc, new String[] { parsed.toString() });
+            // `mkdir` false, …). Round 4 (review round 3, H5): a lone surrogate is a name the
+            // JDK cannot encode, and `Path.of` threw `InvalidPathException` here, uncounted.
+            // Both are counted; the text goes to the model as the `File` holds it, where the
+            // strict path rule reads it (`Runtime::io_path_answerable`).
+            if (!plainText(path)) return counted("java/io/File", name, desc);
+            return Boundary.model("java/io/File", name, desc, new String[] { path });
         }
         if (owner.equals("java/nio/file/Files")) {
             // H6 ("File streams" in docs/hotspot/sandbox.md): the stream factories answer from
@@ -148,6 +147,9 @@ final class Models {
                 return FileStreams.openChannel(name, desc, (Path) args[0], (java.nio.file.OpenOption[]) args[1]);
             }
             Path path = (Path) args[0];
+            // Round 4 (review round 3, M1): a null path is counted, never this code's own NPE
+            // (`new File(null)` for `newBufferedWriter`) in place of the JDK's.
+            if (path == null) return counted(owner, name, desc);
             String text = pathText(path);
             String payload = null;
             int options = 0;
@@ -158,9 +160,9 @@ final class Models {
                 else if (name.equals("write") && arg instanceof Iterable<?>) continue;
                 else if (arg == StandardCharsets.UTF_8) continue;
                 else if (arg instanceof java.nio.charset.Charset) {
+                    // A write in another charset happened, unseen: the count sets the epoch
+                    // (round 4), so every later file call is counted.
                     Boundary.count(owner, name, desc);
-                    // A write in another charset happened, unseen: the file is unknown.
-                    if (writes(name)) Boundary.markFileUnknown(text);
                     return name.equals("readAllLines") ? new java.util.ArrayList<>() : null;
                 }
                 else if (arg instanceof Object[] arr) {
@@ -173,8 +175,8 @@ final class Models {
             }
             if (name.equals("newBufferedWriter")) {
                 if (options != 0) {
+                    // Counted, which sets the epoch (round 4).
                     Boundary.count(owner, name, desc);
-                    Boundary.markFileUnknown(text);
                     return null;
                 }
                 // Review round 3 (finding 6): the JDK's writer is an encoder over
@@ -223,9 +225,25 @@ final class Models {
         throw Bridge.refuse(owner + "#" + name + desc);
     }
 
-    /** Whether a {@code Files} method of this name writes the file it names. */
-    private static boolean writes(String name) {
-        return name.equals("write") || name.equals("writeString") || name.equals("newBufferedWriter");
+    /** Whether {@code text} holds no NUL and no lone surrogate (round 4, the strict path rule). */
+    private static boolean plainText(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '\0') return false;
+            if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= text.length() || !Character.isLowSurrogate(text.charAt(i + 1))) return false;
+                i++;
+            } else if (Character.isLowSurrogate(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** A counted file call, answered as {@link Boundary#counted} answers its declared type. */
+    private static Object counted(String owner, String name, String desc) {
+        Class<?> result = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();
+        return Boundary.counted(owner, name, desc, result);
     }
 
     static String pathText(Path path) {

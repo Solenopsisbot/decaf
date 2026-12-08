@@ -60,9 +60,11 @@ public class Probe {
   /** Out-of-range reads: the native read has no text, the channel stream's check has. */
   static String bounds() throws Exception {
     Path p=D.resolve("z.bin");
-    try (var i=new FileInputStream(p.toFile()); var c=Files.newInputStream(p)) {
-      return err(()->i.read(new byte[1],0,5))+"|"+err(()->c.read(new byte[1],0,5));
-    }
+    // One stream at a time (round 4, rule 4: a second open stream on a file is counted).
+    String a, b;
+    try (var i=new FileInputStream(p.toFile())) { a=err(()->i.read(new byte[1],0,5)); }
+    try (var c=Files.newInputStream(p)) { b=err(()->c.read(new byte[1],0,5)); }
+    return a+"|"+b;
   }
   /** A reader after close. */
   static String reader() throws Exception {
@@ -80,34 +82,40 @@ public class Probe {
   }
 
   /** Calls Decaf counts. Run after rows (its directory and files). */
-  public static String countedRows() {
-    try {
-      Path dir=D.resolve("dir"); Files.createDirectories(dir);
-      // Failures whose FileNotFoundException text is the OS's: nothing is written.
-      String opens=quiet(()->new FileInputStream(D.resolve("missing.bin").toString()))
+  // Round 4: the counted rows are sections, each its own invocation, with the model's
+  // unknown marks reset before each (`StdHost::reset_file_marks_for_test`): under the epoch
+  // (docs/hotspot/sandbox.md, "Files") a section's first counted file call makes its every
+  // later file call count, and a reset keeps the other sections' checks exact.
+  interface S { String run() throws Exception; }
+  static String section(S s){ try { Files.createDirectories(D.resolve("dir")); return s.run(); } catch(Exception x){return "ERR:"+x;} }
+  /** Failures whose FileNotFoundException text is the OS's: nothing is written. */
+  public static String countedOpens() { return section(()->{
+      Path dir=D.resolve("dir");
+      return quiet(()->new FileInputStream(D.resolve("missing.bin").toString()))
         +"|"+quiet(()->new FileReader(D.resolve("missing.bin").toString()))
         +"|"+quiet(()->new FileInputStream(dir.toString()))
         +"|"+quiet(()->new FileWriter(D.resolve("nope/x.txt").toString()))
         +"|"+quiet(()->new FileOutputStream(dir.toString()))
-        +"|"+quiet(()->new FileWriter(dir.toString()));
-      // A charset the reader does not decode.
+        +"|"+quiet(()->new FileWriter(dir.toString())); }); }
+  /** A charset the reader does not decode. */
+  public static String countedLatin() { return section(()->{
       Files.write(D.resolve("e9.bin"),new byte[]{(byte)0xe9});
-      String latin=quiet(()->new FileReader(D.resolve("e9.bin").toString(),StandardCharsets.ISO_8859_1));
-      // A lone surrogate: the file's contents become unknown, and so every later read counts.
+      return quiet(()->new FileReader(D.resolve("e9.bin").toString(),StandardCharsets.ISO_8859_1)); }); }
+  /** A lone surrogate: the file's contents become unknown, and so every later read counts.
+   *  Round 4, rule 3: replacing the file whole is a write onto an unknown target, counted,
+   *  so it no longer makes the file known again (JDK 25 reads back "known"). */
+  public static String countedSurrogate() { return section(()->{
       Path s=D.resolve("s.txt");
       try (var w=new FileWriter(s.toString())) { w.write(0xD800); }
-      String afterSurrogate=quiet(()->Files.readString(s))+"|"+quiet(()->new File(s.toString()).length())
+      return quiet(()->Files.readString(s))+"|"+quiet(()->new File(s.toString()).length())
         +"|"+quiet(()->Files.exists(s))
         // Review round 3: a counted reader may hold the file open, and a replacing write under
         // an open stream is counted, so the reader is closed (its close counted) first.
-        +"|"+quiet(()->{try(var r=new FileReader(s.toString())){} return null;});
-      // An append over bytes that are not UTF-8: counted, and the file is unknown.
+        +"|"+quiet(()->{try(var r=new FileReader(s.toString())){} return null;})
+        +"|"+quiet(()->{try (var w=new FileWriter(s.toString())) { w.write("known"); } return Files.readString(s);}); }); }
+  /** An append over bytes that are not UTF-8: counted, and the file is unknown. */
+  public static String countedAppend() { return section(()->{
       Path u=D.resolve("u.bin"); Files.write(u,new byte[]{(byte)0xff});
-      String latinAppend=quiet(()->new FileWriter(u.toString(),true))+"|"+quiet(()->Files.readAllBytes(u));
-      // Replacing the file whole makes it known again.
-      try (var w=new FileWriter(s.toString())) { w.write("known"); }
-      return opens+"|"+latin+"|"+afterSurrogate+"|"+latinAppend+"|"+Files.readString(s);
-    } catch(Exception x){return "ERR:"+x;}
-  }
+      return quiet(()->new FileWriter(u.toString(),true))+"|"+quiet(()->Files.readAllBytes(u)); }); }
   public static void main(String[] a){System.out.println(rows());}
 }

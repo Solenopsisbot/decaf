@@ -68,9 +68,14 @@ const ATTRIBUTES_CLASS: &str = "sun/nio/fs/UnixFileAttributes$UnixAsBasicFileAtt
 const DIRECTORY_FIELD: &str = "#isDirectory";
 
 /// The folders the loader answers `getGameDir`/`getConfigDir`/`getModsDir`
-/// (and NeoForge's `FMLPaths`) with.
+/// (and NeoForge's `FMLPaths`) with, and the game folder's own `config` and `mods`,
+/// which every game folder a loader runs in holds (round 4: the strict path rule,
+/// `Runtime::io_path_answerable`, answers only below a directory the model knows, and a
+/// mod's `Path.of("config", "mymod.json")` resolves against the game folder).
 const LOADER_DIRECTORIES: &[&str] = &[
     "/horizon/game",
+    "/horizon/game/config",
+    "/horizon/game/mods",
     "/horizon/config",
     "/horizon/mods",
     "/horizon/defaultconfigs",
