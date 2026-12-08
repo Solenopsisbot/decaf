@@ -322,6 +322,11 @@ mod tests {
                 "{name} must be MAPPED, got {:?}",
                 handle.key()
             );
+            assert_eq!(
+                handle.class(),
+                Some("net/minecraft/core/MappedRegistry"),
+                "{name} exact class must be MappedRegistry"
+            );
             assert!(
                 handle
                     .declared_types()

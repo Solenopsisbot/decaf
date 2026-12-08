@@ -42,28 +42,29 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Runtime carriers for host values whose Java class is a synthetic adapter rather than an exact
- * concrete shim class (including every {@code ClassRule::Unknown} handle such as static
- * {@code Codec} constants, {@code FabricVersion}, and {@code Registry} instances, and any exact
- * class absent from the shims such as {@code ByteBufCodecs$37}).
+ * Runtime carriers for pre-existing loader {@code ClassRule::Unknown} host values whose exact
+ * runtime class is not yet materialized as a concrete shim. Game-model families (static codecs,
+ * {@code StreamCodec}/{@code ByteBufCodecs}, {@code Registry}, {@code FabricVersion}) never use
+ * {@code UnknownClassCarrier}: they either materialize as their exact concrete shim class or stay
+ * counted placeholders ({@code bridge/mod.rs::requires_exact_shim}).
  *
  * <p>Every generated carrier:
  * <ul>
  *   <li>Lives in package {@code decaf.impl.carrier.} (outside {@code decaf.rt.}, so sandbox
- *       policies treat it like {@code decaf.impl.*$$Impl}).</li>
+ *       policies treat it like {@code decaf.impl.*$$Impl}), with a deterministic name derived
+ *       from its sorted {@link Spec}.</li>
  *   <li>Overrides {@code toString}, {@code equals}, and {@code hashCode} to route to the host
  *       model ({@link Bridge#hostToString}, {@link Bridge#hostEquals}, {@link Bridge#hostHashCode}),
  *       never inheriting {@code Object}'s versions.</li>
  *   <li>Implements every unimplemented abstract method (including {@code Comparable#compareTo})
- *       and, for library interfaces / {@code MapCodec}, every non-static overridable method via
+ *       and, for library/JDK interfaces, every non-static overridable method via
  *       {@link Bridge#callNamed}.</li>
- *   <li>Implements {@link UnknownClassCarrier} when the carrier's Java class is not the model's
- *       exact runtime class, so rewritten mod bytecode routes {@code instanceof}, {@code checkcast},
- *       {@code getClass}, {@code Class#isInstance}, {@code Class#cast}, and pattern switches to
- *       Rust instead of answering from the synthetic carrier class.</li>
+ *   <li>Implements {@link UnknownClassCarrier} so rewritten mod bytecode routes direct
+ *       {@code instanceof}, {@code checkcast}, {@code getClass}, {@code Class#isInstance},
+ *       {@code Class#cast}, and pattern switches to Rust instead of answering from the synthetic
+ *       carrier class.</li>
  * </ul>
  */
 public final class Carriers {
@@ -86,7 +87,6 @@ public final class Carriers {
     private static final String EQUALS = "equals(Ljava/lang/Object;)Z";
     private static final String HASH_CODE = "hashCode()I";
     private static final MethodHandle ALLOCATE = allocator();
-    private static final AtomicInteger NEXT_ID = new AtomicInteger();
 
     private record Spec(Class<?> superclass, boolean superclassIsShim, List<Class<?>> interfaces,
             List<Boolean> interfaceIsShim, boolean unknownClass) {}
@@ -181,6 +181,23 @@ public final class Carriers {
             // Never fabricate a bare Object carrier with no real supertype or interface.
             if (superclass == Object.class && keptIfaces.isEmpty()) return null;
 
+            // Sort interfaces canonically so Spec equality and generated carrier names are
+            // deterministic regardless of extraTypes order or encounter order.
+            if (keptIfaces.size() > 1) {
+                List<Class<?>> unsorted = keptIfaces;
+                Integer[] order = new Integer[unsorted.size()];
+                for (int i = 0; i < order.length; i++) order[i] = i;
+                Arrays.sort(order, Comparator.comparing(i -> unsorted.get(i).getName()));
+                List<Class<?>> sortedIfaces = new ArrayList<>(order.length);
+                List<Boolean> sortedFlags = new ArrayList<>(order.length);
+                for (int idx : order) {
+                    sortedIfaces.add(unsorted.get(idx));
+                    sortedFlags.add(keptIfaceShim.get(idx));
+                }
+                keptIfaces = sortedIfaces;
+                keptIfaceShim = sortedFlags;
+            }
+
             Spec spec = new Spec(superclass, superclassIsShim,
                     List.copyOf(keptIfaces), List.copyOf(keptIfaceShim), unknownClass);
             Class<?> carrier = CACHE.computeIfAbsent(spec, Carriers::generateOrNone);
@@ -238,6 +255,11 @@ public final class Carriers {
         if (Placeholders.isPlaceholder(operand)) {
             throw Placeholders.used(operand, "java/lang/Class#cast(Ljava/lang/Object;)Ljava/lang/Object;");
         }
+        // On JDK 25, casting null to a primitive Class returns null and casting any non-null
+        // object to a primitive Class throws ClassCastException without querying the object.
+        if (target.isPrimitive()) {
+            return target.cast(operand);
+        }
         if (operand instanceof UnknownClassCarrier) {
             Bridge.carrierCheckCast(operand, internal(target));
         }
@@ -245,13 +267,32 @@ public final class Carriers {
     }
 
     /** Called by {@link Placeholders#typeSwitch} when the selector is an unknown-class carrier. */
-    static int typeSwitch(Object selector, int restartIndex, Object[] labels) {
+    static int typeSwitch(Object selector, int restartIndex, MethodHandles.Lookup lookup, Object[] labels) {
         if (restartIndex < 0) restartIndex = 0;
         for (int i = restartIndex; i < labels.length; i++) {
             Object label = labels[i];
             if (label instanceof Class<?> c) {
                 if (classIsInstance(c, selector)) return i;
-            } else if (label != null && !(label instanceof String) && !(label instanceof Integer)) {
+            } else if (label instanceof Enum.EnumDesc<?> ed) {
+                // F5: match enum-constant labels against the real enum class and constant,
+                // never against Enum$EnumDesc.
+                String desc = ed.constantType().descriptorString();
+                String enumInternal = desc.substring(1, desc.length() - 1);
+                if (Bridge.carrierInstanceOf(selector, enumInternal)) {
+                    Object constant;
+                    try {
+                        constant = ed.resolveConstantDesc(lookup);
+                    } catch (ReflectiveOperationException unavailable) {
+                        continue;
+                    }
+                    if (selector == constant || Bridge.hostEquals(selector, constant)) {
+                        return i;
+                    }
+                }
+            } else if (label != null) {
+                // Includes String and Integer labels: ask the host model whether the carrier
+                // can be that class (false when ruled out, counted if declared only as a
+                // shared interface such as Comparable/CharSequence/Object).
                 if (classIsInstance(label.getClass(), selector) && Bridge.hostEquals(selector, label)) {
                     return i;
                 }
@@ -290,9 +331,26 @@ public final class Carriers {
         }
     }
 
-    private static Class<?> generate(Spec spec) {
+    private static String carrierName(Spec spec) {
         Class<?> primary = spec.superclass != Object.class ? spec.superclass : spec.interfaces.get(0);
-        String name = PACKAGE + primary.getName() + "$$Carrier$" + NEXT_ID.incrementAndGet();
+        StringBuilder key = new StringBuilder(128);
+        key.append(spec.superclass.getName())
+                .append('|').append(spec.superclassIsShim ? '1' : '0')
+                .append('|').append(spec.unknownClass ? 'U' : 'K');
+        for (int i = 0; i < spec.interfaces.size(); i++) {
+            key.append('|').append(spec.interfaces.get(i).getName())
+                    .append(':').append(spec.interfaceIsShim.get(i) ? '1' : '0');
+        }
+        long hash = 0xcbf29ce484222325L;
+        for (int i = 0; i < key.length(); i++) {
+            hash ^= key.charAt(i);
+            hash *= 0x100000001b3L;
+        }
+        return PACKAGE + primary.getName() + "$$Carrier$" + Long.toUnsignedString(hash, 16);
+    }
+
+    private static Class<?> generate(Spec spec) {
+        String name = carrierName(spec);
 
         Set<String> finals = new HashSet<>(JDK_FINAL);
         Set<String> concreteInSuper = new HashSet<>();
@@ -374,7 +432,7 @@ public final class Carriers {
                     }
                 }
                 for (Class<?> iface : allInterfaces(spec.superclass)) {
-                    emitAbstractInterfaceMethods(cb, iface, emitted, finals, concreteInSuper);
+                    emitInterfaceMethods(cb, iface, isLibraryInterface(iface), emitted, finals, concreteInSuper);
                 }
             }
 
@@ -393,10 +451,12 @@ public final class Carriers {
                         emitNamed(cb, m, emitted, finals, ACC_PUBLIC);
                     }
                 } else {
-                    // Shim interface (SemanticVersion, Version, Registry, etc.):
-                    // default methods are already bridge stubs; implement every abstract method.
+                    // Shim interface: shim default methods are already bridge stubs, while
+                    // inherited JDK/library superinterface defaults (e.g. Predicate.negate,
+                    // Iterable.spliterator) must also route to the host model (F4).
                     for (Class<?> superIface : allInterfaces(iface)) {
-                        emitAbstractInterfaceMethods(cb, superIface, emitted, finals, concreteInSuper);
+                        emitInterfaceMethods(cb, superIface, isLibraryInterface(superIface),
+                                emitted, finals, concreteInSuper);
                     }
                 }
             }
@@ -408,20 +468,29 @@ public final class Carriers {
 
     private static ClassLoader loaderFor(Spec spec) {
         ClassLoader base = Carriers.class.getClassLoader();
+        ClassLoader platform = ClassLoader.getPlatformClassLoader();
         ClassLoader sup = spec.superclass.getClassLoader();
-        if (sup != null && sup != base) return sup;
+        if (sup != null && sup != base && sup != platform) return sup;
         for (Class<?> iface : spec.interfaces) {
             ClassLoader il = iface.getClassLoader();
-            if (il != null && il != base) return il;
+            if (il != null && il != base && il != platform) return il;
         }
         return base;
     }
 
-    private static void emitAbstractInterfaceMethods(ClassBuilder cb, Class<?> iface,
+    private static boolean isLibraryInterface(Class<?> iface) {
+        ClassLoader cl = iface.getClassLoader();
+        if (cl == null || cl == ClassLoader.getPlatformClassLoader()) return true;
+        String name = iface.getName();
+        return name.startsWith("com.mojang.serialization.") || name.startsWith("com.mojang.datafixers.");
+    }
+
+    private static void emitInterfaceMethods(ClassBuilder cb, Class<?> iface, boolean includeDefaults,
             Set<String> emitted, Set<String> finals, Set<String> concreteInSuper) {
         for (Method m : ordered(iface.getDeclaredMethods())) {
             int mod = m.getModifiers();
-            if (!Modifier.isAbstract(mod) || Modifier.isStatic(mod) || Modifier.isPrivate(mod)) continue;
+            if (Modifier.isStatic(mod) || Modifier.isPrivate(mod) || Modifier.isFinal(mod)) continue;
+            if (!Modifier.isAbstract(mod) && (!includeDefaults || !m.isDefault())) continue;
             String sig = m.getName() + descriptor(m);
             if (concreteInSuper.contains(sig)) continue;
             if (!Modifier.isPublic(mod) && !Modifier.isProtected(mod)) {

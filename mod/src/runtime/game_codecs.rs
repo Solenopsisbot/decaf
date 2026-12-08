@@ -43,7 +43,7 @@ pub(super) fn static_field(r: &MethodRef) -> Option<Value> {
         ));
     }
     if declared == "com/mojang/serialization/Codec" {
-        let (declaring_owner, declaring_name, _) = vanilla_dfu_codec_field(&r.owner, &r.name)?;
+        let (declaring_owner, declaring_name, _, _) = vanilla_dfu_codec_field(&r.owner, &r.name)?;
         return Some(host_codec::static_codec(
             declared,
             declaring_owner,
@@ -54,73 +54,123 @@ pub(super) fn static_field(r: &MethodRef) -> Option<Value> {
 }
 
 /// Oracle-verified 26.3 `public static final Codec` fields (`26.3.jar` under
-/// `unshare -rn`, `OracleCodecs` and `OracleCodecsAlias`, 2026-12-08):
+/// `unshare -rn`, `OracleCodecs`, `OracleCodecsAlias`, and `OracleExact`, 2026-12-08):
 /// every entry is non-null, distinct from every other entry and every modelled
-/// DFU/`Codec` constant (36 checked, 0 aliases), and tagged with whether its
-/// runtime class overrides `Object.equals` (`MapCodec$MapCodecCodec`).
-const VANILLA_DFU_CODEC_FIELDS: &[(&str, &str, bool)] = &[
+/// DFU/`Codec` constant (36 checked, 0 aliases), and carries its exact 26.3 runtime
+/// class plus whether that class overrides `Object.equals` (`MapCodec$MapCodecCodec`).
+const VANILLA_DFU_CODEC_FIELDS: &[(&str, &str, &str, bool)] = &[
     // Identity-equals (`eqDecl == java.lang.Object`).
     (
         "net/minecraft/network/chat/ComponentSerialization",
         "CODEC",
+        "com/mojang/serialization/Codec$RecursiveCodec",
         false,
     ),
     (
         "net/minecraft/world/level/block/state/BlockState",
         "CODEC",
+        "com/mojang/serialization/Codec$2",
         false,
     ),
     (
         "net/minecraft/world/level/block/state/BlockState",
         "FULL_CODEC",
+        "com/mojang/serialization/Codec$1",
         false,
     ),
     (
         "net/minecraft/world/item/component/ItemLore",
         "CODEC",
+        "com/mojang/serialization/Codec$2",
         false,
     ),
-    ("net/minecraft/core/UUIDUtil", "CODEC", false),
-    ("net/minecraft/core/UUIDUtil", "AUTHLIB_CODEC", false),
-    ("net/minecraft/core/UUIDUtil", "LENIENT_CODEC", false),
-    ("net/minecraft/core/UUIDUtil", "STRING_CODEC", false),
-    ("net/minecraft/util/ExtraCodecs", "VECTOR3F", false),
+    (
+        "net/minecraft/core/UUIDUtil",
+        "CODEC",
+        "com/mojang/serialization/Codec$2",
+        false,
+    ),
+    (
+        "net/minecraft/core/UUIDUtil",
+        "AUTHLIB_CODEC",
+        "com/mojang/serialization/Codec$2",
+        false,
+    ),
+    (
+        "net/minecraft/core/UUIDUtil",
+        "LENIENT_CODEC",
+        "com/mojang/serialization/Codec$2",
+        false,
+    ),
+    (
+        "net/minecraft/core/UUIDUtil",
+        "STRING_CODEC",
+        "com/mojang/serialization/Codec$2",
+        false,
+    ),
+    (
+        "net/minecraft/util/ExtraCodecs",
+        "VECTOR3F",
+        "com/mojang/serialization/Codec$2",
+        false,
+    ),
     (
         "net/minecraft/world/entity/ai/attributes/AttributeModifier$Operation",
         "CODEC",
+        "net/minecraft/util/StringRepresentable$EnumCodec",
         false,
     ),
-    ("net/minecraft/world/item/ItemStack", "CODEC", false),
+    (
+        "net/minecraft/world/item/ItemStack",
+        "CODEC",
+        "com/mojang/serialization/Codec$RecursiveCodec",
+        false,
+    ),
     // Value-equals (`eqDecl == com.mojang.serialization.MapCodec$MapCodecCodec`):
     // `equals` against any other non-null object stays counted.
     (
         "net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate",
         "CODEC",
+        "com/mojang/serialization/MapCodec$MapCodecCodec",
         true,
     ),
     (
         "net/minecraft/world/effect/MobEffectInstance",
         "CODEC",
+        "com/mojang/serialization/MapCodec$MapCodecCodec",
         true,
     ),
     (
         "net/minecraft/world/entity/ai/attributes/AttributeModifier",
         "CODEC",
+        "com/mojang/serialization/MapCodec$MapCodecCodec",
         true,
     ),
 ];
 
-fn vanilla_dfu_codec_field(owner: &str, name: &str) -> Option<(&'static str, &'static str, bool)> {
+fn vanilla_dfu_codec_field(
+    owner: &str,
+    name: &str,
+) -> Option<(&'static str, &'static str, &'static str, bool)> {
     VANILLA_DFU_CODEC_FIELDS
         .iter()
         .copied()
-        .find(|&(o, n, _)| o == owner && n == name)
+        .find(|&(o, n, _, _)| o == owner && n == name)
+}
+
+/// Exact 26.3 runtime class of a modelled vanilla static `Codec` field (`OracleExact`,
+/// `26.3.jar` under `unshare -rn`), including `Identifier.CODEC`.
+pub(crate) fn vanilla_dfu_codec_class(owner: &str, name: &str) -> Option<&'static str> {
+    if owner == "net/minecraft/resources/Identifier" && name == "CODEC" {
+        return Some("com/mojang/serialization/Codec$1");
+    }
+    vanilla_dfu_codec_field(owner, name).map(|(_, _, class, _)| class)
 }
 
 /// Whether `(owner, name)` is a modelled static `Codec` whose real 26.3 runtime
 /// class overrides `Object.equals` (`MapCodec$MapCodecCodec`).
 pub(crate) fn is_value_equals_dfu_codec(owner: &str, name: &str) -> bool {
-    vanilla_dfu_codec_field(owner, name).is_some_and(|(_, _, value_eq)| value_eq)
+    vanilla_dfu_codec_field(owner, name).is_some_and(|(_, _, _, value_eq)| value_eq)
 }
 
 #[cfg(test)]
@@ -143,7 +193,7 @@ mod tests {
     #[test]
     fn vanilla_dfu_codec_fields_are_canonical_and_distinct() {
         let mut seen = Vec::new();
-        for &(owner, name, _) in VANILLA_DFU_CODEC_FIELDS {
+        for &(owner, name, expected_class, _) in VANILLA_DFU_CODEC_FIELDS {
             for side in ["SERVER", "CLIENT"] {
                 let mut host = StdHost::new().with_environment_type(side);
                 let first = host.get_static(&field(owner, name, CODEC_DESC)).unwrap();
@@ -154,6 +204,14 @@ mod tests {
                     host.unknown_host_calls()
                 );
                 assert_eq!(first, second, "{owner}#{name} must be canonical");
+                let Value::Host(handle) = &first else {
+                    panic!("{owner}#{name} must be a host handle");
+                };
+                assert_eq!(
+                    handle.class(),
+                    Some(expected_class),
+                    "{owner}#{name} exact class"
+                );
                 assert_eq!(
                     host_codec::opaque_codec_type(&first).as_deref(),
                     Some("com/mojang/serialization/Codec")

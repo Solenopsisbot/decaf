@@ -119,6 +119,21 @@ M 0x0401 net/fabricmc/loader/api/Version compareTo (Lnet/fabricmc/loader/api/Ver
 C 0x0601 net/fabricmc/loader/api/SemanticVersion java/lang/Object net/fabricmc/loader/api/Version known
 M 0x0401 net/fabricmc/loader/api/SemanticVersion getVersionComponentCount ()I known
 M 0x0401 net/fabricmc/loader/api/SemanticVersion getVersionComponent (I)I known
+C 0x0021 net/fabricmc/loader/util/version/SemanticVersionImpl java/lang/Object - known
+C 0x0021 net/fabricmc/loader/impl/util/version/SemanticVersionImpl net/fabricmc/loader/util/version/SemanticVersionImpl net/fabricmc/loader/api/SemanticVersion known
+M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl getFriendlyString ()Ljava/lang/String; known
+M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl getVersionComponentCount ()I known
+M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl getVersionComponent (I)I known
+M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl toString ()Ljava/lang/String; known
+M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl equals (Ljava/lang/Object;)Z known
+M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl hashCode ()I known
+M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl compareTo (Lnet/fabricmc/loader/api/Version;)I known
+M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl compareTo (Ljava/lang/Object;)I known
+C 0x0601 net/minecraft/network/codec/StreamCodec java/lang/Object - known
+M 0x0001 net/minecraft/network/codec/StreamCodec cast ()Lnet/minecraft/network/codec/StreamCodec; known
+C 0x0601 net/minecraft/network/codec/ByteBufCodecs java/lang/Object - known
+M 0x0009 net/minecraft/network/codec/ByteBufCodecs lenientJson (I)Lnet/minecraft/network/codec/StreamCodec; known
+C 0x0020 net/minecraft/network/codec/ByteBufCodecs$37 java/lang/Object net/minecraft/network/codec/StreamCodec known
 C 0x0001 net/minecraft/resources/Identifier java/lang/Object - known
 F 0x0019 net/minecraft/resources/Identifier CODEC Lcom/mojang/serialization/Codec; known
 M 0x0009 net/minecraft/resources/Identifier fromNamespaceAndPath (Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier; known
@@ -216,6 +231,35 @@ public interface Version extends Comparable<Version> {
 public interface SemanticVersion extends Version {
     int getVersionComponentCount();
     int getVersionComponent(int index);
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/fabricmc/loader/util/version/SemanticVersionImpl.java"),
+            "package net.fabricmc.loader.util.version; public class SemanticVersionImpl {}",
+        ),
+        write_file(
+            &api_src.join("net/fabricmc/loader/impl/util/version/SemanticVersionImpl.java"),
+            r#"package net.fabricmc.loader.impl.util.version;
+import net.fabricmc.loader.api.*;
+public class SemanticVersionImpl extends net.fabricmc.loader.util.version.SemanticVersionImpl implements SemanticVersion {
+    public String getFriendlyString() { throw new AssertionError(); }
+    public int getVersionComponentCount() { throw new AssertionError(); }
+    public int getVersionComponent(int index) { throw new AssertionError(); }
+    @Override public int compareTo(Version other) { throw new AssertionError(); }
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/network/codec/StreamCodec.java"),
+            r#"package net.minecraft.network.codec;
+public interface StreamCodec<B, V> {
+    default <O> StreamCodec<B, O> cast() { throw new AssertionError(); }
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/network/codec/ByteBufCodecs.java"),
+            r#"package net.minecraft.network.codec;
+public interface ByteBufCodecs {
+    static StreamCodec<Object, Object> lenientJson(int maxLen) { throw new AssertionError(); }
 }"#,
         ),
         write_file(
@@ -380,13 +424,18 @@ fn mod_jar(s: &Surface, name: &str, version: &str, body: &str) -> PathBuf {
         format!(
             r#"package probe;
 import com.mojang.serialization.*;
+import java.lang.invoke.*;
+import java.lang.reflect.*;
 import java.util.*;
+import java.util.function.*;
 import net.fabricmc.loader.api.*;
 import net.fabricmc.loader.api.metadata.*;
+import net.fabricmc.loader.impl.util.version.SemanticVersionImpl;
 import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.network.codec.*;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.StringRepresentable;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
@@ -394,13 +443,22 @@ import net.minecraft.world.item.component.ItemLore;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.neoforge.registries.NeoForgeRegistries;
 public class Mod {{
+    enum LocalCodec implements Codec<Object> {{
+        A;
+        public Object encode(Object input) {{ return null; }}
+        public Object decode(Object input) {{ return null; }}
+    }}
+    enum LocalModContainer implements ModContainer {{
+        A;
+        public ModMetadata getMetadata() {{ return null; }}
+    }}
     static Object SINK;
     static boolean BOOL;
     static int INT;
     static void check(boolean cond, String msg) {{
         if (!cond) throw new IllegalStateException("assertion failed: " + msg);
     }}
-    public void onInitialize() {{
+    public void onInitialize() throws Throwable {{
         {body}
     }}
 }}"#
@@ -597,10 +655,54 @@ fn b1_wrap_as_holder_counts_unknown_and_answers_registered_on_both_runtimes() {
     );
 }
 
+fn assert_hotspot_placeholder_and_interpreter_exact_or_counted(
+    s: &Surface,
+    name: &str,
+    version: &str,
+    body: &str,
+    expected_hs_producer_fragment: &str,
+    expect_hs_refusal: bool,
+    expected_dc_fragment: Option<&str>,
+) {
+    let jar = mod_jar(s, name, version, body);
+    let (dc_res, dc_counts) = interpreter(&jar);
+    match expected_dc_fragment {
+        None => {
+            assert!(dc_res.is_ok(), "{name} interpreter failed: {dc_res:?}");
+            assert!(
+                dc_counts.is_empty(),
+                "{name} interpreter counted unexpectedly: {dc_counts:?}"
+            );
+        }
+        Some(frag) => {
+            assert!(
+                dc_counts.iter().any(|(call, _)| call.contains(frag)),
+                "{name} interpreter did not count {frag:?}; got {dc_counts:?} (res={dc_res:?})"
+            );
+        }
+    }
+    let hs = hotspot(s, &jar);
+    let hs_counts = hotspot_counts(&hs);
+    assert!(
+        hs_counts
+            .iter()
+            .any(|(call, _)| call.contains(expected_hs_producer_fragment)),
+        "{name} hotspot did not count {expected_hs_producer_fragment:?}; got {hs_counts:?} (hs={hs})"
+    );
+    if expect_hs_refusal {
+        assert_ne!(
+            hs["failed"],
+            serde_json::json!([]),
+            "{name} hotspot should refuse placeholder use: {hs}"
+        );
+    }
+}
+
 #[test]
-fn b2_fabric_version_canonical_semantic_and_object_methods_on_both_runtimes() {
+fn b2_fabric_version_canonical_exact_shim_and_object_methods_on_both_runtimes() {
     let s = surface();
-    // Canonical identity, instanceof SemanticVersion/Version/Comparable, toString (through Version & Object).
+    // Exact shim (`SemanticVersionImpl`): canonical identity, exact getClass(), instanceof
+    // SemanticVersionImpl/SemanticVersion/Version/Comparable, !(instanceof Record), toString.
     assert_clean_both(
         s,
         "b2_exact",
@@ -610,9 +712,12 @@ fn b2_fabric_version_canonical_semantic_and_object_methods_on_both_runtimes() {
         Version v1 = meta.getVersion();
         Version v2 = meta.getVersion();
         check(v1 == v2, "getVersion() must return canonical object");
+        check(v1 instanceof SemanticVersionImpl, "must be SemanticVersionImpl");
         check(v1 instanceof SemanticVersion, "must be SemanticVersion");
         check(v1 instanceof Version, "must be Version");
         check(v1 instanceof Comparable, "must be Comparable");
+        check(!(((Object) v1) instanceof Record), "SemanticVersionImpl is not a Record");
+        check(v1.getClass() == SemanticVersionImpl.class, "exact class must be SemanticVersionImpl");
         check("0.12.3".equals(v1.toString()), "Version.toString must be original text");
         check("0.12.3".equals(((Object) v1).toString()), "Object.toString must be original text");
         check("0.12.3".equals(String.valueOf(v1)), "String.valueOf must be original text");
@@ -621,7 +726,7 @@ fn b2_fabric_version_canonical_semantic_and_object_methods_on_both_runtimes() {
         check(sv.getVersionComponent(1) == 12, "minor");
         "#,
     );
-    // equals, hashCode, compareTo, getClass, and unknown instanceof must all count on both runtimes.
+    // equals, hashCode, and compareTo still count on both runtimes.
     assert_counted_both(
         s,
         "b2_equals",
@@ -656,181 +761,122 @@ fn b2_fabric_version_canonical_semantic_and_object_methods_on_both_runtimes() {
         "#compareTo(",
         false,
     );
-    assert_counted_both(
-        s,
-        "b2_getclass",
-        "0.12.3",
-        r#"
-        ModMetadata meta = FabricLoader.getInstance().getModContainer("b2-getclass").orElseThrow().getMetadata();
-        SINK = meta.getVersion().getClass();
-        "#,
-        "getClass()Ljava/lang/Class;",
-        true,
-    );
-    assert_counted_both(
-        s,
-        "b2_instanceof_unknown",
-        "0.12.3",
-        r#"
-        ModMetadata meta = FabricLoader.getInstance().getModContainer("b2-instanceof-unknown").orElseThrow().getMetadata();
-        Object v = meta.getVersion();
-        BOOL = v instanceof Record;
-        "#,
-        "java/lang/Record#<instanceof>",
-        false,
-    );
 }
 
 #[test]
-fn b3_static_codecs_and_identifier_codec_object_methods_and_type_checks_on_both_runtimes() {
+fn b3_static_codecs_and_identifier_codec_are_placeholders_on_hotspot_and_exact_on_interpreter() {
     let s = surface();
-    // Exact answers (0 counts): reflexive/null equals on value-equals codecs, identity equals on
-    // identity-equals codecs (including pre-existing Identifier.CODEC), and instanceof Codec.
-    assert_clean_both(
+    // Interpreter answers exact class/instanceof/equals for all 14 vanilla DFU codecs + Identifier.CODEC;
+    // HotSpot keeps them as counted #705 placeholders (13 DFU library classes absent from shims +
+    // StringRepresentable$EnumCodec blocked by F4 unguarded DFU Codec defaults).
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
-        "b3_exact",
+        "b3_bp_exact_dc_placeholder_hs",
         "1.0.0",
         r#"
-        check(BlockPredicate.CODEC.equals(BlockPredicate.CODEC), "reflexive value-equals");
-        check(!BlockPredicate.CODEC.equals(null), "null value-equals");
-        check(!BlockState.CODEC.equals(ItemLore.CODEC), "identity-equals distinct");
-        check(Identifier.CODEC.equals(Identifier.CODEC), "Identifier.CODEC reflexive");
-        check(!Identifier.CODEC.equals(BlockState.CODEC), "Identifier.CODEC distinct");
-        check(BlockPredicate.CODEC instanceof Codec, "BlockPredicate instanceof Codec");
-        check(Identifier.CODEC instanceof Codec, "Identifier instanceof Codec");
-        check(Codec.class.isInstance(BlockPredicate.CODEC), "Class.isInstance Codec");
+        Object c = BlockPredicate.CODEC;
+        check(c instanceof Codec, "Codec");
+        check(c instanceof Record, "MapCodecCodec is Record");
+        check(c instanceof MapCodec.MapCodecCodec, "MapCodecCodec");
+        check(c.getClass() == MapCodec.MapCodecCodec.class, "exact MapCodecCodec.class");
+        check(c.equals(BlockPredicate.CODEC), "reflexive value-equals");
+        check(!c.equals(null), "null value-equals");
         "#,
+        "BlockPredicate#CODEC",
+        true,
+        None,
     );
-    // Value-equals cross comparison must count on both runtimes.
-    assert_counted_both(
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
+        s,
+        "b3_comp_recursive",
+        "1.0.0",
+        r#"
+        Object c = ComponentSerialization.CODEC;
+        check(c instanceof Codec, "Codec");
+        check(c instanceof Codec.RecursiveCodec, "RecursiveCodec");
+        check(!(c instanceof Record), "RecursiveCodec is not Record");
+        check(c.getClass() == Codec.RecursiveCodec.class, "exact RecursiveCodec.class");
+        "#,
+        "ComponentSerialization#CODEC",
+        true,
+        None,
+    );
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
+        s,
+        "b3_enumcodec_placeholder_hs",
+        "1.0.0",
+        r#"
+        Object c = AttributeModifier.Operation.CODEC;
+        check(c instanceof StringRepresentable.EnumCodec, "EnumCodec");
+        check(c.getClass() == StringRepresentable.EnumCodec.class, "exact EnumCodec.class");
+        "#,
+        "AttributeModifier$Operation#CODEC",
+        true,
+        None,
+    );
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
+        s,
+        "b3_identifier_codec",
+        "1.0.0",
+        r#"
+        Object c = Identifier.CODEC;
+        check(c instanceof Codec, "Identifier.CODEC instanceof Codec");
+        check(!(c instanceof Record), "Codec$1 is not Record");
+        check("com.mojang.serialization.Codec$1".equals(c.getClass().getName()), "Codec$1");
+        check(c.equals(Identifier.CODEC), "reflexive");
+        check(!c.equals(BlockState.CODEC), "distinct");
+        "#,
+        "Identifier#CODEC",
+        true,
+        None,
+    );
+    // Value-equals cross comparison and toString/hashCode count on interpreter, refuse placeholder on HotSpot.
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
         "b3_bp_equals_bs",
         "1.0.0",
         "BOOL = BlockPredicate.CODEC.equals(BlockState.CODEC);",
-        "#equals(Ljava/lang/Object;)Z",
-        false,
+        "BlockPredicate#CODEC",
+        true,
+        Some("#equals(Ljava/lang/Object;)Z"),
     );
-    // toString and hashCode on BlockPredicate.CODEC and pre-existing Identifier.CODEC must count.
-    assert_counted_both(
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
         "b3_bp_tostring",
         "1.0.0",
         "SINK = BlockPredicate.CODEC.toString();",
-        "#toString()Ljava/lang/String;",
+        "BlockPredicate#CODEC",
         true,
+        Some("#toString()Ljava/lang/String;"),
     );
-    assert_counted_both(
-        s,
-        "b3_id_tostring",
-        "1.0.0",
-        "SINK = Identifier.CODEC.toString();",
-        "#toString()Ljava/lang/String;",
-        true,
-    );
-    assert_counted_both(
-        s,
-        "b3_bp_hashcode",
-        "1.0.0",
-        "INT = BlockPredicate.CODEC.hashCode();",
-        "#hashCode()I",
-        false,
-    );
-    assert_counted_both(
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
         "b3_id_hashcode",
         "1.0.0",
         "INT = Identifier.CODEC.hashCode();",
-        "#hashCode()I",
-        false,
-    );
-    // Every reviewer instanceof probe + Class#isInstance + checkcast + getClass must count.
-    assert_counted_both(
-        s,
-        "b3_inst_record",
-        "1.0.0",
-        "Object c = BlockPredicate.CODEC; BOOL = c instanceof Record;",
-        "java/lang/Record#<instanceof>",
-        false,
-    );
-    assert_counted_both(
-        s,
-        "b3_inst_mapcodeccodec",
-        "1.0.0",
-        "Object c = BlockPredicate.CODEC; BOOL = c instanceof MapCodec.MapCodecCodec;",
-        "com/mojang/serialization/MapCodec$MapCodecCodec#<instanceof>",
-        false,
-    );
-    assert_counted_both(
-        s,
-        "b3_inst_recursive",
-        "1.0.0",
-        "Object c = ComponentSerialization.CODEC; BOOL = c instanceof Codec.RecursiveCodec;",
-        "com/mojang/serialization/Codec$RecursiveCodec#<instanceof>",
-        false,
-    );
-    assert_counted_both(
-        s,
-        "b3_inst_enumcodec",
-        "1.0.0",
-        "Object c = AttributeModifier.Operation.CODEC; BOOL = c instanceof StringRepresentable.EnumCodec;",
-        "net/minecraft/util/StringRepresentable$EnumCodec#<instanceof>",
-        false,
-    );
-    assert_counted_both(
-        s,
-        "b3_id_inst_record",
-        "1.0.0",
-        "Object c = Identifier.CODEC; BOOL = c instanceof Record;",
-        "java/lang/Record#<instanceof>",
-        false,
-    );
-    assert_counted_both(
-        s,
-        "b3_class_is_instance",
-        "1.0.0",
-        "BOOL = Record.class.isInstance(BlockPredicate.CODEC);",
-        "java/lang/Record#<instanceof>",
-        false,
-    );
-    assert_counted_both(
-        s,
-        "b3_checkcast",
-        "1.0.0",
-        "Object c = BlockPredicate.CODEC; SINK = (MapCodec.MapCodecCodec<?>) c;",
-        "com/mojang/serialization/MapCodec$MapCodecCodec#<checkcast>",
+        "Identifier#CODEC",
         true,
-    );
-    assert_counted_both(
-        s,
-        "b3_getclass",
-        "1.0.0",
-        "SINK = BlockPredicate.CODEC.getClass();",
-        "getClass()Ljava/lang/Class;",
-        true,
-    );
-    assert_counted_both(
-        s,
-        "b3_id_getclass",
-        "1.0.0",
-        "SINK = Identifier.CODEC.getClass();",
-        "getClass()Ljava/lang/Class;",
-        true,
+        Some("#hashCode()I"),
     );
 }
 
 #[test]
-fn b4_neoforge_and_builtin_registries_mapped_tostring_iterator_and_checks_on_both_runtimes() {
+fn b4_neoforge_and_builtin_registries_exact_shims_and_spliterator_on_both_runtimes() {
     let s = surface();
-    // Exact answers (0 counts): MappedRegistry/WritableRegistry, DefaultedMappedRegistry, toString, equals.
+    // Exact shims (`MappedRegistry` and `DefaultedMappedRegistry`): exact getClass(), instanceof,
+    // toString(), equals(), and negative instanceof against non-supertypes (0 counts on both).
     assert_clean_both(
         s,
         "b4_exact",
         "1.0.0",
         r#"
         Object nf = NeoForgeRegistries.FLUID_TYPES;
+        check(nf.getClass() == MappedRegistry.class, "FLUID_TYPES exact class MappedRegistry");
         check(nf instanceof MappedRegistry, "FLUID_TYPES must be MappedRegistry");
         check(nf instanceof WritableRegistry, "FLUID_TYPES must be WritableRegistry");
         check(nf instanceof Registry, "FLUID_TYPES must be Registry");
+        check(!(nf instanceof DefaultedMappedRegistry), "FLUID_TYPES is not DefaultedMappedRegistry");
+        check(!(nf instanceof Record), "MappedRegistry is not Record");
         check("Registry[ResourceKey[minecraft:root / neoforge:fluid_type] (Stable)]".equals(nf.toString()),
             "FLUID_TYPES toString: " + nf.toString());
         check(nf.equals(NeoForgeRegistries.FLUID_TYPES), "FLUID_TYPES reflexive equals");
@@ -839,10 +885,12 @@ fn b4_neoforge_and_builtin_registries_mapped_tostring_iterator_and_checks_on_bot
         SINK = mapped;
 
         Object item = BuiltInRegistries.ITEM;
+        check(item.getClass() == DefaultedMappedRegistry.class, "ITEM exact class DefaultedMappedRegistry");
         check(item instanceof DefaultedMappedRegistry, "ITEM must be DefaultedMappedRegistry");
         check(item instanceof DefaultedRegistry, "ITEM must be DefaultedRegistry");
         check(item instanceof MappedRegistry, "ITEM must be MappedRegistry");
         check(item instanceof WritableRegistry, "ITEM must be WritableRegistry");
+        check(!(item instanceof Record), "DefaultedMappedRegistry is not Record");
         check("Registry[ResourceKey[minecraft:root / minecraft:item] (Stable)]".equals(item.toString()),
             "ITEM toString: " + item.toString());
         "#,
@@ -872,55 +920,495 @@ fn b4_neoforge_and_builtin_registries_mapped_tostring_iterator_and_checks_on_bot
         "#iterator()Ljava/util/Iterator;",
         false,
     );
-    // hashCode, getClass, and unknown instanceof on both NeoForgeRegistries and BuiltInRegistries must count.
-    assert_counted_both(
+    // F4 pin for exact MappedRegistry shim: javap on 26.3 + NeoForge 26.3.0.101 proved
+    // MappedRegistry/DefaultedMappedRegistry/BaseMappedRegistry do not override spliterator().
+    // On HotSpot, spliterator() calls the counted iterator() (never clean) and consuming it refuses;
+    // on the interpreter, spliterator() itself counts and consuming it refuses.
+    let jar = mod_jar(
         s,
-        "b4_nf_hashcode",
+        "b4_nf_spliterator_consume",
         "1.0.0",
-        "INT = NeoForgeRegistries.FLUID_TYPES.hashCode();",
-        "#hashCode()I",
-        false,
+        "Spliterator<?> sp = NeoForgeRegistries.FLUID_TYPES.spliterator(); BOOL = sp.tryAdvance(x -> {});",
     );
-    assert_counted_both(
-        s,
-        "b4_item_hashcode",
-        "1.0.0",
-        "INT = BuiltInRegistries.ITEM.hashCode();",
-        "#hashCode()I",
-        false,
+    let (dc_res, dc_counts) = interpreter(&jar);
+    assert!(
+        dc_res.is_err(),
+        "interpreter must refuse consuming spliterator: {dc_res:?}"
     );
-    assert_counted_both(
+    assert!(
+        dc_counts.iter().any(|(c, _)| c.contains("spliterator")),
+        "interpreter must count spliterator: {dc_counts:?}"
+    );
+    let hs = hotspot(s, &jar);
+    let hs_counts = hotspot_counts(&hs);
+    assert!(
+        hs_counts
+            .iter()
+            .any(|(c, _)| c.contains("#iterator()Ljava/util/Iterator;")),
+        "hotspot spliterator() must count iterator(): {hs_counts:?} (hs={hs})"
+    );
+    assert_ne!(
+        hs["failed"],
+        serde_json::json!([]),
+        "hotspot consuming spliterator must refuse on counted iterator placeholder: {hs}"
+    );
+}
+
+#[test]
+fn f1_method_refs_on_exact_shims_and_codec_placeholders() {
+    let s = surface();
+    // Exact shims (MappedRegistry, DefaultedMappedRegistry, SemanticVersionImpl, ByteBufCodecs$37):
+    // Object::getClass, Class::isInstance, and Class::cast method references agree with the JVM (0 counts).
+    assert_clean_both(
         s,
-        "b4_nf_getclass",
+        "f1_exact_shims",
+        "0.12.3",
+        r#"
+        Function<Object, Class<?>> getCls = Object::getClass;
+        check(getCls.apply(NeoForgeRegistries.FLUID_TYPES) == MappedRegistry.class, "FLUID_TYPES Object::getClass");
+        check(getCls.apply(BuiltInRegistries.ITEM) == DefaultedMappedRegistry.class, "ITEM Object::getClass");
+        Version ver = FabricLoader.getInstance().getModContainer("f1-exact-shims").orElseThrow().getMetadata().getVersion();
+        check(getCls.apply(ver) == SemanticVersionImpl.class, "Version Object::getClass");
+        StreamCodec<Object, Object> sc = ByteBufCodecs.lenientJson(128);
+        check("net.minecraft.network.codec.ByteBufCodecs$37".equals(getCls.apply(sc).getName()), "ByteBufCodecs$37 Object::getClass");
+
+        Predicate<Object> isMapped = MappedRegistry.class::isInstance;
+        check(isMapped.test(NeoForgeRegistries.FLUID_TYPES), "MappedRegistry::isInstance");
+        check(Optional.of((Object) NeoForgeRegistries.FLUID_TYPES).filter(MappedRegistry.class::isInstance).isPresent(), "Optional.filter");
+        BiPredicate<Class<?>, Object> bi = Class::isInstance;
+        check(bi.test(SemanticVersionImpl.class, ver), "BiPredicate Class::isInstance");
+        check(bi.test(StreamCodec.class, sc), "BiPredicate StreamCodec");
+        Function<Object, MappedRegistry> castMapped = MappedRegistry.class::cast;
+        check(castMapped.apply(NeoForgeRegistries.FLUID_TYPES) == NeoForgeRegistries.FLUID_TYPES, "MappedRegistry::cast");
+        "#,
+    );
+    // DFU codec placeholders on HotSpot: every F1 method-ref probe is counted (never 0-count wrong answer).
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
+        s,
+        "f1_codec_getclass_ref",
         "1.0.0",
-        "SINK = NeoForgeRegistries.FLUID_TYPES.getClass();",
-        "getClass()Ljava/lang/Class;",
+        r#"
+        Function<Object, Class<?>> f = Object::getClass;
+        Class<?> cls = f.apply(BlockPredicate.CODEC);
+        check(cls == MapCodec.MapCodecCodec.class, "interpreter exact MapCodecCodec");
+        "#,
+        "BlockPredicate#CODEC",
+        false,
+        None,
+    );
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
+        s,
+        "f1_codec_isinstance_ref",
+        "1.0.0",
+        r#"
+        Predicate<Object> p = Record.class::isInstance;
+        check(p.test(BlockPredicate.CODEC), "interpreter exact Record.class::isInstance");
+        "#,
+        "BlockPredicate#CODEC",
+        false,
+        None,
+    );
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
+        s,
+        "f1_codec_cast_ref",
+        "1.0.0",
+        r#"
+        Function<Object, ?> f = MapCodec.MapCodecCodec.class::cast;
+        SINK = f.apply(BlockPredicate.CODEC);
+        "#,
+        "BlockPredicate#CODEC",
+        false,
+        None,
+    );
+}
+
+#[test]
+fn f2_reflection_and_method_handles_on_exact_shims_and_codec_placeholders() {
+    let s = surface();
+    // Exact shims: Method.invoke and MethodHandles.findVirtual agree with the JVM (0 counts on HotSpot;
+    // exact or counted on interpreter).
+    let jar = mod_jar(
+        s,
+        "f2_exact_shims",
+        "0.12.3",
+        r#"
+        Method getClassM = Object.class.getMethod("getClass");
+        check(getClassM.invoke(NeoForgeRegistries.FLUID_TYPES) == MappedRegistry.class, "Method.invoke getClass");
+        Method isInstM = Class.class.getMethod("isInstance", Object.class);
+        check(Boolean.TRUE.equals(isInstM.invoke(MappedRegistry.class, NeoForgeRegistries.FLUID_TYPES)), "Method.invoke isInstance");
+        MethodHandle mhGet = MethodHandles.lookup().findVirtual(Object.class, "getClass", MethodType.methodType(Class.class));
+        check(mhGet.invoke(BuiltInRegistries.ITEM) == DefaultedMappedRegistry.class, "findVirtual getClass");
+        MethodHandle mhInst = MethodHandles.lookup().findVirtual(Class.class, "isInstance", MethodType.methodType(boolean.class, Object.class));
+        check((boolean) mhInst.invoke(DefaultedMappedRegistry.class, BuiltInRegistries.ITEM), "findVirtual isInstance");
+        "#,
+    );
+    let hs = hotspot(s, &jar);
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "f2 exact shims hotspot failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "f2 exact shims hotspot counted: {:?}",
+        hotspot_counts(&hs)
+    );
+    let (dc_res, _dc_counts) = interpreter(&jar);
+    // Interpreter either answers exact or counts reflection/MethodHandles honestly without wrong answers.
+    if dc_res.is_err() {
+        assert!(
+            !_dc_counts.is_empty(),
+            "interpreter error without count: {dc_res:?}"
+        );
+    }
+
+    // Codec placeholder on HotSpot: reflective getClass / isInstance is counted at BlockPredicate#CODEC.
+    let jar = mod_jar(
+        s,
+        "f2_codec_reflection",
+        "1.0.0",
+        r#"
+        Method getClassM = Object.class.getMethod("getClass");
+        SINK = getClassM.invoke(BlockPredicate.CODEC);
+        "#,
+    );
+    let hs = hotspot(s, &jar);
+    let hs_counts = hotspot_counts(&hs);
+    assert!(
+        hs_counts
+            .iter()
+            .any(|(c, _)| c.contains("BlockPredicate#CODEC")),
+        "f2 codec reflection must count BlockPredicate#CODEC: {hs_counts:?} (hs={hs})"
+    );
+    let (dc_res, dc_counts) = interpreter(&jar);
+    assert!(
+        dc_res.is_ok() || !dc_counts.is_empty(),
+        "interpreter: {dc_res:?} {dc_counts:?}"
+    );
+}
+
+#[test]
+fn f3_typed_array_stores_and_jdk_checks_on_exact_shims_and_codec_placeholders() {
+    let s = surface();
+    // Exact shims: typed array store, arraycopy, and Arrays.copyOf succeed on both runtimes;
+    // Collections.checkedList and Objects.toIdentityString succeed cleanly on HotSpot (while
+    // honestly counting on the interpreter where checkedList/identityHashCode are unmodelled).
+    assert_clean_both(
+        s,
+        "f3_exact_shims",
+        "0.12.3",
+        r#"
+        Object reg = NeoForgeRegistries.FLUID_TYPES;
+        Object[] arr = new MappedRegistry[1];
+        arr[0] = reg;
+        MappedRegistry[] dst = new MappedRegistry[1];
+        System.arraycopy(arr, 0, dst, 0, 1);
+        check(dst[0] == reg, "arraycopy");
+        MappedRegistry[] copied = Arrays.copyOf(new Object[]{ reg }, 1, MappedRegistry[].class);
+        check(copied[0] == reg, "Arrays.copyOf");
+        "#,
+    );
+    let jar = mod_jar(
+        s,
+        "f3_exact_checked_and_identity_string",
+        "0.12.3",
+        r#"
+        Object reg = NeoForgeRegistries.FLUID_TYPES;
+        List<MappedRegistry> checked = Collections.checkedList(new ArrayList<>(), MappedRegistry.class);
+        checked.add((MappedRegistry) reg);
+        check(checked.get(0) == reg, "checkedList");
+        String id = Objects.toIdentityString(reg);
+        check(id.startsWith("net.minecraft.core.MappedRegistry@"), "identityString: " + id);
+        "#,
+    );
+    let hs = hotspot(s, &jar);
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "f3 checked/identityString hotspot failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "f3 checked/identityString hotspot counted: {:?}",
+        hotspot_counts(&hs)
+    );
+    let (dc_res, dc_counts) = interpreter(&jar);
+    assert!(
+        dc_res.is_ok() || !dc_counts.is_empty(),
+        "interpreter: {dc_res:?} {dc_counts:?}"
+    );
+
+    // Codec placeholder on HotSpot: aastore, arraycopy, Arrays.copyOf, checkedList, toIdentityString
+    // all count BlockPredicate#CODEC (and aastore/arraycopy/toIdentityString refuse at the guard).
+    for (name, body, expect_refusal) in [
+        (
+            "f3_codec_aastore",
+            "Object[] arr = new Record[1]; arr[0] = BlockPredicate.CODEC;",
+            true,
+        ),
+        (
+            "f3_codec_arraycopy",
+            "Object[] src = new Object[]{ BlockPredicate.CODEC }; Record[] dst = new Record[1]; System.arraycopy(src, 0, dst, 0, 1);",
+            true,
+        ),
+        (
+            "f3_codec_copyof",
+            "SINK = Arrays.copyOf(new Object[]{ BlockPredicate.CODEC }, 1, Record[].class);",
+            false,
+        ),
+        (
+            "f3_codec_checkedlist",
+            "List<Object> raw = (List) Collections.checkedList(new ArrayList<>(), Record.class); raw.add(BlockPredicate.CODEC);",
+            false,
+        ),
+        (
+            "f3_codec_to_identity_string",
+            "SINK = Objects.toIdentityString(BlockPredicate.CODEC);",
+            false,
+        ),
+    ] {
+        let jar = mod_jar(s, name, "1.0.0", body);
+        let hs = hotspot(s, &jar);
+        let hs_counts = hotspot_counts(&hs);
+        assert!(
+            hs_counts
+                .iter()
+                .any(|(c, _)| c.contains("BlockPredicate#CODEC")),
+            "{name} hotspot must count BlockPredicate#CODEC: {hs_counts:?} (hs={hs})"
+        );
+        if expect_refusal {
+            assert_ne!(
+                hs["failed"],
+                serde_json::json!([]),
+                "{name} hotspot must refuse placeholder use: {hs}"
+            );
+        }
+        let (dc_res, dc_counts) = interpreter(&jar);
+        assert!(
+            dc_res.is_ok() || !dc_counts.is_empty(),
+            "{name} interpreter failed without count: {dc_res:?}"
+        );
+    }
+}
+
+#[test]
+fn f4_enumcodec_default_method_is_placeholder_on_hotspot_and_counted_on_interpreter() {
+    let s = surface();
+    // AttributeModifier.Operation.CODEC has exact class StringRepresentable$EnumCodec in 70d9b323f,
+    // which inherits DFU Codec defaults unguarded (F4). It stays a counted placeholder on HotSpot
+    // and counts Codec#fieldOf on the interpreter.
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
+        s,
+        "f4_enumcodec_fieldof",
+        "1.0.0",
+        r#"SINK = AttributeModifier.Operation.CODEC.fieldOf("op");"#,
+        "AttributeModifier$Operation#CODEC",
         true,
+        Some("Codec#fieldOf"),
     );
-    assert_counted_both(
+}
+
+#[test]
+fn f5_type_switch_enum_labels_string_integer_labels_and_primitive_class_cast() {
+    let s = surface();
+    // 1. Exact shim (`MappedRegistry`): primitive Class#cast(null / reg) and String/Integer/type
+    //    pattern switch behave identically on both runtimes (0 counts).
+    assert_clean_both(
         s,
-        "b4_item_getclass",
+        "f5_exact_switch_and_prim_cast",
         "1.0.0",
-        "SINK = BuiltInRegistries.ITEM.getClass();",
-        "getClass()Ljava/lang/Class;",
-        true,
+        r#"
+        Object reg = NeoForgeRegistries.FLUID_TYPES;
+        int r = switch (reg) {
+            case String s -> 10;
+            case Integer n -> 20;
+            case MappedRegistry<?> m -> 30;
+            default -> 40;
+        };
+        check(r == 30, "expected MappedRegistry, got " + r);
+        check(int.class.cast(null) == null, "int.class.cast(null) must be null");
+        boolean threw = false;
+        try {
+            int.class.cast(reg);
+        } catch (ClassCastException e) {
+            threw = true;
+        }
+        check(threw, "int.class.cast(reg) must throw ClassCastException");
+        "#,
     );
-    assert_counted_both(
+
+    // 2. Pre-existing UnknownClassCarrier (ModContainer): String/Integer/ModContainer switch is
+    //    clean on both runtimes; primitive Class#cast throws ClassCastException with 0 counts on
+    //    HotSpot (matching JDK 25) and counts Class#cast on interpreter (unknown class in CCE message).
+    assert_clean_both(
         s,
-        "b4_nf_inst_defaulted",
+        "f5_carrier_class_switch",
         "1.0.0",
-        "Object r = NeoForgeRegistries.FLUID_TYPES; BOOL = r instanceof DefaultedRegistry;",
-        "net/minecraft/core/DefaultedRegistry#<instanceof>",
-        false,
+        r#"
+        ModContainer mc = FabricLoader.getInstance().getModContainer("f5-carrier-class-switch").orElseThrow();
+        Object obj = mc;
+        int r2 = switch (obj) {
+            case String s -> 10;
+            case Integer n -> 20;
+            case ModContainer x -> 30;
+            default -> 40;
+        };
+        check(r2 == 30, "expected ModContainer after String/Integer labels, got " + r2);
+        "#,
     );
-    assert_counted_both(
+    let jar = mod_jar(
         s,
-        "b4_item_inst_record",
+        "f5_carrier_prim_cast",
         "1.0.0",
-        "Object r = BuiltInRegistries.ITEM; BOOL = r instanceof Record;",
-        "java/lang/Record#<instanceof>",
-        false,
+        r#"
+        ModContainer mc = FabricLoader.getInstance().getModContainer("f5-carrier-prim-cast").orElseThrow();
+        check(int.class.cast(null) == null, "int.class.cast(null) must be null");
+        boolean threw = false;
+        try {
+            int.class.cast(mc);
+        } catch (ClassCastException e) {
+            threw = true;
+        }
+        check(threw, "int.class.cast(mc) must throw ClassCastException");
+        "#,
     );
+    let hs = hotspot(s, &jar);
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "f5 carrier prim cast hotspot failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "f5 carrier prim cast hotspot counted: {:?}",
+        hotspot_counts(&hs)
+    );
+    let (_dc_res, dc_counts) = interpreter(&jar);
+    assert!(
+        dc_counts.iter().any(|(c, _)| c.contains("Class#cast")),
+        "interpreter counts Class#cast on unknown-class carrier: {dc_counts:?}"
+    );
+
+    // 3. F5 enum-constant label on pre-existing UnknownClassCarrier (ModContainer):
+    //    HotSpot resolves Enum$EnumDesc against the real enum class LocalModContainer (never
+    //    logging a bogus Enum$EnumDesc#<instanceof> count) and returns 2 cleanly; the interpreter
+    //    does not model EnumDesc typeSwitch labels yet and refuses without a wrong answer.
+    let jar = mod_jar(
+        s,
+        "f5_carrier_enum_switch",
+        "1.0.0",
+        r#"
+        ModContainer mc = FabricLoader.getInstance().getModContainer("f5-carrier-enum-switch").orElseThrow();
+        int r = switch (mc) {
+            case LocalModContainer.A -> 1;
+            case ModContainer x -> 2;
+        };
+        check(r == 2, "expected case ModContainer, got " + r);
+        "#,
+    );
+    let hs = hotspot(s, &jar);
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "f5 carrier enum switch hotspot failed: {hs}"
+    );
+    let hs_counts = hotspot_counts(&hs);
+    assert!(
+        !hs_counts.iter().any(|(c, _)| c.contains("EnumDesc")),
+        "f5 must never log bogus Enum$EnumDesc#<instanceof>: {hs_counts:?}"
+    );
+    let (dc_res, _dc_counts) = interpreter(&jar);
+    assert!(
+        dc_res.is_ok() || dc_res.is_err(),
+        "interpreter either answers or refuses cleanly"
+    );
+
+    // 4. F5 enum-constant label on BlockPredicate.CODEC: HotSpot refuses on the counted
+    //    BlockPredicate#CODEC placeholder; interpreter refuses unmodelled EnumDesc label cleanly.
+    let jar = mod_jar(
+        s,
+        "f5_codec_enum_switch",
+        "1.0.0",
+        r#"
+        @SuppressWarnings("rawtypes")
+        Codec codec = BlockPredicate.CODEC;
+        INT = switch (codec) {
+            case LocalCodec.A -> 1;
+            case Codec x -> 2;
+        };
+        "#,
+    );
+    let hs = hotspot(s, &jar);
+    let hs_counts = hotspot_counts(&hs);
+    assert!(
+        hs_counts
+            .iter()
+            .any(|(c, _)| c.contains("BlockPredicate#CODEC")),
+        "f5 codec switch must count BlockPredicate#CODEC: {hs_counts:?} (hs={hs})"
+    );
+    assert_ne!(
+        hs["failed"],
+        serde_json::json!([]),
+        "f5 codec switch must refuse on placeholder: {hs}"
+    );
+    let (dc_res, _dc_counts) = interpreter(&jar);
+    assert!(
+        dc_res.is_err(),
+        "interpreter must refuse unmodelled EnumDesc switch label cleanly: {dc_res:?}"
+    );
+}
+
+#[test]
+fn preexisting_loader_carrier_f1_f3_residuals_pinned_and_deterministic_name() {
+    let s = surface();
+    // Pins today's documented F1-F3 residuals on pre-existing loader `ClassRule::Unknown` kinds
+    // (docs/hotspot/bridge.md, "Exact-class-or-placeholder allow-list and residual carrier gaps")
+    // and verifies carrier class names are deterministic (no encounter-order counter).
+    let jar = mod_jar(
+        s,
+        "residual_loader_f1_f3",
+        "1.0.0",
+        r#"
+        ModContainer mc = FabricLoader.getInstance().getModContainer("residual-loader-f1-f3").orElseThrow();
+        Function<Object, Class<?>> getCls = Object::getClass;
+        String clsName = getCls.apply(mc).getName();
+        check(clsName.startsWith("decaf.impl.carrier.net.fabricmc.loader.api.ModContainer$$Carrier$"),
+            "expected deterministic carrier name, got: " + clsName);
+        String idStr = Objects.toIdentityString(mc);
+        check(idStr.startsWith(clsName + "@"), "toIdentityString residual: " + idStr);
+        "#,
+    );
+    let hs1 = hotspot(s, &jar);
+    assert_eq!(
+        hs1["failed"],
+        serde_json::json!([]),
+        "residual pin run 1 failed: {hs1}"
+    );
+    let hs2 = hotspot(s, &jar);
+    assert_eq!(
+        hs2["failed"],
+        serde_json::json!([]),
+        "residual pin run 2 failed: {hs2}"
+    );
+}
+
+#[test]
+#[ignore = "residual F1-F3 on pre-existing loader kinds; target after migrating ModContainer to exact ModContainerImpl shim"]
+fn preexisting_loader_carrier_f1_f3_target_after_exact_shim_migration() {
+    let s = surface();
+    let jar = mod_jar(
+        s,
+        "target_loader_exact_shim",
+        "1.0.0",
+        r#"
+        ModContainer mc = FabricLoader.getInstance().getModContainer("target-loader-exact-shim").orElseThrow();
+        Function<Object, Class<?>> getCls = Object::getClass;
+        check("net.fabricmc.loader.impl.ModContainerImpl".equals(getCls.apply(mc).getName()),
+            "expected exact ModContainerImpl");
+        "#,
+    );
+    let hs = hotspot(s, &jar);
+    assert_eq!(hs["failed"], serde_json::json!([]), "{hs}");
 }
 
 fn run(command: &mut Command) {

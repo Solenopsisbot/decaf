@@ -187,16 +187,24 @@ fn game_and_lifecycle_events_answer_as_java_25_or_count() {
         ),
         // ... a top-level class's simple and canonical names follow from its name; a nested one's
         // (`ServerTickEvent$Post`: Java `Post`, `…ServerTickEvent.Post`) are counted ...
-        // A `Class` concatenated goes through `String.valueOf(Object)`, where a class name is a
-        // `Class` or a `String` spelled like one (Java: `class …ServerTickEvent$Post`): counted.
-        ("classConcat", vec![tick.clone()], Counted),
-        // ... and so is a `Class` element of a collection's text, and the `Object::toString` and
-        // `String::valueOf` method references (Java: `[class …$Post]`, `{class …$Post=1}`,
-        // `class …$Post`), never the internal name.
+        // A `Class` handle (never confused with a `String` after #156 P13c) concatenated or passed
+        // through `Object::toString` asks `Runtime::class_is_interface`, which reads the owning
+        // `ClassSide` and answers Java 25's `class …ServerTickEvent$Post`.
+        (
+            "classConcat",
+            vec![tick.clone()],
+            Exact("class net.neoforged.neoforge.event.tick.ServerTickEvent$Post"),
+        ),
+        // Collection `toString` and `String::valueOf` go through `HostNested` (`table_is_interface`,
+        // which does not hold jar class files to defer to) so they stay counted.
         ("classInArrayList", vec![tick.clone()], Counted),
         ("classInListOf", vec![tick.clone()], Counted),
         ("classInMapOf", vec![tick.clone()], Counted),
-        ("classToStringRef", vec![tick.clone()], Counted),
+        (
+            "classToStringRef",
+            vec![tick.clone()],
+            Exact("class net.neoforged.neoforge.event.tick.ServerTickEvent$Post"),
+        ),
         ("classValueOfRef", vec![tick.clone()], Counted),
         // `Class.forName` of an event's name: whether the run's loader provides it (NeoForge) is
         // not known here. Its counted Class cannot be inspected as a known class

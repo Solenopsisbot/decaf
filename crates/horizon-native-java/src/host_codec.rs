@@ -299,15 +299,86 @@ fn opaque_equals(
     (crate::host_events::DECLARED_TYPE_METHODS.equals)(handle, other, nested)
 }
 
+fn opaque_instance_of(
+    handle: &HostRef,
+    wanted: &str,
+    hierarchy: &dyn ClassHierarchy,
+) -> Option<bool> {
+    if let Some(answer) = crate::host_ref::instance_of_class(handle, wanted, hierarchy) {
+        return Some(answer);
+    }
+    let exact = opaque_codec_class(handle.key())?;
+    if exact == "com/mojang/serialization/MapCodec$MapCodecCodec"
+        && wanted != "java/lang/Record"
+        && hierarchy.is_interface(wanted) == Some(false)
+    {
+        return Some(false);
+    }
+    (hierarchy.is_interface(wanted) == Some(false) || exact_class_rules_out(exact, wanted))
+        .then_some(false)
+}
+
 pub(crate) const OPAQUE_CODEC_METHODS: Methods = Methods {
     to_string: opaque_text,
     equals: opaque_equals,
+    instance_of: opaque_instance_of,
     ..crate::host_events::DECLARED_TYPE_METHODS
 };
+
+/// Exact 26.3 runtime class of an opaque codec handle when oracle-verified (`game_codecs.rs`),
+/// `None` for unmodelled call results and other opaque codecs.
+pub(crate) fn opaque_codec_class(key: &str) -> Option<&'static str> {
+    let (declared, owner, name) = static_field(key)?;
+    if declared == CODEC {
+        return crate::game_codecs::vanilla_dfu_codec_class(&owner, &name);
+    }
+    None
+}
 
 /// The declared type of an opaque codec and every supertype it names (`javap`: DataFixerUpper
 /// 10.0.21, Minecraft 26.3).
 pub(crate) fn opaque_codec_types(key: &str) -> &'static [&'static str] {
+    if let Some(exact) = opaque_codec_class(key) {
+        return match exact {
+            "com/mojang/serialization/MapCodec$MapCodecCodec" => &[
+                "com/mojang/serialization/MapCodec$MapCodecCodec",
+                "java/lang/Record",
+                CODEC,
+                "com/mojang/serialization/Encoder",
+                "com/mojang/serialization/Decoder",
+            ],
+            "net/minecraft/util/StringRepresentable$EnumCodec" => &[
+                "net/minecraft/util/StringRepresentable$EnumCodec",
+                "net/minecraft/util/StringRepresentable$StringRepresentableCodec",
+                CODEC,
+                "com/mojang/serialization/Encoder",
+                "com/mojang/serialization/Decoder",
+            ],
+            "com/mojang/serialization/Codec$RecursiveCodec" => &[
+                "com/mojang/serialization/Codec$RecursiveCodec",
+                CODEC,
+                "com/mojang/serialization/Encoder",
+                "com/mojang/serialization/Decoder",
+            ],
+            "com/mojang/serialization/Codec$1" => &[
+                "com/mojang/serialization/Codec$1",
+                CODEC,
+                "com/mojang/serialization/Encoder",
+                "com/mojang/serialization/Decoder",
+            ],
+            "com/mojang/serialization/Codec$2" => &[
+                "com/mojang/serialization/Codec$2",
+                CODEC,
+                "com/mojang/serialization/Encoder",
+                "com/mojang/serialization/Decoder",
+            ],
+            _ => &[
+                CODEC,
+                "com/mojang/serialization/Encoder",
+                "com/mojang/serialization/Decoder",
+            ],
+        };
+    }
     let declared = match static_field(key) {
         Some((declared, ..)) => declared,
         None => key.to_owned(),

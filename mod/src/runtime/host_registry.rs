@@ -151,6 +151,15 @@ fn declared_instance_of(
             HostKind::Registry => registry_types(handle.key()),
             _ => holder_types(handle.key()),
         };
+        if handle.kind() == HostKind::Registry
+            && let Some(exact) = registry_class(handle.key())
+            && (hierarchy.is_interface(wanted) == Some(false)
+                || crate::runtime::host_ref::exact_class_rules_out(exact, wanted)
+                || (exact == "net/minecraft/core/MappedRegistry"
+                    && wanted == "net/minecraft/core/DefaultedMappedRegistry"))
+        {
+            return Some(false);
+        }
         (declared.contains(&class) && unrelated.contains(&wanted)).then_some(false)
     })
 }
@@ -216,6 +225,64 @@ pub(crate) fn note_registry_lifecycle(host: &mut crate::runtime::StdHost, id: &s
         *state = false;
     }
 }
+
+/// Exact runtime class names for built-in registries.
+pub(crate) const MAPPED_REGISTRY: &str = "net/minecraft/core/MappedRegistry";
+pub(crate) const DEFAULTED_MAPPED_REGISTRY: &str = "net/minecraft/core/DefaultedMappedRegistry";
+
+/// The exact runtime class of a `Registry` with this key, when proven against
+/// Minecraft 26.3 (`26.3.jar`) and NeoForge 26.3.0.101 (`neoforge-26.3.0.101-universal.jar`):
+/// `DefaultedMappedRegistry` for the 10 defaulted vanilla registries, `MappedRegistry` for
+/// the remaining vanilla built-ins and NeoForge's 10 `NeoForgeRegistries`, and `None` when
+/// only the `Registry` interface is known (`ONLY_REGISTRY`).
+pub(crate) fn registry_class(key: &str) -> Option<&'static str> {
+    match key.chars().next() {
+        Some(DEFAULTED_MAPPED) => Some(DEFAULTED_MAPPED_REGISTRY),
+        Some(MAPPED) => Some(MAPPED_REGISTRY),
+        _ => None,
+    }
+}
+
+fn registry_class_instance_of(
+    class: &str,
+    wanted: &str,
+    hierarchy: &dyn crate::runtime::host_ref::ClassHierarchy,
+) -> Option<bool> {
+    let declared = match class {
+        DEFAULTED_MAPPED_REGISTRY => DEFAULTED_TYPES,
+        MAPPED_REGISTRY => BUILT_IN_TYPES,
+        _ => return None,
+    };
+    if wanted == "java/lang/Object"
+        || declared.contains(&wanted)
+        || hierarchy.is_instance(class, wanted) == Some(true)
+    {
+        return Some(true);
+    }
+    if hierarchy.is_interface(wanted) == Some(false)
+        || crate::runtime::host_ref::exact_class_rules_out(class, wanted)
+        || (class == MAPPED_REGISTRY && wanted == DEFAULTED_MAPPED_REGISTRY)
+        || NOT_MAPPED_REGISTRY.contains(&wanted)
+    {
+        return Some(false);
+    }
+    None
+}
+
+pub(crate) const REGISTRY_CLASS_SIDE: crate::runtime::host_ref::ClassSide = crate::runtime::host_ref::ClassSide {
+    owns: |class| matches!(class, MAPPED_REGISTRY | DEFAULTED_MAPPED_REGISTRY),
+    instance_of: registry_class_instance_of,
+    // `DefaultedMappedRegistry` always extends `MappedRegistry`; `MappedRegistry`'s own superclass
+    // differs between Fabric (`Object`) and NeoForge (`BaseMappedRegistry`), so leave it `None`.
+    superclass: |class| (class == DEFAULTED_MAPPED_REGISTRY).then(|| MAPPED_REGISTRY.to_owned()),
+    is_interface: |_| Some(false),
+    classes: || {
+        vec![
+            MAPPED_REGISTRY.to_owned(),
+            DEFAULTED_MAPPED_REGISTRY.to_owned(),
+        ]
+    },
+};
 
 /// The declared types of a `Registry` with this key.
 pub(crate) fn registry_types(key: &str) -> &'static [&'static str] {
@@ -1059,6 +1126,30 @@ mod tests {
                     assert_eq!(other, registry);
                 }
             }
+        }
+    }
+
+    /// Exact runtime classes proven against 26.3 (`26.3.jar`) and NeoForge
+    /// 26.3.0.101 (`neoforge-26.3.0.101-universal.jar`): defaulted vanilla
+    /// built-ins are `DefaultedMappedRegistry`, non-defaulted built-ins and
+    /// NeoForge's 10 `NeoForgeRegistries` are `MappedRegistry`, and an
+    /// unknown/custom registry leaves `class()` as `None`.
+    #[test]
+    fn registry_exact_classes_match_26_3_oracle() {
+        let item = built_registry(DEFAULTED_MAPPED, "minecraft:item");
+        let sound = built_registry(MAPPED, "minecraft:sound_event");
+        let attachment = built_registry(MAPPED, "neoforge:attachment_types");
+        let unknown = built_registry(ONLY_REGISTRY, "demo:custom");
+        for (val, expected) in [
+            (&item, Some(DEFAULTED_MAPPED_REGISTRY)),
+            (&sound, Some(MAPPED_REGISTRY)),
+            (&attachment, Some(MAPPED_REGISTRY)),
+            (&unknown, None),
+        ] {
+            let Value::Host(handle) = val else {
+                panic!("expected Host handle: {val:?}");
+            };
+            assert_eq!(handle.class(), expected, "{val:?}");
         }
     }
 }

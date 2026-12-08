@@ -150,13 +150,17 @@ pub(crate) const CLASS_METHODS: Methods = Methods {
 impl<H: crate::Host> crate::Runtime<'_, H> {
     /// Whether the class `name` is an interface: its class file's flags (a
     /// jar's own copy first, `class_precedence.rs`), else
-    /// [`table_is_interface`]. `None` when neither knows the class.
+    /// [`table_is_interface`], else an owned family kind's `ClassSide`
+    /// (`owned_class.rs`). `None` when none knows the class.
     pub(crate) fn class_is_interface(&self, name: &str) -> Option<bool> {
         match self.class(name) {
             Some(file) => {
                 crate::jdk_model::class_access_flags(file).map(|flags| flags & 0x0200 != 0)
             }
-            None => table_is_interface(name),
+            None => table_is_interface(name).or_else(|| {
+                self.owned_class_side(name)
+                    .and_then(|side| (side.is_interface)(name))
+            }),
         }
     }
 

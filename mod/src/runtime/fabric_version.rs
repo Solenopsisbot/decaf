@@ -128,10 +128,35 @@ fn version_text(handle: &HostRef) -> Option<String> {
     }
 }
 
-/// The classes a version handle is declared as (`ClassRule::Unknown`): its class is the loader's
-/// `SemanticVersionImpl`, which a mod never names.
-pub(crate) fn declared_types(_: &str) -> &'static [&'static str] {
-    &[SEMANTIC_VERSION, VERSION, "java/lang/Comparable"]
+/// Exact runtime class in Fabric Loader 0.20.1 (`SemanticVersionImpl(text, false)`).
+pub(crate) const SEMANTIC_VERSION_IMPL: &str =
+    "net/fabricmc/loader/impl/util/version/SemanticVersionImpl";
+/// Deprecated superclass of `SemanticVersionImpl` in Fabric Loader 0.20.1 (`javap`).
+const DEPRECATED_SEMANTIC_VERSION_IMPL: &str =
+    "net/fabricmc/loader/util/version/SemanticVersionImpl";
+
+const SEMANTIC_VERSION_SUPERTYPES: &[&str] = &[
+    SEMANTIC_VERSION_IMPL,
+    DEPRECATED_SEMANTIC_VERSION_IMPL,
+    SEMANTIC_VERSION,
+    VERSION,
+    "java/lang/Comparable",
+    "java/lang/Object",
+];
+
+fn version_instance_of(
+    _: &HostRef,
+    wanted: &str,
+    hierarchy: &dyn crate::runtime::host_ref::ClassHierarchy,
+) -> Option<bool> {
+    if SEMANTIC_VERSION_SUPERTYPES.contains(&wanted)
+        || hierarchy.is_instance(SEMANTIC_VERSION_IMPL, wanted) == Some(true)
+    {
+        return Some(true);
+    }
+    (hierarchy.is_interface(wanted) == Some(false)
+        || crate::runtime::host_ref::exact_class_rules_out(SEMANTIC_VERSION_IMPL, wanted))
+    .then_some(false)
 }
 
 /// What a call on a version handle is.
@@ -142,6 +167,13 @@ pub(crate) enum Call {
     Counted,
     /// Answered.
     Answer(Result<Value, NativeError>),
+}
+
+fn is_version_owner(owner: &str) -> bool {
+    matches!(
+        owner,
+        VERSION | SEMANTIC_VERSION | SEMANTIC_VERSION_IMPL | DEPRECATED_SEMANTIC_VERSION_IMPL
+    )
 }
 
 /// An instance call whose receiver may be a version handle.
@@ -158,23 +190,28 @@ pub(crate) fn instance_call(r: &MethodRef, receiver: &Value, args: &[Value]) -> 
     let Some(parsed) = parse_semantic(&text) else {
         return Call::Counted;
     };
-    // Object methods (`toString`, `equals`, `hashCode`) and `Comparable.compareTo`
-    // fall through to `host_object_method` (`METHODS`), so `Object#toString()` answers
-    // the original version text and `equals`/`hashCode`/`compareTo` count identically.
+    // Object methods (`getClass`, `toString`, `equals`, `hashCode`) and `Comparable.compareTo`
+    // fall through to `StdHost` / `host_object_method` (`METHODS`), whether dispatched through
+    // `Object`/`Comparable`, the API interfaces, or the exact `SemanticVersionImpl` shim.
     if matches!(
-        (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),
-        ("java/lang/Object", "toString", "()Ljava/lang/String;")
-            | ("java/lang/Object", "hashCode", "()I")
-            | ("java/lang/Object", "equals", "(Ljava/lang/Object;)Z")
-            | ("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I")
-    ) {
+        (r.name.as_str(), r.descriptor.as_str()),
+        ("getClass", "()Ljava/lang/Class;")
+            | ("toString", "()Ljava/lang/String;")
+            | ("hashCode", "()I")
+            | ("equals", "(Ljava/lang/Object;)Z")
+            | ("compareTo", "(Ljava/lang/Object;)I")
+            | ("compareTo", "(Lnet/fabricmc/loader/api/Version;)I")
+    ) && (r.owner == "java/lang/Object"
+        || r.owner == "java/lang/Comparable"
+        || is_version_owner(&r.owner))
+    {
         return Call::Other;
     }
-    if r.owner != VERSION && r.owner != SEMANTIC_VERSION {
+    if !is_version_owner(&r.owner) {
         return Call::Counted;
     }
     let answer = match (r.name.as_str(), r.descriptor.as_str(), args) {
-        ("getFriendlyString" | "toString", "()Ljava/lang/String;", []) => Value::Ref(Some(text)),
+        ("getFriendlyString", "()Ljava/lang/String;", []) => Value::Ref(Some(text)),
         ("getVersionComponentCount", "()I", []) => Value::Int(parsed.components.len() as i32),
         ("getVersionComponent", "(I)I", [Value::Int(index)]) => {
             if *index < 0 {
@@ -206,9 +243,9 @@ pub(crate) const METHODS: crate::runtime::host_ref::Methods = crate::runtime::ho
     to_string: |handle, _| Ok(version_text(handle)),
     hash_code: |_, _| Ok(None),
     equals: |_, _, _| Ok(None),
+    instance_of: version_instance_of,
     crosses_jars: |_, _| true,
     compare_to: None,
-    ..crate::runtime::host_events::DECLARED_TYPE_METHODS
 };
 
 #[cfg(test)]
@@ -342,6 +379,10 @@ mod tests {
         };
         assert_eq!(ha1.same_object(ha2), Some(true));
         assert_eq!(ha1.same_object(hb1), Some(false));
+        // Fabric Loader 0.20.1 (`fabric-loader-0.20.1.jar`, `OracleFabricVersion`):
+        // accepted semantic versions are `net.fabricmc.loader.impl.util.version.SemanticVersionImpl`.
+        assert_eq!(ha1.class(), Some(SEMANTIC_VERSION_IMPL));
+        assert_eq!(hb1.class(), Some(SEMANTIC_VERSION_IMPL));
         assert_eq!(version_text(ha1).as_deref(), Some("1.0.0"));
         assert_eq!(version_text(hb1).as_deref(), Some("1.0.0"));
     }

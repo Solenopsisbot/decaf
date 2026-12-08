@@ -387,7 +387,7 @@ public final class Placeholders {
         MethodHandle test = MethodHandles.dropArguments(
                 IS_UNKNOWN_CARRIER.asType(MethodType.methodType(boolean.class, type.parameterType(0))),
                 1, type.parameterType(1));
-        MethodHandle carrier = MethodHandles.insertArguments(CARRIER_TYPE_SWITCH, 2, (Object) labels)
+        MethodHandle carrier = MethodHandles.insertArguments(CARRIER_TYPE_SWITCH, 2, lookup, (Object) labels)
                 .asType(type);
         return new ConstantCallSite(MethodHandles.guardWithTest(test, carrier, target));
     }
@@ -421,7 +421,8 @@ public final class Placeholders {
     private static MethodHandle carrierTypeSwitchHandle() {
         try {
             return MethodHandles.lookup().findStatic(Carriers.class, "typeSwitch",
-                    MethodType.methodType(int.class, Object.class, int.class, Object[].class));
+                    MethodType.methodType(int.class, Object.class, int.class,
+                            MethodHandles.Lookup.class, Object[].class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }

@@ -476,7 +476,6 @@ fn what_only_a_jvm_knows_is_counted() {
     for (method, call) in [
         ("holderHash", "#hashCode()I"),
         ("registryHash", "#hashCode()I"),
-        ("registryClass", "#getClass()Ljava/lang/Class;"),
     ] {
         let (_, unknown) = run(&fixture, method);
         assert!(
@@ -484,6 +483,10 @@ fn what_only_a_jvm_knows_is_counted() {
             "{method}: {unknown:?}"
         );
     }
+    // Oracle 26.3 (`26.3.jar`, line 31 above): `registryClass=class net.minecraft.core.DefaultedMappedRegistry`.
+    let (text, unknown) = run(&fixture, "registryClass");
+    assert_eq!(text, expected("registryClass"));
+    assert!(unknown.is_empty(), "registryClass: {unknown:?}");
     let (text, unknown) = run(&fixture, "stringCast");
     assert_eq!(text, expected("stringCast"));
     assert!(unknown.is_empty(), "stringCast: {unknown:?}");

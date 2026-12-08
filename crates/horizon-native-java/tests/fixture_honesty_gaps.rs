@@ -27,6 +27,11 @@ public final class BuiltInRegistries {
     public static final Object ITEM = new Object();
 }
 "#;
+const FABRIC_LOADER_STUB: &str = r#"package net.fabricmc.loader.api;
+public interface FabricLoader {
+    static FabricLoader getInstance() { return null; }
+}
+"#;
 const BLOCK_STUB: &str = r#"package net.minecraft.world.level.block;
 public class Block { }
 "#;
@@ -39,6 +44,7 @@ public class FMLModContainer { }
 
 const PROBE: &str = r#"package demo;
 
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.EntityBlock;
@@ -54,9 +60,10 @@ public final class Probe {
         return text.getClass().getName();
     }
 
-    /// Counted: a host object's class, which no model names.
+    /// Counted: a host object's class, which no model names (`FabricLoader` has `ClassRule::Unknown`).
     public static String hostClass() {
-        Class<?> c = BuiltInRegistries.ITEM.getClass();
+        Object loader = FabricLoader.getInstance();
+        Class<?> c = loader.getClass();
         return c == null ? "null" : "class";
     }
 
@@ -104,6 +111,10 @@ fn fixture(test: &str) -> Fixture {
         test,
         &[
             ("demo/Probe.java", PROBE),
+            (
+                "net/fabricmc/loader/api/FabricLoader.java",
+                FABRIC_LOADER_STUB,
+            ),
             (
                 "net/minecraft/core/registries/BuiltInRegistries.java",
                 REGISTRIES_STUB,

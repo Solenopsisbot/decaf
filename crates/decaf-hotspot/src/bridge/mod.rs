@@ -1675,6 +1675,19 @@ impl State {
 
     // ---- Value → Java ----------------------------------------------------------------------
 
+    /// Returns the exact concrete shim class for `handle` if it is known, present in `facts` as a
+    /// non-adapter shim, and free of unguarded inherited library defaults.
+    fn exact_shim_class<'a>(&self, handle: &'a HostRef) -> Option<&'a str> {
+        let exact = handle.class()?;
+        if exact_shim_has_unguarded_defaults(exact) {
+            return None;
+        }
+        self.facts
+            .class(exact)
+            .filter(|s| !s.needs_adapter)
+            .map(|_| exact)
+    }
+
     fn encode_value<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -1799,6 +1812,14 @@ impl State {
                         )));
                     }
                 }
+            } else if requires_exact_shim(handle.kind()) {
+                if let Some(exact) = self.exact_shim_class(handle) {
+                    exact_concrete_shim = Some(exact);
+                } else {
+                    return Err(Fail::Refuse(format!(
+                        "{handle:?} declared {ty}: no exact shim class"
+                    )));
+                }
             } else if let Some(exact) = handle.class() {
                 if let Some(s) = self.facts.class(exact) {
                     if !s.needs_adapter {
@@ -1809,16 +1830,16 @@ impl State {
                         extra_types = handle.declared_types();
                     }
                 } else {
-                    // The exact runtime class is absent from the shims (for example
-                    // `ByteBufCodecs$37` or a JDK collection view): materialize as a dynamic
-                    // carrier implementing `UnknownClassCarrier` so Object methods and type
+                    // Pre-existing handle whose exact class is absent from the shims:
+                    // materialize as a dynamic carrier so Object methods and direct type
                     // checks route through the host model instead of inheriting Object's.
                     needs_dynamic_carrier = true;
                     unknown_class = true;
                     extra_types = handle.declared_types();
                 }
             } else {
-                // `ClassRule::Unknown`: never hand out a bare `$$Impl` or unguarded carrier.
+                // Pre-existing `ClassRule::Unknown` loader handle: never hand out a bare
+                // `$$Impl` or unguarded carrier.
                 needs_dynamic_carrier = true;
                 unknown_class = true;
                 extra_types = handle.declared_types();
@@ -1867,17 +1888,8 @@ impl State {
             }
             let obj = self.make_dynamic_carrier(env, declared, extra_types, unknown_class)?;
             if obj.is_null() {
-                if let Some(s) = self.facts.class(declared)
-                    && !s.needs_adapter
-                {
-                    self.require_carrier(env, declared, &value, declared)?;
-                    let obj = {
-                        let class = &self.carriers[declared];
-                        env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?
-                    };
-                    self.adopt(env, &obj, value)?;
-                    return Ok(obj);
-                }
+                // Never fall back to a bare declared shim (which may be non-final/sealed and
+                // lacks host Object/type-check routing): refuse cleanly.
                 return Err(Fail::Refuse(format!(
                     "{value:?} declared {ty}: no shim class"
                 )));
@@ -2216,6 +2228,24 @@ impl State {
             .backend
             .dispatch(&route, receiver.as_ref(), &args, &arrays)?;
         let answer = self.count_unshimmed_loader(&route, answer)?;
+        // Exact-class-or-placeholder allow-list for the game-model families: a handle
+        // whose exact runtime class is missing from the shim surface (or inherits
+        // unguarded library defaults on frozen `70d9b323f`, e.g. `StringRepresentable$EnumCodec`)
+        // is counted at the producing member and crosses as a #705 placeholder rather than an
+        // `UnknownClassCarrier`.
+        let answer = if let Value::Host(handle) = &answer
+            && requires_exact_shim(handle.kind())
+            && self.exact_shim_class(handle).is_none()
+        {
+            self.backend
+                .session()
+                .enter()
+                .record_unknown_host_call(&route.member)
+                .map_err(native_fail)?;
+            placeholder_value(&route.member)
+        } else {
+            answer
+        };
         // Only a constructor and a route whose model keeps an argument need the
         // operands' handle IDs. Finding them is a reverse-index lookup per
         // operand, which every other call would pay for nothing.
@@ -3224,6 +3254,31 @@ fn placeholder_call(value: &Value) -> Option<String> {
 
 /// The interpreter's placeholder for the counted call `call` (`unknown_value` in
 /// `horizon-native-java`'s `lib.rs`): its key is `[owner, name, descriptor]` as JSON.
+/// Families touched by `hotspot-gamemodels` where HotSpot enforces the exact-class-or-placeholder
+/// allow-list: a value becomes a live object only when its exact runtime class is known and exists
+/// as a concrete shim in `facts` without unguarded library defaults. Pre-existing loader
+/// `ClassRule::Unknown` kinds keep using `Carriers` until migrated to exact shims separately.
+fn requires_exact_shim(kind: HostKind) -> bool {
+    matches!(
+        kind,
+        HostKind::OpaqueCodec
+            | HostKind::StreamCodec
+            | HostKind::Registry
+            | HostKind::FabricVersion
+            | HostKind::ModelledCodec
+            | HostKind::DfuCodec
+            | HostKind::DfuEither
+    )
+}
+
+/// Exact shim classes present in frozen `70d9b323f` whose inherited library defaults run uncounted
+/// on the hollow shim (F4). `StringRepresentable$EnumCodec` inherits DFU `Codec` defaults
+/// (`fieldOf`, `optionalFieldOf`, `xmap`, ...) unguarded and therefore stays a placeholder on
+/// HotSpot until shims override those defaults.
+fn exact_shim_has_unguarded_defaults(class: &str) -> bool {
+    class == "net/minecraft/util/StringRepresentable$EnumCodec"
+}
+
 fn placeholder_value(call: &MethodRef) -> Value {
     Value::Host(HostRef::new(
         HostKind::UnknownValue,

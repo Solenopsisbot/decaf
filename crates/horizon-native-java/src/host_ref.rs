@@ -731,6 +731,13 @@ pub(crate) enum ClassRule {
     /// game objects, arrays), or a class other values than handles may also be
     /// (`CompletableFuture`): the class is read from the key.
     FromKey(fn(&str) -> &str),
+    /// Some keys have a proven exact runtime class (`Some(class)`), while
+    /// others only have known declared supertypes (`None`, with `declared`
+    /// answering the types the object surely is, as in [`Self::Unknown`]).
+    MaybeFromKey {
+        class_of: fn(&str) -> Option<&'static str>,
+        declared: fn(&str) -> &'static [&'static str],
+    },
     /// The object's runtime class is not known (a jar's lambda, a proxy, a
     /// loader class the runtime does not model). `declared` answers, for a
     /// key, the types the object surely is (the call site's declared type).
@@ -1009,6 +1016,10 @@ const CLASS_SIDES: &[(HostKind, &ClassSide)] = &[
         HostKind::StreamCodec,
         &crate::stream_codec::STREAM_CODEC_CLASS_SIDE,
     ),
+    (
+        HostKind::Registry,
+        &crate::host_registry::REGISTRY_CLASS_SIDE,
+    ),
     (HostKind::RandomSource, &crate::random_source::CLASS_SIDE),
     (
         HostKind::TooltipFlagDefault,
@@ -1117,6 +1128,14 @@ pub(crate) fn instance_of_class(
     }
     let declared = match handle.kind.info().class {
         ClassRule::Unknown { declared } => declared(handle.key()),
+        ClassRule::MaybeFromKey { declared, .. } => {
+            if let Some(exact) = handle.class()
+                && hierarchy.is_instance(exact, wanted) == Some(true)
+            {
+                return Some(true);
+            }
+            declared(handle.key())
+        }
         _ => return hierarchy.is_instance(handle.class()?, wanted),
     };
     if wanted == "java/lang/Object"
@@ -1579,9 +1598,10 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::Registry,
         tag: "reg",
-        // An implementation of the interface: `MappedRegistry`,
-        // `DefaultedMappedRegistry`, a loader's own.
-        class: ClassRule::Unknown {
+        // Exact implementation class when proven (`MappedRegistry`,
+        // `DefaultedMappedRegistry`), unknown (`None`) for `ONLY_REGISTRY`.
+        class: ClassRule::MaybeFromKey {
+            class_of: crate::host_registry::registry_class,
             declared: crate::host_registry::registry_types,
         },
         // One registry per registry key.
@@ -2389,7 +2409,8 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::OpaqueCodec,
         tag: "ocdc",
-        class: ClassRule::Unknown {
+        class: ClassRule::MaybeFromKey {
+            class_of: crate::host_codec::opaque_codec_class,
             declared: crate::host_codec::opaque_codec_types,
         },
         // A static field's codec is one object; a method result's key is its
@@ -2610,9 +2631,8 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::FabricVersion,
         tag: "fver",
-        class: ClassRule::Unknown {
-            declared: crate::fabric_version::declared_types,
-        },
+        // Exact class in Fabric Loader 0.20.1 (`SemanticVersionImpl(text, false)`).
+        class: ClassRule::Fixed(crate::fabric_version::SEMANTIC_VERSION_IMPL),
         // Keyed by `(mod_id, version_text)`: each mod's metadata keeps one stored final
         // Version field (`getVersion() == getVersion()`), while distinct mods with the
         // same version text have distinct keys and distinct objects.
@@ -3284,7 +3304,9 @@ impl HostKind {
                     .iter()
                     .filter_map(|info| match info.class {
                         ClassRule::Fixed(class) => Some((class, info.kind)),
-                        ClassRule::FromKey(_) | ClassRule::Unknown { .. } => None,
+                        ClassRule::FromKey(_)
+                        | ClassRule::MaybeFromKey { .. }
+                        | ClassRule::Unknown { .. } => None,
                     })
                     .collect()
             })
@@ -3378,6 +3400,7 @@ impl HostRef {
         match self.kind.info().class {
             ClassRule::Fixed(class) => Some(class),
             ClassRule::FromKey(class_of) => Some(class_of(&self.key)),
+            ClassRule::MaybeFromKey { class_of, .. } => class_of(&self.key),
             ClassRule::Unknown { .. } => None,
         }
     }
@@ -3385,7 +3408,9 @@ impl HostRef {
     /// Known Java supertypes when the model leaves the runtime class opaque.
     pub fn declared_types(&self) -> &'static [&'static str] {
         match self.kind.info().class {
-            ClassRule::Unknown { declared } => declared(&self.key),
+            ClassRule::Unknown { declared } | ClassRule::MaybeFromKey { declared, .. } => {
+                declared(&self.key)
+            }
             _ => &[],
         }
     }
