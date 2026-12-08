@@ -3521,6 +3521,15 @@ public class Libs {
         org.slf4j.Logger logger = com.mojang.logging.LogUtils.getLogger();
         out("logutils=returned");
     }
+    // Real-pack review stopgap: slf4j's factories answer from the bound provider. The game's is
+    // Log4j; the parent's slf4j has none, so getLogger would hand out NOPLogger (and MDC forget
+    // every value). Each call counts and returns a placeholder instead.
+    public static void slf4j() {
+        org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger("demo");
+        org.slf4j.Marker marker = org.slf4j.MarkerFactory.getMarker("demo");
+        org.slf4j.MDC.put("k", "v");
+        out("slf4j=returned");
+    }
     public static void memory() { out("memory=" + org.lwjgl.system.MemoryUtil.nmemAlloc(16)); }
     public static void jna() { new com.sun.jna.Memory(8); out("jna=returned"); }
     public static void duck() { ((Addr) new DuckMatrix()).setFromAddress(0L); out("duck=returned"); }
@@ -3568,6 +3577,7 @@ fn parent_library_calls_are_gated() {
         "netty",
         "oshi",
         "logUtils",
+        "slf4j",
         "memory",
         "jna",
         "duck",
@@ -3604,15 +3614,22 @@ fn parent_library_calls_are_gated() {
             "logutils=returned",
             "com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger;",
         ),
+        (
+            "slf4j",
+            "slf4j=returned",
+            "org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger;|org/slf4j/MarkerFactory#getMarker(Ljava/lang/String;)Lorg/slf4j/Marker;|org/slf4j/MDC#put(Ljava/lang/String;Ljava/lang/String;)V",
+        ),
     ] {
         let cwd = work.0.join(format!("cwd-{stage}"));
         fs::create_dir_all(&cwd).unwrap();
         let report = rt.launch_with(&cwd, &[&jar], stage, &extra, "");
         assert_eq!(observed(&report), seen, "{stage}: {report}");
-        assert!(
-            report["unknown_host_calls"].to_string().contains(member),
-            "{stage}: {report}"
-        );
+        for member in member.split('|') {
+            assert!(
+                report["unknown_host_calls"].to_string().contains(member),
+                "{stage}: {member}: {report}"
+            );
+        }
         assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
     }
     for (stage, member) in [

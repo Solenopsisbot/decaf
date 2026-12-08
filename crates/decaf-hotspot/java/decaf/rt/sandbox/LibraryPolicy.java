@@ -130,11 +130,32 @@ final class LibraryPolicy {
             case PASS -> Action.PASS;
             case COUNT -> counted(name);
             case TAINT -> {
+                if (slf4jBinding(owner)) yield counted(name);
                 int slash = owner.lastIndexOf('/');
                 if (!LibraryMembers.analysed(owner.substring(0, Math.max(slash, 0)))) yield counted(name);
                 yield LibraryMembers.action(owner, name, type);
             }
         };
+    }
+
+    /**
+     * Stopgap (real-pack review): slf4j's static entry points whose answer depends on the bound
+     * provider. The real game binds slf4j to Log4j ({@code log4j-slf4j2-impl}); Decaf's parent
+     * class path has slf4j-api with no provider, so {@code LoggerFactory.getLogger} hands out
+     * {@code NOPLogger} (wrong {@code getName}, {@code isXEnabled} and {@code getClass}),
+     * {@code MarkerFactory} a {@code BasicMarker} instead of Log4j's, and {@code MDC} the
+     * {@code NOPMDCAdapter}, which forgets every value. A mod's own call to any member of these
+     * classes counts, so the run says it got a placeholder rather than running clean on a NOP
+     * answer. Exact classes and their nested classes ({@code MDC$MDCCloseable}); the rest of
+     * slf4j hands out nothing provider-bound and stays with {@link LibraryMembers}. Gated here,
+     * not as a COUNT family, so {@code LibraryGen}'s analysis of library code is unchanged:
+     * library code that reaches these still passes, which is the gap this stopgap leaves.
+     */
+    static boolean slf4jBinding(String owner) {
+        for (String bound : new String[] {"org/slf4j/LoggerFactory", "org/slf4j/MarkerFactory", "org/slf4j/MDC"}) {
+            if (owner.equals(bound) || owner.startsWith(bound + "$")) return true;
+        }
+        return false;
     }
 
     /** A counted member; a constructor has no value to count, so it refuses. */
