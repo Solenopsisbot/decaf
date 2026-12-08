@@ -217,6 +217,8 @@ E net/neoforged/api/distmarker/Dist DEDICATED_SERVER 1
 C 0x0601 net/neoforged/bus/api/IEventBus java/lang/Object - known
 C 0x0421 net/neoforged/fml/ModContainer java/lang/Object - known
 C 0x2601 net/neoforged/fml/common/Mod java/lang/Object java/lang/annotation/Annotation known
+C 0x0031 net/neoforged/fml/loading/FMLLoader java/lang/Object - known
+M 0x0009 net/neoforged/fml/loading/FMLLoader getCurrent ()Lnet/neoforged/fml/loading/FMLLoader; known
 C 0x0001 net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate java/lang/Object - known
 F 0x0019 net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate CODEC Lcom/mojang/serialization/Codec; known
 C 0x0001 net/minecraft/world/level/block/state/BlockState java/lang/Object - known
@@ -413,6 +415,13 @@ import java.lang.annotation.*;
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.TYPE)
 public @interface Mod { String value(); }"#,
+        ),
+        write_file(
+            &api_src.join("net/neoforged/fml/loading/FMLLoader.java"),
+            r#"package net.neoforged.fml.loading;
+public final class FMLLoader {
+    public static FMLLoader getCurrent() { throw new AssertionError(); }
+}"#,
         ),
         write_file(
             &api_src.join("net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate.java"),
@@ -982,38 +991,44 @@ fn b4_neoforge_and_builtin_registries_exact_shims_and_spliterator_on_both_runtim
         "#iterator()Ljava/util/Iterator;",
         false,
     );
-    // F4 pin for exact MappedRegistry shim: javap on 26.3 + NeoForge 26.3.0.101 proved
-    // MappedRegistry/DefaultedMappedRegistry/BaseMappedRegistry do not override spliterator().
-    // On HotSpot, spliterator() calls the counted iterator() (never clean) and consuming it refuses;
-    // on the interpreter, spliterator() itself counts and consuming it refuses.
-    let jar = mod_jar(
-        s,
-        "b4_nf_spliterator_consume",
-        "1.0.0",
-        "Spliterator<?> sp = NeoForgeRegistries.FLUID_TYPES.spliterator(); BOOL = sp.tryAdvance(x -> {});",
-    );
-    let (dc_res, dc_counts) = interpreter(&jar);
-    assert!(
-        dc_res.is_err(),
-        "interpreter must refuse consuming spliterator: {dc_res:?}"
-    );
-    assert!(
-        dc_counts.iter().any(|(c, _)| c.contains("spliterator")),
-        "interpreter must count spliterator: {dc_counts:?}"
-    );
-    let hs = hotspot(s, &jar);
-    let hs_counts = hotspot_counts(&hs);
-    assert!(
-        hs_counts
-            .iter()
-            .any(|(c, _)| c.contains("#iterator()Ljava/util/Iterator;")),
-        "hotspot spliterator() must count iterator(): {hs_counts:?} (hs={hs})"
-    );
-    assert_ne!(
-        hs["failed"],
-        serde_json::json!([]),
-        "hotspot consuming spliterator must refuse on counted iterator placeholder: {hs}"
-    );
+    // NB2 pin for exact MappedRegistry shim: HotSpot intercepts Iterable#spliterator() on bare
+    // shim Iterables whose shim chain does not declare spliterator(), counting spliterator()
+    // directly and returning a #705 Spliterator placeholder (never wrapping a placeholder Iterator
+    // in a live IteratorSpliterator). Both estimateSize() and tryAdvance() refuse on both runtimes.
+    for (name, body) in [
+        (
+            "b4_nf_spliterator_estimate_size",
+            "Spliterator<?> sp = NeoForgeRegistries.FLUID_TYPES.spliterator(); SINK = sp.estimateSize();",
+        ),
+        (
+            "b4_nf_spliterator_consume",
+            "Spliterator<?> sp = NeoForgeRegistries.FLUID_TYPES.spliterator(); BOOL = sp.tryAdvance(x -> {});",
+        ),
+    ] {
+        let jar = mod_jar(s, name, "1.0.0", body);
+        let (dc_res, dc_counts) = interpreter(&jar);
+        assert!(
+            dc_res.is_err(),
+            "{name} interpreter must refuse spliterator use: {dc_res:?}"
+        );
+        assert!(
+            dc_counts.iter().any(|(c, _)| c.contains("spliterator")),
+            "{name} interpreter must count spliterator: {dc_counts:?}"
+        );
+        let hs = hotspot(s, &jar);
+        let hs_counts = hotspot_counts(&hs);
+        assert!(
+            hs_counts
+                .iter()
+                .any(|(c, _)| c.contains("#spliterator()Ljava/util/Spliterator;")),
+            "{name} hotspot spliterator() must count spliterator() directly: {hs_counts:?} (hs={hs})"
+        );
+        assert_ne!(
+            hs["failed"],
+            serde_json::json!([]),
+            "{name} hotspot must refuse spliterator placeholder use: {hs}"
+        );
+    }
 }
 
 #[test]
@@ -1780,6 +1795,130 @@ fn b2_stream_codec_operation_is_placeholder_on_hotspot_and_counted_on_interprete
     assert!(
         dc_unknown.iter().any(|(m, _)| m.contains("#getClass")),
         "interpreter must count getClass: {dc_unknown:?}"
+    );
+}
+
+/// R5 B1: a single dual-loader jar (carrying BOTH `fabric.mod.json` AND `META-INF/neoforge.mods.toml`)
+/// must get vanilla/Fabric `$11` when run as Fabric (`main`) and NeoForge `$20` when run as NeoForge
+/// (`neoforge`) on BOTH HotSpot and the interpreter (0 counts on both).
+#[test]
+fn r5_b1_dual_loader_jar_uses_run_kind_for_stream_codec_numbering() {
+    let s = surface();
+    let dir = s.dir.join("r5_b1_dual_loader");
+    let classes = dir.join("classes");
+    fs::create_dir_all(classes.join("META-INF")).unwrap();
+    fs::create_dir_all(classes.join("probe")).unwrap();
+    fs::write(
+        classes.join("fabric.mod.json"),
+        r#"{"schemaVersion":1,"id":"dual-loader-probe","version":"1.0.0","entrypoints":{"main":["probe.DualFabric"]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        classes.join("META-INF/neoforge.mods.toml"),
+        r#"modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+[[mods]]
+modId="dual_loader_probe"
+version="1.0.0"
+displayName="dual_loader_probe"
+"#,
+    )
+    .unwrap();
+    let fabric_src = write_file(
+        &dir.join("DualFabric.java"),
+        r#"package probe;
+import net.minecraft.network.codec.*;
+public class DualFabric {
+    public void onInitialize() {
+        String name = ByteBufCodecs.byteArray(16).getClass().getName();
+        if (!"net.minecraft.network.codec.ByteBufCodecs$11".equals(name)) {
+            throw new IllegalStateException("dual-loader Fabric got " + name);
+        }
+    }
+}"#,
+    );
+    let nf_src = write_file(
+        &dir.join("DualNeoForge.java"),
+        r#"package probe;
+import net.minecraft.network.codec.*;
+import net.neoforged.fml.common.Mod;
+@Mod("dual_loader_probe")
+public class DualNeoForge {
+    public DualNeoForge() {
+        String name = ByteBufCodecs.byteArray(16).getClass().getName();
+        if (!"net.minecraft.network.codec.ByteBufCodecs$20".equals(name)) {
+            throw new IllegalStateException("dual-loader NeoForge got " + name);
+        }
+    }
+}"#,
+    );
+    let cp = format!(
+        "{}:{}",
+        s.dir.join("api").display(),
+        s.dir.join("libs").display()
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp", &cp, "-d"])
+        .arg(&classes)
+        .arg(&fabric_src)
+        .arg(&nf_src));
+    let jar = dir.join("dual_loader_probe.jar");
+    run(Command::new("jar")
+        .arg("cf")
+        .arg(&jar)
+        .arg("-C")
+        .arg(&classes)
+        .arg("."));
+
+    // 1. Run as Fabric (`main`): both HotSpot and interpreter must answer ByteBufCodecs$11 (0 counts).
+    let fab_hs = hotspot(s, &jar);
+    assert_eq!(fab_hs["failed"], serde_json::json!([]), "{fab_hs}");
+    assert!(hotspot_counts(&fab_hs).is_empty(), "{fab_hs}");
+    let (fab_dc, fab_dc_counts) = interpreter(&jar);
+    assert!(fab_dc.is_ok(), "dual Fabric interpreter failed: {fab_dc:?}");
+    assert!(
+        fab_dc_counts.is_empty(),
+        "dual Fabric counted: {fab_dc_counts:?}"
+    );
+
+    // 2. Run the EXACT SAME jar as NeoForge (`neoforge`): both HotSpot and interpreter must answer
+    //    ByteBufCodecs$20 (0 counts).
+    let nf_hs = neoforge_hotspot(s, &jar);
+    assert_eq!(nf_hs["failed"], serde_json::json!([]), "{nf_hs}");
+    assert!(hotspot_counts(&nf_hs).is_empty(), "{nf_hs}");
+    let (nf_dc, nf_dc_counts) = neoforge_interpreter(&jar);
+    assert!(nf_dc.is_ok(), "dual NeoForge interpreter failed: {nf_dc:?}");
+    assert!(
+        nf_dc_counts.is_empty(),
+        "dual NeoForge counted: {nf_dc_counts:?}"
+    );
+}
+
+/// R5 B2: `FMLLoader.getCurrent()` (`final`, `ClassRule::Unknown`, inherits Object's
+/// `toString`/`equals`/`hashCode`, NOT on `EXACT_SHIM_ALLOWLIST`) must NEVER be bare-allocated
+/// on HotSpot (refuses cleanly instead of silently answering `Object#toString` with 0 counts).
+#[test]
+fn r5_b2_unallowlisted_final_shim_fmlloader_refuses_instead_of_bare_alloc() {
+    let s = surface();
+    let jar = neoforge_mod_jar(
+        s,
+        "r5_b2_fmlloader",
+        r#"
+        Object loader = net.neoforged.fml.loading.FMLLoader.getCurrent();
+        String text = loader.toString();
+        check(false, "FMLLoader.getCurrent().toString() must never succeed silently: " + text);
+        "#,
+    );
+    let nf_hs = neoforge_hotspot(s, &jar);
+    assert!(
+        !nf_hs["failed"].as_array().unwrap().is_empty(),
+        "HotSpot must refuse FMLLoader.getCurrent() (no bare alloc fallback): {nf_hs}"
+    );
+    let (nf_dc, nf_dc_counts) = neoforge_interpreter(&jar);
+    assert!(
+        nf_dc.is_err() || !nf_dc_counts.is_empty(),
+        "interpreter must count FMLLoader#toString: {nf_dc:?} {nf_dc_counts:?}"
     );
 }
 

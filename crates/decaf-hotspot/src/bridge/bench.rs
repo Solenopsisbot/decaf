@@ -1477,13 +1477,30 @@ public class StatefulFixShim extends StatefulExternalBase {}"#,
             r#"package net.minecraft.network;
 public final class SafeFinalShim {
     public String tag() { return "ok"; }
+    public String toString() { return "shim"; }
+    public boolean equals(Object o) { return false; }
+    public int hashCode() { return 0; }
 }"#,
         ));
         sources.push(write_java(
             &src,
-            "net/minecraft/network/SafeFinalRecordShim.java",
+            "net/minecraft/network/UnsafeFinalObjectInheritShim.java",
             r#"package net.minecraft.network;
-public record SafeFinalRecordShim(String id) {}"#,
+public final class UnsafeFinalObjectInheritShim {
+    public String tag() { return "no_obj_overrides"; }
+}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "net/minecraft/network/JavacRecordShim.java",
+            r#"package net.minecraft.network;
+public record JavacRecordShim(String id) {}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "net/minecraft/network/ShimGenRecordShim.java",
+            r#"package net.minecraft.network;
+public record ShimGenRecordShim(String id) {}"#,
         ));
         sources.push(write_java(
             &src,
@@ -1501,6 +1518,29 @@ public final class UnsafeFinalDefaultShim implements Predicate<Object> {
     public boolean test(Object o) { return false; }
 }"#,
         ));
+        // B4 two-session GrandBase epoch fixture: GrandBase is a shim in session 1 and a non-shim
+        // external ancestor in session 2 on the same JVM without calling Carriers.reset().
+        sources.push(write_java(
+            &src,
+            "com/example/GrandBase.java",
+            r#"package com.example;
+public class GrandBase {
+    public String grandMethod() { return "LEAKED_GRAND_BASE"; }
+}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "net/minecraft/world/MidShim.java",
+            r#"package net.minecraft.world;
+import com.example.GrandBase;
+public class MidShim extends GrandBase {}"#,
+        ));
+        sources.push(write_java(
+            &src,
+            "net/minecraft/world/LeafShim.java",
+            r#"package net.minecraft.world;
+public class LeafShim extends MidShim {}"#,
+        ));
 
         sources.push(write_java(
             &src,
@@ -1510,6 +1550,7 @@ import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.*;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
 public final class B4B5Scanner {
     public enum SmallEnum { ONLY }
@@ -1520,7 +1561,9 @@ public final class B4B5Scanner {
             "net/minecraft/util/datafix/StatelessFixShim",
             "net/minecraft/util/datafix/StatefulFixShim",
             "net/minecraft/network/SafeFinalShim",
-            "net/minecraft/network/SafeFinalRecordShim",
+            "net/minecraft/network/UnsafeFinalObjectInheritShim",
+            "net/minecraft/network/JavacRecordShim",
+            "net/minecraft/network/ShimGenRecordShim",
             "net/minecraft/network/UnsafeFinalStatefulShim",
             "net/minecraft/network/UnsafeFinalDefaultShim"
         };
@@ -1553,27 +1596,39 @@ public final class B4B5Scanner {
             throw new AssertionError("B4: StatefulFixShim (stateful external superclass) must return null");
         }
 
-        // 3. Scan every synthetic shim for zero leaks.
+        // 3. R5 B3: stateful JDK class CompletableFuture MUST be refused by Carriers.make (wildcard removed).
+        Object cfCarrier = Carriers.make("java/util/concurrent/CompletableFuture", false, new String[0], new boolean[0], true);
+        if (cfCarrier != null) {
+            throw new AssertionError("R5 B3: CompletableFuture carrier must return null (no JDK/$$Impl wildcard)");
+        }
+
+        // 4. Scan every synthetic shim for zero leaks.
         scanShimList(shims, false);
 
-        // 4. B5: isSafeFinalShim admits SafeFinalShim + SafeFinalRecordShim and rejects unsafe/non-final shims.
+        // 5. R5 B2: isSafeFinalShim requires shim-declared Facts bridge overrides of toString/equals/hashCode.
         if (!Carriers.isSafeFinalShim("net/minecraft/network/SafeFinalShim")) {
-            throw new AssertionError("B5: SafeFinalShim must be admitted");
+            throw new AssertionError("B2: SafeFinalShim (Facts toString/equals/hashCode) must be admitted");
         }
-        if (!Carriers.isSafeFinalShim("net/minecraft/network/SafeFinalRecordShim")) {
-            throw new AssertionError("B5: SafeFinalRecordShim must be admitted");
+        if (!Carriers.isSafeFinalShim("net/minecraft/network/ShimGenRecordShim")) {
+            throw new AssertionError("B2: ShimGenRecordShim (Facts toString/equals/hashCode) must be admitted");
+        }
+        if (Carriers.isSafeFinalShim("net/minecraft/network/UnsafeFinalObjectInheritShim")) {
+            throw new AssertionError("B2: UnsafeFinalObjectInheritShim (inherits Object toString/equals/hashCode) must be rejected");
+        }
+        if (Carriers.isSafeFinalShim("net/minecraft/network/JavacRecordShim")) {
+            throw new AssertionError("B2: JavacRecordShim (javac ObjectMethods, no Facts bridge overrides) must be rejected");
         }
         if (Carriers.isSafeFinalShim("net/minecraft/network/UnsafeFinalStatefulShim")) {
-            throw new AssertionError("B5: UnsafeFinalStatefulShim must be rejected");
+            throw new AssertionError("B2: UnsafeFinalStatefulShim must be rejected");
         }
         if (Carriers.isSafeFinalShim("net/minecraft/network/UnsafeFinalDefaultShim")) {
-            throw new AssertionError("B5: UnsafeFinalDefaultShim must be rejected");
+            throw new AssertionError("B2: UnsafeFinalDefaultShim must be rejected");
         }
         if (Carriers.isSafeFinalShim("net/minecraft/commands/BrigadierShim")) {
-            throw new AssertionError("B5: non-final shim must be rejected");
+            throw new AssertionError("B2: non-final shim must be rejected");
         }
 
-        // 5. NB2: negative restartIndex throws IllegalArgumentException, removed EnumDesc is skipped cleanly.
+        // 6. NB2: negative restartIndex throws IllegalArgumentException, removed EnumDesc is skipped cleanly.
         try {
             Carriers.typeSwitch(brig, -1, MethodHandles.lookup(), new Object[0]);
             throw new AssertionError("NB2: negative restartIndex must throw IllegalArgumentException");
@@ -1584,6 +1639,122 @@ public final class B4B5Scanner {
         if (idx != 1) {
             throw new AssertionError("NB2: expected fallback to Object.class at index 1, got " + idx);
         }
+    }
+
+    /** R5 B4: returns the carrier class name for LeafShim and asserts whether grandMethod is overridden on it. */
+    public static String checkGrandBaseSession(boolean expectOverridden) throws Exception {
+        Object leaf = Carriers.make("net/minecraft/world/LeafShim", true, new String[0], new boolean[0], true);
+        if (leaf == null) throw new AssertionError("LeafShim carrier must generate");
+        Class<?> carrier = leaf.getClass();
+        Class<?> decl = carrier.getMethod("grandMethod").getDeclaringClass();
+        if (expectOverridden && decl != carrier) {
+            throw new AssertionError("R5 B4: GrandBase is non-shim in session 2, so grandMethod must be overridden on carrier (got " + decl.getName() + ")");
+        }
+        if (!expectOverridden && decl == carrier) {
+            throw new AssertionError("R5 B4: GrandBase is a shim in session 1, so grandMethod should inherit from GrandBase");
+        }
+        return carrier.getName();
+    }
+
+    /** R5 B3: verify real CompletableFuture behavior (not allocateInstance). */
+    public static void checkRealCompletableFuture(Object obj) {
+        if (obj == null || obj.getClass() != CompletableFuture.class) {
+            throw new AssertionError("expected exact java.util.concurrent.CompletableFuture, got " + obj);
+        }
+        @SuppressWarnings("unchecked")
+        CompletableFuture<Object> cf = (CompletableFuture<Object>) obj;
+        if (cf.isDone()) throw new AssertionError("fresh DeferredWork future must not be done yet");
+        CompletableFuture<Void> all = CompletableFuture.allOf(cf);
+        if (all.isDone()) throw new AssertionError("allOf(uncompleted) must not be done yet");
+        cf.complete("ok");
+        if (!all.isDone()) throw new AssertionError("allOf must complete once future completes");
+    }
+
+    public static void auditAllowlist(String[] objOverridden, String[] identityObject) {
+        int checkedObj = 0;
+        int checkedIdent = 0;
+        for (String internal : objOverridden) {
+            if (!Carriers.isShimClass(internal)) continue;
+            Class<?> cls;
+            try {
+                cls = Class.forName(internal.replace('/', '.'), false, B4B5Scanner.class.getClassLoader());
+            } catch (Throwable missing) {
+                continue;
+            }
+            checkedObj++;
+            for (Class<?> s = cls.getSuperclass(); s != null && s != Object.class; s = s.getSuperclass()) {
+                if (s != Record.class && !Carriers.isShim(s)) {
+                    throw new AssertionError("Allowlist non-shim super: " + internal + " -> " + s.getName());
+                }
+            }
+            if (Modifier.isFinal(cls.getModifiers()) && !Carriers.isSafeFinalShim(internal)) {
+                throw new AssertionError("Allowlist final shim failed isSafeFinalShim: " + internal);
+            }
+            for (String[] m : new String[][] {
+                {"toString", "()Ljava/lang/String;"},
+                {"equals", "(Ljava/lang/Object;)Z"},
+                {"hashCode", "()I"}
+            }) {
+                boolean declared = false;
+                for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                    if (Carriers.isShim(c) && Carriers.shimDeclaresMethod(c.getName().replace('.', '/'), m[0], m[1])) {
+                        declared = true;
+                        break;
+                    }
+                }
+                if (!declared) {
+                    throw new AssertionError("Allowlist Object-overridden shim missing Facts " + m[0] + ": " + internal);
+                }
+            }
+        }
+        for (String internal : identityObject) {
+            if (!Carriers.isShimClass(internal)) continue;
+            Class<?> cls;
+            try {
+                cls = Class.forName(internal.replace('/', '.'), false, B4B5Scanner.class.getClassLoader());
+            } catch (Throwable missing) {
+                continue;
+            }
+            checkedIdent++;
+            for (Class<?> s = cls.getSuperclass(); s != null && s != Object.class; s = s.getSuperclass()) {
+                if (!Carriers.isShim(s)) {
+                    throw new AssertionError("Allowlist identity shim non-shim super: " + internal + " -> " + s.getName());
+                }
+            }
+            // Walk transitive interfaces directly so optional parameter types (e.g. authlib PropertyMap)
+            // never block auditing interface default methods.
+            ArrayDeque<Class<?>> q = new ArrayDeque<>();
+            Set<Class<?>> seenIfaces = new HashSet<>();
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                for (Class<?> i : c.getInterfaces()) {
+                    if (seenIfaces.add(i)) q.add(i);
+                }
+            }
+            while (!q.isEmpty()) {
+                Class<?> iface = q.poll();
+                for (Class<?> supIface : iface.getInterfaces()) {
+                    if (seenIfaces.add(supIface)) q.add(supIface);
+                }
+                if (Carriers.isShim(iface)) continue;
+                for (Method m : iface.getDeclaredMethods()) {
+                    int mm = m.getModifiers();
+                    if (m.isDefault() && !Modifier.isStatic(mm) && !Modifier.isPrivate(mm)) {
+                        boolean isRegistrySpliterator = (internal.equals("net/minecraft/core/MappedRegistry")
+                                || internal.equals("net/minecraft/core/DefaultedMappedRegistry"))
+                                && iface == Iterable.class && (m.getName().equals("spliterator") || m.getName().equals("forEach"));
+                        if (!isRegistrySpliterator) {
+                            throw new AssertionError("Allowlist identity shim leaked default: " + internal + " -> " + iface.getName() + "#" + m.getName());
+                        }
+                    }
+                }
+            }
+        }
+        // Explicitly assert FMLLoader (if present in this pack) is rejected by isSafeFinalShim.
+        if (Carriers.isShimClass("net/neoforged/fml/loading/FMLLoader")
+                && Carriers.isSafeFinalShim("net/neoforged/fml/loading/FMLLoader")) {
+            throw new AssertionError("R5 B2: FMLLoader must be rejected by isSafeFinalShim");
+        }
+        System.out.println("[B4B5Scanner] allowlistAudited objOverridden=" + checkedObj + " identityObject=" + checkedIdent);
     }
 
     public static void scanShimList(String[] shimNames, boolean verbose) {
@@ -1606,10 +1777,11 @@ public final class B4B5Scanner {
             if (Modifier.isFinal(mods) && !cls.isInterface()) {
                 if (Carriers.isSafeFinalShim(internal)) {
                     finalAdmitted++;
-                    // Double-check invariant: no non-shim superclass except Record/Object, no unguarded non-shim defaults.
+                    // Double-check invariant: no non-shim superclass except Record/Object,
+                    // Facts-declared toString/equals/hashCode, and zero unguarded non-shim defaults.
                     for (Class<?> s = cls.getSuperclass(); s != null && s != Object.class; s = s.getSuperclass()) {
                         if (s != Record.class && !Carriers.isShim(s)) {
-                            throw new AssertionError("B5 LEAKED non-shim super on admitted final shim: " + internal + " -> " + s.getName());
+                            throw new AssertionError("B2 LEAKED non-shim super on admitted final shim: " + internal + " -> " + s.getName());
                         }
                     }
                     try {
@@ -1618,7 +1790,7 @@ public final class B4B5Scanner {
                             if (Modifier.isStatic(mm) || m.getDeclaringClass() == Object.class) continue;
                             Class<?> decl = m.getDeclaringClass();
                             if (decl.isInterface() && m.isDefault() && !Carriers.isShim(decl)) {
-                                throw new AssertionError("B5 LEAKED default on admitted final shim: " + internal + " -> " + decl.getName() + "#" + m.getName());
+                                throw new AssertionError("B2 LEAKED default on admitted final shim: " + internal + " -> " + decl.getName() + "#" + m.getName());
                             }
                         }
                     } catch (Throwable missing) {
@@ -1723,24 +1895,37 @@ public final class B4B5Scanner {
 
         let result = super::super::scope(&mut env, |env| -> Result<(), String> {
             crate::sandbox::register(env)?;
-            let mut facts = Facts::default();
+            // Session 1: synthetic checks + GrandBase AS A SHIM.
+            let mut facts1 = Facts::default();
             for name in [
                 "net/minecraft/commands/BrigadierShim",
                 "net/minecraft/util/datafix/StatelessFixShim",
                 "net/minecraft/util/datafix/StatefulFixShim",
                 "net/minecraft/network/SafeFinalShim",
-                "net/minecraft/network/SafeFinalRecordShim",
+                "net/minecraft/network/UnsafeFinalObjectInheritShim",
+                "net/minecraft/network/JavacRecordShim",
+                "net/minecraft/network/ShimGenRecordShim",
                 "net/minecraft/network/UnsafeFinalStatefulShim",
                 "net/minecraft/network/UnsafeFinalDefaultShim",
+                "com/example/GrandBase",
+                "net/minecraft/world/MidShim",
+                "net/minecraft/world/LeafShim",
             ] {
-                facts.insert_class(name, Shim::default());
+                facts1.insert_class(name, Shim::default());
             }
-            for name in &external_shims {
-                facts.insert_class(name, Shim::default());
+            // Push Facts bridge-stub declarations for SafeFinalShim and ShimGenRecordShim ONLY
+            // (not UnsafeFinalObjectInheritShim and not JavacRecordShim).
+            for owner in [
+                "net/minecraft/network/SafeFinalShim",
+                "net/minecraft/network/ShimGenRecordShim",
+            ] {
+                facts1.push_member(false, false, owner, "toString", "()Ljava/lang/String;");
+                facts1.push_member(false, false, owner, "equals", "(Ljava/lang/Object;)Z");
+                facts1.push_member(false, false, owner, "hashCode", "()I");
             }
-            let host = StdHost::with_counted_history().with_environment_type("SERVER");
-            let state = State::try_new(host, facts)?;
-            let _session = super::super::install(state);
+            let host1 = StdHost::with_counted_history().with_environment_type("SERVER");
+            let state1 = State::try_new(host1, facts1)?;
+            let session1 = super::super::install(state1);
 
             // Re-entrancy check: Carriers.isShimClass must answer cleanly while STATE is locked.
             let is_shim_under_lock = with(|_| {
@@ -1765,16 +1950,110 @@ public final class B4B5Scanner {
             env.call_static_method("decaf/rt/B4B5Scanner", "runSynthetic", "()V", &[])
                 .map_err(|_| crate::java_error(env))?;
 
+            // R5 B3: verify HostKind::DeferredWork encodes as a real JDK CompletableFuture (no allocateInstance).
+            let cf = with(|s| {
+                s.encode_value(
+                    env,
+                    Value::Host(HostRef::new(HostKind::DeferredWork, "1")),
+                    "Ljava/util/concurrent/CompletableFuture;",
+                )
+            })
+            .map_err(|e| format!("DeferredWork encode failed: {e:?}"))?;
+            env.call_static_method(
+                "decaf/rt/B4B5Scanner",
+                "checkRealCompletableFuture",
+                "(Ljava/lang/Object;)V",
+                &[JValue::Object(&cf)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            env.delete_local_ref(cf).unwrap();
+
+            // R5 B4 session 1: GrandBase IS a shim, so LeafShim carrier inherits grandMethod from GrandBase.
+            let s1_carrier = env
+                .call_static_method(
+                    "decaf/rt/B4B5Scanner",
+                    "checkGrandBaseSession",
+                    "(Z)Ljava/lang/String;",
+                    &[JValue::Bool(0)],
+                )
+                .map_err(|_| crate::java_error(env))?
+                .l()
+                .unwrap();
+            let s1_name: String = env.get_string(&JString::from(s1_carrier)).unwrap().into();
+            drop(session1);
+
+            // R5 B4 session 2 (SAME JVM, NO Carriers.reset()): GrandBase is NO LONGER in Facts!
+            // FACTS_EPOCH bump MUST clear Carriers.CACHE so LeafShim generates a new carrier that
+            // overrides grandMethod() instead of reusing session 1's stale carrier.
+            let mut facts2 = Facts::default();
+            facts2.insert_class("net/minecraft/world/MidShim", Shim::default());
+            facts2.insert_class("net/minecraft/world/LeafShim", Shim::default());
+            let host2 = StdHost::with_counted_history().with_environment_type("SERVER");
+            let state2 = State::try_new(host2, facts2)?;
+            let session2 = super::super::install(state2);
+            let s2_carrier = env
+                .call_static_method(
+                    "decaf/rt/B4B5Scanner",
+                    "checkGrandBaseSession",
+                    "(Z)Ljava/lang/String;",
+                    &[JValue::Bool(1)],
+                )
+                .map_err(|_| crate::java_error(env))?
+                .l()
+                .unwrap();
+            let s2_name: String = env.get_string(&JString::from(s2_carrier)).unwrap().into();
+            assert_ne!(
+                s1_name, s2_name,
+                "R5 B4: session 2 must generate a fresh carrier class after FACTS_EPOCH bump"
+            );
+            drop(session2);
+
+            // Optional full scan of real 70d9b323f/{fabric,neoforge}/{shims.jar,facts.txt}.
             if !external_shims.is_empty() {
+                let real_facts = match std::env::var("DECAF_SCAN_FACTS_TXT") {
+                    Ok(path) if !path.is_empty() => Facts::read(&path)?,
+                    _ => {
+                        let mut f = Facts::default();
+                        for name in &external_shims {
+                            f.insert_class(name, Shim::default());
+                        }
+                        f
+                    }
+                };
+                let host3 = StdHost::with_counted_history().with_environment_type("SERVER");
+                let state3 = State::try_new(host3, real_facts)?;
+                let _session3 = super::super::install(state3);
+
                 let str_cls = env.find_class("java/lang/String").unwrap();
-                let arr = env
-                    .new_object_array(external_shims.len() as i32, str_cls, JObject::null())
-                    .unwrap();
-                for (i, name) in external_shims.iter().enumerate() {
-                    let js = env.new_string(name).unwrap();
-                    env.set_object_array_element(&arr, i as i32, &js).unwrap();
-                    env.delete_local_ref(js).unwrap();
+                fn make_arr<'l>(
+                    env: &mut JNIEnv<'l>,
+                    str_cls: &JClass<'l>,
+                    items: &[&str],
+                ) -> JObjectArray<'l> {
+                    let arr = env
+                        .new_object_array(items.len() as i32, str_cls, JObject::null())
+                        .unwrap();
+                    for (i, item) in items.iter().enumerate() {
+                        let js = env.new_string(item).unwrap();
+                        env.set_object_array_element(&arr, i as i32, &js).unwrap();
+                        env.delete_local_ref(js).unwrap();
+                    }
+                    arr
                 }
+                let obj_arr = make_arr(env, &str_cls, super::super::EXACT_SHIM_OBJECT_OVERRIDDEN);
+                let ident_arr = make_arr(env, &str_cls, super::super::EXACT_SHIM_IDENTITY_OBJECT);
+                env.call_static_method(
+                    "decaf/rt/B4B5Scanner",
+                    "auditAllowlist",
+                    "([Ljava/lang/String;[Ljava/lang/String;)V",
+                    &[JValue::Object(&obj_arr), JValue::Object(&ident_arr)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+                env.delete_local_ref(obj_arr).unwrap();
+                env.delete_local_ref(ident_arr).unwrap();
+
+                let ext_refs: Vec<&str> = external_shims.iter().map(String::as_str).collect();
+                let arr = make_arr(env, &str_cls, &ext_refs);
                 env.call_static_method(
                     "decaf/rt/B4B5Scanner",
                     "scanShimList",

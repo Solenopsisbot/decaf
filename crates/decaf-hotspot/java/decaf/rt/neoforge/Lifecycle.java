@@ -5,6 +5,7 @@ import decaf.rt.Driver;
 import decaf.rt.sandbox.Boundary;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -93,10 +94,12 @@ public final class Lifecycle {
         return result[0];
     }
 
-    public static void runWork(Object task, boolean supplier) {
+    public static void runWork(Object task, boolean supplier, CompletableFuture<Object> future) {
         guarded(() -> {
-            if (supplier) ((Supplier<?>) task).get();
+            Object result = null;
+            if (supplier) result = ((Supplier<?>) task).get();
             else ((Runnable) task).run();
+            if (future != null) future.complete(result);
         });
     }
 }

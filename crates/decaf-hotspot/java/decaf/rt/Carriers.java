@@ -41,6 +41,8 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.Spliterator;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -88,25 +90,56 @@ public final class Carriers {
     private static final String HASH_CODE = "hashCode()I";
     private static final MethodHandle ALLOCATE = allocator();
 
-    private record Spec(Class<?> superclass, boolean superclassIsShim, List<Class<?>> interfaces,
-            List<Boolean> interfaceIsShim, boolean unknownClass) {}
+    private record Spec(long epoch, Class<?> superclass, List<Class<?>> interfaces,
+            String transitiveShimKey, boolean unknownClass) {}
 
+    private static final Object EPOCH_LOCK = new Object();
+    private static volatile long lastEpoch = -1L;
     private static final ConcurrentHashMap<Spec, Class<?>> CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Spec> NAME_OWNERS = new ConcurrentHashMap<>();
     private static final Class<?> NONE = Void.class;
 
     /** Called on bridge shutdown so a later session with a different shim surface starts clean. */
     static void reset() {
-        CACHE.clear();
-        NAME_OWNERS.clear();
+        synchronized (EPOCH_LOCK) {
+            CACHE.clear();
+            NAME_OWNERS.clear();
+            lastEpoch = -1L;
+        }
     }
 
     /**
-     * Native check backed by Rust's immutable session {@code Facts} table without taking
-     * {@code STATE}, so carrier generation can distinguish shim classes from external
-     * library/JDK ancestors and interfaces without deadlocking.
+     * Native check backed by Rust's active session {@code Facts} mirror (short-held
+     * {@code ACTIVE_FACTS} mutex, separate from {@code STATE}), so carrier generation can
+     * distinguish shim classes from external library/JDK ancestors and interfaces without
+     * deadlocking.
      */
     static native boolean isShimClass(String internalName);
+
+    /** Monotonic epoch bumped on every {@code bridge::install}, {@code Installation::drop}, and {@code scope} exit. */
+    static native long factsEpoch();
+
+    /** Whether active {@code Facts} declares instance method {@code (name, desc)} on shim {@code owner}. */
+    static native boolean shimDeclaresMethod(String owner, String name, String desc);
+
+    private static long syncEpoch() {
+        long epoch;
+        try {
+            epoch = factsEpoch();
+        } catch (UnsatisfiedLinkError unavailable) {
+            epoch = 0L;
+        }
+        if (lastEpoch != epoch) {
+            synchronized (EPOCH_LOCK) {
+                if (lastEpoch != epoch) {
+                    CACHE.clear();
+                    NAME_OWNERS.clear();
+                    lastEpoch = epoch;
+                }
+            }
+        }
+        return epoch;
+    }
 
     static boolean isShim(Class<?> cls) {
         if (cls == null || cls.isPrimitive() || cls.isArray()) return false;
@@ -117,13 +150,35 @@ public final class Carriers {
         }
     }
 
+    private static boolean shimChainDeclares(Class<?> cls, String name, String desc) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            if (!isShim(c)) continue;
+            try {
+                if (shimDeclaresMethod(internal(c), name, desc)) return true;
+            } catch (UnsatisfiedLinkError unavailable) {
+                return false;
+            }
+        }
+        return false;
+    }
+
     /**
-     * B5: whether {@code internalName} is a {@code final} concrete shim whose entire superclass
-     * chain up to {@code Object} consists only of shims (or stateless {@code java.lang.Record})
-     * and which inherits no unguarded non-shim interface {@code default} methods.
+     * Strict structural audit for a {@code final} concrete shim class (used by verification tests
+     * and full-surface scans, never as an un-allowlisted runtime fallback):
+     * <ul>
+     *   <li>{@code final}, non-interface, non-enum shim in {@code Facts};</li>
+     *   <li>every superclass up to {@code Object} is a shim or {@code java.lang.Record};</li>
+     *   <li>all three of {@code toString}, {@code equals}, and {@code hashCode} are declared in
+     *       {@code Facts} on a shim in its superclass chain (proving {@code ShimGen} generated
+     *       {@code Bridge.call} stubs rather than inheriting {@code Object} or javac
+     *       {@code ObjectMethods});</li>
+     *   <li>every non-shim interface {@code default} method is overridden by a {@code Facts}
+     *       bridge stub on its shim superclass chain.</li>
+     * </ul>
      */
     static boolean isSafeFinalShim(String internalName) {
         try {
+            syncEpoch();
             Class<?> cls = load(internalName);
             if (cls == null || cls.isInterface() || cls.isEnum()
                     || !Modifier.isFinal(cls.getModifiers()) || !isShim(cls)) {
@@ -133,22 +188,17 @@ public final class Carriers {
                 if (s == Record.class) continue;
                 if (!isShim(s)) return false;
             }
-            Set<String> shimConcrete = new HashSet<>();
-            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
-                if (!isShim(c)) continue;
-                for (Method m : c.getDeclaredMethods()) {
-                    int mod = m.getModifiers();
-                    if (!Modifier.isStatic(mod) && !Modifier.isAbstract(mod) && !Modifier.isPrivate(mod)) {
-                        shimConcrete.add(m.getName() + descriptor(m));
-                    }
-                }
+            if (!shimChainDeclares(cls, "toString", "()Ljava/lang/String;")
+                    || !shimChainDeclares(cls, "equals", "(Ljava/lang/Object;)Z")
+                    || !shimChainDeclares(cls, "hashCode", "()I")) {
+                return false;
             }
             for (Class<?> iface : allInterfaces(cls)) {
                 if (isShim(iface)) continue;
                 for (Method m : iface.getDeclaredMethods()) {
                     int mod = m.getModifiers();
                     if (m.isDefault() && !Modifier.isStatic(mod) && !Modifier.isPrivate(mod)) {
-                        if (!shimConcrete.contains(m.getName() + descriptor(m))) {
+                        if (!shimChainDeclares(cls, m.getName(), descriptor(m))) {
                             return false;
                         }
                     }
@@ -158,6 +208,29 @@ public final class Carriers {
         } catch (Throwable unavailable) {
             return false;
         }
+    }
+
+    /**
+     * NB2: called by rewritten {@code spliterator()Ljava/util/Spliterator;} on non-Path owners.
+     * When {@code receiver} is a shim {@code Iterable} (such as bare-allocated
+     * {@code MappedRegistry} / {@code DefaultedMappedRegistry}) whose shim superclass chain does
+     * not declare {@code spliterator()}, routes directly through {@link Bridge#callNamed} so the
+     * host counts {@code spliterator()} and returns a {@code #705} {@code Spliterator} placeholder
+     * instead of wrapping a placeholder {@code Iterator} in a live {@code IteratorSpliterator}.
+     * Returns {@code null} for all other receivers so the original bytecode instruction runs.
+     */
+    public static Spliterator<?> tryShimSpliterator(Object receiver, String owner) {
+        if (receiver == null) return null;
+        if (Placeholders.isPlaceholder(receiver)) {
+            throw Placeholders.used(receiver, owner + "#spliterator()Ljava/util/Spliterator;");
+        }
+        if (!(receiver instanceof Iterable<?>)) return null;
+        Class<?> cls = receiver.getClass();
+        if (!isShim(cls) || shimChainDeclares(cls, "spliterator", "()Ljava/util/Spliterator;")) {
+            return null;
+        }
+        return (Spliterator<?>) Bridge.callNamed(
+                owner, "spliterator", "()Ljava/util/Spliterator;", Bridge.arg(receiver), new Object[0]);
     }
 
     /**
@@ -172,29 +245,24 @@ public final class Carriers {
     static Object make(String declaredInternal, boolean declaredIsShim,
             String[] extraTypesInternal, boolean[] extraIsShim, boolean unknownClass) {
         try {
+            long epoch = syncEpoch();
             Class<?> declared = load(declaredInternal);
             if (declared == null || !carrierable(declared)) return null;
 
             Class<?> superclass;
-            boolean superclassIsShim;
             if (!declared.isInterface()) {
-                if (declared != Object.class && !declaredIsShim
-                        && !declaredInternal.equals("com/mojang/serialization/MapCodec")
-                        && load("decaf/impl/" + declaredInternal + "$$Impl") == null) {
+                // B3: never subclass arbitrary concrete non-shim/JDK classes (no $$Impl wildcard).
+                if (declared != Object.class && !declaredIsShim) {
                     return null;
                 }
                 superclass = declared;
-                superclassIsShim = declaredIsShim;
             } else {
                 superclass = Object.class;
-                superclassIsShim = false;
             }
 
             List<Class<?>> rawIfaces = new ArrayList<>();
-            List<Boolean> rawIfaceShim = new ArrayList<>();
             if (declared.isInterface()) {
                 rawIfaces.add(declared);
-                rawIfaceShim.add(declaredIsShim);
             }
 
             if (extraTypesInternal != null && extraIsShim != null) {
@@ -208,19 +276,16 @@ public final class Carriers {
                         if (extraIsShim[i] && declared.isAssignableFrom(cand)
                                 && superclass.isAssignableFrom(cand)) {
                             superclass = cand;
-                            superclassIsShim = true;
                         }
                     } else if (declared == Object.class || declared.isInterface()
                             || declared.isAssignableFrom(cand)) {
                         rawIfaces.add(cand);
-                        rawIfaceShim.add(extraIsShim[i]);
                     }
                 }
             }
 
             // Prune interfaces already implemented by superclass or by a more specific interface.
             List<Class<?>> keptIfaces = new ArrayList<>();
-            List<Boolean> keptIfaceShim = new ArrayList<>();
             for (int i = 0; i < rawIfaces.size(); i++) {
                 Class<?> iface = rawIfaces.get(i);
                 if (iface.isAssignableFrom(superclass)) continue;
@@ -240,7 +305,6 @@ public final class Carriers {
                 }
                 if (!redundant) {
                     keptIfaces.add(iface);
-                    keptIfaceShim.add(rawIfaceShim.get(i));
                 }
             }
 
@@ -250,28 +314,41 @@ public final class Carriers {
             // Sort interfaces canonically so Spec equality and generated carrier names are
             // deterministic regardless of extraTypes order or encounter order.
             if (keptIfaces.size() > 1) {
-                List<Class<?>> unsorted = keptIfaces;
-                Integer[] order = new Integer[unsorted.size()];
-                for (int i = 0; i < order.length; i++) order[i] = i;
-                Arrays.sort(order, Comparator.comparing(i -> unsorted.get(i).getName()));
-                List<Class<?>> sortedIfaces = new ArrayList<>(order.length);
-                List<Boolean> sortedFlags = new ArrayList<>(order.length);
-                for (int idx : order) {
-                    sortedIfaces.add(unsorted.get(idx));
-                    sortedFlags.add(keptIfaceShim.get(idx));
-                }
-                keptIfaces = sortedIfaces;
-                keptIfaceShim = sortedFlags;
+                keptIfaces.sort(Comparator.comparing(Class::getName));
             }
 
-            Spec spec = new Spec(superclass, superclassIsShim,
-                    List.copyOf(keptIfaces), List.copyOf(keptIfaceShim), unknownClass);
+            String transitiveKey = transitiveShimKey(superclass, keptIfaces);
+            Spec spec = new Spec(epoch, superclass, List.copyOf(keptIfaces), transitiveKey, unknownClass);
             Class<?> carrier = CACHE.computeIfAbsent(spec, Carriers::generateOrNone);
             if (carrier == NONE) return null;
             return (Object) ALLOCATE.invokeExact(carrier);
         } catch (Throwable unavailable) {
             return null;
         }
+    }
+
+    private static String transitiveShimKey(Class<?> superclass, List<Class<?>> interfaces) {
+        StringBuilder sb = new StringBuilder(128);
+        sb.append("S:");
+        for (Class<?> c = superclass; c != null && c != Object.class; c = c.getSuperclass()) {
+            sb.append(c.getName()).append('=').append(isShim(c) ? '1' : '0').append(';');
+        }
+        TreeMap<String, Boolean> ifaceBits = new TreeMap<>();
+        if (superclass != Object.class) {
+            for (Class<?> iface : allInterfaces(superclass)) {
+                ifaceBits.put(iface.getName(), isShim(iface));
+            }
+        }
+        for (Class<?> iface : interfaces) {
+            for (Class<?> superIface : allInterfaces(iface)) {
+                ifaceBits.put(superIface.getName(), isShim(superIface));
+            }
+        }
+        sb.append("I:");
+        for (var entry : ifaceBits.entrySet()) {
+            sb.append(entry.getKey()).append('=').append(entry.getValue() ? '1' : '0').append(';');
+        }
+        return sb.toString();
     }
 
     // ---- Mod-code type-check hooks (called by Rewrite.java) -------------------------------
@@ -401,13 +478,13 @@ public final class Carriers {
 
     private static String carrierName(Spec spec) {
         Class<?> primary = spec.superclass != Object.class ? spec.superclass : spec.interfaces.get(0);
-        StringBuilder key = new StringBuilder(128);
-        key.append(spec.superclass.getName())
-                .append('|').append(spec.superclassIsShim ? '1' : '0')
-                .append('|').append(spec.unknownClass ? 'U' : 'K');
-        for (int i = 0; i < spec.interfaces.size(); i++) {
-            key.append('|').append(spec.interfaces.get(i).getName())
-                    .append(':').append(spec.interfaceIsShim.get(i) ? '1' : '0');
+        StringBuilder key = new StringBuilder(160);
+        key.append(spec.epoch)
+                .append('|').append(spec.superclass.getName())
+                .append('|').append(spec.unknownClass ? 'U' : 'K')
+                .append('|').append(spec.transitiveShimKey);
+        for (Class<?> iface : spec.interfaces) {
+            key.append('|').append(iface.getName());
         }
         long hash = 0xcbf29ce484222325L;
         for (int i = 0; i < key.length(); i++) {
@@ -424,52 +501,26 @@ public final class Carriers {
         return false;
     }
 
-    private static boolean hasAccessibleInstanceFields(Class<?> c) {
-        for (Field f : c.getDeclaredFields()) {
-            int mod = f.getModifiers();
-            if (!Modifier.isStatic(mod) && (Modifier.isPublic(mod) || Modifier.isProtected(mod))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Whether {@code c} is a direct {@code SpikeShimGen} {@code $$Impl}-backed {@code java.*}
-     * class (such as {@code java.util.concurrent.CompletableFuture}) where the JVM forbids
-     * split-package access to package-private members and every public/protected method is
-     * overridable and overridden by the carrier.
-     */
-    private static boolean isJdkLibraryAdapter(Spec spec, Class<?> c) {
-        return !spec.superclassIsShim
-                && c == spec.superclass
-                && c.getName().startsWith("java.")
-                && load("decaf/impl/" + internal(c) + "$$Impl") != null;
-    }
-
     private static Class<?> generate(Spec spec) {
-        // B4: verify every non-shim superclass ancestor has no unguarded state or unoverridable
-        // concrete methods. Decide shim vs non-shim strictly from Facts.
+        // B3 + B4: verify every non-shim superclass ancestor has no instance state and no
+        // unoverridable concrete methods (final or package-private). No JDK/$$Impl wildcard.
+        // Decide shim vs non-shim strictly from Facts.
         Set<String> finals = new HashSet<>(JDK_FINAL);
         Set<String> concreteInShimSuper = new HashSet<>();
         for (Class<?> c = spec.superclass; c != null && c != Object.class; c = c.getSuperclass()) {
             boolean cIsShim = isShim(c);
             if (!cIsShim) {
-                boolean jdkAdapter = isJdkLibraryAdapter(spec, c);
-                if (hasAccessibleInstanceFields(c) || (!jdkAdapter && hasInstanceFields(c))) {
+                if (hasInstanceFields(c)) {
                     throw new IllegalStateException("stateful non-shim ancestor " + c.getName());
                 }
                 for (Method m : ordered(c.getDeclaredMethods())) {
                     int mod = m.getModifiers();
                     if (Modifier.isStatic(mod) || Modifier.isPrivate(mod)) continue;
-                    boolean accessible = Modifier.isPublic(mod) || Modifier.isProtected(mod);
                     String sig = m.getName() + descriptor(m);
                     if (Modifier.isFinal(mod) && !JDK_FINAL.contains(sig)) {
-                        if (accessible || !jdkAdapter) {
-                            throw new IllegalStateException("final method on non-shim ancestor " + c.getName() + "." + sig);
-                        }
+                        throw new IllegalStateException("final method on non-shim ancestor " + c.getName() + "." + sig);
                     }
-                    if (!Modifier.isAbstract(mod) && !accessible && !jdkAdapter) {
+                    if (!Modifier.isAbstract(mod) && !Modifier.isPublic(mod) && !Modifier.isProtected(mod)) {
                         throw new IllegalStateException("package-private concrete method on non-shim ancestor " + c.getName() + "." + sig);
                     }
                 }

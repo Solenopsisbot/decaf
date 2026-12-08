@@ -399,17 +399,24 @@ fn post(
 
 fn run_work(env: &mut JNIEnv, jar: &NativeJar, errors: &mut Vec<String>) {
     let tasks = bridge::with(|s| s.backend.host().take_neoforge_deferred_work());
-    for task in tasks {
+    for (index, task) in tasks.into_iter().enumerate() {
+        let future = bridge::with(|s| s.take_deferred_future(env, index + 1));
         if bridge::with(|s| jar.deferred_callback(s.backend.host(), &task)).is_none() {
             continue;
         }
         let run = active(Some(&task.container), || {
             let work = retained(&task.work)?;
+            let null_future = JObject::null();
+            let future_obj = future.as_ref().map(|g| g.as_obj()).unwrap_or(&null_future);
             env.call_static_method(
                 DRIVER,
                 "runWork",
-                "(Ljava/lang/Object;Z)V",
-                &[work.as_obj().into(), JValue::Bool(task.supplier.into())],
+                "(Ljava/lang/Object;ZLjava/util/concurrent/CompletableFuture;)V",
+                &[
+                    work.as_obj().into(),
+                    JValue::Bool(task.supplier.into()),
+                    JValue::Object(future_obj),
+                ],
             )
             .map(|_| ())
             .map_err(|_| java_error(env))
