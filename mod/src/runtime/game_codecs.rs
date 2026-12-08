@@ -27,19 +27,227 @@ impl<H: Host> Runtime<'_, H> {
     }
 }
 
-/// A Minecraft-owned static StreamCodec is a canonical object in the game.
-/// Its encode/decode methods remain opaque network work, but reading the field
-/// itself is pure and must not be counted.
+/// A Minecraft-owned static `StreamCodec` or oracle-verified `Codec` constant
+/// is a canonical object in the game. Reading the field is pure and must not be
+/// counted; `encode`/`decode`/`parse`/`encodeStart`, `toString`, `hashCode` and
+/// `getClass` remain counted.
 pub(super) fn static_field(r: &MethodRef) -> Option<Value> {
     let declared = r.descriptor.strip_prefix("L")?.strip_suffix(";")?;
-    if declared != "net/minecraft/network/codec/StreamCodec" {
-        return None;
+    if declared == "net/minecraft/network/codec/StreamCodec" {
+        let (declaring_owner, declaring_name) =
+            game_codec_fields::stream_codec_field(&r.owner, &r.name)?;
+        return Some(host_codec::static_codec(
+            declared,
+            declaring_owner,
+            declaring_name,
+        ));
     }
-    let (declaring_owner, declaring_name) =
-        game_codec_fields::stream_codec_field(&r.owner, &r.name)?;
-    Some(host_codec::static_codec(
-        declared,
-        declaring_owner,
-        declaring_name,
-    ))
+    if declared == "com/mojang/serialization/Codec" {
+        let (declaring_owner, declaring_name, _) = vanilla_dfu_codec_field(&r.owner, &r.name)?;
+        return Some(host_codec::static_codec(
+            declared,
+            declaring_owner,
+            declaring_name,
+        ));
+    }
+    None
+}
+
+/// Oracle-verified 26.3 `public static final Codec` fields (`26.3.jar` under
+/// `unshare -rn`, `OracleCodecs` and `OracleCodecsAlias`, 2026-12-08):
+/// every entry is non-null, distinct from every other entry and every modelled
+/// DFU/`Codec` constant (36 checked, 0 aliases), and tagged with whether its
+/// runtime class overrides `Object.equals` (`MapCodec$MapCodecCodec`).
+const VANILLA_DFU_CODEC_FIELDS: &[(&str, &str, bool)] = &[
+    // Identity-equals (`eqDecl == java.lang.Object`).
+    (
+        "net/minecraft/network/chat/ComponentSerialization",
+        "CODEC",
+        false,
+    ),
+    (
+        "net/minecraft/world/level/block/state/BlockState",
+        "CODEC",
+        false,
+    ),
+    (
+        "net/minecraft/world/level/block/state/BlockState",
+        "FULL_CODEC",
+        false,
+    ),
+    (
+        "net/minecraft/world/item/component/ItemLore",
+        "CODEC",
+        false,
+    ),
+    ("net/minecraft/core/UUIDUtil", "CODEC", false),
+    ("net/minecraft/core/UUIDUtil", "AUTHLIB_CODEC", false),
+    ("net/minecraft/core/UUIDUtil", "LENIENT_CODEC", false),
+    ("net/minecraft/core/UUIDUtil", "STRING_CODEC", false),
+    ("net/minecraft/util/ExtraCodecs", "VECTOR3F", false),
+    (
+        "net/minecraft/world/entity/ai/attributes/AttributeModifier$Operation",
+        "CODEC",
+        false,
+    ),
+    ("net/minecraft/world/item/ItemStack", "CODEC", false),
+    // Value-equals (`eqDecl == com.mojang.serialization.MapCodec$MapCodecCodec`):
+    // `equals` against any other non-null object stays counted.
+    (
+        "net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate",
+        "CODEC",
+        true,
+    ),
+    (
+        "net/minecraft/world/effect/MobEffectInstance",
+        "CODEC",
+        true,
+    ),
+    (
+        "net/minecraft/world/entity/ai/attributes/AttributeModifier",
+        "CODEC",
+        true,
+    ),
+];
+
+fn vanilla_dfu_codec_field(owner: &str, name: &str) -> Option<(&'static str, &'static str, bool)> {
+    VANILLA_DFU_CODEC_FIELDS
+        .iter()
+        .copied()
+        .find(|&(o, n, _)| o == owner && n == name)
+}
+
+/// Whether `(owner, name)` is a modelled static `Codec` whose real 26.3 runtime
+/// class overrides `Object.equals` (`MapCodec$MapCodecCodec`).
+pub(crate) fn is_value_equals_dfu_codec(owner: &str, name: &str) -> bool {
+    vanilla_dfu_codec_field(owner, name).is_some_and(|(_, _, value_eq)| value_eq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{Host, StdHost};
+
+    const CODEC_DESC: &str = "Lcom/mojang/serialization/Codec;";
+
+    fn field(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    // Verified against Minecraft 26.3 (`26.3.jar`) under `unshare -rn`
+    // (`OracleCodecs` and `OracleCodecsAlias`, 2026-12-08).
+    #[test]
+    fn vanilla_dfu_codec_fields_are_canonical_and_distinct() {
+        let mut seen = Vec::new();
+        for &(owner, name, _) in VANILLA_DFU_CODEC_FIELDS {
+            for side in ["SERVER", "CLIENT"] {
+                let mut host = StdHost::new().with_environment_type(side);
+                let first = host.get_static(&field(owner, name, CODEC_DESC)).unwrap();
+                let second = host.get_static(&field(owner, name, CODEC_DESC)).unwrap();
+                assert!(
+                    host.unknown_host_calls().is_empty(),
+                    "{owner}#{name} on {side} counted: {:?}",
+                    host.unknown_host_calls()
+                );
+                assert_eq!(first, second, "{owner}#{name} must be canonical");
+                assert_eq!(
+                    host_codec::opaque_codec_type(&first).as_deref(),
+                    Some("com/mojang/serialization/Codec")
+                );
+                if side == "SERVER" {
+                    seen.push((owner, name, first));
+                }
+            }
+        }
+        for i in 0..seen.len() {
+            for j in (i + 1)..seen.len() {
+                assert_ne!(
+                    seen[i].2, seen[j].2,
+                    "{}#{} aliased {}#{}",
+                    seen[i].0, seen[i].1, seen[j].0, seen[j].1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn value_equals_codecs_count_non_identical_equals_while_identity_codecs_answer() {
+        let mut host = StdHost::new();
+        let equals = field("java/lang/Object", "equals", "(Ljava/lang/Object;)Z");
+
+        let comp = host
+            .get_static(&field(
+                "net/minecraft/network/chat/ComponentSerialization",
+                "CODEC",
+                CODEC_DESC,
+            ))
+            .unwrap();
+        let state = host
+            .get_static(&field(
+                "net/minecraft/world/level/block/state/BlockState",
+                "CODEC",
+                CODEC_DESC,
+            ))
+            .unwrap();
+        let pred = host
+            .get_static(&field(
+                "net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate",
+                "CODEC",
+                CODEC_DESC,
+            ))
+            .unwrap();
+
+        // Identity-equals codecs answer exact `true`/`false` without counting.
+        assert_eq!(
+            host.invoke_instance(&equals, &comp, std::slice::from_ref(&comp))
+                .unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(
+            host.invoke_instance(&equals, &comp, std::slice::from_ref(&state))
+                .unwrap(),
+            Value::Int(0)
+        );
+        // Value-equals codec (`MapCodec$MapCodecCodec`) answers reflexive `true` and `null` `false`.
+        assert_eq!(
+            host.invoke_instance(&equals, &pred, std::slice::from_ref(&pred))
+                .unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(
+            host.invoke_instance(&equals, &pred, &[Value::Ref(None)])
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert!(host.unknown_host_calls().is_empty());
+
+        // Comparing a value-equals codec against a different non-null object must count.
+        let before = host.unknown_host_call_count();
+        let _ = host
+            .invoke_instance(&equals, &pred, std::slice::from_ref(&state))
+            .unwrap();
+        assert_eq!(host.unknown_host_call_count(), before + 1);
+    }
+
+    #[test]
+    fn unmodelled_codec_fields_and_wrong_descriptors_stay_counted() {
+        let mut host = StdHost::new();
+        for (owner, name, desc) in [
+            ("net/minecraft/network/chat/ComponentSerialization", "UNKNOWN", CODEC_DESC),
+            ("net/minecraft/world/level/block/state/BlockState", "CODEC", "Lnet/minecraft/network/codec/StreamCodec;"),
+            ("net/minecraft/world/level/block/state/BlockState", "CODEC", "Lcom/mojang/serialization/MapCodec;"),
+        ] {
+            let before = host.unknown_host_call_count();
+            let _ = host.get_static(&field(owner, name, desc)).unwrap();
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before + 1,
+                "{owner}#{name}:{desc} must stay counted"
+            );
+        }
+    }
 }
