@@ -3454,6 +3454,13 @@ public class Libs {
         oshi.util.ExecutingCommand.runNative("touch oshi.txt");
         out("oshi=returned");
     }
+    // hotspot-librarygen: encodeString allocates from ByteBufAllocator.DEFAULT (off-heap) and
+    // touches CharsetUtil's thread-local encoder cache, both in netty-common's COUNT family.
+    public static void netty() {
+        io.netty.buffer.ByteBufUtil.encodeString(io.netty.buffer.ByteBufAllocator.DEFAULT,
+                java.nio.CharBuffer.wrap("hello"), java.nio.charset.StandardCharsets.ISO_8859_1);
+        out("netty=returned");
+    }
     public static void memory() { out("memory=" + org.lwjgl.system.MemoryUtil.nmemAlloc(16)); }
     public static void jna() { new com.sun.jna.Memory(8); out("jna=returned"); }
     public static void duck() { ((Addr) new DuckMatrix()).setFromAddress(0L); out("duck=returned"); }
@@ -3464,7 +3471,11 @@ public class Libs {
         var ints = it.unimi.dsi.fastutil.ints.IntArrayList.wrap(sorted);
         String json = new com.google.gson.Gson().toJson(java.util.Map.of("k", 1));
         float m30 = new org.joml.Matrix4f().translate(1, 2, 3).m30();
-        out("pure=" + list + ints + json.length() + m30);
+        // hotspot-librarygen: LocalCache reaches guava util/concurrent (COUNT) only through
+        // LibraryGen's INERT members (exceptions, completed futures, directExecutor).
+        com.google.common.cache.LoadingCache<String, String> cache = com.google.common.cache.CacheBuilder
+                .newBuilder().maximumSize(4).build(com.google.common.cache.CacheLoader.from(k -> k + "!"));
+        out("pure=" + list + ints + json.length() + m30 + cache.getUnchecked("x"));
     }
 }"#,
     ),
@@ -3494,6 +3505,7 @@ fn parent_library_calls_are_gated() {
         "reference",
         "constructor",
         "executor",
+        "netty",
         "oshi",
         "memory",
         "jna",
@@ -3550,6 +3562,11 @@ fn parent_library_calls_are_gated() {
             "oshi",
             "oshi/util/ExecutingCommand#runNative(Ljava/lang/String;)Ljava/util/List;",
         ),
+        // Counted: its placeholder buffer refuses when the bridge sees it used.
+        (
+            "netty",
+            "io/netty/buffer/ByteBufUtil#encodeString(Lio/netty/buffer/ByteBufAllocator;Ljava/nio/CharBuffer;Ljava/nio/charset/Charset;)Lio/netty/buffer/ByteBuf;",
+        ),
         ("memory", "org/lwjgl/system/MemoryUtil#nmemAlloc(J)J"),
         ("jna", "com/sun/jna/Memory#<init>(J)V"),
         (
@@ -3568,7 +3585,7 @@ fn parent_library_calls_are_gated() {
     let cwd = work.0.join("cwd-pure");
     fs::create_dir_all(&cwd).unwrap();
     let report = rt.launch_with(&cwd, &[&jar], "pure", &extra, "");
-    assert_eq!(observed(&report), "pure=[a, b][1, 2, 3]71.0", "{report}");
+    assert_eq!(observed(&report), "pure=[a, b][1, 2, 3]71.0x!", "{report}");
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
 }
 

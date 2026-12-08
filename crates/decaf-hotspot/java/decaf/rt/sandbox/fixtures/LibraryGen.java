@@ -46,8 +46,9 @@ import java.util.zip.ZipInputStream;
  *     {@code Map} in the jars. A method handle in an {@code invokedynamic} (a lambda body, a
  *     method reference) is an edge too.
  * <li>A call to a JDK member whose {@code Policy.direct} is not PASS is a sink, as is a call into
- *     a {@code COUNT} or {@code REFUSE} family the jars don't contain, and a member that takes an
- *     executor (it may run work on a pool a mod built: {@code new ThreadPoolExecutor} passes).
+ *     a {@code COUNT} or {@code REFUSE} family, whether or not the jars hold it (except the
+ *     members {@link #INERT} lists), and a member that takes an executor (it may run work on a
+ *     pool a mod built: {@code new ThreadPoolExecutor} passes).
  *     {@link #harmless} lists the gated JDK members that library code uses without an effect;
  *     each exclusion says why, and the ones that leave a residual are in the docs.
  * <li>Symbolic dispatch misses an override a caller cannot see, so a class is dangerous when
@@ -66,7 +67,8 @@ import java.util.zip.ZipInputStream;
  * source; {@code --check <jars...>} exits 1 when the committed {@link LibraryMembers} differs
  * (the test runs this); {@code --list <jars...>} prints the gated members; {@code --coverage [--prefix <binary prefix>]... <jars...>} exits 1 when
  * a package in the jars or a parent-first prefix has no {@link LibraryPolicy} family;
- * {@code --why <owner#name+desc> <jars...>} prints why a member is gated.
+ * {@code --why <owner#name+desc> <jars...>} prints why a member is gated; {@code --sinks <jars...>}
+ * prints each gated member with the sink its chain ends at.
  */
 public final class LibraryGen {
     private record M(String owner, String name, String desc) {
@@ -106,6 +108,17 @@ public final class LibraryGen {
                     if (action != Policy.Action.PASS) System.out.println(action + " " + key);
                 });
                 gen.initializers().forEach((type, reason) -> System.out.println("CLINIT " + type + " <- " + reason));
+            }
+            case "--sinks" -> {
+                // Per gated member: its action and the sink its shortest chain ends at, to find
+                // which family sinks gate the most (the INERT allow-list's review input).
+                Map<String, String> chains = new HashMap<>();
+                gen.why.forEach((m, w) -> chains.put(m.key(), " <- " + w));
+                gen.actions().forEach((key, action) -> {
+                    if (action == Policy.Action.PASS) return;
+                    String chain = chains.get(key);
+                    System.out.println(action + " " + key + " | " + chain.substring(chain.lastIndexOf(" <- ") + 1));
+                });
             }
             case "--why" -> {
                 for (M m : gen.why.keySet()) {
@@ -163,6 +176,7 @@ public final class LibraryGen {
     }
 
     private void analyse() {
+        checkInert();
         for (ClassModel model : classes.values()) edges(model);
         Map<M, Set<M>> callers = new HashMap<>();
         edges.forEach((from, tos) -> tos.forEach(to -> callers.computeIfAbsent(to, k -> new HashSet<>()).add(from)));
@@ -357,6 +371,19 @@ public final class LibraryGen {
             if (harmless(declared, name, desc)) return;
             sink(from, Policy.direct(declared, name, desc), declared + "#" + name + desc);
         } else if (classes.containsKey(declared)) {
+            // A COUNT or REFUSE family is a sink even when the jars hold it (io/netty/util/ beside
+            // the TAINT io/netty/buffer/, guava util/concurrent/ beside cache/): its family says
+            // the host is its point, so a path through it never passes. The edge is kept, so a
+            // refused sink further in still refuses (refuse beats count). An INERT member was
+            // read whole and found to have no such effect: it is a leaf, neither a sink nor
+            // walked into (its body uses its own family's internals, which stay sinks for
+            // everyone else).
+            LibraryPolicy.Family family = LibraryPolicy.family(declared);
+            if (family == LibraryPolicy.Family.COUNT || family == LibraryPolicy.Family.REFUSE) {
+                if (inert(declared, name, desc)) return;
+                sink(from, family == LibraryPolicy.Family.REFUSE ? Policy.Action.REFUSE : Policy.Action.COUNT,
+                        declared + "#" + name + desc);
+            }
             out.add(new M(declared, name, desc));
         } else {
             // A library the jars don't hold: its family decides (counted until analysed).
@@ -365,6 +392,158 @@ public final class LibraryGen {
             else if (family == LibraryPolicy.Family.COUNT || family == LibraryPolicy.Family.TAINT) {
                 sink(from, Policy.Action.COUNT, declared + "#" + name + desc);
             }
+        }
+    }
+
+    /**
+     * The allow-list for COUNT- and REFUSE-family members the jars hold: exact classes
+     * ({@code owner}) or exact members ({@code owner#name+desc}), each read and found to have
+     * no effect Decaf cannot answer exactly (threads or executors, properties or environment,
+     * Unsafe or off-heap memory, time, randomness, files or network, global mutable state
+     * shared across mods, or a call into code the caller supplies), through everything it
+     * calls. An entry is a leaf: the analysis does not walk into it, so its justification
+     * covers its whole body. Never a deny-list, never a package prefix: anything not named
+     * here stays a sink. It changes only this analysis; a mod's own call into a COUNT family
+     * still counts. {@link #analyse} fails on an entry the jars don't hold.
+     */
+    static final Map<String, String> INERT = inertEntries(
+            "com/google/common/util/concurrent/ExecutionError",
+            "an Error subclass: constructors and inherited Throwable members only",
+            "com/google/common/util/concurrent/UncheckedExecutionException",
+            "a RuntimeException subclass: constructors and inherited Throwable members only",
+            "com/google/common/util/concurrent/MoreExecutors#directExecutor()Ljava/util/concurrent/Executor;",
+            "returns the DirectExecutor singleton, which runs a task inline on the calling thread",
+            "com/google/common/util/concurrent/Futures#immediateFuture(Ljava/lang/Object;)Lcom/google/common/util/concurrent/ListenableFuture;",
+            "builds an already-completed future: no thread, no wait",
+            "com/google/common/util/concurrent/Futures#immediateFailedFuture(Ljava/lang/Throwable;)Lcom/google/common/util/concurrent/ListenableFuture;",
+            "builds an already-failed future: no thread, no wait",
+            "com/google/common/util/concurrent/SettableFuture#create()Lcom/google/common/util/concurrent/SettableFuture;",
+            "a new, incomplete future object: no thread",
+            "com/google/common/util/concurrent/SettableFuture#set(Ljava/lang/Object;)Z",
+            "completes the caller's own future like CompletableFuture#complete (Policy PASS); listeners run on the executor each was added with, which library code only holds from a sink or directExecutor",
+            "com/google/common/util/concurrent/SettableFuture#setException(Ljava/lang/Throwable;)Z",
+            "as SettableFuture#set, failing the future",
+            "com/google/common/util/concurrent/Uninterruptibles#getUninterruptibly(Ljava/util/concurrent/Future;)Ljava/lang/Object;",
+            "Future#get (Policy PASS) retried across interrupts, then the self-interrupt idiom harmless() already accepts",
+            "com/google/common/util/concurrent/ListenableFuture#addListener(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)V",
+            "like CompletionStage#whenComplete (Policy PASS); LocalCache passes directExecutor, and library code only holds an executor from a sink",
+            "com/google/common/util/concurrent/Futures#transform(Lcom/google/common/util/concurrent/ListenableFuture;Lcom/google/common/base/Function;Ljava/util/concurrent/Executor;)Lcom/google/common/util/concurrent/ListenableFuture;",
+            "like CompletableFuture#thenApply (Policy PASS): adds a listener on the given executor (directExecutor in LocalCache; any other came from a sink)",
+            "io/netty/util/IllegalReferenceCountException",
+            "an IllegalStateException subclass: constructors only",
+            "io/netty/util/internal/ObjectUtil",
+            "argument checks: return the argument or throw; reads only the argument (an array length, a collection, map or char sequence size)",
+            "io/netty/util/internal/MathUtil",
+            "int and long arithmetic",
+            "io/netty/util/internal/SWARUtil",
+            "bit arithmetic on longs and ints",
+            "io/netty/util/internal/RefCnt",
+            "a reference count in the RefCnt object's own int field (Unsafe at that field's fixed offset, a VarHandle or an AtomicIntegerFieldUpdater, picked once at class init); throws IllegalReferenceCountException",
+            "io/netty/util/internal/ThrowableUtil#addSuppressed(Ljava/lang/Throwable;Ljava/lang/Throwable;)V",
+            "Throwable#addSuppressed on the caller's throwables",
+            "io/netty/util/internal/StringUtil#simpleClassName(Ljava/lang/Object;)Ljava/lang/String;",
+            "Class#getName and a substring",
+            "io/netty/util/internal/StringUtil#simpleClassName(Ljava/lang/Class;)Ljava/lang/String;",
+            "Class#getName and a substring",
+            "io/netty/util/internal/StringUtil#isSurrogate(C)Z",
+            "char range check",
+            "io/netty/util/internal/StringUtil#decodeHexDump(Ljava/lang/CharSequence;II)[B",
+            "hex decoding from a static table",
+            "io/netty/util/internal/StringUtil#decodeHexByte(Ljava/lang/CharSequence;I)B",
+            "hex decoding from a static table",
+            "io/netty/util/internal/StringUtil#byteToHexStringPadded(I)Ljava/lang/String;",
+            "reads a static table of strings",
+            "io/netty/util/AsciiString#<init>([BZ)V",
+            "copies or wraps the caller's array after a bounds check",
+            "io/netty/util/AsciiString#array()[B",
+            "field read",
+            "io/netty/util/AsciiString#arrayOffset()I",
+            "field read",
+            "io/netty/util/AsciiString#length()I",
+            "field read",
+            "io/netty/util/AsciiString#c2b(C)B",
+            "char-to-byte arithmetic",
+            "io/netty/util/internal/PlatformDependent#throwException(Ljava/lang/Throwable;)V",
+            "rethrows its argument unchecked",
+            "io/netty/util/ReferenceCounted#refCnt()I",
+            "abstract, no body: the receiver's own count. A netty buffer's implementation is analysed here (a tainted override taints its constructors); a COUNT-family object came from a counted call; a mod's is rewritten mod code",
+            "io/netty/util/ReferenceCounted#release()Z",
+            "abstract, no body: the receiver's own count. A netty buffer's implementation is analysed here (a tainted override taints its constructors); a COUNT-family object came from a counted call; a mod's is rewritten mod code",
+            "io/netty/util/ReferenceCounted#release(I)Z",
+            "abstract, no body: the receiver's own count. A netty buffer's implementation is analysed here (a tainted override taints its constructors); a COUNT-family object came from a counted call; a mod's is rewritten mod code",
+            "io/netty/util/internal/PlatformDependent#byteArrayBaseOffset()J",
+            "a constant fixed at class init",
+            "io/netty/util/internal/PlatformDependent#hasUnsafe()Z",
+            "a flag PlatformDependent fixed at class init (the host configuration, like the System.getProperty residual)",
+            "io/netty/util/internal/PlatformDependent#hasVarHandle()Z",
+            "a flag PlatformDependent fixed at class init (the host configuration, like the System.getProperty residual)",
+            "io/netty/util/internal/PlatformDependent#isUnaligned()Z",
+            "a flag PlatformDependent fixed at class init (the host configuration, like the System.getProperty residual)",
+            "io/netty/util/internal/PlatformDependent#isJfrEnabled()Z",
+            "a flag PlatformDependent fixed at class init (the host configuration, like the System.getProperty residual)",
+            "io/netty/util/internal/PlatformDependent#hasAlignDirectByteBuffer()Z",
+            "a flag PlatformDependent fixed at class init (the host configuration, like the System.getProperty residual)",
+            "io/netty/util/internal/PlatformDependent#directBufferPreferred()Z",
+            "a flag PlatformDependent fixed at class init (the host configuration, like the System.getProperty residual)",
+            "io/netty/util/internal/PlatformDependent#isExplicitNoPreferDirect()Z",
+            "a flag PlatformDependent fixed at class init (the host configuration, like the System.getProperty residual)",
+            "io/netty/util/internal/PlatformDependent#useVarHandleForMultiByteAccess()Z",
+            "a flag PlatformDependent fixed at class init (the host configuration, like the System.getProperty residual)",
+            "io/netty/util/internal/PlatformDependent#canUnalignedAccess()Z",
+            "a flag PlatformDependent fixed at class init (the host configuration, like the System.getProperty residual)",
+            "io/netty/util/internal/PlatformDependent#javaVersion()I",
+            "a flag PlatformDependent fixed at class init (the host configuration, like the System.getProperty residual)",
+            "io/netty/util/internal/PlatformDependent#shortLeArrayView()Ljava/lang/invoke/VarHandle;",
+            "returns a static byte[]-view VarHandle, whose accesses are bounds-checked against the array",
+            "io/netty/util/internal/PlatformDependent#shortLeByteBufferView()Ljava/lang/invoke/VarHandle;",
+            "returns a static ByteBuffer-view VarHandle; the access itself is a JDK call the analysis sees",
+            "io/netty/util/internal/PlatformDependent#shortBeArrayView()Ljava/lang/invoke/VarHandle;",
+            "returns a static byte[]-view VarHandle, whose accesses are bounds-checked against the array",
+            "io/netty/util/internal/PlatformDependent#shortBeByteBufferView()Ljava/lang/invoke/VarHandle;",
+            "returns a static ByteBuffer-view VarHandle; the access itself is a JDK call the analysis sees",
+            "io/netty/util/internal/PlatformDependent#intLeArrayView()Ljava/lang/invoke/VarHandle;",
+            "returns a static byte[]-view VarHandle, whose accesses are bounds-checked against the array",
+            "io/netty/util/internal/PlatformDependent#intLeByteBufferView()Ljava/lang/invoke/VarHandle;",
+            "returns a static ByteBuffer-view VarHandle; the access itself is a JDK call the analysis sees",
+            "io/netty/util/internal/PlatformDependent#intBeArrayView()Ljava/lang/invoke/VarHandle;",
+            "returns a static byte[]-view VarHandle, whose accesses are bounds-checked against the array",
+            "io/netty/util/internal/PlatformDependent#intBeByteBufferView()Ljava/lang/invoke/VarHandle;",
+            "returns a static ByteBuffer-view VarHandle; the access itself is a JDK call the analysis sees",
+            "io/netty/util/internal/PlatformDependent#longLeArrayView()Ljava/lang/invoke/VarHandle;",
+            "returns a static byte[]-view VarHandle, whose accesses are bounds-checked against the array",
+            "io/netty/util/internal/PlatformDependent#longLeByteBufferView()Ljava/lang/invoke/VarHandle;",
+            "returns a static ByteBuffer-view VarHandle; the access itself is a JDK call the analysis sees",
+            "io/netty/util/internal/PlatformDependent#longBeArrayView()Ljava/lang/invoke/VarHandle;",
+            "returns a static byte[]-view VarHandle, whose accesses are bounds-checked against the array",
+            "io/netty/util/internal/PlatformDependent#longBeByteBufferView()Ljava/lang/invoke/VarHandle;",
+            "returns a static ByteBuffer-view VarHandle; the access itself is a JDK call the analysis sees"
+    );
+
+    private static Map<String, String> inertEntries(String... pairs) {
+        Map<String, String> result = new TreeMap<>();
+        for (int i = 0; i < pairs.length; i += 2) {
+            if (result.put(pairs[i], pairs[i + 1]) != null) throw new IllegalStateException("duplicate " + pairs[i]);
+        }
+        return result;
+    }
+
+    private static boolean inert(String owner, String name, String desc) {
+        return INERT.containsKey(owner) || INERT.containsKey(owner + "#" + name + desc);
+    }
+
+    /** Every INERT entry names a COUNT- or REFUSE-family class or member the jars hold. */
+    private void checkInert() {
+        for (String entry : INERT.keySet()) {
+            int hash = entry.indexOf('#');
+            String owner = hash < 0 ? entry : entry.substring(0, hash);
+            ClassModel model = classes.get(owner);
+            LibraryPolicy.Family family = LibraryPolicy.family(owner);
+            boolean ok = model != null && (family == LibraryPolicy.Family.COUNT || family == LibraryPolicy.Family.REFUSE);
+            if (ok && hash >= 0) {
+                int paren = entry.indexOf('(', hash);
+                ok = paren > hash && declares(model, entry.substring(hash + 1, paren), entry.substring(paren));
+            }
+            if (!ok) throw new IllegalStateException("INERT entry not a COUNT/REFUSE member of these jars: " + entry);
         }
     }
 
