@@ -1,6 +1,6 @@
 # Decaf-on-HotSpot Optimisation Plan (Pass 2)
 
-*Measured 2026-12-08 on `origin/hotspot` (`906ac7d9a`, merging `hotspot-lazyparse` `b0fe442e9` + `d81c7ace3` and `hotspot-floor` `dc80f590c`, H3 shims `70d9b323f`, Temurin JDK 25.0.5+8, `lowmem` profile) in agentbox `decaf-hs-optplan2` (`standard-4`: 4 vCPU, 12 GiB RAM, 20 GB disk), and referenced against the cytonic real-Fabric and Sunrise measurements in [`scale.md`](scale.md).*
+*Measured 2026-12-08 on `origin/hotspot` (`906ac7d9a`, merging `hotspot-lazyparse` `b0fe442e9` + `d81c7ace3` and `hotspot-floor` `dc80f590c`, H3 shims `70d9b323f`, Temurin JDK 25.0.5+8, `lowmem` profile) in agentbox (`standard-4`: 4 vCPU, 12 GiB RAM, 20 GB disk), and referenced against the cytonic real-Fabric and Sunrise measurements in [`scale.md`](scale.md).*
 
 ---
 
@@ -16,25 +16,28 @@ At the same time, [`scale.md`](scale.md) ("Sunrise's own footprint") supplies an
 - **Vanilla Fabric 0.20.1 + Minecraft 26.3 on the same 84-mod accepted pack** ends at **396.4 MiB RSS (`lowmem`, `11.38 s`)** or **805.7 MiB RSS (default flags, `9.89 s`)**, with a marginal cost of **0.09 MiB/mod** and **6.6 ms/mod** on `32 → 84` quiet mods.
 - **Honest framing:** Because Sunrise alone (~415 MiB idle) already exceeds vanilla Fabric `lowmem` at 84 mods (396 MiB `Done`), Decaf-side cuts alone cannot make Sunrise + Decaf beat vanilla Fabric `lowmem` at 84 mods — that requires Sunrise-side memory work too. Decaf's share still matters directly: every MiB cut from Decaf's floor and per-mod slope keeps Sunrise + Decaf well below default-flags vanilla Fabric (~806 MiB), preserves Sunrise's ~1 s engine boot advantage, and determines whether giant 200+ modpacks fit on 2–4 GiB low-end hardware without swapping or OOMing.
 
-### Headline Wins in Pass 2 (`906ac7d9a` → `a35d637ba`, 5 Commits on `hotspot-optplan2`)
+### Headline Wins in Pass 2 (`906ac7d9a` → `83056c340`, Pass 2 + Fix Round on `hotspot-optplan2`)
 
-All five commits are cleanly rebased onto `origin/hotspot` (`906ac7d9a`), measured interleaved (median of 3, `lowmem`, no archive):
+All code commits are stacked cleanly on `origin/hotspot` (`906ac7d9a`), re-measured interleaved after the review fix round (median of 3, `lowmem`, no archive):
 
-| Metric | `origin/hotspot` (`906ac7d9a`) | Pass-2 HEAD (`a35d637ba`) | Δ |
+| Metric | `origin/hotspot` (`906ac7d9a`) | Pass-2 Final (`83056c340`) | Δ |
 |---|---:|---:|---:|
-| **Resolve-only RSS, N=200** | 122.57 MiB | **80.71 MiB** | **−41.85 MiB (−34.1%)** |
-| **Resolve-only slope, 10 → 200** | 0.446 MiB/mod | **0.265 MiB/mod** | **−40.6%** |
-| **10-mod warm RSS / GC-RSS** | 131.99 / 132.68 MiB | **116.82 / 117.57 MiB** | **−15.17 / −15.12 MiB** |
-| **10-mod warm startup** | 1,128 ms | **906 ms** | **−222 ms (−19.7%)** |
-| **84-mod cold RSS / GC-RSS** | 186.77 / 178.46 MiB | **169.88 / 157.97 MiB** | **−16.89 / −20.50 MiB** |
-| **84-mod warm RSS / GC-RSS** | 166.71 / 167.70 MiB | **152.66 / 153.50 MiB** | **−14.05 / −14.19 MiB** |
-| **200-mod cold RSS / GC-RSS / HWM** | 333.36 / 296.26 / 341.64 MiB | **303.34 / 244.18 / 309.58 MiB** | **−30.02 / −52.08 (−17.6%) / −32.06 MiB** |
-| **200-mod warm RSS / GC-RSS / HWM** | 291.44 / 280.58 / 295.59 MiB | **264.86 / 247.57 / 267.76 MiB** | **−26.57 / −33.01 (−11.8%) / −27.82 MiB** |
-| **200-mod live Java heap (cold / warm)** | 37.2 / 29.2 MiB | **25.4 / 23.0 MiB** | **−11.8 (−31.7%) / −6.2 MiB (−21.2%)** |
-| **200-mod `malloc` in use (cold / warm)** | 107.3 / 105.4 MiB | **68.7 / 72.7 MiB** | **−38.6 (−36.0%) / −32.7 MiB (−31.0%)** |
-| **Cold GC-RSS slope `32 → 84` / `10 → 200`** | 0.256 / 0.812 MiB/mod | **0.202 / 0.632 MiB/mod** | **−21.1% / −22.2%** |
-| **Warm GC-RSS slope `10 → 200`** | 0.778 MiB/mod | **0.684 MiB/mod** | **−12.1%** |
-| **`Component#getString` (lane, CPU 3)** | 4,757 ns | **1,105 ns** | **−76.8% (4.30× faster)** |
+| **Resolve-only RSS, N=200** | 122.86 MiB | **84.84 MiB** | **−38.03 MiB (−31.0%)** |
+| **Resolve-only slope, 10 → 200** | 0.449 MiB/mod | **0.291 MiB/mod** | **−35.3%** |
+| **10-mod warm RSS / GC-RSS** | 132.07 / 133.05 MiB | **116.35 / 117.17 MiB** | **−15.72 / −15.89 MiB** |
+| **10-mod warm startup** | 1,147 ms | **949 ms** | **−198 ms (−17.3%)** |
+| **84-mod cold RSS / GC-RSS** | 187.01 / 178.52 MiB | **171.92 / 157.76 MiB** | **−15.09 / −20.76 MiB** |
+| **84-mod cold startup (empty facts cache / cached `facts.bin`)** | 3,555 / 3,562 ms | **3,633 / 3,283 ms** | **+77 ms (+2.2%) / −279 ms (−7.8%)** |
+| **84-mod warm RSS / GC-RSS / startup** | 166.53 / 167.55 MiB / 2,555 ms | **151.16 / 152.00 MiB / 2,477 ms** | **−15.37 / −15.54 MiB / −79 ms (−3.1%)** |
+| **200-mod cold RSS / GC-RSS / HWM** | 340.09 / 296.49 / 347.88 MiB | **304.61 / 251.92 / 310.89 MiB** | **−35.47 / −44.57 (−15.0%) / −36.99 MiB** |
+| **200-mod cold startup (empty facts cache / cached `facts.bin`)** | 10,640 / 10,481 ms | **10,508 / 10,434 ms** | **−132 ms (−1.2%) / −47 ms (−0.4%)** |
+| **200-mod warm RSS / GC-RSS / HWM** | 291.77 / 280.96 / 296.14 MiB | **266.07 / 249.25 / 269.05 MiB** | **−25.71 / −31.71 (−11.3%) / −27.09 MiB** |
+| **200-mod warm startup** | 7,612 ms | **7,409 ms** | **−203 ms (−2.7%)** |
+| **200-mod live Java heap (cold / warm)** | 37.5 / 29.2 MiB | **25.6 / 23.2 MiB** | **−11.9 (−31.7%) / −6.0 MiB (−20.5%)** |
+| **200-mod `malloc` in use (cold / warm)** | 107.3 / 105.4 MiB | **68.7 / 72.6 MiB** | **−38.6 (−36.0%) / −32.8 MiB (−31.1%)** |
+| **Cold GC-RSS slope `32 → 84` / `10 → 200`** | 0.245 / 0.811 MiB/mod | **0.203 / 0.671 MiB/mod** | **−17.3% / −17.2%** |
+| **Warm GC-RSS slope `32 → 84` / `10 → 200`** | 0.231 / 0.778 MiB/mod | **0.177 / 0.695 MiB/mod** | **−23.4% / −10.7%** |
+| **`Component#getString` (lane, CPU 3)** | 4,783 ns | **1,057 ns** | **−77.9% (4.53× faster)** |
 | **H8 70-jar Parity Board & Resolve Decisions** | baseline | **70/70 jars, 0 diffs; byte-identical decisions** | **exact parity** |
 
 ### Absolute Honesty & Strict Allow-List Rule
@@ -146,7 +149,7 @@ After Commits 1 and 2, the remaining **`35.61 MiB`** of live post-resolve Rust `
 
 Before Pass 2 (`906ac7d9a`), Java-side live heap at N=200 was **`37.2 MiB` cold / `29.2 MiB` warm**. Pass-2 HPROF/histogram analysis pinpointed four drivers (three fixed in Pass 2, one queued for Pass 3):
 
-1. **Leaked `URLJarFile`s via `ModClassLoader.getResourceAsStream` (Fixed in Commit 4):** `URLClassLoader.getResourceAsStream` called `url.openConnection()`, permanently caching **56 mod `URLJarFile`s in HotSpot's static `sun.net.www.protocol.jar.JarFileFactory`** (`~9.5 MiB` cold / `~3.5 MiB` warm Java heap + `~7.7 MiB` cold / `~2.0 MiB` warm native `libzip` buffers at N=200). Overriding `getResourceAsStream` to route through `openResource` → `JarIndex`'s bounded 16-jar LRU cut cold N=200 live heap **`35.1 → 25.6 MiB` (−9.5 MiB)** and cold GC-RSS **`−16.59 MiB`**.
+1. **Leaked `URLJarFile`s via `ModClassLoader.getResourceAsStream` (Fixed in Commit 4 + `e1d090aa6`):** `URLClassLoader.getResourceAsStream` called `url.openConnection()` with default `useCaches=true`, permanently caching **56 mod `URLJarFile`s in HotSpot's static `sun.net.www.protocol.jar.JarFileFactory`** (`~9.3 MiB` cold / `~3.5 MiB` warm Java heap + `~7.8 MiB` cold / `~2.2 MiB` warm native `libzip` buffers at N=200). The initial Commit 4 (`02dc5e6a3`) returned `JarIndex.open`'s `ByteArrayInputStream`, which broke JDK stream observability (`getClass()`, `markSupported()`, read-after-`loader.close()`). Follow-up commit `e1d090aa6` restored JDK-exact `JarURLConnection$JarURLInputStream` via `conn.setUseCaches(false)` plus weak close tracking in `ModClassLoader.close()` (while keeping internal class-loading and `ShimFields.read` reads on `openResource`). Re-measuring 3-way interleaved (`pre-C4` vs `C4-buffered` vs `C4-jdk-exact`) proves **100% of the live heap (`−9.3 MiB` cold / `−3.5 MiB` warm) and native `malloc` (`−7.8 MiB` cold / `−2.2 MiB` warm) win came from avoiding `JarFileFactory` caching**, not from `ByteArrayInputStream` buffering (cold N=200 GC-RSS is `−20.74 MiB` JDK-exact vs `−25.14 MiB` buffered; warm N=200 GC-RSS is `−4.79 MiB` vs `−4.35 MiB`; cold N=200 wall time adds `~+379 ms` vs `pre-C4` / `+669 ms` vs buffered due to per-stream uncached `JarFile` opens).
 2. **`ShimFields.Index.classes` (Fixed in Commit 2):** Eagerly held 20,791 shim class names in Java (`~2.0 MiB` fixed floor) — eliminated via JNI `Bridge.tryIsShim` into Rust's mmap `Facts`.
 3. **`Lambdas` `MutableCallSite` + strong `SITES` map (Fixed in Commit 3):** Held strong `Class<?>` keys (ClassLoader GC leak) and eager formatted strings. Replaced with compact lazy `Site` (`182 KB` across 3,801 sites at N=200) in `WeakHashMap<Class<?>, Site>` (`172 KB`), saving `−0.6 MiB` live heap and `−11` classes at N=200.
 4. **`Boundary$Site` (`Boundary.java:243-321`, Open for Pass 3):** At N=200, live histo retains **`3,936` `MutableCallSite`s**, **`10,615` `MemberName`s**, **`7,302` `Species_L`**, **`5,317` `Species_LL`**, and **two anonymous `ClassValue` instances (`targets` + `memberRules`) on every `Boundary$Site`** (`~2–4 MiB` live heap + metaspace + C1 code). Deferred to Pass 3 to avoid colliding with `hotspot-fileio` on `Boundary.java`.
@@ -159,15 +162,18 @@ Before Pass 2 (`906ac7d9a`), Java-side live heap at N=200 was **`37.2 MiB` cold 
 
 ## 5. Startup Time, Bridge Latency, and Tick Profiles
 
-### A. Startup Breakdown (`906ac7d9a` → `a35d637ba`)
+### A. Startup Breakdown (`906ac7d9a` → `83056c340`)
 
-On warm launches (where `facts.bin` and the rewrite cache are present), Pass 2 cut startup across every pack size:
-- **N=10 warm:** `1,128 → 906 ms` (**−222 ms, −19.7%**) — `seed 237 → 132 ms`, `open 420 → 390 ms`.
-- **N=32 warm:** `1,928 → 1,664 ms` (**−265 ms, −13.7%**) — `seed 546 → 479 ms`, `open 542 → 484 ms`, `entry 719 → 680 ms`.
-- **N=84 warm:** `2,646 → 2,497 ms` (**−149 ms, −5.6%**) — `seed 1,067 → 993 ms`, `open 604 → 580 ms`.
-- **N=200 warm:** `7,454 → 7,330 ms` (**−123 ms, −1.6%**) — `open 962 → 904 ms`.
+On **warm launches** (both `facts.bin` and rewrite cache present), Pass 2 cut startup across every pack size:
+- **N=10 warm:** `1,147 → 949 ms` (**−198 ms, −17.3%**) — `seed 229 → 138 ms`, `open 443 → 402 ms`.
+- **N=32 warm:** `1,945 → 1,741 ms` (**−203 ms, −10.4%**) — `seed 587 → 531 ms`, `open 523 → 491 ms`.
+- **N=84 warm:** `2,555 → 2,477 ms` (**−79 ms, −3.1%**) — `open 592 → 555 ms`, `entry 823 → 786 ms`.
+- **N=200 warm:** `7,612 → 7,409 ms` (**−203 ms, −2.7%**) — `open 1,009 → 970 ms`, `entry 2,750 → 2,577 ms`.
 
-*(Cold note: in `bench_commit.py`, the cold cell empties both the rewrite cache and the `facts.bin` cache, so cold `seed` pays a one-time `~110–130 ms` to compile `facts.txt → facts.bin` once per H3 shim release; every subsequent launch — even a cold rewrite launch of a brand-new modpack — hits `facts.bin` and saves `~105 ms`.)*
+**Cold startup timing (honest accounting of empty `facts.bin` cache vs cached `facts.bin`):**
+- When **both** the rewrite cache and the `facts.bin` cache are cleared (first launch ever on a new H3 shim release), `seed` pays a one-time `~200–230 ms` to compile `facts.txt → facts.bin` (descriptor validation + XXH64 checksum + atomic write + mmap) plus arena rehoming. That makes pure-cold launches slightly slower at mid-size packs — **N=32 cold `2,647 → 2,721 ms (+74 ms, +2.8%)`** and **N=84 cold `3,555 → 3,633 ms (+77 ms, +2.2%)`** (Neon's review spot-check measured `4,759 → 4,992 ms, +4.9%` on `ede200be0`) — while **N=10 cold is flat (`1,595 → 1,597 ms, +0.1%`)** and **N=200 cold is faster (`10,640 → 10,508 ms, −132 ms, −1.2%`)** because `open` (`−92 ms`) and `entry` (`−209 ms`) savings outweigh `seed` (`+203 ms`).
+- Once `facts.bin` has been compiled once for that H3 shim release, **cold-rewrite launches of a brand-new modpack** hit `facts.bin` immediately and are faster at both N=84 (**`3,562 → 3,283 ms, −279 ms, −7.8%`**) and N=200 (**`10,481 → 10,434 ms, −47 ms, −0.4%`**).
+- **`facts.bin` v2 whole-file XXH64 checksum cost (`1f5532f33`):** On the pinned H3 Fabric `facts.bin` (`10.15 MiB`, `10,641,952 bytes`), pure-Rust streaming XXH64 verification takes **`1.42 ms` median (`7.51 GB/s`)**; total `mmap + XXH64 verify + MADV_DONTNEED` takes **`1.79 ms` median** (`1.59–2.76 ms`), and `madvise(MADV_DONTNEED)` immediately drops the scan's `+10.22 MiB` clean file-backed page-table entries back to **`+0.07 MiB`** process RSS while leaving the pages warm in the kernel page cache.
 
 Remaining N=200 warm startup breakdown (`~7.3 s`):
 1. **Resolve (`~3.7 s`, 50%):** `parse` (`963 ms`, inflating/scanning 67k class summaries), `seed` (`775 ms`, building `LinkedClassTable`), `nested` (`312 ms`, re-extracting 68 JiJ jars to a new `/tmp/decaf-fabric-<pid>/` on every launch — eliminated by a persistent content-addressed JiJ cache), `decisions` (`261 ms`), `bootstrap` (`183 ms`), `entrypoint_checks` (`140 ms`).
@@ -201,10 +207,10 @@ Weighted by **memory first (per-mod slope, then fixed floor), then startup time,
 | Rank | Lever (Pass-1 Ref) | Status | Evidence | Win (Memory / Time / Latency) | Honesty & Allow-List Discipline | Effort | Owner |
 |---:|---|---|---|---|---|---|---|
 | **P2-1** | **Ephemeral `decaf-resolve` thread + mmap `rehome_after_resolve_with` + linked resource & `LinkedClassTable.jars` dedup** *(new in Pass 2)* | **measured — Done (Commit 1, `e00a5b92e`)** | `bench-c1.json` + `malloc_info`: 84.7 MiB free across 6 arenas → compacted onto clean arena | Resolve N=200 **−26.0 MiB** RSS (`−6.8` malloc); Cold N=200 **−16.6 MiB** RSS / **−17.1** GC-RSS / **−18.1** HWM; Warm N=200 **−13.9** RSS / **−212 ms** | **None** — exact data preserved; byte-identical decisions, 70/70 parity 0 diffs | Done | H4 / H5a / H9 |
-| **P2-2** | **Atomic content-hashed mmap `facts.bin` + sparse 2-level `Routes` + lazy `ShimFields.Index.classes` via `Bridge.tryIsShim`** *(Pass 1 #6a)* | **measured — Done (Commit 2, `8f1397c03`)** | `bench-c2.json`: `Facts` `8.2 MiB` + `Routes` `10.7 MiB` + `ShimFields` `2.0 MiB` → `10.6 KiB` sparse + read-only mmap | **−13.1 to −15.8 MiB RSS** fixed floor at ALL sizes (`10/32/84/200`, cold & warm), `malloc −26.8 MiB`, **−177 ms** N=10 / **−364 ms** N=200 warm | **None** — strict digest allow-list + exact descriptor validation before writing; 169k-row equivalence test + 70/70 parity 0 diffs | Done | H2 / H3 / H6 |
-| **P2-3** | **`ModClassLoader.getResourceAsStream` via `JarIndex` 16-jar LRU + zero-alloc `FabricClassLoader.parentFirst`** *(new leak + Pass 1 #14a)* | **measured — Done (Commit 4, `02dc5e6a3`)** | `bench-c4.json`: closes 56 leaked `URLJarFile`s in `JarFileFactory`; eliminates JFR #1 `String.startsWith` (4.8%) | Cold N=200 **−16.6 MiB GC-RSS** (`−9.5` live heap, `−7.7` malloc); Warm N=200 **−6.0 MiB GC-RSS** (`−3.5` heap); Cold N=84 **−6.1 MiB** GC-RSS | **None** — strict dot-absence allow-list in `parentFirstInternal`, exact `JarIndex` lookup; `ParentFirstProbe` + `IndexProbe` + 70/70 parity 0 diffs | Done | H5a / H9 |
-| **P2-4** | **`Lambdas.metafactory` `ConstantCallSite` fast path + lazy compact `Site` in `WeakHashMap`** *(Pass 1 #9)* | **measured — Done (Commit 3, `9fef86c35`)** | `bench-c3.json`: fixes `ClassLoader` GC leak; avoids `MutableCallSite` + `filterReturnValue` on non-capturing lambdas | Cold N=200 **−7.0 MiB** RSS / **−6.0** GC-RSS / **−0.6** heap / `−11` classes; Warm N=200 **−1.9** RSS / **−2.3** GC-RSS | **None** — strict `!fresh && real instanceof ConstantCallSite && singleton.getClass().isSynthetic()` allow-list; `BridgeProbe` + 70/70 parity 0 diffs | Done | H2 / H6 |
-| **P2-5** | **Per-target `DirectModel` allow-list (`can_direct_dispatch`) + `ComponentText` & `Vec3iCoord` fast paths** *(Pass 1 #12)* | **measured — Done (Commit 5, `a35d637ba`)** | `session_bench.sh` + 10/10 `hotspot_api` tests | **`Component#getString` (lane) `4,757 → 1,105 ns` (−76.8%, 4.30×)**, **`Component.literal` `−9.7%` boxed / `−5.5%` lane**; unlocks all 10 `DirectModel` families on multi-mod sessions; 0 memory overhead | **None** — strict per-target allow-list (hooks, shape probes, counted strings, unknown obs, primary/linked/mixin/unloadable classes); 10/10 unit tests + 70/70 parity 0 diffs | Done | H4 |
+| **P2-2** | **Atomic content-hashed mmap `facts.bin` v2 (XXH64 checksum + `MADV_DONTNEED` + defence-in-depth bounds) + sparse 2-level `Routes` + lazy `ShimFields.Index.classes` via `Bridge.tryIsShim` (`native::boundary` + `InCall`/`try_lock`)** *(Pass 1 #6a)* | **measured — Done (Commit 2 `8f1397c03` + Fix `1f5532f33`)** | `bench-c2.json` + XXH64 microbench (`1.42 ms` hash / `1.79 ms` total, `+0.07 MiB` RSS after `MADV_DONTNEED`) | **−13.1 to −15.8 MiB RSS** fixed floor at ALL sizes (`10/32/84/200`, cold & warm), `malloc −26.8 MiB`, **−177 ms** N=10 / **−364 ms** N=200 warm; `facts.bin` XXH64 verify adds `1.79 ms` | **None** — strict digest allow-list, whole-file XXH64 verified before trusting `ROUTES_VALIDATED`, `hash_cap > member_count`, bounded probes, fallible decoding, non-panicking lazy `Routes::get`, re-entrant-safe `Bridge.isShim`; 4 adversarial corruption tests + forged-checksum tests + 169k-row equivalence + 70/70 parity 0 diffs | Done | H2 / H3 / H6 |
+| **P2-3** | **Leak-free JDK-exact `ModClassLoader.getResourceAsStream` (`setUseCaches(false)` + weak close tracking) + zero-alloc `FabricClassLoader.parentFirst`** *(new leak + Pass 1 #14a)* | **measured — Done (Commit 4 `02dc5e6a3` + Fix `e1d090aa6`)** | 3-way interleaved `pre-C4` vs `C4-buf` vs `C4-jdk`: closes 56 leaked `URLJarFile`s in `JarFileFactory` while returning genuine `JarURLConnection$JarURLInputStream`; eliminates JFR #1 `String.startsWith` (4.8%) | Cold N=200 **−20.7 MiB GC-RSS** (`−9.3` live heap, `−7.8` malloc, `+379 ms` cold time from uncached opens); Warm N=200 **−4.8 MiB GC-RSS** (`−3.5` heap, `−2.2` malloc); Cold N=84 **−4.3 MiB** GC-RSS (`−84 ms`) | **None** — genuine JDK `JarURLInputStream` (`getClass()`, `markSupported() == false`, `available()`, read-after-`loader.close()` `IOException: Stream closed` verified side-by-side against `URLClassLoader` in `IndexProbe`); strict dot-absence allow-list in `parentFirstInternal`; 70/70 parity 0 diffs | Done | H5a / H9 |
+| **P2-4** | **`Lambdas.metafactory` `ConstantCallSite` fast path + lazy compact `Site` in `WeakHashMap`** *(Pass 1 #9)* | **measured — Done (Commit 3 `9fef86c35` + Tests `83056c340`)** | `bench-c3.json`: fixes `ClassLoader` GC leak; avoids `MutableCallSite` + `filterReturnValue` on non-capturing lambdas | Cold N=200 **−7.0 MiB** RSS / **−6.0** GC-RSS / **−0.6** heap / `−11` classes; Warm N=200 **−1.9** RSS / **−2.3** GC-RSS | **None** — strict `!fresh && real instanceof ConstantCallSite && singleton.getClass().isSynthetic()` allow-list; `BridgeProbe` verifies `altMetafactory`, `ModClassLoader` GC-unload `SITES` shrink, and 8-thread concurrent `keyOf`/`metafactory`; 70/70 parity 0 diffs | Done | H2 / H6 |
+| **P2-5** | **Per-target `DirectModel` allow-list (`can_direct_dispatch`, receiver + handle args) + `ComponentText` & `Vec3iCoord` fast paths** *(Pass 1 #12)* | **measured — Done (Commit 5 `a35d637ba` + Fix `a8223ffdc`)** | `session_bench.sh` + 11/11 `hotspot_api` unit tests | **`Component#getString` (lane) `4,783 → 1,057 ns` (−77.9%, 4.53×)**, **`Component.literal` (lane) `−9.4%`**; unlocks all 10 `DirectModel` families on multi-mod sessions with identical `StdHost` call logs; 0 memory overhead | **None** — strict per-target allow-list (hooks, shape probes, counted strings, unknown obs, primary/linked/mixin/unloadable classes on both receiver and handle args); all 10 families asserted for identical `StdHost::calls()` log; 70/70 parity 0 diffs | Done | H4 |
 | **1 (Next)** | **Fabric post-resolve `LinkedClassTable.classes` drop / flat on-demand jar index** *(Pass 1 #2 — 60% of remaining Rust heap)* | **estimated** | `35.6 MiB` post-resolve live malloc at N=200 holds `56,641` dormant `LinkedClass` entries (`~20–22 MiB` + `~4.6 MiB` `pool_text`); `revived == 0` on every pack | **−22 to −30 MiB RSS at N=200**, **−5 to −7 MiB at N=84**; cuts `32 → 84` slope from `~0.20–0.25` toward **`~0.11–0.13 MiB/mod`** | **Low** — replace eager `BTreeMap<Arc<str>, Arc<Slot>>` with a compact flat `(jar_id, entry_offset)` table after `entrypoint_checks`, reviving lazily from disk if a host model ever calls `ensure_class` | Medium (3–4 d) | H4 / H5a |
 | **2 (Next)** | **Compact `Annotation` / `AnnotationValue` storage** ([`lib.rs`](../../crates/horizon-native-java/src/lib.rs#L606-L624): `Box<[(PoolText, AnnotationValue)]>`, drop `BTreeMap` + duplicate `order: Vec<String>`) | **estimated** | `heaptrack` N=200 resolve: `18,473` `BTreeMap`s consume **`9.42 MiB`** (`~535 B`/map) during parse/mixin-meta | **−8 to −12 MiB** peak resolve HWM & **−3 to −5 MiB** post-resolve RSS at N=200 | **None** — exact element order preserved naturally in the slice without a separate `order: Vec<String>` | Small (1–2 d) | H4 / H9 |
 | **3 (Next)** | **Hot/cold shim split or lazy on-demand shim generation (`#6b`)** (`tools/shimgen/`, `ModClassLoader.java`) | **estimated** | `-Xlog:class+load`: only **252 (1.2%)** of 20,791 shims load at N=10 and **363 (1.7%)** at N=200; `shims.jar` `ZipFile$Source` CEN holds **`~2.7 MiB`** live Java heap + **`~1.5 MiB`** native `libzip` | **−4 to −5 MiB fixed floor RSS** at every pack size (`10/32/84/200`) + **−20 to −30 ms** open | **Low** — exact identical shim bytecode generated/loaded lazily by internal name from `facts.bin` | Medium (4–5 d) | H3 / H1 |
@@ -242,19 +248,24 @@ Per [`optimisation-plan.md`](optimisation-plan.md#L219-L238), these remain rejec
 
 ---
 
-## 8. Prototype Results (5 Rebased Commits on `hotspot-optplan2`)
+## 8. Prototype Results (Pass 2 + Fix Round on `hotspot-optplan2`)
 
-Five self-contained commits (1 lever per commit) were developed, benchmarked incrementally (interleaved median of 3), and **rebased cleanly onto `origin/hotspot` (`906ac7d9a`)**, touching zero `hotspot-fileio` or `hotspot-floor` conflict files (`archive.rs`, `vm.rs`, `MixinWeaver`/`Configs.java`, `FabricClassLoader.lookUp`, `Policy.java`, `sandbox.rs`, `FileStreams.java`, `Models.java`, `Boundary.java`, `tools/hotspot_pack_bench.py`, `tools/hotspot_parity.py`). Every `crates/horizon-native-java/src/` edit is vendored identically into `mod/src/runtime/` (`tools/vendor.py --check`).
+Five self-contained Pass-2 commits (1 lever per commit) plus four targeted review fix commits are stacked cleanly on `origin/hotspot` (`906ac7d9a`), touching zero `hotspot-fileio` or `hotspot-floor` conflict files (`archive.rs`, `vm.rs`, `MixinWeaver`/`Configs.java`, `FabricClassLoader.lookUp`, `Policy.java`, `sandbox.rs`, `FileStreams.java`, `Models.java`, `Boundary.java`, `tools/hotspot_pack_bench.py`, `tools/hotspot_parity.py`). Every `crates/horizon-native-java/src/` edit is vendored identically into `mod/src/runtime/` (`tools/vendor.py --check`).
 
 ### A. Commit Inventory & Shared Files Touched
 
 | # | Commit (on `906ac7d9a`) | Summary | Shared Files Touched (Workstream Owner) |
 |---:|---|---|---|
 | **1** | `e00a5b92e` | Ephemeral `decaf-resolve` thread + mmap `rehome_after_resolve_with` + linked resource & `LinkedClassTable.jars` dedup | `crates/decaf-hotspot/src/{loader/fabric.rs,scale.rs}` (H5a/H9); `crates/horizon-native-java/src/{interface_mixins.rs,interner.rs,jar_bytes.rs,jar_classes.rs,lazy_jar_tests.rs,lib.rs,linked_resources.rs,reflect_override.rs,resource_bytes.rs}` + vendored `mod/src/runtime/` (H4/H9) |
-| **2** | `8f1397c03` | Atomic content-hashed mmap `facts.bin` (`DCFB0001..DCFBEND1`), sparse 2-level 256-slot `OnceLock` `Routes`, `Bridge.tryIsShim` + lazy `ShimFields.Index.classes` | `crates/decaf-hotspot/java/decaf/rt/{Bridge.java,ModClassLoader.java,ShimFields.java,sandbox/fixtures/CacheProbe.java}` (H2/H5a/H6); `crates/decaf-hotspot/src/{bridge/{bench.rs,mod.rs,routes.rs},embed.rs,facts.rs,loader/run.rs}` (H2/H3/H5a/H10) |
+| **2** | `8f1397c03` | Atomic content-hashed mmap `facts.bin`, sparse 2-level 256-slot `OnceLock` `Routes`, `Bridge.tryIsShim` + lazy `ShimFields.Index.classes` | `crates/decaf-hotspot/java/decaf/rt/{Bridge.java,ModClassLoader.java,ShimFields.java,sandbox/fixtures/CacheProbe.java}` (H2/H5a/H6); `crates/decaf-hotspot/src/{bridge/{bench.rs,mod.rs,routes.rs},embed.rs,facts.rs,loader/run.rs}` (H2/H3/H5a/H10) |
 | **3** | `9fef86c35` | `Lambdas` `ConstantCallSite` fast path (`!fresh && real instanceof ConstantCallSite && singleton.getClass().isSynthetic()`) + lazy compact `Site` in `WeakHashMap<Class<?>, Site>` + `!cls.isSynthetic()` fast guard | `crates/decaf-hotspot/java/decaf/rt/Lambdas.java` (H2/H6); `crates/decaf-hotspot/src/bridge/{bench.rs,fixtures/BridgeProbe.java}` (H2) |
-| **4** | `02dc5e6a3` | Route `ModClassLoader.getResourceAsStream` via `openResource` → `JarIndex` 16-jar LRU (closes 56 leaked `URLJarFile`s) + zero-alloc `FabricClassLoader.parentFirst` (`parentFirstResource`/`parentFirstInternal`, strict dot-absence guard) | `crates/decaf-hotspot/java/decaf/rt/{ModClassLoader.java,fabric/FabricClassLoader.java,fabric/fixtures/ParentFirstProbe.java,fixtures/IndexProbe.java}` (H5a); `crates/decaf-hotspot/tests/{jar_index.rs,mixin.rs}` (H5a/H7/H9) |
+| **4** | `02dc5e6a3` | Initial `ModClassLoader.getResourceAsStream` leak fix + zero-alloc `FabricClassLoader.parentFirst` (`parentFirstResource`/`parentFirstInternal`, strict dot-absence guard) | `crates/decaf-hotspot/java/decaf/rt/{ModClassLoader.java,fabric/FabricClassLoader.java,fabric/fixtures/ParentFirstProbe.java,fixtures/IndexProbe.java}` (H5a); `crates/decaf-hotspot/tests/{jar_index.rs,mixin.rs}` (H5a/H7/H9) |
 | **5** | `a35d637ba` | Per-target `DirectModel` allow-list (`Runtime::can_direct_dispatch`, fast-guarded `!counted_strings.is_empty()`), `DirectModel::ComponentText`, `DirectModel::Vec3iCoord`, array-view pull before `ShapeUnion` | `crates/horizon-native-java/src/{hotspot_api.rs,interface_mixins.rs,jar_server_values.rs,mixin_class_loading.rs}` + vendored `mod/src/runtime/` (H4) |
+| **6** | `ede200be0` | Initial Pass-2 optimisation plan & benchmark report | `docs/hotspot/optimisation-plan-2.md` |
+| **7 (Fix C2)** | `1f5532f33` | Wrap `Bridge.isShim` in `native::boundary` + `ThreadContext::InCall` & `STATE.try_lock()` guards (+ JNI re-entrancy test); bump `facts.bin` to v2 (`DCFB0002..DCFBEND2`) with whole-file XXH64 checksum (`1.42 ms` / `1.79 ms` total with `MADV_DONTNEED`), `hash_cap > member_count`, bounded probes, fallible decoding, non-panicking lazy `Routes::get`, and all 4 adversarial corruption + forged-checksum tests | `crates/decaf-hotspot/src/{bridge/{bench.rs,mod.rs,routes.rs},facts.rs}` (H2/H3) |
+| **8 (Fix C4)** | `e1d090aa6` | Keep `ModClassLoader.getResourceAsStream` JDK-exact (`URLConnection.setUseCaches(false)` returning genuine `JarURLConnection$JarURLInputStream`, weak stream tracking closed on `ModClassLoader.close()`; internal `ShimFields.read` uses `openResource`) + side-by-side `URLClassLoader` stream parity probe in `IndexProbe` | `crates/decaf-hotspot/java/decaf/rt/{ModClassLoader.java,ShimFields.java,fixtures/IndexProbe.java}` (H5a) |
+| **9 (Fix C5)** | `a8223ffdc` | Route host `GameValue("block-pos/...")` `DirectModel::Vec3iCoord` through `plain_host_call` so `StdHost::record` call logs match general dispatch identically; check runtime classes / declared types / game-handle types of handle `args` in `can_direct_dispatch`; assert identical `StdHost::calls()` log across all 10 `DirectModel` families | `crates/horizon-native-java/src/hotspot_api.rs` + vendored `mod/src/runtime/hotspot_api.rs` (H4) |
+| **10 (Fix C3)** | `83056c340` | Add `Lambdas.siteCount()` + `BridgeProbe` tests proving `Lambdas.SITES` shrinks after a `ModClassLoader` defining non-capturing and capturing lambdas is closed and GC'd, plus an 8-thread concurrent `Lambdas.keyOf` / `metafactory` stress test | `crates/decaf-hotspot/java/decaf/rt/Lambdas.java`, `crates/decaf-hotspot/src/bridge/{bench.rs,fixtures/BridgeProbe.java}` (H2/H6) |
 
 ### B. Incremental Per-Commit Progression (Interleaved Median of 3, Each Commit vs Its Direct Parent)
 
@@ -266,42 +277,61 @@ Five self-contained commits (1 lever per commit) were developed, benchmarked inc
 | **C4 (`02dc5e6a3`)** vs C3 | `86.9→86.2` (−0.8) | `310.3→307.3` (**−3.0**) / `265.4→248.8` (**−16.6**) | `35.1→25.6` (**−9.5**) | `116.6→116.3` (−0.3) / **−56 ms** | `152.8→152.4` (−0.4) / `−0.6` | `259.1→258.2` (−0.9) / `247.0→241.0` (**−6.0**) | `26.5→23.0` (**−3.5**) / `74.6→72.6` (**−2.0**) |
 | **C5 (`a35d637ba`)** vs C4 | `84.0→87.4` *(mal 35.60→35.60)* | `300.2→303.0` *(heap/mal 0)* | `25.4→25.4` (0) | `116.7→115.7` (−1.0) / `−12 ms` | `152.5→152.5` (0) / `0` | `268.0→268.1` (0) / `250.9→250.9` (0) | `23.0→23.2` / `72.5→72.9` *(bridge latency lever)* |
 
-### C. Cumulative Matrix: `origin/hotspot` (`906ac7d9a`) vs Pass-2 HEAD (`a35d637ba`)
+#### Re-Measuring Commit 4 After Restoring JDK-Exact Resource Streams (`e1d090aa6`)
 
-Interleaved median of 3 in `decaf-hs-optplan2` (`lowmem`, no archive). Every resolve decision file is byte-identical (`dec=OK`) and every launch census (`entrypoints`, `failed`, `counted`, `refused`, `registrations`) is identical (`census=OK`).
+To separate the memory win of avoiding `JarFileFactory` caching (`setUseCaches(false)`) from the earlier `ByteArrayInputStream` buffering (`02dc5e6a3`), all three Java runtimes were benchmarked **3-way interleaved** on the identical final Rust binary (`83056c340`, `facts.bin` warm, `lowmem`, median of 3):
 
-#### Resolve-Only (`DECAF_RESOLVE_ONLY=1`)
+| Pack | Mode | `pre-C4` (`9fef86c35`) GC-RSS / Heap / `malloc` / ms | `C4-buffered` (`02dc5e6a3`) GC-RSS (Δ) / Heap / `malloc` / ms | `C4-jdk-exact` (`e1d090aa6`) GC-RSS (Δ) / Heap / `malloc` / ms |
+|---:|---|---:|---:|---:|
+| **10** | cold | `126.12` / `10.4` / `20.6` / `1,400` | `124.69` (−1.43) / `9.6` / `20.1` / `1,309` | **`123.62` (−2.50)** / **`9.7`** / **`20.2`** / **`1,248`** |
+| **10** | warm | `117.57` / `9.5` / `19.6` / `912` | `116.95` (−0.62) / `9.3` / `19.4` / `921` | **`117.01` (−0.56)** / **`9.3`** / **`19.4`** / `935` |
+| **84** | cold | `161.91` / `15.1` / `34.2` / `3,473` | `157.98` (−3.93) / `13.2` / `30.9` / `3,368` | **`157.58` (−4.33)** / **`13.2`** / **`31.1`** / **`3,389`** |
+| **84** | warm | `152.62` / `13.1` / `31.1` / `2,531` | `152.15` (−0.47) / `12.4` / `30.4` / `2,445` | `153.41` (+0.79) / **`12.4`** / **`30.4`** / `2,509` |
+| **200** | cold | `271.26` / `34.9` / `76.5` / `11,036` | `246.12` (−25.14) / `25.6` / `68.7` / `10,746` | **`250.52` (−20.74)** / **`25.6` (−9.3)** / **`68.7` (−7.8)** / `11,415` *(+379 ms)* |
+| **200** | warm | `252.27` / `26.7` / `74.7` / `7,527` | `247.92` (−4.35) / `23.2` / `72.5` / `7,754` | **`247.48` (−4.79)** / **`23.2` (−3.5)** / **`72.5` (−2.2)** / `7,685` |
 
-| Pack | RSS MiB (Δ) | Peak HWM MiB (Δ) | `malloc` live MiB (Δ) | Time ms (Δ) | Decisions |
+**Honest conclusion:** **100% of Commit 4's live Java heap (`−9.3 MiB` cold / `−3.5 MiB` warm at N=200) and native `malloc` (`−7.8 MiB` cold / `−2.2 MiB` warm) win came from `setUseCaches(false)` preventing the 56-jar `JarFileFactory` leak**, not from `ByteArrayInputStream` buffering. On cold N=200, buffering had additionally saved `~4.4 MiB` of transient GC-RSS slack and `~669 ms` of wall time (`+379 ms` vs `pre-C4`) by reusing `JarIndex`'s 16-jar LRU instead of opening/closing a fresh `JarFile` per resource stream; warm N=200 GC-RSS (`−4.79 MiB`) and N=84 cold GC-RSS (`−4.33 MiB`) match or slightly beat the buffered version while keeping `getClass()`, `markSupported()`, `available()`, and read-after-`loader.close()` 100% JDK-exact.
+
+### C. Cumulative Matrix: `origin/hotspot` (`906ac7d9a`) vs Pass-2 Final (`83056c340`)
+
+Interleaved median of 3 in `decaf-hs-optplan2-fix` (`lowmem`, no archive). Every resolve decision file is byte-identical (`dec=OK`) and every launch census (`entrypoints`, `failed`, `counted`, `refusals`, `registrations`) is identical (`census=OK`).
+
+#### Resolve-Only (`DECAF_RESOLVE_ONLY=1`, cached `facts.bin` v2 with XXH64 + `MADV_DONTNEED`)
+
+| Pack | RSS MiB (Δ) | Peak HWM MiB (Δ) | `malloc` live MiB (Δ) | Time ms (Δ) | Decisions SHA-256 (prefix) |
 |---:|---:|---:|---:|---:|---|
-| **10** | `37.75 → 30.35` (**−7.40**) | `40.17 → 35.57` (−4.60) | `14.26 → 3.53` (**−10.73**) | `223.0 → 140.2` (**−82.8**) | identical |
-| **32** | `47.95 → 36.57` (**−11.38**) | `51.90 → 48.39` (−3.51) | `18.10 → 6.61` (**−11.49**) | `555.2 → 527.1` (−28.1) | identical |
-| **84** | `55.06 → 43.50` (**−11.56**) | `59.58 → 58.41` (−1.17) | `20.96 → 9.08` (**−11.88**) | `1,091.1 → 1,047.0` (−44.1) | identical |
-| **200** | `122.57 → 80.71` (**−41.85**, −34.1%) | `153.07 → 150.85` (−2.23) | `52.31 → 35.61` (**−16.70**) | `3,714.3 → 3,721.7` (+7.4) | identical |
+| **10** | `37.56 → 29.63` (**−7.93**) | `40.18 → 35.93` (−4.25) | `14.26 → 3.54` (**−10.72**) | `218.5 → 137.1` (**−81.4**) | identical (`813dc2366ea0`) |
+| **32** | `48.21 → 38.01` (**−10.20**) | `51.94 → 48.74` (−3.20) | `18.10 → 6.61` (**−11.49**) | `548.5 → 498.6` (−49.9) | identical (`16bc784e1152`) |
+| **84** | `55.15 → 42.33` (**−12.82**) | `59.54 → 57.70` (−1.84) | `20.97 → 9.08` (**−11.89**) | `1,070.7 → 1,055.1` (−15.6) | identical (`a11e78a60e92`) |
+| **200** | `122.86 → 84.84` (**−38.03**, −31.0%) | `153.09 → 150.93` (−2.16) | `52.31 → 35.60` (**−16.71**) | `3,717.8 → 3,800.5` (+82.7) | identical (`7d5a5c9f57b8`) |
 
-Resolve-only slopes: `10 → 200` dropped **`0.446 → 0.265 MiB/mod` (−40.6%)**; `32 → 84` is `0.137 → 0.133 MiB/mod`.
+Resolve-only slopes: `10 → 200` dropped **`0.449 → 0.291 MiB/mod` (−35.3%)**; `32 → 84` dropped **`0.133 → 0.083 MiB/mod`**.
 
-#### Full Launch (Cold & Warm)
+#### Full Launch (Cold, Cold-Rewrite with Cached `facts.bin`, & Warm)
 
 | Pack | Mode | Total ms (Δ) | Seed / Open / Entry ms | RSS entry MiB (Δ) | GC-RSS MiB (Δ) | Peak HWM MiB (Δ) | Heap live MiB | Meta MiB | `malloc` live MiB | `clsΔ` |
 |---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
-| **10** | cold | `1,462 → 1,437` (−25) | `217→339` / `413→394` / `736→693` | `143.07 → 126.64` (**−16.43**) | `142.02 → 124.04` (**−17.98**) | `143.22 → 126.79` (**−16.43**) | `12.2 → 9.6` | `13.6 → 13.6` | `48.0 → 20.1` | −16 |
-| **10** | warm | `1,128 → 906` (**−222**, −19.7%) | `237→132` / `420→390` / `347→350` | `131.99 → 116.82` (**−15.17**) | `132.68 → 117.57` (**−15.12**) | `131.99 → 116.87` (**−15.12**) | `11.3 → 9.3` | `13.2 → 13.2` | `47.1 → 19.4` | −14 |
-| **32** | cold | `2,647 → 2,656` (+8) | `567→698` / `547→488` / `1446→1425` | `172.75 → 156.97` (**−15.77**) | `165.17 → 147.49` (**−17.68**) | `173.25 → 157.64` (**−15.60**) | `15.2 → 12.3` | `19.3 → 19.3` | `56.8 → 27.3` | −16 |
-| **32** | warm | `1,928 → 1,664` (**−265**, −13.7%) | `546→479` / `542→484` / `719→680` | `154.54 → 139.36` (**−15.19**) | `155.26 → 140.16` (**−15.10**) | `155.00 → 139.99` (**−15.01**) | `13.7 → 11.4` | `19.0 → 19.0` | `55.0 → 26.9` | −14 |
-| **84** | cold | `3,445 → 3,663` (+218)* | `1063→1282` / `599→572` / `1720→1747` | `186.77 → 169.88` (**−16.89**) | `178.46 → 157.97` (**−20.50**) | `187.63 → 171.15` (**−16.48**) | `17.4 → 13.1` | `20.8 → 20.8` | `62.3 → 31.1` | −15 |
-| **84** | warm | `2,646 → 2,497` (**−149**, −5.6%) | `1067→993` / `604→580` / `835→864` | `166.71 → 152.66` (**−14.05**) | `167.70 → 153.50` (**−14.19**) | `167.40 → 153.98` (**−13.41**) | `15.0 → 12.5` | `20.5 → 20.5` | `59.3 → 30.5` | −16 |
-| **200** | cold | `10,952 → 10,815` (−137) | `3647→3819` / `1017→871` / `6125→6084` | `333.36 → 303.34` (**−30.02**) | `296.26 → 244.18` (**−52.08**, −17.6%) | `341.64 → 309.58` (**−32.06**) | `37.2 → 25.4` | `41.6 → 41.6` | `107.3 → 68.7` | −15 |
-| **200** | warm | `7,454 → 7,330` (−123) | `3585→3691` / `962→904` / `2701→2685` | `291.44 → 264.86` (**−26.57**) | `280.58 → 247.57` (**−33.01**, −11.8%) | `295.59 → 267.76` (**−27.82**) | `29.2 → 23.0` | `41.2 → 41.2` | `105.4 → 72.7` | −16 |
+| **10** | cold* | `1,595 → 1,597` (+2, +0.1%) | `240→374` / `439→431` / `764→760` | `143.37 → 129.02` (**−14.35**) | `142.33 → 124.34` (**−17.99**) | `143.63 → 129.38` (**−14.25**) | `12.2 → 9.7` | `13.6 → 13.6` | `48.0 → 20.1` | −14 |
+| **10** | warm | `1,147 → 949` (**−198**, −17.3%) | `229→138` / `443→402` / `371→366` | `132.07 → 116.35` (**−15.72**) | `133.05 → 117.17` (**−15.89**) | `132.75 → 116.73` (**−16.02**) | `11.3 → 9.3` | `13.2 → 13.2` | `47.1 → 19.5` | −15 |
+| **32** | cold* | `2,647 → 2,721` (+74, +2.8%) | `587→781` / `513→489` / `1412→1380` | `172.45 → 158.07` (**−14.38**) | `165.77 → 147.22` (**−18.55**) | `173.08 → 158.72` (**−14.36**) | `15.2 → 12.4` | `19.3 → 19.3` | `56.7 → 27.3` | −15 |
+| **32** | warm | `1,945 → 1,741` (**−203**, −10.4%) | `587→531` / `523→491` / `706→712` | `154.85 → 141.99` (**−12.86**) | `155.53 → 142.79` (**−12.74**) | `155.31 → 142.67` (**−12.64**) | `13.7 → 11.5` | `19.0 → 19.0` | `55.1 → 26.9` | −16 |
+| **84** | cold* | `3,555 → 3,633` (+77, +2.2%) | `1067→1294` / `617→574` / `1784→1726` | `187.01 → 171.92` (**−15.09**) | `178.52 → 157.76` (**−20.76**) | `187.73 → 173.16` (**−14.57**) | `17.4 → 13.2` | `20.8 → 20.8` | `62.3 → 30.7` | −15 |
+| **84** | cold (cached `facts.bin`) | `3,562 → 3,283` (**−279**, −7.8%) | `1085→970` / `607→522` / `1729→1724` | `187.02 → 171.16` (**−15.86**) | `178.50 → 156.82` (**−21.68**) | `187.80 → 172.44` (**−15.36**) | `17.4 → 13.2` | `20.8 → 20.8` | `62.3 → 30.8` | −14 |
+| **84** | warm | `2,555 → 2,477` (**−79**, −3.1%) | `1030→1052` / `592→555` / `823→786` | `166.53 → 151.16` (**−15.37**) | `167.55 → 152.00` (**−15.54**) | `167.48 → 152.47` (**−15.01**) | `15.0 → 12.4` | `20.5 → 20.5` | `59.1 → 30.4` | −17 |
+| **200** | cold* | `10,640 → 10,508` (−132, −1.2%) | `3625→3828` / `983→891` / `5905→5696` | `340.09 → 304.61` (**−35.47**) | `296.49 → 251.92` (**−44.57**, −15.0%) | `347.88 → 310.89` (**−36.99**) | `37.5 → 25.6` | `41.6 → 41.6` | `107.3 → 68.7` | −14 |
+| **200** | cold (cached `facts.bin`) | `10,481 → 10,434` (−47, −0.4%) | `3519→3565` / `969→939` / `5828→5758` | `341.15 → 308.99` (**−32.16**) | `296.92 → 250.12` (**−46.79**, −15.8%) | `349.35 → 316.54` (**−32.81**) | `37.6 → 25.9` | `41.6 → 41.6` | `107.3 → 68.7` | −15 |
+| **200** | warm | `7,612 → 7,409` (**−203**, −2.7%) | `3706→3772` / `1009→970` / `2750→2577` | `291.77 → 266.07` (**−25.71**) | `280.96 → 249.25` (**−31.71**, −11.3%) | `296.14 → 269.05` (**−27.09**) | `29.2 → 23.2` | `41.2 → 41.2` | `105.4 → 72.6` | −15 |
 
-*\*Cold `seed` includes the one-time `~110–130 ms` compilation of `facts.txt → facts.bin` when the facts cache is cleared.*
+*\*`cold*` clears both the rewrite cache and the `facts.bin` cache, paying the one-time `~200–230 ms` `facts.txt → facts.bin` compilation + rehome cost inside `seed`.*
 
-Per-mod slopes (`906ac7d9a → a35d637ba`):
-- Cold GC-RSS `32 → 84`: **`0.256 → 0.202 MiB/mod` (−21.1%)**; `10 → 200`: **`0.812 → 0.632 MiB/mod` (−22.2%)**.
-- Cold entry RSS `32 → 84`: **`0.270 → 0.248 MiB/mod`**; `10 → 200`: **`1.002 → 0.930 MiB/mod`**.
-- Warm GC-RSS `10 → 200`: **`0.778 → 0.684 MiB/mod` (−12.1%)**; warm `32 → 84` (`0.239 → 0.257`) is flat because N=32 dropped slightly more than N=84 (`−15.10` vs `−14.19 MiB`).
+Per-mod slopes (`906ac7d9a → 83056c340`):
+- Cold GC-RSS `32 → 84`: **`0.245 → 0.203 MiB/mod` (−17.3%)**; `10 → 200`: **`0.811 → 0.671 MiB/mod` (−17.2%)**.
+- Cold entry RSS `32 → 84`: **`0.280 → 0.266 MiB/mod`**; `10 → 200`: **`1.035 → 0.924 MiB/mod`**.
+- Warm GC-RSS `32 → 84`: **`0.231 → 0.177 MiB/mod` (−23.4%)**; `10 → 200`: **`0.778 → 0.695 MiB/mod` (−10.7%)**.
 
-### D. Cumulative Bridge Latency (`session_bench.sh`, `906ac7d9a` vs `a35d637ba`, Pinned CPU 3, Median of 3)
+### D. Cumulative Bridge Latency (`session_bench.sh`, `906ac7d9a` vs Pass 2, Pinned CPU 3, Median of 3)
+
+*(Boxed + lane measured on `a35d637ba`; lane re-verified on final `83056c340` after the `Vec3iCoord` call-log and handle-arg fixes: `Component#getString` **`4,783 → 1,057 ns` (−77.9%, 4.53×)**, `Component.literal` **`4,766 → 4,320 ns` (−9.4%)**, `getXHost` **`230 → 216 ns` (−6.1%)**, `getPath` **`810 → 759 ns` (−6.3%)**, `containsKeyDefaulted` `253 → 253 ns`, `containsKeyRegistry` `256 → 252 ns`, `getGameDir` `1,455 → 1,460 ns`.)*
 
 | Case | Before Boxed (ns) | After Boxed (ns) | Δ Boxed | Before Lane (ns) | After Lane (ns) | Δ Lane |
 |---|---:|---:|---:|---:|---:|---:|
@@ -331,13 +361,26 @@ Per-mod slopes (`906ac7d9a → a35d637ba`):
 | `clock_call_ns.boxed_native_with_a_cached_argument_array` | 862.8 ns | **677.0 ns** | **−185.9 ns (−21.5%)** |
 | `host_calls_per_listener_call` / `unknown_calls_during_bench` | `1.0 / 0.0` | `1.0 / 0.0` | identical |
 
-### F. Honesty, Parity & CI Gate Verification (on Rebased `906ac7d9a` Tree)
+### F. Honesty, Parity, CI Gates & Known Pre-Existing Gaps (Final `83056c340` on `906ac7d9a`)
 
-- **H8 70-jar Parity Board (`parity-diff` vs `906ac7d9a`):** **`70 / 70 jars, 0 differences`**.
-- **Resolve decisions (`DECAF_RESOLVE_DECISIONS`):** **Byte-identical** at N=10, 32, 84, and 200.
-- **Launch census (`entrypoints`, `failed`, `counted`, `refused`, `registrations`):** **Identical** at N=10, 32, 84, and 200 (both cold and warm).
-- **Allow-list unit & fixture tests:** 169k-row `facts.bin` eager-vs-mmap equivalence + corrupt/truncated/invalid-descriptor fallback tests (`facts.rs`, `routes.rs`); `BridgeProbe` (`Lambdas` taken & declined allow-list paths); `ParentFirstProbe` & `IndexProbe` (`jar_index.rs`); 10/10 `hotspot_api` unit tests covering multi-mod `DirectModel` positive paths and all 7 exclusion gates (`ComponentText`, `Vec3iCoord`, hooks, shape probes, counted strings, unknown observation, primary/linked/mixin/unloadable overrides).
-- **CI gates on final rebased `HEAD`:** `rustfmt --edition 2024 --check` on all touched Rust files in `decaf-hotspot` and `horizon-native-java` (untouched `archive.rs` from `origin/hotspot` left untouched), `python3 tools/vendor.py --check` (357 files), `cargo clippy --all-targets -- -D warnings` (both `decaf-hotspot` and `horizon-native-java`), `python3 tools/vendor_hotspot.py --self-test`, `cargo test --profile fast --locked -p horizon-native-java --lib` + 5 targeted integration fixtures (823 passed, 0 failed), `DECAF_REQUIRE_MIXIN=1 DECAF_FABRIC_CP=... DECAF_INDEX_CORPUS=... DECAF_LAZYPARSE_CORPUS=... cargo test --manifest-path crates/decaf-hotspot/Cargo.toml --locked` (113 passed, 0 failed across all 12 suites + doc-tests), and `test_cli.py` (7/7) — all green.
+- **H8 70-jar Parity Board (`parity-diff` vs `906ac7d9a`):** **`70 / 70 jars, 0 differences`** (`{"MATCH": 26, "HOTSPOT_BETTER": 0, "HOTSPOT_UNVERIFIED": 9, "HOTSPOT_WORSE": 11, "NOT_REACHED": 4, "DIVERGENT": 19, "INTERPRETER_CENSUS_BUG": 1, "PROCESS_FAILURE": 0, "UNSTABLE": 0}`).
+- **Resolve decisions (`DECAF_RESOLVE_DECISIONS`):** **Byte-identical** at N=10 (`813dc2366ea0`), 32 (`16bc784e1152`), 84 (`a11e78a60e92`), and 200 (`7d5a5c9f57b8`).
+- **Launch census (`entrypoints`, `failed`, `counted`, `refusals`, `registrations`):** **Identical** at N=10, 32, 84, and 200 (cold, cold-with-cached-`facts.bin`, and warm).
+- **Allow-list, hardening & JDK-exact unit/fixture tests:**
+  - `facts.rs` & `bridge/routes.rs`: XXH64 reference & split tests, 169k-row `facts.bin` eager-vs-mmap equivalence, and all 4 adversarial corruption modes (all `member_hash` slots full; member ID `>= member_count`; invalid UTF-8 byte in string table; `HEADER_FLAG_ROUTES_VALIDATED` with corrupt descriptor) verified both for clean checksum fallback to `facts.txt` and for forged-checksum defence-in-depth (no hang, no panic).
+  - `bridge/mod.rs` & `bridge/bench.rs`: `Locked::try_lock` unit test plus JNI tests verifying `Bridge.isShim` returns `-1` cleanly (no deadlock, no unwind) both while `STATE.lock()` is held on the same thread and while `THREAD_CONTEXT` is `InCall`.
+  - `BridgeProbe.java`: `Lambdas` taken & declined allow-list paths (`altMetafactory`, serializable, capturing, non-lambda), `Lambdas.SITES` GC-shrink after closing and unloading a `ModClassLoader`, and 8-thread concurrent `Lambdas.keyOf` / `metafactory` stress test.
+  - `IndexProbe.java` & `ParentFirstProbe.java` (`jar_index.rs`): side-by-side comparison of `ModClassLoader.getResourceAsStream` against a plain `URLClassLoader` over the same jars checking identical `getClass()`, `markSupported()`, `available()`, contents, and read-after-`loader.close()` (`IOException: Stream closed`), plus `ParentFirstProbe`.
+  - `hotspot_api.rs` (11/11 unit tests): multi-mod `DirectModel` positive paths, all 8 exclusion gates (including handle-argument runtime class / declared type / mixin checks), and identical return value, unknown-call count, and **`StdHost::calls()` call log** across all 10 `DirectModel` families (including host `GameValue("block-pos/...")` `Vec3iCoord`).
+- **CI gates on final `83056c340`:**
+  - `rustfmt --edition 2024 --check` on all touched source `.rs` files in `decaf-hotspot` and `horizon-native-java` (untouched `archive.rs`, `jar_classes.rs`, and `lazy_parse_tests.rs` from `origin/hotspot` left untouched);
+  - `python3 tools/vendor.py --check` (357 files) & `python3 tools/vendor_hotspot.py --self-test`;
+  - `cargo clippy --locked --all-targets -- -D warnings` on **both** `crates/decaf-hotspot` and the root workspace (0 warnings);
+  - **Whole `horizon-native-java` suite** (`RUSTFLAGS="-C debuginfo=0" cargo test --locked -p horizon-native-java --no-fail-fast`): **`2,309 passed, 0 failed, 19 ignored`** across all 457 suites;
+  - **Full `decaf-hotspot` suite** with `fetch_inputs.sh`, `DECAF_REQUIRE_MIXIN=1`, `DECAF_FABRIC_CP`, `DECAF_FABRIC_FACTS`, `DECAF_FULL_FACTS` (186k-row H3 surface), `DECAF_INDEX_CORPUS`, and `DECAF_LAZYPARSE_CORPUS`: **`117 passed, 0 failed, 1 ignored`** across all 14 suites;
+  - `test_cli.py` (**7/7**) + `test_provision.py` (**6/6**): **13/13 passed**.
+- **Known pre-existing gaps (outside Pass 2 scope):**
+  - `Component.literal(null)` returns `""` instead of throwing `NullPointerException` as Minecraft 26.3 does. This behavior is pre-existing in [`facade_text.rs`](../../crates/horizon-native-java/src/facade_text.rs) (both general interpreter dispatch and `DirectModel::ComponentText` delegate to `invoke_text`, so both behave identically); left untouched here and tracked as a pre-existing model gap.
 
 ---
 
@@ -346,8 +389,8 @@ Per-mod slopes (`906ac7d9a → a35d637ba`):
 | Phase | Items | Owner | Projected 10-mod Warm RSS | Projected 84-mod Warm RSS | Projected `32 → 84` Slope | Projected 200-mod Warm RSS / GC-RSS | Projected Collective Tick |
 |---|---|---|---:|---:|---:|---:|---:|
 | **Pass-1 Baseline (`bc32fd243`)** | — | — | 304.2 MiB | 389.0 MiB | 0.54 MiB/mod | 664.5 / 665.6 MiB | 1,130 ns |
-| **Wave 1 (`906ac7d9a`, measured)** | Pass-1 C1–5 + `lazyjars` + `lazyparse` + `hotspot-floor` | H1–H9 | 132.0 MiB | 166.7 MiB | 0.256 (cold GC) / 0.239 (warm GC) | 291.4 / 280.6 MiB | 1,017 ns |
-| **Pass 2 (`a35d637ba`, measured)** | P2-1..P2-5 (5 commits on `hotspot-optplan2`) | H2/H4/H5a/H6/H9 | **116.8 MiB** | **152.7 MiB** | **0.202 (cold GC) / 0.257 (warm GC)** | **264.9 / 247.6 MiB** *(cold GC: 244.2)* | 1,067 ns *(adapter 890 ns)* |
+| **Wave 1 (`906ac7d9a`, measured)** | Pass-1 C1–5 + `lazyjars` + `lazyparse` + `hotspot-floor` | H1–H9 | 132.1 MiB | 166.5 MiB | 0.245 (cold GC) / 0.231 (warm GC) | 291.8 / 281.0 MiB | 1,017 ns |
+| **Pass 2 Final (`83056c340`, measured)** | P2-1..P2-5 + review hardening (`hotspot-optplan2`) | H2/H4/H5a/H6/H9 | **116.4 MiB** | **151.2 MiB** | **0.203 (cold GC) / 0.177 (warm GC)** | **266.1 / 249.3 MiB** *(cold GC: 251.9)* | 1,067 ns *(adapter 890 ns)* |
 | **Pass 3A (Remaining Rust Heap — Top Priority)** | **#1** Fabric post-resolve `LinkedClassTable.classes` drop / flat disk index + **#2** compact `Annotation` slice | H4 / H5a | ~113 MiB | **~145–147 MiB** | **~0.11–0.13 MiB/mod** *(approaching real Fabric's 0.09)* | **~232–242 / ~215–225 MiB** | ~1,000 ns |
 | **Pass 3B (Java Floor + Boundary)** | **#3** Hot/cold shim split or lazy shim gen (`#6b`) + **#4** compact/lazy `Boundary$Site` (after `hotspot-fileio` lands) | H3 / H6 | **~108–110 MiB** | **~139–142 MiB** | **~0.10–0.12 MiB/mod** | **~224–234 / ~207–217 MiB** | ~1,000 ns |
 | **Pass 3C (Tick + Warm Startup + NeoForge)** | **#5** `$decaf$handle` field on concrete shims (`#13`) + **#6** persistent JiJ cache + **#7** per-jar Mixin digest + **#8** Rust-shared zip index (`#15`) + **#9** NeoForge `from_path_lazy` | H2 / H3 / H5a / H5b / H6 / H7 | **~108 MiB** | **~138–141 MiB** | **~0.10–0.12 MiB/mod** | **~222–232 / ~205–215 MiB** *(−400 to −500 ms warm)* | **~350–400 ns** |
