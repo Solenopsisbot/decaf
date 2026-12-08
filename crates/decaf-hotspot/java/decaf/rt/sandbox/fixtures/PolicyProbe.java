@@ -101,17 +101,41 @@ public final class PolicyProbe {
     private static void charsets() {
         String cs = "java/nio/charset/Charset", enc = "java/nio/charset/CharsetEncoder",
                 dec = "java/nio/charset/CharsetDecoder";
-        String[][] passes = {{cs, "name"}, {cs, "toString"}, {cs, "aliases"}, {cs, "isRegistered"},
-                {cs, "displayName"}, {cs, "newEncoder"}, {cs, "newDecoder"}, {cs, "canEncode"},
-                {cs, "contains"}, {enc, "canEncode"}, {enc, "isLegalReplacement"},
-                {enc, "malformedInputAction"}, {enc, "unmappableCharacterAction"},
-                {dec, "malformedInputAction"}, {dec, "unmappableCharacterAction"},
-                {dec, "isAutoDetecting"}, {dec, "isCharsetDetected"}, {dec, "detectedCharset"}};
-        for (String[] member : passes) {
-            if (Policy.direct(member[0], member[1], "()V") != Policy.Action.PASS) {
-                throw new AssertionError(member[0] + "#" + member[1]);
+        // Pre-existing name-only answers.
+        for (String name : new String[] {"name", "toString", "aliases", "isRegistered"}) {
+            if (Policy.direct(cs, name, "()Ljava/lang/String;") != Policy.Action.PASS) {
+                throw new AssertionError(cs + "#" + name);
             }
         }
+        // hotspot-compat: the allow-list is keyed on the real JDK 25 descriptors.
+        String[][] passes = {
+                {cs, "displayName", "()Ljava/lang/String;"},
+                {cs, "displayName", "(Ljava/util/Locale;)Ljava/lang/String;"},
+                {cs, "newEncoder", "()Ljava/nio/charset/CharsetEncoder;"},
+                {cs, "newDecoder", "()Ljava/nio/charset/CharsetDecoder;"},
+                {cs, "canEncode", "()Z"},
+                {cs, "contains", "(Ljava/nio/charset/Charset;)Z"},
+                {enc, "canEncode", "(C)Z"},
+                {enc, "canEncode", "(Ljava/lang/CharSequence;)Z"},
+                {enc, "isLegalReplacement", "([B)Z"},
+                {enc, "malformedInputAction", "()Ljava/nio/charset/CodingErrorAction;"},
+                {enc, "unmappableCharacterAction", "()Ljava/nio/charset/CodingErrorAction;"},
+                {dec, "malformedInputAction", "()Ljava/nio/charset/CodingErrorAction;"},
+                {dec, "unmappableCharacterAction", "()Ljava/nio/charset/CodingErrorAction;"},
+                {dec, "isAutoDetecting", "()Z"},
+                {dec, "isCharsetDetected", "()Z"},
+                {dec, "detectedCharset", "()Ljava/nio/charset/Charset;"}};
+        for (String[] member : passes) {
+            if (Policy.direct(member[0], member[1], member[2]) != Policy.Action.PASS) {
+                throw new AssertionError(member[0] + "#" + member[1] + member[2]);
+            }
+            // The same name with another descriptor, or on the other coder, is not listed.
+            counted(member[0], member[1], "()V");
+        }
+        counted(enc, "isAutoDetecting", "()Z");
+        counted(enc, "detectedCharset", "()Ljava/nio/charset/Charset;");
+        counted(dec, "canEncode", "(C)Z");
+        counted(cs, "canEncode", "(C)Z");
         counted(cs, "forName", "(Ljava/lang/String;)Ljava/nio/charset/Charset;");
         counted(cs, "forName", "(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;");
         counted(cs, "isSupported", "(Ljava/lang/String;)Z");
