@@ -282,8 +282,26 @@ fn opaque_text(handle: &HostRef, _: &mut dyn Nested) -> Result<Option<String>, N
         .map(str::to_owned))
 }
 
+fn opaque_equals(
+    handle: &HostRef,
+    other: &Value,
+    nested: &mut dyn Nested,
+) -> Result<Option<bool>, NativeError> {
+    if let Some((_, owner, name)) = static_field(handle.key())
+        && crate::runtime::game_codecs::is_value_equals_dfu_codec(&owner, &name)
+    {
+        return Ok(match other {
+            Value::Ref(None) => Some(false),
+            Value::Host(other) if handle.same_object(other) == Some(true) => Some(true),
+            _ => None,
+        });
+    }
+    (crate::runtime::host_events::DECLARED_TYPE_METHODS.equals)(handle, other, nested)
+}
+
 pub(crate) const OPAQUE_CODEC_METHODS: Methods = Methods {
     to_string: opaque_text,
+    equals: opaque_equals,
     ..crate::runtime::host_events::DECLARED_TYPE_METHODS
 };
 
