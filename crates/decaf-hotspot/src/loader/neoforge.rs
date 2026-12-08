@@ -399,8 +399,8 @@ fn post(
 
 fn run_work(env: &mut JNIEnv, jar: &NativeJar, errors: &mut Vec<String>) {
     let tasks = bridge::with(|s| s.backend.host().take_neoforge_deferred_work());
-    for (index, task) in tasks.into_iter().enumerate() {
-        let future = bridge::with(|s| s.take_deferred_future(env, index + 1));
+    for task in tasks {
+        let future = bridge::with(|s| s.take_deferred_future(task.serial));
         if bridge::with(|s| jar.deferred_callback(s.backend.host(), &task)).is_none() {
             continue;
         }
@@ -450,7 +450,7 @@ fn register_attachments(env: &mut JNIEnv, failures: &mut Vec<String>) {
                 }
             };
             if object.is_null() {
-                return Ok(Value::Ref(None));
+                return Ok((None, Value::Ref(None)));
             }
             let id = env
                 .call_static_method(
@@ -461,13 +461,23 @@ fn register_attachments(env: &mut JNIEnv, failures: &mut Vec<String>) {
                 )
                 .and_then(|v| v.j())
                 .map_err(|_| java_error(env))?;
+            let global = env.new_global_ref(&object).map_err(|e| e.to_string())?;
             env.delete_local_ref(object).map_err(|e| e.to_string())?;
-            bridge::with(|state| state.adopted_value(id))
+            bridge::with(|state| state.adopted_value(id)).map(|val| (Some((id, global)), val))
         });
         let id = entry.id.clone();
-        if let Err(why) =
-            result.and_then(|value| bridge::with(|s| entry.bind(s.backend.host(), Some(value))))
-        {
+        if let Err(why) = result.and_then(|(adopted, value)| {
+            bridge::with(|s| {
+                entry.bind(s.backend.host(), Some(value))?;
+                // Registered AttachmentTypes stay strongly reachable from
+                // NeoForgeRegistries.ATTACHMENT_TYPES for the JVM's lifetime: pin the exact
+                // Java object returned by the supplier so GC between stages never re-mints it.
+                if let Some((handle_id, global)) = adopted {
+                    s.pin_global_for_session(handle_id, global);
+                }
+                Ok(())
+            })
+        }) {
             eprintln!("attachment type {id} not registered: {why}");
         }
     }

@@ -41,7 +41,6 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.Spliterator;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -208,29 +207,6 @@ public final class Carriers {
         } catch (Throwable unavailable) {
             return false;
         }
-    }
-
-    /**
-     * NB2: called by rewritten {@code spliterator()Ljava/util/Spliterator;} on non-Path owners.
-     * When {@code receiver} is a shim {@code Iterable} (such as bare-allocated
-     * {@code MappedRegistry} / {@code DefaultedMappedRegistry}) whose shim superclass chain does
-     * not declare {@code spliterator()}, routes directly through {@link Bridge#callNamed} so the
-     * host counts {@code spliterator()} and returns a {@code #705} {@code Spliterator} placeholder
-     * instead of wrapping a placeholder {@code Iterator} in a live {@code IteratorSpliterator}.
-     * Returns {@code null} for all other receivers so the original bytecode instruction runs.
-     */
-    public static Spliterator<?> tryShimSpliterator(Object receiver, String owner) {
-        if (receiver == null) return null;
-        if (Placeholders.isPlaceholder(receiver)) {
-            throw Placeholders.used(receiver, owner + "#spliterator()Ljava/util/Spliterator;");
-        }
-        if (!(receiver instanceof Iterable<?>)) return null;
-        Class<?> cls = receiver.getClass();
-        if (!isShim(cls) || shimChainDeclares(cls, "spliterator", "()Ljava/util/Spliterator;")) {
-            return null;
-        }
-        return (Spliterator<?>) Bridge.callNamed(
-                owner, "spliterator", "()Ljava/util/Spliterator;", Bridge.arg(receiver), new Object[0]);
     }
 
     /**

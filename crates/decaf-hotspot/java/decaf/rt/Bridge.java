@@ -143,12 +143,39 @@ public final class Bridge {
     private static final ThreadLocal<Lookup> LOOKUP = ThreadLocal.withInitial(Lookup::new);
     private static final Thread REAPER;
     private static volatile boolean closed;
+    /** Monotonic table epoch bumped by {@link #resetHandles} and {@link #shutdown}. */
+    private static volatile long tableEpoch;
 
     static {
         OBJECTS.add(null); // Slot zero is reserved for null.
         REAPER = Thread.ofPlatform().daemon().name("decaf-handle-reaper").unstarted(Bridge::reap);
         REAPER.setContextClassLoader(Bridge.class.getClassLoader());
         REAPER.start();
+    }
+
+    /**
+     * Clear per-session handle tables on {@code bridge::install} without stopping the reaper,
+     * so a second session in the same JVM never sees stale {@link #IDS} or {@link #NAMED} entries.
+     */
+    static void resetHandles() {
+        synchronized (HANDLE_LOCK) {
+            if (closed) return;
+            tableEpoch++;
+            IDS.clear();
+            FREE.clear();
+            for (int i = 1; i < OBJECTS.size(); i++) {
+                Slot slot = OBJECTS.get(i);
+                slot.live = null;
+                if (slot.generation != -1) {
+                    slot.generation++;
+                    if (slot.generation != -1) FREE.addLast(i);
+                }
+            }
+            while (COLLECTED.poll() != null) {
+                // Drain collected references from the retired session.
+            }
+        }
+        NAMED.clear();
     }
 
     /** Called by Rust after closing native admission, while the owner is still attached. */
@@ -169,6 +196,7 @@ public final class Bridge {
                 }
             }
             synchronized (HANDLE_LOCK) {
+                tableEpoch++;
                 IDS.clear();
                 OBJECTS.clear();
                 FREE.clear();
@@ -198,6 +226,7 @@ public final class Bridge {
         Object object;
         Entry[] recent = new Entry[RECENT];
         int used;
+        long epoch;
 
         public Object get() { return object; }
         public int hashCode() { return System.identityHashCode(object); }
@@ -219,13 +248,15 @@ public final class Bridge {
     private static final class Entry extends WeakReference<Object> implements Identity {
         final int hash;
         final long id;
+        final long epoch;
         private volatile H handle;
         volatile boolean linked;
 
-        Entry(Object object, long id) {
+        Entry(Object object, long id, long epoch) {
             super(object, COLLECTED);
             this.hash = System.identityHashCode(object);
             this.id = id;
+            this.epoch = epoch;
         }
 
         /** Built lazily: {@link #adopt} never reads handle metadata, so host returns skip it. */
@@ -254,6 +285,12 @@ public final class Bridge {
 
     private static Entry entry(Object object) {
         Lookup key = LOOKUP.get();
+        long currentEpoch = tableEpoch;
+        if (key.epoch != currentEpoch) {
+            for (int i = 0; i < key.used; i++) key.recent[i] = null;
+            key.used = 0;
+            key.epoch = currentEpoch;
+        }
         if (!closed) {
             for (int at = 0; at < key.used; at++) {
                 Entry cached = key.recent[at];
@@ -267,6 +304,12 @@ public final class Bridge {
         }
         synchronized (HANDLE_LOCK) {
             if (closed) throw new Refused("no active bridge context");
+            long lockedEpoch = tableEpoch;
+            if (key.epoch != lockedEpoch) {
+                for (int i = 0; i < key.used; i++) key.recent[i] = null;
+                key.used = 0;
+                key.epoch = lockedEpoch;
+            }
             key.object = object;
             Entry e;
             try {
@@ -288,7 +331,7 @@ public final class Bridge {
                 slot.generation++;
             }
             long id = ((long) slot.generation << 32) | index;
-            e = new Entry(object, id);
+            e = new Entry(object, id, lockedEpoch);
             slot.live = e;
             IDS.put(e, e);
             return key.remember(e);
@@ -303,9 +346,12 @@ public final class Bridge {
             } catch (InterruptedException ignored) {
                 continue;
             }
+            boolean stale;
             synchronized (HANDLE_LOCK) {
-                IDS.remove(e);
+                stale = e.epoch != tableEpoch;
+                if (!stale) IDS.remove(e);
             }
+            if (stale) continue;
             // Native calls may themselves consult the identity table.
             try {
                 release(e.id);
@@ -314,11 +360,16 @@ public final class Bridge {
                 return;
             }
             synchronized (HANDLE_LOCK) {
+                if (e.epoch != tableEpoch) continue;
                 int index = (int) e.id;
-                Slot slot = OBJECTS.get(index);
-                slot.live = null;
-                // A slot whose generation would wrap is retired permanently.
-                if (slot.generation != -1) FREE.addLast(index);
+                if (index > 0 && index < OBJECTS.size()) {
+                    Slot slot = OBJECTS.get(index);
+                    if (slot.live == e) {
+                        slot.live = null;
+                        // A slot whose generation would wrap is retired permanently.
+                        if (slot.generation != -1) FREE.addLast(index);
+                    }
+                }
             }
         }
     }

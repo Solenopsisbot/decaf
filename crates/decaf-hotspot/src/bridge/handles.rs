@@ -171,6 +171,10 @@ impl Hasher for FxHasher {
 }
 
 impl Handles {
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
     pub(super) fn get(&self, id: i64) -> Option<&Value> {
         let slot = self.slots.get(id as u32 as usize)?.as_ref()?;
         (slot.live == id).then_some(&slot.value)

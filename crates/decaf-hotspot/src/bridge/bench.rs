@@ -1679,7 +1679,7 @@ public final class B4B5Scanner {
             try {
                 cls = Class.forName(internal.replace('/', '.'), false, B4B5Scanner.class.getClassLoader());
             } catch (Throwable missing) {
-                continue;
+                throw new AssertionError("Allowlist Object-overridden shim failed to load: " + internal, missing);
             }
             checkedObj++;
             for (Class<?> s = cls.getSuperclass(); s != null && s != Object.class; s = s.getSuperclass()) {
@@ -1713,7 +1713,7 @@ public final class B4B5Scanner {
             try {
                 cls = Class.forName(internal.replace('/', '.'), false, B4B5Scanner.class.getClassLoader());
             } catch (Throwable missing) {
-                continue;
+                throw new AssertionError("Allowlist identity shim failed to load: " + internal, missing);
             }
             checkedIdent++;
             for (Class<?> s = cls.getSuperclass(); s != null && s != Object.class; s = s.getSuperclass()) {
@@ -1721,8 +1721,6 @@ public final class B4B5Scanner {
                     throw new AssertionError("Allowlist identity shim non-shim super: " + internal + " -> " + s.getName());
                 }
             }
-            // Walk transitive interfaces directly so optional parameter types (e.g. authlib PropertyMap)
-            // never block auditing interface default methods.
             ArrayDeque<Class<?>> q = new ArrayDeque<>();
             Set<Class<?>> seenIfaces = new HashSet<>();
             for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
@@ -1739,17 +1737,14 @@ public final class B4B5Scanner {
                 for (Method m : iface.getDeclaredMethods()) {
                     int mm = m.getModifiers();
                     if (m.isDefault() && !Modifier.isStatic(mm) && !Modifier.isPrivate(mm)) {
-                        boolean isRegistrySpliterator = (internal.equals("net/minecraft/core/MappedRegistry")
-                                || internal.equals("net/minecraft/core/DefaultedMappedRegistry"))
-                                && iface == Iterable.class && (m.getName().equals("spliterator") || m.getName().equals("forEach"));
-                        if (!isRegistrySpliterator) {
-                            throw new AssertionError("Allowlist identity shim leaked default: " + internal + " -> " + iface.getName() + "#" + m.getName());
-                        }
+                        throw new AssertionError("Allowlist identity shim leaked default: " + internal + " -> " + iface.getName() + "#" + m.getName());
                     }
                 }
             }
         }
-        // Explicitly assert FMLLoader (if present in this pack) is rejected by isSafeFinalShim.
+        // Explicitly assert FMLLoader (if present in this pack) is rejected by isSafeFinalShim
+        // (it inherits Object's toString/equals/hashCode, so it is only admitted via
+        // EXACT_SHIM_IDENTITY_OBJECT as a verified pinned singleton).
         if (Carriers.isShimClass("net/neoforged/fml/loading/FMLLoader")
                 && Carriers.isSafeFinalShim("net/neoforged/fml/loading/FMLLoader")) {
             throw new AssertionError("R5 B2: FMLLoader must be rejected by isSafeFinalShim");
@@ -1980,7 +1975,56 @@ public final class B4B5Scanner {
                 .l()
                 .unwrap();
             let s1_name: String = env.get_string(&JString::from(s1_carrier)).unwrap().into();
+
+            // Keep a strong local ref adopted in session 1 so Bridge.IDS is guaranteed non-empty
+            // before Installation::drop and before session 2's install() clears it.
+            let s1_obj = env.new_string("session1-handle").unwrap();
+            let _ = env
+                .call_static_method(
+                    "decaf/rt/Bridge",
+                    "adopt",
+                    "(Ljava/lang/Object;)J",
+                    &[JValue::Object(&s1_obj)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            let entries_before = env
+                .call_static_method("decaf/rt/Bridge", "identityEntries", "()I", &[])
+                .map_err(|_| crate::java_error(env))?
+                .i()
+                .unwrap();
+            assert!(
+                entries_before > 0,
+                "expected session 1 to populate Bridge.IDS, got {entries_before}"
+            );
             drop(session1);
+            let entries_after_drop = env
+                .call_static_method("decaf/rt/Bridge", "identityEntries", "()I", &[])
+                .map_err(|_| crate::java_error(env))?
+                .i()
+                .unwrap();
+            assert_eq!(
+                entries_after_drop, 0,
+                "R6 NB: Installation::drop must clear Bridge.IDS"
+            );
+
+            // Also verify installing a fresh session clears pre-existing Bridge.IDS entries.
+            let _ = env
+                .call_static_method(
+                    "decaf/rt/Bridge",
+                    "adopt",
+                    "(Ljava/lang/Object;)J",
+                    &[JValue::Object(&s1_obj)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            let entries_pre_install = env
+                .call_static_method("decaf/rt/Bridge", "identityEntries", "()I", &[])
+                .map_err(|_| crate::java_error(env))?
+                .i()
+                .unwrap();
+            assert!(
+                entries_pre_install > 0,
+                "expected Bridge.IDS populated before install(state2)"
+            );
 
             // R5 B4 session 2 (SAME JVM, NO Carriers.reset()): GrandBase is NO LONGER in Facts!
             // FACTS_EPOCH bump MUST clear Carriers.CACHE so LeafShim generates a new carrier that
@@ -1988,9 +2032,49 @@ public final class B4B5Scanner {
             let mut facts2 = Facts::default();
             facts2.insert_class("net/minecraft/world/MidShim", Shim::default());
             facts2.insert_class("net/minecraft/world/LeafShim", Shim::default());
+            facts2.insert_class(
+                "net/minecraft/world/MissingOnClasspathShim",
+                Shim::default(),
+            );
             let host2 = StdHost::with_counted_history().with_environment_type("SERVER");
             let state2 = State::try_new(host2, facts2)?;
             let session2 = super::super::install(state2);
+            let entries_after = env
+                .call_static_method("decaf/rt/Bridge", "identityEntries", "()I", &[])
+                .map_err(|_| crate::java_error(env))?
+                .i()
+                .unwrap();
+            assert_eq!(
+                entries_after, 0,
+                "R6 NB: bridge::install must clear Bridge.IDS (had {entries_pre_install} before, {entries_after} after)"
+            );
+            env.delete_local_ref(s1_obj).unwrap();
+
+            // R6 NB: auditAllowlist MUST fail (not skip) when a Facts-listed class cannot load.
+            {
+                let str_cls = env.find_class("java/lang/String").unwrap();
+                let empty = env.new_object_array(0, &str_cls, JObject::null()).unwrap();
+                let missing_arr = env.new_object_array(1, &str_cls, JObject::null()).unwrap();
+                let missing_name = env
+                    .new_string("net/minecraft/world/MissingOnClasspathShim")
+                    .unwrap();
+                env.set_object_array_element(&missing_arr, 0, &missing_name)
+                    .unwrap();
+                env.delete_local_ref(missing_name).unwrap();
+                let res = env.call_static_method(
+                    "decaf/rt/B4B5Scanner",
+                    "auditAllowlist",
+                    "([Ljava/lang/String;[Ljava/lang/String;)V",
+                    &[JValue::Object(&empty), JValue::Object(&missing_arr)],
+                );
+                assert!(
+                    res.is_err(),
+                    "R6 NB: auditAllowlist must fail when an allow-listed class cannot load"
+                );
+                let _ = env.exception_clear();
+                env.delete_local_ref(empty).unwrap();
+                env.delete_local_ref(missing_arr).unwrap();
+            }
             let s2_carrier = env
                 .call_static_method(
                     "decaf/rt/B4B5Scanner",
@@ -2040,8 +2124,16 @@ public final class B4B5Scanner {
                     }
                     arr
                 }
-                let obj_arr = make_arr(env, &str_cls, super::super::EXACT_SHIM_OBJECT_OVERRIDDEN);
-                let ident_arr = make_arr(env, &str_cls, super::super::EXACT_SHIM_IDENTITY_OBJECT);
+                let obj_classes: Vec<&str> = super::super::EXACT_SHIM_OBJECT_OVERRIDDEN
+                    .iter()
+                    .map(|e| e.class)
+                    .collect();
+                let ident_classes: Vec<&str> = super::super::EXACT_SHIM_IDENTITY_OBJECT
+                    .iter()
+                    .map(|e| e.class)
+                    .collect();
+                let obj_arr = make_arr(env, &str_cls, &obj_classes);
+                let ident_arr = make_arr(env, &str_cls, &ident_classes);
                 env.call_static_method(
                     "decaf/rt/B4B5Scanner",
                     "auditAllowlist",

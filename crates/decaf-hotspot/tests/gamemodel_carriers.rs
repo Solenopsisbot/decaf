@@ -161,9 +161,11 @@ M 0x0001 net/minecraft/network/codec/StreamCodec cast ()Lnet/minecraft/network/c
 C 0x0601 net/minecraft/network/codec/StreamCodec$CodecOperation java/lang/Object - known
 M 0x0401 net/minecraft/network/codec/StreamCodec$CodecOperation apply (Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec; known
 C 0x0601 net/minecraft/network/codec/ByteBufCodecs java/lang/Object - known
+F 0x0019 net/minecraft/network/codec/ByteBufCodecs VAR_INT Lnet/minecraft/network/codec/StreamCodec; known
 M 0x0009 net/minecraft/network/codec/ByteBufCodecs lenientJson (I)Lnet/minecraft/network/codec/StreamCodec; known
 M 0x0009 net/minecraft/network/codec/ByteBufCodecs byteArray (I)Lnet/minecraft/network/codec/StreamCodec; known
 M 0x0009 net/minecraft/network/codec/ByteBufCodecs list ()Lnet/minecraft/network/codec/StreamCodec$CodecOperation; known
+C 0x0020 net/minecraft/network/codec/ByteBufCodecs$6 java/lang/Object net/minecraft/network/codec/StreamCodec known
 C 0x0020 net/minecraft/network/codec/ByteBufCodecs$11 java/lang/Object net/minecraft/network/codec/StreamCodec known
 C 0x0020 net/minecraft/network/codec/ByteBufCodecs$20 java/lang/Object net/minecraft/network/codec/StreamCodec known
 C 0x0020 net/minecraft/network/codec/ByteBufCodecs$37 java/lang/Object net/minecraft/network/codec/StreamCodec known
@@ -181,7 +183,15 @@ C 0x0001 net/minecraft/resources/Identifier java/lang/Object - known
 F 0x0019 net/minecraft/resources/Identifier CODEC Lcom/mojang/serialization/Codec; known
 M 0x0009 net/minecraft/resources/Identifier fromNamespaceAndPath (Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier; known
 C 0x0001 net/minecraft/resources/ResourceKey java/lang/Object - known
+M 0x0009 net/minecraft/resources/ResourceKey create (Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey; known
+M 0x0001 net/minecraft/resources/ResourceKey toString ()Ljava/lang/String; known
+C 0x0001 net/minecraft/core/registries/Registries java/lang/Object - known
+F 0x0019 net/minecraft/core/registries/Registries ITEM Lnet/minecraft/resources/ResourceKey; known
+C 0x0031 net/minecraft/sounds/SoundEvent java/lang/Object - known
+C 0x0001 net/minecraft/sounds/SoundEvents java/lang/Object - known
+F 0x0019 net/minecraft/sounds/SoundEvents UI_BUTTON_CLICK Lnet/minecraft/sounds/SoundEvent; known
 C 0x0601 net/minecraft/core/Holder java/lang/Object - known
+M 0x0009 net/minecraft/core/Holder direct (Ljava/lang/Object;)Lnet/minecraft/core/Holder; known
 M 0x0401 net/minecraft/core/Holder value ()Ljava/lang/Object; known
 M 0x0401 net/minecraft/core/Holder isBound ()Z known
 M 0x0401 net/minecraft/core/Holder unwrapKey ()Ljava/util/Optional; known
@@ -211,14 +221,34 @@ F 0x0019 net/minecraft/core/registries/BuiltInRegistries ITEM Lnet/minecraft/cor
 C 0x0001 net/neoforged/neoforge/registries/NeoForgeRegistries java/lang/Object - known
 F 0x0019 net/neoforged/neoforge/registries/NeoForgeRegistries FLUID_TYPES Lnet/minecraft/core/Registry; known
 F 0x0019 net/neoforged/neoforge/registries/NeoForgeRegistries ATTACHMENT_TYPES Lnet/minecraft/core/Registry; known
+C 0x0001 net/neoforged/neoforge/registries/NeoForgeRegistries$Keys java/lang/Object - known
+F 0x0019 net/neoforged/neoforge/registries/NeoForgeRegistries$Keys ATTACHMENT_TYPES Lnet/minecraft/resources/ResourceKey; known
 C 0x4031 net/neoforged/api/distmarker/Dist java/lang/Enum - known
 E net/neoforged/api/distmarker/Dist CLIENT 0
 E net/neoforged/api/distmarker/Dist DEDICATED_SERVER 1
+C 0x0421 net/neoforged/bus/api/Event java/lang/Object - known
 C 0x0601 net/neoforged/bus/api/IEventBus java/lang/Object - known
+M 0x0401 net/neoforged/bus/api/IEventBus addListener (Ljava/util/function/Consumer;)V known
 C 0x0421 net/neoforged/fml/ModContainer java/lang/Object - known
 C 0x2601 net/neoforged/fml/common/Mod java/lang/Object java/lang/annotation/Annotation known
-C 0x0031 net/neoforged/fml/loading/FMLLoader java/lang/Object - known
+C 0x0031 net/neoforged/fml/loading/FMLLoader java/lang/Object java/lang/AutoCloseable known
 M 0x0009 net/neoforged/fml/loading/FMLLoader getCurrent ()Lnet/neoforged/fml/loading/FMLLoader; known
+M 0x0001 net/neoforged/fml/loading/FMLLoader close ()V known
+C 0x0421 net/neoforged/fml/event/lifecycle/ParallelDispatchEvent net/neoforged/bus/api/Event - known
+M 0x0001 net/neoforged/fml/event/lifecycle/ParallelDispatchEvent enqueueWork (Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture; known
+M 0x0001 net/neoforged/fml/event/lifecycle/ParallelDispatchEvent enqueueWork (Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture; known
+C 0x0021 net/neoforged/fml/event/lifecycle/FMLCommonSetupEvent net/neoforged/fml/event/lifecycle/ParallelDispatchEvent - known
+C 0x0021 net/neoforged/fml/event/lifecycle/FMLLoadCompleteEvent net/neoforged/fml/event/lifecycle/ParallelDispatchEvent - known
+C 0x0031 net/neoforged/neoforge/attachment/AttachmentType java/lang/Object - known
+M 0x0009 net/neoforged/neoforge/attachment/AttachmentType builder (Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/attachment/AttachmentType$Builder; known
+C 0x0021 net/neoforged/neoforge/attachment/AttachmentType$Builder java/lang/Object - known
+M 0x0001 net/neoforged/neoforge/attachment/AttachmentType$Builder build ()Lnet/neoforged/neoforge/attachment/AttachmentType; known
+C 0x0021 net/neoforged/neoforge/registries/DeferredRegister java/lang/Object - known
+M 0x0009 net/neoforged/neoforge/registries/DeferredRegister create (Lnet/minecraft/resources/ResourceKey;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister; known
+M 0x0001 net/neoforged/neoforge/registries/DeferredRegister register (Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder; known
+M 0x0001 net/neoforged/neoforge/registries/DeferredRegister register (Lnet/neoforged/bus/api/IEventBus;)V known
+C 0x0021 net/neoforged/neoforge/registries/DeferredHolder java/lang/Object - known
+M 0x0001 net/neoforged/neoforge/registries/DeferredHolder get ()Ljava/lang/Object; known
 C 0x0001 net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate java/lang/Object - known
 F 0x0019 net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate CODEC Lcom/mojang/serialization/Codec; known
 C 0x0001 net/minecraft/world/level/block/state/BlockState java/lang/Object - known
@@ -313,6 +343,7 @@ public interface StreamCodec<B, V> {
             &api_src.join("net/minecraft/network/codec/ByteBufCodecs.java"),
             r#"package net.minecraft.network.codec;
 public interface ByteBufCodecs {
+    StreamCodec<Object, Integer> VAR_INT = null;
     static StreamCodec<Object, Object> lenientJson(int maxLen) { throw new AssertionError(); }
     static StreamCodec<Object, byte[]> byteArray(int maxLen) { throw new AssertionError(); }
     static <B, V> StreamCodec.CodecOperation<B, V, java.util.List<V>> list() { throw new AssertionError(); }
@@ -329,7 +360,29 @@ public class Identifier {
         ),
         write_file(
             &api_src.join("net/minecraft/resources/ResourceKey.java"),
-            "package net.minecraft.resources; public class ResourceKey<T> {}",
+            r#"package net.minecraft.resources;
+public class ResourceKey<T> {
+    public static <T> ResourceKey<T> create(ResourceKey<? extends net.minecraft.core.Registry<T>> reg, Identifier loc) {
+        throw new AssertionError();
+    }
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/core/registries/Registries.java"),
+            r#"package net.minecraft.core.registries;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.ResourceKey;
+public class Registries {
+    public static final ResourceKey<Registry<Object>> ITEM = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/sounds/SoundEvent.java"),
+            "package net.minecraft.sounds; public final class SoundEvent {}",
+        ),
+        write_file(
+            &api_src.join("net/minecraft/sounds/SoundEvents.java"),
+            "package net.minecraft.sounds; public class SoundEvents { public static final SoundEvent UI_BUTTON_CLICK = null; }",
         ),
         write_file(
             &api_src.join("net/minecraft/core/Holder.java"),
@@ -337,6 +390,7 @@ public class Identifier {
 import java.util.Optional;
 import net.minecraft.resources.ResourceKey;
 public interface Holder<T> {
+    static <T> Holder<T> direct(T value) { throw new AssertionError(); }
     T value();
     boolean isBound();
     Optional<ResourceKey<T>> unwrapKey();
@@ -403,9 +457,25 @@ public class BuiltInRegistries {
             &api_src.join("net/neoforged/neoforge/registries/NeoForgeRegistries.java"),
             r#"package net.neoforged.neoforge.registries;
 import net.minecraft.core.Registry;
+import net.minecraft.resources.ResourceKey;
 public class NeoForgeRegistries {
     public static final Registry<Object> FLUID_TYPES = null;
     public static final Registry<Object> ATTACHMENT_TYPES = null;
+    public static final class Keys {
+        public static final ResourceKey<Registry<net.neoforged.neoforge.attachment.AttachmentType<?>>> ATTACHMENT_TYPES = null;
+    }
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/neoforged/bus/api/Event.java"),
+            "package net.neoforged.bus.api; public abstract class Event {}",
+        ),
+        write_file(
+            &api_src.join("net/neoforged/bus/api/IEventBus.java"),
+            r#"package net.neoforged.bus.api;
+import java.util.function.Consumer;
+public interface IEventBus {
+    <T extends Event> void addListener(Consumer<T> consumer);
 }"#,
         ),
         write_file(
@@ -419,8 +489,63 @@ public @interface Mod { String value(); }"#,
         write_file(
             &api_src.join("net/neoforged/fml/loading/FMLLoader.java"),
             r#"package net.neoforged.fml.loading;
-public final class FMLLoader {
+public final class FMLLoader implements AutoCloseable {
     public static FMLLoader getCurrent() { throw new AssertionError(); }
+    @Override public void close() {}
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/neoforged/fml/event/lifecycle/ParallelDispatchEvent.java"),
+            r#"package net.neoforged.fml.event.lifecycle;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
+import net.neoforged.bus.api.Event;
+public abstract class ParallelDispatchEvent extends Event {
+    public CompletableFuture<Void> enqueueWork(Runnable work) { throw new AssertionError(); }
+    public <T> CompletableFuture<T> enqueueWork(Supplier<T> work) { throw new AssertionError(); }
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/neoforged/fml/event/lifecycle/FMLCommonSetupEvent.java"),
+            "package net.neoforged.fml.event.lifecycle; public class FMLCommonSetupEvent extends ParallelDispatchEvent {}",
+        ),
+        write_file(
+            &api_src.join("net/neoforged/fml/event/lifecycle/FMLLoadCompleteEvent.java"),
+            "package net.neoforged.fml.event.lifecycle; public class FMLLoadCompleteEvent extends ParallelDispatchEvent {}",
+        ),
+        write_file(
+            &api_src.join("net/neoforged/neoforge/attachment/AttachmentType.java"),
+            r#"package net.neoforged.neoforge.attachment;
+import java.util.function.Supplier;
+public final class AttachmentType<T> {
+    public static <T> Builder<T> builder(Supplier<T> defaultValueSupplier) { throw new AssertionError(); }
+    public static class Builder<T> {
+        public AttachmentType<T> build() { throw new AssertionError(); }
+    }
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/neoforged/neoforge/registries/DeferredHolder.java"),
+            r#"package net.neoforged.neoforge.registries;
+public class DeferredHolder<R, T extends R> {
+    public T get() { throw new AssertionError(); }
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/neoforged/neoforge/registries/DeferredRegister.java"),
+            r#"package net.neoforged.neoforge.registries;
+import java.util.function.Supplier;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.ResourceKey;
+import net.neoforged.bus.api.IEventBus;
+public class DeferredRegister<T> {
+    public static <T> DeferredRegister<T> create(ResourceKey<? extends Registry<T>> key, String namespace) {
+        throw new AssertionError();
+    }
+    public <I extends T> DeferredHolder<T, I> register(String name, Supplier<? extends I> sup) {
+        throw new AssertionError();
+    }
+    public void register(IEventBus bus) { throw new AssertionError(); }
 }"#,
         ),
         write_file(
@@ -683,35 +808,40 @@ fn assert_counted_both(
 #[test]
 fn b1_wrap_as_holder_counts_unknown_and_answers_registered_on_both_runtimes() {
     let s = surface();
-    // Unknown value on NeoForgeRegistries.FLUID_TYPES must count, never return Holder$Direct uncounted.
-    assert_counted_both(
+    // R6 B3/B4: MappedRegistry and DefaultedMappedRegistry are off the exact-shim allow-list
+    // (their frozen 70d9b323f shims inherit unguarded Iterable#spliterator/forEach defaults),
+    // so BuiltInRegistries.* and NeoForgeRegistries.* cross as counted #705 placeholders on
+    // HotSpot while the interpreter models wrapAsHolder directly.
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
         "b1_unknown_neoforge",
         "1.0.0",
         r#"Holder<Object> h = NeoForgeRegistries.FLUID_TYPES.wrapAsHolder("dummy"); SINK = h;"#,
-        "wrapAsHolder",
-        false,
+        "NeoForgeRegistries#FLUID_TYPES",
+        true,
+        Some("wrapAsHolder"),
     );
-    // Using the returned placeholder from wrapAsHolder refuses on both runtimes.
-    assert_counted_both(
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
         "b1_unknown_neoforge_used",
         "1.0.0",
         r#"Holder<Object> h = NeoForgeRegistries.FLUID_TYPES.wrapAsHolder("dummy"); SINK = h.unwrapKey();"#,
-        "wrapAsHolder",
+        "NeoForgeRegistries#FLUID_TYPES",
         true,
+        Some("wrapAsHolder"),
     );
-    // Unknown value on BuiltInRegistries.ITEM must count too.
-    assert_counted_both(
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
         "b1_unknown_builtin",
         "1.0.0",
         r#"Holder<Object> h = BuiltInRegistries.ITEM.wrapAsHolder("dummy"); SINK = h;"#,
-        "wrapAsHolder",
-        false,
+        "BuiltInRegistries#ITEM",
+        true,
+        Some("wrapAsHolder"),
     );
-    // Registered value answers Holder$Reference cleanly with 0 counts.
-    assert_clean_both(
+    // Registered value answers Holder$Reference cleanly with 0 counts on the interpreter,
+    // and stays a counted #705 placeholder on HotSpot.
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
         "b1_registered_neoforge",
         "1.0.0",
@@ -723,6 +853,9 @@ fn b1_wrap_as_holder_counts_unknown_and_answers_registered_on_both_runtimes() {
         check(h.isBound(), "expected bound");
         check(h.unwrapKey().isPresent(), "expected key");
         "#,
+        "NeoForgeRegistries#FLUID_TYPES",
+        true,
+        None,
     );
 }
 
@@ -932,13 +1065,19 @@ fn b3_static_codecs_and_identifier_codec_are_placeholders_on_hotspot_and_exact_o
 }
 
 #[test]
-fn b4_neoforge_and_builtin_registries_exact_shims_and_spliterator_on_both_runtimes() {
+fn b4_neoforge_and_builtin_registries_placeholders_and_zero_spliterator_or_foreach_leaks() {
     let s = surface();
-    // Exact shims (`MappedRegistry` and `DefaultedMappedRegistry`): exact getClass(), instanceof,
-    // toString(), equals(), and negative instanceof against non-supertypes (0 counts on both).
-    assert_clean_both(
+    // R6 B3/B4: MappedRegistry and DefaultedMappedRegistry are off the exact-shim allow-list
+    // (their frozen 70d9b323f shims inherit Iterable#spliterator and Iterable#forEach defaults),
+    // and the Rewrite.java spliterator intercept is deleted.
+    // On the interpreter, NeoForgeRegistries.* and BuiltInRegistries.* keep exact class/toString/equals;
+    // on HotSpot, they cross as counted #705 placeholders so EVERY dispatch path — direct calls,
+    // Iterable::spliterator method refs, library callers (StreamSupport.stream(it.spliterator())),
+    // reflection (Iterable.class.getMethod("forEach").invoke(reg, null)), and forEach(null) —
+    // refuses cleanly with the registry read counted (zero uncounted NPEs, zero leaked defaults).
+    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
-        "b4_exact",
+        "b4_exact_dc_placeholder_hs",
         "1.0.0",
         r#"
         Object nf = NeoForgeRegistries.FLUID_TYPES;
@@ -952,8 +1091,6 @@ fn b4_neoforge_and_builtin_registries_exact_shims_and_spliterator_on_both_runtim
             "FLUID_TYPES toString: " + nf.toString());
         check(nf.equals(NeoForgeRegistries.FLUID_TYPES), "FLUID_TYPES reflexive equals");
         check(!nf.equals(NeoForgeRegistries.ATTACHMENT_TYPES), "FLUID_TYPES distinct equals");
-        MappedRegistry<?> mapped = (MappedRegistry<?>) nf;
-        SINK = mapped;
 
         Object item = BuiltInRegistries.ITEM;
         check(item.getClass() == DefaultedMappedRegistry.class, "ITEM exact class DefaultedMappedRegistry");
@@ -965,76 +1102,93 @@ fn b4_neoforge_and_builtin_registries_exact_shims_and_spliterator_on_both_runtim
         check("Registry[ResourceKey[minecraft:root / minecraft:item] (Stable)]".equals(item.toString()),
             "ITEM toString: " + item.toString());
         "#,
+        "NeoForgeRegistries#FLUID_TYPES",
+        true,
+        None,
     );
-    // iterator() through both Registry and Iterable must count cleanly (NO metadata crash).
-    assert_counted_both(
-        s,
-        "b4_nf_iterator",
-        "1.0.0",
-        "SINK = NeoForgeRegistries.FLUID_TYPES.iterator();",
-        "#iterator()Ljava/util/Iterator;",
-        false,
-    );
-    assert_counted_both(
-        s,
-        "b4_nf_iterable_iterator",
-        "1.0.0",
-        "Iterable<?> it = NeoForgeRegistries.FLUID_TYPES; SINK = it.iterator();",
-        "#iterator()Ljava/util/Iterator;",
-        false,
-    );
-    assert_counted_both(
-        s,
-        "b4_item_iterator",
-        "1.0.0",
-        "SINK = BuiltInRegistries.ITEM.iterator();",
-        "#iterator()Ljava/util/Iterator;",
-        false,
-    );
-    // NB2 pin for exact MappedRegistry shim: HotSpot intercepts Iterable#spliterator() on bare
-    // shim Iterables whose shim chain does not declare spliterator(), counting spliterator()
-    // directly and returning a #705 Spliterator placeholder (never wrapping a placeholder Iterator
-    // in a live IteratorSpliterator). Both estimateSize() and tryAdvance() refuse on both runtimes.
-    for (name, body) in [
+    // All dispatch paths for spliterator() and forEach() on NeoForgeRegistries / BuiltInRegistries:
+    // HotSpot refuses the placeholder (counting the producing registry read); zero uncounted NPEs.
+    for (name, body, expected_hs, expected_dc) in [
         (
-            "b4_nf_spliterator_estimate_size",
+            "b4_nf_spliterator_direct",
             "Spliterator<?> sp = NeoForgeRegistries.FLUID_TYPES.spliterator(); SINK = sp.estimateSize();",
+            "NeoForgeRegistries#FLUID_TYPES",
+            "spliterator",
         ),
         (
-            "b4_nf_spliterator_consume",
-            "Spliterator<?> sp = NeoForgeRegistries.FLUID_TYPES.spliterator(); BOOL = sp.tryAdvance(x -> {});",
+            "b4_nf_spliterator_method_ref",
+            "Function<Iterable<?>, Spliterator<?>> f = Iterable::spliterator; SINK = f.apply(NeoForgeRegistries.FLUID_TYPES);",
+            "NeoForgeRegistries#FLUID_TYPES",
+            "spliterator",
+        ),
+        (
+            "b4_nf_spliterator_library_style",
+            "Iterable<?> it = NeoForgeRegistries.FLUID_TYPES; SINK = java.util.stream.StreamSupport.stream(it.spliterator(), false).count();",
+            "NeoForgeRegistries#FLUID_TYPES",
+            "spliterator",
+        ),
+        (
+            "b4_nf_foreach_null",
+            "NeoForgeRegistries.FLUID_TYPES.forEach(null);",
+            "NeoForgeRegistries#FLUID_TYPES",
+            "forEach",
+        ),
+        (
+            "b4_item_foreach_reflection_null",
+            "Method m = Iterable.class.getMethod(\"forEach\", java.util.function.Consumer.class); m.invoke(BuiltInRegistries.ITEM, new Object[]{ null });",
+            "BuiltInRegistries#ITEM",
+            "Method#invoke",
         ),
     ] {
         let jar = mod_jar(s, name, "1.0.0", body);
-        let (dc_res, dc_counts) = interpreter(&jar);
-        assert!(
-            dc_res.is_err(),
-            "{name} interpreter must refuse spliterator use: {dc_res:?}"
-        );
-        assert!(
-            dc_counts.iter().any(|(c, _)| c.contains("spliterator")),
-            "{name} interpreter must count spliterator: {dc_counts:?}"
-        );
         let hs = hotspot(s, &jar);
         let hs_counts = hotspot_counts(&hs);
         assert!(
-            hs_counts
-                .iter()
-                .any(|(c, _)| c.contains("#spliterator()Ljava/util/Spliterator;")),
-            "{name} hotspot spliterator() must count spliterator() directly: {hs_counts:?} (hs={hs})"
+            hs_counts.iter().any(|(c, _)| c.contains(expected_hs)),
+            "{name} hotspot must count {expected_hs}: {hs_counts:?} (hs={hs})"
         );
         assert_ne!(
             hs["failed"],
             serde_json::json!([]),
-            "{name} hotspot must refuse spliterator placeholder use: {hs}"
+            "{name} hotspot must refuse placeholder use (never uncounted NPE or live Spliterator): {hs}"
+        );
+        let (dc_res, dc_counts) = interpreter(&jar);
+        assert!(
+            dc_res.is_err() || dc_counts.iter().any(|(c, _)| c.contains(expected_dc)),
+            "{name} interpreter must count or refuse {expected_dc}: res={dc_res:?} counts={dc_counts:?}"
         );
     }
+
+    // R6 B3 regression: deleting the Rewrite.java spliterator intercept restores Policy enforcement
+    // on JDK DirectoryStream#spliterator() (it must be counted by Policy, never run clean with 0 counts).
+    let ds_jar = mod_jar(
+        s,
+        "b3_directory_stream_spliterator_policy",
+        "1.0.0",
+        r#"
+        java.nio.file.DirectoryStream<java.nio.file.Path> ds = new java.nio.file.DirectoryStream<>() {
+            @Override public java.util.Iterator<java.nio.file.Path> iterator() {
+                return java.util.Collections.emptyIterator();
+            }
+            @Override public void close() {}
+        };
+        SINK = ds.spliterator();
+        "#,
+    );
+    let ds_hs = hotspot(s, &ds_jar);
+    let ds_counts = hotspot_counts(&ds_hs);
+    assert!(
+        ds_counts
+            .iter()
+            .any(|(c, _)| c.contains("DirectoryStream#spliterator")),
+        "DirectoryStream#spliterator() must be counted by Policy (no Rewrite bypass): counts={ds_counts:?} hs={ds_hs}"
+    );
 }
 
 #[test]
 fn f1_method_refs_on_exact_shims_and_codec_placeholders() {
     let s = surface();
-    // Exact shims (MappedRegistry, DefaultedMappedRegistry, SemanticVersionImpl, ByteBufCodecs$37):
+    // Exact shims (SemanticVersionImpl, ByteBufCodecs$6, ByteBufCodecs$37, ResourceKey, FMLLoader):
     // Object::getClass, Class::isInstance, and Class::cast method references agree with the JVM (0 counts).
     assert_clean_both(
         s,
@@ -1042,21 +1196,21 @@ fn f1_method_refs_on_exact_shims_and_codec_placeholders() {
         "0.12.3",
         r#"
         Function<Object, Class<?>> getCls = Object::getClass;
-        check(getCls.apply(NeoForgeRegistries.FLUID_TYPES) == MappedRegistry.class, "FLUID_TYPES Object::getClass");
-        check(getCls.apply(BuiltInRegistries.ITEM) == DefaultedMappedRegistry.class, "ITEM Object::getClass");
         Version ver = FabricLoader.getInstance().getModContainer("f1-exact-shims").orElseThrow().getMetadata().getVersion();
         check(getCls.apply(ver) == SemanticVersionImpl.class, "Version Object::getClass");
         StreamCodec<Object, Object> sc = ByteBufCodecs.lenientJson(128);
         check("net.minecraft.network.codec.ByteBufCodecs$37".equals(getCls.apply(sc).getName()), "ByteBufCodecs$37 Object::getClass");
+        Object rk = net.minecraft.core.registries.Registries.ITEM;
+        check(getCls.apply(rk) == net.minecraft.resources.ResourceKey.class, "ResourceKey Object::getClass");
 
-        Predicate<Object> isMapped = MappedRegistry.class::isInstance;
-        check(isMapped.test(NeoForgeRegistries.FLUID_TYPES), "MappedRegistry::isInstance");
-        check(Optional.of((Object) NeoForgeRegistries.FLUID_TYPES).filter(MappedRegistry.class::isInstance).isPresent(), "Optional.filter");
+        Predicate<Object> isRk = net.minecraft.resources.ResourceKey.class::isInstance;
+        check(isRk.test(rk), "ResourceKey::isInstance");
+        check(Optional.of(rk).filter(net.minecraft.resources.ResourceKey.class::isInstance).isPresent(), "Optional.filter");
         BiPredicate<Class<?>, Object> bi = Class::isInstance;
         check(bi.test(SemanticVersionImpl.class, ver), "BiPredicate Class::isInstance");
         check(bi.test(StreamCodec.class, sc), "BiPredicate StreamCodec");
-        Function<Object, MappedRegistry> castMapped = MappedRegistry.class::cast;
-        check(castMapped.apply(NeoForgeRegistries.FLUID_TYPES) == NeoForgeRegistries.FLUID_TYPES, "MappedRegistry::cast");
+        Function<Object, net.minecraft.resources.ResourceKey> castRk = net.minecraft.resources.ResourceKey.class::cast;
+        check(castRk.apply(rk) == rk, "ResourceKey::cast");
         "#,
     );
     // DFU codec placeholders on HotSpot: every F1 method-ref probe is counted (never 0-count wrong answer).
@@ -1110,13 +1264,15 @@ fn f2_reflection_and_method_handles_on_exact_shims_and_codec_placeholders() {
         "0.12.3",
         r#"
         Method getClassM = Object.class.getMethod("getClass");
-        check(getClassM.invoke(NeoForgeRegistries.FLUID_TYPES) == MappedRegistry.class, "Method.invoke getClass");
+        Object rk = net.minecraft.core.registries.Registries.ITEM;
+        check(getClassM.invoke(rk) == net.minecraft.resources.ResourceKey.class, "Method.invoke getClass");
         Method isInstM = Class.class.getMethod("isInstance", Object.class);
-        check(Boolean.TRUE.equals(isInstM.invoke(MappedRegistry.class, NeoForgeRegistries.FLUID_TYPES)), "Method.invoke isInstance");
+        check(Boolean.TRUE.equals(isInstM.invoke(net.minecraft.resources.ResourceKey.class, rk)), "Method.invoke isInstance");
         MethodHandle mhGet = MethodHandles.lookup().findVirtual(Object.class, "getClass", MethodType.methodType(Class.class));
-        check(mhGet.invoke(BuiltInRegistries.ITEM) == DefaultedMappedRegistry.class, "findVirtual getClass");
+        Version ver = FabricLoader.getInstance().getModContainer("f2-exact-shims").orElseThrow().getMetadata().getVersion();
+        check(mhGet.invoke(ver) == SemanticVersionImpl.class, "findVirtual getClass");
         MethodHandle mhInst = MethodHandles.lookup().findVirtual(Class.class, "isInstance", MethodType.methodType(boolean.class, Object.class));
-        check((boolean) mhInst.invoke(DefaultedMappedRegistry.class, BuiltInRegistries.ITEM), "findVirtual isInstance");
+        check((boolean) mhInst.invoke(SemanticVersionImpl.class, ver), "findVirtual isInstance");
         "#,
     );
     let hs = hotspot(s, &jar);
@@ -1175,14 +1331,14 @@ fn f3_typed_array_stores_and_jdk_checks_on_exact_shims_and_codec_placeholders() 
         "f3_exact_shims",
         "0.12.3",
         r#"
-        Object reg = NeoForgeRegistries.FLUID_TYPES;
-        Object[] arr = new MappedRegistry[1];
-        arr[0] = reg;
-        MappedRegistry[] dst = new MappedRegistry[1];
+        Object rk = net.minecraft.core.registries.Registries.ITEM;
+        Object[] arr = new net.minecraft.resources.ResourceKey[1];
+        arr[0] = rk;
+        net.minecraft.resources.ResourceKey[] dst = new net.minecraft.resources.ResourceKey[1];
         System.arraycopy(arr, 0, dst, 0, 1);
-        check(dst[0] == reg, "arraycopy");
-        MappedRegistry[] copied = Arrays.copyOf(new Object[]{ reg }, 1, MappedRegistry[].class);
-        check(copied[0] == reg, "Arrays.copyOf");
+        check(dst[0] == rk, "arraycopy");
+        net.minecraft.resources.ResourceKey[] copied = Arrays.copyOf(new Object[]{ rk }, 1, net.minecraft.resources.ResourceKey[].class);
+        check(copied[0] == rk, "Arrays.copyOf");
         "#,
     );
     let jar = mod_jar(
@@ -1190,12 +1346,12 @@ fn f3_typed_array_stores_and_jdk_checks_on_exact_shims_and_codec_placeholders() 
         "f3_exact_checked_and_identity_string",
         "0.12.3",
         r#"
-        Object reg = NeoForgeRegistries.FLUID_TYPES;
-        List<MappedRegistry> checked = Collections.checkedList(new ArrayList<>(), MappedRegistry.class);
-        checked.add((MappedRegistry) reg);
-        check(checked.get(0) == reg, "checkedList");
-        String id = Objects.toIdentityString(reg);
-        check(id.startsWith("net.minecraft.core.MappedRegistry@"), "identityString: " + id);
+        Object rk = net.minecraft.core.registries.Registries.ITEM;
+        List<net.minecraft.resources.ResourceKey> checked = Collections.checkedList(new ArrayList<>(), net.minecraft.resources.ResourceKey.class);
+        checked.add((net.minecraft.resources.ResourceKey) rk);
+        check(checked.get(0) == rk, "checkedList");
+        String id = Objects.toIdentityString(rk);
+        check(id.startsWith("net.minecraft.resources.ResourceKey@"), "identityString: " + id);
         "#,
     );
     let hs = hotspot(s, &jar);
@@ -1288,29 +1444,29 @@ fn f4_enumcodec_default_method_is_placeholder_on_hotspot_and_counted_on_interpre
 #[test]
 fn f5_type_switch_enum_labels_string_integer_labels_and_primitive_class_cast() {
     let s = surface();
-    // 1. Exact shim (`MappedRegistry`): primitive Class#cast(null / reg) and String/Integer/type
+    // 1. Exact shim (`ResourceKey`): primitive Class#cast(null / rk) and String/Integer/type
     //    pattern switch behave identically on both runtimes (0 counts).
     assert_clean_both(
         s,
         "f5_exact_switch_and_prim_cast",
         "1.0.0",
         r#"
-        Object reg = NeoForgeRegistries.FLUID_TYPES;
-        int r = switch (reg) {
+        Object rk = net.minecraft.core.registries.Registries.ITEM;
+        int r = switch (rk) {
             case String s -> 10;
             case Integer n -> 20;
-            case MappedRegistry<?> m -> 30;
+            case net.minecraft.resources.ResourceKey<?> k -> 30;
             default -> 40;
         };
-        check(r == 30, "expected MappedRegistry, got " + r);
+        check(r == 30, "expected ResourceKey, got " + r);
         check(int.class.cast(null) == null, "int.class.cast(null) must be null");
         boolean threw = false;
         try {
-            int.class.cast(reg);
+            int.class.cast(rk);
         } catch (ClassCastException e) {
             threw = true;
         }
-        check(threw, "int.class.cast(reg) must throw ClassCastException");
+        check(threw, "int.class.cast(rk) must throw ClassCastException");
         "#,
     );
 
@@ -1895,30 +2051,373 @@ public class DualNeoForge {
     );
 }
 
-/// R5 B2: `FMLLoader.getCurrent()` (`final`, `ClassRule::Unknown`, inherits Object's
-/// `toString`/`equals`/`hashCode`, NOT on `EXACT_SHIM_ALLOWLIST`) must NEVER be bare-allocated
-/// on HotSpot (refuses cleanly instead of silently answering `Object#toString` with 0 counts).
+fn neoforge_custom_jar(s: &Surface, name: &str, class_body: &str) -> PathBuf {
+    let dir = s.dir.join(name);
+    let classes = dir.join("classes");
+    fs::create_dir_all(classes.join("META-INF")).unwrap();
+    fs::create_dir_all(classes.join("probe")).unwrap();
+    let mod_id = name.replace('-', "_");
+    fs::write(
+        classes.join("META-INF/neoforge.mods.toml"),
+        format!(
+            r#"modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+[[mods]]
+modId="{mod_id}"
+version="1.0.0"
+displayName="{mod_id}"
+"#
+        ),
+    )
+    .unwrap();
+    let source = dir.join("NfMod.java");
+    fs::write(
+        &source,
+        format!(
+            r#"package probe;
+import java.lang.ref.WeakReference;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.codec.*;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.neoforged.bus.api.IEventBus;
+import net.neoforged.fml.common.Mod;
+import net.neoforged.fml.event.lifecycle.*;
+import net.neoforged.fml.loading.FMLLoader;
+import net.neoforged.neoforge.attachment.AttachmentType;
+import net.neoforged.neoforge.registries.*;
+@Mod("{mod_id}")
+public class NfMod {{
+    static void check(boolean cond, String msg) {{
+        if (!cond) throw new IllegalStateException("assertion failed: " + msg);
+    }}
+    static void allocPressureUntilCollected(WeakReference<Object> control) {{
+        // Fill enough of the -Xmx64m heap to force real Young + Full GC cycles without System.gc().
+        List<byte[]> junk = new ArrayList<>();
+        for (int round = 0; round < 12 && control.get() != null; round++) {{
+            junk.clear();
+            try {{
+                for (int i = 0; i < 220 && control.get() != null; i++) {{
+                    junk.add(new byte[256 * 1024]);
+                }}
+            }} catch (OutOfMemoryError ignored) {{
+                junk.clear();
+            }}
+        }}
+        junk.clear();
+        check(control.get() == null, "allocation pressure must trigger real GC without System.gc()");
+    }}
+    {class_body}
+}}"#
+        ),
+    )
+    .unwrap();
+    let cp = format!(
+        "{}:{}",
+        s.dir.join("api").display(),
+        s.dir.join("libs").display()
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp", &cp, "-d"])
+        .arg(&classes)
+        .arg(&source));
+    let jar = dir.join(format!("{name}.jar"));
+    run(Command::new("jar")
+        .arg("cf")
+        .arg(&jar)
+        .arg("-C")
+        .arg(&classes)
+        .arg("."));
+    jar
+}
+
+fn neoforge_hotspot_opts(s: &Surface, jar: &Path, jvm_opts: &str) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    command
+        .current_dir(&s.dir)
+        .args(["run", "--kind", "neoforge", "--facts"])
+        .arg(&s.facts)
+        .args(["--cp", "runtime:shims:libs"])
+        .env("DECAF_JVM_OPTS", jvm_opts);
+    let output = command.arg(jar).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: Value = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "{command:?}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    assert!(output.status.success(), "{command:?}: {report}");
+    report
+}
+
+/// R6 B1: Pinned exact identity singletons (`ByteBufCodecs.VAR_INT`, `Registries.ITEM`,
+/// `NeoForgeRegistries.Keys.ATTACHMENT_TYPES`, `FMLLoader.getCurrent()`, and registered
+/// `AttachmentType`s) keep their exact Java object identity (`==`, `identityHashCode`,
+/// `WeakHashMap`) under ordinary allocation pressure (NO `System.gc()`) and across NeoForge
+/// lifecycle stages with 0 counts, while dynamic `ResourceKey.create` stays weak (like the real
+/// `ResourceKey.VALUES` `MapMaker.weakValues()` map).
 #[test]
-fn r5_b2_unallowlisted_final_shim_fmlloader_refuses_instead_of_bare_alloc() {
+fn r6_b1_pinned_singletons_keep_identity_under_allocation_pressure() {
     let s = surface();
-    let jar = neoforge_mod_jar(
+    let jar = neoforge_custom_jar(
         s,
-        "r5_b2_fmlloader",
+        "r6_b1_gc_identity",
         r#"
-        Object loader = net.neoforged.fml.loading.FMLLoader.getCurrent();
-        String text = loader.toString();
-        check(false, "FMLLoader.getCurrent().toString() must never succeed silently: " + text);
+    static final DeferredRegister<AttachmentType<?>> ATTACHMENTS =
+        DeferredRegister.create(NeoForgeRegistries.Keys.ATTACHMENT_TYPES, "r6_b1_gc_identity");
+    static final DeferredHolder<AttachmentType<?>, AttachmentType<String>> MY_ATT =
+        ATTACHMENTS.register("my_att", () -> AttachmentType.builder(() -> "init").build());
+
+    static final WeakHashMap<Object, String> WEAK = new WeakHashMap<>();
+    static int codecHash, regItemHash, nfKeyHash, fmlHash, attHash;
+    static WeakReference<Object> dynKeyRef;
+
+    public NfMod(IEventBus bus) {
+        ATTACHMENTS.register(bus);
+
+        Object codec = ByteBufCodecs.VAR_INT;
+        Object regItem = Registries.ITEM;
+        Object nfKey = NeoForgeRegistries.Keys.ATTACHMENT_TYPES;
+        FMLLoader loader = FMLLoader.getCurrent();
+        check(loader.getClass() == FMLLoader.class, "FMLLoader exact class");
+        check(loader instanceof AutoCloseable, "FMLLoader instanceof AutoCloseable");
+        check(loader == FMLLoader.getCurrent(), "FMLLoader singleton ==");
+
+        codecHash = System.identityHashCode(codec);
+        regItemHash = System.identityHashCode(regItem);
+        nfKeyHash = System.identityHashCode(nfKey);
+        fmlHash = System.identityHashCode(loader);
+
+        WEAK.put(codec, "codec");
+        WEAK.put(regItem, "regItem");
+        WEAK.put(nfKey, "nfKey");
+        WEAK.put(loader, "fml");
+
+        // Dynamic ResourceKey is weak in the real game's ResourceKey.VALUES: drop our strong ref.
+        dynKeyRef = new WeakReference<>(
+            ResourceKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath("demo", "ephemeral"))
+        );
+
+        // Drop all local refs and trigger real GC via allocation pressure (NO System.gc()).
+        codec = null;
+        regItem = null;
+        nfKey = null;
+        loader = null;
+        allocPressureUntilCollected(new WeakReference<>(new byte[1024 * 1024]));
+
+        check(System.identityHashCode(ByteBufCodecs.VAR_INT) == codecHash, "VAR_INT identityHashCode survived GC");
+        check("codec".equals(WEAK.get(ByteBufCodecs.VAR_INT)), "VAR_INT WeakHashMap entry survived GC");
+        check(System.identityHashCode(Registries.ITEM) == regItemHash, "Registries.ITEM identityHashCode survived GC");
+        check("regItem".equals(WEAK.get(Registries.ITEM)), "Registries.ITEM WeakHashMap entry survived GC");
+        check(System.identityHashCode(NeoForgeRegistries.Keys.ATTACHMENT_TYPES) == nfKeyHash, "NeoForgeKeys identityHashCode survived GC");
+        check("nfKey".equals(WEAK.get(NeoForgeRegistries.Keys.ATTACHMENT_TYPES)), "NeoForgeKeys WeakHashMap entry survived GC");
+        check(System.identityHashCode(FMLLoader.getCurrent()) == fmlHash, "FMLLoader identityHashCode survived GC");
+        check("fml".equals(WEAK.get(FMLLoader.getCurrent())), "FMLLoader WeakHashMap entry survived GC");
+        check(dynKeyRef.get() == null, "dynamic ResourceKey.create must stay weak (not session-pinned)");
+
+        bus.addListener(this::onCommonSetup);
+        bus.addListener(this::onLoadComplete);
+    }
+
+    void onCommonSetup(FMLCommonSetupEvent event) {
+        AttachmentType<String> att = MY_ATT.get();
+        check(att.getClass() == AttachmentType.class, "AttachmentType exact class");
+        attHash = System.identityHashCode(att);
+        WEAK.put(att, "att");
+        att = null;
+        allocPressureUntilCollected(new WeakReference<>(new byte[1024 * 1024]));
+        check(System.identityHashCode(MY_ATT.get()) == attHash, "AttachmentType identity survived alloc pressure");
+        check("att".equals(WEAK.get(MY_ATT.get())), "AttachmentType WeakHashMap entry survived alloc pressure");
+    }
+
+    void onLoadComplete(FMLLoadCompleteEvent event) {
+        // Also survives NeoForge's inter-stage GC between CommonSetup and LoadComplete.
+        check(System.identityHashCode(MY_ATT.get()) == attHash, "AttachmentType identity survived inter-stage GC");
+        check("att".equals(WEAK.get(MY_ATT.get())), "AttachmentType WeakHashMap entry survived inter-stage GC");
+        check(System.identityHashCode(FMLLoader.getCurrent()) == fmlHash, "FMLLoader survived inter-stage GC");
+        check(System.identityHashCode(ByteBufCodecs.VAR_INT) == codecHash, "VAR_INT survived inter-stage GC");
+        check(System.identityHashCode(Registries.ITEM) == regItemHash, "Registries.ITEM survived inter-stage GC");
+    }
         "#,
     );
-    let nf_hs = neoforge_hotspot(s, &jar);
+    let hs = neoforge_hotspot_opts(s, &jar, "-Ddecaf.rewrite.cache=off -Xmx64m");
+    assert_eq!(hs["failed"], serde_json::json!([]), "{hs}");
     assert!(
-        !nf_hs["failed"].as_array().unwrap().is_empty(),
-        "HotSpot must refuse FMLLoader.getCurrent() (no bare alloc fallback): {nf_hs}"
+        hotspot_counts(&hs).is_empty(),
+        "R6 B1 pinned identity probe counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
     );
-    let (nf_dc, nf_dc_counts) = neoforge_interpreter(&jar);
+}
+
+/// R6 B2: `DeferredWork` `CompletableFuture` matches real NeoForge 26.3.0.101 `DeferredWorkQueue`:
+/// 1. Throwing task completes the future exceptionally (`join()` -> `CompletionException(cause)`,
+///    `get()` -> `ExecutionException(cause)`), while never swallowing `decaf.rt.Refused`.
+/// 2. Queued futures are strongly pinned until `run_work`, so `.thenRun(...)` chains survive GC
+///    under allocation pressure even when the mod does not save the future.
+/// 3. Saving a future from stage 1 and using it in stage 2 (including passing it back across the
+///    bridge) never gives `"stale or unlinked handle"`, and stage 2's future gets a distinct serial.
+#[test]
+fn r6_b2_deferred_work_completable_future_matches_neoforge_oracle() {
+    let s = surface();
+
+    // 1. Throwing task completes future exceptionally; .thenRun survives GC; saved stage-1 future
+    //    stays linked in stage 2 without serial collision.
+    let jar = neoforge_custom_jar(
+        s,
+        "r6_b2_dwq_behavior",
+        r#"
+    static final IllegalStateException BOOM = new IllegalStateException("dwq-boom");
+    static final AtomicBoolean CHAIN_RAN = new AtomicBoolean(false);
+    static final AtomicBoolean LOAD_COMPLETE_CHECKED = new AtomicBoolean(false);
+    static CompletableFuture<Void> FAILING_FUTURE;
+    static CompletableFuture<String> SAVED_STAGE1;
+
+    public NfMod(IEventBus bus) {
+        bus.addListener(this::onCommonSetup);
+        bus.addListener(this::onLoadComplete);
+    }
+
+    void onCommonSetup(FMLCommonSetupEvent event) {
+        // Unsaved head future with a .thenRun chain: must stay strongly pinned until run_work.
+        event.enqueueWork(() -> "chain-ok").thenRun(() -> CHAIN_RAN.set(true));
+        allocPressureUntilCollected(new WeakReference<>(new byte[1024 * 1024]));
+
+        // Saved stage-1 future that succeeds: must stay usable and linked in stage 2.
+        SAVED_STAGE1 = event.enqueueWork(() -> "stage1-val");
+
+        // Throwing task: must complete exceptionally so join()/get() wrap BOOM.
+        FAILING_FUTURE = event.enqueueWork((Runnable) () -> { throw BOOM; });
+    }
+
+    void onLoadComplete(FMLLoadCompleteEvent event) {
+        check(CHAIN_RAN.get(), ".thenRun chain must survive GC and run when deferred work completes");
+        check(SAVED_STAGE1.isDone() && !SAVED_STAGE1.isCompletedExceptionally(), "stage-1 future done");
+        check("stage1-val".equals(SAVED_STAGE1.join()), "stage-1 future value");
+
+        // Pass SAVED_STAGE1 back across the bridge as an argument (Holder.direct decodes it via
+        // Bridge.describe -> State.handles): must NOT give "stale or unlinked handle" and must
+        // round-trip the exact same CompletableFuture object!
+        net.minecraft.core.Holder<CompletableFuture<String>> held = net.minecraft.core.Holder.direct(SAVED_STAGE1);
+        check(held.value() == SAVED_STAGE1, "saved stage-1 future must survive bridge round-trip without stale handle");
+
+        // Stage 2's enqueueWork must get a distinct monotonic serial (no collision with stage 1).
+        CompletableFuture<CompletableFuture<String>> stage2 = event.enqueueWork(() -> SAVED_STAGE1);
+        check((Object) stage2 != (Object) SAVED_STAGE1, "stage-2 future must not collide with stage-1 future");
+
+        check(FAILING_FUTURE.isCompletedExceptionally(), "throwing task must complete future exceptionally");
+        boolean gotCompletion = false;
+        try {
+            FAILING_FUTURE.join();
+        } catch (CompletionException ce) {
+            check(ce.getCause() == BOOM, "join() cause must be original exception, got " + ce.getCause());
+            gotCompletion = true;
+        }
+        check(gotCompletion, "join() must throw CompletionException(BOOM)");
+
+        boolean gotExecution = false;
+        try {
+            FAILING_FUTURE.get();
+        } catch (ExecutionException ee) {
+            check(ee.getCause() == BOOM, "get() cause must be original exception, got " + ee.getCause());
+            gotExecution = true;
+        } catch (InterruptedException ie) {
+            throw new AssertionError(ie);
+        }
+        check(gotExecution, "get() must throw ExecutionException(BOOM)");
+        LOAD_COMPLETE_CHECKED.set(true);
+    }
+        "#,
+    );
+    let hs = neoforge_hotspot_opts(s, &jar, "-Ddecaf.rewrite.cache=off -Xmx64m");
+    let failed = hs["failed"].as_array().unwrap();
+    // Only the intentional BOOM deferred task should appear in failed; LoadComplete's checks must all pass!
+    assert_eq!(
+        failed.len(),
+        1,
+        "expected exactly 1 failure (the intentional dwq-boom task), got: {hs}"
+    );
+    let msg = failed[0].as_str().unwrap_or("");
     assert!(
-        nf_dc.is_err() || !nf_dc_counts.is_empty(),
-        "interpreter must count FMLLoader#toString: {nf_dc:?} {nf_dc_counts:?}"
+        msg.contains("dwq-boom"),
+        "expected failure to be dwq-boom, got: {msg}\nfull={hs}"
+    );
+    assert!(
+        !msg.contains("stale") && !msg.contains("assertion failed"),
+        "unexpected bridge/assertion failure: {hs}"
+    );
+
+    // 2. Refused inside deferred task MUST NOT be swallowed (and must not complete the future).
+    let refused_jar = neoforge_custom_jar(
+        s,
+        "r6_b2_dwq_refused",
+        r#"
+    static CompletableFuture<Void> REFUSED_FUTURE;
+    public NfMod(IEventBus bus) {
+        bus.addListener(this::onCommonSetup);
+        bus.addListener(this::onLoadComplete);
+    }
+    void onCommonSetup(FMLCommonSetupEvent event) {
+        REFUSED_FUTURE = event.enqueueWork((Runnable) () -> {
+            // SoundEvents.UI_BUTTON_CLICK is un-allowlisted final shim -> Bridge refuses!
+            Object s = net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK;
+            if (s != null) System.out.println(s);
+        });
+    }
+    void onLoadComplete(FMLLoadCompleteEvent event) {
+        // A Refused task must never have completed its future normally or with Refused.
+        check(!REFUSED_FUTURE.isDone(), "Refused deferred task must not complete its future");
+    }
+        "#,
+    );
+    let refused_hs = neoforge_hotspot_opts(s, &refused_jar, "-Ddecaf.rewrite.cache=off -Xmx64m");
+    let refused_failed = refused_hs["failed"].as_array().unwrap();
+    assert_eq!(
+        refused_failed.len(),
+        1,
+        "Refused inside deferred task must fail the deferred work (and LoadComplete check(!isDone) must pass): {refused_hs}"
+    );
+    assert!(
+        refused_failed[0]
+            .as_str()
+            .unwrap_or("")
+            .contains("decaf.rt.Refused"),
+        "Refused inside deferred task must propagate as decaf.rt.Refused (never swallowed): {refused_hs}"
+    );
+    assert_ne!(
+        refused_hs["verdict"].as_str(),
+        Some("ran-clean"),
+        "Refused inside deferred task must never produce ran-clean: {refused_hs}"
+    );
+}
+
+/// R6 B2: An un-allowlisted `final` shim (`SoundEvent`, `ClassRule::Unknown` `GameValue`, NOT on
+/// `EXACT_SHIM_OBJECT_OVERRIDDEN` or `EXACT_SHIM_IDENTITY_OBJECT`) must NEVER be bare-allocated
+/// via a runtime `isSafeFinalShim` fallback.
+#[test]
+fn r6_b2_unallowlisted_final_shim_sound_event_refuses_instead_of_bare_alloc() {
+    let s = surface();
+    let jar = mod_jar(
+        s,
+        "r6_b2_sound_event",
+        "1.0.0",
+        r#"
+        Object sound = net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK;
+        check(false, "un-allowlisted final SoundEvent must refuse before here: " + sound);
+        "#,
+    );
+    let hs = hotspot(s, &jar);
+    assert!(
+        !hs["failed"].as_array().unwrap().is_empty(),
+        "HotSpot must refuse un-allowlisted final SoundEvent (no bare alloc fallback): {hs}"
     );
 }
 

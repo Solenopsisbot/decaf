@@ -112,11 +112,16 @@ pub struct State {
     /// Whether the facts hold an exact shim for every loader class HotSpot hands out
     /// (`loader/exact.rs`): the same gate the launcher used to turn the exact surface on.
     loader_exact: bool,
-    /// The Java objects of the loader's own per-run objects (containers, their metadata and
-    /// origins), by handle: strong roots for the session. Fabric keeps each for the JVM's
-    /// lifetime, so a mod that holds only a weak reference, or compares identity later, must
-    /// keep seeing the same object; a weakly held handle would let the next call mint another.
-    loader_pins: BTreeMap<i64, GlobalRef>,
+    /// Strong JVM roots for handles whose real-game counterparts are strongly reachable
+    /// for the session (static `final` fields, registered registry contents, loader singletons,
+    /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
+    /// Released automatically when `State` drops at session end.
+    session_pins: BTreeMap<i64, GlobalRef>,
+    /// Strong JVM roots for `HostKind::DeferredWork` `CompletableFuture`s queued by
+    /// `ParallelDispatchEvent#enqueueWork`, keyed by monotonic task serial, held until
+    /// `loader::neoforge::run_work` drains them (matching NeoForge's `DeferredWorkQueue.tasks`
+    /// deque so `.thenRun` chains survive GC without ever removing entries from `self.handles`).
+    deferred_pins: BTreeMap<usize, GlobalRef>,
     /// Shim classes whose initializer has already run on the owning thread,
     /// outside any state borrow.
     initialized: HashSet<String>,
@@ -213,6 +218,25 @@ static ACTIVE_FACTS: std::sync::Mutex<Option<Arc<Facts>>> = std::sync::Mutex::ne
 /// `Carriers.CACHE` and `Carriers.NAME_OWNERS` clear whenever a new session installs different
 /// `Facts` on the same JVM.
 static FACTS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Handle to the active JVM recorded by [`register_on`], used by [`install`] to clear
+/// `Bridge.IDS`/`OBJECTS`/`NAMED` even when a caller installs a new session without [`scope`].
+static BRIDGE_VM: std::sync::Mutex<Option<jni::JavaVM>> = std::sync::Mutex::new(None);
+
+fn reset_java_handles() {
+    let vm = BRIDGE_VM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(vm) = vm.as_ref() else {
+        return;
+    };
+    if let Ok(mut env) = vm.get_env() {
+        if let Ok(bridge_cls) = env.find_class("decaf/rt/Bridge") {
+            let _ = env.call_static_method(&bridge_cls, "resetHandles", "()V", &[]);
+            let _ = env.delete_local_ref(bridge_cls);
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
+}
 
 /// The session lock.
 ///
@@ -415,6 +439,9 @@ pub struct Installation {
 }
 
 pub fn install(state: State) -> Installation {
+    if state.handles.is_empty() {
+        reset_java_handles();
+    }
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
     *STATE.lock().as_mut() = Some(state);
@@ -428,14 +455,16 @@ pub fn install(state: State) -> Installation {
 
 impl Drop for Installation {
     fn drop(&mut self) {
-        // Natives still registered refuse from here on. Java's own tables are
-        // cleared by `scope`, which joins the reaper on an attached owner.
+        // Natives still registered refuse from here on. Clear Java's handle table
+        // here as well as on `install` so sessions opened without `scope` never leak
+        // stale `Bridge.IDS` entries into the next session; `scope` joins the reaper.
         LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
         *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
         if let Some(mut state) = STATE.lock().as_mut().take() {
             state.backend.finish();
         }
+        reset_java_handles();
         LIFECYCLE.store(QUIESCED, Ordering::Release);
     }
 }
@@ -672,7 +701,8 @@ impl State {
             attachment_handlers: HashMap::new(),
             model_pins: BTreeMap::new(),
             loader_exact,
-            loader_pins: BTreeMap::new(),
+            session_pins: BTreeMap::new(),
+            deferred_pins: BTreeMap::new(),
             initialized: HashSet::new(),
             carriers: HashMap::new(),
             jclasses: HashMap::new(),
@@ -970,29 +1000,54 @@ impl State {
         self.handles.id(value).and_then(|id| self.pinned_object(id))
     }
 
-    /// Fetch and evict the real JDK `CompletableFuture` created for a `DeferredWork` task
-    /// (`serial` is 1-based within the current lifecycle stage) so `loader::neoforge` can
-    /// complete it when the task finishes and later stages allocate fresh futures.
-    pub fn take_deferred_future(
+    /// Strongly pin the canonical Java object for `id` in [`Self::session_pins`] for the
+    /// lifetime of this session so GC cannot collect and re-mint it with a new identity.
+    pub(crate) fn pin_for_session(
         &mut self,
-        env: &mut JNIEnv<'_>,
-        serial: usize,
-    ) -> Option<GlobalRef> {
-        let value = Value::Host(HostRef::new(HostKind::DeferredWork, serial.to_string()));
-        let id = self.handles.id(&value)?;
-        let global = self.object_for(env, id).ok().and_then(|obj| {
-            if obj.is_null() {
-                None
-            } else {
-                let g = env.new_global_ref(&obj).ok();
-                let _ = env.delete_local_ref(obj);
-                g
-            }
-        });
-        if let Some(previous) = self.handles.remove(id) {
-            self.backend.host().release(&previous);
+        env: &mut JNIEnv,
+        id: i64,
+        obj: &JObject,
+    ) -> Result<(), Fail> {
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.session_pins.entry(id) {
+            slot.insert(env.new_global_ref(obj)?);
         }
-        global
+        Ok(())
+    }
+
+    /// Pin an already-allocated `GlobalRef` in [`Self::session_pins`] (used when a
+    /// lifecycle registration binds a mod-created object such as `AttachmentType` into a
+    /// strongly reachable registry).
+    pub(crate) fn pin_global_for_session(&mut self, id: i64, global: GlobalRef) {
+        self.session_pins.entry(id).or_insert(global);
+    }
+
+    /// Whether `value` has a strongly reachable real-game counterpart (static `final`,
+    /// registered registry entry, or loader singleton) whose Java object must stay pinned
+    /// for this session.
+    fn should_session_pin(&mut self, value: &Value) -> bool {
+        let Value::Host(handle) = value else {
+            return false;
+        };
+        if let Some(exact) = handle.class()
+            && let Some(entry) = exact_shim_entry(exact)
+        {
+            return match entry.pin {
+                PinPolicy::Always(_) => true,
+                PinPolicy::WhenHostStronglyReachable(_) => {
+                    self.backend.host().is_strongly_reachable_handle(handle)
+                }
+                PinPolicy::ValueObject(_) => false,
+            };
+        }
+        self.backend.host().is_strongly_reachable_handle(handle)
+    }
+
+    /// Drain the strong pin for a queued `DeferredWork` `CompletableFuture` (`serial` is the
+    /// monotonic per-host task serial from `DeferredTask.serial`) so `loader::neoforge::run_work`
+    /// can complete it (normally or exceptionally). Never removes the handle from `self.handles`,
+    /// so a future saved in a mod field stays linked in `Bridge.IDS` after `run_work`.
+    pub fn take_deferred_future(&mut self, serial: usize) -> Option<GlobalRef> {
+        self.deferred_pins.remove(&serial)
     }
 
     /// The value a Java object adopted through `Bridge.adopt` stands for.
@@ -1223,7 +1278,11 @@ impl State {
         if !self.carriers.contains_key(carrier) {
             let class = match self.facts.class(carrier) {
                 Some(s) if !s.needs_adapter => carrier.to_owned(),
-                _ => format!("decaf/impl/{carrier}$$Impl"),
+                _ => {
+                    return Err(Fail::Refuse(format!(
+                        "{value:?} declared {ty}: no shim class"
+                    )));
+                }
             };
             let jclass = match env.find_class(&class) {
                 Ok(jclass) => jclass,
@@ -1817,6 +1876,9 @@ impl State {
                         "existing handle does not implement {ty}"
                     )));
                 }
+                if self.should_session_pin(&value) {
+                    self.pin_for_session(env, id, &obj)?;
+                }
                 return Ok(obj);
             }
         }
@@ -1845,7 +1907,19 @@ impl State {
                 if !self.is_instance_of(env, &obj, declared)? {
                     return Err(Fail::Refuse(format!("{handle:?} does not implement {ty}")));
                 }
-                self.adopt(env, &obj, value)?;
+                let deferred_serial = (handle.kind() == HostKind::DeferredWork)
+                    .then(|| handle.key().parse::<usize>().ok())
+                    .flatten();
+                let pin = self.should_session_pin(&value);
+                let id = self.adopt(env, &obj, value)?;
+                if let Some(serial) = deferred_serial {
+                    // Pin queued DeferredWork CompletableFutures strongly until `run_work`
+                    // drains them, so `.thenRun` chains survive GC without removing `id`
+                    // from `self.handles` / `Bridge.IDS`.
+                    self.deferred_pins.insert(serial, env.new_global_ref(&obj)?);
+                } else if pin {
+                    self.pin_for_session(env, id, &obj)?;
+                }
                 return Ok(obj);
             }
             if crate::loader::exact::is_loader_singleton_kind(handle.kind())
@@ -1899,6 +1973,14 @@ impl State {
                     extra_types = handle.declared_types();
                 }
             }
+        } else if !is_verified_exact_shim(declared)
+            && !self.facts.class(declared).is_some_and(|s| s.is_enum)
+        {
+            // Non-`Value::Host` legacy marker whose declared type is not on the verified exact-shim
+            // allow-list must go through a guarded dynamic `UnknownClassCarrier`, never bare
+            // `alloc_object`.
+            needs_dynamic_carrier = true;
+            unknown_class = true;
         }
         let carrier = exact_concrete_shim.unwrap_or(declared);
         // A shim enum: the constant whose host value this is.
@@ -1956,13 +2038,29 @@ impl State {
                     "carrier for {value:?} does not implement {ty}"
                 )));
             }
-            self.adopt(env, &obj, value)?;
+            let pin = self.should_session_pin(&value);
+            let id = self.adopt(env, &obj, value)?;
+            if pin {
+                self.pin_for_session(env, id, &obj)?;
+            }
             return Ok(obj);
+        }
+        // Explicit defense-in-depth invariant: every bare `alloc_object` MUST be on the
+        // verified exact-shim allow-list (never a `$$Impl` or un-allowlisted class).
+        if !is_verified_exact_shim(carrier) {
+            return Err(Fail::Refuse(format!(
+                "{value:?} declared {ty}: unverified bare-alloc class {carrier}"
+            )));
         }
         // Allocating from the class may run its initializer.
         self.require_carrier(env, carrier, &value, declared)?;
         let (obj, same_class) = {
             let class = &self.carriers[carrier];
+            debug_assert!(
+                is_verified_exact_shim(&class.class),
+                "bare alloc_object on unverified class {}",
+                class.class
+            );
             let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
             (obj, class.class == declared)
         };
@@ -1972,27 +2070,12 @@ impl State {
                 "{class_name} does not implement {ty}"
             )));
         }
-        let singleton = self.loader_exact
-            && matches!(&value, Value::Host(handle)
-                if crate::loader::exact::is_loader_singleton_kind(handle.kind()));
+        let pin = self.should_session_pin(&value);
         let id = self.adopt(env, &obj, value)?;
-        if singleton {
-            self.pin_loader_singleton(env, id, &obj)?;
+        if pin {
+            self.pin_for_session(env, id, &obj)?;
         }
         Ok(obj)
-    }
-
-    /// Keep the Java object of a loader singleton (`loader_pins`) for the session.
-    fn pin_loader_singleton(
-        &mut self,
-        env: &mut JNIEnv,
-        id: i64,
-        obj: &JObject,
-    ) -> Result<(), Fail> {
-        if let std::collections::btree_map::Entry::Vacant(slot) = self.loader_pins.entry(id) {
-            slot.insert(env.new_global_ref(obj)?);
-        }
-        Ok(())
     }
 
     /// A call that answered an exact loader metadata or origin handle the session cannot hand
@@ -3318,6 +3401,34 @@ fn requires_exact_shim(kind: HostKind) -> bool {
     )
 }
 
+/// Whether a bare-allocated exact shim object's JVM identity must be strongly pinned in
+/// [`State::session_pins`] for the session, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinPolicy {
+    /// Always strongly reachable in the real game (static `final` singleton or loader
+    /// `AtomicReference`), so every encoded instance is pinned for the session.
+    Always(&'static str),
+    /// Strongly reachable only when the host says this handle comes from a static `final`
+    /// field or registered registry entry (`StdHost::is_strongly_reachable_handle`).
+    WhenHostStronglyReachable(&'static str),
+    /// Value-semantics `Object` whose `toString`/`equals`/`hashCode` are all overridden by
+    /// shim bridge stubs; not pinned unless held by a static/registry.
+    ValueObject(&'static str),
+}
+
+/// One audited entry on the unified bare-allocation allow-list.
+///
+/// Mirrors `hotspot-modmeta`'s `ExactShim` design so loader exact shims (`ModContainerImpl`,
+/// `V1ModMetadata`, `BuiltinMetadataWrapper`, `ModOriginImpl`) slot directly into the same
+/// table and [`State::session_pins`] mechanism when the two branches meet.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExactShimEntry {
+    pub class: &'static str,
+    pub pin: PinPolicy,
+    #[allow(dead_code, reason = "audited justification asserted by unit tests")]
+    pub why: &'static str,
+}
+
 /// Explicit allow-list of exact concrete shim classes permitted to be bare-allocated via
 /// `env.alloc_object` (the ONE gate for every bare allocation in the bridge).
 ///
@@ -3325,116 +3436,529 @@ fn requires_exact_shim(kind: HostKind) -> bool {
 /// and the frozen `70d9b323f` shim packs (`javap` + live-JVM scan):
 /// - all-shim superclass chain up to `Object` (or `Record` with shim-declared bridge stubs for
 ///   `toString`/`equals`/`hashCode`, never javac `ObjectMethods`);
-/// - zero unguarded non-shim interface `default` methods (except `MappedRegistry` /
-///   `DefaultedMappedRegistry`'s `Iterable#spliterator()`, which `Rewrite`/`Carriers` intercepts
-///   and counts directly);
+/// - ZERO unguarded non-shim interface `default` methods (no exceptions: `MappedRegistry` and
+///   `DefaultedMappedRegistry` were removed because their frozen `70d9b323f` shims inherit
+///   `Iterable#spliterator` and `Iterable#forEach` defaults);
 /// - exact `Object` method semantics (`toString`/`equals`/`hashCode` either all shim bridge stubs,
-///   or verified on `javap` to genuinely inherit `Object`'s identity semantics in the real game).
+///   or verified on `javap` to genuinely inherit `Object`'s identity semantics in the real game)
+///   paired with an explicit [`PinPolicy`].
 ///
-/// Any class not listed here (including `FMLLoader`, `StringRepresentable$EnumCodec`, unverified
-/// `Record` shims, and every `ClassRule::Unknown` kind) is NEVER bare-allocated.
-pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[&str] = &[
-    // `final`, super=Object, ifaces=[Comparable]; toString/equals/hashCode are shim bridge stubs in 70d9b323f.
-    "net/minecraft/resources/Identifier",
-    // super=util/version/SemanticVersionImpl, ifaces=[SemanticVersion]; toString/equals/hashCode are shim bridge stubs in 70d9b323f/fabric.
-    "net/fabricmc/loader/impl/util/version/SemanticVersionImpl",
-    // `final`, super=Object, ifaces=[Component]; toString/equals/hashCode are shim bridge stubs in 70d9b323f.
-    "net/minecraft/network/chat/MutableComponent",
-    // `final record`, ifaces=[Holder]; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods).
-    "net/minecraft/core/Holder$Direct",
-    // `final record`; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods).
-    "net/minecraft/tags/TagKey",
-    // `final record`; toString/equals/hashCode are shim bridge stubs in 70d9b323f/neoforge (not ObjectMethods).
-    "net/neoforged/fml/InterModComms$IMCMessage",
-    // `final`, super=Object, 0 interfaces; toString/equals/hashCode are shim bridge stubs in 70d9b323f/neoforge.
-    "net/neoforged/neoforge/server/permission/nodes/PermissionType",
-    // super=Object; toString/equals/hashCode are shim bridge stubs in 70d9b323f.
-    "net/minecraft/world/phys/AABB",
+/// Any class not listed here (including `MappedRegistry`, `DefaultedMappedRegistry`,
+/// `StringRepresentable$EnumCodec`, unverified `Record` shims, and every `ClassRule::Unknown`
+/// kind) is NEVER bare-allocated.
+pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: "net/minecraft/resources/Identifier",
+        pin: PinPolicy::ValueObject(
+            "not pinned: value-semantics Identifier (toString/equals/hashCode are shim bridge stubs)",
+        ),
+        why: "final, super=Object, ifaces=[Comparable]; toString/equals/hashCode are shim bridge stubs in 70d9b323f",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/util/version/SemanticVersionImpl",
+        pin: PinPolicy::ValueObject(
+            "not pinned: value-semantics SemanticVersionImpl (toString/equals/hashCode are shim bridge stubs)",
+        ),
+        why: "super=util/version/SemanticVersionImpl, ifaces=[SemanticVersion]; toString/equals/hashCode are shim bridge stubs in 70d9b323f/fabric",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/chat/MutableComponent",
+        pin: PinPolicy::ValueObject(
+            "not pinned: value-semantics MutableComponent (toString/equals/hashCode are shim bridge stubs)",
+        ),
+        why: "final, super=Object, ifaces=[Component]; toString/equals/hashCode are shim bridge stubs in 70d9b323f",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/core/Holder$Direct",
+        pin: PinPolicy::ValueObject(
+            "not pinned: value-semantics record Holder$Direct (toString/equals/hashCode are shim bridge stubs)",
+        ),
+        why: "final record, ifaces=[Holder]; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/tags/TagKey",
+        pin: PinPolicy::ValueObject(
+            "not pinned: value-semantics record TagKey (toString/equals/hashCode are shim bridge stubs)",
+        ),
+        why: "final record; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
+    },
+    ExactShimEntry {
+        class: "net/neoforged/fml/InterModComms$IMCMessage",
+        pin: PinPolicy::ValueObject(
+            "not pinned: value-semantics record IMCMessage (toString/equals/hashCode are shim bridge stubs)",
+        ),
+        why: "final record; toString/equals/hashCode are shim bridge stubs in 70d9b323f/neoforge (not ObjectMethods)",
+    },
+    ExactShimEntry {
+        class: "net/neoforged/neoforge/server/permission/nodes/PermissionType",
+        pin: PinPolicy::ValueObject(
+            "not pinned: value-semantics PermissionType (toString/equals/hashCode are shim bridge stubs)",
+        ),
+        why: "final, super=Object, 0 interfaces; toString/equals/hashCode are shim bridge stubs in 70d9b323f/neoforge",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/world/phys/AABB",
+        pin: PinPolicy::ValueObject(
+            "not pinned: value-semantics AABB (toString/equals/hashCode are shim bridge stubs)",
+        ),
+        why: "super=Object; toString/equals/hashCode are shim bridge stubs in 70d9b323f",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec",
+        pin: PinPolicy::ValueObject(
+            "not pinned: value-semantics record TypeAndCodec (toString/equals/hashCode are shim bridge stubs)",
+        ),
+        why: "final record, 0 interfaces; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
+    },
 ];
 
 /// Audited identity-`Object` exact shims whose real 26.3 / NeoForge 26.3.0.101 classes genuinely
-/// inherit `Object`'s identity `equals`/`hashCode` (and for anonymous stream codecs and
-/// `AttachmentType`, `Object#toString`) with zero unguarded non-shim defaults.
-pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[&str] = &[
-    // super=Object; toString is a shim bridge stub; equals/hashCode are Object identity on 26.3 (interned singleton).
-    "net/minecraft/resources/ResourceKey",
-    // super=Object; toString is a shim bridge stub; equals/hashCode are Object identity on 26.3 (canonical singleton);
-    // Iterable#spliterator() is intercepted and counted directly by Rewrite/Carriers.tryShimSpliterator.
-    "net/minecraft/core/MappedRegistry",
-    // super=MappedRegistry; inherits MappedRegistry's toString bridge stub and Object identity equals/hashCode.
-    "net/minecraft/core/DefaultedMappedRegistry",
-    // `final`, super=Object, 0 interfaces, 0 non-static methods in NeoForge 26.3.0.101; canonical per Builder#build().
-    "net/neoforged/neoforge/attachment/AttachmentType",
-    // Anonymous StreamCodec classes verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar:
-    // super=Object, 0 non-shim defaults, genuinely inherit Object's toString/equals/hashCode.
-    "net/minecraft/network/protocol/common/custom/CustomPacketPayload$1",
-    "net/minecraft/world/item/ItemStack$1",
-    "net/minecraft/world/item/ItemStack$2",
-    "net/minecraft/core/UUIDUtil$1",
-    "net/minecraft/core/BlockPos$1",
-    "net/minecraft/network/codec/StreamCodec$1",
-    "net/minecraft/network/codec/StreamCodec$2",
-    "net/minecraft/network/codec/StreamCodec$3",
-    "net/minecraft/network/codec/StreamCodec$4",
-    "net/minecraft/network/codec/StreamCodec$5",
-    "net/minecraft/network/codec/StreamCodec$6",
-    "net/minecraft/network/codec/StreamCodec$7",
-    "net/minecraft/network/codec/StreamCodec$8",
-    "net/minecraft/network/codec/StreamCodec$9",
-    "net/minecraft/network/codec/StreamCodec$10",
-    "net/minecraft/network/codec/StreamCodec$11",
-    "net/minecraft/network/codec/StreamCodec$12",
-    "net/minecraft/network/codec/StreamCodec$13",
-    "net/minecraft/network/codec/StreamCodec$14",
-    "net/minecraft/network/codec/StreamCodec$15",
-    "net/minecraft/network/codec/StreamCodec$16",
-    "net/minecraft/network/codec/StreamCodec$17",
-    "net/minecraft/network/codec/StreamCodec$18",
-    "net/minecraft/network/codec/StreamCodec$19",
-    "net/minecraft/network/codec/StreamCodec$20",
-    "net/minecraft/network/codec/ByteBufCodecs$1",
-    "net/minecraft/network/codec/ByteBufCodecs$2",
-    "net/minecraft/network/codec/ByteBufCodecs$3",
-    "net/minecraft/network/codec/ByteBufCodecs$4",
-    "net/minecraft/network/codec/ByteBufCodecs$5",
-    "net/minecraft/network/codec/ByteBufCodecs$6",
-    "net/minecraft/network/codec/ByteBufCodecs$7",
-    "net/minecraft/network/codec/ByteBufCodecs$8",
-    "net/minecraft/network/codec/ByteBufCodecs$9",
-    "net/minecraft/network/codec/ByteBufCodecs$10",
-    "net/minecraft/network/codec/ByteBufCodecs$11",
-    "net/minecraft/network/codec/ByteBufCodecs$12",
-    "net/minecraft/network/codec/ByteBufCodecs$13",
-    "net/minecraft/network/codec/ByteBufCodecs$14",
-    "net/minecraft/network/codec/ByteBufCodecs$15",
-    "net/minecraft/network/codec/ByteBufCodecs$16",
-    "net/minecraft/network/codec/ByteBufCodecs$17",
-    "net/minecraft/network/codec/ByteBufCodecs$18",
-    "net/minecraft/network/codec/ByteBufCodecs$19",
-    "net/minecraft/network/codec/ByteBufCodecs$20",
-    "net/minecraft/network/codec/ByteBufCodecs$21",
-    "net/minecraft/network/codec/ByteBufCodecs$22",
-    "net/minecraft/network/codec/ByteBufCodecs$23",
-    "net/minecraft/network/codec/ByteBufCodecs$24",
-    "net/minecraft/network/codec/ByteBufCodecs$25",
-    "net/minecraft/network/codec/ByteBufCodecs$26",
-    "net/minecraft/network/codec/ByteBufCodecs$27",
-    "net/minecraft/network/codec/ByteBufCodecs$28",
-    "net/minecraft/network/codec/ByteBufCodecs$29",
-    "net/minecraft/network/codec/ByteBufCodecs$30",
-    "net/minecraft/network/codec/ByteBufCodecs$31",
-    "net/minecraft/network/codec/ByteBufCodecs$32",
-    "net/minecraft/network/codec/ByteBufCodecs$33",
-    "net/minecraft/network/codec/ByteBufCodecs$34",
-    "net/minecraft/network/codec/ByteBufCodecs$35",
-    "net/minecraft/network/codec/ByteBufCodecs$36",
-    "net/minecraft/network/codec/ByteBufCodecs$37",
+/// inherit `Object`'s identity `equals`/`hashCode` (and for `FMLLoader`, `AttachmentType`, and
+/// anonymous stream codecs, `Object#toString`) with ZERO unguarded non-shim interface defaults.
+///
+/// Every entry carries an explicit [`PinPolicy`] stating where its real-game counterpart is
+/// strongly reachable (or why it is weak/unpinned in the real game).
+pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: "net/neoforged/fml/loading/FMLLoader",
+        pin: PinPolicy::Always("pinned: reachable from static AtomicReference FMLLoader.current"),
+        why: "final, super=Object, ifaces=[AutoCloseable] (0 default methods); inherits Object toString/equals/hashCode in NeoForge 26.3.0.101",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/resources/ResourceKey",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for Registries.* / NeoForgeRegistries$Keys.* static final fields; not pinned for dynamic ResourceKey.create (weak in real ResourceKey.VALUES)",
+        ),
+        why: "super=Object; toString is a shim bridge stub; equals/hashCode are Object identity on 26.3 (interned singleton)",
+    },
+    ExactShimEntry {
+        class: "net/neoforged/neoforge/attachment/AttachmentType",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned once registered: reachable from NeoForgeRegistries.ATTACHMENT_TYPES; not pinned while unregistered (Builder#build())",
+        ),
+        why: "final, super=Object, 0 interfaces, 0 non-static methods in NeoForge 26.3.0.101; canonical per Builder#build()",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$1",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "not pinned: freshly allocated per CustomPacketPayload.codec() call in the real game",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/world/item/ItemStack$1",
+        pin: PinPolicy::Always("pinned: reachable from static final field on ItemStack"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/world/item/ItemStack$2",
+        pin: PinPolicy::Always("pinned: reachable from static final field on ItemStack"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/core/UUIDUtil$1",
+        pin: PinPolicy::Always("pinned: reachable from static final field UUIDUtil.STREAM_CODEC"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/core/BlockPos$1",
+        pin: PinPolicy::Always("pinned: reachable from static final field BlockPos.STREAM_CODEC"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$1",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec factory calls",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$2",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec factory calls",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$3",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec factory calls",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$4",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields (ByteBufCodecs.ROTATION_BYTE/OPTIONAL_VAR_INT/COMPOUND_TAG, Identifier.STREAM_CODEC); not pinned for dynamic StreamCodec#map",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$5",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec factory calls",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$6",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec factory calls",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$7",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$8",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$9",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields (ByteBufCodecs.GAME_PROFILE); not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$10",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$11",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$12",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$13",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$14",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$15",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$16",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$17",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$18",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$19",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/StreamCodec$20",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic StreamCodec.composite",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$1",
+        pin: PinPolicy::Always("pinned: reachable from static final ByteBufCodecs.BOOL"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$2",
+        pin: PinPolicy::Always("pinned: reachable from static final ByteBufCodecs.BYTE"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$3",
+        pin: PinPolicy::Always("pinned: reachable from static final ByteBufCodecs.SHORT"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$4",
+        pin: PinPolicy::Always("pinned: reachable from static final ByteBufCodecs.UNSIGNED_SHORT"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$5",
+        pin: PinPolicy::Always("pinned: reachable from static final ByteBufCodecs.INT"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$6",
+        pin: PinPolicy::Always("pinned: reachable from static final ByteBufCodecs.VAR_INT"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$7",
+        pin: PinPolicy::Always("pinned: reachable from static final ByteBufCodecs.LONG"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$8",
+        pin: PinPolicy::Always("pinned: reachable from static final ByteBufCodecs.VAR_LONG"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$9",
+        pin: PinPolicy::Always("pinned: reachable from static final ByteBufCodecs.FLOAT"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$10",
+        pin: PinPolicy::Always("pinned: reachable from static final ByteBufCodecs.DOUBLE"),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$11",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.BYTE_ARRAY (NeoForge); not pinned for dynamic byteArray(int) (Fabric)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$12",
+        pin: PinPolicy::Always(
+            "pinned: reachable from static final ByteBufCodecs.BYTE_ARRAY (Fabric) / LONG_ARRAY (NeoForge)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$13",
+        pin: PinPolicy::Always(
+            "pinned: reachable from static final ByteBufCodecs.LONG_ARRAY (Fabric) / BIT_SET (NeoForge)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$14",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.STRING_UTF8/PLAYER_NAME (Fabric) / OPTIONAL_COMPOUND_TAG (NeoForge); not pinned for dynamic stringUtf8(int)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$15",
+        pin: PinPolicy::Always(
+            "pinned: reachable from static final ByteBufCodecs.BIT_SET (Fabric) / VECTOR3F (NeoForge)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$16",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.QUATERNIONF (NeoForge); not pinned for dynamic fixedBitSet(int) (Fabric)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$17",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.CONTAINER_ID (NeoForge); not pinned for dynamic factory calls",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$18",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.TAG/TRUSTED_TAG (Fabric) / GAME_PROFILE_PROPERTIES (NeoForge); not pinned for dynamic factory calls",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$19",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.RGB_COLOR (NeoForge); not pinned for dynamic factory calls",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$20",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic byteArray(int) (NeoForge)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$21",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.OPTIONAL_COMPOUND_TAG (Fabric) / STRING_UTF8/PLAYER_NAME (NeoForge); not pinned for dynamic stringUtf8(int)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$22",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.VECTOR3F (Fabric); not pinned for dynamic fixedBitSet(int) (NeoForge)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$23",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.QUATERNIONF (Fabric); not pinned for dynamic factory calls",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$24",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.CONTAINER_ID (Fabric) / TAG/TRUSTED_TAG (NeoForge); not pinned for dynamic factory calls",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$25",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic optional(StreamCodec)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$26",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic collection(...)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$27",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic fixedSizeCollection/optional",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$28",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic map/collection",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$29",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic either/fixedSizeCollection",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$30",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic map(...)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$31",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic idMapper/either",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$32",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic registry(...)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$33",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic holderRegistry/idMapper",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$34",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final OpaqueCodec fields; not pinned for dynamic holderSet/registry",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$35",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.GAME_PROFILE_PROPERTIES (Fabric); not pinned for dynamic holderRegistry (NeoForge)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$36",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned for static final ByteBufCodecs.RGB_COLOR (Fabric); not pinned for dynamic holderSet (NeoForge)",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/network/codec/ByteBufCodecs$37",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "not pinned: freshly allocated per ByteBufCodecs.lenientJson(int) call",
+        ),
+        why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
 ];
+
+/// Look up an exact-shim entry by exact string equality (rejects non-canonical spellings such as
+/// `$+1` or `$01`).
+pub(crate) fn exact_shim_entry(class: &str) -> Option<&'static ExactShimEntry> {
+    EXACT_SHIM_OBJECT_OVERRIDDEN
+        .iter()
+        .chain(EXACT_SHIM_IDENTITY_OBJECT.iter())
+        .find(|entry| entry.class == class)
+}
 
 /// Exact-string membership check over the ONE bare-allocation allow-list (rejects non-canonical
 /// spellings such as `$+1` or `$01`).
 fn is_verified_exact_shim(class: &str) -> bool {
-    EXACT_SHIM_OBJECT_OVERRIDDEN.contains(&class) || EXACT_SHIM_IDENTITY_OBJECT.contains(&class)
+    exact_shim_entry(class).is_some()
 }
 
 fn placeholder_value(call: &MethodRef) -> Value {
@@ -4181,6 +4705,9 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
     } else {
         let _ = env.exception_clear();
     }
+    if let Ok(vm) = env.get_java_vm() {
+        *BRIDGE_VM.lock().unwrap_or_else(|e| e.into_inner()) = Some(vm);
+    }
     env.call_static_method(class, "nativesRegistered", "()V", &[])
         .map_err(|e| format!("Bridge.nativesRegistered: {e}: {}", crate::java_error(env)))?;
     Ok(())
@@ -4428,8 +4955,7 @@ mod lock_tests {
         }
         // Explicit verified exact-shim allow-list admits only audited classes.
         for verified in [
-            "net/minecraft/core/MappedRegistry",
-            "net/minecraft/core/DefaultedMappedRegistry",
+            "net/neoforged/fml/loading/FMLLoader",
             "net/fabricmc/loader/impl/util/version/SemanticVersionImpl",
             "net/minecraft/network/codec/ByteBufCodecs$11",
             "net/minecraft/network/codec/ByteBufCodecs$20",
@@ -4441,14 +4967,32 @@ mod lock_tests {
             "net/minecraft/core/BlockPos$1",
             "net/minecraft/network/protocol/common/custom/CustomPacketPayload$1",
             "net/minecraft/resources/ResourceKey",
+            "net/neoforged/neoforge/attachment/AttachmentType",
         ] {
             assert!(
                 super::is_verified_exact_shim(verified),
                 "{verified} should be in verified exact-shim allow-list"
             );
         }
-        // Unverified, non-canonical ($+1 / $01), or unguarded-default classes must be rejected.
+        // Every allow-list entry carries a non-empty justification and pin annotation.
+        for entry in super::EXACT_SHIM_OBJECT_OVERRIDDEN
+            .iter()
+            .chain(super::EXACT_SHIM_IDENTITY_OBJECT.iter())
+        {
+            assert!(!entry.why.is_empty(), "{}", entry.class);
+            let pin_why = match entry.pin {
+                super::PinPolicy::Always(s)
+                | super::PinPolicy::WhenHostStronglyReachable(s)
+                | super::PinPolicy::ValueObject(s) => s,
+            };
+            assert!(!pin_why.is_empty(), "{}", entry.class);
+        }
+        // Unverified, non-canonical ($+1 / $01), or unguarded-default classes (including
+        // MappedRegistry/DefaultedMappedRegistry, whose frozen 70d9b323f shims inherit
+        // Iterable#spliterator and Iterable#forEach defaults) must be rejected.
         for rejected in [
+            "net/minecraft/core/MappedRegistry",
+            "net/minecraft/core/DefaultedMappedRegistry",
             "net/minecraft/util/StringRepresentable$EnumCodec",
             "com/mojang/serialization/MapCodec$MapCodecCodec",
             "com/mojang/serialization/Codec$RecursiveCodec",
@@ -4461,7 +5005,6 @@ mod lock_tests {
             "net/minecraft/network/codec/StreamCodec$01",
             "net/minecraft/network/codec/StreamCodec$0",
             "net/minecraft/network/codec/StreamCodec$21",
-            "net/neoforged/fml/loading/FMLLoader",
             "net/minecraft/core/SomeUnverifiedRegistry",
         ] {
             assert!(

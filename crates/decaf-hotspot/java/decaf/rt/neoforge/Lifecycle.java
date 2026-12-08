@@ -96,10 +96,18 @@ public final class Lifecycle {
 
     public static void runWork(Object task, boolean supplier, CompletableFuture<Object> future) {
         guarded(() -> {
-            Object result = null;
-            if (supplier) result = ((Supplier<?>) task).get();
-            else ((Runnable) task).run();
-            if (future != null) future.complete(result);
+            try {
+                Object result = null;
+                if (supplier) result = ((Supplier<?>) task).get();
+                else ((Runnable) task).run();
+                if (future != null) future.complete(result);
+            } catch (decaf.rt.Refused refused) {
+                // Never swallow a sandbox or bridge refusal or complete the future with it.
+                throw refused;
+            } catch (Throwable failure) {
+                if (future != null) future.completeExceptionally(failure);
+                throw failure;
+            }
         });
     }
 }

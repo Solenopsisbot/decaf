@@ -350,8 +350,6 @@ public final class Rewrite {
     private static final MethodTypeDesc CHECK_GET_CLASS = MethodTypeDesc.of(CD_void, CD_Object);
     private static final MethodTypeDesc CLASS_IS_INSTANCE = MethodTypeDesc.of(CD_boolean, CD_Class, CD_Object);
     private static final MethodTypeDesc CLASS_CAST = MethodTypeDesc.of(CD_Object, CD_Class, CD_Object);
-    private static final MethodTypeDesc TRY_SHIM_SPLITERATOR = MethodTypeDesc.of(
-            ClassDesc.of("java.util.Spliterator"), CD_Object, CD_String);
     /**
      * {@code -Ddecaf.placeholders.unguarded=true} leaves the guard out, only to measure what
      * it costs. Read once, before any mod class loads (and H6 refuses a mod's
@@ -381,7 +379,7 @@ public final class Rewrite {
             // it, and the bootstraps that do (concatenation, a pattern switch's selector).
             case ArrayStoreInstruction a -> a.opcode() == Opcode.AASTORE;
             case InvokeInstruction i -> checkedOperands(i) != 0 || arraycopy(i)
-                    || classIsInstance(i) || classCast(i) || iterableSpliterator(i);
+                    || classIsInstance(i) || classCast(i);
             case InvokeDynamicInstruction i -> guardedBootstrap(i) != null;
             default -> false;
         };
@@ -469,13 +467,6 @@ public final class Rewrite {
                 && i.type().equalsString("(Ljava/lang/Object;)Ljava/lang/Object;");
     }
 
-    private static boolean iterableSpliterator(InvokeInstruction i) {
-        return (i.opcode() == Opcode.INVOKEVIRTUAL || i.opcode() == Opcode.INVOKEINTERFACE)
-                && i.name().equalsString("spliterator")
-                && i.type().equalsString("()Ljava/util/Spliterator;")
-                && !i.owner().asInternalName().equals("java/nio/file/Path");
-    }
-
     /**
      * {@code Placeholders}' bootstrap standing for an allowed concatenation or type switch
      * bootstrap, or null. A denied bootstrap is left to {@link #deniedBootstrap}'s refusal.
@@ -518,23 +509,6 @@ public final class Rewrite {
             }
             if (classCast(i)) {
                 code.invokestatic(CARRIERS, "classCast", CLASS_CAST);
-                return true;
-            }
-            if (iterableSpliterator(i)) {
-                var normal = code.newLabel();
-                var done = code.newLabel();
-                code.dup()
-                    .ldc(i.owner().asInternalName())
-                    .invokestatic(CARRIERS, "tryShimSpliterator", TRY_SHIM_SPLITERATOR)
-                    .dup()
-                    .ifnull(normal)
-                    .swap()
-                    .pop()
-                    .goto_(done)
-                    .labelBinding(normal)
-                    .pop()
-                    .with(i)
-                    .labelBinding(done);
                 return true;
             }
             if (objectCall(i) && i.name().equalsString("getClass")) {
