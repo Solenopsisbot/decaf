@@ -301,7 +301,11 @@ mod tests {
         for (text, held) in texts.iter().zip(&owned) {
             let borrowed = intern_str(text);
             assert!(Arc::ptr_eq(&borrowed.0, &held.0), "{text}");
-            assert_eq!(borrowed.0.capacity(), borrowed.0.len(), "kept text is trimmed");
+            assert_eq!(
+                borrowed.0.capacity(),
+                borrowed.0.len(),
+                "kept text is trimmed"
+            );
         }
         // A long-capacity owned string is trimmed only when it is the one kept.
         let mut roomy = String::with_capacity(256);

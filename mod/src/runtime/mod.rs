@@ -35,8 +35,8 @@ mod array_data;
 mod array_deque;
 mod class_bytes;
 mod interner;
-mod jar_classes;
 mod jar_bytes;
+mod jar_classes;
 use jar_bytes::JarBytes;
 pub use jar_bytes::{is_jar_source_refusal, jar_source_refusals};
 mod pool_text;
@@ -23153,10 +23153,10 @@ pub struct LinkedClassTable {
     linked_package_prefixes: [std::sync::OnceLock<Arc<Vec<String>>>; 2],
 }
 
-pub use jar_classes::{jar_class_reparse_trace, jar_class_reparses};
+pub use interface_mixins::release_unused_mixin_meta;
 #[doc(hidden)]
 pub use jar_classes::{LazyParseCheck, lazy_parse_equivalence};
-pub use interface_mixins::release_unused_mixin_meta;
+pub use jar_classes::{jar_class_reparse_trace, jar_class_reparses};
 pub use pool_text::release_unused as release_unused_pool_text;
 
 /// Scale-2: how many dormant linked classes were parsed again ([`ClassFile::reparse`]).
@@ -23196,12 +23196,11 @@ impl LinkedClass {
         // before. (Before that, a class a lazy jar read never kept parsed counts only as a
         // jar re-parse.) Counted by the read that parsed it, after the parse succeeded: a
         // refused re-parse is not a revival, and racing readers count one.
-        self.class
-            .get_counting(std::panic::Location::caller(), || {
-                if self.dormant {
-                    LINKED_CLASS_REVIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            })
+        self.class.get_counting(std::panic::Location::caller(), || {
+            if self.dormant {
+                LINKED_CLASS_REVIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
     }
 }
 
@@ -23564,9 +23563,7 @@ impl LinkedClassTable {
                 // lazyparse: a class is parsed only once its summary says it is a mixin.
                 self.classes
                     .iter()
-                    .filter(|(_, entry)| {
-                        entry.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR)
-                    })
+                    .filter(|(_, entry)| entry.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR))
                     .map(|(name, entry)| {
                         (
                             name.to_string(),
@@ -23653,7 +23650,12 @@ pub fn rehome_after_resolve_with(
     for (name, entry) in &old_linked.classes {
         let name_idx = strings.push(name);
         let extracted = entry.class.extract_for_rehome(&mut sources, &mut strings);
-        extracted_linked_classes.push((name_idx, entry.in_mixin_config_jar, entry.dormant, extracted));
+        extracted_linked_classes.push((
+            name_idx,
+            entry.in_mixin_config_jar,
+            entry.dormant,
+            extracted,
+        ));
     }
     let new_jars: BTreeSet<String> = old_linked.jars.iter().cloned().collect();
     let new_services: BTreeMap<String, Vec<String>> = old_linked
@@ -63893,7 +63895,12 @@ mandatory = true
             "demo/Leaf",
             "java/lang/Object"
         ));
-        assert!(!exception_is_subtype(&jar_classes::JarClasses::from(classes.clone()), &linked, "demo/Leaf", ""));
+        assert!(!exception_is_subtype(
+            &jar_classes::JarClasses::from(classes.clone()),
+            &linked,
+            "demo/Leaf",
+            ""
+        ));
 
         let mut host = StdHost::default();
         let mut callbacks = CallbackInfos::new();
