@@ -208,6 +208,36 @@ public final class Probe {
         }
     }
 
+    // Review round 5 (the file model's epoch): a config saved in one tick through
+    // `Files.newBufferedWriter` and Gson, and read back in the next through
+    // `Files.newBufferedReader`, with try-with-resources, as config mods do.
+    public static String saveTick() {
+        Gson gson = new GsonBuilder().setPrettyPrinting().create();
+        Path dir = Path.of("config");
+        Path path = dir.resolve("tick.json");
+        try {
+            if (!Files.exists(path)) {
+                try (java.io.Writer writer = Files.newBufferedWriter(path)) {
+                    gson.toJson(gson.fromJson("{\"a\":7,\"b\":\"x\"}", Map.class), writer);
+                }
+            }
+            return String.valueOf(Files.exists(path));
+        } catch (IOException error) {
+            return "write-failed:" + error;
+        }
+    }
+
+    public static String loadTick() {
+        Gson gson = new GsonBuilder().create();
+        Path path = Path.of("config", "tick.json");
+        try (java.io.Reader reader = Files.newBufferedReader(path)) {
+            Map<?, ?> back = gson.fromJson(reader, Map.class);
+            return back.get("a") + "|" + back.get("b");
+        } catch (IOException error) {
+            return "read-failed:" + error;
+        }
+    }
+
     // `OutputStreamWriter` over a `FileOutputStream` is the other writer a
     // config loader builds; the bytes must land in the same virtual file.
     public static String streamRoundTrip() {
@@ -469,6 +499,25 @@ fn nested_json_within_gsons_limit_is_read() {
 fn file_writer_and_file_reader_round_trip_through_the_virtual_file() {
     let fixture = Fixture::build("file-round-trip");
     assert_eq!(fixture.text("fileRoundTrip"), "false|true|7.0");
+}
+
+/// Review round 5: the plain config round trip, saved in one tick and loaded in the next on the
+/// same host, stays exact and counts nothing. Every counted call now sets the file model's
+/// epoch unless it is file-inert, so a count here would turn the next tick's reads into
+/// counts. (Gson 2.14.0 reads `7` back as `7.0` into a raw `Map`.)
+#[test]
+fn gson_config_saved_and_loaded_across_two_ticks_counts_nothing() {
+    let fixture = Fixture::build("two-tick-config");
+    let mut host = StdHost::new();
+    let save = fixture
+        .call_with_host("saveTick", "()Ljava/lang/String;", &[], &mut host)
+        .unwrap();
+    let load = fixture
+        .call_with_host("loadTick", "()Ljava/lang/String;", &[], &mut host)
+        .unwrap();
+    assert_eq!(save, Value::Ref(Some("true".into())));
+    assert_eq!(load, Value::Ref(Some("7.0|x".into())));
+    assert_eq!(host.unknown_host_calls(), vec![]);
 }
 
 #[test]

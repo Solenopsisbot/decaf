@@ -71,114 +71,76 @@ public final class Boundary {
      * Counts a call the sandbox does not let through and answers the shape of its
      * neutral result: 1 a list, 2 a set, 3 a map, 4 an array, 0 nothing modelled,
      * or {@link #PLACEHOLDER}. A caller that answers for itself ignores the shape.
+     *
+     * <p>Review round 5 (docs/hotspot/sandbox.md, "Files"; the interpreter's
+     * {@code io_epoch.rs}): every counted call sets the file model's epoch, so the whole
+     * modelled file system is unknown from then on, unless its member is on the shared
+     * file-inert allow-list at {@code tier}, the richest of its receiver and operands
+     * ({@link #operandTier}).
      */
-    static native int count(String owner, String name, String desc);
+    static native int count(String owner, String name, String desc, int tier);
 
-    /**
-     * H6 review round 3: a counted call named {@code path} (its model text), so what is there,
-     * and below it, is unknown to the session from now on: a counted {@code Files.copy},
-     * {@code move}, {@code File.renameTo} or commons-io call may have created, replaced or
-     * removed it. {@code "/"} marks every path.
-     */
-    static native void markPathUnknown(String path);
-
-    /**
-     * Members that only read the file system (review round 3): counted, they ran nowhere and
-     * changed nothing, so they never set the epoch ({@link #markOperands}). The interpreter
-     * keeps the same list ({@code io_epoch::read_only_file_member}).
-     */
-    static boolean readOnlyFileMember(String owner, String name) {
-        return switch (owner) {
-            case "java/nio/file/Files" -> switch (name) {
-                case "size", "exists", "notExists", "isDirectory", "isRegularFile", "isSymbolicLink",
-                        "isReadable", "isWritable", "isExecutable", "isHidden", "isSameFile", "mismatch",
-                        "readString", "readAllBytes", "readAllLines", "lines", "getLastModifiedTime",
-                        "getAttribute", "readAttributes", "getOwner", "getPosixFilePermissions",
-                        "probeContentType", "readSymbolicLink", "getFileStore", "list", "walk", "find",
-                        "newDirectoryStream", "newInputStream", "newBufferedReader" -> true;
-                default -> false;
-            };
-            case "java/io/File" -> switch (name) {
-                case "exists", "isFile", "isDirectory", "isHidden", "length", "lastModified", "canRead",
-                        "canWrite", "canExecute", "list", "listFiles", "getCanonicalPath",
-                        "getCanonicalFile", "toURI", "getTotalSpace", "getFreeSpace", "getUsableSpace" -> true;
-                default -> false;
-            };
-            case "java/nio/file/Path" -> name.equals("toRealPath") || name.equals("toUri");
-            // A watch service reports changes; none of its members makes one.
-            case "java/nio/file/WatchService", "java/nio/file/WatchKey", "java/nio/file/WatchEvent" -> true;
-            // Attribute snapshots and file times read what a stat already returned.
-            default -> owner.startsWith("java/nio/file/attribute/")
-                    && (owner.endsWith("Attributes") || owner.equals("java/nio/file/attribute/FileTime"));
-        };
+    /** {@link #count(String, String, String, int)} for a call whose operands were not classified: {@link #OTHER}. */
+    static int count(String owner, String name, String desc) {
+        return count(owner, name, desc, OTHER);
     }
 
     /**
-     * Round 4, rule 1 (docs/hotspot/sandbox.md, "Files"; the interpreter's {@code io_epoch.rs}):
-     * a counted call whose receiver or operands name a file sets the epoch, the whole modelled
-     * file system unknown from then on ({@code markPathUnknown("/")}). No operand is resolved
-     * to a path any more: every round found another shape that named one. The member alone
-     * (its owner in the I/O family, or a library member taking text) is the {@code count}
-     * native's to judge. Constructors never reach here: a counted constructor is refused.
+     * Operand tiers (the interpreter's {@code OperandTier}, by wire value). {@link #PURE}:
+     * primitives, boxes, {@code null} and {@code String}s. {@link #JDK_DATA}: also JDK data
+     * objects that hold no code and that no mod can subclass (JDK enum constants, charsets,
+     * an exact {@code java.io.File}, a {@code URI}, a JDK file system's {@code Path}, file times,
+     * attribute snapshots and the JDK's watch service objects) and arrays of these or of
+     * primitives. {@link #OTHER}: anything else, a JDK stream included (it may wrap a mod's).
      */
-    static void markOperands(String owner, String name, boolean isStatic, Object[] args) {
-        if (readOnlyFileMember(owner, name)) return;
+    static final int PURE = 0, JDK_DATA = 1, OTHER = 2;
+
+    /**
+     * Review round 5: the {@link #count} tier of a call's receiver and operands ({@code args},
+     * the receiver first for an instance member), the richest of them. Nothing here runs a
+     * mod's code: only classes, {@code instanceof} and array elements are read.
+     */
+    static int operandTier(Object[] args) {
+        int tier = PURE;
         for (Object arg : args) {
-            if (namesFiles(arg, 0)) {
-                markPathUnknown("/");
-                return;
-            }
+            tier = Math.max(tier, tierOf(arg, 0));
+            if (tier == OTHER) break;
         }
+        return tier;
     }
 
-    /**
-     * Whether {@code arg} is, or holds, something a call could reach a file through: a
-     * {@code Path}, a {@code File}, a {@code URI} or {@code URL}, a {@code FileDescriptor}, a
-     * channel, a stream, reader or writer (a stand-in included), a {@code Scanner} or
-     * {@code Formatter}, a file system or directory stream. Arrays, the JDK's own collections
-     * and maps are looked into (a reflective call's {@code Object[]}, {@code newFileSystem}'s
-     * environment map); any other collection is not iterated (that could run mod code), and
-     * names files.
-     */
-    static boolean namesFiles(Object arg, int depth) {
-        if (arg == null || depth > 4) return false;
-        if (arg instanceof java.nio.file.Path || arg instanceof java.io.File
-                || arg instanceof java.net.URI || arg instanceof java.net.URL
-                || arg instanceof java.io.FileDescriptor || arg instanceof java.nio.channels.Channel
-                || arg instanceof java.io.InputStream || arg instanceof java.io.OutputStream
-                || arg instanceof java.io.Reader || arg instanceof java.io.Writer
-                || arg instanceof java.util.Scanner || arg instanceof java.util.Formatter
-                || arg instanceof java.nio.file.FileSystem || arg instanceof java.nio.file.DirectoryStream<?>
-                || arg instanceof java.nio.file.WatchService) {
-            return true;
+    private static int tierOf(Object value, int depth) {
+        if (value == null || value instanceof String || value instanceof Boolean || value instanceof Character
+                || value instanceof Byte || value instanceof Short || value instanceof Integer
+                || value instanceof Long || value instanceof Float || value instanceof Double) {
+            return PURE;
         }
-        if (arg instanceof Object[] array) {
-            for (Object element : array) {
-                if (namesFiles(element, depth + 1)) return true;
+        if (depth > 4) return OTHER;
+        Class<?> type = value.getClass();
+        if (type.isArray()) {
+            if (type.getComponentType().isPrimitive()) return JDK_DATA;
+            int tier = JDK_DATA;
+            for (Object element : (Object[]) value) {
+                tier = Math.max(tier, tierOf(element, depth + 1));
+                if (tier == OTHER) break;
             }
-            return false;
+            return tier;
         }
-        // Only the JDK's plain collections are iterated: a wrapper (`Collections$Unmodifiable…`)
-        // or a subclass would run the collection's own code.
-        String type = arg.getClass().getName();
-        boolean jdk = type.equals("java.util.ArrayList") || type.equals("java.util.Arrays$ArrayList")
-                || type.equals("java.util.LinkedList") || type.equals("java.util.HashSet")
-                || type.equals("java.util.LinkedHashSet") || type.equals("java.util.HashMap")
-                || type.equals("java.util.LinkedHashMap") || type.startsWith("java.util.ImmutableCollections$");
-        if (arg instanceof Iterable<?> items) {
-            if (!jdk) return true;
-            for (Object element : items) {
-                if (namesFiles(element, depth + 1)) return true;
-            }
-            return false;
+        // A JDK class: the boot or platform loader, and not a hidden class (a lambda's class
+        // is hidden, defined in its caller's loader or, for a JDK lambda, still running code
+        // it captured).
+        ClassLoader loader = type.getClassLoader();
+        if (type.isHidden() || (loader != null && loader != ClassLoader.getPlatformClassLoader())) return OTHER;
+        if (value instanceof Enum<?> || value instanceof java.nio.charset.Charset
+                || type == java.io.File.class || type == java.net.URI.class
+                || value instanceof java.nio.file.Path
+                || value instanceof java.nio.file.attribute.FileTime
+                || value instanceof java.nio.file.attribute.BasicFileAttributes
+                || value instanceof java.nio.file.WatchService || value instanceof java.nio.file.WatchKey
+                || value instanceof java.nio.file.WatchEvent<?>) {
+            return JDK_DATA;
         }
-        if (arg instanceof java.util.Map<?, ?> map) {
-            if (!jdk) return true;
-            for (var entry : map.entrySet()) {
-                if (namesFiles(entry.getKey(), depth + 1) || namesFiles(entry.getValue(), depth + 1)) return true;
-            }
-        }
-        return false;
+        return OTHER;
     }
 
     /**
@@ -534,10 +496,7 @@ public final class Boundary {
                 throw decaf.rt.Placeholders.used(args[0], owner + "#" + name + desc);
             }
             return switch (plan) {
-                case COUNT -> {
-                    markOperands(owner, name, isStatic, args);
-                    yield counted(owner, name, desc, result);
-                }
+                case COUNT -> counted(owner, name, desc, result, operandTier(args));
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
                 case MODEL -> Models.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args);
                 case GUARD -> guarded(args);
@@ -561,9 +520,8 @@ public final class Boundary {
                     var decision = reflectionRule(member).decision(args.length > 1 ? args[1] : null);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
                     if (decision.action != Action.PASS) {
-                        // Review round 3: a counted reflective call names its files as a
-                        // direct one does (`Method.invoke(null, src, dst)` for `Files.copy`).
-                        markOperands(owner, name, isStatic, args);
+                        // A counted reflective call may be any member: it sets the epoch
+                        // (review round 5: reflection is on no allow-list).
                         return counted(owner, name, desc, result);
                     }
                 }
@@ -839,7 +797,12 @@ public final class Boundary {
     }
 
     static Object counted(String owner, String name, String desc, Class<?> result) {
-        int shape = count(owner, name, desc);
+        return counted(owner, name, desc, result, OTHER);
+    }
+
+    /** {@link #counted(String, String, String, Class)} for operands of a known {@link #count} tier. */
+    static Object counted(String owner, String name, String desc, Class<?> result, int tier) {
+        int shape = count(owner, name, desc, tier);
         if (shape == PLACEHOLDER && !result.isPrimitive()) {
             // H2 (docs/hotspot/bridge.md, "Placeholders"): a placeholder of the declared type
             // that refuses every use, or, when the type cannot have one, the refusal at return.

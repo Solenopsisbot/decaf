@@ -4,7 +4,8 @@
 use crate::{bridge, facts::split_method};
 use decaf_hotspot::native;
 use horizon_native_java::{
-    ClassFile, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, StdHost, Value,
+    ClassFile, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, OperandTier, StdHost,
+    Value,
 };
 use jni::objects::{JByteArray, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::jobject;
@@ -56,13 +57,8 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
             },
             NativeMethod {
                 name: "count".into(),
-                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)I".into(),
                 fn_ptr: count as *mut c_void,
-            },
-            NativeMethod {
-                name: "markPathUnknown".into(),
-                sig: "(Ljava/lang/String;)V".into(),
-                fn_ptr: mark_path_unknown as *mut c_void,
             },
             NativeMethod {
                 name: "io".into(),
@@ -85,18 +81,6 @@ extern "system" fn log_refusal(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString
     native::boundary(&mut env, (), |env| {
         if let Ok(text) = env.get_string(&what) {
             bridge::log_refusal(text.into());
-        }
-    });
-}
-
-/// Round 4, rule 1: `Boundary.markOperands` found a counted call whose operands name files,
-/// and marks `/`, the epoch: every path is unknown to the session from now on. A poisoned
-/// session refuses the mark (review round 3, L1: it changes the model).
-extern "system" fn mark_path_unknown(mut env: JNIEnv<'_>, _: JClass<'_>, path: JString<'_>) {
-    native::boundary(&mut env, (), |env| {
-        if let Ok(text) = env.get_string(&path) {
-            let text: String = text.into();
-            with_model(env, |s| s.model_context().mark_path_unknown(&text));
         }
     });
 }
@@ -181,6 +165,7 @@ extern "system" fn count<'l>(
     owner: JString<'l>,
     name: JString<'l>,
     desc: JString<'l>,
+    tier: i32,
 ) -> i32 {
     native::boundary(&mut env, 0, |env| {
         let Ok(call) = member(env, owner, name, desc) else {
@@ -188,8 +173,11 @@ extern "system" fn count<'l>(
         };
         let Some(answer) = with_model(env, |s| {
             let answer = s.host().unknown_operand_call(&call);
-            // Round 4, rule 1: a counted member that can touch files sets the epoch.
-            s.model_context().note_counted_call(&call);
+            // Review round 5 (`io_epoch.rs`): every counted call sets the epoch unless its
+            // member is file-inert at the tier Java classified its operands as
+            // (`Boundary.operandTier`).
+            s.model_context()
+                .note_counted_call(&call, OperandTier::from_wire(tier));
             answer
         }) else {
             return 0;
@@ -251,9 +239,13 @@ extern "system" fn model<'l>(
             let Some(answer) = with_model(env, |s| {
                 let counted_before = s.host().unknown_host_call_count();
                 let answer = model_answer(s, &call, files, values);
-                // Round 4, rule 1: a counted `Files`/`File` change sets the epoch.
+                // Review round 5: a counted model call sets the epoch unless it is file-inert.
+                // `Models` hands this native only a `File`'s or `Path`'s text, a URI, a text
+                // or bytes payload and option bits (it refuses any other operand), so the
+                // Java operands were JDK data at most.
                 if s.host().unknown_host_call_count() > counted_before {
-                    s.model_context().note_counted_call(&call);
+                    s.model_context()
+                        .note_counted_call(&call, OperandTier::JdkData);
                 }
                 answer
             }) else {
@@ -416,8 +408,10 @@ extern "system" fn io<'l>(
                         }
                         None => {
                             let (_, ret) = split_method(&call.descriptor);
-                            // Round 4, rule 1: every stream member is in the I/O family.
-                            s.model_context().note_counted_call(&call);
+                            // Review round 5: a stream this session cannot see is no JDK
+                            // data, so the counted call sets the epoch.
+                            s.model_context()
+                                .note_counted_call(&call, OperandTier::Other);
                             return s.host().unknown_operand_call(&call).map(|_| {
                                 let answer = if ret == "V" {
                                     IoAnswer::Null
@@ -704,8 +698,10 @@ fn stream_call(
     };
     if let StreamVerdict::Count { writes, file } = verdict {
         ctx.count_stream_call(call, writes.as_deref())?;
-        // Round 4, rule 1: a counted stream call (every stream member is in the I/O family).
-        ctx.note_counted_call(call);
+        // Review round 5: a counted stream call sets the epoch unless it is file-inert (a
+        // read on a stream the model built), by the interpreter's classification of the
+        // model's own values.
+        ctx.note_counted_values(call, receiver.as_ref(), &values);
         if closes && let Some(key) = &table_key {
             ctx.mark_stream_closed(key);
         }
@@ -827,7 +823,7 @@ fn stream_call(
     // The interpreter counted this call (an open it refuses, a member it cannot follow):
     // the stream's state is unknown, so every later call on it is counted too.
     if ctx.host().unknown_host_call_count() > counted_before {
-        ctx.note_counted_call(call);
+        ctx.note_counted_values(call, receiver.as_ref(), &values);
         let stream = match &answer {
             IoAnswer::Text(marker) if access == IO_CONSTRUCTOR => Some(marker.clone()),
             _ => java_marker,
@@ -1522,7 +1518,8 @@ mod tests {
             ("bulkReadClosedRange", 1),
             ("bulkReadClosedZero", 1),
             ("r3Copy", 2),
-            ("r3Move", 2),
+            // Review round 5 (H4): the `Files.list` placeholder returns; only `readString` refuses.
+            ("r3Move", 1),
             ("r3CountedWriter", 1),
             ("r3AppendStream", 1),
             ("r3Paths", 1),
@@ -1662,20 +1659,17 @@ mod tests {
             (
                 "readerChecks",
                 "opened|decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused",
+                // Review round 5: the counted Latin-1 `FileReader` is a file-inert read
+                // constructor with JDK-data operands, so it no longer sets the epoch; the
+                // `writeString`, second `FileReader` and its `close` after it are answered.
                 &[
-                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
                     (
                         "java/io/FileReader#<init>(Ljava/lang/String;Ljava/nio/charset/Charset;)V",
                         1,
                     ),
-                    ("java/io/FileReader#close()V", 1),
                     ("java/io/FileReader#read()I", 1),
                     ("java/io/FileReader#ready()Z", 1),
                     ("java/io/FileReader#skip(J)J", 1),
-                    (
-                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
-                        1,
-                    ),
                 ],
                 None,
             ),
@@ -1946,7 +1940,9 @@ mod tests {
             ),
             (
                 "r3Move",
-                "opened|opened|opened|decaf.rt.Refused|decaf.rt.Refused",
+                // Review round 5 (H4): `Files.list` is counted with a placeholder, which
+                // returns ("opened") where round 4 refused it at return.
+                "opened|opened|opened|decaf.rt.Refused|opened",
                 &[
                     ("java/io/File#renameTo(Ljava/io/File;)Z", 1),
                     (
@@ -2482,6 +2478,10 @@ mod tests {
             "modServiceCtor",
             "crc32",
         ] {
+            // Review round 5: every counted call not on the file-inert allow-list sets the
+            // epoch, so one probe's count must not decide a later probe's file answers.
+            bridge::with(|s| s.model_context().reset_file_marks_for_test());
+            interpreter.reset_file_marks_for_test();
             let before = interpreter.unknown_host_calls();
             let (counted, refusal_count) =
                 bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
@@ -2672,10 +2672,22 @@ mod tests {
                     "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
                 ),
             ),
+            // Review round 5: the charset paths of the model go through the tiered
+            // `Boundary.counted`; a counted `String` has no placeholder, so HotSpot refuses
+            // it at its return where it used to answer "null".
             (
                 "fileLatin",
                 "java/nio/file/Files#readString(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/lang/String;",
-                None,
+                Some(
+                    "java/nio/file/Files#readString(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+                ),
+            ),
+            // Review round 5 (H4): `Files.list` is counted on both runtimes, and the probe's
+            // null check uses its placeholder.
+            (
+                "directoryList",
+                "java/nio/file/Files#list(Ljava/nio/file/Path;)Ljava/util/stream/Stream;",
+                Some("java/nio/file/Files#list(Ljava/nio/file/Path;)Ljava/util/stream/Stream;"),
             ),
             (
                 "defaultBeansEvent",
@@ -2733,6 +2745,7 @@ mod tests {
             ),
             ("defaultBeansEvent", "ifnonnull"),
             ("defaultPreferences", "ifnonnull"),
+            ("directoryList", "ifnull"),
         ];
         // Probes the interpreter answers while it carries a counted call's
         // placeholder it never uses, and whose declared type has no Java
@@ -2856,11 +2869,16 @@ mod tests {
                 jar.invoke_method_with_args(CLASS, method, DESC, None, &[], &mut interpreter);
             let mut interpreter_counts = delta(&before, interpreter.unknown_host_calls());
             if method == "directoryList" {
+                // Review round 5 (H4): `Files.list` is counted on both runtimes; the
+                // `REFUSED_SINCE_705` comparison below checks HotSpot counts the same call.
                 assert_eq!(
                     interpreter_counts,
-                    [("java/util/stream/Stream#close()V".to_owned(), 1)]
+                    [(
+                        "java/nio/file/Files#list(Ljava/nio/file/Path;)Ljava/util/stream/Stream;"
+                            .to_owned(),
+                        1
+                    )]
                 );
-                interpreter_counts.clear();
             }
             if method == "localService" {
                 assert_eq!(

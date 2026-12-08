@@ -12,3 +12,5 @@ whole-file write under an open reader is counted):
 the runtime counts a path outside its modelled roots (`/horizon/game`, `config`, `mods`,
 `defaultconfigs`), and every answer here is about decoding, not where the file is. The
 capture names no path, so it stands as it was.
+
+Review round 5 dropped the `lines` row: `Files.lines` is lazy in JDK 25 and is always counted now.

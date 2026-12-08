@@ -574,10 +574,13 @@ public final class Rewrite {
                     default -> 0;
                 });
         // H6 review round 2: `Object::getClass` as a method reference reports a stand-in's
-        // JDK class too, through a forwarder (`FileStreams.classOf`).
+        // JDK class too, through a forwarder (`FileStreams.classOf`). The forwarder reads the
+        // site's name, so a passed JDK member gets its own `Site`: `site`'s JDK fast path
+        // returns the shared, nameless `PASS_SITE` (optplan3).
         if (site.action == Action.PASS && h.kind() == DirectMethodHandleDesc.Kind.VIRTUAL
                 && h.methodName().equals("getClass") && h.lookupDescriptor().equals("()Ljava/lang/Class;")) {
-            return site;
+            return new Site(h.owner().descriptorString().substring(1, h.owner().descriptorString().length() - 1),
+                    "getClass", "()Ljava/lang/Class;", Action.PASS, 0);
         }
         return site.action == Action.PASS ? null : site;
     }

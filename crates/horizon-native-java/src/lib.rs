@@ -142,6 +142,7 @@ mod hook_shapes;
 mod interface_mixins;
 mod io_epoch;
 pub use interface_mixins::MixinInterfacePlan;
+pub use io_epoch::OperandTier;
 mod bootstrap_constants;
 mod host_array;
 mod host_attachment;
@@ -5353,6 +5354,7 @@ impl StdHost {
     /// interpreter side): drop every unknown mark kept with the host's files, the epoch
     /// included.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn reset_file_marks_for_test(&mut self) {
         self.io_paths.retain(|key, _| !key.starts_with("?unknown-"));
     }
@@ -36487,6 +36489,44 @@ impl<H: Host> Runtime<'_, H> {
             .insert(wrapper.to_owned(), wrapped.to_owned());
     }
 
+    /// Record canonical `path` and every directory above it, up to the game folder, as
+    /// directories (`Files.createDirectories`, `File.mkdirs`).
+    fn io_make_directories(&mut self, path: &str) {
+        let mut current = path.to_owned();
+        loop {
+            self.io_dirs.insert(current.clone());
+            self.io_files.entry(current.clone()).or_default();
+            let Some((parent, _)) = current.rsplit_once('/') else {
+                break;
+            };
+            if parent.is_empty() || parent == "/horizon/game" {
+                break;
+            }
+            current = parent.to_owned();
+        }
+        self.io_dirs.insert("/horizon/game".to_owned());
+    }
+
+    /// Whether `marker`, or any stream below it in its wrapper chain, was poisoned at the end
+    /// of an earlier invocation or holds whatever Java made of it (a counted constructor, or a
+    /// call on it out of the chain's order, review round 5): every call on the chain is then
+    /// counted, a wrapper's `close` included (JDK 25 may throw from it).
+    fn io_chain_counted(&self, marker: &str) -> bool {
+        let mut current = marker;
+        for _ in 0..16 {
+            if self.io_paths.contains_key(&Self::io_poisoned_key(current))
+                || self.io_counted_streams.contains(current)
+            {
+                return true;
+            }
+            match self.io_stream_wraps.get(current) {
+                Some(inner) => current = inner,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// The innermost stream `marker` wraps (itself when it wraps none).
     fn io_stream_root<'m>(&'m self, marker: &'m str) -> &'m str {
         let mut current = marker;
@@ -36627,10 +36667,32 @@ impl<H: Host> Runtime<'_, H> {
             || r.owner.starts_with("java/nio/")
             || r.owner == "java/util/Scanner")
             && let Some(marker) = receiver.and_then(expect_ref)
-            && (self.io_paths.contains_key(&Self::io_poisoned_key(marker))
-                || self.io_counted_streams.contains(marker))
         {
-            return counted(self);
+            let marker = marker.clone();
+            if self.io_chain_counted(&marker) {
+                return counted(self);
+            }
+            // Review round 5 (R4-H5): a wrapper chain is answered only while it is used and
+            // closed from its outermost wrapper. A call on a stream another stream wraps (a
+            // read of the `FileInputStream` under a `BufferedReader`, a `close` of the
+            // `FileWriter` under a `BufferedWriter`), whether that wrapper is open or already
+            // closed, is counted. It poisons the stream and its file: every later call on the
+            // chain is counted (above), and the file's contents are unknown.
+            //
+            // One exception, exact: a `close` of the inner stream once a wrapper around it was
+            // closed (two-resource try-with-resources closes the wrapper, then the stream).
+            // Java's wrapper `close` already closed it, and every JDK stream's `close` returns
+            // at once when it is closed, so the call changes nothing.
+            let closes_closed =
+                r.name == "close" && r.descriptor == "()V" && self.io_stream_closed(&marker);
+            if !closes_closed && self.io_stream_wraps.values().any(|inner| *inner == marker) {
+                let file = self.io_stream_paths.get(&marker).cloned();
+                self.io_counted_streams.insert(marker);
+                if let Some(path) = file {
+                    self.io_mark_file_unknown(&path);
+                }
+                return counted(self);
+            }
         }
         let entries = self.io_call_path_entries(r, receiver, args);
         if entries.is_empty() {
@@ -36664,42 +36726,67 @@ impl<H: Host> Runtime<'_, H> {
             if !IO_ANSWER_WRITES {
                 return counted(self);
             }
+            // A call the model answers exactly on an existing directory: a delete, a
+            // directory create (`createDirectories` succeeds, `mkdir`/`mkdirs` answer false),
+            // and the creates that refuse any existing path (review round 5, R4-H6:
+            // `createNewFile` answers false, `createFile` and `createDirectory` throw
+            // `FileAlreadyExistsException`).
             let directory_ok = matches!(
                 (owner, name),
                 (
                     "java/nio/file/Files",
-                    "createDirectories" | "delete" | "deleteIfExists"
-                ) | ("java/io/File", "mkdir" | "mkdirs" | "delete")
+                    "createDirectories"
+                        | "createDirectory"
+                        | "createFile"
+                        | "delete"
+                        | "deleteIfExists"
+                ) | (
+                    "java/io/File",
+                    "mkdir" | "mkdirs" | "createNewFile" | "delete"
+                )
             );
-            // A directory create onto a regular file throws `FileAlreadyExistsException` (or
-            // answers false) where the model would make it a directory.
-            let makes_directory = matches!(
-                (owner, name),
-                (
-                    "java/nio/file/Files",
-                    "createDirectories" | "createDirectory"
-                ) | ("java/io/File", "mkdir" | "mkdirs")
-            );
-            // `Files.move`'s source may be an empty directory (a rename; the model renames the
-            // entry alone, not what is below it, so a directory with anything below counts);
-            // its target, like every other write's, may not be a directory.
-            let moves_source = (owner, name) == ("java/nio/file/Files", "move");
-            for (index, entry) in entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| !entry.stream)
-            {
+            // `createDirectories` onto a regular file throws `FileAlreadyExistsException`
+            // where the model would make it a directory. (`File.mkdir`/`mkdirs` answer false,
+            // `createDirectory` throws, exactly.)
+            let makes_directory = (owner, name) == ("java/nio/file/Files", "createDirectories");
+            for entry in entries.iter().filter(|entry| !entry.stream) {
                 let kind = self.file_kind(&entry.canonical);
-                let source_ok = moves_source && index == 0 && {
-                    let below = format!("{}/", entry.canonical.trim_end_matches('/'));
-                    !self.io_files.keys().any(|key| key.starts_with(&below))
-                        && !self.io_dirs.iter().any(|key| key.starts_with(&below))
-                };
-                if (kind == file_attributes::FileKind::Directory && !directory_ok && !source_ok)
+                // Review round 5 (R4-M3): a directory is never a move's source or target (the
+                // model renames one entry, not what is below it, and JDK 25's rename of a
+                // directory onto a file fails with the OS's error).
+                if (kind == file_attributes::FileKind::Directory && !directory_ok)
                     || (kind == file_attributes::FileKind::RegularFile && makes_directory)
                 {
                     return counted(self);
                 }
+            }
+            // Review round 5 (R4-M3): an `ATOMIC_MOVE` of a path that exists onto a path that
+            // exists is the OS's `rename`, whose answer depends on what both paths are:
+            // counted. (A missing source fails `rename` with `ENOENT` first, which the model
+            // answers exactly: `NoSuchFileException: src -> dst`.)
+            if (owner, name) == ("java/nio/file/Files", "move")
+                && args.iter().any(|arg| {
+                    self.owned_array(arg).is_some_and(|options| {
+                        options.iter().any(|option| {
+                            expect_ref(option).is_some_and(|text| {
+                                text.ends_with("/StandardCopyOption/ATOMIC_MOVE")
+                            })
+                        })
+                    })
+                })
+                && {
+                    let paths: Vec<String> = entries
+                        .iter()
+                        .filter(|entry| !entry.stream)
+                        .map(|entry| entry.canonical.clone())
+                        .collect();
+                    paths.len() >= 2
+                        && paths[..2]
+                            .iter()
+                            .all(|path| self.file_kind(path) != file_attributes::FileKind::Missing)
+                }
+            {
+                return counted(self);
             }
         }
         // 3. Any other stream over a named path.
@@ -36835,6 +36922,10 @@ impl<H: Host> Runtime<'_, H> {
         };
         let key = format!("file:{path}");
         self.io_paths.insert(marker.to_owned(), path.clone());
+        // Review round 5 (R4-H2): the appending writer is an open stream on its file like every
+        // other writer, so the one-stream rule sees it, a wrapper around it links to it, and a
+        // writer still open when the invocation ends poisons its file.
+        self.io_register_stream(marker, &path);
         self.io_writers
             .insert(key.clone(), String::from_utf8(bytes).unwrap_or_default());
         self.io_writer_bytes.remove(&key);
@@ -37324,7 +37415,11 @@ impl<H: Host> Runtime<'_, H> {
         marker: &str,
         path: &str,
         required: bool,
+        shown: Option<&str>,
     ) -> Result<(), NativeError> {
+        // Review round 5 (R4-M4): `NoSuchFileException` names the path as the caller wrote it
+        // (`shown`, a `Path`'s text), an absolute `/horizon/game/...` path included.
+        let shown = shown.map_or_else(|| host_path::sandbox_display(path), str::to_owned);
         // The bytes are the file; the text view is only a cache of their UTF-8 reading.
         let from_bytes = self
             .io_file_bytes
@@ -37352,7 +37447,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 return Err(NativeError::UncaughtException {
                     class: "java/nio/file/NoSuchFileException".into(),
-                    message: Some(host_path::sandbox_display(path)),
+                    message: Some(shown),
                     frame: None,
                 });
             }
@@ -37363,7 +37458,7 @@ impl<H: Host> Runtime<'_, H> {
             };
             return Err(NativeError::UncaughtException {
                 class: class.into(),
-                message: Some(host_path::sandbox_display(path)),
+                message: Some(shown),
                 frame: None,
             });
         };
@@ -37455,9 +37550,9 @@ impl<H: Host> Runtime<'_, H> {
                 match (r.name.as_str(), r.descriptor.as_str()) {
                     // `Scanner(String)` scans the text itself (round 4): no file. The scanner
                     // is recorded with unknown text, so every read on it is still counted
-                    // (nothing new is answered), but the epoch knows it reaches no file
-                    // (`io_epoch`, `Runtime::io_in_memory_stream`). A `null` text is Java's
-                    // NPE, left to the host.
+                    // (nothing new is answered), but as a model-built scanner its counted
+                    // reads are file-inert (`io_epoch`, allow-list entry E). A `null` text is
+                    // Java's NPE, left to the host.
                     ("<init>", "(Ljava/lang/String;)V") => {
                         if args.first().and_then(expect_ref).is_none() {
                             return Ok(None);
@@ -37621,7 +37716,12 @@ impl<H: Host> Runtime<'_, H> {
                 };
                 let path = host_path::sandbox_canonical(&display_path);
                 Ok(Some(match (r.name.as_str(), r.descriptor.as_str()) {
-                    ("exists", "()Z") => Value::Int(i32::from(self.io_files.contains_key(&path))),
+                    // Review round 5 (R4-M1): what the model knows the path to be
+                    // (`file_attributes.rs`), as `isDirectory` reads it: the loader's own
+                    // `config` and `mods` folders exist on a fresh host.
+                    ("exists", "()Z") => Value::Int(i32::from(
+                        self.file_kind(&path) != file_attributes::FileKind::Missing,
+                    )),
                     // `file_attributes.rs`: what the model knows the path to be.
                     ("isFile", "()Z") => Value::Int(i32::from(
                         self.file_kind(&path) == file_attributes::FileKind::RegularFile,
@@ -37664,13 +37764,23 @@ impl<H: Host> Runtime<'_, H> {
                         }
                         path_value(&display_path)
                     }
+                    // Review round 5 (R4-H6): JDK 25 answers `false` for a path that already
+                    // exists, a file or a directory, and creates nothing.
+                    ("mkdir", "()Z") | ("mkdirs", "()Z") | ("createNewFile", "()Z")
+                        if self.file_kind(&path) != file_attributes::FileKind::Missing =>
+                    {
+                        Value::Int(0)
+                    }
                     ("mkdir", "()Z") | ("mkdirs", "()Z") | ("createNewFile", "()Z") => {
                         if r.name == "mkdirs" {
                             self.watch_directories_created(&path);
+                            // Review round 5 (R4-M2): `mkdirs` makes every missing directory
+                            // on the way, and each exists afterwards.
+                            self.io_make_directories(&path);
                         } else {
                             self.watch_created(&path);
                         }
-                        if r.name != "createNewFile" {
+                        if r.name == "mkdir" {
                             self.io_dirs.insert(path.clone());
                         }
                         self.io_files.entry(path.clone()).or_default();
@@ -37744,6 +37854,11 @@ impl<H: Host> Runtime<'_, H> {
                 if let Some(value) = self.jar_root_files(r, &display_path, class, method)? {
                     return Ok(Some(value));
                 }
+                // Review round 5 (R4-M1): `exists`, `notExists` and `isReadable` read the
+                // path's kind (`file_attributes.rs`) as `isDirectory` does, so the loader's
+                // `config` and `mods` folders, which every game folder holds, exist.
+                let present =
+                    present || self.file_kind(&path) != file_attributes::FileKind::Missing;
                 Ok(Some(match (r.name.as_str(), r.descriptor.as_str()) {
                     ("exists", descriptor) if descriptor.starts_with("(Ljava/nio/file/Path;") => {
                         Value::Int(i32::from(present))
@@ -37756,7 +37871,7 @@ impl<H: Host> Runtime<'_, H> {
                     ("isReadable", descriptor)
                         if descriptor.starts_with("(Ljava/nio/file/Path;") =>
                     {
-                        Value::Int(i32::from(self.io_files.contains_key(&path)))
+                        Value::Int(i32::from(present))
                     }
                     ("isDirectory", descriptor)
                         if descriptor.starts_with("(Ljava/nio/file/Path;") =>
@@ -37804,30 +37919,15 @@ impl<H: Host> Runtime<'_, H> {
                             .collect();
                         self.new_array_list(lines)?
                     }
-                    ("lines", descriptor)
+                    // Review round 5 (R4-H4): `Files.lines`, `walk` and `list` are lazy: JDK
+                    // 25 reads the file or the directory as the stream is consumed, so a write
+                    // between the call and the read shows in it. The model does not keep lazy
+                    // streams over files, so every one is counted.
+                    ("lines" | "walk" | "list", descriptor)
                         if descriptor.starts_with("(Ljava/nio/file/Path;")
                             && descriptor.ends_with(")Ljava/util/stream/Stream;") =>
                     {
-                        if let Some(bytes) = self.io_file_bytes.get(&path)
-                            && let Some(length) = Self::io_reader_malformed_utf8_len(bytes)
-                        {
-                            return Err(NativeError::UncaughtException {
-                                class: "java/io/UncheckedIOException".into(),
-                                message: Some(format!(
-                                    "java.nio.charset.MalformedInputException: Input length = {length}"
-                                )),
-                                frame: None,
-                            });
-                        }
-                        let Some(text) = self.io_files.get(&path).cloned() else {
-                            return Ok(None);
-                        };
-                        let lines = text
-                            .split('\n')
-                            .map(|line| line.strip_suffix('\r').unwrap_or(line))
-                            .map(|line| Value::Ref(Some(line.to_owned())))
-                            .collect();
-                        self.new_stream(class, method, lines)
+                        return self.host.unknown_operand_call(r).map(Some);
                     }
                     ("readString", descriptor)
                         if descriptor.starts_with("(Ljava/nio/file/Path;") =>
@@ -37948,6 +38048,18 @@ impl<H: Host> Runtime<'_, H> {
                         }
                         args.first().cloned().unwrap_or(Value::Ref(None))
                     }
+                    // Review round 5 (R4-H6): JDK 25's `createFile` and `createDirectory`
+                    // refuse a path that exists, whatever it is.
+                    ("createFile" | "createDirectory", descriptor)
+                        if descriptor.starts_with("(Ljava/nio/file/Path;")
+                            && self.file_kind(&path) != file_attributes::FileKind::Missing =>
+                    {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/nio/file/FileAlreadyExistsException".into(),
+                            message: Some(display_path.clone()),
+                            frame: None,
+                        });
+                    }
                     ("createFile", descriptor)
                         if descriptor.starts_with("(Ljava/nio/file/Path;") =>
                     {
@@ -37966,28 +38078,10 @@ impl<H: Host> Runtime<'_, H> {
                         } else {
                             self.watch_created(&path);
                         }
-                        let mut current = path.clone();
-                        loop {
-                            self.io_dirs.insert(current.clone());
-                            self.io_files.entry(current.clone()).or_default();
-                            let Some((parent, _)) = current.rsplit_once('/') else {
-                                break;
-                            };
-                            if parent.is_empty() || parent == "/horizon/game" {
-                                break;
-                            }
-                            current = parent.to_owned();
-                        }
-                        self.io_dirs.insert("/horizon/game".to_owned());
+                        self.io_make_directories(&path);
                         self.io_files.entry(path.clone()).or_default();
                         self.io_file_bytes.entry(path).or_default();
                         args.first().cloned().unwrap_or(Value::Ref(None))
-                    }
-                    ("walk" | "list", descriptor)
-                        if descriptor.starts_with("(Ljava/nio/file/Path;")
-                            && descriptor.ends_with(")Ljava/util/stream/Stream;") =>
-                    {
-                        return self.files_tree(r, &path, class, method).map(Some);
                     }
                     // JDK 25: `delete` of a missing path throws
                     // `NoSuchFileException`, `deleteIfExists` answers false;
@@ -38021,7 +38115,7 @@ impl<H: Host> Runtime<'_, H> {
                     {
                         let value = self.new_object("java/io/BufferedReader");
                         if let Some(reader) = jar_object::object_key(&value) {
-                            self.io_open_reader(r, reader, &path, false)?;
+                            self.io_open_reader(r, reader, &path, false, Some(&display_path))?;
                         }
                         value
                     }
@@ -38052,7 +38146,7 @@ impl<H: Host> Runtime<'_, H> {
                         }
                         let value = self.new_object("java/io/FileInputStream");
                         if let Some(stream) = jar_object::object_key(&value) {
-                            self.io_open_reader(r, stream, &path, false)?;
+                            self.io_open_reader(r, stream, &path, false, Some(&display_path))?;
                             self.io_channel_streams.insert(stream.to_owned());
                         }
                         value
@@ -38182,7 +38276,7 @@ impl<H: Host> Runtime<'_, H> {
                     if let Some(counted) = self.io_open_for_read_checks(r, &path)? {
                         return Ok(Some(counted));
                     }
-                    self.io_open_reader(r, &marker, &path, true)?;
+                    self.io_open_reader(r, &marker, &path, true, None)?;
                 } else {
                     // Opening below a parent that isn't a directory, or a directory, fails
                     // with a FileNotFoundException whose text is the OS's (`strerror` on
@@ -38235,7 +38329,7 @@ impl<H: Host> Runtime<'_, H> {
                 if let Some(counted) = self.io_open_for_read_checks(r, &path)? {
                     return Ok(Some(counted));
                 }
-                self.io_open_reader(r, &marker, &path, true)?;
+                self.io_open_reader(r, &marker, &path, true, None)?;
                 Ok(Some(Value::Void))
             }
             "java/io/InputStreamReader" if r.name == "<init>" => {

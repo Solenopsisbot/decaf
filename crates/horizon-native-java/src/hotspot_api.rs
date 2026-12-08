@@ -597,6 +597,17 @@ impl Runtime<'_, StdHost> {
 
     /// Drop one object's rows: the ones keyed by its marker, and its in-memory sink.
     fn forget_stream_rows(&mut self, marker: &str) {
+        // Review round 5 (R4-H3): a writer collected before it was closed. JDK 25's encoder
+        // writes its buffer out every 8192 bytes and drops the rest unflushed, so what reached
+        // the file depends on buffer sizes the model does not follow: its file is unknown.
+        if !self.io_stream_closed(marker)
+            && (self.io_is_writer_marker(marker) || self.io_channel_streams.contains(marker))
+            && let Some(path) = self
+                .io_sink_key(marker)
+                .and_then(|key| key.strip_prefix("file:").map(str::to_owned))
+        {
+            self.io_mark_file_unknown(&path);
+        }
         // A collected stream is closed for good (Java never flushed what it buffered): its
         // file's sink rows go with the last open stream over that file, as at `close`.
         self.io_closed.insert(marker.to_owned());
@@ -1023,8 +1034,8 @@ impl HostContext<'_, '_> {
 
     /// Review round 3: mark `path` itself unknown (`Runtime::io_mark_path_unknown`): a call
     /// HotSpot counted named it, so what is there, and below it, is unknown. `/` marks every
-    /// path: round 4's epoch (`Boundary.markOperands`, for a counted call whose operands
-    /// name files).
+    /// path: the epoch (a counted reflective call that reached a stand-in stream,
+    /// `FileStreams.poison`).
     pub fn mark_path_unknown(&mut self, path: &str) {
         let path = host_path::sandbox_canonical(path);
         self.runtime.io_mark_path_unknown(&path);
@@ -1034,20 +1045,34 @@ impl HostContext<'_, '_> {
     /// session): drop every unknown mark, the epoch included, so one probe's counted call
     /// does not decide the next probe's answers. The bridge never calls it.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn reset_file_marks_for_test(&mut self) {
         self.runtime
             .io_paths
             .retain(|key, _| !key.starts_with("?unknown-"));
     }
 
-    /// Round 4, rule 1 (`io_epoch.rs`): HotSpot counted `call`; when its member can touch
-    /// files (the I/O family, or a parent library member taking text, and not one that only
-    /// reads), the whole modelled file system is unknown from now on. The operands are
-    /// Java's to judge (`Boundary.markOperands`).
-    pub fn note_counted_call(&mut self, call: &MethodRef) {
-        if crate::io_epoch::io_epoch_member(call) {
-            self.runtime.io_set_epoch();
+    /// Review round 5 (`io_epoch.rs`): HotSpot counted `call`, whose receiver and operands
+    /// Java classified as `tier` (`Boundary.operandTier`). Every counted call sets the epoch
+    /// (the whole modelled file system unknown from now on) unless its member is on the
+    /// file-inert allow-list at that tier.
+    pub fn note_counted_call(&mut self, call: &MethodRef, tier: crate::OperandTier) {
+        if crate::io_epoch::counted_call_sets_epoch(call, tier) {
+            self.runtime.io_set_epoch(call, tier);
         }
+    }
+
+    /// [`Self::note_counted_call`] for a call whose receiver and operands are already the
+    /// interpreter's values (a stream member through the `io` native): the interpreter's own
+    /// classification gives the tier, as it would for its own counted call.
+    pub fn note_counted_values(
+        &mut self,
+        call: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) {
+        let tier = self.runtime.io_call_tier(call, receiver, args);
+        self.note_counted_call(call, tier);
     }
 
     /// Review round 3: a stream whose constructor was counted keeps its file, so the

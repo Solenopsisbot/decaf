@@ -19,6 +19,15 @@ zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.190"
 
+# Review round 5: test-only entry points (`reset_file_marks_for_test`) exist only in this crate's
+# own tests and in builds that ask for them (decaf-hotspot's dev-dependency), never in the bridge.
+[features]
+test-hooks = []
+
+# The integration tests (`tests/`) are other crates: this enables the hooks for them.
+[dev-dependencies]
+horizon-native-java = { path = ".", features = ["test-hooks"] }
+
 [lints]
 workspace = true
 

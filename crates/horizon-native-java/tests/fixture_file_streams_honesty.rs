@@ -637,3 +637,185 @@ fn round4_symbolic_link_sets_the_epoch() {
         ])
     );
 }
+
+const ROUND5: &str = include_str!("fixtures/file-streams-honesty/demo/Round5.java");
+const ROUND5_ORACLE: &str = include_str!("fixtures/file-streams-honesty/java25-round5.txt");
+
+/// Review round 5 (`Round5.java`): as [`round4`], one fresh host per probe.
+fn round5(ticks: &[&str]) -> (Vec<String>, Vec<(String, usize)>) {
+    let f =
+        javac_fixture::Fixture::build("file-streams-honesty-5", &[("demo/Round5.java", ROUND5)]);
+    let mut host = f.jar.seed_host(StdHost::new());
+    let texts = ticks
+        .iter()
+        .map(|name| {
+            text(
+                f.jar
+                    .invoke_method_with_args(
+                        "demo/Round5",
+                        name,
+                        "()Ljava/lang/String;",
+                        None,
+                        &[],
+                        &mut host,
+                    )
+                    .unwrap(),
+            )
+        })
+        .collect();
+    (texts, host.unknown_host_calls())
+}
+
+/// How many times `counted` holds a call whose key starts with `prefix` (`owner#name(`).
+fn times(counted: &[(String, usize)], prefix: &str) -> usize {
+    counted
+        .iter()
+        .filter(|(call, _)| call.starts_with(prefix))
+        .map(|(_, n)| n)
+        .sum()
+}
+
+/// R4-H6, R4-M2, R4-M4, exactly as JDK 25: `createNewFile`, `mkdir` and `mkdirs` answer false
+/// on a file or a directory that exists, `createFile` and `createDirectory` throw
+/// `FileAlreadyExistsException`; `mkdirs` makes every directory on the way; and the
+/// `NoSuchFileException` of an absolute path names it as written. Nothing is counted.
+#[test]
+fn round5_creates_on_existing_targets_answer_as_java25() {
+    let (texts, counted) = round5(&["exact"]);
+    assert_eq!(texts[0], ROUND5_ORACLE.lines().next().unwrap());
+    assert_eq!(counted, vec![], "every create answers");
+}
+
+/// R4-M1: on a fresh host the loader's `config` folder exists for `Files.exists`,
+/// `File.exists`, both `isDirectory`s, `notExists` and `isReadable` alike (JDK 25, in a game
+/// folder). The sixth call, `Files.list`, is counted (R4-H4: lazy).
+#[test]
+fn round5_config_folder_is_consistent_on_a_fresh_host() {
+    let (texts, counted) = round5(&["fresh"]);
+    assert_eq!(texts[0], ROUND5_ORACLE.lines().nth(1).unwrap());
+    assert_eq!(counted, vec![]);
+    let (texts, counted) = round5(&["freshList"]);
+    assert_eq!(texts, vec!["ok"]);
+    assert_eq!(
+        times(&counted, "java/nio/file/Files#list("),
+        1,
+        "{counted:?}"
+    );
+}
+
+/// R4-H1, the allow-list: a counted call that is not on the file-inert list (a thread start,
+/// a parallel fill with a callback) sets the epoch, so the read of the file the callback
+/// would have written is counted (JDK 25: "from-thread", "from-parallel"; round 4: "old",
+/// answered).
+#[test]
+fn round5_counted_callbacks_set_the_epoch() {
+    for probe in ["thread", "parallel"] {
+        let (texts, counted) = round5(&[probe]);
+        assert_eq!(texts, vec!["ok,ok"], "{probe}: {counted:?}");
+        assert_eq!(
+            times(&counted, "java/nio/file/Files#readString("),
+            1,
+            "{probe}: {counted:?}"
+        );
+    }
+}
+
+/// R4-H2: an appending `FileWriter` left open across the invocation is a stream like every
+/// other: its file is unknown in the next tick and the stream is poisoned (JDK 25: "init",
+/// then "initmore"; round 4: "init", "init", answered).
+#[test]
+fn round5_appending_writer_left_open_poisons_its_file() {
+    let (texts, counted) = round5(&["appendTick1", "appendTick2"]);
+    assert_eq!(texts, vec!["held", "ok,ok,ok"]);
+    assert_eq!(
+        times(&counted, "java/nio/file/Files#readString("),
+        2,
+        "{counted:?}"
+    );
+    assert_eq!(times(&counted, "java/io/Writer#close("), 1, "{counted:?}");
+}
+
+/// R4-H4: `Files.lines`, `walk` and `list` are counted, never a snapshot.
+#[test]
+fn round5_lazy_file_streams_count() {
+    let (texts, counted) = round5(&["lazy"]);
+    assert_eq!(texts, vec!["ok,ok,ok"]);
+    for member in ["lines(", "walk(", "list("] {
+        assert_eq!(
+            times(&counted, &format!("java/nio/file/Files#{member}")),
+            1,
+            "{counted:?}"
+        );
+    }
+}
+
+/// R4-H5: a chain is answered only from its outermost wrapper. A read of the stream under a
+/// closed `BufferedReader` (JDK 25: `IOException: Stream Closed`; round 4: 108) and a `close`
+/// of the `FileWriter` under an open `BufferedWriter` are counted, and poison the chain and
+/// its file: the wrapper's write and close (JDK 25: close throws) and the read after are
+/// counted too.
+#[test]
+fn round5_wrapper_chains_answer_only_from_the_outside() {
+    let (texts, counted) = round5(&["readerChain"]);
+    assert_eq!(texts, vec!["ok,ok"]);
+    assert_eq!(
+        times(&counted, "java/io/FileInputStream#read("),
+        1,
+        "{counted:?}"
+    );
+    assert_eq!(
+        times(&counted, "java/nio/file/Files#readString("),
+        1,
+        "{counted:?}"
+    );
+
+    let (texts, counted) = round5(&["writerChain"]);
+    assert_eq!(texts, vec!["ok,ok,ok,ok"]);
+    assert_eq!(
+        times(&counted, "java/io/FileWriter#close("),
+        1,
+        "{counted:?}"
+    );
+    assert_eq!(
+        times(&counted, "java/io/BufferedWriter#write("),
+        1,
+        "{counted:?}"
+    );
+    assert_eq!(
+        times(&counted, "java/io/BufferedWriter#close("),
+        1,
+        "{counted:?}"
+    );
+    assert_eq!(
+        times(&counted, "java/nio/file/Files#readString("),
+        1,
+        "{counted:?}"
+    );
+}
+
+/// R4-M3: a directory is never a move's source (deviation (d) is gone), and an `ATOMIC_MOVE`
+/// onto a path that exists is counted (JDK 25: `FileSystemException: Not a directory`).
+#[test]
+fn round5_directory_and_atomic_moves_count() {
+    let (texts, counted) = round5(&["atomicMove"]);
+    assert_eq!(texts, vec!["ok"]);
+    assert_eq!(
+        times(&counted, "java/nio/file/Files#move("),
+        1,
+        "{counted:?}"
+    );
+    // A file's atomic replace of a file that exists (JDK 25: the rename replaces it) is
+    // counted too, and sets the epoch, so the read after it counts.
+    let (texts, counted) = round5(&["atomicReplace"]);
+    assert_eq!(texts, vec!["ok,ok"]);
+    assert_eq!(
+        times(&counted, "java/nio/file/Files#move("),
+        1,
+        "{counted:?}"
+    );
+    assert_eq!(
+        times(&counted, "java/nio/file/Files#readString("),
+        1,
+        "{counted:?}"
+    );
+}
