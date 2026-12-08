@@ -109,7 +109,8 @@ reflectively:
    any mod id, choosing among every provider (the loader's own 0.5.5 included), and a `depends` range without 0.5.5
    selects another copy or fails. The host's copy is fixed on the parent class path when the JVM starts, and the
    embedded launch (H10) shares that JVM, so Decaf cannot swap it per mod set. Decaf does not model Fabric's choice
-   either; it refuses at stage `resolve`, before any mod code runs:
+   either, except in the one shape where the real resolver provably keeps 0.5.5 (below); otherwise it refuses at
+   stage `resolve`, before any mod code runs:
    - any other provider of either id, a root jar or nested at any depth, through `id` or `provides`, at any version
      (hotspot-compat review: a nested `mixinextras 0.4.1` providing the alias, or `fake_mx` providing
      `mixinextras` at 0.9.0, would otherwise run beside a range only it answers);
@@ -117,6 +118,32 @@ reflectively:
      (`mixinextras_breaks_range_refuses`, `another_mixinextras_provider_or_an_alias_range_refuses_at_resolve`).
    The provider check reads the selected jars' ids (`mixin::mixinextras_provider`); the ranges are read by
    `mixin::config_rows`, which now runs right after dependency resolution. The reason names the builtin version.
+
+   **Nested older copies (hotspot-mixinextras-jij).** Bundling MixinExtras by Jar-in-Jar is common (`konkrete`
+   nests 0.5.4). Fabric Loader 0.20.1 keeps the newest copy of an id, so an older nested `mixinextras` loses to
+   the loader's own 0.5.5, and Decaf drops it the same way, before the dependency graph
+   (`mixin::dropped_for_builtin`). The real resolver (`tests/oracle/JijOracle.java`: its own discovery, the loader
+   jar's nested 0.5.5 included, then `ModResolver.resolve`) was asked first, and the allow-list is exactly the shape
+   it answers that way: a *nested* jar whose `id` is `mixinextras`, whose `version` the strict grammar reads and is
+   below 0.5.5, whose `provides` is at most the alias, which nests no `jars` of its own, and which declares no
+   `depends`/`breaks` on either id; and every remaining `depends`/`breaks` on either id in the pack admits 0.5.5.
+   What the oracle showed outside it, each of which still refuses:
+   - a top-level `mixinextras` jar beats the builtin one whatever its version (a root wins over a nested copy);
+   - a range only the older copy answers (`<0.5.5`, `0.5.4`, either id) selects the older copy, or fails without
+     one; `breaks` on 0.5.5 selects the older copy, or no MixinExtras at all;
+   - a copy at or above 0.5.5;
+   - an older copy that would load more: one that nests jars of its own (even ones nobody needs), or whose extra
+     `provides` some mod depends on. Fabric's solver prefers the set with more mods, and takes the older copy.
+   Two shapes Fabric resolves to 0.5.5 still refuse because they are outside the allow-list: a nested `fake_mx`
+   providing `mixinextras`, and an older copy with an extra `provides` nobody uses. The table, both answers per
+   case, is `loader::fabric` `jij_cases`; `nested_mixinextras_gives_way_to_the_builtin_only_where_fabric_proves_it`
+   checks Decaf's, and the ignored `nested_mixinextras_table_is_fabric_loaders_answer` reruns Fabric's
+   (`DECAF_FABRIC_LOADER_JAR`, `DECAF_FABRIC_ASM_CP`).
+
+   The "loads more" rule is not MixinExtras' own: for any id, an older nested copy that nests jars wins in Fabric
+   (`libx` 1.0 nesting `inner` beats `libx` 2.0). Decaf's nested selection (`horizon-native-java`
+   `nested_jars::select_fabric_candidates_with_roots`) kept the newest copy and dropped the children; it now
+   refuses that shape.
 
    The resolver (`loader::fabric`, stage `resolve`) answers a `depends` on `mixinextras` or its alias
    `com_github_llamalad7_mixinextras` with the same rule: the builtin answers when `compat::admits` reads the range
