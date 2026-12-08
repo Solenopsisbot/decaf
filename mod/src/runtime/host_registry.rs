@@ -161,12 +161,19 @@ pub(crate) const ONLY_REGISTRY: char = '0';
 pub(crate) const MAPPED: char = '1';
 pub(crate) const DEFAULTED_MAPPED: char = '2';
 
+/// Whether `id` is a vanilla built-in or one of NeoForge 26.3.0.101's 10 built-in
+/// `MappedRegistry` instances created with `Lifecycle.stable()`.
+pub(crate) fn is_stable_built_in(id: &str) -> bool {
+    crate::runtime::vanilla_registries::is_built_in(id) || crate::runtime::neoforge_registries::is_built_in(id)
+}
+
 /// A registry `id`'s implementation, as far as the host knows it: a vanilla
-/// built-in's from 26.3's `BuiltInRegistries`, anything else's unknown.
+/// built-in's from 26.3's `BuiltInRegistries`, NeoForge's 10 `MappedRegistry`
+/// fields from 26.3.0.101's `NeoForgeRegistries`, anything else's unknown.
 fn known_implementation(id: &str) -> char {
     if DEFAULTED.contains(&id) {
         DEFAULTED_MAPPED
-    } else if crate::runtime::vanilla_registries::is_built_in(id) {
+    } else if is_stable_built_in(id) {
         MAPPED
     } else {
         ONLY_REGISTRY
@@ -204,7 +211,7 @@ pub(crate) fn note_registry_lifecycle(host: &mut crate::runtime::StdHost, id: &s
     let state = host
         .registry_lifecycles
         .entry(id.to_owned())
-        .or_insert_with(|| crate::runtime::vanilla_registries::is_built_in(id));
+        .or_insert_with(|| is_stable_built_in(id));
     if stable != Some(true) {
         *state = false;
     }
@@ -302,7 +309,7 @@ fn identity_equals(
 /// registration info leaves the call counted.
 pub(crate) fn registry_text(host: &crate::runtime::StdHost, value: &Value) -> Option<Value> {
     let id = registry_id(value)?;
-    if !crate::runtime::vanilla_registries::is_built_in(id) || !host.registry_lifecycle_stable(id) {
+    if !is_stable_built_in(id) || !host.registry_lifecycle_stable(id) {
         return None;
     }
     Some(Value::Ref(Some(format!(

@@ -2592,8 +2592,10 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Unknown {
             declared: crate::fabric_version::declared_types,
         },
-        // A mod's version object; another with the same text may be another object.
-        canonical: never_canonical,
+        // Keyed by `(mod_id, version_text)`: each mod's metadata keeps one stored final
+        // Version field (`getVersion() == getVersion()`), while distinct mods with the
+        // same version text have distinct keys and distinct objects.
+        canonical: always_canonical,
         methods: &crate::fabric_version::METHODS,
     },
     KindInfo {

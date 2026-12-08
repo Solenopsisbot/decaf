@@ -4955,7 +4955,7 @@ impl StdHost {
         self.registry_lifecycles
             .get(id)
             .copied()
-            .unwrap_or_else(|| crate::runtime::vanilla_registries::is_built_in(id))
+            .unwrap_or_else(|| crate::runtime::host_registry::is_stable_built_in(id))
     }
 
     pub fn new() -> Self {
@@ -13096,10 +13096,10 @@ impl Host for StdHost {
         }
         // Host dispatch is also used for JDK calls reached from a jar lambda.
         // Keep raw String/boxed receivers on the same Java natural-order path
-        // as the interpreter's direct dispatch.
+        // as the interpreter's direct dispatch. Host handles go to `host_object_method` below.
         if r.name == "compareTo"
             && object_methods::is_compare_to(&r.descriptor)
-            && !matches!(receiver, Value::Host(handle) if jar_object::is_object_handle(handle))
+            && !matches!(receiver, Value::Host(_))
         {
             let other = args.first().unwrap_or(&Value::Ref(None));
             if matches!(other, Value::Ref(None))
@@ -15009,6 +15009,7 @@ impl Host for StdHost {
             && r.descriptor.ends_with("Iterator;")
             && is_collection_owner(&r.owner)
             && !is_map_owner(&r.owner)
+            && host_registry::registry_id(receiver).is_none()
         {
             // `Collections.EmptyList`/`EmptySet.iterator()` is `Collections.emptyIterator()`'s
             // one object (Java 25's `javap`), never a new iterator (#222's review).
@@ -16946,7 +16947,8 @@ impl Host for StdHost {
             // have no objects to hand out, so walking a registry the jar did
             // not build is counted (#182 P3), and walks the jar's own entries.
             (owner, "iterator", "()Ljava/util/Iterator;")
-                if registry_contents::is_registry_owner(owner)
+                if (registry_contents::is_registry_owner(owner)
+                    || matches!(owner, "java/lang/Iterable" | "net/minecraft/core/IdMap"))
                     && host_registry::registry_id(receiver).is_some() =>
             {
                 let id = host_registry::registry_id(receiver)
@@ -17314,7 +17316,7 @@ impl Host for StdHost {
                 match self
                     .mods
                     .get(&id)
-                    .and_then(|version| fabric_version::version_value(version))
+                    .and_then(|version| fabric_version::mod_version(&id, version))
                 {
                     Some(value) => Ok(value),
                     None => self.unknown_host_call(r),

@@ -692,7 +692,7 @@ impl StdHost {
             ("getVersion", "()Lnet/fabricmc/loader/api/Version;") => {
                 match field("version").and_then(serde_json::Value::as_str) {
                     None => Ok(Value::Ref(None)),
-                    Some(version) => match crate::fabric_version::version_value(version) {
+                    Some(version) => match crate::fabric_version::mod_version(id, version) {
                         Some(value) => Ok(value),
                         None => self.unknown_host_call(r),
                     },
@@ -816,11 +816,11 @@ impl StdHost {
             ("getType", "()Ljava/lang/String;") => Some(text("builtin")),
             ("getVersion", "()Lnet/fabricmc/loader/api/Version;") => {
                 if id == "java" {
-                    crate::fabric_version::version_value(JAVA_SPECIFICATION_VERSION)
+                    crate::fabric_version::mod_version("java", JAVA_SPECIFICATION_VERSION)
                 } else {
                     self.game_version
                         .as_deref()
-                        .and_then(crate::fabric_version::version_value)
+                        .and_then(|v| crate::fabric_version::mod_version("minecraft", v))
                 }
             }
             ("getName", "()Ljava/lang/String;") if id == "minecraft" => Some(text("Minecraft")),

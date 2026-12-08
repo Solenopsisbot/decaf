@@ -97,11 +97,35 @@ fn parse_semantic(text: &str) -> Option<Parsed<'_>> {
     })
 }
 
-/// The `Version` a mod reads for `text`: a handle for a text accepted by the allow-listed
-/// `SemanticVersionImpl(text, false)` grammar, `None` otherwise. The caller counts `getVersion()`
-/// for `None`: no plain `String` is ever handed out as a `Version`.
+/// The `Version` a mod reads for `(mod_id, text)`: a canonical handle per mod for a text accepted
+/// by the allow-listed `SemanticVersionImpl(text, false)` grammar, `None` otherwise.
+///
+/// Real Fabric Loader stores each mod's parsed `Version` in a final field of `V1ModMetadata` /
+/// `BuiltinModMetadata`, so repeated `getVersion()` calls on one mod return the exact same object
+/// (`==`), while two distinct mods with the same version text have distinct objects.
+pub(crate) fn mod_version(mod_id: &str, text: &str) -> Option<Value> {
+    parse_semantic(text).map(|_| {
+        Value::Host(HostRef::of_values(
+            HostKind::FabricVersion,
+            &[
+                Value::Ref(Some(mod_id.to_owned())),
+                Value::Ref(Some(text.to_owned())),
+            ],
+        ))
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn version_value(text: &str) -> Option<Value> {
-    parse_semantic(text).map(|_| Value::Host(HostRef::new(HostKind::FabricVersion, text)))
+    mod_version("", text)
+}
+
+/// Extract the original version text from a `HostKind::FabricVersion` handle.
+fn version_text(handle: &HostRef) -> Option<String> {
+    match handle.values().as_deref() {
+        Some([_, Value::Ref(Some(text))]) => Some(text.clone()),
+        _ => Some(handle.key().to_owned()),
+    }
 }
 
 /// The classes a version handle is declared as (`ClassRule::Unknown`): its class is the loader's
@@ -128,16 +152,29 @@ pub(crate) fn instance_call(r: &MethodRef, receiver: &Value, args: &[Value]) -> 
     if handle.kind() != HostKind::FabricVersion {
         return Call::Other;
     }
-    let Some(parsed) = parse_semantic(handle.key()) else {
+    let Some(text) = version_text(handle) else {
         return Call::Counted;
     };
+    let Some(parsed) = parse_semantic(&text) else {
+        return Call::Counted;
+    };
+    // Object methods (`toString`, `equals`, `hashCode`) and `Comparable.compareTo`
+    // fall through to `host_object_method` (`METHODS`), so `Object#toString()` answers
+    // the original version text and `equals`/`hashCode`/`compareTo` count identically.
+    if matches!(
+        (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),
+        ("java/lang/Object", "toString", "()Ljava/lang/String;")
+            | ("java/lang/Object", "hashCode", "()I")
+            | ("java/lang/Object", "equals", "(Ljava/lang/Object;)Z")
+            | ("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I")
+    ) {
+        return Call::Other;
+    }
     if r.owner != VERSION && r.owner != SEMANTIC_VERSION {
         return Call::Counted;
     }
     let answer = match (r.name.as_str(), r.descriptor.as_str(), args) {
-        ("getFriendlyString" | "toString", "()Ljava/lang/String;", []) => {
-            Value::Ref(Some(handle.key().to_owned()))
-        }
+        ("getFriendlyString" | "toString", "()Ljava/lang/String;", []) => Value::Ref(Some(text)),
         ("getVersionComponentCount", "()I", []) => Value::Int(parsed.components.len() as i32),
         ("getVersionComponent", "(I)I", [Value::Int(index)]) => {
             if *index < 0 {
@@ -166,7 +203,7 @@ fn key(text: Option<&str>) -> Value {
 
 /// `Version` handles never `equals` or hash here: counted.
 pub(crate) const METHODS: crate::runtime::host_ref::Methods = crate::runtime::host_ref::Methods {
-    to_string: |handle, _| Ok(Some(handle.key().to_owned())),
+    to_string: |handle, _| Ok(version_text(handle)),
     hash_code: |_, _| Ok(None),
     equals: |_, _, _| Ok(None),
     crosses_jars: |_, _| true,
@@ -293,5 +330,19 @@ mod tests {
         ] {
             assert_eq!(version_value(text), None, "{text:?} must stay counted");
         }
+    }
+
+    #[test]
+    fn mod_version_is_canonical_per_mod_and_distinct_across_mods() {
+        let a1 = mod_version("mod_a", "1.0.0").unwrap();
+        let a2 = mod_version("mod_a", "1.0.0").unwrap();
+        let b1 = mod_version("mod_b", "1.0.0").unwrap();
+        let (Value::Host(ha1), Value::Host(ha2), Value::Host(hb1)) = (&a1, &a2, &b1) else {
+            panic!("expected host handles");
+        };
+        assert_eq!(ha1.same_object(ha2), Some(true));
+        assert_eq!(ha1.same_object(hb1), Some(false));
+        assert_eq!(version_text(ha1).as_deref(), Some("1.0.0"));
+        assert_eq!(version_text(hb1).as_deref(), Some("1.0.0"));
     }
 }
