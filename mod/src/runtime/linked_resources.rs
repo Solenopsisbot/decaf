@@ -32,9 +32,7 @@ impl LinkedClassTable {
         let mut data_layer = BTreeMap::new();
         if use_jar_markers {
             for (name, marker) in &jar.resources {
-                if !jar.resource_bytes.contains_key(name)
-                    && !self.resources.contains_key(name.as_str())
-                {
+                if !jar.resource_bytes.contains_key(name) && !self.has_resource(name.as_str()) {
                     self.marker_only_resources
                         .entry(name.clone())
                         .or_insert_with(|| marker.clone());
@@ -51,7 +49,7 @@ impl LinkedClassTable {
             if !use_jar_markers && name.ends_with(".class") {
                 continue;
             }
-            if !self.resources.contains_key(name.as_str()) {
+            if !self.has_resource(name.as_str()) {
                 let marker = self
                     .marker_only_resources
                     .remove(name.as_str())
@@ -98,6 +96,14 @@ impl LinkedClassTable {
         }
     }
 
+    fn has_resource(&self, name: &str) -> bool {
+        self.resources.contains_key(name)
+            || self
+                .compact_resources
+                .as_ref()
+                .is_some_and(|compact| compact.contains_key(name))
+    }
+
     /// The marker of a resource a linked jar holds. It does not touch the bytes: a lookup
     /// (`getResource`, a stream's existence check) must not read a disk-backed payload back
     /// (lazyjars) or inflate a deflated one; [`Self::resource_payload`] is for a read.
@@ -105,12 +111,24 @@ impl LinkedClassTable {
         self.resources
             .get(name)
             .map(|(marker, _)| marker.as_str())
+            .or_else(|| {
+                self.compact_resources
+                    .as_ref()
+                    .and_then(|compact| compact.marker(name))
+            })
             .or_else(|| self.marker_only_resources.get(name).map(String::as_str))
     }
 
     /// The shared payload of a resource a linked jar holds.
-    pub(crate) fn resource_payload(&self, name: &str) -> Option<&ResourceBytes> {
-        self.resources.get(name).map(|(_, bytes)| bytes)
+    pub(crate) fn resource_payload(&self, name: &str) -> Option<ResourceBytes> {
+        self.resources
+            .get(name)
+            .map(|(_, bytes)| bytes.clone())
+            .or_else(|| {
+                self.compact_resources
+                    .as_ref()
+                    .and_then(|compact| compact.payload(name))
+            })
     }
 
     /// All resource names held by linked jars.
@@ -118,6 +136,11 @@ impl LinkedClassTable {
         self.resources
             .keys()
             .map(Arc::as_ref)
+            .chain(
+                self.compact_resources
+                    .iter()
+                    .flat_map(crate::runtime::compact_linked::CompactLinkedResources::names),
+            )
             .chain(self.marker_only_resources.keys().map(String::as_str))
     }
 

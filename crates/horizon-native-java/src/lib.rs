@@ -31,6 +31,7 @@ mod array_copy;
 mod array_data;
 mod array_deque;
 mod class_bytes;
+mod compact_linked;
 mod interner;
 mod jar_classes;
 mod jar_bytes;
@@ -5995,7 +5996,7 @@ impl StdHost {
         };
         let bytes = self.resource_bytes.get(name).cloned().or_else(|| {
             (!self.resources.contains_key(name))
-                .then(|| self.linked_classes.resource_payload(name).cloned())
+                .then(|| self.linked_classes.resource_payload(name))
                 .flatten()
         });
         if let Some(bytes) = bytes {
@@ -23106,6 +23107,9 @@ pub struct LinkedClassTable {
     /// Plan #2: the names are `Arc<str>` shared with [`Self::jars`], the Mixin config sets
     /// and the jar they were linked from, instead of three `String` copies.
     classes: BTreeMap<Arc<str>, LinkedClass>,
+    /// Post-resolve compact flat table for disk-backed dormant classes
+    /// (`rehome_after_resolve_with`). Disjoint from [`Self::classes`].
+    compact_classes: Option<compact_linked::CompactLinkedClasses>,
     /// Registered jar identities, kept so a jar stays a named row even when
     /// every class it holds is shadowed by an earlier jar.
     jars: BTreeSet<String>,
@@ -23118,6 +23122,9 @@ pub struct LinkedClassTable {
     /// Each linked jar's resources by name, with the marker the host answers
     /// for them (`linked_resources.rs`).
     resources: BTreeMap<Arc<str>, (String, ResourceBytes)>,
+    /// Post-resolve compact flat table for disk-backed resources with standard
+    /// markers (`rehome_after_resolve_with`). Disjoint from [`Self::resources`].
+    compact_resources: Option<compact_linked::CompactLinkedResources>,
     /// Rare marker-only resources from linked jars that had no stored bytes
     /// (e.g., `module-info.class` or oversized resources).
     marker_only_resources: BTreeMap<String, String>,
@@ -23286,14 +23293,34 @@ impl LinkedClassTable {
             for name in jar.classes.keys() {
                 if let Some(entry) = self.classes.get_mut(&**name) {
                     entry.in_mixin_config_jar = true;
+                } else if self
+                    .compact_classes
+                    .as_mut()
+                    .is_some_and(|compact| compact.mark_in_mixin_config_jar(name))
+                {
+                    // Updated in-place on the compact table.
                 } else {
                     self.platform_mixin_config_classes.insert(name.to_string());
                 }
             }
+            // `LinkedMixinIndex::build` only consults `set.classes` for names that carry
+            // `@Mixin` on the winning (first-wins) class in this table. Because `link_slots`
+            // already locked in the winning class for every non-platform name in `jar`, keeping
+            // only those `@Mixin` names here is exact while avoiding a ~55k-entry BTreeSet at
+            // 200 mods.
+            let mixin_classes: BTreeSet<Arc<str>> = jar
+                .classes
+                .keys()
+                .filter(|name| {
+                    self.slot(name)
+                        .is_some_and(|slot| slot.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR))
+                })
+                .cloned()
+                .collect();
             self.mixin_configs.push(LinkedMixinConfigSet {
                 configs,
                 config_sides: jar.mixin_config_sides(),
-                classes: jar.classes.keys().cloned().collect(),
+                classes: mixin_classes,
                 server_plugins,
                 client_plugins,
             });
@@ -23405,7 +23432,7 @@ impl LinkedClassTable {
         let mut fresh: Vec<(Arc<str>, jar_classes::JarClass)> = Vec::new();
         let mut seen_new: fx_hash::FxHashMap<Arc<str>, usize> = fx_hash::FxHashMap::default();
         for (name, class) in classes {
-            if is_platform_class(&name) || self.classes.contains_key(&*name) {
+            if is_platform_class(&name) || self.contains_key(&name) {
                 continue;
             }
             if let Some(&idx) = seen_new.get(&name) {
@@ -23417,7 +23444,7 @@ impl LinkedClassTable {
             }
         }
         let added = fresh.len();
-        if self.classes.len() + added > Self::MAX_CLASSES {
+        if self.class_count() + added > Self::MAX_CLASSES {
             return Err(NativeError::Metadata(format!(
                 "linked class table cannot hold more than {} classes",
                 Self::MAX_CLASSES
@@ -23449,14 +23476,25 @@ impl LinkedClassTable {
     /// declares it.
     #[track_caller]
     pub fn get(&self, name: &str) -> Option<&ClassFile> {
-        let class = self.classes.get(name)?;
-        Some(class.get())
+        if let Some(class) = self.classes.get(name) {
+            return Some(class.get());
+        }
+        self.compact_classes.as_ref()?.get(
+            name,
+            std::panic::Location::caller(),
+            || {
+                LINKED_CLASS_REVIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+        )
     }
 
     /// The class `name` as the table holds it, without parsing it (lazyparse; see
     /// `Runtime::class_slot`). A read of its header or annotations is not a revival.
     pub(crate) fn slot(&self, name: &str) -> Option<&jar_classes::JarClass> {
-        self.classes.get(name).map(|class| &class.class)
+        self.classes
+            .get(name)
+            .map(|class| &class.class)
+            .or_else(|| self.compact_classes.as_ref().and_then(|c| c.slot(name)))
     }
 
     /// Scale-2 (docs/hotspot/scale.md): drop the parsed form of every linked class that can
@@ -23487,6 +23525,9 @@ impl LinkedClassTable {
             entry.dormant = true;
             slept += 1;
         }
+        if let Some(compact) = self.compact_classes.as_mut() {
+            slept += compact.make_dormant();
+        }
         slept
     }
 
@@ -23500,6 +23541,11 @@ impl LinkedClassTable {
         self.classes
             .get(class)
             .is_some_and(|entry| entry.in_mixin_config_jar)
+            || self
+                .compact_classes
+                .as_ref()
+                .and_then(|c| c.in_mixin_config_jar(class))
+                .unwrap_or(false)
             || self.platform_mixin_config_classes.contains(class)
     }
 
@@ -23557,27 +23603,49 @@ impl LinkedClassTable {
     /// only linked classes the runtime Mixin index can register.
     pub(crate) fn mixin_class_details(&self) -> &LinkedMixinDetails {
         self.mixin_annotated.get_or_init(|| {
-            Arc::new(
+            let mut details: LinkedMixinDetails = self
+                .classes
+                .iter()
                 // lazyparse: a class is parsed only once its summary says it is a mixin.
-                self.classes
-                    .iter()
-                    .filter(|(_, entry)| {
-                        entry.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR)
-                    })
-                    .map(|(name, entry)| {
-                        (
+                .filter(|(_, entry)| entry.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR))
+                .map(|(name, entry)| {
+                    (
+                        name.to_string(),
+                        interface_mixins::inspect_mixin_class_own(entry.get()).map(Arc::new),
+                    )
+                })
+                .collect();
+            if let Some(compact) = &self.compact_classes {
+                for (name, slot) in compact.iter_slots() {
+                    if slot.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR) {
+                        details.insert(
                             name.to_string(),
-                            interface_mixins::inspect_mixin_class_own(entry.get()).map(Arc::new),
-                        )
-                    })
-                    .collect(),
-            )
+                            interface_mixins::inspect_mixin_class_own(slot.get()).map(Arc::new),
+                        );
+                    }
+                }
+            }
+            Arc::new(details)
         })
     }
 
     /// Whether any linked jar declares `name`.
     pub fn contains_key(&self, name: &str) -> bool {
         self.classes.contains_key(name)
+            || self
+                .compact_classes
+                .as_ref()
+                .is_some_and(|c| c.contains_key(name))
+    }
+
+    /// Every class name declared by this table (from both the live map and the compact
+    /// post-resolve table).
+    #[cfg(test)]
+    pub(crate) fn class_names(&self) -> impl Iterator<Item = &str> {
+        self.classes
+            .keys()
+            .map(Arc::as_ref)
+            .chain(self.compact_classes.iter().flat_map(|c| c.names()))
     }
 
     /// The jar identities this table holds, in registration order.
@@ -23592,7 +23660,7 @@ impl LinkedClassTable {
 
     /// How many distinct class names the table holds.
     pub fn class_count(&self) -> usize {
-        self.classes.len()
+        self.classes.len() + self.compact_classes.as_ref().map_or(0, |c| c.len())
     }
 
     /// Whether no jar is registered.
@@ -23641,16 +23709,55 @@ pub fn rehome_after_resolve_with(
     let mut strings = jar_classes::RehomeStrings::default();
 
     // 1. Extract `host.linked_classes` onto this thread's arena without retaining
-    //    any `PoolText` references from dormant summaries.
+    //    any `PoolText` references from dormant summaries. Disk-backed dormant
+    //    classes and standard-marker resources are staged for flat compact tables
+    //    so post-resolve resident state drops per-class summaries and BTree nodes.
     let old_linked = &*host.linked_classes;
     let linked_metadata_only = old_linked.metadata_only;
     let linked_cache_id = old_linked.cache_id;
     let linked_providers = old_linked.providers;
-    let mut extracted_linked_classes = Vec::with_capacity(old_linked.classes.len());
+    let mut compact_class_staging: Vec<(usize, jar_bytes::FileSlice, bool, bool)> =
+        Vec::with_capacity(old_linked.class_count());
+    let mut extracted_linked_classes = Vec::new();
     for (name, entry) in &old_linked.classes {
         let name_idx = strings.push(name);
+        if entry.dormant {
+            if let Some(slice) = entry.class.dormant_file_slice() {
+                let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
+                let rehomed_slice = jar_bytes::FileSlice::from_parts(
+                    rehomed,
+                    slice.offset,
+                    slice.stored,
+                    slice.len,
+                    slice.crc32,
+                    slice.deflated,
+                );
+                compact_class_staging.push((
+                    name_idx,
+                    rehomed_slice,
+                    entry.in_mixin_config_jar,
+                    true,
+                ));
+                continue;
+            }
+        }
         let extracted = entry.class.extract_for_rehome(&mut sources, &mut strings);
         extracted_linked_classes.push((name_idx, entry.in_mixin_config_jar, entry.dormant, extracted));
+    }
+    if let Some(compact) = &old_linked.compact_classes {
+        for (name, slice, in_mixin_config_jar, dormant) in compact.entries_for_rehome() {
+            let name_idx = strings.push(name);
+            let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
+            let rehomed_slice = jar_bytes::FileSlice::from_parts(
+                rehomed,
+                slice.offset,
+                slice.stored,
+                slice.len,
+                slice.crc32,
+                slice.deflated,
+            );
+            compact_class_staging.push((name_idx, rehomed_slice, in_mixin_config_jar, dormant));
+        }
     }
     let new_jars: BTreeSet<String> = old_linked.jars.iter().cloned().collect();
     let new_services: BTreeMap<String, Vec<String>> = old_linked
@@ -23658,16 +23765,82 @@ pub fn rehome_after_resolve_with(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let new_linked_resources: BTreeMap<Arc<str>, (String, ResourceBytes)> = old_linked
-        .resources
-        .iter()
-        .map(|(name, (marker, bytes))| {
-            (
-                Arc::from(name.as_ref()),
-                (marker.clone(), bytes.rehome(&mut sources, &mut res_seen)),
-            )
-        })
-        .collect();
+    enum StagedCompactResource {
+        File(jar_bytes::FileSlice),
+        Inline(usize, usize),
+    }
+    let is_standard_resource_marker = |name: &str, marker: &str| {
+        marker.strip_prefix("jar-resource/") == Some(name)
+            || marker.strip_prefix("resource-bytes/") == Some(name)
+    };
+    let mut compact_resource_staging: Vec<(usize, usize, StagedCompactResource)> =
+        Vec::with_capacity(old_linked.resources.len());
+    let mut staged_inline_bytes: Vec<u8> = Vec::new();
+    let mut fallback_linked_resources: Vec<(usize, usize, ResourceBytes)> = Vec::new();
+    for (name, (marker, bytes)) in &old_linked.resources {
+        let name_idx = strings.push(name);
+        let marker_idx = strings.push(marker);
+        if is_standard_resource_marker(name, marker) {
+            if let Some(slice) = bytes.file_slice() {
+                let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
+                let rehomed_slice = jar_bytes::FileSlice::from_parts(
+                    rehomed,
+                    slice.offset,
+                    slice.stored,
+                    slice.len,
+                    slice.crc32,
+                    slice.deflated,
+                );
+                compact_resource_staging.push((
+                    name_idx,
+                    marker_idx,
+                    StagedCompactResource::File(rehomed_slice),
+                ));
+                continue;
+            }
+            if let Some(plain) = bytes.plain_bytes() {
+                let start = staged_inline_bytes.len();
+                staged_inline_bytes.extend_from_slice(plain);
+                compact_resource_staging.push((
+                    name_idx,
+                    marker_idx,
+                    StagedCompactResource::Inline(start, staged_inline_bytes.len()),
+                ));
+                continue;
+            }
+        }
+        fallback_linked_resources.push((
+            name_idx,
+            marker_idx,
+            bytes.rehome(&mut sources, &mut res_seen),
+        ));
+    }
+    if let Some(compact) = &old_linked.compact_resources {
+        for (name, marker, payload) in compact.entries_for_rehome() {
+            let name_idx = strings.push(name);
+            let marker_idx = strings.push(marker);
+            let staged = match payload {
+                compact_linked::CompactResourcePayload::File(slice) => {
+                    let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
+                    let rehomed_slice = jar_bytes::FileSlice::from_parts(
+                        rehomed,
+                        slice.offset,
+                        slice.stored,
+                        slice.len,
+                        slice.crc32,
+                        slice.deflated,
+                    );
+                    StagedCompactResource::File(rehomed_slice)
+                }
+                compact_linked::CompactResourcePayload::Inline(plain) => {
+                    let start = staged_inline_bytes.len();
+                    staged_inline_bytes.extend_from_slice(plain);
+                    StagedCompactResource::Inline(start, staged_inline_bytes.len())
+                }
+            };
+            compact_resource_staging.push((name_idx, marker_idx, staged));
+        }
+    }
     let new_marker_only_resources: BTreeMap<String, String> = old_linked
         .marker_only_resources
         .iter()
@@ -23716,6 +23889,15 @@ pub fn rehome_after_resolve_with(
     let new_mixin_annotated: std::sync::OnceLock<Arc<LinkedMixinDetails>> =
         if let Some(existing) = old_linked.mixin_annotated.get() {
             let copied: LinkedMixinDetails = existing
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_ref().map(|d| Arc::new((**d).clone()))))
+                .collect();
+            std::sync::OnceLock::from(Arc::new(copied))
+        } else if !compact_class_staging.is_empty() {
+            // Capture `@Mixin` details while class summaries are still alive so compact
+            // classes never have to be revived if `mixin_class_details` is queried later.
+            let copied: LinkedMixinDetails = old_linked
+                .mixin_class_details()
                 .iter()
                 .map(|(k, v)| (k.clone(), v.as_ref().map(|d| Arc::new((**d).clone()))))
                 .collect();
@@ -23809,7 +23991,7 @@ pub fn rehome_after_resolve_with(
     interface_mixins::release_unused_mixin_meta();
     on_old_dropped();
 
-    // 5. Rebuild dormant classes densely on this clean arena, re-interning kept summary text.
+    // 5. Rebuild dormant classes and resources into compact flat tables on this clean arena.
     let mut new_linked_classes = BTreeMap::new();
     for (name_idx, in_mixin_config_jar, dormant, extracted) in extracted_linked_classes {
         new_linked_classes.insert(
@@ -23821,6 +24003,59 @@ pub fn rehome_after_resolve_with(
             },
         );
     }
+    let mut compact_class_builder =
+        compact_linked::CompactClassesBuilder::with_capacity(compact_class_staging.len());
+    for (name_idx, slice, in_mixin_config_jar, dormant) in compact_class_staging {
+        let name = strings.get(name_idx);
+        if !compact_class_builder.try_push(name, &slice, in_mixin_config_jar, dormant) {
+            new_linked_classes.insert(
+                Arc::from(name),
+                LinkedClass {
+                    class: jar_classes::JarClass::from_compact_slice(slice),
+                    in_mixin_config_jar,
+                    dormant,
+                },
+            );
+        }
+    }
+    let compact_classes = compact_class_builder.finish();
+    let mut new_linked_resources: BTreeMap<Arc<str>, (String, ResourceBytes)> = BTreeMap::new();
+    for (name_idx, marker_idx, bytes) in fallback_linked_resources {
+        new_linked_resources.insert(
+            Arc::from(strings.get(name_idx)),
+            (strings.get(marker_idx).to_owned(), bytes),
+        );
+    }
+    let mut compact_resource_builder =
+        compact_linked::CompactResourcesBuilder::with_capacity(compact_resource_staging.len());
+    for (name_idx, marker_idx, payload) in compact_resource_staging {
+        let name = strings.get(name_idx);
+        let marker = strings.get(marker_idx);
+        match payload {
+            StagedCompactResource::File(slice) => {
+                if !compact_resource_builder.try_push_file(name, marker, &slice) {
+                    new_linked_resources.insert(
+                        Arc::from(name),
+                        (
+                            marker.to_owned(),
+                            ResourceBytes::from_jar(JarBytes::from_file_slice(slice)),
+                        ),
+                    );
+                }
+            }
+            StagedCompactResource::Inline(start, end) => {
+                let bytes = &staged_inline_bytes[start..end];
+                if !compact_resource_builder.try_push_inline(name, marker, bytes) {
+                    new_linked_resources.insert(
+                        Arc::from(name),
+                        (marker.to_owned(), ResourceBytes::from(bytes)),
+                    );
+                }
+            }
+        }
+    }
+    drop(staged_inline_bytes);
+    let compact_resources = compact_resource_builder.finish();
     let new_mixin_configs: Vec<LinkedMixinConfigSet> = extracted_mixin_configs
         .into_iter()
         .map(
@@ -23847,10 +24082,12 @@ pub fn rehome_after_resolve_with(
     host.linked_classes = Arc::new(LinkedClassTable {
         metadata_only: linked_metadata_only,
         classes: new_linked_classes,
+        compact_classes,
         jars: new_jars,
         services: new_services,
         providers: linked_providers,
         resources: new_linked_resources,
+        compact_resources,
         marker_only_resources: new_marker_only_resources,
         data_layers: new_data_layers,
         mixin_configs: new_mixin_configs,
