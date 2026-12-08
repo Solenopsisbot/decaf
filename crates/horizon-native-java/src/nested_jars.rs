@@ -1397,6 +1397,34 @@ pub(crate) fn fabric_range_matches_value(
     }
 }
 
+/// Whether a `depends`/`breaks` range value constrains nothing (`*`, an empty
+/// string, or an array holding one), so it holds for a mod whose version is
+/// unknown. `false` for a range the parser cannot evaluate.
+pub(crate) fn fabric_range_is_unconstrained(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(range) => {
+            fabric_predicate_terms(range).is_some_and(|terms| terms.is_empty())
+        }
+        serde_json::Value::Array(ranges) => ranges.iter().any(fabric_range_is_unconstrained),
+        _ => false,
+    }
+}
+
+/// The version of the mod that answers `id` among the jars `jar` bundles
+/// (Jar-in-Jar), when the nested selection resolves: `Some(None)` is a nested
+/// provider with no version, `None` no nested provider.
+pub(crate) fn nested_provider_version(jar: &NativeJar, id: &str) -> Option<Option<String>> {
+    select_checked(jar)
+        .ok()?
+        .into_iter()
+        .find(|candidate| {
+            candidate_keys_for_jar(&candidate.jar)
+                .iter()
+                .any(|key| key.eq_ignore_ascii_case(id))
+        })
+        .map(|candidate| candidate_version(&candidate.jar))
+}
+
 fn candidate_keys(candidate: &NestedCandidate) -> Vec<String> {
     std::iter::once(candidate_id(&candidate.jar))
         .chain(candidate.jar.fabric_provides.iter().cloned())

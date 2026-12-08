@@ -447,14 +447,26 @@ pub fn plan(jars: &[(&str, &NativeJar)]) -> LoadPlan {
 ///   server (`ModEnvironment.matches`, `envDisabledMods`) *before*
 ///   resolution. They neither need their dependencies there nor answer
 ///   anybody else's; `environment` is `"SERVER"` or `"CLIENT"`.
-/// - **Versions.** A `depends` range the provider's version provably misses
-///   refuses, and a `breaks` range it provably matches refuses. Only
-///   providers that are selected top-level jars are checked (the host's own
-///   ids have no version here), and a range the predicate parser cannot
-///   evaluate is not refused (the same answer as before this check existed).
+/// - **Versions.** A `depends` range the answerer's version misses refuses,
+///   and a `breaks` range it matches refuses. The answerer is a selected jar,
+///   a jar it bundles, or a host-provided id at the version the host answers
+///   for it (`fabric_mods::host_provided_version`). An answerer with no known
+///   version (`neoforge`, a jar without one) refuses any range that
+///   constrains anything.
+/// - **Unparseable ranges.** A range in `depends`, `breaks`, `recommends`,
+///   `suggests` or `conflicts` that the predicate parser
+///   (`nested_jars::fabric_range_matches_value`, checked row by row against
+///   Fabric Loader's `VersionPredicateParser`) cannot evaluate refuses with
+///   `"<mod> declares a version range Decaf cannot evaluate: <dep> <range>"`.
+///   Fabric rejects an invalid predicate when it reads the metadata; where the
+///   parser is only incomplete, resolving anyway would be a guess.
 /// - **`recommends`, `suggests`, `conflicts`** never refuse: Fabric only logs
 ///   them.
-pub fn fabric_refusal(jars: &[(&str, &NativeJar)], environment: &str) -> Option<String> {
+pub fn fabric_refusal(
+    jars: &[(&str, &NativeJar)],
+    environment: &str,
+    game_version: Option<&str>,
+) -> Option<String> {
     let server = environment.eq_ignore_ascii_case("SERVER");
     let active: Vec<(&str, &NativeJar)> = jars
         .iter()
@@ -486,6 +498,25 @@ pub fn fabric_refusal(jars: &[(&str, &NativeJar)], environment: &str) -> Option<
             ));
         }
     }
+    // A range Decaf cannot evaluate is a refusal, never a pass: Fabric rejects
+    // an invalid predicate when it reads the metadata, and where Decaf's parser
+    // is merely incomplete, resolving anyway would be a guess. Every relation
+    // is parsed by Fabric, so every one is checked here.
+    for (_, jar) in &active {
+        let Some(own) = jar.fabric_id.as_deref() else {
+            continue;
+        };
+        for kind in ["depends", "breaks", "recommends", "suggests", "conflicts"] {
+            for (id, range) in fabric_relation(jar, kind) {
+                if crate::runtime::nested_jars::fabric_range_matches_value(&range, Some("0.0.0")).is_none() {
+                    return Some(format!(
+                        "{own} declares a version range Decaf cannot evaluate: {id} {}",
+                        range_text(&range)
+                    ));
+                }
+            }
+        }
+    }
     for (index, (_, jar)) in active.iter().enumerate() {
         let Some(own) = jar.fabric_id.as_deref() else {
             continue;
@@ -493,6 +524,12 @@ pub fn fabric_refusal(jars: &[(&str, &NativeJar)], environment: &str) -> Option<
         for (kind, refuses_when) in [("depends", false), ("breaks", true)] {
             for (id, range) in fabric_relation(jar, kind) {
                 let key = id.to_ascii_lowercase();
+                // Who answers `id`, and at what version: a selected jar first,
+                // then a jar it bundles, then the host's own mod
+                // (`fabric_mods::host_provided_version`, the version the host
+                // gives when a mod asks). `None`: nothing answers it, so a
+                // `depends` was already refused above and a `breaks` has
+                // nothing to break.
                 let provider = active.iter().enumerate().find(|(other, (_, candidate))| {
                     *other != index
                         && candidate.fabric_id.as_deref().is_some_and(|fabric_id| {
@@ -503,20 +540,42 @@ pub fn fabric_refusal(jars: &[(&str, &NativeJar)], environment: &str) -> Option<
                                     .any(|alias| alias.eq_ignore_ascii_case(&key))
                         })
                 });
-                let Some((_, (_, provider))) = provider else {
-                    continue;
-                };
-                let matches = crate::runtime::nested_jars::fabric_range_matches_value(
-                    &range,
-                    provider.fabric_version.as_deref(),
-                );
-                if matches == Some(refuses_when) {
-                    let verb = if refuses_when { "breaks" } else { "requires" };
+                let (answerer, version): (String, Option<String>) =
+                    if let Some((_, (_, p))) = provider {
+                        (
+                            p.fabric_id.clone().unwrap_or_else(|| id.clone()),
+                            p.fabric_version.clone(),
+                        )
+                    } else if let Some(nested) = active.iter().find_map(|(_, candidate)| {
+                        crate::runtime::nested_jars::nested_provider_version(candidate, &key)
+                    }) {
+                        (id.clone(), nested)
+                    } else if is_host_provided(&id) {
+                        (
+                            id.clone(),
+                            crate::runtime::fabric_mods::host_provided_version(&key, game_version),
+                        )
+                    } else {
+                        continue;
+                    };
+                let verb = if refuses_when { "breaks" } else { "requires" };
+                let Some(version) = version.filter(|version| !version.is_empty()) else {
+                    // No version is known for the answerer, so a range that
+                    // constrains anything cannot be decided: refuse.
+                    if crate::runtime::nested_jars::fabric_range_is_unconstrained(&range) {
+                        continue;
+                    }
                     return Some(format!(
-                        "{own} {verb} {id} {} but {} is {}",
-                        range_text(&range),
-                        provider.fabric_id.as_deref().unwrap_or(&id),
-                        provider.fabric_version.as_deref().unwrap_or("unversioned")
+                        "{own} {verb} {id} {} but Decaf has no version for {answerer}",
+                        range_text(&range)
+                    ));
+                };
+                let matches =
+                    crate::runtime::nested_jars::fabric_range_matches_value(&range, Some(&version));
+                if matches == Some(refuses_when) {
+                    return Some(format!(
+                        "{own} {verb} {id} {} but {answerer} is {version}",
+                        range_text(&range)
                     ));
                 }
             }
@@ -948,7 +1007,7 @@ mod tests {
         let mod_a = parsed(
             r#"{"schemaVersion":1,"id":"a","version":"1","depends":{"cloth-config":"*","konkrete":">=1","minecraft":"*","fabricloader":"*"}}"#,
         );
-        let refusal = fabric_refusal(&[("a.jar", &mod_a)], "SERVER");
+        let refusal = fabric_refusal(&[("a.jar", &mod_a)], "SERVER", None);
         assert_eq!(
             refusal.as_deref(),
             Some("a requires cloth-config, konkrete")
@@ -963,12 +1022,12 @@ mod tests {
             r#"{"schemaVersion":1,"id":"a","version":"1","depends":{"lib":"*","fabric-api":"*","fabric-resource-loader-v0":"*","fabric-lifecycle-events-v1":"*"}}"#,
         );
         assert_eq!(
-            fabric_refusal(&[("a.jar", &mod_a), ("lib.jar", &sibling)], "SERVER"),
+            fabric_refusal(&[("a.jar", &mod_a), ("lib.jar", &sibling)], "SERVER", None),
             None
         );
         // Without the sibling only the alias is unanswered; the host's own ids are not.
         assert_eq!(
-            fabric_refusal(&[("a.jar", &mod_a)], "SERVER").as_deref(),
+            fabric_refusal(&[("a.jar", &mod_a)], "SERVER", None).as_deref(),
             Some("a requires lib")
         );
     }
@@ -984,7 +1043,10 @@ mod tests {
             &[("META-INF/jars/inner.jar", nested)],
         ))
         .unwrap();
-        assert_eq!(fabric_refusal(&[("outer.jar", &outer)], "SERVER"), None);
+        assert_eq!(
+            fabric_refusal(&[("outer.jar", &outer)], "SERVER", None),
+            None
+        );
     }
 
     #[test]
@@ -992,20 +1054,23 @@ mod tests {
         let client_only = parsed(
             r#"{"schemaVersion":1,"id":"c","version":"1","environment":"client","depends":{"sodium":"*"}}"#,
         );
-        assert_eq!(fabric_refusal(&[("c.jar", &client_only)], "SERVER"), None);
         assert_eq!(
-            fabric_refusal(&[("c.jar", &client_only)], "CLIENT").as_deref(),
+            fabric_refusal(&[("c.jar", &client_only)], "SERVER", None),
+            None
+        );
+        assert_eq!(
+            fabric_refusal(&[("c.jar", &client_only)], "CLIENT", None).as_deref(),
             Some("c requires sodium")
         );
         // A client-only mod answers nobody on the server, either.
         let user = parsed(r#"{"schemaVersion":1,"id":"u","version":"1","depends":{"c":"*"}}"#);
         assert_eq!(
-            fabric_refusal(&[("u.jar", &user), ("c.jar", &client_only)], "SERVER").as_deref(),
+            fabric_refusal(&[("u.jar", &user), ("c.jar", &client_only)], "SERVER", None).as_deref(),
             Some("u requires c")
         );
         // On the client `c` loads and answers `u`, and is itself refused for `sodium`.
         assert_eq!(
-            fabric_refusal(&[("u.jar", &user), ("c.jar", &client_only)], "CLIENT").as_deref(),
+            fabric_refusal(&[("u.jar", &user), ("c.jar", &client_only)], "CLIENT", None).as_deref(),
             Some("c requires sodium")
         );
     }
@@ -1017,7 +1082,7 @@ mod tests {
         );
         let z = parsed(r#"{"schemaVersion":1,"id":"z","version":"1"}"#);
         assert_eq!(
-            fabric_refusal(&[("a.jar", &mod_a), ("z.jar", &z)], "SERVER"),
+            fabric_refusal(&[("a.jar", &mod_a), ("z.jar", &z)], "SERVER", None),
             None
         );
     }
@@ -1032,19 +1097,207 @@ mod tests {
         let breaks =
             parsed(r#"{"schemaVersion":1,"id":"n","version":"1","breaks":{"lib":"<2.0.0"}}"#);
         assert!(
-            fabric_refusal(&[("n.jar", &needs_two), ("lib.jar", &lib)], "SERVER")
+            fabric_refusal(&[("n.jar", &needs_two), ("lib.jar", &lib)], "SERVER", None)
                 .unwrap()
                 .starts_with("n requires lib >=2.0.0 but lib is 1.0.0")
         );
         assert_eq!(
-            fabric_refusal(&[("n.jar", &needs_one), ("lib.jar", &lib)], "SERVER"),
+            fabric_refusal(&[("n.jar", &needs_one), ("lib.jar", &lib)], "SERVER", None),
             None
         );
         assert!(
-            fabric_refusal(&[("n.jar", &breaks), ("lib.jar", &lib)], "SERVER")
+            fabric_refusal(&[("n.jar", &breaks), ("lib.jar", &lib)], "SERVER", None)
                 .unwrap()
                 .starts_with("n breaks lib <2.0.0")
         );
-        assert_eq!(fabric_refusal(&[("n.jar", &breaks)], "SERVER"), None);
+        assert_eq!(fabric_refusal(&[("n.jar", &breaks)], "SERVER", None), None);
+    }
+
+    /// The refusal for a mod `n` whose only declaration is `relation`, beside
+    /// one selected `lib` at `version`.
+    fn range_refusal(version: &str, relation: &str) -> Option<String> {
+        let lib = parsed(&format!(
+            r#"{{"schemaVersion":1,"id":"lib","version":"{version}"}}"#
+        ));
+        let user = parsed(&format!(
+            r#"{{"schemaVersion":1,"id":"n","version":"1",{relation}}}"#
+        ));
+        fabric_refusal(&[("n.jar", &user), ("lib.jar", &lib)], "SERVER", None)
+    }
+
+    /// Fabric Loader's `VersionPredicateParser` forms, each against
+    /// `SemanticVersion` ordering (checked row by row against the JDK 25
+    /// oracle in `nested_jars_predicate_java25.txt`): `true` is a mod the
+    /// predicate lets through.
+    #[test]
+    fn every_predicate_form_decides_as_fabric_does() {
+        let cases: &[(&str, &str, bool)] = &[
+            ("1.2.3", "*", true),
+            ("1.2.3", "1.2.3", true),
+            ("1.2.3", "=1.2.3", true),
+            ("1.2.3", "=1.2.4", false),
+            ("1.2.3", ">=1.2.3", true),
+            ("1.2.3", ">=1.2.4", false),
+            ("1.2.3", "<=1.2.3", true),
+            ("1.2.3", "<=1.2.2", false),
+            ("1.2.3", ">1.2.3", false),
+            ("1.2.3", ">1.2.2", true),
+            ("1.2.3", "<1.2.3", false),
+            ("1.2.3", "<1.3", true),
+            ("1.2.3", "~1.2.0", true),
+            ("1.3.0", "~1.2.0", false),
+            ("1.9.0", "^1.2.0", true),
+            ("2.0.0", "^1.2.0", false),
+            ("1.2.3", "1.x", true),
+            ("2.0.0", "1.x", false),
+            ("1.2.3", "1.2.x", true),
+            ("1.3.0", "1.2.x", false),
+            // Space-separated predicates are an AND.
+            ("1.5.0", ">=1.0.0 <2.0.0", true),
+            ("2.5.0", ">=1.0.0 <2.0.0", false),
+            // Pre-release sorts before its release; build metadata is ignored.
+            ("1.2.3-beta.1", "<1.2.3", true),
+            ("1.2.3-beta.1", ">=1.2.3", false),
+            ("1.2.3-beta.2", ">1.2.3-beta.1", true),
+            ("1.2.3+build.9", "=1.2.3", true),
+            ("1.2.3", "=1.2.3+other", true),
+            ("1.2.3+build.9", ">1.2.3", false),
+        ];
+        for (version, range, passes) in cases {
+            let refusal = range_refusal(version, &format!(r#""depends":{{"lib":"{range}"}}"#));
+            assert_eq!(
+                refusal.is_none(),
+                *passes,
+                "{version} against {range}: {refusal:?}"
+            );
+            // `breaks` is the same predicate with the answer inverted.
+            let refusal = range_refusal(version, &format!(r#""breaks":{{"lib":"{range}"}}"#));
+            assert_eq!(
+                refusal.is_some(),
+                *passes,
+                "breaks {version} against {range}: {refusal:?}"
+            );
+        }
+        // An array is an OR of its predicates.
+        for (version, passes) in [("0.5.0", true), ("1.5.0", false), ("2.5.0", true)] {
+            let refusal = range_refusal(version, r#""depends":{"lib":["<1.0.0",">=2.0.0"]}"#);
+            assert_eq!(
+                refusal.is_none(),
+                passes,
+                "{version} against an OR: {refusal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_range_decaf_cannot_evaluate_refuses_even_for_a_suggestion() {
+        for relation in [
+            r#""depends":{"lib":">foo"}"#,
+            r#""breaks":{"lib":"<bar"}"#,
+            r#""suggests":{"other":">baz"}"#,
+            r#""depends":{"lib":5}"#,
+        ] {
+            let refusal = range_refusal("1.0.0", relation).unwrap_or_default();
+            assert!(
+                refusal.starts_with("n declares a version range Decaf cannot evaluate: "),
+                "{relation}: {refusal}"
+            );
+        }
+        assert_eq!(
+            range_refusal("1.0.0", r#""depends":{"lib":">foo"}"#).as_deref(),
+            Some("n declares a version range Decaf cannot evaluate: lib >foo")
+        );
+    }
+
+    /// The versions the host answers for its own ids are the ones a range is
+    /// held against (`fabric_mods::host_provided_version`).
+    #[test]
+    fn host_provided_ids_are_range_checked_at_the_versions_the_host_answers() {
+        let refusal = |depends: &str, game: Option<&str>| {
+            let jar = parsed(&format!(
+                r#"{{"schemaVersion":1,"id":"n","version":"1","depends":{depends}}}"#
+            ));
+            fabric_refusal(&[("n.jar", &jar)], "SERVER", game)
+        };
+        // minecraft 26.3 (seeded or the target default), fabricloader 0.19.5
+        // (`LOADER_METADATA`), java 25, fabric-api 0.165.0+26.3.
+        assert_eq!(
+            refusal(
+                r#"{"minecraft":">=26.3","fabricloader":">=0.14","java":">=21","fabric-api":">=0.100.0"}"#,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            refusal(r#"{"minecraft":">=27"}"#, None).as_deref(),
+            Some("n requires minecraft >=27 but minecraft is 26.3")
+        );
+        assert_eq!(refusal(r#"{"minecraft":">=27"}"#, Some("27.1")), None);
+        assert!(
+            refusal(r#"{"fabricloader":">=0.21"}"#, None)
+                .unwrap()
+                .starts_with("n requires fabricloader >=0.21 but fabricloader is ")
+        );
+        assert_eq!(
+            refusal(r#"{"java":">=26"}"#, None).as_deref(),
+            Some("n requires java >=26 but java is 25")
+        );
+        assert_eq!(
+            refusal(r#"{"fabric-api":">=0.200.0"}"#, None).as_deref(),
+            Some("n requires fabric-api >=0.200.0 but fabric-api is 0.165.0+26.3")
+        );
+        // A Fabric API module is held to its own version, not the umbrella's.
+        assert!(
+            refusal(r#"{"fabric-resource-loader-v0":">=9.0.0"}"#, None)
+                .unwrap()
+                .contains("fabric-resource-loader-v0 is 3.3.27")
+        );
+        assert_eq!(
+            refusal(r#"{"fabric-resource-loader-v0":">=3.0.0"}"#, None),
+            None
+        );
+        // `breaks` on a host id applies the same way.
+        assert!(refusal(r#"{}"#, None).is_none());
+        let breaks =
+            parsed(r#"{"schemaVersion":1,"id":"b","version":"1","breaks":{"minecraft":"<27"}}"#);
+        assert_eq!(
+            fabric_refusal(&[("b.jar", &breaks)], "SERVER", None).as_deref(),
+            Some("b breaks minecraft <27 but minecraft is 26.3")
+        );
+    }
+
+    #[test]
+    fn an_id_with_no_known_version_refuses_a_constraining_range_only() {
+        let refusal = |range: &str| {
+            let jar = parsed(&format!(
+                r#"{{"schemaVersion":1,"id":"n","version":"1","depends":{{"neoforge":"{range}"}}}}"#
+            ));
+            fabric_refusal(&[("n.jar", &jar)], "SERVER", None)
+        };
+        assert_eq!(refusal("*"), None);
+        assert_eq!(
+            refusal(">=21.0").as_deref(),
+            Some("n requires neoforge >=21.0 but Decaf has no version for neoforge")
+        );
+    }
+
+    #[test]
+    fn a_nested_jar_is_held_to_its_own_version() {
+        let nested = fabric_jar(r#"{"schemaVersion":1,"id":"inner","version":"1.0.0"}"#, &[]);
+        let outer = |range: &str| {
+            let jar = NativeJar::from_bytes(&fabric_jar(
+                &format!(
+                    r#"{{"schemaVersion":1,"id":"outer","version":"1","depends":{{"inner":"{range}"}},"jars":[{{"file":"META-INF/jars/inner.jar"}}]}}"#
+                ),
+                &[("META-INF/jars/inner.jar", nested.clone())],
+            ))
+            .unwrap();
+            fabric_refusal(&[("outer.jar", &jar)], "SERVER", None)
+        };
+        assert_eq!(outer(">=1.0.0"), None);
+        assert_eq!(
+            outer(">=2.0.0").as_deref(),
+            Some("outer requires inner >=2.0.0 but inner is 1.0.0")
+        );
     }
 }

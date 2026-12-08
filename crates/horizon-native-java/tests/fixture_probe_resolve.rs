@@ -99,6 +99,43 @@ fn a_client_only_jar_needs_none_of_its_depends_on_the_server() {
     assert_eq!(client["error"], "c requires sodium", "{client}");
 }
 
+#[test]
+fn a_host_version_range_and_an_unparseable_range_refuse_at_resolve() {
+    let jar_with = |tag: &str, depends: &str| {
+        jar(
+            tag,
+            "a.jar",
+            &format!(
+                r#"{{"schemaVersion":1,"id":"a","version":"1",{DECLARES_MAIN},"depends":{depends}}}"#
+            ),
+        )
+    };
+    let too_new = jar_with("mc-range", r#"{"minecraft":">=27"}"#);
+    let report = probe(&[&*too_new], "main", &[]);
+    assert_eq!(report["stage"], "resolve", "{report}");
+    assert_eq!(
+        report["error"], "a requires minecraft >=27 but minecraft is 26.3",
+        "{report}"
+    );
+    // The seeded game version is what the range is held against.
+    let output = Command::new(env!("CARGO_BIN_EXE_horizon-native-java"))
+        .args(["--json", "--game-version", "27.1"])
+        .arg(&*too_new)
+        .arg("main")
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(r#""stage":"resolve""#));
+    let satisfied = jar_with("mc-ok", r#"{"minecraft":">=26.3","fabricloader":">=0.14"}"#);
+    assert_ne!(probe(&[&*satisfied], "main", &[])["stage"], "resolve");
+    let unparseable = jar_with("bad-range", r#"{"minecraft":">foo"}"#);
+    let report = probe(&[&*unparseable], "main", &[]);
+    assert_eq!(report["stage"], "resolve", "{report}");
+    assert_eq!(
+        report["error"], "a declares a version range Decaf cannot evaluate: minecraft >foo",
+        "{report}"
+    );
+}
+
 /// Issue #727's table: the corpus jar, the probe kind, and the ids HotSpot
 /// names as missing. Run with `HORIZON_FABRIC_CORPUS=<dir holding the jars>`.
 #[test]

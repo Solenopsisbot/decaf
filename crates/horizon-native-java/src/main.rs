@@ -937,6 +937,7 @@ fn main() -> ExitCode {
         if let Some(reason) = horizon_native_java::dependencies::fabric_refusal(
             &selected,
             if resolve_client { "CLIENT" } else { "SERVER" },
+            game_version.as_deref(),
         ) {
             if json {
                 println!(
