@@ -11,8 +11,8 @@
 //! [`StdHost::set_exact_fabric_mods`], which the interpreter never does.
 //!
 //! **What the launcher hands over.** For each mod jar in the run whose container Decaf can place
-//! exactly (`decaf-hotspot`'s `loader/fabric.rs`): the jar's own `fabric.mod.json` (parsed from
-//! its bytes) and its origin. Real Fabric parses that same document with `V1ModMetadataParser`,
+//! exactly (`decaf-hotspot`'s `loader/fabric.rs`): the jar's own `fabric.mod.json` (read from its
+//! bytes by `fabric_json`, the one reader) and its origin. Real Fabric parses that same document with `V1ModMetadataParser`,
 //! and the run holds the same jar:
 //!
 //! * a jar given on the command line is what Fabric finds in its mods folder: a `PATH` origin
@@ -20,9 +20,10 @@
 //!   `Path.toRealPath()`), whose `toString` is that path;
 //! * a Jar-in-Jar archive is a `NESTED` origin over its one parent's mod id and its zip entry
 //!   name (`ModContainerImpl.<init>`: `new ModOriginImpl(parentModId, candidate.getLocalPath())`,
-//!   the local path being `ZipEntry.getName()`). An archive two parents declare has its parents
-//!   added in parallel-discovery order, and the container names the first, so the launcher
-//!   leaves it out.
+//!   the local path being `ZipEntry.getName()`). The launcher takes both from the real loader's
+//!   selection: the parents that survived it (`ModResolver.resolve` takes every candidate it
+//!   left out of `getParentMods()`) and `getLocalPath()`. An archive with two surviving parents
+//!   names the first in hash-set order, so the launcher leaves it out.
 //!
 //! The loader's own `fabricloader` mod is handed over too ([`FabricExactMod::fabric_loader`]):
 //! its metadata is the 0.20.1 jar's own document, verbatim, so it is exact, and its origin (the
@@ -161,26 +162,23 @@ const FABRIC_LOADER_0_20_1: &str = r#"{
 "#;
 
 impl FabricExactMod {
-    /// The mod read from its jar's `fabric.mod.json` bytes, or `None` for a document Decaf's
-    /// reader does not take (strict JSON) or that is not schema 1 with this `id`: those stay
-    /// counted, since Fabric's lenient reader or its V0 parser would build something else.
-    ///
-    /// Two more documents are not exact:
-    /// - an empty `version`: `VersionParser.parse` throws on it ("Version must be a non-empty
-    ///   string!") and Fabric does not load the mod;
-    /// - a root key that appears twice: `V1ModMetadataParser` reads every occurrence (a second
-    ///   `custom` merges into the first, a second `name` replaces it), while the parsed
-    ///   `serde_json::Value` keeps only the last ([`root_keys_unique`]).
+    /// The mod read from its jar's `fabric.mod.json` bytes, or `None`. Those bytes are read by
+    /// Decaf's one `fabric.mod.json` reader ([`crate::runtime::fabric_json::fabric_mod_json`]), the
+    /// document Fabric Loader 0.20.1's own reader builds. It refuses what that reader would
+    /// read differently: a V0 or later schema, a key repeated outside the root's `custom` (the
+    /// V1 parser reads a second `custom` into the first, a second `name` over it), a leniency
+    /// it does not model. A refused document stays counted. Two more are not exact:
+    /// - another `id` than the container's;
+    /// - a `version` that is missing, not a string, or empty: `VersionParser.parse` throws on
+    ///   it ("Version must be a non-empty string!") and Fabric does not load the mod.
     pub fn from_bytes(id: &str, bytes: &[u8], origin: FabricExactOrigin) -> Option<Self> {
-        let document: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let document = crate::runtime::fabric_json::fabric_mod_json(bytes).ok()?;
         let fields = document.as_object()?;
-        (fields.get("schemaVersion")?.as_i64()? == 1
-            && fields.get("id")?.as_str()? == id
+        (fields.get("id")?.as_str()? == id
             && fields
                 .get("version")?
                 .as_str()
-                .is_some_and(|v| !v.is_empty())
-            && root_keys_unique(bytes)?)
+                .is_some_and(|v| !v.is_empty()))
         .then_some(Self {
             document,
             origin: Some(origin),
@@ -192,7 +190,7 @@ impl FabricExactMod {
     /// have, so `getOrigin` stays counted.
     pub fn fabric_loader() -> Self {
         Self {
-            document: serde_json::from_str(FABRIC_LOADER_0_20_1)
+            document: crate::runtime::fabric_json::fabric_mod_json_text(FABRIC_LOADER_0_20_1)
                 .expect("Fabric Loader 0.20.1's fabric.mod.json parses"),
             origin: None,
         }
@@ -222,44 +220,6 @@ pub(crate) fn metadata_class(key: &str) -> &'static str {
     } else {
         V1_MOD_METADATA
     }
-}
-
-/// Whether every key of the root object of `bytes` (already parsed as strict JSON) appears
-/// once, compared as decoded strings (`"a"` and `"\u0061"` are one key). `None` when `bytes`
-/// is not a JSON object. A small scanner, not a parser: the document is known to be valid.
-fn root_keys_unique(bytes: &[u8]) -> Option<bool> {
-    let mut seen = BTreeSet::new();
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                // The string's end: the next `"` not escaped by a `\`.
-                let start = i;
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                let end = (i + 1).min(bytes.len());
-                // A key is a depth-1 string followed (after whitespace) by `:`.
-                let mut j = end;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if depth == 1 && bytes.get(j) == Some(&b':') {
-                    let key: String = serde_json::from_slice(&bytes[start..end]).ok()?;
-                    if !seen.insert(key) {
-                        return Some(false);
-                    }
-                }
-            }
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth = depth.checked_sub(1)?,
-            _ => {}
-        }
-        i += 1;
-    }
-    Some(true)
 }
 
 /// The `Version` class Fabric Loader 0.20.1's `VersionParser.parse(text, false)` builds for
@@ -1100,9 +1060,12 @@ mod tests {
         assert_eq!(host.unknown_host_call_count(), 1);
     }
 
-    /// A document Fabric reads as something else is never handed over.
+    /// A document Fabric reads as something else is never handed over. The bytes go through
+    /// `fabric_json`, Decaf's one reader (round-3b, modmeta follow-up (b)): what it refuses is
+    /// never exact, and a leniency it models (a raw control character, a BOM before a document
+    /// read once, `\'`) reads as the value Fabric's own reader builds.
     #[test]
-    fn only_strict_schema_one_documents_with_this_id_are_exact() {
+    fn only_schema_one_documents_fabric_json_reads_with_this_id_are_exact() {
         let origin = FabricExactOrigin::Path("/x.jar".into());
         let ok = br#"{"schemaVersion":1,"id":"a","version":"1.0.0"}"#;
         assert!(FabricExactMod::from_bytes("a", ok, origin.clone()).is_some());
@@ -1111,9 +1074,12 @@ mod tests {
             br#"{"schemaVersion":0,"id":"a","version":"1.0.0"}"#,
             br#"{"schemaVersion":1,"id":"b","version":"1.0.0"}"#,
             br#"{"schemaVersion":1,"id":"a","version":1}"#,
-            b"{\"schemaVersion\":1,\"id\":\"a\",\"version\":\"1.0.0\",\"description\":\"tab\there\"}",
             // Fabric throws on an empty version and does not load the mod.
             br#"{"schemaVersion":1,"id":"a","version":""}"#,
+            // No version: no `V1ModMetadata` exists for it either.
+            br#"{"schemaVersion":1,"id":"a"}"#,
+            // A BOM before a document Fabric reads twice: its reader fails on the rewind.
+            b"\xef\xbb\xbf{\"id\":\"a\",\"schemaVersion\":1,\"version\":\"1.0.0\"}",
             // A duplicated root key: Fabric merges a second `custom`, serde keeps the last.
             br#"{"schemaVersion":1,"id":"a","version":"1.0.0","custom":{"x":1},"custom":{"y":2}}"#,
             br#"{"schemaVersion":1,"id":"a","version":"1.0.0","name":"A","n\u0061me":"B"}"#,
@@ -1136,6 +1102,25 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(bytes)
             );
+        }
+        // Fabric's reader takes these leniencies, and the value is what it reads.
+        for (bytes, description) in [
+            (
+                &b"{\"schemaVersion\":1,\"id\":\"a\",\"version\":\"1.0.0\",\"description\":\"tab\there\"}"[..],
+                "tab\there",
+            ),
+            (
+                &b"\xef\xbb\xbf{\"schemaVersion\":1,\"id\":\"a\",\"version\":\"1.0.0\",\"description\":\"bom\"}"[..],
+                "bom",
+            ),
+            (
+                &br#"{"schemaVersion":1,"id":"a","version":"1.0.0","description":"it\'s"}"#[..],
+                "it's",
+            ),
+        ] {
+            let exact = FabricExactMod::from_bytes("a", bytes, origin.clone())
+                .unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(bytes)));
+            assert_eq!(exact.document["description"], description);
         }
     }
 
