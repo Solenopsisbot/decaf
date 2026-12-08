@@ -105,23 +105,32 @@ reflectively:
    `mixinextras`, in that order: after `lithium`, before `sodium`. On Fabric, MixinExtras is a builtin mod, so it
    sorts like any other. Its plugin calls `MixinExtrasBootstrap.init()`.
 
-   **Only MixinExtras 0.5.5.** Fabric resolves `mixinextras` like any mod id, so a mod that nests a newer copy
-   replaces the builtin one, and a `depends` range without 0.5.5 selects another copy or fails. The host's copy is
-   fixed on the parent class path when the JVM starts, and the embedded launch (H10) shares that JVM, so Decaf
-   cannot swap it per mod set. `mixin::config_rows` refuses the launch instead: a selected `mixinextras` newer than
-   0.5.5 (or with a version Decaf cannot parse), any mod whose `depends.mixinextras` does not admit 0.5.5, or any
-   mod whose `breaks.mixinextras` does (`mixinextras_breaks_range_refuses`). The
-   reason names the version Fabric would run. A nested copy at or below 0.5.5 is the case Fabric resolves to the
-   builtin 0.5.5, so it runs.
+   **Only MixinExtras 0.5.5.** Fabric resolves `mixinextras` and its alias `com_github_llamalad7_mixinextras` like
+   any mod id, choosing among every provider (the loader's own 0.5.5 included), and a `depends` range without 0.5.5
+   selects another copy or fails. The host's copy is fixed on the parent class path when the JVM starts, and the
+   embedded launch (H10) shares that JVM, so Decaf cannot swap it per mod set. Decaf does not model Fabric's choice
+   either; it refuses at stage `resolve`, before any mod code runs:
+   - any other provider of either id, a root jar or nested at any depth, through `id` or `provides`, at any version
+     (hotspot-compat review: a nested `mixinextras 0.4.1` providing the alias, or `fake_mx` providing
+     `mixinextras` at 0.9.0, would otherwise run beside a range only it answers);
+   - any mod whose `depends` range for either id does not admit 0.5.5, or whose `breaks` range for either id does
+     (`mixinextras_breaks_range_refuses`, `another_mixinextras_provider_or_an_alias_range_refuses_at_resolve`).
+   The provider check reads the selected jars' ids (`mixin::mixinextras_provider`); the ranges are read by
+   `mixin::config_rows`, which now runs right after dependency resolution. The reason names the builtin version.
 
    The resolver (`loader::fabric`, stage `resolve`) answers a `depends` on `mixinextras` or its alias
    `com_github_llamalad7_mixinextras` with the same rule: the builtin answers when `compat::admits` reads the range
    and it admits 0.5.5. Before `hotspot-compat` it named the id as missing even though the host's `FabricLoader`
    already listed the container. `compat::admits` is checked against the real loader:
-   `admits_gives_fabric_loader_0_20_1_answers_for_mixinextras` pins 42 ranges with Fabric Loader 0.20.1's answer for
-   0.5.5, and the ignored `the_predicate_oracle_table_is_fabric_loaders_answer` reruns them through
-   `tests/oracle/PredicateOracle.java` and the real `fabric-loader-0.20.1.jar` (`DECAF_FABRIC_LOADER_JAR`). Two
-   ranges the loader answers stay unread (`x`, and `>=banana`, a non-semantic version), so they refuse.
+   `admits_gives_fabric_loader_0_20_1_answers_for_mixinextras` pins every range in its table with Fabric Loader
+   0.20.1's answer (0.5.5, plus pre-release ordering rows at other versions), and the ignored
+   `the_predicate_oracle_table_is_fabric_loaders_answer` reruns them through `tests/oracle/PredicateOracle.java` and
+   the real `fabric-loader-0.20.1.jar` (`DECAF_FABRIC_LOADER_JAR`). `admits` is an allow-list of shapes, not a copy
+   of `SemanticVersionImpl` (hotspot-compat review): tokens split on ASCII space only; components `0|[1-9][0-9]*`
+   below `i32::MAX`; a wildcard only as the last component and with no pre-release; pre-release and build
+   identifiers `DOT_SEPARATED_ID`; numeric pre-release identifiers compared as Fabric compares them. Every other
+   shape (`x`, `>=banana`, `0.5.x.99`, `0.5.x-alpha`, a tab, `-a_b`, `<=2147483648.0.0`, a leading zero…) is
+   unread, so it refuses at resolve whatever the loader would answer.
 4. **Decoration.** Each config gets `fabric-modId` and `fabric-compat`, as Fabric's decorator sets them.
    `src/mixin/compat.rs` computes `fabric-compat` with Fabric Loader 0.20.1's `FabricMixinVersions` table and its
    version-interval algebra:

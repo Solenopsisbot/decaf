@@ -142,6 +142,29 @@ The two generated tables follow from that (`26b9856f3`):
   `CharsetUnicodeBom` and `ConfigParser#parse`, and netty's `ByteBufUtil#encodeString`/`isText` and
   `Unpooled#copiedBuffer`.
 
+### Review fix round
+
+The Neon review (MERGE-AFTER-FIXES) found `compat::admits` reading shapes Fabric reads differently, and the alias id
+and `provides` bypassing the MixinExtras check. Both are now allow-lists ([mixin.md](mixin.md), "Only MixinExtras
+0.5.5"): a range outside the checked grammar refuses, and any provider of `mixinextras` or
+`com_github_llamalad7_mixinextras` other than the loader's own refuses at resolve. The board was rerun against
+`parity-hotspot-compat-final-2026-12-08.json` (`parity-hotspot-compat-review-2026-12-08.json`). One row changed:
+
+| Jar | Before | After | Why |
+|---|---|---|---|
+| `fabric/konkrete` | HOTSPOT_UNVERIFIED, ran-clean | DIVERGENT, refused at `resolve` | It nests `mixinextras-fabric-0.5.4.jar` (`id` `mixinextras`). Fabric picks between it and the loader's 0.5.5; Decaf runs only 0.5.5 and does not model the pick, so it refuses. `fancymenu`, the only other corpus jar that nests one, still stops earlier on its missing `konkrete`/`melody`. |
+
+Grades: MATCH 26, HOTSPOT_UNVERIFIED 9 (was 10), HOTSPOT_WORSE 10, NOT_REACHED 4, DIVERGENT 20 (was 19),
+INTERPRETER_CENSUS_BUG 1.
+
+The review also asked for `LibraryGen` to treat a COUNT-family class the jars hold as a sink, which would send
+netty's `ByteBufUtil#encodeString` and `AbstractByteBufAllocator#buffer` back to COUNT. Regenerated, it moves far more
+than netty: 1,802 `io/netty/buffer` members PASS → COUNT (111 REFUSE → COUNT, 65 PASS → REFUSE), 13 + 6 in
+`io/netty/buffer/search`, and 58 `com/google/common/cache` members (`CacheBuilder#build`, `LocalCache#get`, through
+guava's COUNT-family `util/concurrent` `ExecutionError`), plus a `com/google/common/eventbus` initializer. That is
+past the scope agreed for this round, so it is not landed; the tables are unchanged and the netty answers above stand
+until that call is made.
+
 ## Triage of the 7 December board
 
 Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section
