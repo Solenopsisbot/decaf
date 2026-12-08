@@ -280,14 +280,23 @@ fn a_dropped_class_is_parsed_again_on_demand_and_shared() {
     assert!(lazy.contains_class("demo/Annotated"));
     let mut table = LinkedClassTable::default();
     table.link_jar("pack", &lazy).unwrap();
-    assert!(annotated.peek().is_none(), "reads and linking parse nothing");
+    assert!(
+        annotated.peek().is_none(),
+        "reads and linking parse nothing"
+    );
 
     // The table's read parses the class once, for the jar too.
     let before = jar_class_reparses();
     let from_table = table.get("demo/Annotated").unwrap();
     assert!(jar_class_reparses() > before);
-    assert_eq!(format!("{from_table:?}"), format!("{:?}", eager.classes["demo/Annotated"]));
-    assert!(annotated.peek().is_some(), "the jar shares the table's parse");
+    assert_eq!(
+        format!("{from_table:?}"),
+        format!("{:?}", eager.classes["demo/Annotated"])
+    );
+    assert!(
+        annotated.peek().is_some(),
+        "the jar shares the table's parse"
+    );
     assert!(std::ptr::eq(
         lazy.classes.get("demo/Annotated").unwrap(),
         from_table
@@ -298,7 +307,10 @@ fn a_dropped_class_is_parsed_again_on_demand_and_shared() {
     assert_eq!(table.make_dormant(), 7);
     let revived = table.get("demo/Annotated").unwrap();
     assert!(linked_class_revivals() > revivals);
-    assert_eq!(format!("{revived:?}"), format!("{:?}", eager.classes["demo/Annotated"]));
+    assert_eq!(
+        format!("{revived:?}"),
+        format!("{:?}", eager.classes["demo/Annotated"])
+    );
 
     // The jar's own parses go too, and come back the same.
     assert!(lazy.make_classes_dormant() >= 1);
@@ -359,7 +371,10 @@ fn a_reparse_of_a_jar_changed_on_disk_is_refused_and_counted() {
         let payload = caught.expect_err("a changed jar is never parsed again");
         assert!(is_jar_source_refusal(&*payload));
         assert!(jar_source_refusals() > refusals, "the refusal is counted");
-        assert!(plain.peek().is_none(), "nothing was parsed from the new bytes");
+        assert!(
+            plain.peek().is_none(),
+            "nothing was parsed from the new bytes"
+        );
     }
     // Summaries were taken at load, so they still answer what the jar held then.
     assert_eq!(plain.header().super_name, "java/lang/Object");

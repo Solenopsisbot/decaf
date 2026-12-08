@@ -662,7 +662,9 @@ pub(crate) fn compare(eager: &JarClasses, lazy: &JarClasses) -> Result<LazyParse
                 .chain([crate::MIXIN_ANNOTATION_DESCRIPTOR, "Lnot/Present;"])
             {
                 if slot.has_annotation(descriptor) != parsed.has_annotation(descriptor) {
-                    return Err(format!("{name}: annotation {descriptor} answered differently"));
+                    return Err(format!(
+                        "{name}: annotation {descriptor} answered differently"
+                    ));
                 }
             }
             if slot.peek().is_some() {
