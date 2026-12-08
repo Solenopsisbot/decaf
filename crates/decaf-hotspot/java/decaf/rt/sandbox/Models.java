@@ -230,6 +230,11 @@ final class Models {
             return result instanceof String && desc.endsWith(")Ljava/nio/file/Path;") ? path : result;
         }
         if (args[0] instanceof Path path) {
+            // Review round 7 (B6a): `toRealPath(null)` or a `null` option is the JDK's own NPE,
+            // and an option off its list (`io_epoch::option_allowed`) is never answered: counted.
+            if (!Boundary.optionsAllowed("java/nio/file/Path", name, desc, args)) {
+                return counted("java/nio/file/Path", name, desc, Boundary.OTHER);
+            }
             Object result = Boundary.model("java/nio/file/Path", name, desc, new String[] { pathText(path) });
             return result == null ? null : Path.of((String) result);
         }

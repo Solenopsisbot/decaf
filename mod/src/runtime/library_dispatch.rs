@@ -1578,15 +1578,27 @@ impl<H: Host> Runtime<'_, H> {
         }))
     }
 
-    /// A jar subclass of `java.io.FilterInputStream` reads through the
-    /// stream it wraps.
+    /// The JDK's own filter input streams (`BufferedInputStream`, `DataInputStream`,
+    /// `PushbackInputStream`) over a stream this model reads itself.
     ///
-    /// The super constructor stores the wrapped stream in the protected `in`
-    /// field, and every `read`/`skip`/`available`/`close` the subclass does
-    /// not override forwards to it, as the JDK's `FilterInputStream` does.
-    /// The host answered those calls with a neutral `0`, so a subclass's
-    /// `readFully` loop (emotecraft's `LittleEndianInputStream`) never saw
-    /// end of stream and ran until its budget.
+    /// Review round 7 ("remove before refine", B3/B4): only the shape the model can follow
+    /// exactly is answered. The JDK filter is the receiver's own class (no subclass), its
+    /// stream is not `null`, its buffer size is positive, and nothing down its chain is a
+    /// mod's object or a file stream. Each filter's `read`/`skip`/`available`/`close`
+    /// forwards to the stream it wraps, as the JDK's does over an in-memory source. Anything
+    /// else is counted:
+    ///
+    /// - a jar subclass of `FilterInputStream`: every call that runs a JDK body (its
+    ///   constructor's `super(..)`, an inherited `read`), since the JDK routes those through
+    ///   the subclass's overrides and its live `in` field (`this.in = other`), which forwarding
+    ///   cannot see. emotecraft's `LittleEndianInputStream` counts here;
+    /// - a JDK filter over `null` (JDK 25: `IOException: Stream closed` from the first read of
+    ///   a `BufferedInputStream`/`PushbackInputStream`, NPE from a `DataInputStream`), or with a
+    ///   size `<= 0` (`IllegalArgumentException`), counted at its constructor;
+    /// - a JDK filter over a file stream (HotSpot answers these through the JDK's own
+    ///   classes), over a mod's stream, or over a jar filter;
+    /// - a filter member the model does not forward (`readInt`, `unread`), and `skip`, `mark`,
+    ///   `reset`, `markSupported` through a buffering filter.
     fn invoke_filter_stream(
         &mut self,
         r: &MethodRef,
@@ -1597,6 +1609,11 @@ impl<H: Host> Runtime<'_, H> {
     ) -> Result<Option<Value>, NativeError> {
         const FILTER: &str = "java/io/FilterInputStream";
         const IN_FIELD: &str = "#inLjava/io/InputStream;";
+        const JDK_FILTERS: [&str; 3] = [
+            "java/io/BufferedInputStream",
+            "java/io/DataInputStream",
+            "java/io/PushbackInputStream",
+        ];
         let is_init = r.name == "<init>"
             && matches!(
                 r.descriptor.as_str(),
@@ -1618,54 +1635,54 @@ impl<H: Host> Runtime<'_, H> {
         else {
             return Ok(None);
         };
-        let modelled = self
-            .fields
-            .contains_key(&format!("{marker}|{FILTER}{IN_FIELD}"));
-        // Review round 6 (R5-H3): any other stream member of a filter this model forwards
-        // (`unread`, `readInt`, `readUTF`) is counted, and leaves a wrapper whose position the
-        // model no longer knows: every later call on it is counted too.
-        if !is_init && !forwarded {
-            if modelled
-                && matches!(
-                    r.owner.as_str(),
-                    "java/io/InputStream"
-                        | FILTER
-                        | "java/io/BufferedInputStream"
-                        | "java/io/DataInputStream"
-                        | "java/io/PushbackInputStream"
-                )
+        let stream_owner = r.owner == "java/io/InputStream"
+            || r.owner == FILTER
+            || JDK_FILTERS.contains(&r.owner.as_str());
+        // A jar subclass of `FilterInputStream` (or of a JDK filter): a stream member that runs
+        // a JDK body, never one the subclass declares, whatever the call site's owner
+        // (`invokevirtual LittleEndian.read()` inside the subclass). Counted, and the stream
+        // with it.
+        if self.io_mod_class_marker(&marker) {
+            let filter_base = crate::runtime::jar_object::key_class(&marker)
+                .and_then(|class| self.io_jdk_base(class))
+                .is_some_and(|base| base == FILTER || JDK_FILTERS.contains(&base.as_str()));
+            // A jar class's own constructor (`Fill(in) { super(in); }` called from a
+            // subclass) runs; only its `super(..)` into the JDK filter is counted.
+            if filter_base
+                && ((is_init && stream_owner) || (!is_init && (forwarded || stream_owner)))
+                && receiver.is_some_and(|value| self.io_mod_receiver_runs_jdk_body(r, value))
             {
                 self.io_counted_streams.insert(marker);
-                return self.host.unknown_operand_call(r).map(Some);
+                return self.io_count_filter_call(r);
             }
             return Ok(None);
         }
-        let Some(receiver_class) = crate::runtime::jar_object::marker_class(&marker) else {
+        if !stream_owner {
             return Ok(None);
-        };
-        let receiver_class = receiver_class.to_owned();
-        // The JDK's own filter streams forward the same way; a buffer size
-        // changes nothing a bounded read can observe.
-        let jdk_filter = matches!(
-            r.owner.as_str(),
-            "java/io/BufferedInputStream"
-                | "java/io/DataInputStream"
-                | "java/io/PushbackInputStream"
-        );
-        if is_init && (r.owner == FILTER || jdk_filter) {
-            // `new BufferedInputStream(in)` builds the JDK class itself; a
-            // `FilterInputStream` super call comes from a jar subclass.
-            if !(jdk_filter && receiver_class == r.owner) && !self.has_class(&receiver_class) {
+        }
+        let modelled = self
+            .fields
+            .contains_key(&format!("{marker}|{FILTER}{IN_FIELD}"));
+        if is_init {
+            // Only the JDK class itself (`new BufferedInputStream(in)`).
+            if !JDK_FILTERS.contains(&r.owner.as_str())
+                || crate::runtime::jar_object::marker_class(&marker) != Some(r.owner.as_str())
+            {
                 return Ok(None);
             }
             let wrapped = args.first().cloned().unwrap_or(Value::Ref(None));
-            // Review round 6 (R5-H3): over a file stream (or a chain reaching one) the filter is
-            // counted outright, and so is everything after it: HotSpot answers these exactly
-            // through the JDK's own wrapper, and the model's forwarding is not the JDK's buffer
-            // (`BufferedInputStream.skip` skips what it buffered, `FileInputStream.skip` seeks).
+            let size_ok = match args.get(1) {
+                None => true,
+                Some(Value::Int(size)) => *size > 0,
+                Some(_) => false,
+            };
             // The counted constructor poisons the stream it wraps (`io_counted_call`).
-            if self.io_filter_reaches_file(&wrapped) {
-                return self.host.unknown_operand_call(r).map(Some);
+            if wrapped == Value::Ref(None)
+                || !size_ok
+                || self.io_filter_reaches_file(&wrapped)
+                || self.io_filter_chain_has_mod(&wrapped)
+            {
+                return self.io_count_filter_call(r);
             }
             // Linked like every other wrapper (R5-H5): a call on the wrapped stream, or a
             // second wrapper around it, is counted (`io_unknown_file_gate`).
@@ -1675,80 +1692,31 @@ impl<H: Host> Runtime<'_, H> {
             {
                 self.io_link_wrapper(&marker, &inner);
             }
-            // The JVM's field is `FilterInputStream.in`; a subclass's own
-            // `getfield in` resolves under its own name here, so both keys
-            // hold the stream.
             self.fields
-                .insert(format!("{marker}|{FILTER}{IN_FIELD}"), wrapped.clone());
-            self.fields
-                .insert(format!("{marker}|{receiver_class}{IN_FIELD}"), wrapped);
+                .insert(format!("{marker}|{FILTER}{IN_FIELD}"), wrapped);
             return Ok(Some(Value::Void));
         }
-        // Only a filter this model built (its `in` field is set) forwards here. Anything else
-        // reached through `InputStream`'s members (a `FileInputStream`, a resource stream) is
-        // answered by its own model, closed checks included ("Stream Closed").
-        if !forwarded || !modelled {
+        if !modelled {
             return Ok(None);
+        }
+        // Review round 6 (R5-H3): any other stream member of a filter this model forwards
+        // (`unread`, `readInt`, `readUTF`) is counted, and leaves a wrapper whose position the
+        // model no longer knows: every later call on it is counted too.
+        if !forwarded {
+            self.io_counted_streams.insert(marker);
+            return self.io_count_filter_call(r);
         }
         // Review round 6: a filter whose chain the model lost, or one already closed (each
         // JDK filter then answers with its own check and text), is counted; a second `close`
         // does nothing, as in JDK 25.
         if self.io_chain_counted(&marker) || self.io_counted_streams.contains(&marker) {
-            return self.host.unknown_operand_call(r).map(Some);
+            return self.io_count_filter_call(r);
         }
         if self.io_closed.contains(&marker) {
             if r.name == "close" {
                 return Ok(Some(Value::Void));
             }
-            return self.host.unknown_operand_call(r).map(Some);
-        }
-        // JDK 25's `FilterInputStream.read(byte[])` and `InputStream.readAllBytes`/
-        // `readNBytes` call `read(byte[], int, int)` virtually: a jar override of it runs
-        // there, which forwarding would skip. Counted, and the wrapper with it.
-        if matches!(
-            (r.name.as_str(), r.descriptor.as_str()),
-            ("read", "([B)I") | ("readAllBytes" | "readNBytes", "()[B")
-        ) && self
-            .member_owner(&receiver_class, "read", "([BII)I")
-            .is_some_and(|(_, jar_owned)| jar_owned)
-        {
-            self.io_counted_streams.insert(marker);
-            return self.host.unknown_operand_call(r).map(Some);
-        }
-        let Some(mut wrapped) = self
-            .fields
-            .get(&format!("{marker}|{FILTER}{IN_FIELD}"))
-            .cloned()
-        else {
-            return Ok(None);
-        };
-        // A body the subclass declares (or inherits from a jar class) runs
-        // instead; only the JDK's own forwarding is modelled here.
-        if self
-            .member_owner(&receiver_class, &r.name, &r.descriptor)
-            .is_some_and(|(_, jar_owned)| jar_owned)
-        {
-            return Ok(None);
-        }
-        // Filters stack (`new Reader(new BufferedInputStream(resource))`):
-        // forward through every JDK filter until a stream that reads itself.
-        for _ in 0..MAX_FILTER_CHAIN {
-            let Some(next) = crate::runtime::jar_object::instance_key(&wrapped)
-                .and_then(|inner| self.fields.get(&format!("{inner}|{FILTER}{IN_FIELD}")))
-                .cloned()
-            else {
-                break;
-            };
-            let wrapped_class = crate::runtime::jar_object::object_class(&wrapped)
-                .map(str::to_owned)
-                .unwrap_or_default();
-            if self
-                .member_owner(&wrapped_class, &r.name, &r.descriptor)
-                .is_some_and(|(_, jar_owned)| jar_owned)
-            {
-                break;
-            }
-            wrapped = next;
+            return self.io_count_filter_call(r);
         }
         // A `BufferedInputStream` or `PushbackInputStream` on the chain answers `skip`,
         // `mark`, `reset` and `markSupported` from its own buffer, which the model does not
@@ -1757,14 +1725,24 @@ impl<H: Host> Runtime<'_, H> {
             && self.io_filter_chain_buffers(&marker)
         {
             self.io_counted_streams.insert(marker);
-            return self.host.unknown_operand_call(r).map(Some);
+            return self.io_count_filter_call(r);
         }
-        if wrapped == Value::Ref(None) {
-            return Err(NativeError::UncaughtException {
-                class: "java/lang/NullPointerException".into(),
-                message: None,
-                frame: None,
-            });
+        // Filters stack (`new DataInputStream(new BufferedInputStream(resource))`): forward
+        // through every JDK filter to the stream that reads itself. The constructor checked
+        // that no layer is a mod's.
+        let mut wrapped = self
+            .fields
+            .get(&format!("{marker}|{FILTER}{IN_FIELD}"))
+            .cloned()
+            .unwrap_or(Value::Ref(None));
+        for _ in 0..MAX_FILTER_CHAIN {
+            let Some(next) = crate::runtime::jar_object::instance_key(&wrapped)
+                .and_then(|inner| self.fields.get(&format!("{inner}|{FILTER}{IN_FIELD}")))
+                .cloned()
+            else {
+                break;
+            };
+            wrapped = next;
         }
         if r.name == "close" {
             self.io_closed.insert(marker.clone());
@@ -1780,15 +1758,44 @@ impl<H: Host> Runtime<'_, H> {
         if let Some(value) = self.invoke_byte_streams(&inner, Some(&wrapped), args)? {
             return Ok(Some(value));
         }
-        // A wrapped jar stream runs its own body.
-        if let Some(wrapped_class) = crate::runtime::jar_object::object_class(&wrapped).map(str::to_owned)
-            && let Some((owner, true)) = self.member_owner(&wrapped_class, &r.name, &r.descriptor)
-        {
-            return self
-                .invoke(&owner, &r.name, &r.descriptor, Some(wrapped), args)
-                .map(Some);
-        }
         self.host.invoke_instance(&inner, &wrapped, args).map(Some)
+    }
+
+    /// Count a filter-stream call the model does not answer (review round 7). A `void` result
+    /// (`close`, `mark`) or a reference (`readAllBytes`, an opaque marker that refuses where it
+    /// is used) is returned as counted calls are. A primitive (`read`, `skip`, `available`) has
+    /// no such marker here: the host's neutral `0` would pass for bytes Java never read, and
+    /// a mod's `while (done < len) done += read(..)` would spin on it forever. The call is
+    /// recorded, then refused as a use of its unknown result.
+    fn io_count_filter_call(&mut self, r: &MethodRef) -> Result<Option<Value>, NativeError> {
+        let value = self.host.unknown_operand_call(r)?;
+        if matches!(
+            crate::runtime::result_descriptor(&r.descriptor).as_bytes().first(),
+            Some(b'I' | b'J' | b'Z' | b'B' | b'S' | b'C' | b'F' | b'D')
+        ) {
+            return Err(NativeError::UnknownValueUsed { call: r.clone() });
+        }
+        Ok(Some(value))
+    }
+
+    /// Review round 7 (B3): whether a mod's object (a jar `InputStream`, a jar filter) is
+    /// `wrapped` or any stream below it in its filter chain.
+    fn io_filter_chain_has_mod(&self, wrapped: &Value) -> bool {
+        const IN: &str = "|java/io/FilterInputStream#inLjava/io/InputStream;";
+        let mut current = wrapped.clone();
+        for _ in 0..MAX_FILTER_CHAIN {
+            if self.io_mod_object(&current) {
+                return true;
+            }
+            let Some(next) = crate::runtime::jar_object::instance_key(&current)
+                .and_then(|key| self.fields.get(&format!("{key}{IN}")))
+                .cloned()
+            else {
+                return false;
+            };
+            current = next;
+        }
+        true
     }
 
     /// Review round 6 (R5-H3): whether a filter over `wrapped` reaches a file stream: the

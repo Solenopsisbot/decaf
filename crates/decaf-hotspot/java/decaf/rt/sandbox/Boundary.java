@@ -122,18 +122,26 @@ public final class Boundary {
     /**
      * Review round 6 (R5-H1): whether every option among {@code args} (the elements of an
      * {@code OpenOption[]}, {@code CopyOption[]} or {@code LinkOption[]}) is one of the JDK's own
-     * constants on {@code owner#name}'s list. A {@code null} element passes (JDK 25 throws its
-     * own {@code NullPointerException} first); a mod's option never does.
+     * constants on {@code owner#name}'s list; a mod's option never is. Review round 7 (B6): a
+     * {@code null} option array or a {@code null} element is not either. The JDK throws its own
+     * {@code NullPointerException} for them, at a point and with a text that differ by member,
+     * so the call is counted. {@code args} may start with the receiver; the option parameters
+     * are found from {@code desc}, counted from the end.
      */
     static boolean optionsAllowed(String owner, String name, String desc, Object[] args) {
-        for (Object arg : args) {
-            if (!(arg instanceof java.nio.file.OpenOption[] || arg instanceof java.nio.file.CopyOption[])) continue;
-            for (Object option : (Object[]) arg) {
-                if (option == null) continue;
-                Class<?> type = option.getClass();
-                if (!(option instanceof Enum<?> constant) || type.getClassLoader() != null
-                        || !JdkData.CLASSES.contains(type.getName())) return false;
-                String key = type.getName().replace('.', '/') + "/" + constant.name();
+        var params = java.lang.constant.MethodTypeDesc.ofDescriptor(desc).parameterList();
+        int offset = args.length - params.size();
+        for (int i = 0; i < params.size(); i++) {
+            String type = params.get(i).descriptorString();
+            if (!(type.equals("[Ljava/nio/file/OpenOption;") || type.equals("[Ljava/nio/file/CopyOption;")
+                    || type.equals("[Ljava/nio/file/LinkOption;"))) continue;
+            if (offset + i < 0 || !(args[offset + i] instanceof Object[] options)) return false;
+            for (Object option : options) {
+                if (option == null) return false;
+                Class<?> kind = option.getClass();
+                if (!(option instanceof Enum<?> constant) || kind.getClassLoader() != null
+                        || !JdkData.CLASSES.contains(kind.getName())) return false;
+                String key = kind.getName().replace('.', '/') + "/" + constant.name();
                 if (optionAllowed(owner, name, desc, key) == 0) return false;
             }
         }

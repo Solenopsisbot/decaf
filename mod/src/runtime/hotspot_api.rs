@@ -610,6 +610,24 @@ impl Runtime<'_, StdHost> {
         {
             self.io_mark_file_unknown(&path);
         }
+        // Review round 7 (B8): a stream collected before it was closed held its file open
+        // until now, so every call naming the file was counted (rule 4). Its file stays
+        // unknown, so the same calls are still counted: no answer depends on when Java
+        // collected the stream.
+        if !self.io_stream_closed(marker) {
+            let open = self
+                .io_stream_paths
+                .get(marker)
+                .or_else(|| {
+                    self.io_paths
+                        .get(marker)
+                        .filter(|_| crate::runtime::jar_object::key_class(marker) != Some("java/io/File"))
+                })
+                .cloned();
+            if let Some(path) = open {
+                self.io_mark_file_unknown(&host_path::sandbox_canonical(&path));
+            }
+        }
         // Review round 6 (R5-H5): a wrapper collected open may have read ahead of what it gave
         // out (a `BufferedReader`'s buffer): what it wraps is no longer the model's to answer.
         if !self.io_stream_closed(marker)
@@ -704,7 +722,7 @@ impl HostContext<'_, '_> {
     }
 
     /// The canonical file a stream constructor or factory names, answerable or not: the file
-    /// a counted stream keeps (review round 3, [`Self::register_counted_stream`]).
+    /// a counted stream's constructor leaves unknown (review round 3).
     pub fn stream_file(&self, value: Option<&Value>) -> Option<String> {
         match value? {
             Value::Ref(None) => None,
@@ -1085,14 +1103,13 @@ impl HostContext<'_, '_> {
         self.note_counted_call(call, tier);
     }
 
-    /// Review round 3: a stream whose constructor was counted keeps its file, so the
-    /// one-stream rule ([`Self::stream_open_on`]) and the whole-file checks see it open
-    /// until it is closed or collected.
-    pub fn register_counted_stream(&mut self, stream: &Value, path: &str) {
+    /// Review round 3: a stream whose constructor was counted: every call on it is counted.
+    /// Review round 7 (B8): it no longer registers its file as open. That row lasted until
+    /// Java collected the stand-in, so whether a later call on the file was counted depended
+    /// on GC timing. The caller marks the file unknown when it counts the constructor, which
+    /// counts every later call naming the file, collected or not.
+    pub fn register_counted_stream(&mut self, stream: &Value) {
         if let Value::Host(handle) = stream {
-            self.runtime
-                .io_stream_paths
-                .insert(handle.key().to_owned(), path.to_owned());
             self.runtime
                 .io_counted_streams
                 .insert(handle.key().to_owned());

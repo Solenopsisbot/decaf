@@ -900,14 +900,36 @@ fn round6_filter_streams_over_files_count() {
     );
 }
 
-/// R5-H3: a closed JDK filter answers with its own check ("Stream closed"): counted, and a
-/// second `close` does nothing, as in JDK 25.
+/// R5-H3: a closed JDK filter answers with its own check ("Stream closed"): counted. Round 7:
+/// the counted `read`'s `int` has no placeholder (a `0` would pass for a byte), so the read is
+/// refused as a use of its unknown result.
 #[test]
 fn round6_closed_filter_counts() {
-    round6_counts(
+    let f =
+        javac_fixture::Fixture::build("file-streams-honesty-6", &[("demo/Round6.java", ROUND6)]);
+    let mut host = f.jar.seed_host(StdHost::new());
+    let result = f.jar.invoke_method_with_args(
+        "demo/Round6",
         "filterClosed",
-        "ok,ok",
-        &[("java/io/BufferedInputStream#read(", 1)],
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    );
+    let error = result
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        error.contains("java/io/BufferedInputStream#read()I was used"),
+        "{error}"
+    );
+    assert_eq!(
+        times(
+            &host.unknown_host_calls(),
+            "java/io/BufferedInputStream#read("
+        ),
+        1
     );
 }
 
@@ -1020,4 +1042,211 @@ fn round6_lines_exec_and_nofollow_answer_as_java25() {
         assert_eq!(texts[0], oracle.next().unwrap(), "{probe}");
         assert_eq!(counted, vec![], "{probe}");
     }
+}
+
+// ---- Review round 7 ----------------------------------------------------------------------
+
+const ROUND7: &str = include_str!("fixtures/file-streams-honesty/demo/Round7.java");
+const R7_DEFAULT: &str = include_str!("fixtures/file-streams-honesty/R7Default.java");
+const ROUND7_ORACLE: &str = include_str!("fixtures/file-streams-honesty/java25-round7.txt");
+
+/// Run `class.probe()` on a fresh host: its text ("refused: ..." when Decaf refuses at the use
+/// of a counted value) and every counted call.
+fn round7(class: &str, probe: &str) -> (String, Vec<(String, usize)>) {
+    let f = javac_fixture::Fixture::build_every_package(
+        "file-streams-honesty-7",
+        &[("demo/Round7.java", ROUND7), ("R7Default.java", R7_DEFAULT)],
+    );
+    let mut host = f.jar.seed_host(StdHost::new());
+    let text = match f.jar.invoke_method_with_args(
+        class,
+        probe,
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    ) {
+        Ok(value) => text(value),
+        Err(error) => format!("refused: {error}"),
+    };
+    (text, host.unknown_host_calls())
+}
+
+/// JDK 25's answer for `name` (java25-round7.txt).
+fn round7_oracle(name: &str) -> &'static str {
+    ROUND7_ORACLE
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no oracle line for {name}"))
+}
+
+/// Assert `probe` gave `expected` (a prefix, for a refusal) with each `(call prefix, times)`
+/// counted.
+fn round7_counts(class: &str, probe: &str, expected: &str, calls: &[(&str, usize)]) {
+    let (text, counted) = round7(class, probe);
+    assert!(text.starts_with(expected), "{probe}: {text} {counted:?}");
+    for (call, n) in calls {
+        assert_eq!(times(&counted, call), *n, "{probe}, {call}: {counted:?}");
+    }
+}
+
+/// B1: a mod's subclass in the default package (`R7Default$EvilSkip`, no `/` in its name) is a
+/// mod's class like any other: counted, and the read of what its override wrote is counted
+/// (JDK 25: "evil", "evil", "fake"; round 6: answered "old", "old", the real file).
+#[test]
+fn round7_default_package_subclasses_count() {
+    for probe in ["defaultEvilSkip", "defaultEvilReader", "defaultSneakyFile"] {
+        assert_ne!(round7_oracle(probe), "old", "{probe}");
+    }
+    round7_counts(
+        "R7Default",
+        "evilSkip",
+        "ok",
+        &[
+            ("java/io/FileInputStream#<init>(", 1),
+            ("java/nio/file/Files#readString(", 1),
+        ],
+    );
+    round7_counts(
+        "R7Default",
+        "evilReader",
+        "ok",
+        &[
+            ("java/io/StringReader#<init>(", 1),
+            ("java/nio/file/Files#readString(", 1),
+        ],
+    );
+    round7_counts(
+        "R7Default",
+        "sneakyFile",
+        "ok",
+        &[("java/io/FileInputStream#<init>(Ljava/io/File;)V", 1)],
+    );
+}
+
+/// B3 ("remove before refine"): a jar `FilterInputStream` subclass is counted from its
+/// `super(..)` call on, an inner one under an outer one and one that reassigns `in` included
+/// (JDK 25: "3:42,42,42" through the inner override, "1,9" from the new stream).
+#[test]
+fn round7_jar_filters_count() {
+    assert_eq!(round7_oracle("stacked"), "3:42,42,42");
+    assert_eq!(round7_oracle("reassigned"), "1,9");
+    for probe in ["stacked", "reassigned"] {
+        let (text, counted) = round7("demo/Round7", probe);
+        assert!(
+            times(&counted, "java/io/FilterInputStream#<init>(") >= 1,
+            "{probe}: {text} {counted:?}"
+        );
+        assert!(
+            !text.contains("42") && !text.starts_with("1,"),
+            "{probe}: answered {text}"
+        );
+    }
+}
+
+/// B4: a JDK filter over `null` or with a size `<= 0` is counted at its constructor (JDK 25:
+/// `IllegalArgumentException`, "Stream closed", or `DataInputStream`'s NPE at the read). The
+/// read after it is counted with the stream (its result is not used here).
+#[test]
+fn round7_jdk_filter_checks_count() {
+    for (probe, ctor) in [
+        ("bufferedZero", "java/io/BufferedInputStream#<init>("),
+        ("pushbackZero", "java/io/PushbackInputStream#<init>("),
+        ("bufferedNull", "java/io/BufferedInputStream#<init>("),
+        ("pushbackNull", "java/io/PushbackInputStream#<init>("),
+        ("dataNull", "java/io/DataInputStream#<init>("),
+    ] {
+        assert!(round7_oracle(probe).starts_with("java."), "{probe}");
+        round7_counts("demo/Round7", probe, "ok", &[(ctor, 1)]);
+    }
+}
+
+/// B5: an `InputStreamReader` over a model stream decodes UTF-8 only: another `Charset`, or a
+/// charset name, is counted (JDK 25: 233 for 0xE9 in ISO-8859-1; round 6: U+FFFD, answered).
+#[test]
+fn round7_input_stream_reader_charsets_count() {
+    assert_eq!(round7_oracle("readerCharset"), "233");
+    assert_eq!(round7_oracle("readerName"), "233");
+    round7_counts(
+        "demo/Round7",
+        "readerCharset",
+        "ok",
+        &[(
+            "java/io/InputStreamReader#<init>(Ljava/io/InputStream;Ljava/nio/charset/Charset;)V",
+            1,
+        )],
+    );
+    round7_counts(
+        "demo/Round7",
+        "readerName",
+        "ok",
+        &[(
+            "java/io/InputStreamReader#<init>(Ljava/io/InputStream;Ljava/lang/String;)V",
+            1,
+        )],
+    );
+}
+
+/// B6: a `null` option array or element is counted (JDK 25's NPE comes from inside its own
+/// code: "Cannot read the array length because \"<local2>\" is null", or no message).
+#[test]
+fn round7_null_options_count() {
+    for (probe, call) in [
+        ("existsNullArray", "java/nio/file/Files#exists("),
+        ("existsNullOption", "java/nio/file/Files#exists("),
+        ("isDirectoryNull", "java/nio/file/Files#isDirectory("),
+        ("copyNullArray", "java/nio/file/Files#copy("),
+        ("moveNullArray", "java/nio/file/Files#move("),
+    ] {
+        assert!(
+            round7_oracle(probe).starts_with("java.lang.NullPointerException"),
+            "{probe}"
+        );
+        round7_counts("demo/Round7", probe, "ok", &[(call, 1)]);
+    }
+}
+
+/// B7, exactly as JDK 25: `File`'s constructors throw a bare NPE for a `null` path or child, a
+/// mod's `super((String) null)` included; a `null` parent is no parent.
+#[test]
+fn round7_file_null_paths_answer_as_java25() {
+    for probe in [
+        "fileNull",
+        "fileChildNull",
+        "fileParentChildNull",
+        "fileSuperNull",
+        "fileParentNull",
+    ] {
+        let (text, counted) = round7("demo/Round7", probe);
+        assert_eq!(text, round7_oracle(probe), "{probe}: {counted:?}");
+        assert_eq!(counted, vec![], "{probe}");
+    }
+}
+
+/// Non-blocking: `try (fis; isr; br)` closes `br`, then `isr` and `fis`, each already closed by
+/// `br`'s `close`: answered, nothing counted (JDK 25: "line").
+#[test]
+fn round7_three_resource_try_answers() {
+    let (text, counted) = round7("demo/Round7", "tryThree");
+    assert_eq!(text, round7_oracle("tryThree"), "{counted:?}");
+    assert_eq!(counted, vec![]);
+}
+
+/// Non-blocking: a `Files.newOutputStream` stream's class is counted (JDK 25:
+/// `sun.nio.ch.ChannelOutputStream`; round 6: `java.io.FileOutputStream`, answered).
+#[test]
+fn round7_channel_stream_class_counts() {
+    assert_eq!(
+        round7_oracle("channelClass"),
+        "sun.nio.ch.ChannelOutputStream"
+    );
+    let (text, counted) = round7("demo/Round7", "channelClass");
+    assert!(
+        times(&counted, "java/") >= 1 && !text.contains("FileOutputStream"),
+        "{text} {counted:?}"
+    );
+    assert!(
+        counted.iter().any(|(call, _)| call.contains("#getClass(")),
+        "{counted:?}"
+    );
 }

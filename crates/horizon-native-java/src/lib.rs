@@ -30894,6 +30894,9 @@ struct Runtime<'a, H: Host> {
     /// member but a constructor). A wrapper is answered only over a stream that was open and
     /// untouched when it was wrapped (`io_wrap_breaks_chain`).
     io_touched_streams: BTreeSet<String>,
+    /// The streams `Files.newInputStream`/`newOutputStream` made: JDK 25's are
+    /// `sun.nio.ch.ChannelInputStream`/`ChannelOutputStream`, whose closed and class answers
+    /// differ from the `FileInputStream`/`FileOutputStream` object the model keeps for them.
     io_channel_streams: BTreeSet<String>,
     /// Text each `java.io` writer this invocation built holds, keyed by its
     /// sink: `file:<path>` for a writer over a virtual file, `mem:<marker>` for
@@ -36735,36 +36738,30 @@ impl<H: Host> Runtime<'_, H> {
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
         let counted = |rt: &mut Self| rt.host.unknown_operand_call(r).map(Some);
+        // Review round 7: a `Files.newInputStream`/`newOutputStream` stream is a JDK-internal
+        // channel stream (`sun.nio.ch.ChannelInputStream`, `ChannelOutputStream`), which the
+        // model's `FileInputStream`/`FileOutputStream` object only stands for: its class is
+        // counted, through any owner (`Object`, `OutputStream`, the stream's own).
+        if r.name == "getClass"
+            && r.descriptor == "()Ljava/lang/Class;"
+            && receiver
+                .and_then(expect_ref)
+                .is_some_and(|marker| self.io_channel_streams.contains(marker))
+        {
+            return counted(self);
+        }
         let file_owner = r.owner.starts_with("java/io/")
             || r.owner.starts_with("java/nio/")
             || r.owner == "java/util/Scanner";
         // Review round 6 (R5-H4, R5-H6): the model answers for the JDK's own classes only. A
         // mod's subclass of a stream class, `StringReader` or `File` may override what the JDK
         // calls virtually (`skip` under `skipNBytes`, `getPath` under `FileInputStream(File)`),
-        // so every call on one, or naming one as a `File`, is counted (and, its tier being
-        // `Other`, sets the epoch). A stream whose constructor ran on a mod's object stays
-        // counted for good.
+        // so every call on one that runs a JDK body, or naming one as a `File`, is counted
+        // (and, its tier being `Other`, sets the epoch). Review round 7 (B3): a jar subclass of
+        // `FilterInputStream` is no exception (`library_dispatch::invoke_filter_stream`).
         if file_owner {
-            // A jar subclass of `FilterInputStream` is the one exception: the model forwards
-            // its inherited members to the stream it wraps exactly as JDK 25's
-            // `FilterInputStream` does, and counts every member whose JDK body would call one
-            // the subclass overrides (`library_dispatch::invoke_filter_stream`).
-            let filter_subclass = |rt: &Self, value: &Value| {
-                r.owner == "java/io/FilterInputStream"
-                    || jar_object::instance_key(value).is_some_and(|key| {
-                        rt.fields.contains_key(&format!(
-                            "{key}|java/io/FilterInputStream#inLjava/io/InputStream;"
-                        ))
-                    })
-            };
-            // Only a call the JVM sends to a JDK body counts: a member the mod's class declares
-            // itself runs as the mod's code (`Reader.read()` on a jar `Reader`), as it always
-            // did. And only a subclass of a concrete JDK class the model answers for: a mod's
-            // `InputStream`, `OutputStream`, `Reader` or `Writer` is no stream the model opens.
             let mod_receiver = receiver.is_some_and(|value| {
-                self.io_mod_object(value)
-                    && !filter_subclass(self, value)
-                    && self.io_mod_receiver_runs_jdk_body(r, value)
+                self.io_mod_object(value) && self.io_mod_receiver_runs_jdk_body(r, value)
             });
             let mod_file = crate::jdk_string_builder::parameters(&r.descriptor)
                 .into_iter()
@@ -37841,6 +37838,27 @@ impl<H: Host> Runtime<'_, H> {
                     return Ok(None);
                 };
                 if r.name == "<init>" {
+                    // Review round 7 (B7): JDK 25's constructors throw a bare NPE for a `null`
+                    // path (`File(String)`) or child (`File(String, String)`, `File(File,
+                    // String)`), a mod's `super(..)` call included; a `null` parent is no parent.
+                    let required = match r.descriptor.as_str() {
+                        "(Ljava/lang/String;)V" => args.first(),
+                        "(Ljava/lang/String;Ljava/lang/String;)V"
+                        | "(Ljava/io/File;Ljava/lang/String;)V" => args.get(1),
+                        _ => return Ok(None),
+                    };
+                    match required {
+                        Some(Value::Ref(None)) => {
+                            return Err(NativeError::UncaughtException {
+                                class: "java/lang/NullPointerException".into(),
+                                message: None,
+                                frame: None,
+                            });
+                        }
+                        Some(Value::Ref(Some(_))) => {}
+                        // A path text the model does not hold (a counted placeholder).
+                        _ => return self.host.unknown_operand_call(r).map(Some),
+                    }
                     // `UnixFileSystem.normalize`, and `resolve` against a
                     // parent (an empty one is `/`), as JDK 25's constructors.
                     let normal = |value: Option<&Value>| expect_ref(value?).map(|t| unix_normal(t));
@@ -37874,9 +37892,24 @@ impl<H: Host> Runtime<'_, H> {
                         }
                         _ => return Ok(None),
                     };
-                    if let Some(path) = path {
-                        self.io_paths.insert(marker, path);
-                    }
+                    // Review round 7: a parent the model holds no path for (a placeholder) is
+                    // counted, never dropped.
+                    let parent_known = match (r.descriptor.as_str(), args.first()) {
+                        ("(Ljava/io/File;Ljava/lang/String;)V", Some(Value::Ref(None)) | None) => {
+                            true
+                        }
+                        ("(Ljava/io/File;Ljava/lang/String;)V", Some(parent)) => {
+                            self.file_path(parent).is_some()
+                        }
+                        ("(Ljava/lang/String;Ljava/lang/String;)V", Some(parent)) => {
+                            matches!(parent, Value::Ref(_))
+                        }
+                        _ => true,
+                    };
+                    let Some(path) = path.filter(|_| parent_known) else {
+                        return self.host.unknown_operand_call(r).map(Some);
+                    };
+                    self.io_paths.insert(marker, path);
                     return Ok(Some(Value::Void));
                 }
                 let Some(display_path) = self.io_paths.get(&marker).cloned() else {
@@ -38348,6 +38381,8 @@ impl<H: Host> Runtime<'_, H> {
                         let value = self.new_object("java/io/FileOutputStream");
                         if let Some(stream) = jar_object::object_key(&value) {
                             self.io_open_writer(stream, Some(path), true)?;
+                            // A channel stream in JDK 25 (`getClass` counts, review round 7).
+                            self.io_channel_streams.insert(stream.to_owned());
                         }
                         value
                     }
@@ -38543,6 +38578,36 @@ impl<H: Host> Runtime<'_, H> {
                     // stream (#257's review); any other operand is not ours.
                     None => return null_reader_operand(args),
                 };
+                // Review round 7 (B5): the reader decodes UTF-8 only. A `Charset` other than
+                // UTF-8 is counted, as for `FileReader`; so is a charset *name* or a
+                // `CharsetDecoder` (JDK 25 resolves the name, and the decoder may be a mod's).
+                // The default charset is UTF-8 on JDK 18+ (JEP 400).
+                //
+                // The model's own UTF-8 `CharsetDecoder` (`charset_decoder.rs`, night-config's
+                // parser) is answered while the text decoded cleanly: then its error actions
+                // never act. Text holding a U+FFFD may be a malformed byte the model replaced
+                // where a `REPORT` decoder throws `MalformedInputException`, so it is counted.
+                let model_utf8_decoder = r.descriptor
+                    == "(Ljava/io/InputStream;Ljava/nio/charset/CharsetDecoder;)V"
+                    && args
+                        .get(1)
+                        .and_then(expect_ref)
+                        .is_some_and(|decoder| decoder.starts_with("charset-decoder/UTF-8/"))
+                    && !text.contains('\u{FFFD}')
+                    && !args
+                        .first()
+                        .and_then(expect_ref)
+                        .is_some_and(|stream| self.io_reader_errors.contains_key(stream));
+                if r.descriptor != "(Ljava/io/InputStream;)V" && !model_utf8_decoder {
+                    if r.descriptor != "(Ljava/io/InputStream;Ljava/nio/charset/Charset;)V" {
+                        return self.host.unknown_operand_call(r).map(Some);
+                    }
+                    if let Some(counted) =
+                        self.io_reject_non_utf8_charset(r, &r.descriptor, args)?
+                    {
+                        return Ok(Some(counted));
+                    }
+                }
                 if let Some(stream) = args.first().and_then(expect_ref).cloned() {
                     self.io_link_wrapper(&marker, &stream);
                 }
@@ -39346,6 +39411,29 @@ impl<H: Host> Runtime<'_, H> {
                 };
                 if self.reader_positions_unknown.contains(&marker) && r.name != "close" {
                     return self.host.unknown_operand_call(r).map(Some);
+                }
+                // Review round 7: `try (fis; isr; br)` closes `isr` after `br`'s `close`
+                // closed it. `BufferedReader` took the reader's text, so the reader is no
+                // longer in `string_readers`; its `close` is still a no-op in the JDK (a closed
+                // `StreamDecoder` returns at once), so it is answered when the reader is one of
+                // the JDK's own and a wrapper around it is closed.
+                if r.name == "close"
+                    && r.descriptor == "()V"
+                    && !self.string_readers.contains_key(&marker)
+                    && matches!(
+                        jar_object::marker_class(&marker),
+                        Some(
+                            "java/io/InputStreamReader"
+                                | "java/io/FileReader"
+                                | "java/io/BufferedReader"
+                        )
+                    )
+                    && self.io_stream_wraps.values().any(|inner| *inner == marker)
+                    && self.io_stream_closed(&marker)
+                    && !self.io_chain_counted(&marker)
+                {
+                    self.io_closed.insert(marker.clone());
+                    return Ok(Some(Value::Void));
                 }
                 if !self.string_readers.contains_key(&marker) {
                     return Ok(None);

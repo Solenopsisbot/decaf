@@ -770,8 +770,8 @@ fn stream_call(
         }
         let answer = if access == IO_CONSTRUCTOR {
             // Java still makes its stand-in; the session's object only names it, and every
-            // call on it is counted. Review round 3: it keeps the file it names, so the
-            // one-stream and whole-file rules see it open, and each later call marks it.
+            // call on it is counted. Review round 3: the file it names is unknown from now on
+            // (review round 7, B8: never "open" until Java collects the stand-in).
             let object = ctx.allocate(&call.owner)?;
             ctx.retain(&object);
             let Some(marker) = stream_marker(&object) else {
@@ -788,8 +788,8 @@ fn stream_call(
                     .then(|| ctx.stream_file(values.first()))
                     .flatten()
             });
+            ctx.register_counted_stream(&object);
             if let Some(path) = &file {
-                ctx.register_counted_stream(&object, path);
                 ctx.mark_file_unknown(path);
             }
             s.counted_streams.insert(marker.clone(), file);
@@ -1603,7 +1603,11 @@ mod tests {
             ("r6ProxyWatch", 1),
             ("r6ProxyAttributes", 1),
             ("r6SneakyFile", 1),
-            ("r6DirReads", 2),
+            ("r6DirReads", 3),
+            // Review round 7: a file read after the reader open on it was (or was not)
+            // collected. (`toRealPath` with null options is counted too, but a `Path` has a
+            // placeholder.)
+            ("r7Collected", 1),
         ];
         const PROBES: &[(&str, &str, Counts, Option<Counts>)] = &[
             // Round 4 first, filled in from the table as run.
@@ -1725,7 +1729,7 @@ mod tests {
             ("r6TwoReaders", "104,-1", &[], None),
             (
                 "r6DirReads",
-                "decaf.rt.Refused|decaf.rt.Refused",
+                "decaf.rt.Refused|decaf.rt.Refused|decaf.rt.Refused",
                 &[
                     (
                         "java/nio/file/Files#readAllBytes(Ljava/nio/file/Path;)[B",
@@ -1735,9 +1739,57 @@ mod tests {
                         "java/nio/file/Files#readAllLines(Ljava/nio/file/Path;)Ljava/util/List;",
                         1,
                     ),
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
                 ],
                 None,
             ),
+            // Review round 7 (JDK 25 in FileProbe's comments): B2's interface `getClass`
+            // references and B5's Latin-1 reader and B7's null `File` run through the JDK's own
+            // classes, exactly. B6a's null options and B8's collected reader are counted, the
+            // latter the same before and after the collection.
+            (
+                "r7InterfaceGetClass",
+                "java.io.FileOutputStream|java.io.FileOutputStream",
+                &[],
+                None,
+            ),
+            (
+                "r7RealPathNull",
+                "opened|opened",
+                &[(
+                    "java/nio/file/Path#toRealPath([Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;",
+                    2,
+                )],
+                None,
+            ),
+            (
+                "r7Collected",
+                "false|decaf.rt.Refused",
+                &[
+                    ("java/lang/System#gc()V", 5),
+                    ("java/lang/Thread#sleep(J)V", 5),
+                    (
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            ("r7ReaderCharset", "233", &[], None),
+            (
+                "r7FileNull",
+                "java.lang.NullPointerException: null",
+                &[],
+                None,
+            ),
+            ("r7TryThree", "line", &[], None),
             (
                 "r6LinesExec",
                 "[a, b]|[]|[a, b]|[a, b]|[, ]|[x]|true,false",

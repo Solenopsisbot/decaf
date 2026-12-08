@@ -219,18 +219,26 @@ apply the same rules, and anything they do not answer under them is counted.
    when wrapped. Wrapping a stream a second time, wrapping a closed one or one already read
    or written is counted and poisons the inner stream, its chain and its file (the JDK's
    `BufferedWriter`/`InputStreamReader` buffers make the later text depend on what the
-   model does not track). In the interpreter a `FilterInputStream` (`BufferedInputStream`,
-   `DataInputStream`, `PushbackInputStream`) over a file-backed stream counts at its
-   constructor; over a memory or resource stream it is linked like any wrapper, and a call
-   after it was closed answers only `close`. A jar subclass of `FilterInputStream` still
-   forwards to what it wraps, but a bulk read through a jar override of `read([BII)I` and
-   `skip`/`mark`/`reset` over a buffering filter count and poison the chain. HotSpot runs
-   these filters as the real JDK classes over its stand-ins, so they stay exact there.
+   model does not track). In the interpreter a JDK `FilterInputStream` (`BufferedInputStream`,
+   `DataInputStream`, `PushbackInputStream`, exact class) is modelled only over a chain with
+   no file, no null stream and no jar class in it, with a buffer size above zero: its
+   constructor counts otherwise. Over a memory or resource stream it is linked like any
+   wrapper, `skip`/`mark`/`reset` over a buffering filter count, and a call after it was
+   closed answers only `close`. Round 7 removed the jar-subclass forwarding: every call on a
+   jar `FilterInputStream` subclass (any package, the default one included) that would run a
+   JDK body (its constructor, `read`, `skip`, `available`, `close`, `mark`, `reset`) is
+   counted, because an override at any layer or a reassigned `in` field changes which bytes
+   come back and the model cannot prove it follows them. A jar filter's own methods still run.
+   HotSpot runs these filters as the real JDK classes over its stand-ins, so they stay exact
+   there.
 5. **Streams across invocations.** The interpreter's stream tables end with its invocation.
    A stream still open when `persist_io_state` runs leaves its file unknown and is poisoned (a
    `?poisoned:<marker>` row): every later call on it is counted. HotSpot's streams are Java
-   objects whose session keeps their tables, so they stay exact; a writer Java collects before
-   it was closed leaves its file unknown (the JDK flushed some of it, in 8192-byte blocks).
+   objects whose session keeps their tables, so they stay exact; a stream Java collects before
+   it was closed leaves its file unknown (a writer's JDK buffer flushed some of it, in 8192-byte
+   blocks; a reader's file stays held until then). Round 7 made this independent of GC timing:
+   a stream whose open was counted never registers its path, and its file is marked unknown
+   when it opens, so no answer depends on when, or whether, the collector runs.
 6. **Open, copy and link options** (round 6, `io_epoch::option_allowed`). A member taking
    `OpenOption`, `CopyOption` or `LinkOption` varargs is answered only when every option is
    on that member's list; anything else (`DELETE_ON_CLOSE`, `NOFOLLOW_LINKS` off a stat, a
@@ -247,7 +255,9 @@ apply the same rules, and anything they do not answer under them is counted.
    honoured by the JDK and counted. The list is keyed by member and descriptor; the stats (`exists`, `notExists`, `isDirectory`, `isRegularFile`,
    `readAttributes`, `getAttribute`, `getLastModifiedTime`, `getPosixFilePermissions`,
    `getOwner`) and `Path.toRealPath` take `NOFOLLOW_LINKS`, exact because the model keeps no
-   symbolic links.
+   symbolic links. A null option array or a null element (round 7) is counted on both sides
+   rather than thrown: the JDK's `NullPointerException` text there names a JDK local
+   (`"<local2>"` is null) or is empty, depending on the member.
 
 Where the JDK's text depends on what the model does not keep (an OS `strerror`, a path's
 resolution), the call is counted. No mark ever goes away: not by a truncating open, a write

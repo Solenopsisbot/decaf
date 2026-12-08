@@ -208,6 +208,16 @@ public final class Rewrite {
         }
 
         public void finish(ClassBuilder builder) {
+            // Review round 7: the class is done, so its superclass leaves this thread (a pass
+            // that throws first is overwritten by the next `forClass`).
+            try {
+                forwarders(builder);
+            } finally {
+                SUPERCLASS.remove();
+            }
+        }
+
+        private void forwarders(ClassBuilder builder) {
             if (forwarders == null || forwarders.isEmpty()) return;
             int access = isInterface && majorVersion < 53 ? ClassFile.ACC_PUBLIC : ClassFile.ACC_PRIVATE;
             for (Forwarder f : forwarders) {
@@ -577,7 +587,13 @@ public final class Rewrite {
         // JDK class too, through a forwarder (`FileStreams.classOf`). The forwarder reads the
         // site's name, so a passed JDK member gets its own `Site`: `site`'s JDK fast path
         // returns the shared, nameless `PASS_SITE` (optplan3).
-        if (site.action == Action.PASS && h.kind() == DirectMethodHandleDesc.Kind.VIRTUAL
+        // Review round 7 (B2): through an interface too (`Closeable::getClass`,
+        // `AutoCloseable::getClass` are INTERFACE_VIRTUAL handles). No SPECIAL or STATIC handle
+        // can reach a stand-in: `getClass` is not static, and `super::getClass` runs on `this`,
+        // a mod class, which no `new` swap ever makes a stand-in.
+        if (site.action == Action.PASS
+                && (h.kind() == DirectMethodHandleDesc.Kind.VIRTUAL
+                        || h.kind() == DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL)
                 && h.methodName().equals("getClass") && h.lookupDescriptor().equals("()Ljava/lang/Class;")) {
             return new Site(h.owner().descriptorString().substring(1, h.owner().descriptorString().length() - 1),
                     "getClass", "()Ljava/lang/Class;", Action.PASS, 0);

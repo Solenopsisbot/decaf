@@ -21,11 +21,12 @@
 //! * `CodingErrorAction.IGNORE`/`REPLACE`/`REPORT` print their names.
 //!
 //! The decoding itself is the host's `InputStreamReader` model, which reads the
-//! stream's text. Named departure: that model decodes invalid UTF-8 with
-//! replacement characters, where a `REPORT` decoder makes the JDK's read throw
-//! `MalformedInputException`. The files the model writes, and the jar
-//! resources a config ships, are valid UTF-8, where the two agree. A decoder
-//! of any other charset, and the decoder's `decode` methods, stay counted.
+//! stream's text. That model decodes invalid UTF-8 with replacement characters,
+//! where a `REPORT` decoder makes the JDK's read throw `MalformedInputException`,
+//! so (review round 7) a reader built with a decoder over text holding a U+FFFD is
+//! counted; the files the model writes, and the jar resources a config ships, are
+//! valid UTF-8 and stay answered. A decoder of any other charset, a mod's decoder,
+//! and the decoder's `decode` methods stay counted.
 
 use super::*;
 

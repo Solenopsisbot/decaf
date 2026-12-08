@@ -588,11 +588,27 @@ impl<H: Host> Runtime<'_, H> {
         jar_object::object_key(value).is_some_and(|key| self.io_mod_class_marker(key))
     }
 
-    /// [`Self::io_mod_object`] for an object marker (`demo/EvilFIS#3`). Plain text such as a
-    /// path `config/a#1` names no jar class, so it is never one.
+    /// [`Self::io_mod_object`] for an object marker (`demo/EvilFIS#3`, or `EvilFIS#3` for a
+    /// class in the default package: review round 7, B1). Plain text such as a path
+    /// `config/a#1` names no jar class, so it is never one.
     pub(crate) fn io_mod_class_marker(&self, marker: &str) -> bool {
-        jar_object::packaged_key_class(marker)
+        jar_object::key_class(marker)
             .is_some_and(|class| self.has_class(class) || self.linked.contains_key(class))
+    }
+
+    /// The first JDK class above the jar class `class` (`java/io/FilterInputStream` for a
+    /// mod's `class LittleEndian extends FilterInputStream`), `None` when the walk ends without
+    /// one.
+    pub(crate) fn io_jdk_base(&self, class: &str) -> Option<String> {
+        let mut current = class.to_owned();
+        for _ in 0..64 {
+            match self.class(&current) {
+                Some(file) if !file.super_name.is_empty() => current = file.super_name.clone(),
+                Some(_) => return None,
+                None => return Some(current),
+            }
+        }
+        None
     }
 
     /// Review round 6 (R5-H4): whether a call `r` on `value`, a mod's object, would run a JDK
@@ -603,8 +619,7 @@ impl<H: Host> Runtime<'_, H> {
     /// only normalise the path text and call nothing a subclass can override, so the
     /// `super(..)` call stays answered (HotSpot runs the JDK's own there too).
     pub(crate) fn io_mod_receiver_runs_jdk_body(&self, r: &MethodRef, value: &Value) -> bool {
-        let Some(class) = jar_object::object_key(value).and_then(jar_object::packaged_key_class)
-        else {
+        let Some(class) = jar_object::object_key(value).and_then(jar_object::key_class) else {
             return false;
         };
         if r.name != "<init>"
@@ -614,14 +629,9 @@ impl<H: Host> Runtime<'_, H> {
         {
             return false;
         }
-        let mut current = class.to_owned();
-        for _ in 0..64 {
-            match self.class(&current) {
-                Some(file) if !file.super_name.is_empty() => current = file.super_name.clone(),
-                Some(_) => return false,
-                None => break,
-            }
-        }
+        let Some(current) = self.io_jdk_base(class) else {
+            return false;
+        };
         if r.name == "<init>" && current == "java/io/File" {
             return false;
         }
@@ -636,26 +646,45 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// Review round 6 (R5-H1): whether every option `r` takes in `args` is on
-    /// [`option_allowed`]'s list for `r`. A `null` element passes: JDK 25 throws its
-    /// `NullPointerException` before anything opens, which the model answers. Anything that is
-    /// not one of the JDK's constants (a mod's option, a placeholder) does not.
+    /// [`option_allowed`]'s list for `r`. Anything that is not one of the JDK's constants (a
+    /// mod's option, a placeholder) is not. Review round 7 (B6): neither is a `null` option
+    /// array or a `null` element. The JDK throws its own `NullPointerException` for them, at a
+    /// point and with a text that differ by member (`Files.exists` reads the array's length,
+    /// `Files.copy(InputStream, ..)` names "options contains 'null'"), so the call is counted;
+    /// the one exception is a `null` element of `copy`/`move` and of the `Path` writers, whose
+    /// models throw it exactly.
     pub(crate) fn io_options_allowed(&self, r: &MethodRef, args: &[Value]) -> bool {
         for (param, value) in crate::jdk_string_builder::parameters(&r.descriptor)
             .into_iter()
             .zip(args)
         {
-            if !option_array_param(param)
-                || *value == Value::Ref(None)
-                || self.io_empty_array(value)
-            {
+            if !option_array_param(param) {
+                continue;
+            }
+            if *value == Value::Ref(None) {
+                return false;
+            }
+            if self.io_empty_array(value) {
                 continue;
             }
             let Some(elements) = self.owned_array(value) else {
                 return false;
             };
+            // `Files.copy` and `Files.move` model a `null` element exactly (`files_copy.rs`:
+            // "options contains 'null'" for a stream source; `files_move.rs`: a bare NPE, the
+            // `files_copy` and `files_move` fixtures), and so do the writers taking a `Path`
+            // and `OpenOption`s (`open_options.rs`: a bare NPE, after a `READ` that comes first
+            // in the array; the `open_options` fixture). Their `null` *array* is still counted
+            // above: `copy`/`move` read it as no options, where JDK 25 throws.
+            let null_modelled = r.owner == "java/nio/file/Files"
+                && (matches!(r.name.as_str(), "copy" | "move")
+                    || (matches!(
+                        r.name.as_str(),
+                        "newOutputStream" | "newBufferedWriter" | "write" | "writeString"
+                    ) && r.descriptor.starts_with("(Ljava/nio/file/Path;")));
             for element in elements.iter() {
                 match element {
-                    Value::Ref(None) => {}
+                    Value::Ref(None) if null_modelled => {}
                     Value::Ref(Some(text))
                         if text.strip_prefix("enum/").is_some_and(|option| {
                             option_allowed(&r.owner, &r.name, &r.descriptor, option)

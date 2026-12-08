@@ -153,11 +153,12 @@ public class Round6 {
       +","+quiet(()->Files.readAllLines(D.resolve("dir")));
   }
 
-  /** R5-M1: `readAllLines` splits as `BufferedReader.readLine` does. */
+  /** R5-M1: `readAllLines` splits as `BufferedReader.readLine` does (each list's size first). */
   public static String lines() throws IOException {
     StringBuilder out=new StringBuilder();
     for (String text : new String[] {"a\nb\n", "", "a\r\nb", "a\rb\r", "\n", "\n\n", "a\r\n\r\nb\r\n", "x\r"}) {
-      out.append(Files.readAllLines(file("l.txt",text))).append('|');
+      List<String> lines=Files.readAllLines(file("l.txt",text));
+      out.append(lines.size()).append(lines).append('|');
     }
     return out.toString();
   }

@@ -809,7 +809,82 @@ public final class FileProbe {
     public static String r6DirReads() throws Exception {
         Files.createDirectories(Path.of("config/h6-fs-r6-dir"));
         return opened(() -> Files.readAllBytes(Path.of("config/h6-fs-r6-dir")).length) + "|"
-                + opened(() -> Files.readAllLines(Path.of("config/h6-fs-r6-dir")));
+                + opened(() -> Files.readAllLines(Path.of("config/h6-fs-r6-dir"))) + "|"
+                + opened(() -> Files.readString(Path.of("config/h6-fs-r6-dir")));
+    }
+
+    /**
+     * Review round 7 (B2): `getClass` as an interface method reference reports the stand-in's
+     * JDK class too (JDK 25: "java.io.FileOutputStream" twice; round 6 leaked
+     * `FileStreams$Output`).
+     */
+    public static String r7InterfaceGetClass() throws Exception {
+        java.util.function.Function<java.io.Closeable, Class<?>> closeable = java.io.Closeable::getClass;
+        java.util.function.Function<AutoCloseable, Class<?>> auto = AutoCloseable::getClass;
+        try (var out = new FileOutputStream("config/h6-fs-r7-class.bin")) {
+            return closeable.apply(out).getName() + "|" + auto.apply(out).getName();
+        }
+    }
+
+    /** Review round 7 (B6a): `toRealPath` with a null option array or option (JDK 25: NPE). */
+    public static String r7RealPathNull() throws Exception {
+        return opened(() -> Path.of("config").toRealPath((java.nio.file.LinkOption[]) null)) + "|"
+                + opened(() -> Path.of("config").toRealPath((java.nio.file.LinkOption) null));
+    }
+
+    private static void leakReader(Path p) throws Exception {
+        var reader = new FileReader(p.toFile());
+        reader.read();
+    }
+
+    /**
+     * Review round 7 (B8): a reader left open, then collected (or not). Its file's read is
+     * counted either way: while the reader is open (rule 4) and after it was collected (the
+     * file stays unknown), so the answer does not depend on GC timing. The stat of another file
+     * in between carries any collected marker to the session (JDK 25: "true|opened"); Decaf
+     * counts `System.gc` and `Thread.sleep`, which set the epoch, so the stat is counted too.
+     */
+    public static String r7Collected() throws Exception {
+        Path p = Path.of("config/h6-fs-r7-gc.txt");
+        Files.writeString(p, "gc");
+        Files.writeString(Path.of("config/h6-fs-r7-other.txt"), "o");
+        leakReader(p);
+        for (int i = 0; i < 5; i++) {
+            System.gc();
+            Thread.sleep(20);
+        }
+        String other = String.valueOf(Files.exists(Path.of("config/h6-fs-r7-other.txt")));
+        return other + "|" + opened(() -> Files.readString(p));
+    }
+
+    /** Review round 7 (B5): the JDK's own InputStreamReader decodes Latin-1 (JDK 25: 233). */
+    public static String r7ReaderCharset() throws Exception {
+        Path p = Path.of("config/h6-fs-r7-latin.txt");
+        Files.write(p, new byte[] {(byte) 0xE9, 'a'});
+        try (var reader = new InputStreamReader(new FileInputStream(p.toFile()), StandardCharsets.ISO_8859_1)) {
+            return String.valueOf(reader.read());
+        }
+    }
+
+    /** Review round 7 (B7): `new File((String) null)` is the JDK's NPE. */
+    public static String r7FileNull() {
+        try {
+            return new File((String) null).getPath();
+        } catch (NullPointerException e) {
+            return failure(e);
+        }
+    }
+
+    /** Review round 7: `try (fis; isr; br)` (JDK 25: "line"). */
+    public static String r7TryThree() throws Exception {
+        Path p = Path.of("config/h6-fs-r7-try.txt");
+        Files.writeString(p, "line\nnext\n");
+        var fis = new FileInputStream(p.toFile());
+        var isr = new InputStreamReader(fis);
+        var br = new BufferedReader(isr);
+        try (fis; isr; br) {
+            return br.readLine();
+        }
     }
 
     /** R5-M1: `readAllLines` as `BufferedReader.readLine`, and `isExecutable`. */

@@ -33,3 +33,14 @@ count. JDK 25's answers for the counted ones are in the method comments.
 rm -rf hon6 && mkdir -p config mods
 "$J/javac" --release 21 demo/Round6.java && "$J/java" -cp . demo.Round6
 ```
+
+`Round7.java` is review round 7 (stacked and reassigned jar filters, JDK filters with a bad size
+or a null stream, non-UTF-8 readers, null option arrays, null `File` paths, a three-resource
+try, the class of `Files.newOutputStream`); `R7Default.java` is the default-package mod
+subclasses. Each prints `probe=answer`, the lines of `java25-round7.txt`; the test checks the
+probes Decaf answers against those lines and lists the counted calls for the rest.
+```sh
+rm -rf hon7 && mkdir -p config mods
+"$J/javac" --release 21 demo/Round7.java R7Default.java
+"$J/java" -cp . demo.Round7 && "$J/java" -cp . R7Default
+```

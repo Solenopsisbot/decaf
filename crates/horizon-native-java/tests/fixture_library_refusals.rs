@@ -198,6 +198,20 @@ public class Probe {
         byte[] all = new java.io.ByteArrayInputStream(data, 2, 3).readAllBytes();
         return first + "|" + second + "|" + rest[0] + rest[1] + "|" + last + "|" + end + "|" + eof + "|" + all.length + all[0];
     }
+    /** The JDK's own filters over an in-memory stream, read the way `LittleEndian` reads. */
+    public static String jdkFilters() throws Exception {
+        byte[] data = {1, 2, (byte) 0xff, 0x7f, 9, 8, 7};
+        java.io.DataInputStream in = new java.io.DataInputStream(
+            new java.io.BufferedInputStream(new java.io.ByteArrayInputStream(data)));
+        int first = in.read() | (in.read() << 8);
+        byte[] rest = new byte[3];
+        int n = in.read(rest, 0, 3);
+        int last = in.read();
+        int next = in.read();
+        int end = in.read();
+        in.close();
+        return first + "|" + n + ":" + rest[0] + "," + rest[1] + "," + rest[2] + "|" + last + "|" + next + "|" + end;
+    }
 
     // --- proxies --------------------------------------------------------------
     public interface Config {
@@ -618,10 +632,33 @@ fn simple_entries_keep_their_key_and_value() {
     assert_eq!(probe("entries", "entries"), "a1|a5|1|uoe");
 }
 
+/// Review round 7 (B3, "remove before refine"): a jar subclass of `FilterInputStream`
+/// (emotecraft's `LittleEndianInputStream`) is counted from its `super(..)` call on, since the
+/// JDK routes its inherited members through the subclass's overrides and its live `in` field.
+/// JDK 25 prints "513|32767|98|7|-1|eof|3-1"; the interpreter refuses at the first use of a
+/// counted read. The JDK's own filters over an in-memory stream are still answered.
 #[test]
-fn filter_streams_read_through_the_stream_they_wrap() {
-    // emotecraft's `LittleEndianInputStream` over a `BufferedInputStream`.
-    assert_eq!(probe("streams", "streams"), "513|32767|98|7|-1|eof|3-1");
+fn jar_filter_streams_count_and_jdk_filters_over_memory_answer() {
+    let fixture = Fixture::build("streams", &[("demo/Probe.java", REFLECTION)]);
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let result = fixture.jar.invoke_method_with_args(
+        "demo/Probe",
+        "streams",
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    );
+    assert!(result.is_err(), "{result:?}");
+    let counted = host.unknown_host_calls();
+    assert!(
+        counted
+            .iter()
+            .any(|(call, _)| call.starts_with("java/io/FilterInputStream#<init>(")),
+        "{counted:?}"
+    );
+    // JDK 25: 513|3:-1,127,9|8|7|-1.
+    assert_eq!(fixture.text("jdkFilters"), "513|3:-1,127,9|8|7|-1");
 }
 
 #[test]
