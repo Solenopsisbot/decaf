@@ -1581,16 +1581,6 @@ impl HostContext<'_, '_> {
         })
     }
 
-    /// Record an unknown host call when HotSpot downgrades a host answer whose exact runtime class
-    /// is missing from the shim surface (or blocked by unguarded library defaults) into a `#705`
-    /// counted placeholder.
-    pub fn record_unknown_host_call(&mut self, r: &MethodRef) -> Result<(), NativeError> {
-        self.guarded(|cx| {
-            let _ = cx.runtime.host.unknown_host_call(r)?;
-            Ok(())
-        })
-    }
-
     /// Invoke a prebound member. A constructor accepts either an already
     /// allocated receiver or `None` for a fresh allocation of its owner.
     pub fn call(

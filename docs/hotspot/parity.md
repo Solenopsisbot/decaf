@@ -432,23 +432,25 @@ the real `CompletableFuture` fix:
   on `DeferredWork declared CompletableFuture: no shim class` is gone now that `DeferredWork` materializes as a real JDK
   `new CompletableFuture<>()`.
 
-### Round 6 session pinning, `DeferredWorkQueue` fidelity, and spliterator removal (`hotspot-gamemodels-r2`)
+### Round 6 session pinning, `DeferredWorkQueue` fidelity, spliterator removal, and `hotspot-modmeta` rebase (`hotspot-gamemodels-r2`)
 
-Round 6 added ONE general session-pinning mechanism (`State::session_pins` + `PinPolicy` on every `ExactShimEntry`,
-subsuming `hotspot-modmeta`'s `loader_pins`) so static final singletons (`ByteBufCodecs.*`, `Registries.*`,
-`NeoForgeRegistries$Keys.*`), registered `AttachmentType`s, and `FMLLoader` keep exact identity under allocation
-pressure and inter-stage GC (while dynamic `ResourceKey.create` stays weak, matching real `ResourceKey.VALUES`),
-fixed `DeferredWork` `CompletableFuture` to match NeoForge 26.3.0.101 `DeferredWorkQueue` (monotonic per-host serials,
-`State::deferred_pins` until `run_work` without orphaning `Bridge.IDS`, completing exceptionally without swallowing
-`decaf.rt.Refused`), deleted the `Rewrite.java` `spliterator()` intercept (restoring `Policy` enforcement on
-`DirectoryStream#spliterator()`), removed `MappedRegistry`/`DefaultedMappedRegistry` from the exact allow-list so all
-`spliterator`/`forEach` paths refuse cleanly as `#705` placeholders with zero exceptions in `auditAllowlist`, added a
-defense-in-depth `is_verified_exact_shim` check before `alloc_object` (which surfaced and audited the `final record`
-`CustomPacketPayload$TypeAndCodec`), deleted the dead `$$Impl` branch in `require_carrier`, made `auditAllowlist` fail
-hard on load errors, and cleared `Bridge.IDS` on `install` as well as `scope`. Saved as
+Round 6 rebased `hotspot-gamemodels-r2` onto `origin/hotspot` (`fca5aff28`, after `hotspot-modmeta` merged), added ONE
+general session-pinning mechanism (`State::session_pins` + `PinPolicy` on every `ExactShimEntry`, folding in
+`LOADER_EXACT_SHIMS` and replacing `hotspot-modmeta`'s `loader_pins`) so static final singletons (`ByteBufCodecs.*`,
+`Registries.*`, `NeoForgeRegistries$Keys.*`), registered `AttachmentType`s, `FMLLoader`, and Fabric Loader singletons
+(`ModContainerImpl`, `V1ModMetadata`, `BuiltinMetadataWrapper`, `ModOriginImpl`, `SemanticVersionImpl`) keep exact
+identity under allocation pressure and inter-stage GC (while dynamic `ResourceKey.create` stays weak, matching real
+`ResourceKey.VALUES`), fixed `DeferredWork` `CompletableFuture` to match NeoForge 26.3.0.101 `DeferredWorkQueue`
+(monotonic per-host serials, `State::deferred_pins` until `run_work` without orphaning `Bridge.IDS`, completing
+exceptionally without swallowing `decaf.rt.Refused`), deleted the `Rewrite.java` `spliterator()` intercept (restoring
+`Policy` enforcement on `DirectoryStream#spliterator()`), removed `MappedRegistry`/`DefaultedMappedRegistry` from the
+exact allow-list so all `spliterator`/`forEach` paths refuse cleanly as `#705` placeholders with zero exceptions in
+`auditAllowlist`, added a defense-in-depth `is_verified_exact_shim` check before `alloc_object` (which surfaced and
+audited the `final record` `CustomPacketPayload$TypeAndCodec`), deleted the dead `$$Impl` branch in `require_carrier`,
+made `auditAllowlist` fail hard on load errors, and cleared `Bridge.IDS` on `install` as well as `scope`. Saved as
 `parity-hotspot-gamemodels-r6.json`:
 
-| Grade | Rebased R2 (`e6e55d26f`) | R3 (`13b5a12a7`) | R4 (`72c641000`) | R5 (`340832626`) | **R6 (`hotspot-gamemodels-r2`)** |
+| Grade | Rebased R2 (`e6e55d26f`) | R3 (`13b5a12a7`) | R4 (`72c641000`) | R5 (`340832626`) | **R6 (`hotspot-gamemodels-r2`, on `fca5aff28`)** |
 |---|---|---|---|---|---|
 | MATCH | 25 | 22 | 22 | 20 | **21** |
 | HOTSPOT_BETTER | 0 | 0 | 0 | 0 | 0 |
@@ -460,8 +462,8 @@ hard on load errors, and cleared `Bridge.IDS` on `install` as well as `scope`. S
 | PROCESS_FAILURE | 0 | 0 | 0 | 0 | 0 |
 | UNSTABLE | 0 | 0 | 0 | 0 | 0 |
 
-Three rows changed vs Round 5 (zero regressions from removing `MappedRegistry`/`DefaultedMappedRegistry`, plus both
-`FMLLoader` rows recovered):
+Four rows changed vs Round 5 (zero regressions from removing `MappedRegistry`/`DefaultedMappedRegistry`, both
+`FMLLoader` rows recovered, and `lithium` reflects `hotspot-modmeta` exact-mode counts on non-exact containers):
 
 - **`neoforge/BadOptimizations-2.4.1-26.3-forge.jar`**: `HOTSPOT_WORSE` → **`MATCH`** (`ran-clean`, 0 counts) —
   recovered by adding `FMLLoader` as a pinned exact identity singleton (`FMLLoader.current`).
@@ -470,6 +472,9 @@ Three rows changed vs Round 5 (zero regressions from removing `MappedRegistry`/`
 - **`fabric/runes-fabric-1.3.2+26.3.jar`**: `NOT_REACHED` → `NOT_REACHED` — identical grade, stops, and registrations;
   adds 1 honest `BuiltInRegistries#SOUND_EVENT` unpaired count now that `MappedRegistry`/`DefaultedMappedRegistry` are
   counted `#705` placeholders on HotSpot.
+- **`fabric/lithium-fabric-0.26.4+mc26.3.jar`**: `HOTSPOT_WORSE` → `HOTSPOT_WORSE` — identical grade and stops; adds
+  16 `ModMetadata#containsCustomValue(Ljava/lang/String;)Z` counts from rebasing onto `fca5aff28` (`hotspot-modmeta`
+  exact mode counting `containsCustomValue` on non-exact/builtin containers during `getAllMods()` traversal).
 
 ## Triage of the 7 December board
 

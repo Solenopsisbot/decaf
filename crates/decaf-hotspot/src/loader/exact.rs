@@ -22,9 +22,9 @@
 //! these impl classes) the run keeps the interpreter's loader model, and a handle of one of the
 //! exact kinds never crosses: the bridge counts it instead of making a `$$Impl` carrier.
 //!
-//! This is the loader half of the explicit exact-shim allow-list `hotspot-gamemodels-r2` keeps
-//! for game models (`is_verified_exact_shim` there). When that lands, its gate takes these
-//! entries as they are.
+//! These loader classes are folded into the bridge's single verified exact-shim allow-list
+//! (`bridge::EXACT_SHIM_IDENTITY_OBJECT` / `is_verified_exact_shim`) and pinned for the session
+//! through the unified `State::session_pins` mechanism.
 
 use crate::facts::Facts;
 use horizon_native_java::HostKind;
@@ -72,7 +72,7 @@ pub const LOADER_EXACT_SHIMS: &[ExactShim] = &[
               ModContainerImpl.getMetadata returns that object for the run's lifetime. It \
               overrides none of equals, hashCode and toString, so the JVM's identity answers \
               on the shim object are the real ones (identity itself is kept by the bridge's \
-              strong pin, `State::pin_loader_singleton`).",
+              strong session pin, `State::session_pins`).",
     },
     ExactShim {
         class: BUILTIN_METADATA_WRAPPER,

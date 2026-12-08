@@ -533,7 +533,7 @@ impl StdHost {
             },
             ("getVersion", "()Lnet/fabricmc/loader/api/Version;", []) => field("version")
                 .and_then(|v| v.as_str())
-                .and_then(exact_version),
+                .and_then(|text| exact_version(id, text)),
             _ => None,
         };
         match answer {
@@ -569,11 +569,10 @@ impl StdHost {
 }
 
 /// `getVersion()`'s object, only where it crosses as the class Fabric builds for `text`: the
-/// version handle's class rule must name it exactly (`hotspot-gamemodels-r2` makes it
-/// `SemanticVersionImpl`). Until then, and for every text `fabric_version.rs` does not parse
-/// (`StringVersion`), the call is counted.
-fn exact_version(text: &str) -> Option<Value> {
-    let value = crate::runtime::fabric_version::version_value(text)?;
+/// version handle's class rule must name it exactly (`SemanticVersionImpl`, canonical per mod id).
+/// For every text `fabric_version.rs` does not parse (`StringVersion`), the call is counted.
+fn exact_version(id: &str, text: &str) -> Option<Value> {
+    let value = crate::runtime::fabric_version::mod_version(id, text)?;
     match &value {
         Value::Host(handle) if handle.class().is_some() => Some(value),
         _ => None,

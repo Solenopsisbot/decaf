@@ -1028,6 +1028,9 @@ impl State {
         let Value::Host(handle) = value else {
             return false;
         };
+        if self.loader_exact && crate::loader::exact::is_loader_singleton_kind(handle.kind()) {
+            return true;
+        }
         if let Some(exact) = handle.class()
             && let Some(entry) = exact_shim_entry(exact)
         {
@@ -3456,8 +3459,8 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     },
     ExactShimEntry {
         class: "net/fabricmc/loader/impl/util/version/SemanticVersionImpl",
-        pin: PinPolicy::ValueObject(
-            "not pinned: value-semantics SemanticVersionImpl (toString/equals/hashCode are shim bridge stubs)",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.version / BuiltinModMetadata.version in FabricLoaderImpl for JVM lifetime (Version.parse is counted, so every live SemanticVersionImpl handle is a mod metadata version)",
         ),
         why: "super=util/version/SemanticVersionImpl, ifaces=[SemanticVersion]; toString/equals/hashCode are shim bridge stubs in 70d9b323f/fabric",
     },
@@ -3519,6 +3522,34 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
 /// Every entry carries an explicit [`PinPolicy`] stating where its real-game counterpart is
 /// strongly reachable (or why it is weak/unpinned in the real game).
 pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/ModContainerImpl",
+        pin: PinPolicy::Always(
+            "pinned: reachable from FabricLoaderImpl.mods / modMap for JVM lifetime",
+        ),
+        why: "Fabric Loader 0.20.1 container impl (loader/exact.rs); toString is host-answered, equals/hashCode are Object's, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/V1ModMetadata",
+        pin: PinPolicy::Always(
+            "pinned: reachable from ModContainerImpl.info in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 schema-1 metadata impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper",
+        pin: PinPolicy::Always(
+            "pinned: reachable from builtin ModContainerImpl.info in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "Fabric Loader 0.20.1 builtin metadata wrapper (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/ModOriginImpl",
+        pin: PinPolicy::Always(
+            "pinned: reachable from ModContainerImpl.origin in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 mod origin impl (loader/exact.rs); toString is host-answered, equals/hashCode are Object's, 0 non-shim defaults",
+    },
     ExactShimEntry {
         class: "net/neoforged/fml/loading/FMLLoader",
         pin: PinPolicy::Always("pinned: reachable from static AtomicReference FMLLoader.current"),
@@ -4972,6 +5003,14 @@ mod lock_tests {
             assert!(
                 super::is_verified_exact_shim(verified),
                 "{verified} should be in verified exact-shim allow-list"
+            );
+        }
+        // Every loader exact shim from loader/exact.rs is folded into the unified allow-list.
+        for shim in crate::loader::exact::LOADER_EXACT_SHIMS {
+            assert!(
+                super::is_verified_exact_shim(shim.class),
+                "LOADER_EXACT_SHIMS entry {} must be in unified exact-shim allow-list",
+                shim.class
             );
         }
         // Every allow-list entry carries a non-empty justification and pin annotation.

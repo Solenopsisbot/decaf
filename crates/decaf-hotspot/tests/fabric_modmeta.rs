@@ -530,16 +530,12 @@ public class Counted implements DedicatedServerModInitializer {
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
 
     // 3. What stays counted, each once, under the member the shim stub names.
+    // (`modmeta_full`'s `getVersion()` now answers exact `SemanticVersionImpl` with 0 counts.)
     let report = launch(&inputs, "server", &jars);
     let counts = counted(&report);
     assert_eq!(
         counts,
         BTreeMap::from([
-            (
-                "net/fabricmc/loader/impl/metadata/V1ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version;"
-                    .to_owned(),
-                1
-            ),
             (
                 "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper#getContact()Lnet/fabricmc/loader/api/metadata/ContactInformation;"
                     .to_owned(),
