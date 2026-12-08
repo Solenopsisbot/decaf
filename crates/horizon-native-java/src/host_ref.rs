@@ -1024,6 +1024,10 @@ const CLASS_SIDES: &[(HostKind, &ClassSide)] = &[
         HostKind::Registry,
         &crate::host_registry::REGISTRY_CLASS_SIDE,
     ),
+    (
+        HostKind::LoaderSingleton,
+        &crate::host_service::LOADER_SINGLETON_CLASS_SIDE,
+    ),
     (HostKind::RandomSource, &crate::random_source::CLASS_SIDE),
     (
         HostKind::TooltipFlagDefault,
@@ -2805,8 +2809,10 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::LoaderSingleton,
         tag: "ldrs",
-        // The loader's own class, which the runtime does not model.
-        class: ClassRule::Unknown {
+        // `FMLLoader` is `public final` (known exact class); the other loader
+        // singletons (`ModList`, `ModLoadingContext`, etc.) stay unknown.
+        class: ClassRule::MaybeFromKey {
+            class_of: crate::host_service::loader_singleton_class,
             declared: crate::host_service::loader_singleton_types,
         },
         canonical: always_canonical,

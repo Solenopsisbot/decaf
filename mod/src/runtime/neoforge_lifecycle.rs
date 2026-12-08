@@ -177,6 +177,8 @@ pub struct DeferredTask {
     /// The `Runnable` or `Supplier`.
     pub work: Value,
     pub supplier: bool,
+    /// Monotonic 1-based serial matching the `HostKind::DeferredWork` handle key.
+    pub serial: usize,
 }
 
 impl StdHost {
@@ -205,13 +207,15 @@ impl StdHost {
                 | "(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;",
             ) if class.starts_with(LIFECYCLE) && !container.is_empty() => {
                 let work = args.first()?.clone();
-                let tasks = &mut self.neoforge_bus.deferred;
-                tasks.push(DeferredTask {
+                self.neoforge_bus.deferred_serial += 1;
+                let serial = self.neoforge_bus.deferred_serial;
+                self.neoforge_bus.deferred.push(DeferredTask {
                     container,
                     work,
                     supplier: r.descriptor.contains("Supplier"),
+                    serial,
                 });
-                Some(crate::runtime::host_events::deferred_work(tasks.len()))
+                Some(crate::runtime::host_events::deferred_work(serial))
             }
             _ => None,
         }

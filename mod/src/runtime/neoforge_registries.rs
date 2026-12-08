@@ -90,6 +90,12 @@ pub(crate) fn is_built_in(id: &str) -> bool {
         .any(|&(_, registry_id)| registry_id == id)
 }
 
+/// Whether `id` is named by one of the 12 `public static final ResourceKey` fields
+/// declared on `NeoForgeRegistries$Keys` in NeoForge 26.3.0.101.
+pub(crate) fn is_known_key(id: &str) -> bool {
+    KEY_FIELDS.iter().any(|&(_, key_id)| key_id == id) || is_built_in(id)
+}
+
 /// Answer an allow-listed `NeoForgeRegistries` or `NeoForgeRegistries$Keys` static field,
 /// or `None` for any other field or descriptor so the caller counts it.
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {

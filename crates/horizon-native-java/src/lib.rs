@@ -18345,7 +18345,7 @@ fn resource_key_identifier(value: &Value) -> Option<(String, String)> {
 /// objects, but both expose the same field names and both are identified by
 /// the same registry id here. This is a lookup table only: no class is loaded
 /// and no game registry is inspected.
-const REGISTRY_STATICS: &[(&str, &str)] = &[
+pub(crate) const REGISTRY_STATICS: &[(&str, &str)] = &[
     ("REGISTRY", "minecraft:root"),
     ("ITEM", "minecraft:item"),
     ("BLOCK", "minecraft:block"),

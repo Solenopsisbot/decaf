@@ -22,7 +22,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Value;
 use crate::host_path::identity_equals;
-use crate::host_ref::{HostKind, HostRef, Methods, instance_of_class};
+use crate::host_ref::{
+    ClassHierarchy, ClassSide, HostKind, HostRef, Methods, exact_class_rules_out, instance_of_class,
+};
+
+const FML_LOADER: &str = "net/neoforged/fml/loading/FMLLoader";
+const OBJECT: &str = "java/lang/Object";
+const AUTO_CLOSEABLE: &str = "java/lang/AutoCloseable";
 
 /// `System.out` (`err` false) or `System.err`.
 pub(crate) fn std_stream(err: bool) -> Value {
@@ -132,13 +138,53 @@ pub(crate) fn loader_singleton_types(key: &str) -> &'static [&'static str] {
         .map_or(&[], |at| &LOADER_CLASSES[at..=at])
 }
 
+/// Exact runtime class when known: `FMLLoader` is `public final class FMLLoader implements
+/// AutoCloseable` in NeoForge 26.3.0.101, pinned by static `AtomicReference<FMLLoader> current`.
+/// The remaining loader singletons keep `None` (`ClassRule::Unknown`).
+pub(crate) fn loader_singleton_class(key: &str) -> Option<&'static str> {
+    (key == FML_LOADER).then_some(FML_LOADER)
+}
+
+fn fml_loader_instance_of(
+    class: &str,
+    wanted: &str,
+    hierarchy: &dyn ClassHierarchy,
+) -> Option<bool> {
+    if class != FML_LOADER {
+        return None;
+    }
+    if wanted == OBJECT
+        || wanted == FML_LOADER
+        || wanted == AUTO_CLOSEABLE
+        || hierarchy.is_instance(FML_LOADER, wanted) == Some(true)
+    {
+        return Some(true);
+    }
+    (hierarchy.is_interface(wanted) == Some(false) || exact_class_rules_out(FML_LOADER, wanted))
+        .then_some(false)
+}
+
+pub(crate) const LOADER_SINGLETON_CLASS_SIDE: ClassSide = ClassSide {
+    owns: |class| class == FML_LOADER,
+    instance_of: fml_loader_instance_of,
+    superclass: |class| (class == FML_LOADER).then(|| OBJECT.to_owned()),
+    is_interface: |class| (class == FML_LOADER).then_some(false),
+    classes: || vec![FML_LOADER.to_owned()],
+};
+
 /// One object per loader key: identity `equals`; `hashCode` and `toString`
 /// are `Object`'s identity ones (counted).
 pub(crate) const METHODS: Methods = Methods {
     to_string: |_, _| Ok(None),
     hash_code: |_, _| Ok(None),
     equals: |handle, other, _| Ok(identity_equals(handle, other)),
-    instance_of: instance_of_class,
+    instance_of: |handle, wanted, hierarchy| {
+        if handle.key() == FML_LOADER {
+            fml_loader_instance_of(FML_LOADER, wanted, hierarchy)
+        } else {
+            instance_of_class(handle, wanted, hierarchy)
+        }
+    },
     crosses_jars: |_, _| true,
     compare_to: None,
 };

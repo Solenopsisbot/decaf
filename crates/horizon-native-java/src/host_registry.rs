@@ -948,6 +948,40 @@ impl crate::StdHost {
             None => self.unknown_host_call(r),
         }
     }
+
+    /// Whether `handle`'s real-game counterpart is strongly reachable for the session
+    /// (static `final` fields, registered registry contents, or loader singletons), so
+    /// HotSpot must keep a strong session root to preserve Java identity under GC.
+    ///
+    /// Dynamic handles whose real-game maps hold weak values (e.g. `ResourceKey.create(...)`
+    /// in `ResourceKey.VALUES`, unregistered `AttachmentType.builder().build()`, freshly
+    /// allocated `StreamCodec` factory results) return `false`.
+    pub fn is_strongly_reachable_handle(&self, handle: &HostRef) -> bool {
+        match handle.kind() {
+            // Static `final` `ByteBufCodecs.*` / `ItemStack.*` / `UUIDUtil.*` / `BlockPos.*` / `Identifier.*`.
+            HostKind::OpaqueCodec => true,
+            // Loader singletons (`FMLLoader.current` `AtomicReference`, etc.).
+            HostKind::LoaderSingleton => true,
+            // `Registries.*` and `NeoForgeRegistries$Keys.*` are `public static final ResourceKey`
+            // fields; dynamic `ResourceKey.create(...)` lives weakly in `ResourceKey.VALUES`.
+            HostKind::ResourceKey => crate::host_ids::resource_key_parts(&Value::Host(
+                handle.clone(),
+            ))
+            .is_some_and(|(registry, location)| {
+                registry == "minecraft:root"
+                    && (crate::vanilla_registries::is_known_registry_key(&location)
+                        || crate::neoforge_registries::is_known_key(&location)
+                        || crate::REGISTRY_STATICS
+                            .iter()
+                            .any(|(_, id)| *id == location))
+            }),
+            // Static `BuiltInRegistries.*` / `NeoForgeRegistries.*` registries.
+            HostKind::Registry => handle.key().get(1..).is_some_and(is_stable_built_in),
+            // Registered `AttachmentType`s are strongly reachable from `NeoForgeRegistries.ATTACHMENT_TYPES`.
+            HostKind::AttachmentType => self.neoforge_attachments.is_registered(handle.key()),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]

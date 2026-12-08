@@ -435,6 +435,12 @@ pub(crate) fn is_built_in(id: &str) -> bool {
         .any(|(_, built_in)| *built_in == id)
 }
 
+/// Whether `id` is named by a `public static final ResourceKey` field on `Registries`
+/// (or a `BuiltInRegistries` static registry's key).
+pub(crate) fn is_known_registry_key(id: &str) -> bool {
+    REGISTRIES_KEYS.iter().any(|(_, key_id)| *key_id == id) || is_built_in(id)
+}
+
 /// The vanilla registry id one of the two registry classes' fields names.
 pub(crate) fn registry_id(owner: &str, field: &str) -> Option<&'static str> {
     let table = match owner {

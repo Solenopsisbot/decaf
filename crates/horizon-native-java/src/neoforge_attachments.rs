@@ -282,6 +282,12 @@ pub struct AttachmentState {
 }
 
 impl AttachmentState {
+    /// Whether an `AttachmentType` handle key has been registered into
+    /// `NeoForgeRegistries.ATTACHMENT_TYPES` (and is therefore strongly reachable for the session).
+    pub(crate) fn is_registered(&self, marker: &str) -> bool {
+        self.ids.contains_key(marker)
+    }
+
     /// Whether holder `key` is an attachment holder that NeoForge's registration left unbound:
     /// its supplier did not make a type, or its register never joined a bus. Before the
     /// registration point every holder is unbound anyway (`host_registry::Binding`).

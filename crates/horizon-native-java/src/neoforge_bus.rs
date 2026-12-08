@@ -138,6 +138,9 @@ pub struct BusState {
     /// The work `ParallelDispatchEvent#enqueueWork` queued for the running loading stage's
     /// `DeferredWorkQueue` (`neoforge_lifecycle.rs`).
     pub(crate) deferred: Vec<crate::neoforge_lifecycle::DeferredTask>,
+    /// Monotonic per-host serial for `DeferredTask` / `HostKind::DeferredWork` handles so
+    /// futures from earlier loading stages never collide with later stages.
+    pub(crate) deferred_serial: usize,
     /// The host is a dedicated server (`StdHost::with_environment_type`).
     pub(crate) server: bool,
 }
