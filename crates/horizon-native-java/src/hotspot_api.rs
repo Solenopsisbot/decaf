@@ -234,6 +234,7 @@ impl DirectModel {
                 | Self::RegistryContains
                 | Self::FabricLoader
                 | Self::ComponentText
+                | Self::Vec3iCoord
         )
     }
 
@@ -416,9 +417,9 @@ impl Runtime<'_, StdHost> {
     /// Replaces the old whole-runtime `classes.is_empty() && linked.is_empty()`
     /// gate so direct models fire in multi-mod sessions whenever no hook, shape
     /// probe, counted string, or unknown-value observation applies and none of
-    /// the classes touched by this route (owner, descriptor types, receiver
-    /// runtime class / declared types, or `java/lang/Object`) is defined in a
-    /// jar, targeted by an active mixin, or unloadable.
+    /// the classes touched by this route (owner, descriptor types, receiver or
+    /// argument runtime class / declared types, or `java/lang/Object`) is
+    /// defined in a jar, targeted by an active mixin, or unloadable.
     fn can_direct_dispatch(
         &self,
         route: &Route,
@@ -462,8 +463,8 @@ impl Runtime<'_, StdHost> {
                 return false;
             }
         }
-        if let Some(recv) = receiver {
-            if let Value::Host(handle) = recv {
+        for operand in receiver.into_iter().chain(args) {
+            if let Value::Host(handle) = operand {
                 if let Some(cls) = handle.class()
                     && !class_clear(cls)
                 {
@@ -475,7 +476,7 @@ impl Runtime<'_, StdHost> {
                     }
                 }
             }
-            if let Some(key) = crate::game_object::handle_key(recv)
+            if let Some(key) = crate::game_object::handle_key(operand)
                 && self
                     .game_handle_types(key)
                     .iter()
@@ -996,17 +997,16 @@ impl HostContext<'_, '_> {
             {
                 rt.jar_vec3i_coord(v, &m.name).map(Value::Int)
             }
-            (DirectModel::Vec3iCoord, Some(Value::Host(pos)), [])
+            (DirectModel::Vec3iCoord, Some(receiver @ Value::Host(pos)), [])
                 if pos.kind() == HostKind::GameValue
                     && pos.key().starts_with(server_values::BLOCK_POS)
+                    && matches!(
+                        m.owner.as_str(),
+                        "net/minecraft/core/BlockPos" | "net/minecraft/core/Vec3i"
+                    )
                     && !rt.has_any_uncertain_collection() =>
             {
-                server_values::block_pos(pos.key()).and_then(|coords| match m.name.as_str() {
-                    "getX" => Some(Value::Int(coords[0])),
-                    "getY" => Some(Value::Int(coords[1])),
-                    "getZ" => Some(Value::Int(coords[2])),
-                    _ => None,
-                })
+                Some(rt.plain_host_call(m, Some(receiver), args)?)
             }
             _ => None,
         })
@@ -1872,16 +1872,26 @@ mod tests {
                 let general = ctx.call(pair.1, Some(&made), &[])?;
                 assert_eq!(direct, general);
             }
-            // Host GameValue BlockPos handle takes direct path and matches general
-            // (checked before counted calls taint the session).
+            // Host GameValue BlockPos handle takes direct path, records the call in StdHost's
+            // call log identically to general, and returns identical coordinates.
             let host_pos = Value::Host(HostRef::new(HostKind::GameValue, "block-pos/4,-5,6"));
             for (pair, expected) in [(bp_x, 4), (bp_y, -5), (bp_z, 6)] {
+                let calls_before = ctx.host().calls().len();
                 let frame = ctx.runtime.next_frame_id;
                 let direct = ctx.call(pair.0, Some(&host_pos), &[])?;
                 assert_eq!(ctx.runtime.next_frame_id, frame);
+                let direct_calls = ctx.host().calls()[calls_before..].to_vec();
                 assert_eq!(direct, Value::Int(expected));
+
+                let calls_before = ctx.host().calls().len();
                 let general = ctx.call(pair.1, Some(&host_pos), &[])?;
+                let general_calls = ctx.host().calls()[calls_before..].to_vec();
                 assert_eq!(direct, general);
+                assert_eq!(direct_calls.len(), 1);
+                assert_eq!(
+                    direct_calls, general_calls,
+                    "host BlockPos Vec3iCoord call log must match general"
+                );
             }
             // Non-component receiver declines to general and matches.
             let non_comp = Value::Ref(Some("plain".into()));
@@ -2203,6 +2213,335 @@ mod tests {
             );
             let general = format!("{:?}", ctx.call(get_path.1, Some(&stone), &[]));
             assert_eq!(direct, general);
+            Ok(Value::Void)
+        })
+        .unwrap();
+
+        // Exclusion H (defence in depth): handle arguments whose runtime class is defined in a
+        // jar or targeted by an active mixin must decline direct dispatch, not only receivers.
+        with_host_context(&multi_jar, &mut fresh_host(), &routes, |ctx| {
+            let route = &routes.entries[contains_key.0.index as usize];
+            let clean_arg = Value::Host(HostRef::new(HostKind::JarObject, "clean/Other#1"));
+            let jar_arg = Value::Host(HostRef::new(HostKind::JarObject, "demo/Unrelated#1"));
+            let mixin_arg = Value::Host(HostRef::new(
+                HostKind::JarObject,
+                "net/minecraft/world/entity/Entity#1",
+            ));
+            assert!(
+                ctx.runtime.can_direct_dispatch(
+                    route,
+                    DirectModel::RegistryContains,
+                    Some(&items),
+                    std::slice::from_ref(&clean_arg),
+                ),
+                "unrelated handle arg should remain eligible"
+            );
+            assert!(
+                !ctx.runtime.can_direct_dispatch(
+                    route,
+                    DirectModel::RegistryContains,
+                    Some(&items),
+                    std::slice::from_ref(&jar_arg),
+                ),
+                "jar-defined handle arg must decline direct dispatch"
+            );
+            assert!(
+                !ctx.runtime.can_direct_dispatch(
+                    route,
+                    DirectModel::RegistryContains,
+                    Some(&items),
+                    std::slice::from_ref(&mixin_arg),
+                ),
+                "mixin-targeted handle arg must decline direct dispatch"
+            );
+            Ok(Value::Void)
+        })
+        .unwrap();
+    }
+
+    /// Every `DirectModel` family must produce the exact same result, unknown-call count, and
+    /// `StdHost` call log as general interpreter dispatch.
+    #[test]
+    fn every_direct_model_family_matches_general_call_log() {
+        let mut routes = Routes::default();
+        let data_builder = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            "net/minecraft/core/component/DataComponentType",
+            "builder",
+            "()Lnet/minecraft/core/component/DataComponentType$Builder;",
+        );
+        let attach_builder = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            "net/fabricmc/fabric/api/attachment/v1/AttachmentRegistry",
+            "builder",
+            "()Lnet/fabricmc/fabric/api/attachment/v1/AttachmentRegistry$Builder;",
+        );
+        let string_codec = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            "net/minecraft/network/codec/ByteBufCodecs",
+            "stringUtf8",
+            "(I)Lnet/minecraft/network/codec/StreamCodec;",
+        );
+        let spec_cls = "net/neoforged/neoforge/common/ModConfigSpec";
+        let spec_builder_cls = format!("{spec_cls}$Builder");
+        let spec_builder_init = bind(
+            &mut routes,
+            Access::Constructor,
+            &spec_builder_cls,
+            "<init>",
+            "()V",
+        );
+        let spec_build = bind(
+            &mut routes,
+            Access::Virtual,
+            &spec_builder_cls,
+            "build",
+            &format!("()L{spec_cls};"),
+        );
+        let spec_loaded =
+            bind_leaf_and_general(&mut routes, Access::Virtual, spec_cls, "isLoaded", "()Z");
+        let enum_codec = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            "net/minecraft/util/StringRepresentable",
+            "fromEnum",
+            "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
+        );
+        let shape_union = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            voxel_shape::SHAPES,
+            "or",
+            voxel_shape::OR_ARRAY_DESC,
+        );
+        let ident_from = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            "net/minecraft/resources/Identifier",
+            "fromNamespaceAndPath",
+            "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+        );
+        let ident_path = bind_leaf_and_general(
+            &mut routes,
+            Access::Virtual,
+            "net/minecraft/resources/Identifier",
+            "getPath",
+            "()Ljava/lang/String;",
+        );
+        let reg_contains = bind_leaf_and_general(
+            &mut routes,
+            Access::Interface,
+            "net/minecraft/core/DefaultedRegistry",
+            "containsKey",
+            "(Lnet/minecraft/resources/Identifier;)Z",
+        );
+        let fl_inst = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            "net/fabricmc/loader/api/FabricLoader",
+            "getInstance",
+            "()Lnet/fabricmc/loader/api/FabricLoader;",
+        );
+        let fl_game = bind_leaf_and_general(
+            &mut routes,
+            Access::Interface,
+            "net/fabricmc/loader/api/FabricLoader",
+            "getGameDir",
+            "()Ljava/nio/file/Path;",
+        );
+        let comp_lit = bind_leaf_and_general(
+            &mut routes,
+            Access::Static,
+            "net/minecraft/network/chat/Component",
+            "literal",
+            "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+        );
+        let comp_str = bind_leaf_and_general(
+            &mut routes,
+            Access::Interface,
+            "net/minecraft/network/chat/Component",
+            "getString",
+            "()Ljava/lang/String;",
+        );
+        let bp_init = bind(
+            &mut routes,
+            Access::Constructor,
+            "net/minecraft/core/BlockPos",
+            "<init>",
+            "(III)V",
+        );
+        let bp_x = bind_leaf_and_general(
+            &mut routes,
+            Access::Virtual,
+            "net/minecraft/core/BlockPos",
+            "getX",
+            "()I",
+        );
+        let vec_y = bind_leaf_and_general(
+            &mut routes,
+            Access::Virtual,
+            "net/minecraft/core/Vec3i",
+            "getY",
+            "()I",
+        );
+
+        let jar = NativeJar::default();
+        let mut host = StdHost::new();
+        let items = host
+            .get_static(&MethodRef {
+                owner: "net/minecraft/core/registries/BuiltInRegistries".into(),
+                name: "ITEM".into(),
+                descriptor: "Lnet/minecraft/core/DefaultedRegistry;".into(),
+            })
+            .unwrap();
+        let fl = host
+            .invoke(
+                &MethodRef {
+                    owner: "net/fabricmc/loader/api/FabricLoader".into(),
+                    name: "getInstance".into(),
+                    descriptor: "()Lnet/fabricmc/loader/api/FabricLoader;".into(),
+                },
+                &[],
+            )
+            .unwrap();
+        let stone = Value::Host(HostRef::new(HostKind::Identifier, "minecraft:stone"));
+        let callback = Value::Host(HostRef::new(HostKind::Callback, "cb/enum"));
+        let lit = host_component::literal("hello");
+        let host_pos = Value::Host(HostRef::new(HostKind::GameValue, "block-pos/10,-20,30"));
+        let shape_arr_desc = format!("[L{};", voxel_shape::VOXEL_SHAPE);
+
+        with_host_context(&jar, &mut host, &routes, |ctx| {
+            let b = ctx.call(spec_builder_init, None, &[])?;
+            let spec = ctx.call(spec_build, Some(&b), &[])?;
+            let shapes = ctx.array(&shape_arr_desc, vec![voxel_shape::block_shape()])?;
+            let jar_pos = ctx.call(
+                bp_init,
+                None,
+                &[Value::Int(1), Value::Int(2), Value::Int(3)],
+            )?;
+
+            let cases: [(&str, (RouteId, RouteId), Option<Value>, Vec<Value>, bool); 15] = [
+                (
+                    "ContentBuilder(DataComponent)",
+                    data_builder,
+                    None,
+                    vec![],
+                    false,
+                ),
+                (
+                    "ContentBuilder(Attachment)",
+                    attach_builder,
+                    None,
+                    vec![],
+                    false,
+                ),
+                (
+                    "StringCodec",
+                    string_codec,
+                    None,
+                    vec![Value::Int(32)],
+                    false,
+                ),
+                ("LoadedSpec", spec_loaded, Some(spec), vec![], true),
+                ("EnumCodec", enum_codec, None, vec![callback], false),
+                (
+                    "ShapeUnion",
+                    shape_union,
+                    None,
+                    vec![voxel_shape::block_shape(), shapes],
+                    true,
+                ),
+                (
+                    "IdentifierText(fromParts)",
+                    ident_from,
+                    None,
+                    vec![
+                        Value::Ref(Some("minecraft".into())),
+                        Value::Ref(Some("stone".into())),
+                    ],
+                    true,
+                ),
+                (
+                    "IdentifierText(getPath)",
+                    ident_path,
+                    Some(stone.clone()),
+                    vec![],
+                    true,
+                ),
+                (
+                    "RegistryContains",
+                    reg_contains,
+                    Some(items),
+                    vec![stone],
+                    true,
+                ),
+                ("FabricLoader(getInstance)", fl_inst, None, vec![], true),
+                ("FabricLoader(getGameDir)", fl_game, Some(fl), vec![], true),
+                (
+                    "ComponentText(literal)",
+                    comp_lit,
+                    None,
+                    vec![Value::Ref(Some("hi".into()))],
+                    false,
+                ),
+                (
+                    "ComponentText(getString)",
+                    comp_str,
+                    Some(lit),
+                    vec![],
+                    true,
+                ),
+                (
+                    "Vec3iCoord(jar BlockPos)",
+                    bp_x,
+                    Some(jar_pos),
+                    vec![],
+                    true,
+                ),
+                (
+                    "Vec3iCoord(host Vec3i)",
+                    vec_y,
+                    Some(host_pos),
+                    vec![],
+                    true,
+                ),
+            ];
+
+            for (label, (leaf, general), recv, args, check_eq) in cases {
+                let calls_0 = ctx.host().calls().len();
+                let unk_0 = ctx.host().unknown_host_call_count();
+                let frame_0 = ctx.runtime.next_frame_id;
+                let direct_res = ctx.call(leaf, recv.as_ref(), &args)?;
+                assert_eq!(
+                    ctx.runtime.next_frame_id, frame_0,
+                    "{label}: expected direct dispatch (0 frames)"
+                );
+                let direct_calls = ctx.host().calls()[calls_0..].to_vec();
+                let direct_unk = ctx.host().unknown_host_call_count() - unk_0;
+
+                let calls_1 = ctx.host().calls().len();
+                let unk_1 = ctx.host().unknown_host_call_count();
+                let frame_1 = ctx.runtime.next_frame_id;
+                let general_res = ctx.call(general, recv.as_ref(), &args)?;
+                assert!(
+                    ctx.runtime.next_frame_id > frame_1,
+                    "{label}: expected general dispatch (>= 1 frame)"
+                );
+                let general_calls = ctx.host().calls()[calls_1..].to_vec();
+                let general_unk = ctx.host().unknown_host_call_count() - unk_1;
+
+                if check_eq {
+                    assert_eq!(direct_res, general_res, "{label}: result mismatch");
+                }
+                assert_eq!(direct_unk, general_unk, "{label}: unknown count mismatch");
+                assert_eq!(
+                    direct_calls, general_calls,
+                    "{label}: StdHost call log differs between direct and general"
+                );
+            }
             Ok(Value::Void)
         })
         .unwrap();
