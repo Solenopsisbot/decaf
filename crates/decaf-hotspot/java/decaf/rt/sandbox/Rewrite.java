@@ -338,11 +338,18 @@ public final class Rewrite {
     // ---- H2: placeholder guard (docs/hotspot/bridge.md, "Placeholders") ----------------------
 
     private static final ClassDesc PLACEHOLDERS = ClassDesc.of("decaf.rt.Placeholders");
+    private static final ClassDesc CARRIERS = ClassDesc.of("decaf.rt.Carriers");
+    private static final ClassDesc UNKNOWN_CLASS_CARRIER = ClassDesc.of("decaf.rt.UnknownClassCarrier");
     private static final MethodTypeDesc CHECKED = MethodTypeDesc.of(CD_Object, CD_Object, CD_String);
     private static final MethodTypeDesc SAME = MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object);
     private static final MethodTypeDesc CHECK = MethodTypeDesc.of(CD_void, CD_Object, CD_String);
     private static final MethodTypeDesc STORE = MethodTypeDesc.of(CD_void, CD_Object.arrayType(), CD_int, CD_Object);
     private static final MethodTypeDesc ARRAYCOPY = MethodTypeDesc.of(CD_void, CD_Object, CD_int, CD_Object, CD_int, CD_int);
+    private static final MethodTypeDesc UNKNOWN_INSTANCE_OF = MethodTypeDesc.of(CD_boolean, CD_Object, CD_String);
+    private static final MethodTypeDesc CHECK_CAST = MethodTypeDesc.of(CD_Object, CD_Object, CD_String);
+    private static final MethodTypeDesc CHECK_GET_CLASS = MethodTypeDesc.of(CD_void, CD_Object);
+    private static final MethodTypeDesc CLASS_IS_INSTANCE = MethodTypeDesc.of(CD_boolean, CD_Class, CD_Object);
+    private static final MethodTypeDesc CLASS_CAST = MethodTypeDesc.of(CD_Object, CD_Class, CD_Object);
     /**
      * {@code -Ddecaf.placeholders.unguarded=true} leaves the guard out, only to measure what
      * it costs. Read once, before any mod class loads (and H6 refuses a mod's
@@ -371,7 +378,8 @@ public final class Rewrite {
             // Review round: the typed store, the calls that observe an operand without asking
             // it, and the bootstraps that do (concatenation, a pattern switch's selector).
             case ArrayStoreInstruction a -> a.opcode() == Opcode.AASTORE;
-            case InvokeInstruction i -> checkedOperands(i) != 0 || arraycopy(i);
+            case InvokeInstruction i -> checkedOperands(i) != 0 || arraycopy(i)
+                    || classIsInstance(i) || classCast(i);
             case InvokeDynamicInstruction i -> guardedBootstrap(i) != null;
             default -> false;
         };
@@ -445,6 +453,18 @@ public final class Rewrite {
                 && i.type().equalsString("(Ljava/lang/Object;ILjava/lang/Object;II)V");
     }
 
+    private static boolean classIsInstance(InvokeInstruction i) {
+        return i.opcode() == Opcode.INVOKEVIRTUAL && i.owner().asInternalName().equals("java/lang/Class")
+                && i.name().equalsString("isInstance")
+                && i.type().equalsString("(Ljava/lang/Object;)Z");
+    }
+
+    private static boolean classCast(InvokeInstruction i) {
+        return i.opcode() == Opcode.INVOKEVIRTUAL && i.owner().asInternalName().equals("java/lang/Class")
+                && i.name().equalsString("cast")
+                && i.type().equalsString("(Ljava/lang/Object;)Ljava/lang/Object;");
+    }
+
     /**
      * {@code Placeholders}' bootstrap standing for an allowed concatenation or type switch
      * bootstrap, or null. A denied bootstrap is left to {@link #deniedBootstrap}'s refusal.
@@ -481,6 +501,18 @@ public final class Rewrite {
                 code.invokestatic(PLACEHOLDERS, "arraycopy", ARRAYCOPY);
                 return true;
             }
+            if (classIsInstance(i)) {
+                code.invokestatic(CARRIERS, "classIsInstance", CLASS_IS_INSTANCE);
+                return true;
+            }
+            if (classCast(i)) {
+                code.invokestatic(CARRIERS, "classCast", CLASS_CAST);
+                return true;
+            }
+            if (objectCall(i) && i.name().equalsString("getClass")) {
+                code.dup().invokestatic(CARRIERS, "checkGetClass", CHECK_GET_CLASS);
+                return false;
+            }
             // Check copies of the operands, then let the call (or H6's site for it) run.
             String site = objectCall(i) ? "java/lang/Object#" + i.name().stringValue() + i.type().stringValue()
                     : i.owner().asInternalName() + "#" + i.name().stringValue() + i.type().stringValue();
@@ -502,9 +534,28 @@ public final class Rewrite {
                     i.bootstrapArgs().toArray(ConstantDesc[]::new)));
             return true;
         }
+        if (element instanceof TypeCheckInstruction t) {
+            String target = t.type().asInternalName();
+            if (t.opcode() == Opcode.INSTANCEOF) {
+                var normal = code.newLabel();
+                var done = code.newLabel();
+                code.dup()
+                    .instanceOf(UNKNOWN_CLASS_CARRIER)
+                    .ifeq(normal)
+                    .ldc(target)
+                    .invokestatic(CARRIERS, "unknownInstanceOf", UNKNOWN_INSTANCE_OF)
+                    .goto_(done)
+                    .labelBinding(normal)
+                    .ldc("instanceof " + target)
+                    .invokestatic(PLACEHOLDERS, "checked", CHECKED)
+                    .with(t)
+                    .labelBinding(done);
+                return true;
+            }
+            code.ldc(target).invokestatic(CARRIERS, "checkCast", CHECK_CAST);
+            return false;
+        }
         code.ldc(switch (element) {
-            case TypeCheckInstruction t ->
-                    (t.opcode() == Opcode.CHECKCAST ? "checkcast " : "instanceof ") + t.type().asInternalName();
             case BranchInstruction b -> b.opcode() == Opcode.IFNULL ? "ifnull" : "ifnonnull";
             default -> "monitorenter";
         });

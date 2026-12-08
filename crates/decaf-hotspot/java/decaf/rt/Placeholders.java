@@ -374,20 +374,54 @@ public final class Placeholders {
 
     /**
      * H6's rewrite links mod code's pattern {@code switch} through this instead of
-     * {@code SwitchBootstraps.typeSwitch}: the selector is checked first. A switch with
-     * named bindings casts the selector and the cast is guarded; an unnamed or a type-only
-     * pattern ({@code case Spec _}) is not cast, so the selector is checked here.
+     * {@code SwitchBootstraps.typeSwitch}: the selector is checked first for a placeholder, and
+     * an {@link UnknownClassCarrier} selector routes each label through {@link Carriers#typeSwitch}
+     * instead of testing its synthetic carrier class.
      */
     public static CallSite typeSwitch(MethodHandles.Lookup lookup, String name, MethodType type, Object... labels) {
-        return guarded(SwitchBootstraps.typeSwitch(lookup, name, type, labels), type, "typeSwitch", 1);
+        CallSite base = guarded(SwitchBootstraps.typeSwitch(lookup, name, type, labels), type, "typeSwitch", 1);
+        if (type.parameterCount() < 2 || type.parameterType(0).isPrimitive()) {
+            return base;
+        }
+        MethodHandle target = base.getTarget();
+        MethodHandle test = MethodHandles.dropArguments(
+                IS_UNKNOWN_CARRIER.asType(MethodType.methodType(boolean.class, type.parameterType(0))),
+                1, type.parameterType(1));
+        MethodHandle carrier = MethodHandles.insertArguments(CARRIER_TYPE_SWITCH, 2, (Object) labels)
+                .asType(type);
+        return new ConstantCallSite(MethodHandles.guardWithTest(test, carrier, target));
     }
 
     private static final MethodHandle CHECKED_HANDLE = checkedHandle();
+    private static final MethodHandle IS_UNKNOWN_CARRIER = isUnknownCarrierHandle();
+    private static final MethodHandle CARRIER_TYPE_SWITCH = carrierTypeSwitchHandle();
 
     private static MethodHandle checkedHandle() {
         try {
             return MethodHandles.lookup().findStatic(Placeholders.class, "checked",
                     MethodType.methodType(Object.class, Object.class, String.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static boolean isUnknownCarrier(Object selector) {
+        return selector instanceof UnknownClassCarrier;
+    }
+
+    private static MethodHandle isUnknownCarrierHandle() {
+        try {
+            return MethodHandles.lookup().findStatic(Placeholders.class, "isUnknownCarrier",
+                    MethodType.methodType(boolean.class, Object.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static MethodHandle carrierTypeSwitchHandle() {
+        try {
+            return MethodHandles.lookup().findStatic(Carriers.class, "typeSwitch",
+                    MethodType.methodType(int.class, Object.class, int.class, Object[].class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }

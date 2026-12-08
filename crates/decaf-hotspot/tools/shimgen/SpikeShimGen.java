@@ -347,6 +347,28 @@ final class SpikeShimGen {
         return out;
     }
 
+    static void emitHostObjectMethods(ClassBuilder cb, Set<String> seen) {
+        if (seen.add("toString()Ljava/lang/String;")) {
+            cb.withMethodBody("toString", MethodTypeDesc.of(CD_String), ACC_PUBLIC, code -> code
+                    .aload(0)
+                    .invokestatic(BRIDGE, "hostToString", MethodTypeDesc.of(CD_String, CD_Object))
+                    .areturn());
+        }
+        if (seen.add("equals(Ljava/lang/Object;)Z")) {
+            cb.withMethodBody("equals", MethodTypeDesc.of(CD_boolean, CD_Object), ACC_PUBLIC, code -> code
+                    .aload(0)
+                    .aload(1)
+                    .invokestatic(BRIDGE, "hostEquals", MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object))
+                    .ireturn());
+        }
+        if (seen.add("hashCode()I")) {
+            cb.withMethodBody("hashCode", MethodTypeDesc.of(CD_int), ACC_PUBLIC, code -> code
+                    .aload(0)
+                    .invokestatic(BRIDGE, "hostHashCode", MethodTypeDesc.of(CD_int, CD_Object))
+                    .ireturn());
+        }
+    }
+
     byte[] shimInterfaceImpl(Cls c) {
         Cls self = new Cls(0, c.name, "java/lang/Object", List.of(c.name), true);
         return ClassFile.of().build(ClassDesc.ofInternalName(implName(c.name)), cb -> {
@@ -354,6 +376,7 @@ final class SpikeShimGen {
             cb.withSuperclass(CD_Object);
             cb.withInterfaceSymbols(ClassDesc.ofInternalName(c.name));
             Set<String> seen = new HashSet<>();
+            emitHostObjectMethods(cb, seen);
             for (Mem m : interfaceAbstracts(self, new HashSet<>())) {
                 if (seen.add(m.name + m.desc) && !JDK_FINAL.contains(m.name + m.desc)) method(cb, m, ACC_PUBLIC, false);
             }
@@ -398,6 +421,7 @@ final class SpikeShimGen {
             // A host-owned interface value can be a counted placeholder. Even a default
             // method must first ask the host whether this particular receiver is modelled.
             Set<String> seen = new HashSet<>();
+            emitHostObjectMethods(cb, seen);
             for (Method method : ordered(k.getMethods())) {
                 if (!Modifier.isStatic(method.getModifiers())) named(cb, method, seen, ACC_PUBLIC);
             }
@@ -417,6 +441,7 @@ final class SpikeShimGen {
             cb.withFlags(ACC_PUBLIC | ACC_SUPER | ACC_SYNTHETIC);
             cb.withSuperclass(ClassDesc.ofInternalName(name));
             Set<String> seen = new HashSet<>();
+            emitHostObjectMethods(cb, seen);
             for (Class<?> c = k; c != null && c != Object.class; c = c.getSuperclass()) {
                 for (Method m : ordered(c.getDeclaredMethods())) {
                     int mod = m.getModifiers();

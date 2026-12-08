@@ -68,7 +68,10 @@ final class HostAdapters {
             cb.withFlags(ACC_PUBLIC | ACC_FINAL | ACC_SUPER | ACC_SYNTHETIC);
             if (cls.isInterface()) cb.withSuperclass(CD_Object).withInterfaceSymbols(self);
             else cb.withSuperclass(self);
+            Set<String> emitted = new HashSet<>();
+            emitHostObjectMethods(cb, emitted);
             for (Mem m : abstractMethods) {
+                if (!emitted.add(m.name() + m.desc())) continue;
                 var mt = MethodTypeDesc.ofDescriptor(m.desc());
                 cb.withMethodBody(m.name(), mt, ACC_PUBLIC, c -> {
                     if (m.id() >= 0) {
