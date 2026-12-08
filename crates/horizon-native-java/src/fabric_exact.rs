@@ -26,8 +26,13 @@
 //!
 //! A mod not handed over (the loader's built-ins `java`, `minecraft`, `fabricloader`,
 //! `mixinextras`, the Fabric API ids the host provides, an ambiguous Jar-in-Jar copy) keeps its
-//! container, but `getMetadata` and `getOrigin` are counted: Decaf has no exact copy of the
-//! object 0.20.1 builds for it.
+//! container, and Decaf has no exact copy of the object 0.20.1 builds for it. Two things about
+//! that object are certain all the same, its class and its id, and a mod that loops
+//! `getAllMods()` calling `getMetadata().getId()` (Servux's `StringUtils.getModVersion`) needs
+//! no more. So `getMetadata` answers an *id-only* handle: a `BuiltinMetadataWrapper` for `java`
+//! and `minecraft` (`ModCandidateImpl.createBuiltin`), a `V1ModMetadata` for any other container
+//! whose document is schema 1. Only `getId` is answered on it; every other member is counted, and
+//! so is `getOrigin`. A container with no schema-1 document is counted at `getMetadata`.
 //!
 //! **Answered**, each checked against the real loader by `crates/decaf-hotspot/tests/modmeta/`
 //! (`Oracle.java`, run under `unshare -rn`):
@@ -42,6 +47,7 @@
 //! | `V1ModMetadata` | `getEnvironment` | `*` or absent `UNIVERSAL`, `client`, `server` |
 //! | `V1ModMetadata` | `containsCustomValue`, `containsCustomElement` | `custom` has the key |
 //! | `V1ModMetadata` | `getVersion` | the version handle, only where its class is exact |
+//! | `BuiltinMetadataWrapper`, id-only `V1ModMetadata` | `getId` | the container's id |
 //! | `ModOriginImpl` | `getKind`, `toString` | |
 //! | `ModOriginImpl` | `getParentModId`, `getParentSubLocation` | on a `NESTED` origin |
 //!
@@ -64,6 +70,13 @@ use crate::host_ref::{HostKind, HostRef, Methods, Nested};
 pub(crate) const CONTAINER_IMPL: &str = "net/fabricmc/loader/impl/ModContainerImpl";
 pub(crate) const V1_MOD_METADATA: &str = "net/fabricmc/loader/impl/metadata/V1ModMetadata";
 pub(crate) const MOD_ORIGIN_IMPL: &str = "net/fabricmc/loader/impl/metadata/ModOriginImpl";
+/// The class of a game-provider built-in's metadata (`java`, `minecraft`):
+/// `ModCandidateImpl.createBuiltin` wraps its `BuiltinModMetadata` in one.
+pub(crate) const BUILTIN_METADATA_WRAPPER: &str =
+    "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper";
+/// The ids Fabric Loader 0.20.1 builds with `createBuiltin`: `ModDiscoverer` adds `java`, and
+/// `MinecraftGameProvider.getBuiltinMods` adds `minecraft`.
+const BUILTIN_WRAPPED_IDS: &[&str] = &["java", "minecraft"];
 
 /// The owners a call on a container can name: the API interface, the deprecated class the
 /// implementation extends, and the implementation (a HotSpot shim stub names its own class).
@@ -79,6 +92,7 @@ const METADATA_OWNERS: &[&str] = &[
     "net/fabricmc/loader/impl/metadata/LoaderModMetadata",
     "net/fabricmc/loader/impl/metadata/AbstractModMetadata",
     V1_MOD_METADATA,
+    BUILTIN_METADATA_WRAPPER,
 ];
 const ORIGIN_OWNERS: &[&str] = &[
     "net/fabricmc/loader/api/metadata/ModOrigin",
@@ -135,8 +149,14 @@ impl NativeJar {
     }
 }
 
-pub(crate) fn metadata_class(_: &str) -> &'static str {
-    V1_MOD_METADATA
+/// The metadata handle's class: its key is `[id]` for a `V1ModMetadata` and `[id, "builtin"]`
+/// for a `BuiltinMetadataWrapper` ([`metadata`]).
+pub(crate) fn metadata_class(key: &str) -> &'static str {
+    if key.ends_with(&format!(",{}", crate::value_marker(&text(BUILTIN_TAG)))) {
+        BUILTIN_METADATA_WRAPPER
+    } else {
+        V1_MOD_METADATA
+    }
 }
 pub(crate) fn origin_class(_: &str) -> &'static str {
     MOD_ORIGIN_IMPL
@@ -160,12 +180,17 @@ fn strings(value: &Value, kind: HostKind) -> Option<Vec<String>> {
     }
 }
 
-/// The metadata of mod `id`: one object per container, as `ModContainerImpl.info` is.
-pub(crate) fn metadata(id: &str) -> Value {
-    Value::Host(HostRef::of_values(
-        HostKind::FabricExactMetadata,
-        &[text(id)],
-    ))
+const BUILTIN_TAG: &str = "builtin";
+
+/// The metadata of mod `id`: one object per container, as `ModContainerImpl.info` is. `builtin`
+/// picks `BuiltinMetadataWrapper` over `V1ModMetadata` as its class.
+pub(crate) fn metadata(id: &str, builtin: bool) -> Value {
+    let values = if builtin {
+        vec![text(id), text(BUILTIN_TAG)]
+    } else {
+        vec![text(id)]
+    };
+    Value::Host(HostRef::of_values(HostKind::FabricExactMetadata, &values))
 }
 
 fn metadata_id(value: &Value) -> Option<String> {
@@ -270,8 +295,11 @@ impl StdHost {
                 "()Lnet/fabricmc/loader/impl/metadata/LoaderModMetadata;"
                 | "()Lnet/fabricmc/loader/metadata/LoaderModMetadata;",
             ) => match self.exact_mod(&id) {
-                Some(_) => Ok(metadata(&id)),
-                None => self.unknown_host_call(r),
+                Some(_) => Ok(metadata(&id, false)),
+                None => match self.id_only_metadata_class(&id) {
+                    Some(builtin) => Ok(metadata(&id, builtin)),
+                    None => self.unknown_host_call(r),
+                },
             },
             ("getOrigin", "()Lnet/fabricmc/loader/api/metadata/ModOrigin;") => {
                 match self.exact_mod(&id).map(|exact| exact.origin.clone()) {
@@ -284,15 +312,39 @@ impl StdHost {
         })
     }
 
+    /// For a container that is not exact: whether real Fabric's metadata object for it is a
+    /// `BuiltinMetadataWrapper` (`Some(true)`) or a `V1ModMetadata` (`Some(false)`), or `None`
+    /// when Decaf cannot say. That object's class and id are certain even where its other members
+    /// are not (`id_only` in [`Self::exact_metadata_call`]):
+    /// - `java` and `minecraft` are game-provider built-ins;
+    /// - any other container whose document is schema 1 (the loader's own `fabricloader`, its
+    ///   nested `mixinextras`, the Fabric API modules the host provides, a Jar-in-Jar copy with
+    ///   two parents) is parsed by `V1ModMetadataParser`, whatever the rest of the document.
+    fn id_only_metadata_class(&self, id: &str) -> Option<bool> {
+        if BUILTIN_WRAPPED_IDS.contains(&id) {
+            return Some(true);
+        }
+        let document = self.fabric_document(id)?;
+        (document.get("schemaVersion")?.as_i64()? == 1 && document.get("id")?.as_str()? == id)
+            .then_some(false)
+    }
+
     fn exact_metadata_call(
         &mut self,
         r: &MethodRef,
         id: &str,
         args: &[Value],
     ) -> Result<Value, NativeError> {
-        let document = match self.exact_mod(id) {
-            Some(exact) if METADATA_OWNERS.contains(&r.owner.as_str()) => exact.document.clone(),
-            _ => return self.unknown_host_call(r),
+        if !METADATA_OWNERS.contains(&r.owner.as_str()) {
+            return self.unknown_host_call(r);
+        }
+        let Some(document) = self.exact_mod(id).map(|exact| exact.document.clone()) else {
+            // A container that is not exact: `getId` is its id (`V1ModMetadata.getId`, or the
+            // wrapped `BuiltinModMetadata`'s), and every other member is counted.
+            return match (r.name.as_str(), r.descriptor.as_str(), args) {
+                ("getId", "()Ljava/lang/String;", []) => Ok(text(id)),
+                _ => self.unknown_host_call(r),
+            };
         };
         let field = |name: &str| document.get(name);
         let answer = match (r.name.as_str(), r.descriptor.as_str(), args) {
@@ -520,7 +572,7 @@ mod tests {
                     call(owner, "getMetadata", descriptor),
                     &[],
                 );
-                assert_eq!(got, metadata(id));
+                assert_eq!(got, metadata(id, false));
                 assert_eq!(
                     match &got {
                         Value::Host(handle) => handle.class(),
@@ -529,7 +581,7 @@ mod tests {
                     Some(V1_MOD_METADATA)
                 );
             }
-            let m = metadata(id);
+            let m = metadata(id, false);
             for owner in [meta, V1_MOD_METADATA] {
                 assert_eq!(
                     string(answer(
@@ -662,7 +714,7 @@ mod tests {
     #[test]
     fn off_the_allow_list_is_counted() {
         let mut host = host();
-        let m = metadata("modmeta_full");
+        let m = metadata("modmeta_full", false);
         let mut counted = 0;
         let mut expect_counted =
             |host: &mut StdHost, receiver: &Value, r: MethodRef, args: &[Value]| {
@@ -742,18 +794,49 @@ mod tests {
                 args,
             );
         }
-        for id in ["minecraft", "java", "fabricloader", "fabric-api-base"] {
+        // A container that is not exact: its metadata object has a certain class and id, and
+        // nothing else (`StringUtils.getModVersion` in Servux loops `getAllMods()` calling
+        // `getMetadata().getId()`, so the built-ins must answer that much).
+        for (id, class) in [
+            ("minecraft", BUILTIN_METADATA_WRAPPER),
+            ("java", BUILTIN_METADATA_WRAPPER),
+            ("fabricloader", V1_MOD_METADATA),
+            ("fabric-api-base", V1_MOD_METADATA),
+        ] {
             let container = loader::container(id, None);
-            expect_counted(
-                &mut host,
-                &container,
-                call(
-                    CONTAINER_IMPL,
-                    "getMetadata",
-                    "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
-                ),
-                &[],
+            let before = host.unknown_host_call_count();
+            let m = host
+                .fabric_exact_instance(
+                    &call(
+                        "net/fabricmc/loader/api/ModContainer",
+                        "getMetadata",
+                        "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
+                    ),
+                    &container,
+                    &[],
+                )
+                .unwrap()
+                .unwrap();
+            let Value::Host(handle) = &m else { panic!() };
+            assert_eq!(handle.class(), Some(class), "{id}");
+            assert_eq!(
+                host.fabric_exact_instance(&call(class, "getId", "()Ljava/lang/String;"), &m, &[])
+                    .unwrap()
+                    .unwrap(),
+                text(id)
             );
+            assert_eq!(host.unknown_host_call_count(), before, "{id}");
+            for (name, descriptor) in [
+                ("getName", "()Ljava/lang/String;"),
+                ("getType", "()Ljava/lang/String;"),
+                ("getVersion", "()Lnet/fabricmc/loader/api/Version;"),
+                (
+                    "getEnvironment",
+                    "()Lnet/fabricmc/loader/api/metadata/ModEnvironment;",
+                ),
+            ] {
+                expect_counted(&mut host, &m, call(class, name, descriptor), &[]);
+            }
             expect_counted(
                 &mut host,
                 &container,
@@ -765,6 +848,17 @@ mod tests {
                 &[],
             );
         }
+        // No document says what class its metadata has: counted.
+        expect_counted(
+            &mut host,
+            &loader::container("decaf_no_document", None),
+            call(
+                CONTAINER_IMPL,
+                "getMetadata",
+                "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
+            ),
+            &[],
+        );
     }
 
     /// A document Fabric reads as something else is never handed over.

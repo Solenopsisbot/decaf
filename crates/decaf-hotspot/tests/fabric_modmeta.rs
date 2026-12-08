@@ -272,6 +272,24 @@ public class Probe implements ModInitializer {{
             actual.append(Lines.render(c[0], FabricLoader.getInstance().getModContainer(c[1]).get(), false));
         }}
         if (!actual.toString().equals(EXPECTED)) throw new AssertionError(actual.toString());
+        // Every container answers its metadata's class and id, as Servux's
+        // `StringUtils.getModVersion` needs when it loops `getAllMods()`. `java` and
+        // `minecraft` are `ModCandidateImpl.createBuiltin`'s, the loader's own is its jar's
+        // schema-1 document (Fabric Loader 0.20.1's bytecode; the oracle builds neither).
+        String[][] ids = {{{{"java", "net.fabricmc.loader.impl.discovery.BuiltinMetadataWrapper"}},
+                {{"minecraft", "net.fabricmc.loader.impl.discovery.BuiltinMetadataWrapper"}},
+                {{"fabricloader", "net.fabricmc.loader.impl.metadata.V1ModMetadata"}}}};
+        for (String[] c : ids) {{
+            var meta = FabricLoader.getInstance().getModContainer(c[0]).get().getMetadata();
+            if (!meta.getClass().getName().equals(c[1]) || !meta.getId().equals(c[0])
+                    || meta != FabricLoader.getInstance().getModContainer(c[0]).get().getMetadata())
+                throw new AssertionError(c[0] + " " + meta.getClass().getName());
+        }}
+        int seen = 0;
+        for (var container : FabricLoader.getInstance().getAllMods()) {{
+            if (container.getMetadata().getId().equals("modmeta_full")) seen++;
+        }}
+        if (seen != 1) throw new AssertionError("getAllMods: " + seen);
     }}
 }}"#
         ),
@@ -287,7 +305,7 @@ public class Counted implements DedicatedServerModInitializer {
     @Override public void onInitializeServer() {
         var loader = FabricLoader.getInstance();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getVersion();
-        kept = loader.getModContainer("minecraft").get().getMetadata();
+        kept = loader.getModContainer("minecraft").get().getMetadata().getContact();
         kept = loader.getModContainer("modmeta_full").get().getRootPaths();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
     }
@@ -340,7 +358,7 @@ public class Counted implements DedicatedServerModInitializer {
                 1
             ),
             (
-                "net/fabricmc/loader/impl/ModContainerImpl#getMetadata()Lnet/fabricmc/loader/api/metadata/ModMetadata;"
+                "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper#getContact()Lnet/fabricmc/loader/api/metadata/ContactInformation;"
                     .to_owned(),
                 1
             ),
