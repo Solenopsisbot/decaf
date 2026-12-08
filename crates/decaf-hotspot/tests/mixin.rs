@@ -3344,6 +3344,7 @@ fn game_libs(libs: &[PathBuf]) -> Option<Vec<PathBuf>> {
         "oshi-core-",
         "jna-",
         "lwjgl-",
+        "logging-",
     ];
     if !wanted.iter().all(|prefix| named(prefix)) {
         let note = format!(
@@ -3471,6 +3472,13 @@ public class Libs {
                 java.nio.CharBuffer.wrap("hello"), java.nio.charset.StandardCharsets.ISO_8859_1);
         out("netty=returned");
     }
+    // Real pack: Minecraft's com.mojang:logging is on the parent (scripts/fetch_mojang_logging.sh),
+    // COUNT family. The real getLogger() answers a log4j-backed logger; the parent's slf4j has no
+    // provider, so Decaf counts the call and never runs it.
+    public static void logUtils() {
+        org.slf4j.Logger logger = com.mojang.logging.LogUtils.getLogger();
+        out("logutils=returned");
+    }
     public static void memory() { out("memory=" + org.lwjgl.system.MemoryUtil.nmemAlloc(16)); }
     public static void jna() { new com.sun.jna.Memory(8); out("jna=returned"); }
     public static void duck() { ((Addr) new DuckMatrix()).setFromAddress(0L); out("duck=returned"); }
@@ -3517,6 +3525,7 @@ fn parent_library_calls_are_gated() {
         "executor",
         "netty",
         "oshi",
+        "logUtils",
         "memory",
         "jna",
         "duck",
@@ -3547,6 +3556,11 @@ fn parent_library_calls_are_gated() {
             "reference",
             "ref=returned",
             "org/apache/commons/io/FileUtils#touch(Ljava/io/File;)V",
+        ),
+        (
+            "logUtils",
+            "logutils=returned",
+            "com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger;",
         ),
     ] {
         let cwd = work.0.join(format!("cwd-{stage}"));

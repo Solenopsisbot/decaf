@@ -529,6 +529,10 @@ is a library's. Five kinds:
   log4j `core` (the appenders), the rest of `org.apache` but commons-lang3, the rest of LWJGL, and the real game's
   libraries the harness has no jars for (authlib, Jackson, ICU, jopt-simple, lz4 and so on). Every member counts;
   every constructor refuses, since a constructor has no value to count.
+  Minecraft's `com.mojang:logging` (`LogUtils`) is
+  on the parent since the real-pack round (`scripts/fetch_mojang_logging.sh`, pinned, never from Mojang), so a mod
+  sees the class as on a real server. It stays COUNT: `LogUtils.getLogger()` answers a log4j-backed logger there,
+  and the parent's slf4j has no provider (it binds NOP), so running it would answer wrongly.
 - **TAINT**: in-memory libraries with a few members that reach the host. Guava's other packages, Gson, fastutil,
   JOML, slf4j, the log4j API, netty buffers, commons-lang3, brigadier, DataFixerUpper, Mojang serialization and
   night-config. `LibraryMembers` lists the members that count or refuse, and everything else in an analysed
