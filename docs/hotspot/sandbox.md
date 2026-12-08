@@ -122,6 +122,81 @@ test lists the 24 probes. JDK 25 gives none of those answers; they are the gap t
 `README.md` leaves for the next H2/H6 wave. A model answer that is itself an unknown value (`outsideRead`, which reads
 a file outside the game directory) is refused at return with `UnknownValueUsed`.
 
+## Files
+
+Round 4 of the file-model review replaced every per-path rule with five coarse ones. This
+section is the source of truth: the interpreter (`Runtime::io_unknown_file_gate`, `io_epoch.rs`)
+and HotSpot (`HostContext::stream_verdict`, `Boundary.markOperands`, the `count` and `model`
+natives) apply the same rules, and anything they do not answer under them is counted.
+
+1. **The epoch.** A counted call that can touch files makes the whole modelled file system
+   unknown: one `?unknown-path:/` row (`Runtime::io_set_epoch`), persisted with the files.
+   From then on every file call is counted; only `close` still answers. A counted call can
+   touch files when
+   - its owner is in the I/O family (`io_epoch::io_family_owner`): the JDK's `java/io`,
+     `java/nio/file`, `java/nio/channels`, `Formatter`, `Scanner`, zip and jar, logging, prefs,
+     process, `URL` and reflection packages; and every parent library package with a file API,
+     from a constant-pool scan of the game's library jars (Guava `io` and `ClassPath`, commons-io,
+     commons-codec, fastutil `io` and its mapped big lists, night-config, log4j core, jopt-simple
+     `util`, lz4) plus every library `LibraryPolicy` counts or refuses whole;
+   - its receiver or an operand is, or holds (in an array, a reflective call's `Object[]`, or a
+     plain JDK collection or map), a `Path`, `File`, `URI`, `URL`, `FileDescriptor`, channel,
+     stream, reader or writer (stand-ins included), `Scanner`, `Formatter` or file system
+     (`Runtime::io_value_names_files`, `Boundary.namesFiles`; any other collection counts as
+     holding one, since iterating it would run mod code). A stream the interpreter built over
+     text or memory (`Scanner("a b")`, a `StringReader`, a `StringWriter`) names no file, and a
+     counted member of one sets nothing (`Runtime::io_in_memory_stream`);
+   - it is a parent library member taking text (`String`, `CharSequence`, `Object`, or an array
+     of them), outside the known non-file packages (Gson, Guava outside `io`, fastutil outside
+     `io`, JOML, slf4j, the log4j API, commons-lang3, Brigadier, DFU, ASM, annotations).
+
+   A member that only reads (`io_epoch::read_only_file_member`, `Boundary.readOnlyFileMember`:
+   `exists`, `readString`, `list`, `File.length`, a watch service's members, attribute
+   snapshots and `FileTime`, …) never sets it. `createSymbolicLink` and
+   `createLink` are never answered, so they always set it.
+2. **The strict path rule** (`Runtime::io_path_answerable`, before any model and before any
+   Java-side `Path.of`). A path is answered only when it is relative to the game folder or
+   absolute below a modelled root (`/horizon/game`, `/horizon/config`, `/horizon/mods`,
+   `/horizon/defaultconfigs`); has no `.` or `..` segment (a leading `./` included) and no
+   empty one; holds no NUL and no lone surrogate (counted in `Models` before the text leaves
+   Java); has no segment over 255 UTF-8 bytes and is at most 4095 bytes; and every directory
+   above it is an existing directory the model knows (the loader folders and the game folder's
+   own `config` and `mods` always are). A null or malformed path is counted, never thrown.
+   Two narrowings of the ancestor clause, both exact: a call that only reads (the read-only
+   list below, or a `FileInputStream`/`FileReader`/`Scanner` open) is answered below a
+   *missing* directory, where the JDK gives exactly its missing-file answer (`ENOENT`: `false`,
+   `NoSuchFileException` with the path as given, `"(No such file or directory)"`); and
+   `createDirectories`/`File.mkdirs` create missing directories above their target
+   themselves. An ancestor that is a regular file (`ENOTDIR`) or unknown is counted for every
+   call.
+3. **Creates and writes** (`Files` members but the read-only ones, `File`'s changing members,
+   opens for writing) are answered only when the parent is a known directory (rule 2), the
+   target is a known regular file or missing (never a directory; a directory create answers
+   over an existing directory and counts over a regular file), nothing at or above the target
+   is unknown, and no stream is open on it. `Files.move`'s source may be an empty directory (a
+   rename; one with anything below it counts, since the model renames the entry alone).
+   `Files.write(path, lines)` is counted (it stored an empty file). **`IO_ANSWER_WRITES`** (`lib.rs`) is the switch: off, every create, write,
+   move, delete and open for writing is counted on both runtimes, and the model answers reads
+   only.
+4. **One stream, nothing else.** While any stream is open on a file (a reader or writer of
+   any kind: `FileInputStream`, `newBufferedWriter`'s, `PrintWriter(File)`, `Scanner(File)`, a
+   reader over a seeded resource, a stream whose constructor was counted), every other call
+   naming that file is counted: a read, a stat, a change, a second open. Every interpreter
+   stream registers through `Runtime::io_register_stream`; HotSpot's carry their tables
+   across collection points. A wrapper (`BufferedReader` over a `FileReader`, `PrintWriter`
+   over a `FileOutputStream`) is one stream with what it wraps (`Runtime::io_link_wrapper`):
+   a call on either end is not blocked by the other, and closing either end closes the chain
+   (Java's wrapper `close` closes what it wraps; a wrapper over a closed stream reaches no
+   file). Every call on a stream whose constructor was counted is counted.
+5. **Streams across invocations.** The interpreter's stream tables end with its invocation.
+   A stream still open when `persist_io_state` runs leaves its file unknown and is poisoned (a
+   `?poisoned:<marker>` row): every later call on it is counted. HotSpot's streams are Java
+   objects whose session keeps their tables, so they stay exact.
+
+Where the JDK's text depends on what the model does not keep (an OS `strerror`, a path's
+resolution), the call is counted. No mark ever goes away: not by a truncating open, a write
+or a delete.
+
 ## File streams
 
 The interpreter models JDK file streams in `invoke_io` and `open_options.rs`: a stream is a
@@ -192,9 +267,8 @@ call before the interpreter sees it.
     are not UTF-8, the append's charset is not UTF-8, or the file's contents are unknown, the
     open is counted.
   - A counted write (a lone surrogate from `write(int)` or `write(char[])`, an unmodelled open
-    option, a counted append, copy or move) marks its file unknown (`Runtime::io_mark_file_unknown`,
-    an `io_paths` row that persists with the files). Every later call that observes that file
-    counts, until a truncating open, a whole-file write or a delete replaces it.
+    option, a counted append, copy or move) sets the epoch ("Files", rule 1). Nothing makes a
+    path known again.
   - Opening a missing file, a directory, or a file under a missing parent is counted: the JDK's
     `FileNotFoundException` message (`"(No such file or directory)"`, `"(Is a directory)"`) comes
     from the OS. So is an unseeded path outside the modelled directories.
@@ -218,16 +292,14 @@ call before the interpreter sees it.
     the stand-in, so `isInstance` or `cast` on it would answer wrongly.
   - `raise` throws a null message as null, and a class with no `(String)` constructor
     (`ClosedChannelException`) is built with its no-arg one.
-- **Allow-list (review rounds 2 and 3).** `HostContext::stream_verdict` decides each call
-  before the interpreter runs it. Every path an open names must first be *plain*
-  (`Runtime::io_path_answerable`): no NUL, no `..` segment, no `.` segment but a leading one,
-  inside the modelled roots (`/horizon/game`, `/horizon/config`, `/horizon/mods`,
-  `/horizon/defaultconfigs`), and no regular file above it. HotSpot answers only:
+- **Allow-list.** `HostContext::stream_verdict` decides each call before the interpreter runs
+  it, under the rules in "Files": every path an open names must pass the strict path rule, and
+  nothing at or above it may be unknown. HotSpot answers only:
 
   | Call | Answered when |
   |---|---|
-  | `FileInputStream(String\|File)`, `FileReader(String\|File)`, `FileReader(…, UTF_8)` | the path is plain, the file is known, exists, is no directory, nothing at or above it is unknown, no other stream is open on it, and (`FileReader`) its bytes are UTF-8 |
-  | `FileOutputStream(String\|File)`, `FileOutputStream(…, false)` | the path is plain and an existing file or a new one in a modelled directory, no other stream is open on it, and nothing above it is unknown and the path itself at most has unknown contents |
+  | `FileInputStream(String\|File)`, `FileReader(String\|File)`, `FileReader(…, UTF_8)` | the file is known, exists, is no directory, no other stream is open on it, and (`FileReader`) its bytes are UTF-8 |
+  | `FileOutputStream(String\|File)`, `FileOutputStream(…, false)` | writes are on, the path is an existing file or a new one in a known directory, and no other stream is open on it |
   | `FileWriter(String\|File[, boolean])`, `FileWriter(…, UTF_8[, boolean])` | as `FileOutputStream`, and an append starts from a known file whose bytes are UTF-8 |
   | `Files.newBufferedReader(p[, UTF_8])` | a `BufferedReader` over the `FileReader` stand-in for `p` (a missing file answers the model's `NoSuchFileException`) |
   | `Files.newBufferedWriter(p[, UTF_8])` | no options: a `BufferedWriter` over the `FileWriter` stand-in for `p` |
@@ -240,58 +312,22 @@ call before the interpreter sees it.
   | `FileReader.read()`, `ready()` | open, known file |
   | `FileReader.read(char[], int, int)`, `read(char[])` | open, known file, non-null array, valid range (then composed from `read()`) |
   | `flush()` | open, known file |
-  | `close()` | a stream the model holds: it answers `void` and keeps an unknown file unknown. A stream whose constructor was counted closes counted, and its file stays unknown |
+  | `close()` | a stream the model holds: it answers `void` and keeps an unknown file unknown. A stream whose constructor was counted closes counted |
 
-  Everything else is counted: other charsets, other open options, null operands, a second
-  stream on a file, a stream on an unknown file, any call on a closed stream other than
-  `close`, out-of-range arguments, surrogates, `read(CharBuffer)` (counted by the stand-in), and
-  reflection or a method handle aimed at a stand-in (`Boundary`'s reflection guard and lookup
-  check). A counted call that returns a number (`read()`, `ready()`, `skip`) or a `Class`
-  has no Java placeholder, so HotSpot refuses it at the call (#705), where the interpreter
-  answers a closed reader's `IOException("Stream closed")`. A counted constructor still makes its stand-in; every call on that stream is counted
-  too (`bridge::State::counted_streams`). A counted call that may write marks its file unknown,
-  and every model that reads a path's state checks the mark first
-  (`Runtime::io_unknown_file_gate`): `Files.isRegularFile`, `isDirectory`, `readAttributes`,
-  `toRealPath`, commons-io, open streams, `delete`, `renameTo`, `copy`, `move` and in-place
-  `writeString`. A delete of an unknown file is counted and keeps the mark. `Models.java`'s
-  whole-file writes in another charset mark their file too (`Boundary.markFileUnknown`). A
-  whole-file change under an open writer (`Files.writeString` while a `newOutputStream` stream is
-  open) is counted and marks the file, because the stream's `close` would put its copy back.
-- **Count by default (review round 3).** The third review found answers that were only exact
-  if the JDK was modelled further; each is counted instead.
-  - *Counted calls mark what they name.* `Files.copy`, `move`, `newByteChannel`,
-    `setLastModifiedTime`, `setAttribute`, `File.renameTo`, `setLastModified`, commons-io and
-    every other counted call (`Policy` COUNT, a counted reflective call) mark each `Path` or
-    `File` operand, and each one in an array or a plain JDK list, unknown *as a path*
-    (`Boundary.markOperands` → `HostContext::mark_path_unknown`, an `?unknown-path:` row):
-    whether it is a file, a directory or missing is unknown, so nothing at or below it is
-    answered, a listing of its parent is counted, and no open makes it known again. A path of
-    another file system, a mod's own `Path`/`File` class, or a file API's other collection
-    marks `/`, which is every path. The interpreter's counted calls do the same
-    (`Runtime::io_mark_counted_call_paths`), except that a counted file-stream constructor or
-    stream call only loses the file's contents (an open creates at most a regular file).
-  - *Counted streams keep their file.* A stream whose constructor was counted keeps the file
-    it names in `io_stream_paths`, so it is a stream open on that file for the one-stream rule
-    and the whole-file checks until it closes or is collected; every later call on it marks
-    the file's contents unknown again, its `close` included.
-  - *Open streams.* While any stream (reader, writer, counted) is open on a file, a whole-file
-    read, stat, change or second open of it is counted: the JDK's encoder flushes every 8192
-    bytes on its own, and its reader reads what a change left. A change also marks the file.
-    The interpreter (`Runtime::io_unknown_file_gate`) keeps the finding's narrower form: a
-    change or an open for writing counts under any open stream, a read, stat or second reader
-    only under a writer or a counted stream (`Runtime::io_inexact_stream_on`). JDK readers
-    share nothing, and `Properties.load(Files.newInputStream(p))` leaves its reader open.
-    HotSpot counts under any stream, as before.
-  - *Unknown marks clear only on success.* A replacing open or write of a file whose contents
-    alone are unknown makes it known again only after the call returned without a count (an
-    option check that throws, such as `READ` with `TRUNCATE_EXISTING`, leaves the mark).
-  - *Buffered readers and writers* are stand-in streams (see the table), not snapshots.
-  - *No checks in Java first* (see "Composed members"); a `File` path holding a NUL is counted.
-  - *Reflection.* `MethodHandles.Lookup.unreflect` of `getClass` is counted like
-    `findVirtual`'s handle; a counted reflective call on a stand-in poisons it
-    (`FileStreams.poison`) and marks its file.
-  - *Interpreter.* `Files.newOutputStream(p).write(int)` (`OutputStream#write(I)V`) writes the
-    byte at the stream's position, as the bulk writes do.
+  Everything else is counted, and sets the epoch (every stream member is in the I/O family):
+  other charsets, other open options, null operands, a second stream on a file, a stream on an
+  unknown file, any call on a closed stream other than `close`, out-of-range arguments,
+  surrogates, `read(CharBuffer)` (counted by the stand-in), and reflection or a method handle
+  aimed at a stand-in (`Boundary`'s reflection guard and lookup check; the stand-in is
+  poisoned, `FileStreams.poison`). A counted call that returns a number (`read()`, `ready()`,
+  `skip`) or a `Class` has no Java placeholder, so HotSpot refuses it at the call (#705),
+  where the interpreter answers a closed reader's `IOException("Stream closed")`. A counted
+  constructor still makes its stand-in; every call on that stream is counted too
+  (`bridge::State::counted_streams`). The whole-file `Files`/`File` models run through the
+  interpreter's gate in their own runtime; `Boundary.model` counts a whole-file call under a
+  stream the session holds open before it gets there (rule 4).
+- *Interpreter.* `Files.newOutputStream(p).write(int)` (`OutputStream#write(I)V`) writes the
+  byte at the stream's position, as the bulk writes do.
 - **Sessions.** `FileStreams`' collected-marker queue is JVM-wide, and a JVM can host one
   session after another. The markers HotSpot hands Java are prefixed with the session's number
   (`"<n>|java/io/FileWriter#3"`, `State::stream_session`), so a marker from another session is

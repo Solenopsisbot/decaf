@@ -36,8 +36,13 @@ fn fileoutputstream_close_matches_java25() {
     assert_eq!(
         h.unknown_host_calls(),
         vec![
+            // Round 4, the epoch: the first counted read (`skip` on the closed stream) makes
+            // every later file call count, so the second open, and its stream's `close`, are
+            // counted too (JDK 25 opens and closes it).
+            ("java/io/FileInputStream#<init>(Ljava/io/File;)V".into(), 1),
             ("java/io/FileOutputStream#<init>(Ljava/io/File;)V".into(), 1),
             ("java/io/FileOutputStream#close()V".into(), 1),
+            ("java/io/InputStream#close()V".into(), 1),
             ("java/io/InputStream#readAllBytes()[B".into(), 1),
             ("java/io/InputStream#readNBytes(I)[B".into(), 1),
             ("java/io/InputStream#skip(J)J".into(), 3),

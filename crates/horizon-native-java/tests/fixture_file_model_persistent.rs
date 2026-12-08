@@ -70,11 +70,27 @@ public final class Probe {
         try {
             Files.writeString(Path.of("b"), "x");
             Path path = Path.of("./b");
+            // Round 4, rule 2: a `.` segment (a leading `./` included) is never answered by a
+            // call that reads the file system, so the canonical and real paths are taken of
+            // `b`; `canonicalDot` counts the `./` forms. The pure path arithmetic keeps `./`.
             return new File("./b").getAbsolutePath() + "|"
-                + new File("./b").getCanonicalPath() + "|"
-                + path.toAbsolutePath() + "|" + path.toRealPath() + "|"
-                + new File(".//b").getCanonicalPath() + "|"
+                + new File("b").getCanonicalPath() + "|"
+                + path.toAbsolutePath() + "|" + Path.of("b").toRealPath() + "|"
+                + new File("b//").getCanonicalPath() + "|"
                 + Files.readString(Path.of("b"));
+        } catch (IOException error) {
+            return "canonical-failed";
+        }
+    }
+
+    /** Round 4, rule 2: the `./` forms {@link #canonicalKnown} used to answer, counted. */
+    public static String canonicalDot() {
+        try {
+            Files.writeString(Path.of("b"), "x");
+            new File("./b").getCanonicalPath();
+            Path.of("./b").toRealPath();
+            new File(".//b").getCanonicalPath();
+            return "counted";
         } catch (IOException error) {
             return "canonical-failed";
         }
@@ -92,7 +108,11 @@ public final class Probe {
 
     public static String readOpen() {
         try {
-            return Files.readString(Path.of("open.txt")) + "|" + new File("open.txt").length();
+            // Round 4, rule 5: the writer `openNew` left open made the file unknown when its
+            // invocation ended, so both are counted; the values are not used.
+            Files.readString(Path.of("open.txt"));
+            new File("open.txt").length();
+            return "read";
         } catch (IOException error) {
             return "read-open-failed";
         }
@@ -119,7 +139,9 @@ public final class Probe {
 
     public static String readExisting() {
         try {
-            return Files.readString(Path.of("old.txt"));
+            // Round 4, rule 5: counted, as in `readOpen`.
+            Files.readString(Path.of("old.txt"));
+            return "read";
         } catch (IOException error) {
             return "read-existing-failed";
         }
@@ -204,10 +226,43 @@ fn canonical_paths_are_lexical_and_unclosed_writers_open_files() {
             ("java/io/File#length()J".to_owned(), 1),
         ]
     );
-    assert_eq!(fixture.text_on(&mut host, "readOpen"), "|0");
+    // Round 4, rule 5: a writer still open when its invocation ends leaves its file unknown
+    // (it used to answer `|0` and `""`, the bytes the open writer had not flushed); every
+    // later read of it is counted.
+    assert_eq!(fixture.text_on(&mut host, "readOpen"), "read");
     assert_eq!(fixture.text_on(&mut host, "seedExisting"), "seeded");
     assert_eq!(fixture.text_on(&mut host, "openExisting"), "opened");
-    assert_eq!(fixture.text_on(&mut host, "readExisting"), "");
+    assert_eq!(fixture.text_on(&mut host, "readExisting"), "read");
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![
+            ("java/io/File#exists()Z".to_owned(), 1),
+            ("java/io/File#length()J".to_owned(), 2),
+            (
+                "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;".to_owned(),
+                2
+            ),
+        ]
+    );
+
+    // Round 4, rule 2: `./b` and `.//b` (JDK 25: `C/b` each) are counted, not answered, by
+    // the calls that read the file system. A fresh host: the first count sets the epoch.
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    assert_eq!(fixture.text_on(&mut host, "canonicalDot"), "counted");
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![
+            (
+                "java/io/File#getCanonicalPath()Ljava/lang/String;".to_owned(),
+                2
+            ),
+            (
+                "java/nio/file/Path#toRealPath([Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;"
+                    .to_owned(),
+                1
+            ),
+        ]
+    );
 }
 
 #[test]

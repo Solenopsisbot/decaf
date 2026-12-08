@@ -231,6 +231,8 @@ public final class FileProbe {
         try (var writer = new FileWriter(file, true)) {
             writer.write("d");
         }
+        // Round 4: read before the Latin-1 writer, which HotSpot counts (setting the epoch).
+        String appended = Files.readString(file.toPath());
         File latin = new File("config/h6-fs-charset.txt");
         try (var writer = new FileWriter(latin, StandardCharsets.ISO_8859_1)) {
             writer.write("\u00e9");
@@ -238,7 +240,7 @@ public final class FileProbe {
         try (var writer = new FileWriter(latin)) {
             writer.write("\u00e9");
         }
-        return Files.readString(file.toPath()) + Arrays.toString(Files.readAllBytes(latin.toPath()));
+        return appended + "|" + opened(() -> Arrays.toString(Files.readAllBytes(latin.toPath())));
     }
 
     /** Item 1 across ticks: the test runs these three with a collection point between each. */
@@ -315,11 +317,15 @@ public final class FileProbe {
         var in = new FileInputStream(path.toFile());
         String readRange = opened(() -> in.read(new byte[1], 0, 5));
         in.close();
-        var channel = Files.newInputStream(path);
-        channel.close();
         // Counted numbers refuse at use on HotSpot: the reads only report whether they returned.
+        // Round 4: under the epoch the channel open is counted too, and a counted stream is a
+        // placeholder on HotSpot, so the open, close and read run inside `opened`.
         return outOfRange + "|" + zero + "|" + readRange + "|" + opened(() -> in.read(new byte[1], 0, 0))
-                + "|" + opened(() -> in.read(new byte[0])) + "|" + opened(() -> channel.read());
+                + "|" + opened(() -> in.read(new byte[0])) + "|" + opened(() -> {
+                    var channel = Files.newInputStream(path);
+                    channel.close();
+                    return channel.read();
+                });
     }
 
     /** Item 4 (counted write): a lone surrogate leaves the file unknown, so later reads count. */
@@ -334,10 +340,12 @@ public final class FileProbe {
         // its file until it closes, and the replacing writer below would be a second open.
         String after = opened(() -> Files.size(path)) + "|"
                 + opened(() -> { new FileReader(path.toFile()).close(); return null; });
+        // Round 4, rule 3: the replacing writer is a write onto an unknown target, counted on
+        // both sides, so the read after it is counted too (JDK 25: "known").
         try (var writer = new FileWriter(path.toFile())) {
             writer.write("known");
         }
-        return after + "|" + Files.readString(path);
+        return after + "|" + opened(() -> Files.readString(path));
     }
 
     /**
@@ -645,10 +653,16 @@ public final class FileProbe {
             bw.write("one\ntwo");
             second = opened(() -> { new FileOutputStream(p.toFile()).close(); return null; });
         }
+        return second;
+    }
+
+    /** {@link #r3Buffered}'s reader half, a scenario of its own since round 4 (the writer
+     *  half's counted second stream sets the epoch). */
+    public static String r3BufferedReader() throws Exception {
         Path q = Path.of("config/h6-fs-r3q.txt");
         Files.writeString(q, "one\ntwo");
         try (var br = Files.newBufferedReader(q)) {
-            return second + "|" + br.readLine() + "," + br.readLine() + "," + br.readLine() + "|"
+            return br.readLine() + "," + br.readLine() + "," + br.readLine() + "|"
                     + opened(() -> Files.writeString(q, "x"));
         }
     }
@@ -674,6 +688,49 @@ public final class FileProbe {
             out.write(0x1C3);
         }
         return Arrays.toString(Files.readAllBytes(p));
+    }
+
+    // ---- review round 4 (docs/hotspot/sandbox.md, "Files") ------------------------------
+
+    /**
+     * Rule 1, the epoch: a whole-file write in another charset is counted on the Java side
+     * (`Models`), which makes every path unknown, so a read of a file written just before it
+     * is counted too.
+     */
+    public static String r4Epoch() throws Exception {
+        Path known = Path.of("config/h6-fs-r4k.txt");
+        Files.writeString(known, "known");
+        return opened(() -> Files.writeString(Path.of("config/h6-fs-r4l.txt"), "\u00e9",
+                StandardCharsets.ISO_8859_1)) + "|" + opened(() -> Files.readString(known));
+    }
+
+    /** R3-M1: a null path is counted, never `Models`' own NPE (JDK: the helpful NPE). */
+    public static String r4NullPath() throws Exception {
+        return opened(() -> Files.newBufferedWriter((Path) null));
+    }
+
+    /** R3-H5: a lone surrogate in a `File`'s path is counted, never `Path.of`'s throw. */
+    public static String r4SurrogateFile() throws Exception {
+        return opened(() -> new File("config/h6-fs-r4\ud800.txt").listFiles());
+    }
+
+    /**
+     * R3-H2 and R3-M3: a write below a missing parent (JDK: `NoSuchFileException`), over a
+     * directory (JDK: "Is a directory"), and `Files.write(path, lines)` (which wrote an empty
+     * file), all counted.
+     */
+    public static String r4Writes() throws Exception {
+        Files.createDirectories(Path.of("config/h6-fs-r4dir"));
+        return opened(() -> Files.writeString(Path.of("config/h6-fs-r4none/x.txt"), "x")) + "|"
+                + opened(() -> Files.writeString(Path.of("config/h6-fs-r4dir"), "x")) + "|"
+                + opened(() -> Files.write(Path.of("config/h6-fs-r4lines.txt"), java.util.List.of("a", "b")));
+    }
+
+    /** Rule 2: a leading `./` is counted (R3-M2's message), as is a 256-byte name. */
+    public static String r4StrictPaths() throws Exception {
+        Files.writeString(Path.of("config/h6-fs-r4s.txt"), "s");
+        return opened(() -> Files.readString(Path.of("./config/h6-fs-r4s.txt"))) + "|"
+                + opened(() -> Files.readString(Path.of("config/" + "n".repeat(256))));
     }
 
     private static String nullFailure(NullPointerException e) {

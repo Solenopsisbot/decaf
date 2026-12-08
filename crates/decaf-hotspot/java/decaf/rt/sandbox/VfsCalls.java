@@ -24,11 +24,6 @@ final class VfsCalls {
         return Files.write(path, Base64.getDecoder().decode(base64), options(flags));
     }
 
-    static Path writeLines(Path path, int flags) throws IOException {
-        // The interpreter's Iterable overload models the open and leaves an empty file.
-        return Files.write(path, java.util.List.of(), options(flags));
-    }
-
     static String readBytes(Path path) throws IOException {
         return Base64.getEncoder().encodeToString(Files.readAllBytes(path));
     }
