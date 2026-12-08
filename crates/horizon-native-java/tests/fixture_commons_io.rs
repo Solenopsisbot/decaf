@@ -34,6 +34,9 @@ import org.apache.commons.io.FileUtils;
 
 public final class IoProbe {
     public static String run() throws IOException {
+        // Round 4: the strict path rule answers a write only below a known directory
+        // (commons-io creates missing parents itself; the model counts that write).
+        new File("/horizon/config/demo").mkdirs();
         File config = new File("/horizon/config/demo/toggles.json");
         FileUtils.write(config, "{\"minecraft:dirt\":true}");
         String readBack = FileUtils.readFileToString(config);
@@ -55,13 +58,17 @@ public final class IoProbe {
     /// two need a builder's contents and ISO-8859-1's bytes, which the
     /// virtual table does not keep: counted. ASCII text reads alike.
     public static String counted() throws IOException {
+        new File("/horizon/config/demo").mkdirs();
+        // Round 4: the answered ASCII round trip runs first. A counted write sets the epoch
+        // (docs/hotspot/sandbox.md, "Files"), after which every file call is counted.
+        File ascii = new File("/horizon/config/demo/ascii.txt");
+        FileUtils.write(ascii, "plain", java.nio.charset.StandardCharsets.ISO_8859_1);
+        String plain = FileUtils.readFileToString(ascii, java.nio.charset.StandardCharsets.UTF_8);
         File builder = new File("/horizon/config/demo/builder.txt");
         FileUtils.write(builder, new StringBuilder("sb-text"), java.nio.charset.StandardCharsets.UTF_8);
         File latin = new File("/horizon/config/demo/latin.txt");
         FileUtils.write(latin, "h\u00e9llo", java.nio.charset.StandardCharsets.ISO_8859_1);
-        File ascii = new File("/horizon/config/demo/ascii.txt");
-        FileUtils.write(ascii, "plain", java.nio.charset.StandardCharsets.ISO_8859_1);
-        return FileUtils.readFileToString(ascii, java.nio.charset.StandardCharsets.UTF_8);
+        return plain;
     }
 }
 "#;

@@ -15,6 +15,30 @@ fn text(value: Value) -> String {
     }
 }
 
+/// Round 4: run each `()String` section of `class` as its own invocation, with the model's
+/// unknown marks reset before each (`StdHost::reset_file_marks_for_test`), and join their
+/// texts with `|`. Under the epoch (docs/hotspot/sandbox.md, "Files") a section's first
+/// counted file call makes every later file call count; the reset keeps each section's own
+/// answers and counts what they were before the epoch, so no section hides another's.
+fn sections(
+    jar: &horizon_native_java::NativeJar,
+    class: &str,
+    names: &[&str],
+    host: &mut StdHost,
+) -> String {
+    names
+        .iter()
+        .map(|name| {
+            host.reset_file_marks_for_test();
+            text(
+                jar.invoke_method_with_args(class, name, "()Ljava/lang/String;", None, &[], host)
+                    .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 #[test]
 fn file_streams_answer_as_java25_or_count() {
     let f = javac_fixture::Fixture::build("file-streams-honesty", &[("demo/Probe.java", PROBE)]);
@@ -33,23 +57,21 @@ fn file_streams_answer_as_java25_or_count() {
     assert_eq!(text(rows), ORACLE.trim_end());
     assert_eq!(host.unknown_host_calls(), vec![], "rows answers everything");
 
-    let counted = f
-        .jar
-        .invoke_method_with_args(
-            "demo/Probe",
-            "countedRows",
-            "()Ljava/lang/String;",
-            None,
-            &[],
-            &mut host,
-        )
-        .unwrap();
-    // Every counted call returns normally; the last field is the file a truncating
-    // `FileWriter` made known again.
-    assert_eq!(
-        text(counted),
-        "ok|ok|ok|ok|ok|ok|ok|ok|ok|ok|ok|ok|ok|known"
+    let counted = sections(
+        &f.jar,
+        "demo/Probe",
+        &[
+            "countedOpens",
+            "countedLatin",
+            "countedSurrogate",
+            "countedAppend",
+        ],
+        &mut host,
     );
+    // Every counted call returns normally. Round 4: the replacing `FileWriter` over the
+    // surrogate's unknown file is now counted (rule 3: no write onto an unknown target), where
+    // it used to make the file known again (JDK 25: "known").
+    assert_eq!(counted, "ok|ok|ok|ok|ok|ok|ok|ok|ok|ok|ok|ok|ok|ok");
     let calls = |owner: &str, member: &str| format!("{owner}#{member}");
     assert_eq!(
         host.unknown_host_calls(),
@@ -77,15 +99,20 @@ fn file_streams_answer_as_java25_or_count() {
             // Review round 3: the counted reader over `s.txt` is closed before the replacing
             // write (a counted stream holds its file until it closes).
             (calls("java/io/FileReader", "close()V"), 1),
+            // Round 4, rule 3: the replacing writer over the surrogate's unknown file is
+            // counted (3, was 2), and so are its write and close (a counted constructor's
+            // stream counts every call) and the read after it (readString 2, was 1).
             (
                 calls("java/io/FileWriter", "<init>(Ljava/lang/String;)V"),
-                2
+                3
             ),
             (
                 calls("java/io/FileWriter", "<init>(Ljava/lang/String;Z)V"),
                 1
             ),
+            (calls("java/io/FileWriter", "close()V"), 1),
             (calls("java/io/FileWriter", "write(I)V"), 1),
+            (calls("java/io/FileWriter", "write(Ljava/lang/String;)V"), 1),
             (
                 calls(
                     "java/nio/file/Files",
@@ -105,7 +132,7 @@ fn file_streams_answer_as_java25_or_count() {
                     "java/nio/file/Files",
                     "readString(Ljava/nio/file/Path;)Ljava/lang/String;"
                 ),
-                1
+                2
             ),
         ]
     );
@@ -142,7 +169,24 @@ fn round2_answers_as_java25_or_counts() {
         "exact answers everything"
     );
 
-    let counted = run("counted", &mut host);
+    let counted = sections(
+        &f.jar,
+        "demo/Round2",
+        &[
+            "counted1",
+            "counted2",
+            "counted3",
+            "counted4",
+            "counted4b",
+            "counted5",
+            "counted7",
+            "counted7b",
+            "counted9",
+            "counted9b",
+            "counted9c",
+        ],
+        &mut host,
+    );
     // Every counted call returns normally (its placeholder), where JDK 25 answers or throws.
     assert_eq!(
         counted,
@@ -152,6 +196,9 @@ fn round2_answers_as_java25_or_counts() {
     let expected: Vec<(String, usize)> = [
         // #9: a null array to FileOutputStream.write.
         ("java/io/FileOutputStream#write([B)V", 1),
+        // #3, round 4 (the epoch): the US-ASCII write is counted first, so the read of the
+        // Latin-1 file after it is counted too (JDK 25 opens it).
+        ("java/io/FileReader#<init>(Ljava/io/File;)V", 1),
         // #2: a supplementary character through FileReader.read().
         ("java/io/FileReader#read()I", 1),
         // #9: a second FileWriter on an open file.
@@ -250,11 +297,27 @@ fn round3_answers_as_java25_or_counts() {
         "exact answers everything"
     );
 
-    let counted = run("counted", &mut host);
+    let counted = sections(
+        &f.jar,
+        "demo/Round3",
+        &[
+            "countedH2",
+            "countedH6w",
+            "countedH6r",
+            "countedH3",
+            "countedH5",
+            "countedH5b",
+        ],
+        &mut host,
+    );
+    // Round 4: H5's truncating write onto the unknown file, and the read after it, are
+    // counted (rule 3: no write onto an unknown target); JDK 25 reads back "known". H5's
+    // `READ` option check (JDK 25: `IllegalArgumentException: READ not allowed`) is counted
+    // too: the lone surrogate before it set the epoch, after which every file call counts.
     assert_eq!(
         counted,
         "ok,ok,ok,ok|ok,ok,ok|ok,ok|ok,ok,ok,ok,ok,ok\
-         |java.lang.IllegalArgumentException:READ not allowed,ok,ok,known|ok,ok,ok,ok"
+         |ok,ok,ok,ok|ok,ok,ok,ok"
     );
     let expected: Vec<(String, usize)> = [
         // H6: a stat under an open writer.
@@ -292,19 +355,285 @@ fn round3_answers_as_java25_or_counts() {
             1,
         ),
         // H2 after the counted stream, H6 under the writer, H3 the inner `.`, H5 after the
-        // throwing write.
+        // throwing write, and (round 4, rule 3) H5's read after the replacing write.
         (
             "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
-            4,
+            5,
         ),
-        // H2 under the counted stream, H6 under the reader.
+        // H2 under the counted stream, H6 under the reader; round 4: H5's `READ` option
+        // check (under the epoch) and its replacing write (rule 3: an unknown target).
         (
             "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
-            2,
+            4,
         ),
     ]
     .into_iter()
     .map(|(call, n)| (call.to_owned(), n))
     .collect();
     assert_eq!(host.unknown_host_calls(), expected);
+}
+
+const ROUND4: &str = include_str!("fixtures/file-streams-honesty/demo/Round4.java");
+const ROUND4_ORACLE: &str = include_str!("fixtures/file-streams-honesty/java25-round4.txt");
+
+/// Review round 4 (`Round4.java`, docs/hotspot/sandbox.md "Files"): each method runs on a
+/// fresh host (`ticks` invocations of it in a row, as a tick boundary would), so one probe's
+/// epoch cannot hide another's rule. Answers its text and the calls it counted.
+fn round4(ticks: &[&str]) -> (Vec<String>, Vec<(String, usize)>) {
+    let f =
+        javac_fixture::Fixture::build("file-streams-honesty-4", &[("demo/Round4.java", ROUND4)]);
+    let mut host = f.jar.seed_host(StdHost::new());
+    let texts = ticks
+        .iter()
+        .map(|name| {
+            text(
+                f.jar
+                    .invoke_method_with_args(
+                        "demo/Round4",
+                        name,
+                        "()Ljava/lang/String;",
+                        None,
+                        &[],
+                        &mut host,
+                    )
+                    .unwrap(),
+            )
+        })
+        .collect();
+    (texts, host.unknown_host_calls())
+}
+
+fn calls(expected: &[(&str, usize)]) -> Vec<(String, usize)> {
+    expected
+        .iter()
+        .map(|(call, n)| ((*call).to_owned(), *n))
+        .collect()
+}
+
+/// What stays answered, exactly as JDK 25: a config saved through `newBufferedWriter` and
+/// read back through `newBufferedReader` (try-with-resources), and `Scanner(String)`, which
+/// scans its text and names no file (round 4: it was read as a path).
+#[test]
+fn round4_plain_config_round_trip_stays_exact() {
+    let (texts, counted) = round4(&["exact"]);
+    assert_eq!(texts, vec![ROUND4_ORACLE.trim_end()]);
+    // The one count is the text scanner's token read, which the interpreter does not model;
+    // a scanner over text names no file, so it sets no epoch and every file call after it
+    // is answered.
+    assert_eq!(
+        counted,
+        calls(&[("java/util/Scanner#next()Ljava/lang/String;", 1)]),
+        "a plain config save and load answers every file call"
+    );
+}
+
+/// Rule 1, the epoch: a counted call on the I/O family (`setPosixFilePermissions`) makes the
+/// whole file system unknown, so reads of two files the model wrote, and a stat of their
+/// directory, are counted after it.
+#[test]
+fn round4_epoch_counts_every_file_call_after_a_counted_io_call() {
+    let (texts, counted) = round4(&["epoch"]);
+    assert_eq!(texts, vec!["ok,ok,ok,ok"]);
+    assert_eq!(
+        counted,
+        calls(&[
+            (
+                "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                1
+            ),
+            (
+                "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                2
+            ),
+            (
+                "java/nio/file/Files#setPosixFilePermissions(Ljava/nio/file/Path;Ljava/util/Set;)Ljava/nio/file/Path;",
+                1
+            ),
+            // The probe's empty permission set: a counted call that names no file (its
+            // operand is a `Class`), so it does not set the epoch itself.
+            (
+                "java/util/EnumSet#noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;",
+                1
+            ),
+        ])
+    );
+}
+
+/// R3-H1: a counted appending stream held across invocations. JDK 25 answers "resetA"; the
+/// model counts the appending open (and sets the epoch), so the next invocation's
+/// whole-file write, the stream's own calls and the read are all counted.
+#[test]
+fn round4_counted_stream_held_across_ticks_counts() {
+    let (texts, counted) = round4(&["heldTick1", "heldTick2"]);
+    assert_eq!(texts, vec!["held", "ok,ok,ok,ok"]);
+    assert_eq!(
+        counted,
+        calls(&[
+            ("java/io/FileOutputStream#<init>(Ljava/lang/String;Z)V", 1),
+            ("java/io/OutputStream#close()V", 1),
+            ("java/io/OutputStream#write(I)V", 1),
+            (
+                "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                1
+            ),
+            (
+                "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                1
+            ),
+        ])
+    );
+}
+
+/// Rule 5: an answered writer still open when its invocation ends. Its file is unknown and
+/// the stream poisoned, so the next invocation's reads and the stream's own calls count
+/// (JDK 25: "" while the writer buffers, then "ab").
+#[test]
+fn round4_stream_open_at_the_end_of_an_invocation_is_poisoned() {
+    let (texts, counted) = round4(&["openTick1", "openTick2"]);
+    assert_eq!(texts, vec!["open", "ok,ok,ok,ok"]);
+    assert_eq!(
+        counted,
+        calls(&[
+            ("java/io/Writer#close()V", 1),
+            ("java/io/Writer#write(Ljava/lang/String;)V", 1),
+            (
+                "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                2
+            ),
+        ])
+    );
+}
+
+/// R3-H2: creates and writes below a missing parent. JDK 25 throws `NoSuchFileException`
+/// (`File.mkdir` answers false, `createNewFile` "No such file or directory"); the strict path
+/// rule counts each, before any model could create the file.
+#[test]
+fn round4_writes_below_a_missing_parent_count() {
+    let (texts, counted) = round4(&["missingParents"]);
+    assert_eq!(texts, vec!["ok,ok,ok,ok,ok,ok,ok,ok"]);
+    assert_eq!(
+        counted,
+        calls(&[
+            ("java/io/File#createNewFile()Z", 1),
+            ("java/io/File#mkdir()Z", 1),
+            (
+                "java/nio/file/Files#copy(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;",
+                1
+            ),
+            (
+                "java/nio/file/Files#createDirectory(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+                1
+            ),
+            (
+                "java/nio/file/Files#createFile(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+                1
+            ),
+            (
+                "java/nio/file/Files#newBufferedWriter(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/BufferedWriter;",
+                1
+            ),
+            (
+                "java/nio/file/Files#write(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                1
+            ),
+            (
+                "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                1
+            ),
+        ])
+    );
+}
+
+/// R3-H3, rule 4: a stream of any kind (`newBufferedWriter`'s, `PrintWriter(File)`, a
+/// reader) makes every other call on its file count, a read and a stat included.
+#[test]
+fn round4_any_open_stream_counts_other_calls_on_its_file() {
+    let (texts, counted) = round4(&["anyStream"]);
+    assert_eq!(texts, vec!["ok,ok|ok,ok|ok,ok"]);
+    assert_eq!(
+        counted,
+        calls(&[
+            (
+                "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                2
+            ),
+            (
+                "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                3
+            ),
+            ("java/nio/file/Files#size(Ljava/nio/file/Path;)J", 1),
+        ])
+    );
+}
+
+/// R3-H5, R3-M2 and rule 2: a leading `./`, an inner `.`, a 256-byte name (JDK 25: "File
+/// name too long") and a path over 4095 bytes are counted, never answered lexically.
+#[test]
+fn round4_strict_path_rule_counts_dots_and_long_names() {
+    let (texts, counted) = round4(&["strictPaths"]);
+    assert_eq!(texts, vec!["ok,ok,ok,ok,ok"]);
+    assert_eq!(
+        counted,
+        calls(&[
+            ("java/io/File#exists()Z", 1),
+            (
+                "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                1
+            ),
+            (
+                "java/nio/file/Files#newBufferedReader(Ljava/nio/file/Path;)Ljava/io/BufferedReader;",
+                1
+            ),
+            (
+                "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                1
+            ),
+            (
+                "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                1
+            ),
+        ])
+    );
+}
+
+/// R3-M3, rule 3: a write over a directory (JDK 25: "FileSystemException: hon4/dir: Is a
+/// directory") and `Files.write(path, lines)` (which stored an empty file) are counted.
+#[test]
+fn round4_directory_targets_and_line_writes_count() {
+    let (texts, counted) = round4(&["directoryTarget"]);
+    assert_eq!(texts, vec!["ok,ok"]);
+    assert_eq!(
+        counted,
+        calls(&[
+            (
+                "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                1
+            ),
+            (
+                "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                1
+            ),
+        ])
+    );
+}
+
+/// R3-H4: `createSymbolicLink` (a relative target resolves against the link's folder, which
+/// the model does not follow) is counted and sets the epoch: the read after it counts.
+#[test]
+fn round4_symbolic_link_sets_the_epoch() {
+    let (texts, counted) = round4(&["symlink"]);
+    assert_eq!(texts, vec!["ok,ok"]);
+    assert_eq!(
+        counted,
+        calls(&[
+            (
+                "java/nio/file/Files#createSymbolicLink(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+                1
+            ),
+            (
+                "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                1
+            ),
+        ])
+    );
 }

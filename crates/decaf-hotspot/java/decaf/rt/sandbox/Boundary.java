@@ -74,9 +74,6 @@ public final class Boundary {
      */
     static native int count(String owner, String name, String desc);
 
-    /** H6 review round 2: a counted call may have written {@code path} (its model text). */
-    static native void markFileUnknown(String path);
-
     /**
      * H6 review round 3: a counted call named {@code path} (its model text), so what is there,
      * and below it, is unknown to the session from now on: a counted {@code Files.copy},
@@ -86,19 +83,9 @@ public final class Boundary {
     static native void markPathUnknown(String path);
 
     /**
-     * H6 review round 3 (finding 1): mark every file a counted call names. A {@code Path} (by
-     * its text; one of another file system marks every path), a {@code File}, and each
-     * {@code Path} or {@code File} in an array or a plain JDK list operand. Any other
-     * collection is not iterated (that could run mod code): a file API's marks every path. A
-     * {@code Path} or {@code File} of a class of its own marks every path too. Only the
-     * receiver of a {@code Path} member is left alone ({@code toUri}, {@code register} read
-     * nothing). Constructors never reach here: a counted constructor is refused.
-     */
-    /**
      * Members that only read the file system (review round 3): counted, they ran nowhere and
-     * changed nothing, so the paths they name keep what the session knows. Every other
-     * counted file call marks its paths ({@link #markOperands}); the interpreter keeps the
-     * same list ({@code Runtime::io_read_only_file_call}).
+     * changed nothing, so they never set the epoch ({@link #markOperands}). The interpreter
+     * keeps the same list ({@code io_epoch::read_only_file_member}).
      */
     static boolean readOnlyFileMember(String owner, String name) {
         return switch (owner) {
@@ -118,50 +105,80 @@ public final class Boundary {
                 default -> false;
             };
             case "java/nio/file/Path" -> name.equals("toRealPath") || name.equals("toUri");
-            default -> false;
+            // A watch service reports changes; none of its members makes one.
+            case "java/nio/file/WatchService", "java/nio/file/WatchKey", "java/nio/file/WatchEvent" -> true;
+            // Attribute snapshots and file times read what a stat already returned.
+            default -> owner.startsWith("java/nio/file/attribute/")
+                    && (owner.endsWith("Attributes") || owner.equals("java/nio/file/attribute/FileTime"));
         };
     }
 
+    /**
+     * Round 4, rule 1 (docs/hotspot/sandbox.md, "Files"; the interpreter's {@code io_epoch.rs}):
+     * a counted call whose receiver or operands name a file sets the epoch, the whole modelled
+     * file system unknown from then on ({@code markPathUnknown("/")}). No operand is resolved
+     * to a path any more: every round found another shape that named one. The member alone
+     * (its owner in the I/O family, or a library member taking text) is the {@code count}
+     * native's to judge. Constructors never reach here: a counted constructor is refused.
+     */
     static void markOperands(String owner, String name, boolean isStatic, Object[] args) {
         if (readOnlyFileMember(owner, name)) return;
-        int from = !isStatic && owner.equals("java/nio/file/Path") ? 1 : 0;
-        boolean files = owner.startsWith("java/nio/file/") || owner.startsWith("java/io/")
-                || owner.startsWith("org/apache/commons/io/");
-        for (int i = from; i < args.length; i++) markOperand(args[i], true, files);
+        for (Object arg : args) {
+            if (namesFiles(arg, 0)) {
+                markPathUnknown("/");
+                return;
+            }
+        }
     }
 
-    private static void markOperand(Object arg, boolean nested, boolean files) {
-        switch (arg) {
-            case null -> { }
-            // A path of another class (another file system, or a mod's own) is not read: its
-            // methods are its own code. It marks every path.
-            case java.nio.file.Path path -> markPathUnknown(
-                    path.getClass() == Models.DEFAULT_PATH ? path.toString() : "/");
-            case java.io.File file -> markPathUnknown(file.getClass() == java.io.File.class ? file.getPath() : "/");
-            case Object[] array when nested -> {
-                for (Object element : array) {
-                    if (element instanceof java.nio.file.Path || element instanceof java.io.File) {
-                        markOperand(element, false, files);
-                    }
-                }
-            }
-            case Iterable<?> items when nested && files -> {
-                // Iterating runs the collection's own code: only the JDK's plain lists are
-                // read. Any other collection a file API takes may hold any path.
-                String type = items.getClass().getName();
-                if (!type.equals("java.util.ArrayList") && !type.equals("java.util.Arrays$ArrayList")
-                        && !type.startsWith("java.util.ImmutableCollections$")) {
-                    markPathUnknown("/");
-                    return;
-                }
-                for (Object element : items) {
-                    if (element instanceof java.nio.file.Path || element instanceof java.io.File) {
-                        markOperand(element, false, files);
-                    }
-                }
-            }
-            default -> { }
+    /**
+     * Whether {@code arg} is, or holds, something a call could reach a file through: a
+     * {@code Path}, a {@code File}, a {@code URI} or {@code URL}, a {@code FileDescriptor}, a
+     * channel, a stream, reader or writer (a stand-in included), a {@code Scanner} or
+     * {@code Formatter}, a file system or directory stream. Arrays, the JDK's own collections
+     * and maps are looked into (a reflective call's {@code Object[]}, {@code newFileSystem}'s
+     * environment map); any other collection is not iterated (that could run mod code), and
+     * names files.
+     */
+    static boolean namesFiles(Object arg, int depth) {
+        if (arg == null || depth > 4) return false;
+        if (arg instanceof java.nio.file.Path || arg instanceof java.io.File
+                || arg instanceof java.net.URI || arg instanceof java.net.URL
+                || arg instanceof java.io.FileDescriptor || arg instanceof java.nio.channels.Channel
+                || arg instanceof java.io.InputStream || arg instanceof java.io.OutputStream
+                || arg instanceof java.io.Reader || arg instanceof java.io.Writer
+                || arg instanceof java.util.Scanner || arg instanceof java.util.Formatter
+                || arg instanceof java.nio.file.FileSystem || arg instanceof java.nio.file.DirectoryStream<?>
+                || arg instanceof java.nio.file.WatchService) {
+            return true;
         }
+        if (arg instanceof Object[] array) {
+            for (Object element : array) {
+                if (namesFiles(element, depth + 1)) return true;
+            }
+            return false;
+        }
+        // Only the JDK's plain collections are iterated: a wrapper (`Collections$Unmodifiable…`)
+        // or a subclass would run the collection's own code.
+        String type = arg.getClass().getName();
+        boolean jdk = type.equals("java.util.ArrayList") || type.equals("java.util.Arrays$ArrayList")
+                || type.equals("java.util.LinkedList") || type.equals("java.util.HashSet")
+                || type.equals("java.util.LinkedHashSet") || type.equals("java.util.HashMap")
+                || type.equals("java.util.LinkedHashMap") || type.startsWith("java.util.ImmutableCollections$");
+        if (arg instanceof Iterable<?> items) {
+            if (!jdk) return true;
+            for (Object element : items) {
+                if (namesFiles(element, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (arg instanceof java.util.Map<?, ?> map) {
+            if (!jdk) return true;
+            for (var entry : map.entrySet()) {
+                if (namesFiles(entry.getKey(), depth + 1) || namesFiles(entry.getValue(), depth + 1)) return true;
+            }
+        }
+        return false;
     }
 
     /**

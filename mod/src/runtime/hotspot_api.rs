@@ -543,6 +543,7 @@ struct StreamTables {
     reader_positions_unknown: BTreeSet<String>,
     io_reader_errors: BTreeMap<String, usize>,
     io_stream_paths: BTreeMap<String, String>,
+    io_stream_wraps: BTreeMap<String, String>,
     io_counted_streams: BTreeSet<String>,
     io_channel_streams: BTreeSet<String>,
     io_writers: BTreeMap<String, String>,
@@ -561,6 +562,7 @@ macro_rules! stream_tables {
             reader_positions_unknown,
             io_reader_errors,
             io_stream_paths,
+            io_stream_wraps,
             io_counted_streams,
             io_channel_streams,
             io_writers,
@@ -604,6 +606,8 @@ impl Runtime<'_, StdHost> {
         self.reader_positions_unknown.remove(marker);
         self.io_reader_errors.remove(marker);
         self.io_stream_paths.remove(marker);
+        // Its link to what it wraps (a wrapped stream outlives its wrapper: the wrapper holds it).
+        self.io_stream_wraps.remove(marker);
         self.io_counted_streams.remove(marker);
         self.io_channel_streams.remove(marker);
         self.io_closed.remove(marker);
@@ -727,17 +731,16 @@ impl HostContext<'_, '_> {
         }
     }
 
-    /// Whether an open for writing `path` is answered: an existing regular file or a new
-    /// file in an existing directory, nothing else open over it, and, for an append, a
-    /// known file whose bytes (for text) are UTF-8 the model can hold exactly. A
-    /// truncating open replaces an unknown file whole, so it is answered.
+    /// Whether an open for writing `path` is answered (round 4, rule 3): writes are on
+    /// ([`crate::runtime::IO_ANSWER_WRITES`]); an existing regular file or a new file in an existing
+    /// directory (the strict path rule, checked at [`Self::stream_path`], makes every
+    /// ancestor a known directory); nothing unknown at or above it; nothing else open over
+    /// it; and, for an append, a known file whose bytes (for text) are UTF-8 the model can
+    /// hold exactly.
     fn stream_write_open(&mut self, path: &str, append: bool, text: bool) -> bool {
-        // Review round 3: a truncating open replaces a file whose contents alone are
-        // unknown; a path a counted call may have made a directory, or under a parent it may
-        // have removed, is counted (`Runtime::io_path_replaceable`).
-        if self.stream_open_on(path, None)
-            || (append && self.runtime.io_file_unknown(path))
-            || !self.runtime.io_path_replaceable(path)
+        if !crate::runtime::IO_ANSWER_WRITES
+            || self.stream_open_on(path, None)
+            || self.runtime.io_file_unknown(path)
         {
             return false;
         }
@@ -1019,11 +1022,32 @@ impl HostContext<'_, '_> {
     }
 
     /// Review round 3: mark `path` itself unknown (`Runtime::io_mark_path_unknown`): a call
-    /// HotSpot counted named it (`Files.copy`, `move`, `File.renameTo`, commons-io, …), so
-    /// what is there, and below it, is unknown. `/` marks every path.
+    /// HotSpot counted named it, so what is there, and below it, is unknown. `/` marks every
+    /// path: round 4's epoch (`Boundary.markOperands`, for a counted call whose operands
+    /// name files).
     pub fn mark_path_unknown(&mut self, path: &str) {
         let path = host_path::sandbox_canonical(path);
         self.runtime.io_mark_path_unknown(&path);
+    }
+
+    /// Test support (decaf-hotspot's probe tables run many independent probes in one
+    /// session): drop every unknown mark, the epoch included, so one probe's counted call
+    /// does not decide the next probe's answers. The bridge never calls it.
+    #[doc(hidden)]
+    pub fn reset_file_marks_for_test(&mut self) {
+        self.runtime
+            .io_paths
+            .retain(|key, _| !key.starts_with("?unknown-"));
+    }
+
+    /// Round 4, rule 1 (`io_epoch.rs`): HotSpot counted `call`; when its member can touch
+    /// files (the I/O family, or a parent library member taking text, and not one that only
+    /// reads), the whole modelled file system is unknown from now on. The operands are
+    /// Java's to judge (`Boundary.markOperands`).
+    pub fn note_counted_call(&mut self, call: &MethodRef) {
+        if crate::runtime::io_epoch::io_epoch_member(call) {
+            self.runtime.io_set_epoch();
+        }
     }
 
     /// Review round 3: a stream whose constructor was counted keeps its file, so the
