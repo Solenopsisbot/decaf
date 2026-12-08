@@ -285,6 +285,7 @@ mod neoforge_inject;
 pub mod neoforge_lifecycle;
 mod neoforge_loader;
 mod neoforge_payload;
+mod neoforge_registries;
 mod neoforge_subscribe;
 mod nested_jars;
 mod night_config;

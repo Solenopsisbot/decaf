@@ -199,19 +199,8 @@ impl StdHost {
                 false,
                 Vec::new(),
             )),
-            // NeoForge's own registries. The attachment registry is a real
-            // registry the loader creates, keyed `neoforge:attachment_types`
-            // (`NeoForgeRegistries.Keys.ATTACHMENT_TYPES`, plural; this used
-            // to answer `attachment_type`). Its rows and the attachment bridge
-            // (`neoforge_attachments.rs`) both use the id.
-            (
-                "net/neoforged/neoforge/registries/NeoForgeRegistries",
-                "ATTACHMENT_TYPES",
-                "Lnet/minecraft/core/Registry;",
-            ) => Some(crate::host_registry::registry(
-                crate::neoforge_attachments::ATTACHMENT_TYPES_REGISTRY,
-            )),
-            _ => None,
+            // NeoForge's own registries and registry keys (`neoforge_registries.rs`).
+            _ => crate::neoforge_registries::static_field(r),
         }
     }
 
