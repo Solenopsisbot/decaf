@@ -59,6 +59,12 @@ pub fn level(metadata: &Value) -> Option<i32> {
     Some(UNBOUNDED)
 }
 
+/// Whether `version` sorts strictly before `than`, as Fabric orders versions, or `None` when
+/// either is outside the grammar [`Version`] reads.
+pub fn before(version: &str, than: &str) -> Option<bool> {
+    Some(Version::parse(version)?.cmp(&Version::parse(than)?) == Ordering::Less)
+}
+
 /// Whether a dependency's version matcher (a string or an array of them) admits `version`,
 /// or `None` when Decaf cannot read the matcher or the version the way Fabric does.
 pub fn admits(matcher: &Value, version: &str) -> Option<bool> {
