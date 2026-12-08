@@ -228,7 +228,7 @@ public final class FabricCatalogMod implements ModInitializer {
         &stubs,
         &sources,
         "fabric.mod.json",
-        br#"{"id":"catalog-fabric","version":"1.0","entrypoints":{"main":"catalog.FabricCatalogMod"}}"#,
+        br#"{"schemaVersion":1,"id":"catalog-fabric","version":"1.0","entrypoints":{"main":"catalog.FabricCatalogMod"}}"#,
     );
 
     let jar = NativeJar::from_path(&jar_path).unwrap();
@@ -615,7 +615,7 @@ public final class FabricTickMod implements ModInitializer {
         &fabric_stubs,
         &fabric_sources,
         "fabric.mod.json",
-        br#"{"id":"fixture-fabric-tick","version":"1.0","entrypoints":{"main":"catalog.FabricTickMod"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-fabric-tick","version":"1.0","entrypoints":{"main":"catalog.FabricTickMod"}}"#,
     );
 
     let forge_stubs = sources! {
@@ -749,7 +749,7 @@ fn fabric_entrypoint_without_on_initialize_reports_missing_method() {
         &BTreeMap::new(),
         &sources,
         "fabric.mod.json",
-        br#"{"id":"catalog-broken","version":"1.0","entrypoints":{"main":"catalog.BrokenMod"}}"#,
+        br#"{"schemaVersion":1,"id":"catalog-broken","version":"1.0","entrypoints":{"main":"catalog.BrokenMod"}}"#,
     );
 
     let jar = NativeJar::from_path(&jar_path).unwrap();

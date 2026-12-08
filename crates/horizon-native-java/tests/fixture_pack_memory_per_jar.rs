@@ -164,8 +164,10 @@ fn jar_bytes(slot: usize, classes: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default();
     zip.start_file("fabric.mod.json", options).unwrap();
-    zip.write_all(format!(r#"{{"id":"guard_{slot}","version":"1.0"}}"#).as_bytes())
-        .unwrap();
+    zip.write_all(
+        format!(r#"{{"schemaVersion":1,"id":"guard_{slot}","version":"1.0"}}"#).as_bytes(),
+    )
+    .unwrap();
     for (entry, bytes) in classes {
         zip.start_file(entry.as_str(), options).unwrap();
         zip.write_all(bytes).unwrap();

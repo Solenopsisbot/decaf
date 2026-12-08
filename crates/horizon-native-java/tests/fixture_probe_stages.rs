@@ -54,7 +54,7 @@ fn two_stage_jar(tag: &str, server_throws: bool) -> scratch::Scratch {
     let options = SimpleFileOptions::default();
     zip.start_file("fabric.mod.json", options).unwrap();
     zip.write_all(
-        br#"{"id":"stages","version":"1.0","entrypoints":{"main":["demo.Common"],"server":["demo.Server"]}}"#,
+        br#"{"schemaVersion":1,"id":"stages","version":"1.0","entrypoints":{"main":["demo.Common"],"server":["demo.Server"]}}"#,
     )
     .unwrap();
     for class in ["Common", "Server"] {

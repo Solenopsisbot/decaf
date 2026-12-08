@@ -255,7 +255,7 @@ fn fabric_listeners_keep_their_event_and_run_once_per_firing() {
         "demo",
         (
             "fabric.mod.json",
-            r#"{"id":"tick_mod","version":"1.0","entrypoints":{"main":["demo.TickMod"]}}"#,
+            r#"{"schemaVersion":1,"id":"tick_mod","version":"1.0","entrypoints":{"main":["demo.TickMod"]}}"#,
         ),
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();

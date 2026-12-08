@@ -5540,7 +5540,7 @@ mod tests {
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("fabric.mod.json", options).unwrap();
         zip.write_all(
-            br#"{"id":"placedemo","version":"1","entrypoints":{"main":["demoprobe.Main"]}}"#,
+            br#"{"schemaVersion":1,"id":"placedemo","version":"1","entrypoints":{"main":["demoprobe.Main"]}}"#,
         )
         .unwrap();
         for name in [

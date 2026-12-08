@@ -282,7 +282,7 @@ fn fabric_fixture_infers_typed_item_and_block_declarations() {
         "typed-inference",
         &game_stubs(),
         &typed_mod(),
-        br#"{"id":"fixture-typed","version":"1.0","entrypoints":{"main":"demo.TypedInferenceMod"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-typed","version":"1.0","entrypoints":{"main":"demo.TypedInferenceMod"}}"#,
         None,
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
@@ -517,9 +517,9 @@ fn metadata_declaration_keeps_that_row_opaque_to_inference() {
         "typed-inference-metadata",
         &game_stubs(),
         &typed_mod(),
-        br#"{"id":"fixture-typed","version":"1.0","entrypoints":{"main":"demo.TypedInferenceMod"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-typed","version":"1.0","entrypoints":{"main":"demo.TypedInferenceMod"}}"#,
         Some(
-            br#"{"id":"fixture-typed","registrations":[{"registry":"minecraft:item","id":"fixture:wand","kind":"item","template":"minecraft:stick"}]}"#,
+            br#"{"schemaVersion":1,"id":"fixture-typed","registrations":[{"registry":"minecraft:item","id":"fixture:wand","kind":"item","template":"minecraft:stick"}]}"#,
         ),
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
@@ -596,7 +596,7 @@ public final class TableMod implements ModInitializer {
         "typed-inference-crafting-table",
         &stubs,
         &mod_sources,
-        br#"{"id":"fixture-table","version":"1.0","entrypoints":{"main":"demo.TableMod"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-table","version":"1.0","entrypoints":{"main":"demo.TableMod"}}"#,
         None,
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
@@ -788,7 +788,7 @@ public final class StateMod implements ModInitializer {
         "typed-inference-block-states",
         &stubs,
         &mod_sources,
-        br#"{"id":"fixture-states","version":"1.0","entrypoints":{"main":"demo.StateMod"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-states","version":"1.0","entrypoints":{"main":"demo.StateMod"}}"#,
         None,
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
@@ -913,7 +913,7 @@ public final class BadMod implements ModInitializer {
             "typed-inference-builder-validation",
             &stubs,
             &mod_sources,
-            br#"{"id":"fixture-builder","version":"1.0","entrypoints":{"main":"demo.BadMod"}}"#,
+            br#"{"schemaVersion":1,"id":"fixture-builder","version":"1.0","entrypoints":{"main":"demo.BadMod"}}"#,
             None,
         );
         let jar = NativeJar::from_path(&jar_path).unwrap();

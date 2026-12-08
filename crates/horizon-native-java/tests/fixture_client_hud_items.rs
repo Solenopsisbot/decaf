@@ -194,7 +194,7 @@ fn a_tooltip_callback_appends_its_line_to_the_games_lines() {
     let Some(jar_path) = build_jar(
         &root,
         &sources,
-        r#"{"id":"demo","version":"1","environment":"client","entrypoints":{"client":["demo.TooltipMod"]}}"#,
+        r#"{"schemaVersion":1,"id":"demo","version":"1","environment":"client","entrypoints":{"client":["demo.TooltipMod"]}}"#,
     ) else {
         eprintln!("skipped: no javac");
         return;
@@ -294,7 +294,7 @@ fn a_config_gated_hud_element_draws_the_held_stack_and_its_durability() {
     let Some(jar_path) = build_jar(
         &root,
         &sources,
-        r#"{"id":"demo","version":"1","environment":"client","entrypoints":{"client":["demo.HudMod"]}}"#,
+        r#"{"schemaVersion":1,"id":"demo","version":"1","environment":"client","entrypoints":{"client":["demo.HudMod"]}}"#,
     ) else {
         eprintln!("skipped: no javac");
         return;

@@ -540,7 +540,7 @@ impl Fixture {
         zip.start_file("fabric.mod.json", SimpleFileOptions::default())
             .unwrap();
         zip.write_all(
-            br#"{"id":"jdk-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
+            br#"{"schemaVersion":1,"id":"jdk-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
         )
         .unwrap();
         // Only the mod's own classes ship: the logging and Gson stubs exist for

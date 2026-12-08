@@ -334,7 +334,7 @@ impl Fixture {
             .unwrap();
         assert!(status.success(), "javac failed for {name}");
 
-        let metadata = r#"{"id":"game-hook-tier","version":"1.0","entrypoints":{"main":["demoprobe.Main"]},"mixins":["demo.mixins.json"]}"#;
+        let metadata = r#"{"schemaVersion":1,"id":"game-hook-tier","version":"1.0","entrypoints":{"main":["demoprobe.Main"]},"mixins":["demo.mixins.json"]}"#;
         let config = serde_json::json!({ "package": "demo", "mixins": mixins }).to_string();
         let jar = root.join(format!("{name}.jar"));
         let options = SimpleFileOptions::default();

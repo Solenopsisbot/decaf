@@ -837,7 +837,7 @@ fn the_weave_cli_adds_the_synthetic_class_to_the_jar() {
     }
     archive.start_file("fabric.mod.json", options).unwrap();
     archive
-        .write_all(br#"{"id":"demo","version":"1.0.0"}"#)
+        .write_all(br#"{"schemaVersion":1,"id":"demo","version":"1.0.0"}"#)
         .unwrap();
     archive.finish().unwrap();
 

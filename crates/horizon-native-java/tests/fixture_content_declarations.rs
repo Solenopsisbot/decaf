@@ -223,7 +223,7 @@ fn builder_chains_type_data_components_and_attachments() {
         "builders",
         &stubs(),
         &content_mod(),
-        br#"{"id":"fixture","version":"1.0","entrypoints":{"main":"demo.ContentMod"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture","version":"1.0","entrypoints":{"main":"demo.ContentMod"}}"#,
         &[],
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
@@ -283,7 +283,7 @@ fn a_jars_data_recipes_become_recipe_declarations() {
         "recipes",
         &stubs(),
         &content_mod(),
-        br#"{"id":"fixture","version":"1.0","entrypoints":{"main":"demo.ContentMod"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture","version":"1.0","entrypoints":{"main":"demo.ContentMod"}}"#,
         &[
             ("data/fixture/recipe/wand.json", shaped),
             (

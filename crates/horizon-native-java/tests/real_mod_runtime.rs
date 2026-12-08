@@ -89,7 +89,7 @@ fn runtime_built_fabric_mod_executes_initializer() {
         "fabric",
         sources,
         "fabric.mod.json",
-        br#"{"id":"real-fabric","version":"1.0","entrypoints":{"main":"demo.FabricRealMod"}}"#,
+        br#"{"schemaVersion":1,"id":"real-fabric","version":"1.0","entrypoints":{"main":"demo.FabricRealMod"}}"#,
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
     assert_eq!(jar.fabric_id.as_deref(), Some("real-fabric"));
@@ -185,7 +185,7 @@ public final class Callbacks {
         "mixin-chain",
         sources,
         "fabric.mod.json",
-        br#"{"id":"mixin-chain-fixture","version":"1.0"}"#,
+        br#"{"schemaVersion":1,"id":"mixin-chain-fixture","version":"1.0"}"#,
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
     let target = MethodRef {
@@ -311,7 +311,7 @@ public final class Callbacks {
         "mixin",
         sources,
         "fabric.mod.json",
-        br#"{"id":"mixin-fixture","version":"1.0"}"#,
+        br#"{"schemaVersion":1,"id":"mixin-fixture","version":"1.0"}"#,
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
     let target = MethodRef {

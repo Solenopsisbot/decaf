@@ -145,7 +145,7 @@ fn run(test: &str, method: &str) -> String {
     let mut zip = zip::ZipWriter::new(fs::File::create(&jar_path).unwrap());
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"wave2-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#)
+    zip.write_all(br#"{"schemaVersion":1,"id":"wave2-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#)
         .unwrap();
     for class in files_under(&classes.join("demo")) {
         let entry = class

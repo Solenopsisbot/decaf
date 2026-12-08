@@ -1365,7 +1365,7 @@ public class PlayerSoundMixin {
 }"#,
         ),
     ]);
-    let mod_json = r#"{"id":"demo","version":"1","entrypoints":{"main":["demoprobe.Probe"]},"mixins":["demo.mixins.json"]}"#;
+    let mod_json = r#"{"schemaVersion":1,"id":"demo","version":"1","entrypoints":{"main":["demoprobe.Probe"]},"mixins":["demo.mixins.json"]}"#;
     let mixins_json = br#"{"package":"demo","mixins":["PlayerSoundMixin"]}"#;
     let fixture = Fixture::build_with_mod_json_and_extra(
         "level_sound_event_and_hook",

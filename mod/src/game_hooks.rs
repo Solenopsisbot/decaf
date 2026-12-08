@@ -671,7 +671,7 @@ pub(crate) mod tests {
             (
                 "fabric.mod.json".to_owned(),
                 format!(
-                    r#"{{"id":"{id}","version":"1","entrypoints":{{"main":["demoprobe.Main"]}},"mixins":["{id}.mixins.json"]}}"#
+                    r#"{{"schemaVersion":1,"id":"{id}","version":"1","entrypoints":{{"main":["demoprobe.Main"]}},"mixins":["{id}.mixins.json"]}}"#
                 ),
             ),
             (

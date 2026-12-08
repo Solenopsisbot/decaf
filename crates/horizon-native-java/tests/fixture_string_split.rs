@@ -73,7 +73,7 @@ fn build_fixture() -> scratch::Scratch {
     let options = SimpleFileOptions::default();
     jar.start_file("fabric.mod.json", options).unwrap();
     jar.write_all(
-        br#"{"id":"fixture-string-split","version":"1.0","entrypoints":{"main":"demo.SplitEntrypoint"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-string-split","version":"1.0","entrypoints":{"main":"demo.SplitEntrypoint"}}"#,
     )
     .unwrap();
     // `demo/Probe` stays out of the jar on purpose: its call crosses the host

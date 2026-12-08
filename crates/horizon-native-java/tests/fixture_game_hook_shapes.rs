@@ -308,6 +308,7 @@ impl Fixture {
             .collect();
         let files: Vec<&str> = configs.iter().map(|(file, _, _)| *file).collect();
         let metadata = serde_json::json!({
+            "schemaVersion": 1,
             "id": "game-hook-shapes",
             "version": "1.0",
             "entrypoints": { "main": ["demoprobe.Main"] },

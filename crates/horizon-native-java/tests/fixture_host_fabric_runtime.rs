@@ -489,7 +489,7 @@ fn constructor_failures_keep_the_loader_exception_chain() {
     let fixture = javac_fixture::Fixture::build_with_mod_json(
         "constructor-failure",
         &sources,
-        r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.Throwing","demo.Good"]}}"#,
+        r#"{"schemaVersion":1,"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.Throwing","demo.Good"]}}"#,
     );
     let mut host = fixture
         .jar
@@ -520,7 +520,7 @@ fn later_entrypoint_failures_are_suppressed_in_order() {
     let fixture = javac_fixture::Fixture::build_with_mod_json(
         "suppressed-entrypoint-failures",
         &sources,
-        r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.Probe","demo.Probe"]}}"#,
+        r#"{"schemaVersion":1,"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.Probe","demo.Probe"]}}"#,
     );
     let mut host = fixture
         .jar
@@ -551,7 +551,7 @@ fn duplicate_entrypoint_rows_are_invoked_and_failures_continue() {
     let fixture = javac_fixture::Fixture::build_with_mod_json(
         "duplicate-entrypoints",
         &sources,
-        r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.Probe","demo.Probe"]}}"#,
+        r#"{"schemaVersion":1,"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.Probe","demo.Probe"]}}"#,
     );
     let mut host = fixture
         .jar
@@ -695,7 +695,7 @@ fn every_entrypoint_declaration_answers_its_own_instance() {
     let fixture = javac_fixture::Fixture::build_with_mod_json(
         "entrypoint-selves",
         &sources,
-        r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.EntrySelves$Second","demo.EntrySelves$Dup","demo.EntrySelves$Dup"]}}"#,
+        r#"{"schemaVersion":1,"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.EntrySelves$Second","demo.EntrySelves$Dup","demo.EntrySelves$Dup"]}}"#,
     );
     let mut host = fixture
         .jar
@@ -747,7 +747,7 @@ fn an_unbuilt_entrypoint_is_built_when_first_asked_for() {
     let fixture = javac_fixture::Fixture::build_with_mod_json(
         "entrypoint-order",
         &sources,
-        r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.EntryOrder","demo.EntryOrder"]}}"#,
+        r#"{"schemaVersion":1,"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.EntryOrder","demo.EntryOrder"]}}"#,
     );
     let mut host = fixture
         .jar

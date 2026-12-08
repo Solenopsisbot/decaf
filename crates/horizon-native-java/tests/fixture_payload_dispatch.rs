@@ -87,7 +87,7 @@ fn build_mod(root: &Path) -> std::path::PathBuf {
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
     zip.write_all(
-        br#"{"id":"payload-dispatch","version":"1.0","entrypoints":{"main":"demo.Mod"}}"#,
+        br#"{"schemaVersion":1,"id":"payload-dispatch","version":"1.0","entrypoints":{"main":"demo.Mod"}}"#,
     )
     .unwrap();
     for class in files_under(&classes) {

@@ -161,7 +161,7 @@ impl Fixture {
         zip.start_file("fabric.mod.json", SimpleFileOptions::default())
             .unwrap();
         zip.write_all(
-            br#"{"id":"references-fixture","version":"1.0","entrypoints":{"main":"demo.Entry"}}"#,
+            br#"{"schemaVersion":1,"id":"references-fixture","version":"1.0","entrypoints":{"main":"demo.Entry"}}"#,
         )
         .unwrap();
         for class in files_under(&classes.join("demo")) {

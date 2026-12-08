@@ -73,7 +73,7 @@ fn build_jar(name: &str, sources: BTreeMap<&str, &str>) -> (scratch::Scratch, Pa
     let mut zip = zip::ZipWriter::new(fs::File::create(&jar_path).unwrap());
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"mixin-overwrite-fixture","version":"1.0"}"#)
+    zip.write_all(br#"{"schemaVersion":1,"id":"mixin-overwrite-fixture","version":"1.0"}"#)
         .unwrap();
     for class in files_under(&classes) {
         let entry = class

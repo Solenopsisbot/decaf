@@ -179,7 +179,7 @@ fn fixture() -> (scratch::Scratch, NativeJar) {
     let mut zip = zip::ZipWriter::new(fs::File::create(&jar_path).unwrap());
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"regex-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#)
+    zip.write_all(br#"{"schemaVersion":1,"id":"regex-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#)
         .unwrap();
     for class in ["Probe", "Probe$Seq"] {
         zip.start_file(format!("demo/{class}.class"), SimpleFileOptions::default())

@@ -117,7 +117,7 @@ public class ModConfigSpec {
 
 const FABRIC_META: (&str, &[u8]) = (
     "fabric.mod.json",
-    br#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
+    br#"{"schemaVersion":1,"id":"probe-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
 );
 const NEOFORGE_META: (&str, &[u8]) = (
     "META-INF/neoforge.mods.toml",
@@ -125,7 +125,7 @@ const NEOFORGE_META: (&str, &[u8]) = (
 );
 const PORT_META: (&str, &[u8]) = (
     "fabric.mod.json",
-    br#"{"id":"configport-fixture","version":"1.0"}"#,
+    br#"{"schemaVersion":1,"id":"configport-fixture","version":"1.0"}"#,
 );
 
 /// The compiled classes of this test, in a scratch folder removed on drop.

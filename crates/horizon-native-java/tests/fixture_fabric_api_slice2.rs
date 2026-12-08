@@ -174,7 +174,7 @@ fn build_jar(
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
     zip.write_all(
-        format!(r#"{{"id":"{name}","version":"1","entrypoints":{{"main":"{entrypoint}"}}}}"#)
+        format!(r#"{{"schemaVersion":1,"id":"{name}","version":"1","entrypoints":{{"main":"{entrypoint}"}}}}"#)
             .as_bytes(),
     )
     .unwrap();

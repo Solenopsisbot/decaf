@@ -154,7 +154,7 @@ public abstract class TargetMixin {
         "discovery",
         sources,
         "fabric.mod.json",
-        br#"{"id":"mixin-discovery-fixture","version":"1.0"}"#,
+        br#"{"schemaVersion":1,"id":"mixin-discovery-fixture","version":"1.0"}"#,
     );
 
     // Assert the annotation model itself survived class parsing, not just the

@@ -245,7 +245,7 @@ fn build_fabric_api_mod() -> (scratch::Scratch, NativeJar) {
         "bootstrap",
         &fabric_api_stubs(),
         &fabric_api_mod(),
-        br#"{"id":"fixture-fabric-api","version":"1.0","depends":{"fabric-api":"*"},"entrypoints":{"main":"demo.FabricApiMod"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-fabric-api","version":"1.0","depends":{"fabric-api":"*"},"entrypoints":{"main":"demo.FabricApiMod"}}"#,
     );
     (root, NativeJar::from_path(&jar_path).unwrap())
 }
@@ -405,7 +405,7 @@ public final class ClientOnlyMod implements ClientModInitializer {
         "client-only",
         &fabric_api_stubs(),
         &sources,
-        br#"{"id":"fixture-client-only","version":"1.0","entrypoints":{"client":"demo.ClientOnlyMod"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-client-only","version":"1.0","entrypoints":{"client":"demo.ClientOnlyMod"}}"#,
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
 

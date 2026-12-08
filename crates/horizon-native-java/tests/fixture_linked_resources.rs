@@ -36,7 +36,7 @@ fn a_linked_jars_resources_follow_the_running_jars() {
     let lib = jar(&[
         (
             "fabric.mod.json",
-            br#"{"id":"resource-lib","version":"1.0"}"#,
+            br#"{"schemaVersion":1,"id":"resource-lib","version":"1.0"}"#,
         ),
         ("lib-defaults.properties", b"from=lib\n"),
         ("shared.properties", b"from=lib\n"),

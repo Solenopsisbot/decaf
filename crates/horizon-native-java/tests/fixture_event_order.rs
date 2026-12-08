@@ -242,7 +242,7 @@ fn fabric_phases_order_listeners_and_a_deciding_result_stops_the_rest() {
         &sources,
         (
             "fabric.mod.json",
-            r#"{"id":"phase_mod","version":"1.0","entrypoints":{"main":["demo.PhaseMod"]}}"#,
+            r#"{"schemaVersion":1,"id":"phase_mod","version":"1.0","entrypoints":{"main":["demo.PhaseMod"]}}"#,
         ),
     ) else {
         eprintln!("skipped: no javac");

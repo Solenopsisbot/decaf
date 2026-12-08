@@ -227,7 +227,7 @@ fn executes_discovered_head_callbacks_in_plan_order_once() {
         "execution",
         fixture_sources(),
         "fabric.mod.json",
-        br#"{"id":"mixin-execution-fixture","version":"1.0"}"#,
+        br#"{"schemaVersion":1,"id":"mixin-execution-fixture","version":"1.0"}"#,
         &["demo/Probe.class"],
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
@@ -303,7 +303,7 @@ fn executes_discovered_return_callback_after_the_target() {
         "execution-return",
         fixture_sources(),
         "fabric.mod.json",
-        br#"{"id":"mixin-execution-return-fixture","version":"1.0"}"#,
+        br#"{"schemaVersion":1,"id":"mixin-execution-return-fixture","version":"1.0"}"#,
         &["demo/Probe.class"],
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
@@ -333,7 +333,7 @@ fn executes_head_and_return_callbacks_on_one_target() {
         "execution-rejected",
         fixture_sources(),
         "fabric.mod.json",
-        br#"{"id":"mixin-execution-rejected-fixture","version":"1.0"}"#,
+        br#"{"schemaVersion":1,"id":"mixin-execution-rejected-fixture","version":"1.0"}"#,
         &["demo/Probe.class"],
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();

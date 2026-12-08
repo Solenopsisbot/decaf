@@ -39,7 +39,7 @@ fn fabric_fixture_runs_entrypoint_and_carries_resource_and_registry_declaration(
     let mut zip = zip::ZipWriter::new(file);
     let options = SimpleFileOptions::default();
     zip.start_file("fabric.mod.json", options).unwrap();
-    zip.write_all(br#"{"id":"fixture-registry","version":"1.0","entrypoints":{"main":"fixture.RegistryEntrypoint"}}"#).unwrap();
+    zip.write_all(br#"{"schemaVersion":1,"id":"fixture-registry","version":"1.0","entrypoints":{"main":"fixture.RegistryEntrypoint"}}"#).unwrap();
     zip.start_file("fixture/RegistryEntrypoint.class", options)
         .unwrap();
     zip.write_all(ENTRYPOINT_CLASS).unwrap();
@@ -48,7 +48,7 @@ fn fabric_fixture_runs_entrypoint_and_carries_resource_and_registry_declaration(
     zip.write_all(br#"{"enabled":true}"#).unwrap();
     zip.start_file("META-INF/horizon-native.json", options)
         .unwrap();
-    zip.write_all(br#"{"id":"fixture-registry","registrations":[{"registry":"minecraft:item","id":"fixture:crystal","kind":"item","template":"minecraft:stick"},{"registry":"minecraft:block","id":"fixture:lamp","kind":"block","template":"minecraft:stone","item":false,"properties":{"light":12}},{"registry":"minecraft:mob_effect","id":"fixture:glow","kind":"mob_effect","category":"beneficial","color":16711935}]}"#).unwrap();
+    zip.write_all(br#"{"schemaVersion":1,"id":"fixture-registry","registrations":[{"registry":"minecraft:item","id":"fixture:crystal","kind":"item","template":"minecraft:stick"},{"registry":"minecraft:block","id":"fixture:lamp","kind":"block","template":"minecraft:stone","item":false,"properties":{"light":12}},{"registry":"minecraft:mob_effect","id":"fixture:glow","kind":"mob_effect","category":"beneficial","color":16711935}]}"#).unwrap();
     zip.finish().unwrap();
 
     let jar = NativeJar::from_path(&jar_path).unwrap();
@@ -174,7 +174,7 @@ fn fabric_fixture_rejects_unknown_typed_declaration_kind() {
     let mut zip = zip::ZipWriter::new(file);
     zip.start_file("META-INF/horizon-native.json", SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"fixture-invalid","registrations":[{"registry":"minecraft:item","id":"fixture:bad","kind":"not-a-supported-kind"}]}"#).unwrap();
+    zip.write_all(br#"{"schemaVersion":1,"id":"fixture-invalid","registrations":[{"registry":"minecraft:item","id":"fixture:bad","kind":"not-a-supported-kind"}]}"#).unwrap();
     zip.finish().unwrap();
 
     let error = NativeJar::from_path(&jar_path).unwrap_err().to_string();

@@ -404,7 +404,7 @@ fn real_runes_jar_decodes_altar_recipes_and_runs_create_result() {
     let fixture = javac_fixture::Fixture::build_with_mod_json(
         "runes-recipes",
         &sources,
-        r#"{"id":"runes-harness","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
+        r#"{"schemaVersion":1,"id":"runes-harness","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
     );
 
     // Link the real Runes jar directly (without seed_host): recipes and item tags load from
@@ -527,7 +527,7 @@ public final class SkippedProbe {
     let fixture = javac_fixture::Fixture::build_with_mod_json(
         "runes-recipes-skipped",
         &sources,
-        r#"{"id":"runes-skipped","version":"1.0","entrypoints":{"main":"demo.SkippedProbe"}}"#,
+        r#"{"schemaVersion":1,"id":"runes-skipped","version":"1.0","entrypoints":{"main":"demo.SkippedProbe"}}"#,
     );
     let mut host = StdHost::new();
     host.link_jar("runes", &runes_jar).expect("link Runes jar");

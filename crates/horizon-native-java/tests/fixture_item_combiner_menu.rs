@@ -199,7 +199,7 @@ public final class Main {
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
     zip.write_all(
-        br#"{"id":"fixture-item-combiner","version":"1","entrypoints":{"main":"demo.Main"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-item-combiner","version":"1","entrypoints":{"main":"demo.Main"}}"#,
     )
     .unwrap();
     for class in files_under(&classes) {

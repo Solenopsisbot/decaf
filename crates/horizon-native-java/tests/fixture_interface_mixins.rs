@@ -520,7 +520,7 @@ public final class Harness {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -796,7 +796,7 @@ public class PlayerCounterMixin implements Counter {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"lib","version":"1.0","mixins":["lib.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"lib","version":"1.0","mixins":["lib.mixins.json"]}"#,
             ),
             (
                 "lib.mixins.json",
@@ -837,7 +837,10 @@ public final class UseCounter {
     let consumer_path = build_jar(
         "linked-consumer",
         consumer_sources,
-        &[("fabric.mod.json", r#"{"id":"app","version":"1.0"}"#)],
+        &[(
+            "fabric.mod.json",
+            r#"{"schemaVersion":1,"id":"app","version":"1.0"}"#,
+        )],
         &consumer_excluded,
     );
     let consumer = NativeJar::from_path(&consumer_path).unwrap();
@@ -985,7 +988,7 @@ public final class Bridge {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"bridge","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"bridge","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -1312,7 +1315,7 @@ public final class NegativeProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"neg","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"neg","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -1673,7 +1676,10 @@ public final class RunesProbe {
     let harness_path = build_jar(
         "runes-harness",
         harness_sources,
-        &[("fabric.mod.json", r#"{"id":"harness","version":"1.0"}"#)],
+        &[(
+            "fabric.mod.json",
+            r#"{"schemaVersion":1,"id":"harness","version":"1.0"}"#,
+        )],
         &[
             "net/minecraft/world/entity/player/Player.class",
             "net/runes/crafting/RuneCrafter.class",
@@ -2055,7 +2061,7 @@ public final class DefaultProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"defcheck","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"defcheck","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -2417,7 +2423,7 @@ public final class HookGateProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"hookgate","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"hookgate","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -2629,7 +2635,7 @@ public final class LifetimeProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"lifetime","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"lifetime","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -3006,7 +3012,7 @@ public final class ShadowProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"multishadow","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"multishadow","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -3573,7 +3579,7 @@ public final class JdkDefaultProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"jdkconflict","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"jdkconflict","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -3681,7 +3687,7 @@ public final class JdkDefaultProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"jdksub","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"jdksub","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -4008,7 +4014,7 @@ public final class StaticShadowProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"staticshadow","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"staticshadow","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -4454,7 +4460,7 @@ public final class ClinitProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"clinitappend","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"clinitappend","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -4720,7 +4726,7 @@ public final class PrefixProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"shadowprefix","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"shadowprefix","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             // No `required`: Mixin's default is not required, so a rejected class drops.
             (
@@ -5176,7 +5182,7 @@ public final class ShadowMethodProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"staticshadowmethods","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"staticshadowmethods","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -5559,7 +5565,7 @@ public abstract class RejectedMixin {{
             &[
                 (
                     "fabric.mod.json",
-                    r#"{"id":"requiredmixin","version":"1.0","entrypoints":{"main":["demoprobe.RequiredTarget"]},"mixins":["demo.mixins.json"]}"#,
+                    r#"{"schemaVersion":1,"id":"requiredmixin","version":"1.0","entrypoints":{"main":["demoprobe.RequiredTarget"]},"mixins":["demo.mixins.json"]}"#,
                 ),
                 ("demo.mixins.json", Box::leak(config.into_boxed_str())),
             ],
@@ -6002,7 +6008,7 @@ public abstract class RejectedMixin {{
             &[
                 (
                     "fabric.mod.json",
-                    r#"{"id":"uncertain","version":"1.0","entrypoints":{"main":["demoprobe.PlainEntry"]},"mixins":["demo.mixins.json"]}"#,
+                    r#"{"schemaVersion":1,"id":"uncertain","version":"1.0","entrypoints":{"main":["demoprobe.PlainEntry"]},"mixins":["demo.mixins.json"]}"#,
                 ),
                 ("demo.mixins.json", Box::leak(config.into_boxed_str())),
             ],
@@ -6198,7 +6204,7 @@ public final class ServiceProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"servicerefused","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"servicerefused","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             ("demo.mixins.json", r#"{"package":"demo","mixins":[]}"#),
             (
@@ -6388,7 +6394,7 @@ public abstract class {name} {{
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"mergedstatics","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"mergedstatics","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -6560,7 +6566,7 @@ public abstract class AReader {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"staticorder","version":"1.0","mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"staticorder","version":"1.0","mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -6766,7 +6772,7 @@ public final class LoadProbe {
         &[
             (
                 "fabric.mod.json",
-                r#"{"id":"mixinpackage","version":"1.0","entrypoints":{"main":["demo.EntryInPackage","demoprobe.EntryOutside"]},"mixins":["demo.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"mixinpackage","version":"1.0","entrypoints":{"main":["demo.EntryInPackage","demoprobe.EntryOutside"]},"mixins":["demo.mixins.json"]}"#,
             ),
             (
                 "demo.mixins.json",

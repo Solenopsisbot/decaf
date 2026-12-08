@@ -398,14 +398,14 @@ fn outer_resource_wins_over_a_nested_resource_with_the_same_name() {
     let nested = zip(&[
         (
             "fabric.mod.json",
-            br#"{"id":"nested-resource","version":"1"}"#,
+            br#"{"schemaVersion":1,"id":"nested-resource","version":"1"}"#,
         ),
         ("shared.txt", b"nested"),
     ]);
     let outer = NativeJar::from_bytes(&zip(&[
         (
             "fabric.mod.json",
-            br#"{"id":"outer-resource","version":"1","jars":[{"file":"META-INF/jars/nested.jar"}]}"#,
+            br#"{"schemaVersion":1,"id":"outer-resource","version":"1","jars":[{"file":"META-INF/jars/nested.jar"}]}"#,
         ),
         ("shared.txt", b"outer"),
         ("META-INF/jars/nested.jar", &nested),

@@ -2026,7 +2026,7 @@ mod tests {
             zip.start_file("fabric.mod.json", opts).unwrap();
             zip.write_all(
                 format!(
-                    r#"{{"id":"{mod_id}","version":"1","entrypoints":{{"main":["demo.Main"]}}}}"#
+                    r#"{{"schemaVersion":1,"id":"{mod_id}","version":"1","entrypoints":{{"main":["demo.Main"]}}}}"#
                 )
                 .as_bytes(),
             )

@@ -45,7 +45,7 @@ fn build_fixture(tag: &str, id: &str, entrypoint: &str, source: &str) -> scratch
     let options = SimpleFileOptions::default();
     zip.start_file("fabric.mod.json", options).unwrap();
     zip.write_all(
-        format!(r#"{{"id":"{id}","version":"1.0","entrypoints":{{"main":"{entrypoint}"}}}}"#)
+        format!(r#"{{"schemaVersion":1,"id":"{id}","version":"1.0","entrypoints":{{"main":"{entrypoint}"}}}}"#)
             .as_bytes(),
     )
     .unwrap();

@@ -543,7 +543,7 @@ impl Fixture {
         zip.start_file("fabric.mod.json", SimpleFileOptions::default())
             .unwrap();
         zip.write_all(
-            br#"{"id":"libref-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
+            br#"{"schemaVersion":1,"id":"libref-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
         )
         .unwrap();
         for class in files_under(&classes.join("demo")) {

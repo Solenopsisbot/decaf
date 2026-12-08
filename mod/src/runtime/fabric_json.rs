@@ -36,8 +36,8 @@
 //!   number with `nextInt`, which takes `1.0` but not `1.5`; Decaf refuses every non-integer.
 //!
 //! Fabric's V1 parser also refuses a `custom` that is not an object ("Custom values must be in
-//! an object"), and so does Decaf. A document with no `schemaVersion` goes to the V0 parser,
-//! which ignores `custom`.
+//! an object"), and so does Decaf. A document with no `schemaVersion` is Fabric's V0 format:
+//! Decaf refuses it rather than read it as V1, and refuses any schema version but 1.
 //!
 //! Invalid UTF-8 never reaches this reader as text: Fabric replaces it with U+FFFD and Decaf
 //! does not model that replacement. [`fabric_mod_json`] refuses it.
@@ -89,13 +89,28 @@ pub fn fabric_mod_json_text(text: &str) -> Result<Value, String> {
                 .to_owned(),
         );
     }
+    // Decaf reads only schema version 1 (review round 2, V0 ruling). A document with no
+    // `schemaVersion` is Fabric's V0 format, whose keys mean other things (`requires`,
+    // `initializer`, a `side`), and reading it as V1 would launch a different mod; the real
+    // pack and the board corpus have no V0 document (0 of 644). A later schema version is
+    // one Fabric Loader 0.20.1 refuses.
     let schema = match root.get("schemaVersion") {
-        None => 0,
+        None => {
+            return Err(
+                "no \"schemaVersion\": Fabric reads this as its V0 format, which Decaf does not read"
+                    .to_owned(),
+            );
+        }
         Some(version) => version.as_u64().ok_or_else(|| {
             format!("\"schemaVersion\" is {version}, not an integer; Decaf reads only an integer")
         })?,
     };
-    if schema == 1 && root.get("custom").is_some_and(|custom| !custom.is_object()) {
+    if schema != 1 {
+        return Err(format!(
+            "\"schemaVersion\" is {schema}; Decaf reads only schema version 1"
+        ));
+    }
+    if root.get("custom").is_some_and(|custom| !custom.is_object()) {
         return Err("Custom values must be in an object".to_owned());
     }
     Ok(value)
@@ -265,17 +280,17 @@ mod tests {
     fn fabric_leniencies_read_as_the_real_loader_reads_them() {
         let accepted: &[(&[u8], &str, &str)] = &[
             (
-                b"{\"id\":\"bclib\",\"description\":\"line\nnext\ttab\"}",
+                b"{\"schemaVersion\":1,\"id\":\"bclib\",\"description\":\"line\nnext\ttab\"}",
                 "bclib",
                 "line\nnext\ttab",
             ),
             (
-                b"{\"id\":\"demo\",\"description\":\"nul\x00bell\x07us\x1f\"}",
+                b"{\"schemaVersion\":1,\"id\":\"demo\",\"description\":\"nul\x00bell\x07us\x1f\"}",
                 "demo",
                 "nul\u{0}bell\u{7}us\u{1f}",
             ),
             (
-                b"{\"id\":\"demo\",\"description\":\"del\x7f\"}",
+                b"{\"schemaVersion\":1,\"id\":\"demo\",\"description\":\"del\x7f\"}",
                 "demo",
                 "del\u{7f}",
             ),
@@ -289,30 +304,25 @@ mod tests {
                 "demo",
                 "bom",
             ),
+            (br#"{"schemaVersion":1,"id":"demo","description":"it\'s"}"#, "demo", "it's"),
             (
-                b"{\"id\":\"demo\",\"description\":\"v0\",\"custom\":[1]}",
-                "demo",
-                "v0",
-            ),
-            (br#"{"id":"demo","description":"it\'s"}"#, "demo", "it's"),
-            (
-                b"{\"id\":\"demo\",\"description\":\"a\\\nb\"}",
+                b"{\"schemaVersion\":1,\"id\":\"demo\",\"description\":\"a\\\nb\"}",
                 "demo",
                 "a\nb",
             ),
             (
-                b"{\"id\":\"demo\",\"description\":\"x\"} trailing garbage {",
+                b"{\"schemaVersion\":1,\"id\":\"demo\",\"description\":\"x\"} trailing garbage {",
                 "demo",
                 "x",
             ),
             (
-                b"{\"id\":\"demo\",\"description\":\"x\"}{\"id\":\"other\"}",
+                b"{\"schemaVersion\":1,\"id\":\"demo\",\"description\":\"x\"}{\"schemaVersion\":1,\"id\":\"other\"}",
                 "demo",
                 "x",
             ),
-            (b"{\"id\":\"demo\",\"description\":\"x\"}\n\n", "demo", "x"),
+            (b"{\"schemaVersion\":1,\"id\":\"demo\",\"description\":\"x\"}\n\n", "demo", "x"),
             (
-                b"{\"id\":\"demo\",\"description\":\"\\u0041\\/\"}",
+                b"{\"schemaVersion\":1,\"id\":\"demo\",\"description\":\"\\u0041\\/\"}",
                 "demo",
                 "A/",
             ),
@@ -334,25 +344,25 @@ mod tests {
     #[test]
     fn what_the_real_loader_rejects_is_refused() {
         let rejected: &[&[u8]] = &[
-            b"{\"id\":\"demo\" // comment\n}",
-            b"{\"id\":\"demo\" /* comment */}",
-            b"{\"id\":\"demo\" # comment\n}",
-            b"{\"id\":\"demo\",}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\" // comment\n}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\" /* comment */}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\" # comment\n}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\",}",
             b"{'id':'demo'}",
             b"{id:\"demo\"}",
-            b"{\"id\":demo}",
-            b"{\"id\":\"demo\";\"version\":\"1\"}",
+            b"{\"schemaVersion\":1,\"id\":demo}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\";\"version\":\"1\"}",
             b"{\"id\"=>\"demo\"}",
             b"{\"id\"=\"demo\"}",
-            b"{\"id\":\"demo\",\"n\":NaN}",
-            b"{\"id\":\"demo\",\"n\":01}",
-            b"{\"id\":\"demo\",\x0c\"n\":1}",
-            b"{\"id\":\"demo\",\xc2\xa0\"n\":1}",
-            b"{\"id\":\"demo\" \"n\":1}",
-            b"{\"id\":\"demo\\q\"}",
-            b"{\"id\":\"demo\\u12\"}",
-            b"{\"id\":}",
-            b"{\"id\":\"a\\\rb\"}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\",\"n\":NaN}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\",\"n\":01}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\",\x0c\"n\":1}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\",\xc2\xa0\"n\":1}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\" \"n\":1}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\\q\"}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\\u12\"}",
+            b"{\"schemaVersion\":1,\"id\":}",
+            b"{\"schemaVersion\":1,\"id\":\"a\\\rb\"}",
             // A BOM, then a rewind: `schemaVersion` missing, or not the first key.
             b"\xef\xbb\xbf{\"id\":\"demo\",\"description\":\"bom\"}",
             b"\xef\xbb\xbf{\"id\":\"demo\",\"schemaVersion\":1}",
@@ -373,15 +383,37 @@ mod tests {
         }
     }
 
+    /// Fabric Loader 0.20.1 reads a document with no `schemaVersion` with its V0 parser (other
+    /// keys, `custom` ignored). Decaf reads only schema version 1 and refuses V0 rather than
+    /// read it as V1; a later version is one Fabric refuses too.
+    #[test]
+    fn only_schema_version_1_is_read() {
+        for bytes in [
+            &b"{\"id\":\"demo\",\"version\":\"1\"}"[..],
+            b"{\"id\":\"demo\",\"description\":\"v0\",\"custom\":[1]}",
+            b"{\"schemaVersion\":0,\"id\":\"demo\",\"version\":\"1\"}",
+            b"{\"schemaVersion\":2,\"id\":\"demo\",\"version\":\"1\"}",
+        ] {
+            assert!(
+                fabric_mod_json(bytes).is_err(),
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        assert!(
+            fabric_mod_json(b"{\"schemaVersion\":1,\"id\":\"demo\",\"version\":\"1\"}").is_ok()
+        );
+    }
+
     /// Leniencies Fabric has and Decaf does not model refuse rather than guess.
     #[test]
     fn unmodelled_leniencies_refuse() {
         for bytes in [
-            &b"{\"id\":\"a\",\"id\":\"b\"}"[..],
-            b"{\"id\":\"a\",\"\\u0069d\":\"b\"}",
-            b"{\"id\":\"a\",\"depends\":{\"x\":\"*\",\"x\":\">=2\"}}",
-            b"{\"id\":\"demo\",\"description\":\"\xff\"}",
-            b"[{\"id\":\"demo\"}]",
+            &b"{\"schemaVersion\":1,\"id\":\"a\",\"id\":\"b\"}"[..],
+            b"{\"schemaVersion\":1,\"id\":\"a\",\"\\u0069d\":\"b\"}",
+            b"{\"schemaVersion\":1,\"id\":\"a\",\"depends\":{\"x\":\"*\",\"x\":\">=2\"}}",
+            b"{\"schemaVersion\":1,\"id\":\"demo\",\"description\":\"\xff\"}",
+            b"[{\"schemaVersion\":1,\"id\":\"demo\"}]",
         ] {
             assert!(
                 fabric_mod_json(bytes).is_err(),
@@ -397,7 +429,7 @@ mod tests {
     #[test]
     fn a_repeated_key_inside_custom_reads_as_fabric_reads_it() {
         let value = fabric_mod_json(
-            br#"{"id":"demo","custom":{"demo:cfg":{"z":1,"alpha":"a","n":{"x":1,"x":2},"alpha":"again"}}}"#,
+            br#"{"schemaVersion":1,"id":"demo","custom":{"demo:cfg":{"z":1,"alpha":"a","n":{"x":1,"x":2},"alpha":"again"}}}"#,
         )
         .unwrap();
         let cfg = &value["custom"]["demo:cfg"];
@@ -407,9 +439,11 @@ mod tests {
         );
         assert_eq!(cfg["alpha"], "again");
         assert_eq!(cfg["n"]["x"], 2);
-        assert!(fabric_mod_json(br#"{"id":"demo","custom":{},"custom":{}}"#).is_err());
         assert!(
-            fabric_mod_json(br#"{"id":"demo","depends":{"a":"*"},"x":{"custom":{"k":1,"k":2}}}"#)
+            fabric_mod_json(br#"{"schemaVersion":1,"id":"demo","custom":{},"custom":{}}"#).is_err()
+        );
+        assert!(
+            fabric_mod_json(br#"{"schemaVersion":1,"id":"demo","depends":{"a":"*"},"x":{"custom":{"k":1,"k":2}}}"#)
                 .is_err()
         );
     }
@@ -417,7 +451,7 @@ mod tests {
     #[test]
     fn a_valid_document_is_not_rewritten() {
         assert!(matches!(
-            lenient_json_text(r#"{"id":"demo","description":"a\"b\\c"}"#),
+            lenient_json_text(r#"{"schemaVersion":1,"id":"demo","description":"a\"b\\c"}"#),
             Cow::Borrowed(_)
         ));
     }

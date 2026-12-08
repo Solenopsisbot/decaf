@@ -59,7 +59,7 @@ fn build_jar(root: &Path, sources: &[(&str, &str)]) -> Option<PathBuf> {
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
     zip.write_all(
-        br#"{"id":"facade_demo","version":"1.0","entrypoints":{"main":["demo.FacadeMod"]}}"#,
+        br#"{"schemaVersion":1,"id":"facade_demo","version":"1.0","entrypoints":{"main":["demo.FacadeMod"]}}"#,
     )
     .unwrap();
     for entry in fs::read_dir(classes.join("demo")).unwrap() {

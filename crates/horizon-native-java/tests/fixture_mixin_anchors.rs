@@ -83,7 +83,7 @@ fn build_jar(
     let mut zip = zip::ZipWriter::new(fs::File::create(&jar_path).unwrap());
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"mixin-anchors-fixture","version":"1.0"}"#)
+    zip.write_all(br#"{"schemaVersion":1,"id":"mixin-anchors-fixture","version":"1.0"}"#)
         .unwrap();
     for class in files_under(&classes) {
         let entry = class

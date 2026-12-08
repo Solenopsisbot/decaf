@@ -353,8 +353,10 @@ fn enclosing_class_throws_when_the_outer_class_disagrees() {
     let mut zip = zip::ZipWriter::new(fs::File::create(&jar_path).unwrap());
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"pair","version":"1.0","entrypoints":{"main":"demo.Pair"}}"#)
-        .unwrap();
+    zip.write_all(
+        br#"{"schemaVersion":1,"id":"pair","version":"1.0","entrypoints":{"main":"demo.Pair"}}"#,
+    )
+    .unwrap();
     for (entry, file) in [
         ("demo/Pair.class", v2.join("Pair.class")),
         ("demo/Pair$Member.class", v1.join("Pair$Member.class")),

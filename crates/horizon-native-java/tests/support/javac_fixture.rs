@@ -252,7 +252,7 @@ impl Fixture {
         zip.write_all(
             mod_json
                 .unwrap_or(
-                    r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
+                    r#"{"schemaVersion":1,"id":"probe-fixture","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
                 )
                 .as_bytes(),
         )
@@ -296,7 +296,7 @@ impl Fixture {
             let mut zip = zip::ZipWriter::new(fs::File::create(&lib_path).unwrap());
             zip.start_file("fabric.mod.json", SimpleFileOptions::default())
                 .unwrap();
-            zip.write_all(br#"{"id":"probe-lib","version":"1.0"}"#)
+            zip.write_all(br#"{"schemaVersion":1,"id":"probe-lib","version":"1.0"}"#)
                 .unwrap();
             for class in files_under(&classes.join("lib")) {
                 let entry = class.strip_prefix(&classes).unwrap().to_string_lossy();

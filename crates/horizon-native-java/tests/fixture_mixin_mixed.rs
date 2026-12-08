@@ -62,7 +62,7 @@ fn build_jar(name: &str, sources: BTreeMap<&str, &str>) -> (scratch::Scratch, st
     let mut zip = zip::ZipWriter::new(fs::File::create(&jar_path).unwrap());
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"mixin-mixed-fixture","version":"1.0"}"#)
+    zip.write_all(br#"{"schemaVersion":1,"id":"mixin-mixed-fixture","version":"1.0"}"#)
         .unwrap();
     let excluded = [
         "demo/Probe.class",

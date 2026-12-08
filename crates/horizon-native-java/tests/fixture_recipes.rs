@@ -1163,7 +1163,7 @@ fn general_recipe_codec_matching_transmute_and_menu_match_mc263_oracle() {
     let fixture = javac_fixture::Fixture::build_with_mod_json_and_extra(
         "recipes",
         &sources,
-        r#"{"id":"demo","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
+        r#"{"schemaVersion":1,"id":"demo","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
         extra,
     );
     let mut host = fixture.jar.seed_host(StdHost::new());
@@ -1295,7 +1295,7 @@ public final class XmapCountedProbe {
         let fixture = javac_fixture::Fixture::build_with_mod_json_and_extra(
             "recipes-counted-xmap",
             &sources,
-            r#"{"id":"demo","version":"1.0","entrypoints":{"main":"demo.XmapCountedProbe"}}"#,
+            r#"{"schemaVersion":1,"id":"demo","version":"1.0","entrypoints":{"main":"demo.XmapCountedProbe"}}"#,
             &[(
                 "data/demo/recipe/bad_xmap.json",
                 br#"{"type":"demo:xmap_dirty","tag":"hello"}"#,
@@ -1389,7 +1389,7 @@ public final class MatchAndBoxCountedProbe {
         let fixture = javac_fixture::Fixture::build_with_mod_json_and_extra(
             "recipes-counted-match-box",
             &sources,
-            r#"{"id":"demo","version":"1.0","entrypoints":{"main":"demo.MatchAndBoxCountedProbe"}}"#,
+            r#"{"schemaVersion":1,"id":"demo","version":"1.0","entrypoints":{"main":"demo.MatchAndBoxCountedProbe"}}"#,
             &[(
                 "data/demo/recipe/dirty_match.json",
                 br#"{"type":"demo:match_dirty"}"#,
@@ -1480,7 +1480,7 @@ public final class VanillaCountedProbe {
     let fixture = javac_fixture::Fixture::build_with_mod_json_and_extra(
         "recipes-vanilla-counted",
         &sources,
-        r#"{"id":"demo","version":"1.0","entrypoints":{"main":"demo.VanillaCountedProbe"}}"#,
+        r#"{"schemaVersion":1,"id":"demo","version":"1.0","entrypoints":{"main":"demo.VanillaCountedProbe"}}"#,
         extra,
     );
     let mut host = fixture.jar.seed_host(StdHost::new());
@@ -1566,7 +1566,7 @@ public final class LayerProbe {
     let base_fixture = javac_fixture::Fixture::build_with_mod_json_and_extra(
         "recipes-layer-base",
         &base_sources,
-        r#"{"id":"base_mod","version":"1.0","entrypoints":{"main":"demo.LayerProbe"}}"#,
+        r#"{"schemaVersion":1,"id":"base_mod","version":"1.0","entrypoints":{"main":"demo.LayerProbe"}}"#,
         base_extra,
     );
 
@@ -1584,7 +1584,7 @@ public final class LayerProbe {
     let override_fixture = javac_fixture::Fixture::build_with_mod_json_and_extra(
         "recipes-layer-override",
         &[("dummy/Noop.java", "package dummy; public class Noop {}")],
-        r#"{"id":"override_mod","version":"1.0"}"#,
+        r#"{"schemaVersion":1,"id":"override_mod","version":"1.0"}"#,
         override_extra,
     );
 
@@ -1690,7 +1690,7 @@ public final class ComponentCountedProbe {
     let fixture = javac_fixture::Fixture::build_with_mod_json(
         "recipes-component-counted",
         &sources,
-        r#"{"id":"demo","version":"1.0","entrypoints":{"main":"demo.ComponentCountedProbe"}}"#,
+        r#"{"schemaVersion":1,"id":"demo","version":"1.0","entrypoints":{"main":"demo.ComponentCountedProbe"}}"#,
     );
     let mut host = StdHost::new();
     fixture

@@ -675,7 +675,7 @@ impl Fixture {
         let mut zip = zip::ZipWriter::new(fs::File::create(&jar_path).unwrap());
         zip.start_file("fabric.mod.json", options).unwrap();
         zip.write_all(
-            br#"{"id":"mixin-family-matrix","version":"1.0","entrypoints":{"main":["demoprobe.Main"]},"mixins":["demo.mixins.json"]}"#,
+            br#"{"schemaVersion":1,"id":"mixin-family-matrix","version":"1.0","entrypoints":{"main":["demoprobe.Main"]},"mixins":["demo.mixins.json"]}"#,
         )
         .unwrap();
         zip.start_file("demo.mixins.json", options).unwrap();

@@ -108,7 +108,7 @@ def build(root: Path, mods: int, woven: bool, cp: str) -> list[Path]:
     out = []
     for i in range(mods):
         p = f"m{i}"
-        meta = {"id": f"m{i}", "version": "1.0.0", "entrypoints": {"main": [f"{p}.Init::run"]}}
+        meta = {"schemaVersion": 1, "id": f"m{i}", "version": "1.0.0", "entrypoints": {"main": [f"{p}.Init::run"]}}
         mixins = []
         if woven:
             meta["mixins"] = [f"{p}.mixins.json"]

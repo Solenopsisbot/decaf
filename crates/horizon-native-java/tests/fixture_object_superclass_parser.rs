@@ -249,7 +249,7 @@ fn runtime_with_loaded_object_class_matches_jdk25() {
         zip.start_file("fabric.mod.json", SimpleFileOptions::default())
             .unwrap();
         zip.write_all(
-            br#"{"id":"object-super-probe","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
+            br#"{"schemaVersion":1,"id":"object-super-probe","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
         )
         .unwrap();
         zip.start_file("java/lang/Object.class", SimpleFileOptions::default())

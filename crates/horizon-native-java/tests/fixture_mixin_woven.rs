@@ -170,7 +170,7 @@ impl Fixture {
             .collect::<Vec<_>>()
             .join(",");
         let metadata = format!(
-            r#"{{"id":"woven-{name}","version":"1.0","entrypoints":{{"main":["demoprobe.Main"]}},"mixins":[{declared}]}}"#
+            r#"{{"schemaVersion":1,"id":"woven-{name}","version":"1.0","entrypoints":{{"main":["demoprobe.Main"]}},"mixins":[{declared}]}}"#
         );
         let jar = root.join(format!("{name}.jar"));
         let options = SimpleFileOptions::default();

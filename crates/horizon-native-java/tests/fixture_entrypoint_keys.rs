@@ -29,7 +29,7 @@ const FABRIC_LOADER: &str = "package net.fabricmc.loader.api; import java.util.L
      public interface FabricLoader { static FabricLoader getInstance() { return null; } \
      <T> List<T> getEntrypoints(String key, Class<T> type); }";
 
-const MOD_JSON: &str = r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.Probe"],"client":["demo.Probe"]}}"#;
+const MOD_JSON: &str = r#"{"schemaVersion":1,"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.Probe"],"client":["demo.Probe"]}}"#;
 
 #[test]
 fn each_entrypoint_key_has_its_own_object() {

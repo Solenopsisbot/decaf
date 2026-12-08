@@ -1023,8 +1023,9 @@ mod tests {
     /// A jar built by `javac` from `sources` with `main` as its Fabric `main` entrypoint, its
     /// `demo/` classes packed. The game classes stay stubs, so every call reaches the runtime.
     fn javac_jar(test: &str, sources: &[(&str, &str)], main: &str) -> runtime::NativeJar {
-        let mod_json =
-            format!(r#"{{"id":"typesdemo","version":"1","entrypoints":{{"main":["{main}"]}}}}"#);
+        let mod_json = format!(
+            r#"{{"schemaVersion":1,"id":"typesdemo","version":"1","entrypoints":{{"main":["{main}"]}}}}"#
+        );
         runtime::NativeJar::from_bytes(&javac_jar_bytes(test, sources, &mod_json, &[])).unwrap()
     }
 
@@ -1127,7 +1128,7 @@ mod tests {
         let first = javac_jar_bytes(
             "bootstrap-plain",
             &plain,
-            r#"{"id":"plain","version":"1","entrypoints":{"main":["demo.Main"]}}"#,
+            r#"{"schemaVersion":1,"id":"plain","version":"1","entrypoints":{"main":["demo.Main"]}}"#,
             &[],
         );
         let mut throwing = plain.clone();
@@ -1138,7 +1139,7 @@ mod tests {
         let second = javac_jar_bytes(
             "bootstrap-throwing",
             &throwing,
-            r#"{"id":"throwing","version":"1","entrypoints":{"main":["demo.Main"]},"mixins":["throwing.mixins.json"]}"#,
+            r#"{"schemaVersion":1,"id":"throwing","version":"1","entrypoints":{"main":["demo.Main"]},"mixins":["throwing.mixins.json"]}"#,
             &[(
                 "throwing.mixins.json",
                 r#"{"required":true,"package":"demo.mixin","mixins":["Refuse"]}"#,

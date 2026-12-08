@@ -517,7 +517,7 @@ fn a_mappings_name_is_its_own_text_whatever_it_spells() {
         &sources,
         (
             "fabric.mod.json",
-            r#"{"id":"demo","version":"1","environment":"client","entrypoints":{"client":["demo.ClientMod"]}}"#,
+            r#"{"schemaVersion":1,"id":"demo","version":"1","environment":"client","entrypoints":{"client":["demo.ClientMod"]}}"#,
         ),
     ) else {
         eprintln!("skipped: no javac");
@@ -751,7 +751,7 @@ public class TwoScreensMod {
         &sources,
         (
             "fabric.mod.json",
-            r#"{"id":"demo-two-screens","version":"1","environment":"client","entrypoints":{"client":["demo.TwoScreensMod"]}}"#,
+            r#"{"schemaVersion":1,"id":"demo-two-screens","version":"1","environment":"client","entrypoints":{"client":["demo.TwoScreensMod"]}}"#,
         ),
     ) else {
         eprintln!("skipped: no javac");
@@ -1053,7 +1053,7 @@ public class CountedMod {
         &sources,
         (
             "fabric.mod.json",
-            r#"{"id":"demo-counted","version":"1","environment":"client","entrypoints":{"client":["demo.CountedMod"]}}"#,
+            r#"{"schemaVersion":1,"id":"demo-counted","version":"1","environment":"client","entrypoints":{"client":["demo.CountedMod"]}}"#,
         ),
     ) else {
         eprintln!("skipped: no javac");
@@ -1422,7 +1422,7 @@ public class Round2Mod {
         &sources,
         (
             "fabric.mod.json",
-            r#"{"id":"demo-round2","version":"1","environment":"client","entrypoints":{"client":["demo.Round2Mod"]}}"#,
+            r#"{"schemaVersion":1,"id":"demo-round2","version":"1","environment":"client","entrypoints":{"client":["demo.Round2Mod"]}}"#,
         ),
     ) else {
         eprintln!("skipped: no javac");
@@ -1791,7 +1791,7 @@ fn a_fabric_client_mod_gets_its_key_tick_listener_and_hud_element() {
         &sources,
         (
             "fabric.mod.json",
-            r#"{"id":"demo","version":"1","environment":"client","entrypoints":{"client":["demo.ClientMod"]}}"#,
+            r#"{"schemaVersion":1,"id":"demo","version":"1","environment":"client","entrypoints":{"client":["demo.ClientMod"]}}"#,
         ),
     ) else {
         eprintln!("skipped: no javac");
@@ -2396,7 +2396,7 @@ public class Round3Mod {
         &sources,
         (
             "fabric.mod.json",
-            r#"{"id":"demo-round3","version":"1","environment":"client","entrypoints":{"client":["demo.Round3Mod"]}}"#,
+            r#"{"schemaVersion":1,"id":"demo-round3","version":"1","environment":"client","entrypoints":{"client":["demo.Round3Mod"]}}"#,
         ),
     ) else {
         eprintln!("skipped: no javac");
@@ -2695,7 +2695,7 @@ public final class NullTextHud {
         &sources,
         (
             "fabric.mod.json",
-            r#"{"id":"demo","version":"1","environment":"client","entrypoints":{"client":["demo.NullTextHud"]}}"#,
+            r#"{"schemaVersion":1,"id":"demo","version":"1","environment":"client","entrypoints":{"client":["demo.NullTextHud"]}}"#,
         ),
     ) else {
         eprintln!("skipped: no javac");

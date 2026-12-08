@@ -43,7 +43,7 @@ fn build_fixture() -> scratch::Scratch {
     let options = SimpleFileOptions::default();
     jar.start_file("fabric.mod.json", options).unwrap();
     jar.write_all(
-        br#"{"id":"fixture-math-float","version":"1.0","entrypoints":{"main":"demo.MathFloatEntrypoint"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-math-float","version":"1.0","entrypoints":{"main":"demo.MathFloatEntrypoint"}}"#,
     )
     .unwrap();
     jar.start_file("demo/MathFloatEntrypoint.class", options)

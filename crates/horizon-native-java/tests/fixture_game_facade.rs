@@ -245,7 +245,7 @@ impl Fixture {
             .status()
             .unwrap();
         assert!(status.success(), "javac failed");
-        let metadata = r#"{"id":"game-facade","version":"1.0","mixins":["demo.mixins.json"]}"#;
+        let metadata = r#"{"schemaVersion":1,"id":"game-facade","version":"1.0","mixins":["demo.mixins.json"]}"#;
         let config = serde_json::json!({ "package": "demo", "mixins": ["LoginMixin"] }).to_string();
         let jar = root.join("facade.jar");
         let options = SimpleFileOptions::default();

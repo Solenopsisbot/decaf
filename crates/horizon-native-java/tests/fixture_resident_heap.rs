@@ -133,7 +133,7 @@ fn build_jar(root: &Path) -> PathBuf {
     let mut zip = zip::ZipWriter::new(fs::File::create(&jar_path).unwrap());
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"heap_mod","version":"1.0","entrypoints":{"main":["demo.HeapMod"]}}"#)
+    zip.write_all(br#"{"schemaVersion":1,"id":"heap_mod","version":"1.0","entrypoints":{"main":["demo.HeapMod"]}}"#)
         .unwrap();
     for entry in fs::read_dir(classes.join("demo")).unwrap() {
         let path = entry.unwrap().path();

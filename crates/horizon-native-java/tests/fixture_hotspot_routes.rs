@@ -161,7 +161,7 @@ fn refused_mixin_pool_entries_belong_to_their_route() {
                 "package demo.mixin; public class Hidden { public static int answer() { return 17; } }",
             ),
         ],
-        r#"{"id":"probe","version":"1","mixins":["probe.mixins.json"]}"#,
+        r#"{"schemaVersion":1,"id":"probe","version":"1","mixins":["probe.mixins.json"]}"#,
         &[(
             "probe.mixins.json",
             br#"{"package":"demo.mixin","mixins":[]}"#,

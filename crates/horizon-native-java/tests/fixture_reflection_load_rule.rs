@@ -152,7 +152,7 @@ fn fixture() -> Fixture {
             ("demoprobe/Target.java", TARGET),
             ("demoprobe/Probe.java", PROBE),
         ],
-        r#"{"id":"reflection-load-rule","version":"1.0","entrypoints":{"main":"demoprobe.Probe"},"mixins":["demo.mixins.json"]}"#,
+        r#"{"schemaVersion":1,"id":"reflection-load-rule","version":"1.0","entrypoints":{"main":"demoprobe.Probe"},"mixins":["demo.mixins.json"]}"#,
         &[("demo.mixins.json", br#"{"package":"demo","mixins":[]}"#)],
     )
 }

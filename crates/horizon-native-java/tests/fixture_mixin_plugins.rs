@@ -273,6 +273,7 @@ impl Fixture {
         };
         let files: Vec<&str> = configs.iter().map(|(file, _, _)| *file).collect();
         let metadata = serde_json::json!({
+            "schemaVersion": 1,
             "id": "plugin-demo",
             "version": "1.0",
             "entrypoints": { "main": ["demo.Main"] },

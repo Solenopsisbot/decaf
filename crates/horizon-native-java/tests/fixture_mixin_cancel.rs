@@ -63,7 +63,7 @@ fn build_jar(name: &str, sources: BTreeMap<&str, &str>) -> (scratch::Scratch, st
     let mut zip = zip::ZipWriter::new(fs::File::create(&jar_path).unwrap());
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"mixin-cancel-fixture","version":"1.0"}"#)
+    zip.write_all(br#"{"schemaVersion":1,"id":"mixin-cancel-fixture","version":"1.0"}"#)
         .unwrap();
     // The probe and the callback info stay outside the jar, so their calls take
     // the same boundary a real mod's calls do.

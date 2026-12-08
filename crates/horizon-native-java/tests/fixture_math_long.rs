@@ -50,7 +50,7 @@ fn build_fixture() -> scratch::Scratch {
     let options = SimpleFileOptions::default();
     jar.start_file("fabric.mod.json", options).unwrap();
     jar.write_all(
-        br#"{"id":"fixture-math-long","version":"1.0","entrypoints":{"main":"demo.MathLongEntrypoint"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-math-long","version":"1.0","entrypoints":{"main":"demo.MathLongEntrypoint"}}"#,
     )
     .unwrap();
     jar.start_file("demo/MathLongEntrypoint.class", options)

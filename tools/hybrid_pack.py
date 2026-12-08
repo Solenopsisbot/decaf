@@ -2740,7 +2740,7 @@ def self_test() -> int:
         for name in specs:
             with zipfile.ZipFile(pack / name, "w") as jar:
                 ident = name.removesuffix(".jar")
-                jar.writestr("fabric.mod.json", json.dumps({"id": ident, "version": "1"}))
+                jar.writestr("fabric.mod.json", json.dumps({"schemaVersion": 1, "id": ident, "version": "1"}))
         ledger = root / "server.txt"
         ledger.write_text("".join(
             f"{name}\trecommend={label}\tid={name[:-4]}\tverdict=ran\tskipped=0\n"

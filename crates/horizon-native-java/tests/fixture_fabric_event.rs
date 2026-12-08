@@ -85,7 +85,7 @@ public final class EventEntrypoint {
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
     zip.write_all(
-        br#"{"id":"fixture-fabric-event","version":"1.0","entrypoints":{"main":"demo.EventEntrypoint"}}"#,
+        br#"{"schemaVersion":1,"id":"fixture-fabric-event","version":"1.0","entrypoints":{"main":"demo.EventEntrypoint"}}"#,
     )
     .unwrap();
     let entry_class = classes.join("demo/EventEntrypoint.class");

@@ -177,7 +177,7 @@ impl Fixture {
         zip.start_file("fabric.mod.json", SimpleFileOptions::default())
             .unwrap();
         zip.write_all(
-            br#"{"id":"registry-fixture","version":"1.0","entrypoints":{"main":"demo.Entry"}}"#,
+            br#"{"schemaVersion":1,"id":"registry-fixture","version":"1.0","entrypoints":{"main":"demo.Entry"}}"#,
         )
         .unwrap();
         // Only the fixture's own classes are jarred; the game stubs stay out.

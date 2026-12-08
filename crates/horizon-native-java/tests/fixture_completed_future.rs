@@ -151,7 +151,7 @@ fn fixture() -> NativeJar {
     jar.start_file("fabric.mod.json", SimpleFileOptions::default())
         .unwrap();
     jar.write_all(
-        br#"{"id":"completed-future-fixture","version":"1.0","entrypoints":{"main":"demo.CompletedFutureProbe"}}"#,
+        br#"{"schemaVersion":1,"id":"completed-future-fixture","version":"1.0","entrypoints":{"main":"demo.CompletedFutureProbe"}}"#,
     )
     .unwrap();
     jar.start_file(

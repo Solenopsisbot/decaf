@@ -271,7 +271,7 @@ fn build_jar(root: &Path) -> Option<PathBuf> {
     let mut zip = zip::ZipWriter::new(fs::File::create(&jar_path).ok()?);
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .ok()?;
-    zip.write_all(br#"{"id":"cmd_mod","version":"1.0","entrypoints":{"main":["demo.CmdMod"]}}"#)
+    zip.write_all(br#"{"schemaVersion":1,"id":"cmd_mod","version":"1.0","entrypoints":{"main":["demo.CmdMod"]}}"#)
         .ok()?;
     for entry in fs::read_dir(classes.join("demo")).ok()? {
         let path = entry.ok()?.path();

@@ -31,7 +31,7 @@ fn reads_fabric_declared_and_root_configs() {
         &[
             (
                 "fabric.mod.json",
-                br#"{"id":"mixin-config-fixture","version":"1.0","mixins":["demo.mixins.json",{"config":"extra.mixins.json","environment":"client"}]}"#,
+                br#"{"schemaVersion":1,"id":"mixin-config-fixture","version":"1.0","mixins":["demo.mixins.json",{"config":"extra.mixins.json","environment":"client"}]}"#,
             ),
             (
                 "demo.mixins.json",
@@ -96,7 +96,7 @@ fn malformed_config_is_reported_not_returned() {
         &[
             (
                 "fabric.mod.json",
-                br#"{"id":"mixin-config-malformed","mixins":["broken.mixins.json","ok.mixins.json"]}"#,
+                br#"{"schemaVersion":1,"id":"mixin-config-malformed","mixins":["broken.mixins.json","ok.mixins.json"]}"#,
             ),
             ("broken.mixins.json", b"[]"),
             (

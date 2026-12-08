@@ -188,7 +188,7 @@ fn metadata_jar(id: &str) -> NativeJar {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
     zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
         .unwrap();
-    write!(zip, r#"{{"id":"{id}","version":"2.0"}}"#).unwrap();
+    write!(zip, r#"{{"schemaVersion":1,"id":"{id}","version":"2.0"}}"#).unwrap();
     zip.finish().unwrap();
     NativeJar::from_bytes(&bytes).unwrap()
 }

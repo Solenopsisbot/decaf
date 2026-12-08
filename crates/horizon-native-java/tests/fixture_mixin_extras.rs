@@ -227,6 +227,7 @@ impl Fixture {
         zip.start_file("fabric.mod.json", options).unwrap();
         zip.write_all(
             serde_json::json!({
+                "schemaVersion": 1,
                 "id": "extras-demo",
                 "version": "1.0",
                 "entrypoints": { "main": ["demoprobe.Main"] },
