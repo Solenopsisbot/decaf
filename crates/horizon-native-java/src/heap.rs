@@ -3435,6 +3435,7 @@ mod tests {
             "fabric_origins",
             "fabric_exact",
             "fabric_resolution_errors",
+            "real_fabric_selection",
             "loaded_nested_hashes",
             "environment_type",
             "game_version",

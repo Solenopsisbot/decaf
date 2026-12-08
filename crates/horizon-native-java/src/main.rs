@@ -1874,7 +1874,7 @@ mod tests {
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("fabric.mod.json", options).unwrap();
-        zip.write_all(br#"{"id":"report","mixins":["demo.mixins.json","broken.mixins.json"]}"#)
+        zip.write_all(br#"{"schemaVersion":1,"id":"report","mixins":["demo.mixins.json","broken.mixins.json"]}"#)
             .unwrap();
         zip.start_file("demo.mixins.json", options).unwrap();
         zip.write_all(
@@ -1935,7 +1935,7 @@ mod tests {
             &jar_path,
             &[(
                 "fabric.mod.json",
-                br#"{"id":"demo","entrypoints":{"main":["demo.Entry"]}}"#,
+                br#"{"schemaVersion":1,"id":"demo","entrypoints":{"main":["demo.Entry"]}}"#,
             )],
         );
 

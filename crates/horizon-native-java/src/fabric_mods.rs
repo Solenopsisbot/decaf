@@ -316,10 +316,11 @@ impl StdHost {
     }
 
     /// Whether `id` is a container the loader builds without a jar.
-    fn builtin_fabric_mod(id: &str) -> bool {
+    /// With [`StdHost::with_real_fabric_selection`] that is only Fabric Loader's own builtins;
+    /// otherwise the host's Fabric API model stands in for the ids it answers too.
+    fn builtin_fabric_mod(&self, id: &str) -> bool {
         BUILTIN_MODS.contains(&id)
-            || (dependencies::HOST_PROVIDED_MODS.contains(&id)
-                && !matches!(id, "neoforge" | "forge"))
+            || (!self.real_fabric_selection && dependencies::HOST_PROVIDED_MODS.contains(&id))
     }
 
     /// The mods this run loaded from jars, as the offline bake reads them (`tools/bake.py`
@@ -344,7 +345,7 @@ impl StdHost {
             .filter(|id| self.fabric_mod_present(id))
             .chain(self.neoforge_mod_files.keys())
             .map(String::as_str)
-            .filter(|id| !Self::builtin_fabric_mod(id) && !is_always_loaded_mod(id))
+            .filter(|id| !self.builtin_fabric_mod(id) && !self.always_loaded_mod(id))
             .collect();
         primary
             .filter(|id| ids.contains(id))
@@ -365,7 +366,7 @@ impl StdHost {
             BUILTIN_MODS
                 .iter()
                 .chain(dependencies::HOST_PROVIDED_MODS)
-                .filter(|id| Self::builtin_fabric_mod(id))
+                .filter(|id| self.builtin_fabric_mod(id))
                 .map(|id| (*id).to_owned()),
         );
         ids.into_iter()
@@ -406,10 +407,10 @@ impl StdHost {
             return false;
         }
         self.mods.contains_key(id)
-            || is_always_loaded_mod(id)
+            || self.always_loaded_mod(id)
             || self.fabric_metadata.contains_key(id)
             || self.fabric_aliases.contains_key(id)
-            || Self::builtin_fabric_mod(id)
+            || self.builtin_fabric_mod(id)
     }
 
     /// The one `ModContainer` for mod `id` (`host_fabric_loader.rs`): every
@@ -491,7 +492,7 @@ impl StdHost {
                 if let Some(document) = self.fabric_document(&id).map(std::borrow::Cow::into_owned)
                 {
                     Some(self.jar_metadata(r, receiver, &id, &document, args))
-                } else if Self::builtin_fabric_mod(&id) {
+                } else if self.builtin_fabric_mod(&id) {
                     Some(self.builtin_metadata(r, receiver, &id))
                 } else {
                     None

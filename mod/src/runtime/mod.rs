@@ -300,7 +300,6 @@ mod neoforge_loader;
 mod neoforge_payload;
 mod neoforge_subscribe;
 mod nested_jars;
-pub use nested_jars::{HostCandidate, PackArchive, PackSelection, fabric_range_matches};
 mod night_config;
 mod null_checks;
 mod object_methods;
@@ -4585,6 +4584,10 @@ pub struct StdHost {
     fabric_aliases: BTreeMap<String, String>,
     /// Duplicate ids/aliases are loader resolution errors, never first-wins.
     fabric_resolution_errors: Vec<String>,
+    /// Decaf-on-HotSpot: the real Fabric Loader selected this run's mods
+    /// ([`StdHost::with_real_fabric_selection`]), so the host answers only those and Fabric's
+    /// own builtins as loaded; no Fabric API id, `neoforge`, `forge` or `fabric` without a jar.
+    real_fabric_selection: bool,
     /// Hashes of nested jars already discovered through this host's class
     /// path. Fabric's discovery map shares one candidate when the same
     /// `(CRC-32, size)` nested entry is reached from several parents.
@@ -5126,6 +5129,7 @@ impl StdHost {
             fabric_metadata: BTreeMap::new(),
             fabric_aliases: BTreeMap::new(),
             fabric_resolution_errors: Vec::new(),
+            real_fabric_selection: false,
             loaded_nested_hashes: BTreeSet::new(),
             fabric_origins: BTreeMap::new(),
             fabric_exact: None,
@@ -5614,8 +5618,8 @@ impl StdHost {
         for builtin in ["java", "minecraft", "fabricloader", "mixinextras"] {
             all_loaded_mod_ids.insert(builtin.to_owned());
         }
-        for provided in dependencies::HOST_PROVIDED_MODS {
-            if !matches!(*provided, "neoforge" | "forge") {
+        if !self.real_fabric_selection {
+            for provided in dependencies::HOST_PROVIDED_MODS {
                 all_loaded_mod_ids.insert((*provided).to_owned());
             }
         }
@@ -6473,6 +6477,27 @@ impl StdHost {
         self.environment_type = environment_type.into();
         self.neoforge_bus.server = self.environment_type == "SERVER";
         self
+    }
+
+    /// Decaf-on-HotSpot: the run's Fabric mods are exactly the set the real Fabric Loader
+    /// 0.20.1 selected (`crates/decaf-hotspot/src/loader/real.rs`). `isModLoaded`, the mod list
+    /// and the containers then answer that set and the loader's builtins (`java`, `minecraft`,
+    /// `fabricloader`, its MixinExtras) only. Without it the interpreter's model stands in for an
+    /// installed Fabric API (`dependencies::HOST_PROVIDED_MODS`) and answers `neoforge`,
+    /// `forge` and `fabric` as loaded too (`is_always_loaded_mod`).
+    pub fn with_real_fabric_selection(mut self) -> Self {
+        self.real_fabric_selection = true;
+        self
+    }
+
+    /// Whether this run answers `id` as a loaded mod with no jar behind it: the loader's own
+    /// always-present ids, as [`Self::with_real_fabric_selection`] narrows them.
+    pub(crate) fn always_loaded_mod(&self, id: &str) -> bool {
+        if self.real_fabric_selection {
+            matches!(id, "fabricloader" | "minecraft" | "java")
+        } else {
+            is_always_loaded_mod(id)
+        }
     }
 
     /// Seed the game version `ModList`'s `minecraft` container and the
@@ -47343,18 +47368,51 @@ fn parse_metadata(
             .map(str::to_owned),
         _ => None,
     });
+    // Fabric Loader 0.20.1 refuses a mod that takes a builtin's id, by `id` or `provides`
+    // ("Mods share ID with builtin mod minecraft 26.3"), and for `fabricloader` it would pick
+    // between the mod and its own jar; Decaf runs neither (review round 2, item 4).
+    let provides = v.get("provides").and_then(serde_json::Value::as_array);
+    for key in id.iter().map(String::as_str).chain(
+        provides
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str),
+    ) {
+        if matches!(key, "minecraft" | "java" | "fabricloader") {
+            return Err(NativeError::Metadata(format!(
+                "mod {} claims the builtin id {key}; Fabric Loader refuses a mod that shares an id with a builtin",
+                id.as_deref().unwrap_or("?")
+            )));
+        }
+    }
+    // Every dependency entry's range, of every kind, present mod or not (review round 2,
+    // item 6): Fabric's V1 reader parses them all and refuses the document on one it cannot.
+    for kind in ["depends", "recommends", "suggests", "conflicts", "breaks"] {
+        let Some(entries) = v.get(kind) else {
+            continue;
+        };
+        let Some(entries) = entries.as_object() else {
+            return Err(NativeError::Metadata(format!(
+                "`{kind}` is not an object; Fabric Loader refuses the document"
+            )));
+        };
+        for (dependency, range) in entries {
+            if !nested_jars::fabric_range_readable(range) {
+                return Err(NativeError::Metadata(format!(
+                    "`{kind}` {dependency}: Decaf cannot read the version range {range} as Fabric Loader 0.20.1 does (Fabric refuses an invalid one when it reads the metadata)"
+                )));
+            }
+        }
+    }
+    // Fabric's own builtins answer these. `neoforge` and `forge` are not Fabric ids: a Fabric
+    // mod that depends on one is missing it (review round 2, item 3).
     let mut required_mods = v
         .get("depends")
         .and_then(serde_json::Value::as_object)
         .into_iter()
         .flatten()
         .map(|(id, _)| id.clone())
-        .filter(|id| {
-            !matches!(
-                id.as_str(),
-                "minecraft" | "fabricloader" | "java" | "neoforge" | "forge"
-            )
-        })
+        .filter(|id| !matches!(id.as_str(), "minecraft" | "fabricloader" | "java"))
         .collect::<Vec<_>>();
     required_mods.sort();
     required_mods.dedup();
@@ -51072,7 +51130,7 @@ mod tests {
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("fabric.mod.json", options).unwrap();
         zip.write_all(
-            br#"{"id":"woven","version":"2.0","depends":{"dep":"*"},"entrypoints":{"main":["demo.T"]}}"#,
+            br#"{"schemaVersion":1,"id":"woven","version":"2.0","depends":{"dep":"*"},"entrypoints":{"main":["demo.T"]}}"#,
         )
         .unwrap();
         zip.start_file("assets/demo.txt", options).unwrap();
@@ -51118,7 +51176,7 @@ mod tests {
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("fabric.mod.json", options).unwrap();
         zip.write_all(
-            br#"{"id":"memory","version":"3.1","depends":{"dep":"*"},"entrypoints":{"main":["demo.T"]}}"#,
+            br#"{"schemaVersion":1,"id":"memory","version":"3.1","depends":{"dep":"*"},"entrypoints":{"main":["demo.T"]}}"#,
         )
         .unwrap();
         zip.start_file("assets/demo.txt", options).unwrap();
@@ -51355,13 +51413,14 @@ mod tests {
         );
         // Fabric's per-config environment limits a config's common list too,
         // while `*` and a bare string apply everywhere.
-        let limited = r#"{"mixins":[{"config":"a.mixins.json","environment":"client"}]}"#;
+        let limited =
+            r#"{"schemaVersion":1,"mixins":[{"config":"a.mixins.json","environment":"client"}]}"#;
         assert_eq!(
             gate(&common, limited, MixinSide::Server),
             Err(MixinSkipReason::OtherSide)
         );
         assert_eq!(gate(&common, limited, MixinSide::Client), Ok(()));
-        let any = r#"{"mixins":[{"config":"a.mixins.json","environment":"*"},"b.mixins.json"]}"#;
+        let any = r#"{"schemaVersion":1,"mixins":[{"config":"a.mixins.json","environment":"*"},"b.mixins.json"]}"#;
         assert_eq!(gate(&common, any, MixinSide::Server), Ok(()));
         // A class no config lists never applies, and a plugin can veto one.
         assert_eq!(
@@ -51419,7 +51478,8 @@ mod tests {
         );
         // A first config that loads on the other side only is not a match, so
         // the later plugin-free config applies the class.
-        let other_side = r#"{"mixins":[{"config":"a.mixins.json","environment":"client"}]}"#;
+        let other_side =
+            r#"{"schemaVersion":1,"mixins":[{"config":"a.mixins.json","environment":"client"}]}"#;
         assert_eq!(gate(&first_plugin, other_side, MixinSide::Server), Ok(()));
         // When every config that lists the class names a plugin, it stays out.
         assert_eq!(
@@ -51767,7 +51827,7 @@ mod tests {
     #[test]
     fn metadata_accepts_object_version() {
         assert_eq!(
-            parse_metadata(r#"{"id":"demo","version":{"semver":"1.2.3"},"entrypoints":{"client":"demo.Client::boot"}}"#).unwrap(),
+            parse_metadata(r#"{"schemaVersion":1,"id":"demo","version":{"semver":"1.2.3"},"entrypoints":{"client":"demo.Client::boot"}}"#).unwrap(),
             (
                 Some("demo".into()),
                 Some("1.2.3".into()),
@@ -51854,16 +51914,83 @@ mod tests {
     #[test]
     fn metadata_collects_required_mod_ids_for_native_loader_seeding() {
         let (_, _, _, required) = parse_metadata(
-            r#"{"id":"demo","version":"1","depends":{"minecraft":"1.21","fabricloader":"*","neoforge":"*","forge":"*","fabric-api":"*","cloth-config":"*"}}"#,
+            r#"{"schemaVersion":1,"id":"demo","version":"1","depends":{"minecraft":"1.21","fabricloader":"*","neoforge":"*","forge":"*","fabric-api":"*","cloth-config":"*"}}"#,
         )
         .unwrap();
-        assert_eq!(required, ["cloth-config", "fabric-api"]);
+        // `neoforge` and `forge` are not Fabric ids: Fabric Loader 0.20.1 reports a Fabric mod
+        // that depends on one as missing it (review round 2, item 3).
+        assert_eq!(
+            required,
+            ["cloth-config", "fabric-api", "forge", "neoforge"]
+        );
+    }
+
+    /// Fabric Loader 0.20.1 refuses a mod whose `id` or `provides` is a builtin's ("Mods share
+    /// ID with builtin mod ..."; for `fabricloader` it picks between the mod and its own jar).
+    /// Checked with `RealResolver` on the real loader, 2026-12-09.
+    #[test]
+    fn metadata_with_a_builtin_id_refuses() {
+        for text in [
+            r#"{"schemaVersion":1,"id":"minecraft","version":"1"}"#,
+            r#"{"schemaVersion":1,"id":"java","version":"1"}"#,
+            r#"{"schemaVersion":1,"id":"fabricloader","version":"9"}"#,
+            r#"{"schemaVersion":1,"id":"demo","version":"1","provides":["minecraft"]}"#,
+            r#"{"schemaVersion":1,"id":"demo","version":"1","provides":["fabricloader"]}"#,
+        ] {
+            assert!(
+                matches!(parse_metadata(text), Err(NativeError::Metadata(_))),
+                "{text}"
+            );
+        }
+    }
+
+    /// Fabric's V1 reader parses every dependency range, of every kind, whether the mod named
+    /// is present or not, and refuses the document on one it cannot read (`breaks
+    /// {"absent": ">banana"}` and `{"absent": 123}` are "Mod discovery failed!" in
+    /// `RealResolver`). Decaf refuses them too.
+    #[test]
+    fn metadata_with_an_unreadable_range_for_an_absent_mod_refuses() {
+        for text in [
+            r#"{"schemaVersion":1,"id":"demo","version":"1","breaks":{"absent":">banana"}}"#,
+            r#"{"schemaVersion":1,"id":"demo","version":"1","breaks":{"absent":123}}"#,
+            r#"{"schemaVersion":1,"id":"demo","version":"1","suggests":{"absent":">banana"}}"#,
+            r#"{"schemaVersion":1,"id":"demo","version":"1","depends":[]}"#,
+        ] {
+            assert!(
+                matches!(parse_metadata(text), Err(NativeError::Metadata(_))),
+                "{text}"
+            );
+        }
+        assert!(
+            parse_metadata(
+                r#"{"schemaVersion":1,"id":"demo","version":"1","breaks":{"absent":">=1.0"},"suggests":{"x":["*","<2"]}}"#
+            )
+            .is_ok()
+        );
+    }
+
+    /// With the real Fabric Loader's selection (Decaf-on-HotSpot) the host answers only the
+    /// loader's builtins as loaded without a jar: no Fabric API stand-in, no `neoforge`,
+    /// `forge` or `fabric`. The interpreter's own model keeps them.
+    #[test]
+    fn real_fabric_selection_answers_only_the_loaders_builtins() {
+        let real = StdHost::new().with_real_fabric_selection();
+        let model = StdHost::new();
+        for id in ["fabricloader", "minecraft", "java"] {
+            assert!(real.always_loaded_mod(id), "{id}");
+            assert!(model.always_loaded_mod(id), "{id}");
+        }
+        for id in ["fabric", "neoforge", "forge"] {
+            assert!(!real.always_loaded_mod(id), "{id}");
+            assert!(model.always_loaded_mod(id), "{id}");
+        }
+        assert!(!real.always_loaded_mod("fabric-api"));
     }
 
     #[test]
     fn metadata_retains_fabric_entrypoint_adapter_for_loader_diagnostics() {
         let (_, _, entrypoints, _) = parse_metadata(
-            r#"{"id":"demo","entrypoints":{"main":[{"value":"demo.Main","adapter":"net.fabricmc.api.ModInitializer"}]}}"#,
+            r#"{"schemaVersion":1,"id":"demo","entrypoints":{"main":[{"value":"demo.Main","adapter":"net.fabricmc.api.ModInitializer"}]}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -52024,7 +52151,7 @@ mandatory = true
         )
         .unwrap();
         zip.write_all(
-            br##"{"id":"ruby","registrations":[{"registry":"minecraft:item","id":"ruby:wand","kind":"item","template":"minecraft:stick"},{"registry":"minecraft:recipe","id":"ruby:lamp","kind":"recipe","recipe":{"type":"minecraft:crafting_shaped","pattern":["#"]}}]}"##,
+            br##"{"schemaVersion":1,"id":"ruby","registrations":[{"registry":"minecraft:item","id":"ruby:wand","kind":"item","template":"minecraft:stick"},{"registry":"minecraft:recipe","id":"ruby:lamp","kind":"recipe","recipe":{"type":"minecraft:crafting_shaped","pattern":["#"]}}]}"##,
         )
         .unwrap();
         zip.finish().unwrap();
@@ -52052,7 +52179,7 @@ mandatory = true
         let mut zip = zip::ZipWriter::new(file);
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("fabric.mod.json", options).unwrap();
-        zip.write_all(br#"{"id":"demo","version":"1.0","entrypoints":{"main":["demo.Main"]}}"#)
+        zip.write_all(br#"{"schemaVersion":1,"id":"demo","version":"1.0","entrypoints":{"main":["demo.Main"]}}"#)
             .unwrap();
         zip.start_file("demo/Main.class", options).unwrap();
         zip.write_all(&weavable_class_bytes("demo/Main")).unwrap();
@@ -52134,7 +52261,7 @@ mandatory = true
         let mut jar = NativeJar::default();
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"id":"ordered","mixins":["zeta.mixins.json","alpha.mixins.json"]}"#
+            br#"{"schemaVersion":1,"id":"ordered","mixins":["zeta.mixins.json","alpha.mixins.json"]}"#
                 .to_vec()
                 .into(),
         );
@@ -52166,7 +52293,7 @@ mandatory = true
         }
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"id":"undeclared"}"#.to_vec().into(),
+            br#"{"schemaVersion":1,"id":"undeclared"}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "root.mixins.json".into(),
@@ -52382,7 +52509,7 @@ modId="minecraft"
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("fabric.mod.json", options).unwrap();
         zip.write_all(
-            br#"{"id":"resource-fixture","version":"1.0","entrypoints":{"main":"demo.Main"}}"#,
+            br#"{"schemaVersion":1,"id":"resource-fixture","version":"1.0","entrypoints":{"main":"demo.Main"}}"#,
         )
         .unwrap();
         zip.start_file("assets/resource-fixture/lang/en_us.json", options)
@@ -60019,7 +60146,7 @@ mandatory = true
     fn fabric_custom_values_come_from_the_jars_own_metadata() {
         let mut host = StdHost::new().with_resource_bytes(
             "fabric.mod.json",
-            br#"{"id":"demo","version":"1.0","custom":{"commit":"abcdef0123456789","ci":true}}"#
+            br#"{"schemaVersion":1,"id":"demo","version":"1.0","custom":{"commit":"abcdef0123456789","ci":true}}"#
                 .to_vec(),
         );
         let metadata = host_fabric_loader::metadata("demo");
@@ -61297,6 +61424,7 @@ mandatory = true
     fn parses_explicit_typed_native_declarations() {
         let (id, entries) = parse_native_metadata(
             r#"{
+                "schemaVersion":1,
                 "id":"ruby",
                 "registrations":[
                   {"registry":"minecraft:block","id":"ruby:lamp","kind":"block","template":"minecraft:stone","item":true,"properties":{"hardness":2.0}},
@@ -64125,7 +64253,7 @@ mandatory = true
         let mut jar = NativeJar::from_classes(classes);
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"id":"demo","version":"1","mixins":["demo.mixins.json"]}"#
+            br#"{"schemaVersion":1,"id":"demo","version":"1","mixins":["demo.mixins.json"]}"#
                 .to_vec()
                 .into(),
         );
@@ -64409,7 +64537,7 @@ mandatory = true
         ]);
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"mixins":[{"config":"client.json","environment":"client"},{"config":"common.json"}]}"#.to_vec().into(),
+            br#"{"schemaVersion":1,"mixins":[{"config":"client.json","environment":"client"},{"config":"common.json"}]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "client.json".into(),
@@ -65560,7 +65688,10 @@ mandatory = true
     /// reads twice fails on the BOM (`fabric_json`).
     #[test]
     fn metadata_strips_a_utf8_bom() {
-        assert!(parse_metadata("\u{feff}{\"id\":\"demo\",\"version\":\"1\"}").is_err());
+        assert!(
+            parse_metadata("\u{feff}{\"id\":\"demo\",\"schemaVersion\":1,\"version\":\"1\"}")
+                .is_err()
+        );
         let (id, version, entrypoints, required) =
             parse_metadata("\u{feff}{\"schemaVersion\":1,\"id\":\"demo\",\"version\":\"1\"}")
                 .unwrap();

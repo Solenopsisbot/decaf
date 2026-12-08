@@ -16,7 +16,10 @@ use crate::runtime::NativeJar;
 /// Mod ids the host itself answers, so a jar that requires one is not missing
 /// a sibling jar.
 ///
-/// The loaders and Java are always present on a real loader. `fabric-api` is
+/// Fabric Loader and Java are always present on a real loader. `neoforge` and `forge` are not
+/// here: a NeoForge `mods.toml` drops them itself (`parse_neoforge_metadata`), and a Fabric mod
+/// that depends on either is refused by real Fabric ("requires neoforge, which is missing"), so
+/// it stays missing (review round 2, item 3). `fabric-api` is
 /// modelled by the host's Fabric API surface (`platform_class_present`), which
 /// is why the corpus runs Fabric mods without shipping the API jar.
 ///
@@ -42,8 +45,6 @@ pub const HOST_PROVIDED_MODS: &[&str] = &[
     "fabric-lifecycle-events-v1",
     "fabric-command-api-v2",
     "fabric-resource-loader-v1",
-    "neoforge",
-    "forge",
 ];
 
 /// The graph answers for one folder of jars, indexed like the input slice.
