@@ -1012,6 +1012,21 @@ fn select_fabric_candidates_with_roots(
         if let Some(reason) = constraint_blocks_forced_newest(&id, &newest, &all_candidates) {
             return Err(reason);
         }
+        // An older copy that nests jars of its own is not forced out: Fabric Loader 0.20.1's
+        // `ModSolver` prefers the set that loads more mods, so it takes the older copy and
+        // its children over the newer one (`libx` 1.0 nesting `inner` beats `libx` 2.0;
+        // decaf-hotspot `tests/oracle/JijOracle.java`, `nested_mixinextras_*`). Decaf does
+        // not model that choice; it refuses rather than drop the children silently.
+        if let Some(older) = ordered
+            .iter()
+            .skip(1)
+            .find(|candidate| !fabric_entries(&candidate.jar).is_empty())
+        {
+            return Err(format!(
+                "Fabric's mod resolver would decide between copies of {id}: an older copy ({}!{}) nests jars of its own; Decaf cannot prove its choice",
+                older.parent, older.entry
+            ));
+        }
         let keep = identity(&newest.jar);
         fabric.retain(|candidate| {
             candidate_id(&candidate.jar) != id || identity(&candidate.jar) == keep
