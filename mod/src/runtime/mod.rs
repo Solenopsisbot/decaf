@@ -23308,13 +23308,15 @@ pub(crate) struct LinkedMixinConfigSet {
 }
 
 impl LinkedClassTable {
-    /// Sibling jars one table may hold. A pack links the libraries its mods
-    /// declare, not every jar, and one table can be shared by all of them.
-    pub const MAX_JARS: usize = 256;
-    /// Class names across every linked jar. A 500-jar client pack carries
-    /// roughly 40k classes; this caps a crafted input while leaving a whole
-    /// pack representable.
-    pub const MAX_CLASSES: usize = 131_072;
+    /// Sibling jars one table may hold. Matches `JarIndex.MAX_JARS` and
+    /// `RewriteCache.MAX_CLOSURE` so 500+ jar modpacks (nested jars included)
+    /// never drop mods for size reasons while keeping a finite bound on crafted
+    /// inputs (well within `CompactLinked*`'s `u16` source index).
+    pub const MAX_JARS: usize = 4_096;
+    /// Class names across every linked jar. Raised alongside [`Self::MAX_JARS`]
+    /// so 500+ jar packs with large libraries stay representable while capping
+    /// crafted inputs.
+    pub const MAX_CLASSES: usize = 524_288;
     /// Providers across every linked jar's `META-INF/services` files, matching
     /// the bound a single jar's seeding already applies.
     pub const MAX_PROVIDERS: usize = 4_096;
@@ -60174,10 +60176,16 @@ mandatory = true
             full.link_classes(format!("jar-{index}"), Vec::new())
                 .unwrap();
         }
+        assert!(full.jar_count() > 512, "500+ jar packs must fit");
         let overflow = full
             .link_classes("one-too-many", Vec::new())
             .expect_err("the jar bound must hold");
-        assert!(overflow.to_string().contains("256 jars"), "{overflow}");
+        assert!(
+            overflow
+                .to_string()
+                .contains(&format!("{} jars", LinkedClassTable::MAX_JARS)),
+            "{overflow}"
+        );
         assert_eq!(full.jar_count(), LinkedClassTable::MAX_JARS);
     }
 
