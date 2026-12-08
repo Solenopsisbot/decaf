@@ -238,11 +238,7 @@ fn byte_buf_codecs_pure_factories_match_26_3_oracle() {
         name: name.into(),
         descriptor: desc.into(),
     };
-    let int_codec = crate::host_codec::static_codec(
-        crate::stream_codec::STREAM_CODEC,
-        BB,
-        "INT",
-    );
+    let int_codec = crate::host_codec::static_codec(crate::stream_codec::STREAM_CODEC, BB, "INT");
     let item_key = crate::host_ids::registry_key_of("minecraft:item");
 
     let cases: &[(&str, &str, Vec<Value>, &str)] = &[
@@ -342,7 +338,10 @@ fn byte_buf_codecs_pure_factories_match_26_3_oracle() {
         let first = crate::stream_codec::static_call(&m, args)
             .unwrap_or_else(|| panic!("{name}{desc} should be modelled"));
         let second = crate::stream_codec::static_call(&m, args).unwrap();
-        assert_ne!(first, second, "{name} must allocate a fresh object per call");
+        assert_ne!(
+            first, second,
+            "{name} must allocate a fresh object per call"
+        );
         let Value::Host(h) = &first else {
             panic!("expected StreamCodec handle");
         };
