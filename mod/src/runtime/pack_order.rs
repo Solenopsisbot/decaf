@@ -77,6 +77,163 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
+/// Storage for a single jar's `data/` resource entries.
+///
+/// Built as a `BTreeMap` during jar linking and compacted into
+/// [`crate::runtime::compact_linked::CompactDataResources`] during `rehome_after_resolve_with`, keeping
+/// any non-compactable entries in `fallback`.
+#[derive(Clone, Debug)]
+pub(crate) enum DataLayerResources {
+    Map(BTreeMap<String, crate::runtime::ResourceBytes>),
+    Compact {
+        compact: crate::runtime::compact_linked::CompactDataResources,
+        fallback: BTreeMap<String, crate::runtime::ResourceBytes>,
+    },
+}
+
+impl Default for DataLayerResources {
+    fn default() -> Self {
+        Self::Map(BTreeMap::new())
+    }
+}
+
+impl From<BTreeMap<String, crate::runtime::ResourceBytes>> for DataLayerResources {
+    fn from(map: BTreeMap<String, crate::runtime::ResourceBytes>) -> Self {
+        Self::Map(map)
+    }
+}
+
+impl DataLayerResources {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Map(map) => map.len(),
+            Self::Compact { compact, fallback } => compact.len() + fallback.len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Map(map) => map.is_empty(),
+            Self::Compact { compact, fallback } => compact.is_empty() && fallback.is_empty(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_compact(&self) -> bool {
+        matches!(self, Self::Compact { .. })
+    }
+
+    pub(crate) fn as_ref(&self) -> DataLayerRef<'_> {
+        match self {
+            Self::Map(map) => DataLayerRef::Map(map),
+            Self::Compact { compact, fallback } => DataLayerRef::Compact { compact, fallback },
+        }
+    }
+}
+
+/// Borrowed read-only view over a single `data/` resource layer (either a `BTreeMap` or a
+/// post-resolve compacted layer).
+#[derive(Clone, Copy)]
+pub(crate) enum DataLayerRef<'a> {
+    Map(&'a BTreeMap<String, crate::runtime::ResourceBytes>),
+    Compact {
+        compact: &'a crate::runtime::compact_linked::CompactDataResources,
+        fallback: &'a BTreeMap<String, crate::runtime::ResourceBytes>,
+    },
+}
+
+impl DataLayerRef<'_> {
+    pub(crate) fn get(&self, path: &str) -> Option<crate::runtime::ResourceBytes> {
+        match self {
+            Self::Map(map) => map.get(path).cloned(),
+            Self::Compact { compact, fallback } => {
+                fallback.get(path).cloned().or_else(|| compact.get(path))
+            }
+        }
+    }
+
+    fn has_valid_data_namespace(&self) -> bool {
+        match self {
+            Self::Map(map) => map
+                .keys()
+                .any(|path| valid_data_namespace_from_entry(path).is_some()),
+            Self::Compact { compact, fallback } => {
+                compact
+                    .names()
+                    .any(|path| valid_data_namespace_from_entry(path).is_some())
+                    || fallback
+                        .keys()
+                        .any(|path| valid_data_namespace_from_entry(path).is_some())
+            }
+        }
+    }
+
+    /// Visit entries whose path matches `filter` in ascending key order, constructing
+    /// [`crate::runtime::ResourceBytes`] only for matched paths.
+    pub(crate) fn visit_filtered<T>(
+        &self,
+        mut filter: impl FnMut(&str) -> Option<T>,
+        mut on_match: impl FnMut(T, crate::runtime::ResourceBytes),
+    ) {
+        match self {
+            Self::Map(map) => {
+                for (path, bytes) in *map {
+                    if let Some(matched) = filter(path) {
+                        on_match(matched, bytes.clone());
+                    }
+                }
+            }
+            Self::Compact { compact, fallback } => {
+                if fallback.is_empty() {
+                    for idx in 0..compact.len() {
+                        let path = compact.name_at_idx(idx);
+                        if let Some(matched) = filter(path) {
+                            on_match(matched, compact.payload_at_idx(idx));
+                        }
+                    }
+                    return;
+                }
+                // Merge sorted `compact` and `fallback` in ascending path order.
+                let mut c_idx = 0usize;
+                let c_len = compact.len();
+                let mut f_iter = fallback.iter().peekable();
+                loop {
+                    match (c_idx < c_len, f_iter.peek()) {
+                        (true, Some(&(f_path, _))) => {
+                            let c_path = compact.name_at_idx(c_idx);
+                            if c_path <= f_path.as_str() {
+                                if let Some(matched) = filter(c_path) {
+                                    on_match(matched, compact.payload_at_idx(c_idx));
+                                }
+                                c_idx += 1;
+                            } else {
+                                let (f_path, f_bytes) = f_iter.next().unwrap();
+                                if let Some(matched) = filter(f_path) {
+                                    on_match(matched, f_bytes.clone());
+                                }
+                            }
+                        }
+                        (true, None) => {
+                            let c_path = compact.name_at_idx(c_idx);
+                            if let Some(matched) = filter(c_path) {
+                                on_match(matched, compact.payload_at_idx(c_idx));
+                            }
+                            c_idx += 1;
+                        }
+                        (false, Some(_)) => {
+                            let (f_path, f_bytes) = f_iter.next().unwrap();
+                            if let Some(matched) = filter(f_path) {
+                                on_match(matched, f_bytes.clone());
+                            }
+                        }
+                        (false, None) => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A single jar's `data/` resource layer along with its Fabric metadata for pack ordering.
 #[derive(Clone, Debug)]
 pub(crate) struct JarDataLayer {
@@ -94,7 +251,7 @@ pub(crate) struct JarDataLayer {
     /// so its namespace set is unknown and `ModNioPackResources.readNamespaces` must be counted.
     pub(crate) data_namespaces_unknown: bool,
     /// All `data/` file entries belonging to this jar.
-    pub(crate) resources: BTreeMap<String, crate::runtime::ResourceBytes>,
+    pub(crate) resources: DataLayerResources,
 }
 
 /// An unsupported or malformed `fabric:resource_load_order` constraint or data-namespace layout
@@ -170,7 +327,7 @@ pub(crate) struct OrderedDataPacks<'a> {
     /// Effective `data/` layers from lowest to highest priority (above vanilla):
     /// mod packs in MC 26.3 `PackRepository` + `refreshAutoEnabledPacks` order, followed by
     /// non-Fabric layers (if any) and explicit world/external datapack layers.
-    pub(crate) layers: Vec<(&'a str, &'a BTreeMap<String, crate::runtime::ResourceBytes>)>,
+    pub(crate) layers: Vec<(&'a str, DataLayerRef<'a>)>,
     /// Stage 1 `ModPackResourcesSorter` order (prior to `PackRepository.discoverAvailable`'s
     /// `TreeMap`), retained for diagnostics and direct parity tests.
     #[allow(dead_code)]
@@ -387,13 +544,10 @@ impl DataNamespaceScanner {
 /// Check whether a jar exposes at least one valid `data/<ns>/` namespace directory matching
 /// `ModNioPackResources.readNamespaces` (`0..338`) and `ModNioPackResources.create` (`314..334`).
 pub(crate) fn has_valid_data_namespace(
-    resources: &BTreeMap<String, crate::runtime::ResourceBytes>,
+    resources: DataLayerRef<'_>,
     namespaces: &BTreeSet<String>,
 ) -> bool {
-    namespaces.iter().any(|ns| is_valid_namespace(ns))
-        || resources
-            .keys()
-            .any(|path| valid_data_namespace_from_entry(path).is_some())
+    namespaces.iter().any(|ns| is_valid_namespace(ns)) || resources.has_valid_data_namespace()
 }
 
 #[derive(Default)]
@@ -728,12 +882,9 @@ pub(crate) fn resolve_data_pack_order<'a>(
     explicit_datapacks: &'a [(String, BTreeMap<String, crate::runtime::ResourceBytes>)],
 ) -> OrderedDataPacks<'a> {
     let mut fabric_inputs: Vec<ModPackInput<'a>> = Vec::new();
-    let mut fabric_layers_by_id: BTreeMap<
-        JavaStringKey,
-        (&'a str, &'a BTreeMap<String, crate::runtime::ResourceBytes>),
-    > = BTreeMap::new();
-    let mut non_fabric_layers: Vec<(&'a str, &'a BTreeMap<String, crate::runtime::ResourceBytes>)> =
-        Vec::new();
+    let mut fabric_layers_by_id: BTreeMap<JavaStringKey, (&'a str, DataLayerRef<'a>)> =
+        BTreeMap::new();
+    let mut non_fabric_layers: Vec<(&'a str, DataLayerRef<'a>)> = Vec::new();
     let mut malformed_namespaces: Vec<UnsupportedLoadOrder> = Vec::new();
 
     for entry in linked_layers {
@@ -746,8 +897,9 @@ pub(crate) fn resolve_data_pack_order<'a>(
             });
             continue;
         }
+        let layer_ref = entry.resources.as_ref();
         if let Some(mod_id) = entry.fabric_mod_id.as_deref() {
-            let valid_ns = has_valid_data_namespace(&entry.resources, &entry.data_namespaces);
+            let valid_ns = has_valid_data_namespace(layer_ref, &entry.data_namespaces);
             fabric_inputs.push(ModPackInput {
                 mod_id,
                 is_builtin: false,
@@ -755,11 +907,10 @@ pub(crate) fn resolve_data_pack_order<'a>(
                 resource_load_order: entry.resource_load_order.as_ref(),
             });
             if valid_ns {
-                fabric_layers_by_id
-                    .insert(JavaStringKey(mod_id.to_owned()), (mod_id, &entry.resources));
+                fabric_layers_by_id.insert(JavaStringKey(mod_id.to_owned()), (mod_id, layer_ref));
             }
         } else if !entry.resources.is_empty() {
-            non_fabric_layers.push((entry.link_id.as_str(), &entry.resources));
+            non_fabric_layers.push((entry.link_id.as_str(), layer_ref));
         }
     }
 
@@ -768,8 +919,9 @@ pub(crate) fn resolve_data_pack_order<'a>(
             mod_id: primary_mod_id.unwrap_or("primary").to_owned(),
         });
     } else if !primary_data_layer.is_empty() || !primary_data_namespaces.is_empty() {
+        let primary_ref = DataLayerRef::Map(primary_data_layer);
         if let Some(mod_id) = primary_mod_id {
-            let valid_ns = has_valid_data_namespace(primary_data_layer, primary_data_namespaces);
+            let valid_ns = has_valid_data_namespace(primary_ref, primary_data_namespaces);
             fabric_inputs.push(ModPackInput {
                 mod_id,
                 is_builtin: false,
@@ -777,13 +929,10 @@ pub(crate) fn resolve_data_pack_order<'a>(
                 resource_load_order: primary_load_order,
             });
             if valid_ns {
-                fabric_layers_by_id.insert(
-                    JavaStringKey(mod_id.to_owned()),
-                    (mod_id, primary_data_layer),
-                );
+                fabric_layers_by_id.insert(JavaStringKey(mod_id.to_owned()), (mod_id, primary_ref));
             }
         } else if !primary_data_layer.is_empty() {
-            non_fabric_layers.push(("primary", primary_data_layer));
+            non_fabric_layers.push(("primary", primary_ref));
         }
     }
 
@@ -796,10 +945,7 @@ pub(crate) fn resolve_data_pack_order<'a>(
     // (`fabric-resource-loader-v1-3.1.0:31..42, 121..201`), which places all hidden mod packs
     // immediately after `"vanilla"` in `available.values()` (`TreeMap`, UTF-16 `modId` ascending)
     // order, before world/external datapacks.
-    let mut tree_available: BTreeMap<
-        JavaStringKey,
-        (&'a str, &'a BTreeMap<String, crate::runtime::ResourceBytes>),
-    > = BTreeMap::new();
+    let mut tree_available: BTreeMap<JavaStringKey, (&'a str, DataLayerRef<'a>)> = BTreeMap::new();
     for mod_id in &sorter.sorted_mod_ids {
         let key = JavaStringKey(mod_id.clone());
         if let Some(&layer) = fabric_layers_by_id.get(&key) {
@@ -817,7 +963,7 @@ pub(crate) fn resolve_data_pack_order<'a>(
         layers.push(layer);
     }
     for (id, map) in explicit_datapacks {
-        layers.push((id.as_str(), map));
+        layers.push((id.as_str(), DataLayerRef::Map(map)));
     }
 
     OrderedDataPacks {
@@ -835,6 +981,10 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert(format!("data/{ns}/recipe/r.json"), b"{}".to_vec().into());
         m
+    }
+
+    fn layer_with_recipe(ns: &str) -> DataLayerResources {
+        DataLayerResources::Map(map_with_recipe(ns))
     }
 
     #[test]
@@ -858,7 +1008,7 @@ mod tests {
                 resource_load_order: None,
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "link_2".into(),
@@ -866,7 +1016,7 @@ mod tests {
                 resource_load_order: Some(before_c),
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "link_3".into(),
@@ -874,7 +1024,7 @@ mod tests {
                 resource_load_order: None,
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "link_4".into(),
@@ -882,7 +1032,7 @@ mod tests {
                 resource_load_order: Some(after_x),
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "link_5".into(),
@@ -890,7 +1040,7 @@ mod tests {
                 resource_load_order: None,
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "link_6".into(),
@@ -898,7 +1048,7 @@ mod tests {
                 resource_load_order: None,
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "mod_a!META-INF/jars/nested_zzz.jar".into(),
@@ -906,7 +1056,7 @@ mod tests {
                 resource_load_order: None,
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "mod_c!META-INF/jars/nested_aaa.jar".into(),
@@ -914,7 +1064,7 @@ mod tests {
                 resource_load_order: None,
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "link_9".into(),
@@ -922,7 +1072,7 @@ mod tests {
                 resource_load_order: Some(cyc_a),
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "link_10".into(),
@@ -930,7 +1080,7 @@ mod tests {
                 resource_load_order: Some(cyc_b),
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "link_11".into(),
@@ -938,7 +1088,7 @@ mod tests {
                 resource_load_order: Some(bad_form),
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "link_12".into(),
@@ -946,7 +1096,7 @@ mod tests {
                 resource_load_order: None,
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "link_13".into(),
@@ -954,7 +1104,7 @@ mod tests {
                 resource_load_order: None,
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             // Empty `data/empty_ns/` directory with ZERO files inside `resources`:
             JarDataLayer {
@@ -963,7 +1113,7 @@ mod tests {
                 resource_load_order: Some(empty_bridge_order),
                 data_namespaces: BTreeSet::from(["empty_ns".to_owned()]),
                 data_namespaces_unknown: false,
-                resources: BTreeMap::new(),
+                resources: DataLayerResources::default(),
             },
             JarDataLayer {
                 link_id: "link_15".into(),
@@ -971,7 +1121,7 @@ mod tests {
                 resource_load_order: None,
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             JarDataLayer {
                 link_id: "link_16".into(),
@@ -979,7 +1129,7 @@ mod tests {
                 resource_load_order: None,
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: map_with_recipe("orderprobe"),
+                resources: layer_with_recipe("orderprobe"),
             },
             // Invalid uppercase dir + bare file under `data/`: must be excluded with its edges.
             JarDataLayer {
@@ -988,10 +1138,10 @@ mod tests {
                 resource_load_order: Some(empty_invalid_order),
                 data_namespaces: BTreeSet::new(),
                 data_namespaces_unknown: false,
-                resources: BTreeMap::from([(
+                resources: DataLayerResources::Map(BTreeMap::from([(
                     "data/plain_file.txt".to_owned(),
                     b"not a directory".to_vec().into(),
-                )]),
+                )])),
             },
         ];
 

@@ -91,7 +91,7 @@ impl LinkedClassTable {
                     jar.data_namespaces.clone()
                 },
                 data_namespaces_unknown: jar.data_namespaces_unknown,
-                resources: data_layer,
+                resources: crate::pack_order::DataLayerResources::Map(data_layer),
             });
         }
     }

@@ -31,6 +31,9 @@ const RES_FLAG_DEFLATED: u8 = 1 << 0;
 const RES_FLAG_PREFIX_RESOURCE_BYTES: u8 = 1 << 1;
 const RES_FLAG_INLINE: u8 = 1 << 2;
 
+const DATA_FLAG_DEFLATED: u8 = 1 << 0;
+const DATA_FLAG_INLINE: u8 = 1 << 1;
+
 const PREFIX_JAR_RESOURCE: &str = "jar-resource/";
 const PREFIX_RESOURCE_BYTES: &str = "resource-bytes/";
 
@@ -618,6 +621,243 @@ impl CompactResourcesBuilder {
         }
         Some(CompactLinkedResources {
             markers,
+            sources: self.sources.into_boxed_slice(),
+            inline_bytes: self.inline_bytes.into_boxed_slice(),
+            entries: entries.into_boxed_slice(),
+        })
+    }
+}
+
+/// One disk-backed or small inline `data/` resource packed into 32 bytes.
+#[derive(Clone, Copy)]
+struct CompactDataEntry {
+    offset: u64,
+    name_start: u32,
+    stored: u32,
+    len: u32,
+    crc32: u32,
+    name_len: u16,
+    source_idx: u16,
+    flags: u8,
+}
+
+/// Flat sorted table of a single jar's `data/` resources.
+///
+/// Mirrors [`CompactLinkedResources`] without marker prefixes so per-jar data-pack layers
+/// (`LinkedClassTable::data_layers`) avoid tens of thousands of per-entry `BTreeMap` nodes,
+/// heap `String`s, and `Arc<JarBytes>` allocations on large real packs.
+#[derive(Clone)]
+pub(crate) struct CompactDataResources {
+    names: Box<str>,
+    sources: Box<[Arc<JarSource>]>,
+    inline_bytes: Box<[u8]>,
+    entries: Box<[CompactDataEntry]>,
+}
+
+impl fmt::Debug for CompactDataResources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompactDataResources")
+            .field("entries", &self.entries.len())
+            .field("sources", &self.sources.len())
+            .field("inline_bytes", &self.inline_bytes.len())
+            .finish()
+    }
+}
+
+impl CompactDataResources {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn name_at(&self, entry: &CompactDataEntry) -> &str {
+        let start = entry.name_start as usize;
+        let end = start + entry.name_len as usize;
+        &self.names[start..end]
+    }
+
+    #[inline]
+    pub(crate) fn name_at_idx(&self, idx: usize) -> &str {
+        self.name_at(&self.entries[idx])
+    }
+
+    #[inline]
+    pub(crate) fn payload_at_idx(&self, idx: usize) -> ResourceBytes {
+        let entry = &self.entries[idx];
+        if (entry.flags & DATA_FLAG_INLINE) != 0 {
+            let start = entry.offset as usize;
+            let end = start + entry.len as usize;
+            return ResourceBytes::from(&self.inline_bytes[start..end]);
+        }
+        let slice = FileSlice::from_parts(
+            Arc::clone(&self.sources[entry.source_idx as usize]),
+            entry.offset,
+            entry.stored,
+            entry.len,
+            entry.crc32,
+            (entry.flags & DATA_FLAG_DEFLATED) != 0,
+        );
+        ResourceBytes::from_jar(JarBytes::from_file_slice(slice))
+    }
+
+    #[inline]
+    fn find(&self, name: &str) -> Option<usize> {
+        self.entries
+            .binary_search_by(|entry| self.name_at(entry).cmp(name))
+            .ok()
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<ResourceBytes> {
+        let idx = self.find(name)?;
+        Some(self.payload_at_idx(idx))
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|entry| self.name_at(entry))
+    }
+
+    pub(crate) fn entries_for_rehome(
+        &self,
+    ) -> impl Iterator<Item = (&str, CompactResourcePayload<'_>)> {
+        self.entries.iter().map(|entry| {
+            let payload = if (entry.flags & DATA_FLAG_INLINE) != 0 {
+                let start = entry.offset as usize;
+                let end = start + entry.len as usize;
+                CompactResourcePayload::Inline(&self.inline_bytes[start..end])
+            } else {
+                let slice = FileSlice::from_parts(
+                    Arc::clone(&self.sources[entry.source_idx as usize]),
+                    entry.offset,
+                    entry.stored,
+                    entry.len,
+                    entry.crc32,
+                    (entry.flags & DATA_FLAG_DEFLATED) != 0,
+                );
+                CompactResourcePayload::File(slice)
+            };
+            (self.name_at(entry), payload)
+        })
+    }
+}
+
+/// Builder that packs a single jar's sorted disk-backed and small inline `data/` resources
+/// into a [`CompactDataResources`] with exact capacity to avoid heap-arena reallocation slack.
+#[derive(Default)]
+pub(crate) struct CompactDataResourcesBuilder {
+    names: String,
+    sources: Vec<Arc<JarSource>>,
+    source_index: HashMap<usize, u16>,
+    inline_bytes: Vec<u8>,
+    entries: Vec<CompactDataEntry>,
+}
+
+impl CompactDataResourcesBuilder {
+    pub(crate) fn with_exact_capacity(
+        entry_count: usize,
+        names_bytes: usize,
+        inline_bytes: usize,
+    ) -> Self {
+        Self {
+            names: String::with_capacity(names_bytes),
+            sources: Vec::new(),
+            source_index: HashMap::new(),
+            inline_bytes: Vec::with_capacity(inline_bytes),
+            entries: Vec::with_capacity(entry_count),
+        }
+    }
+
+    pub(crate) fn try_push_file(&mut self, name: &str, slice: &FileSlice) -> bool {
+        let Ok(name_start) = u32::try_from(self.names.len()) else {
+            return false;
+        };
+        let Ok(name_len) = u16::try_from(name.len()) else {
+            return false;
+        };
+        if name_start.checked_add(u32::from(name_len)).is_none() {
+            return false;
+        }
+        let ptr_key = Arc::as_ptr(&slice.source) as usize;
+        let source_idx = if let Some(&idx) = self.source_index.get(&ptr_key) {
+            idx
+        } else {
+            let Ok(idx) = u16::try_from(self.sources.len()) else {
+                return false;
+            };
+            self.sources.push(Arc::clone(&slice.source));
+            self.source_index.insert(ptr_key, idx);
+            idx
+        };
+        self.names.push_str(name);
+        let flags = if slice.deflated {
+            DATA_FLAG_DEFLATED
+        } else {
+            0
+        };
+        self.entries.push(CompactDataEntry {
+            offset: slice.offset,
+            name_start,
+            stored: slice.stored,
+            len: slice.len,
+            crc32: slice.crc32,
+            name_len,
+            source_idx,
+            flags,
+        });
+        true
+    }
+
+    pub(crate) fn try_push_inline(&mut self, name: &str, bytes: &[u8]) -> bool {
+        let Ok(name_start) = u32::try_from(self.names.len()) else {
+            return false;
+        };
+        let Ok(name_len) = u16::try_from(name.len()) else {
+            return false;
+        };
+        if name_start.checked_add(u32::from(name_len)).is_none() {
+            return false;
+        }
+        let Ok(offset) = u64::try_from(self.inline_bytes.len()) else {
+            return false;
+        };
+        let Ok(len) = u32::try_from(bytes.len()) else {
+            return false;
+        };
+        self.names.push_str(name);
+        self.inline_bytes.extend_from_slice(bytes);
+        self.entries.push(CompactDataEntry {
+            offset,
+            name_start,
+            stored: 0,
+            len,
+            crc32: 0,
+            name_len,
+            source_idx: 0,
+            flags: DATA_FLAG_INLINE,
+        });
+        true
+    }
+
+    pub(crate) fn finish(self) -> Option<CompactDataResources> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let names = self.names.into_boxed_str();
+        let mut entries = self.entries;
+        let name_of = |e: &CompactDataEntry| -> &str {
+            &names[e.name_start as usize..e.name_start as usize + e.name_len as usize]
+        };
+        let is_sorted = entries.windows(2).all(|w| name_of(&w[0]) < name_of(&w[1]));
+        if !is_sorted {
+            entries.sort_by(|a, b| name_of(a).cmp(name_of(b)));
+        }
+        Some(CompactDataResources {
+            names,
             sources: self.sources.into_boxed_slice(),
             inline_bytes: self.inline_bytes.into_boxed_slice(),
             entries: entries.into_boxed_slice(),

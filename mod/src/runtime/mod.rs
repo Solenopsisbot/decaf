@@ -5549,7 +5549,7 @@ impl StdHost {
         )
     }
 
-    pub(crate) fn ordered_data_layers(&self) -> Vec<(&str, &BTreeMap<String, ResourceBytes>)> {
+    pub(crate) fn ordered_data_layers(&self) -> Vec<(&str, pack_order::DataLayerRef<'_>)> {
         self.ordered_data_packs().layers
     }
 
@@ -23925,22 +23925,97 @@ pub fn rehome_after_resolve_with(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let new_data_layers: Vec<pack_order::JarDataLayer> = old_linked
-        .data_layers
-        .iter()
-        .map(|layer| pack_order::JarDataLayer {
-            link_id: layer.link_id.clone(),
-            fabric_mod_id: layer.fabric_mod_id.clone(),
+    struct StagedDataLayer {
+        link_id: usize,
+        fabric_mod_id: Option<usize>,
+        resource_load_order: Option<serde_json::Value>,
+        data_namespaces: (usize, usize),
+        data_namespaces_unknown: bool,
+        names_bytes: usize,
+        inline_bytes: usize,
+        compact_entries: Vec<(usize, StagedCompactResource)>,
+        fallback_entries: Vec<(usize, ResourceBytes)>,
+    }
+    let mut staged_data_layers: Vec<StagedDataLayer> =
+        Vec::with_capacity(old_linked.data_layers.len());
+    for layer in &old_linked.data_layers {
+        let link_id = strings.push(&layer.link_id);
+        let fabric_mod_id = layer.fabric_mod_id.as_deref().map(|id| strings.push(id));
+        let data_namespaces = strings.push_iter(layer.data_namespaces.iter().map(String::as_str));
+        let mut names_bytes = 0usize;
+        let mut inline_bytes = 0usize;
+        let mut compact_entries = Vec::with_capacity(layer.resources.len());
+        let mut fallback_entries = Vec::new();
+        let trailing_map = match &layer.resources {
+            pack_order::DataLayerResources::Map(map) => map,
+            pack_order::DataLayerResources::Compact { compact, fallback } => {
+                for (name, payload) in compact.entries_for_rehome() {
+                    let name_idx = strings.push(name);
+                    names_bytes = names_bytes.saturating_add(name.len());
+                    let staged = match payload {
+                        compact_linked::CompactResourcePayload::File(slice) => {
+                            let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
+                            let rehomed_slice = jar_bytes::FileSlice::from_parts(
+                                rehomed,
+                                slice.offset,
+                                slice.stored,
+                                slice.len,
+                                slice.crc32,
+                                slice.deflated,
+                            );
+                            StagedCompactResource::File(rehomed_slice)
+                        }
+                        compact_linked::CompactResourcePayload::Inline(plain) => {
+                            let start = staged_inline_bytes.len();
+                            staged_inline_bytes.extend_from_slice(plain);
+                            inline_bytes = inline_bytes.saturating_add(plain.len());
+                            StagedCompactResource::Inline(start, staged_inline_bytes.len())
+                        }
+                    };
+                    compact_entries.push((name_idx, staged));
+                }
+                fallback
+            }
+        };
+        for (k, bytes) in trailing_map {
+            let name_idx = strings.push(k);
+            if let Some(slice) = bytes.file_slice() {
+                let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
+                let rehomed_slice = jar_bytes::FileSlice::from_parts(
+                    rehomed,
+                    slice.offset,
+                    slice.stored,
+                    slice.len,
+                    slice.crc32,
+                    slice.deflated,
+                );
+                names_bytes = names_bytes.saturating_add(k.len());
+                compact_entries.push((name_idx, StagedCompactResource::File(rehomed_slice)));
+            } else if let Some(plain) = bytes.plain_bytes() {
+                let start = staged_inline_bytes.len();
+                staged_inline_bytes.extend_from_slice(plain);
+                names_bytes = names_bytes.saturating_add(k.len());
+                inline_bytes = inline_bytes.saturating_add(plain.len());
+                compact_entries.push((
+                    name_idx,
+                    StagedCompactResource::Inline(start, staged_inline_bytes.len()),
+                ));
+            } else {
+                fallback_entries.push((name_idx, bytes.rehome(&mut sources, &mut res_seen)));
+            }
+        }
+        staged_data_layers.push(StagedDataLayer {
+            link_id,
+            fabric_mod_id,
             resource_load_order: layer.resource_load_order.clone(),
-            data_namespaces: layer.data_namespaces.iter().cloned().collect(),
+            data_namespaces,
             data_namespaces_unknown: layer.data_namespaces_unknown,
-            resources: layer
-                .resources
-                .iter()
-                .map(|(k, v)| (k.clone(), v.rehome(&mut sources, &mut res_seen)))
-                .collect(),
-        })
-        .collect();
+            names_bytes,
+            inline_bytes,
+            compact_entries,
+            fallback_entries,
+        });
+    }
     let extracted_mixin_configs: Vec<(
         Vec<MixinConfig>,
         BTreeMap<String, MixinSide>,
@@ -24133,6 +24208,60 @@ pub fn rehome_after_resolve_with(
             }
         }
     }
+    let new_data_layers: Vec<pack_order::JarDataLayer> = staged_data_layers
+        .into_iter()
+        .map(|staged| {
+            let mut fallback: BTreeMap<String, ResourceBytes> = staged
+                .fallback_entries
+                .into_iter()
+                .map(|(name_idx, bytes)| (strings.get(name_idx).to_owned(), bytes))
+                .collect();
+            let resources = if staged.compact_entries.is_empty() {
+                pack_order::DataLayerResources::Map(fallback)
+            } else {
+                let mut builder = compact_linked::CompactDataResourcesBuilder::with_exact_capacity(
+                    staged.compact_entries.len(),
+                    staged.names_bytes,
+                    staged.inline_bytes,
+                );
+                for (name_idx, payload) in staged.compact_entries {
+                    let name = strings.get(name_idx);
+                    match payload {
+                        StagedCompactResource::File(slice) => {
+                            if !builder.try_push_file(name, &slice) {
+                                fallback.insert(
+                                    name.to_owned(),
+                                    ResourceBytes::from_jar(JarBytes::from_file_slice(slice)),
+                                );
+                            }
+                        }
+                        StagedCompactResource::Inline(start, end) => {
+                            let bytes = &staged_inline_bytes[start..end];
+                            if !builder.try_push_inline(name, bytes) {
+                                fallback.insert(name.to_owned(), ResourceBytes::from(bytes));
+                            }
+                        }
+                    }
+                }
+                if let Some(compact) = builder.finish() {
+                    pack_order::DataLayerResources::Compact { compact, fallback }
+                } else {
+                    pack_order::DataLayerResources::Map(fallback)
+                }
+            };
+            pack_order::JarDataLayer {
+                link_id: strings.get(staged.link_id).to_owned(),
+                fabric_mod_id: staged.fabric_mod_id.map(|idx| strings.get(idx).to_owned()),
+                resource_load_order: staged.resource_load_order,
+                data_namespaces: strings
+                    .get_range(staged.data_namespaces)
+                    .map(str::to_owned)
+                    .collect(),
+                data_namespaces_unknown: staged.data_namespaces_unknown,
+                resources,
+            }
+        })
+        .collect();
     drop(staged_inline_bytes);
     let compact_resources = compact_resource_builder.finish();
     let new_mixin_configs: Vec<LinkedMixinConfigSet> = extracted_mixin_configs

@@ -1000,3 +1000,127 @@ fn compact_linked_rehome_refuses_tampered_jar_and_preserves_first_wins() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compact_data_layers_survive_double_rehome_and_refuse_tampered_jar() {
+    let dir = scratch("rehome_data_layers");
+    let root_path = write(&dir, "root.jar", &jar(b"root", &mod_entries()));
+    let big_recipe = format!(
+        "{{\"type\":\"minecraft:crafting_shapeless\",\"pad\":\"{}\"}}",
+        "x".repeat(512)
+    );
+    let tiny_tag = b"{\"values\":[\"minecraft:stone\"]}".to_vec();
+    let fabric_json = br#"{"schemaVersion":1,"id":"datapack_mod","version":"1.0.0"}"#.to_vec();
+    let dep_path = write(
+        &dir,
+        "dep.jar",
+        &jar(
+            b"dep",
+            &[
+                entry("fabric.mod.json", fabric_json, true),
+                entry(
+                    "data/datapack_mod/recipe/big.json",
+                    big_recipe.as_bytes().to_vec(),
+                    true,
+                ),
+                entry(
+                    "data/datapack_mod/tags/item/small.json",
+                    tiny_tag.clone(),
+                    true,
+                ),
+            ],
+        ),
+    );
+
+    let mut root = NativeJar::from_path_lazy(&root_path).unwrap();
+    let dep = NativeJar::from_path_lazy(&dep_path).unwrap();
+    let mut host = root.seed_host(StdHost::default());
+    host.link_jar("dep", &dep).unwrap();
+    let count_before = host.linked_classes.data_layer_entry_count();
+    assert_eq!(host.linked_classes.data_layers().len(), 1);
+    assert!(!host.linked_classes.data_layers()[0].resources.is_compact());
+
+    host.make_linked_classes_dormant();
+    root.make_classes_dormant();
+    rehome_after_resolve(&mut root, &mut host);
+
+    assert_eq!(host.linked_classes.data_layer_entry_count(), count_before);
+    assert!(host.linked_classes.data_layers()[0].resources.is_compact());
+
+    // Second rehome over already-compacted data layers must stay compact and lossless.
+    rehome_after_resolve(&mut root, &mut host);
+    assert_eq!(host.linked_classes.data_layer_entry_count(), count_before);
+    assert!(host.linked_classes.data_layers()[0].resources.is_compact());
+
+    let layers = host.ordered_data_layers();
+    let (_, dep_layer) = layers
+        .iter()
+        .find(|(id, _)| *id == "datapack_mod")
+        .copied()
+        .expect("datapack_mod layer present");
+    assert_eq!(
+        dep_layer
+            .get("data/datapack_mod/recipe/big.json")
+            .unwrap()
+            .as_slice(),
+        big_recipe.as_bytes()
+    );
+    assert_eq!(
+        dep_layer
+            .get("data/datapack_mod/tags/item/small.json")
+            .unwrap()
+            .as_slice(),
+        tiny_tag.as_slice()
+    );
+
+    let mut visited = Vec::new();
+    dep_layer.visit_filtered(
+        |path| Some(path.to_owned()),
+        |path, bytes| visited.push((path, bytes.to_vec())),
+    );
+    assert_eq!(
+        visited,
+        vec![
+            (
+                "data/datapack_mod/recipe/big.json".to_owned(),
+                big_recipe.as_bytes().to_vec(),
+            ),
+            (
+                "data/datapack_mod/tags/item/small.json".to_owned(),
+                tiny_tag,
+            ),
+        ]
+    );
+
+    // Rewriting `dep.jar` on disk after compacting data_layers must still be refused on read.
+    std::fs::write(
+        &dep_path,
+        jar(
+            b"tampered",
+            &[entry(
+                "data/datapack_mod/recipe/big.json",
+                b"{\"tampered\":true}".to_vec(),
+                true,
+            )],
+        ),
+    )
+    .unwrap();
+    let (data_read, _) = refused(|| {
+        let layers = host.ordered_data_layers();
+        let (_, dep_layer) = layers
+            .iter()
+            .find(|(id, _)| *id == "datapack_mod")
+            .copied()
+            .unwrap();
+        dep_layer
+            .get("data/datapack_mod/recipe/big.json")
+            .unwrap()
+            .as_slice()
+            .to_vec()
+    });
+    assert!(
+        data_read.is_err(),
+        "tampered jar must be refused on compact data layer read"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1286,7 +1286,7 @@ fn resolve_item_tag_inner(
             let Some(bytes) = layer.get(&resource_path) else {
                 continue;
             };
-            let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(bytes) else {
+            let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes) else {
                 visiting.remove(tag_id);
                 return None;
             };
@@ -3241,11 +3241,9 @@ pub(crate) fn ensure_recipes_loaded<H: Host>(
             .collect();
         let mut by_id: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
         for (pack_id, layer) in ordered.layers {
-            for (path, bytes) in layer {
-                if let Some(id) = parse_recipe_resource_id(path) {
-                    by_id.insert(id, (pack_id.to_owned(), bytes.to_vec()));
-                }
-            }
+            layer.visit_filtered(parse_recipe_resource_id, |id, bytes| {
+                by_id.insert(id, (pack_id.to_owned(), bytes.to_vec()));
+            });
         }
         (fp, ser_codecs, by_id, unsupported)
     };
