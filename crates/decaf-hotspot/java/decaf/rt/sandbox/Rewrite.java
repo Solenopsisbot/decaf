@@ -454,14 +454,16 @@ public final class Rewrite {
     }
 
     private static boolean classIsInstance(InvokeInstruction i) {
-        return i.opcode() == Opcode.INVOKEVIRTUAL && i.owner().asInternalName().equals("java/lang/Class")
+        return i.opcode() == Opcode.INVOKEVIRTUAL
                 && i.name().equalsString("isInstance")
+                && i.owner().asInternalName().equals("java/lang/Class")
                 && i.type().equalsString("(Ljava/lang/Object;)Z");
     }
 
     private static boolean classCast(InvokeInstruction i) {
-        return i.opcode() == Opcode.INVOKEVIRTUAL && i.owner().asInternalName().equals("java/lang/Class")
+        return i.opcode() == Opcode.INVOKEVIRTUAL
                 && i.name().equalsString("cast")
+                && i.owner().asInternalName().equals("java/lang/Class")
                 && i.type().equalsString("(Ljava/lang/Object;)Ljava/lang/Object;");
     }
 
