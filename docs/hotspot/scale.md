@@ -1662,6 +1662,33 @@ parses, 3 mods dropped with a refused dependency, 3 at the 256-jar limit, 1 miss
 `fabric.mod.json`. Real Fabric stops a whole launch on any one of them, so the real-pack numbers above are for the
 largest pack this base can boot, not for the pack as chosen.
 
+#### After review round 3 (the real resolver)
+
+Fabric Loader 0.20.1 now selects every launch ([fabric.md](fabric.md), "The real resolver"), and Decaf no longer
+stands in for Fabric API. The verdict and greedy phases add the pinned `fabric-api-0.168.0+26.3.jar` to any launch
+whose jars depend on one of its ids, which Modrinth's `required` list misses for 37 of the 200 mods
+(`fabric_api_added` in `realpack-results/verdicts-real-resolver.json`). Same agentbox host class, same pinned jars,
+2026-12-09; before is the review round's `verdicts-review-round.json`.
+
+The bootable pack is unchanged: the same **175** mods in the same order, the same 25 dropped
+(`greedy-real-resolver.json`).
+
+Verdicts, before → after: clean 19 → 19, hollow 16 → 16, partial 100 → 103, refused 52 → 41, no-entrypoint 13 → 21.
+Entrypoints 182 → 213, failed 115 → 125, counted 384 → 459; the extra entrypoints, failures and counts are Fabric API's
+own, which now run in every launch that holds it. The 11 moved verdicts:
+- 8 refused → no-entrypoint. Five (Advanced Core Info, Explorify, Geophilic, Player Animation Library, Auth Me) were
+  "no fabric entrypoint" or "no Fabric mod for this side" alone; with the real Fabric API in the launch it has
+  entrypoints, and the mod itself still adds none. Three (Moog's End Structures, Moog's Voyager Structures, Trek)
+  were "requires fabric-resource-loader-v0": the real Fabric API nests that module, as the real loader sees it.
+- 3 refused → partial. Cardinal Components API and Emotecraft resolve with the real Fabric API and stop on their
+  first counted slf4j logger. Distant Horizons was "no Fabric mod for this side" under Decaf's model; Fabric selects
+  it on the server and its server entrypoint stops on the native `zstd` binding.
+
+Eight more keep `refused` with a new first stop. Biomes O' Plenty, Chef's Delight and TS Latent Entity Status are
+refused with Fabric's own message for the same missing dependency. Debugify, Spark, LibJF and Respackopts now resolve
+(the real Fabric API answers their module dependencies) and stop at Mixin config selection, as Decaf's Mixin
+selection rules did before for packs that held Fabric API. Trade Cycling stays hollow, first counted call now Fabric
+API's `LifecycleEventsImpl#onInitialize` before its networking one.
 ### Row 4 after `hotspot-modmeta`
 
 `hotspot-modmeta` (2026-12-09) answers `ModContainer` metadata and origin exactly as Fabric Loader 0.20.1 does, or

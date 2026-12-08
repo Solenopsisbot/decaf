@@ -106,58 +106,32 @@ reflectively:
    sorts like any other. Its plugin calls `MixinExtrasBootstrap.init()`.
 
    **Only MixinExtras 0.5.5.** Fabric resolves `mixinextras` and its alias `com_github_llamalad7_mixinextras` like
-   any mod id, choosing among every provider (the loader's own 0.5.5 included), and a `depends` range without 0.5.5
-   selects another copy or fails. The host's copy is fixed on the parent class path when the JVM starts, and the
-   embedded launch (H10) shares that JVM, so Decaf cannot swap it per mod set. Decaf does not model Fabric's choice
-   either, except in the one shape where the real resolver provably keeps 0.5.5 (below); otherwise it refuses at
-   stage `resolve`, before any mod code runs:
-   - any other provider of either id, a root jar or nested at any depth, through `id` or `provides`, at any version
-     (hotspot-compat review: a nested `mixinextras 0.4.1` providing the alias, or `fake_mx` providing
-     `mixinextras` at 0.9.0, would otherwise run beside a range only it answers);
-   - any mod whose `depends` range for either id does not admit 0.5.5, or whose `breaks` range for either id does
-     (`mixinextras_breaks_range_refuses`, `another_mixinextras_provider_or_an_alias_range_refuses_at_resolve`).
-   The provider check reads the selected jars' ids (`mixin::mixinextras_provider`); the ranges are read by
-   `mixin::config_rows`, which now runs right after dependency resolution. The reason names the builtin version.
+   any mod id, choosing among every provider (the loader's own 0.5.5 is a nested mod of the loader jar), and a
+   `depends` range without 0.5.5 selects another copy or fails. The host's copy is fixed on the parent class path
+   when the JVM starts, and the embedded launch (H10) shares that JVM, so Decaf cannot swap it per mod set. Since
+   real-pack review round 3 the real Fabric Loader 0.20.1 makes that choice ([fabric.md](fabric.md), "The real
+   resolver"), and Decaf refuses at stage `resolve` whenever Fabric's selection does not hold the loader's own
+   MixinExtras 0.5.5: another provider won (a root `mixinextras`, or `fake_mx` providing it at 0.9.0), a `breaks`
+   left it out, or a `depends` range wanted another copy. A selected mod that is itself a MixinExtras, by `id` or
+   `provides`, refuses too (`mixin::mixinextras_matches`).
 
-   **Nested older copies (hotspot-mixinextras-jij).** Bundling MixinExtras by Jar-in-Jar is common (`konkrete`
-   nests 0.5.4). Fabric Loader 0.20.1 keeps the newest copy of an id, so an older nested `mixinextras` loses to
-   the loader's own 0.5.5, and Decaf drops it the same way, before the dependency graph
-   (`mixin::dropped_for_builtin`). The real resolver (`tests/oracle/JijOracle.java`: its own discovery, the loader
-   jar's nested 0.5.5 included, then `ModResolver.resolve`) was asked first, and the allow-list is exactly the shape
-   it answers that way: a *nested* jar whose `id` is `mixinextras`, whose `version` the strict grammar reads and is
-   below 0.5.5, whose `provides` is at most the alias, which nests no `jars` of its own, and which declares no
-   `depends`/`breaks` on either id; and every remaining `depends`/`breaks` on either id in the pack admits 0.5.5.
-   What the oracle showed outside it, each of which still refuses:
-   - a top-level `mixinextras` jar beats the builtin one whatever its version (a root wins over a nested copy);
-   - a range only the older copy answers (`<0.5.5`, `0.5.4`, either id) selects the older copy, or fails without
-     one; `breaks` on 0.5.5 selects the older copy, or no MixinExtras at all;
-   - a copy at or above 0.5.5;
-   - an older copy that would load more: one that nests jars of its own (even ones nobody needs), or whose extra
-     `provides` some mod depends on. Fabric's solver prefers the set with more mods, and takes the older copy.
-   Two shapes Fabric resolves to 0.5.5 still refuse because they are outside the allow-list: a nested `fake_mx`
-   providing `mixinextras`, and an older copy with an extra `provides` nobody uses. The table, both answers per
-   case, is `loader::fabric` `jij_cases`; `nested_mixinextras_gives_way_to_the_builtin_only_where_fabric_proves_it`
-   checks Decaf's, and the ignored `nested_mixinextras_table_is_fabric_loaders_answer` reruns Fabric's
-   (`DECAF_FABRIC_LOADER_JAR`, `DECAF_FABRIC_ASM_CP`).
+   **Nested older copies.** Bundling MixinExtras by Jar-in-Jar is common (`konkrete` nests 0.5.4). Fabric usually
+   keeps the loader's 0.5.5 and drops the older nested copy, and Decaf takes Fabric's answer as it is: the older
+   copy is simply not in the selection. Where Fabric keeps the older copy instead (it prefers a set with more mods,
+   so an older copy that nests jars of its own, or whose extra `provides` a mod depends on, wins; so does a range
+   only the older copy answers), the selection has no builtin 0.5.5 and Decaf refuses. Until round 3 Decaf decided
+   this itself with an allow-list checked against `tests/oracle/JijOracle.java` (`mixin::dropped_for_builtin`); the
+   table, Fabric's answer per case, is `loader::fabric` `jij_cases`, and
+   `nested_mixinextras_table_is_fabric_loaders_answer` asks the real loader through `RealResolver` again.
 
-   The "loads more" rule is not MixinExtras' own: for any id, an older nested copy that nests jars wins in Fabric
-   (`libx` 1.0 nesting `inner` beats `libx` 2.0). Decaf's nested selection (`horizon-native-java`
-   `nested_jars::select_fabric_candidates_with_roots`) kept the newest copy and dropped the children; it now
-   refuses that shape.
-
-   The resolver (`loader::fabric`, stage `resolve`) answers a `depends` on `mixinextras` or its alias
-   `com_github_llamalad7_mixinextras` with the same rule: the builtin answers when `compat::admits` reads the range
-   and it admits 0.5.5. Before `hotspot-compat` it named the id as missing even though the host's `FabricLoader`
-   already listed the container. `compat::admits` is checked against the real loader:
-   `admits_gives_fabric_loader_0_20_1_answers_for_mixinextras` pins every range in its table with Fabric Loader
-   0.20.1's answer (0.5.5, plus pre-release ordering rows at other versions), and the ignored
-   `the_predicate_oracle_table_is_fabric_loaders_answer` reruns them through `tests/oracle/PredicateOracle.java` and
-   the real `fabric-loader-0.20.1.jar` (`DECAF_FABRIC_LOADER_JAR`). `admits` is an allow-list of shapes, not a copy
-   of `SemanticVersionImpl` (hotspot-compat review): tokens split on ASCII space only; components `0|[1-9][0-9]*`
-   below `i32::MAX`; a wildcard only as the last component and with no pre-release; pre-release and build
-   identifiers `DOT_SEPARATED_ID`; numeric pre-release identifiers compared as Fabric compares them. Every other
-   shape (`x`, `>=banana`, `0.5.x.99`, `0.5.x-alpha`, a tab, `-a_b`, `<=2147483648.0.0`, a leading zero…) is
-   unread, so it refuses at resolve whatever the loader would answer.
+   `compat::admits`, the range reader the hand model used for MixinExtras, is test-only now: its grammar and
+   interval reading are the ones `compat::level` uses for the `fabric-compat` level, and
+   `admits_gives_fabric_loader_0_20_1_answers_for_mixinextras` and the ignored
+   `the_predicate_oracle_table_is_fabric_loaders_answer` (`tests/oracle/PredicateOracle.java`,
+   `DECAF_FABRIC_LOADER_JAR`) check that grammar against Fabric Loader 0.20.1. It reads a strict subset of
+   `SemanticVersionImpl` (tokens split on ASCII space only; components `0|[1-9][0-9]*` below `i32::MAX`; a wildcard
+   only as the last component and with no pre-release; pre-release and build identifiers `DOT_SEPARATED_ID`), and a
+   `fabricloader` range outside it gives no level, so that mod's configs weave nothing.
 4. **Decoration.** Each config gets `fabric-modId` and `fabric-compat`, as Fabric's decorator sets them.
    `src/mixin/compat.rs` computes `fabric-compat` with Fabric Loader 0.20.1's `FabricMixinVersions` table and its
    version-interval algebra:
@@ -844,5 +818,5 @@ GlitchCore and Biomes O' Plenty need this: their mixins target their own classes
 - **Config-file reads in plugins.** Plugins that read their config file in `onLoad` (sodium) need H6 to answer
   config-file reads the way the interpreter models them.
 - **Arrays from counted calls.** H2's array placeholders (CrashAssistant's `getLaunchArguments`).
-- **Lithium.** Decaf's resolver lacks `mixinextras` in `HOST_PROVIDED_MODS`, so Lithium is refused before H7 can
-  run. That is an interpreter-side change.
+- **Lithium.** The real loader answers Lithium's `mixinextras` dependency with its own 0.5.5; Lithium reaches its
+  Mixin config plugin on HotSpot ([fabric.md](fabric.md)).

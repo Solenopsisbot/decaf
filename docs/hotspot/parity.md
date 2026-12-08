@@ -45,6 +45,46 @@ fewer calls than the interpreter, `baguettelib`, `runes`, `InventoryProfilesNext
 `sodium-extra` (NeoForge) leave unpairable diagnostics, and `armor-stand-poses` and `konkrete` have HotSpot progressing
 past an interpreter refusal.
 
+## Real-pack review round 3: the real resolver and the real Fabric API (9 December board)
+
+Base `ee1939a02` against this round, both boards 3 runs per runtime on agentbox standard-4 the same afternoon, same
+shims (`70d9b323f`), same corpus. On HotSpot, Fabric Loader 0.20.1 selects every launch and the host no longer stands
+in for Fabric API; the board adds the pinned `fabric-api-0.168.0+26.3.jar` (`tools/fabric_api.py`) to the HotSpot side
+of every Fabric jar whose jars depend on one of its 47 ids. 28 of the 40 Fabric rows get it (`with_fabric_api`). The
+interpreter keeps its stand-in and runs the jar alone.
+
+| Grade | Before | After |
+|---|---|---|
+| MATCH | 22 | 12 |
+| HOTSPOT_UNVERIFIED | 8 | 7 |
+| HOTSPOT_WORSE | 12 | 6 |
+| NOT_REACHED | 5 | 4 |
+| DIVERGENT | 22 | 40 |
+| INTERPRETER_CENSUS_BUG | 1 | 1 |
+
+34 Fabric rows changed; no NeoForge or oracle row did. Each is one of these:
+- **Fabric API's own entrypoints (23 rows).** With the real jar in the launch, Fabric API's `main` entrypoints run and
+  two stop on every launch: `BiomeModifiersImpl` (a counted `Codec#dispatch`) and `ModProtocolInit` (the slf4j
+  stopgap). The HotSpot verdict becomes partial and the row DIVERGENT against an interpreter run without Fabric API.
+  The mod's own first stop is the one it had before in every one of them (none for AppleSkin, Architectury,
+  NoChatRestrictions, StringDupersReturn, mcwifipnp, CustomPlayerModels and Konkrete; the slf4j logger for
+  BedrockSkins, baguettelib, clientsort, Collective, LocatorHeads, modernregsyncfix, Naturally Trimmed, Runes,
+  PatPat and Take It Out; game members for Jade, Armor Stand Poses, Shogi and Swinging Lanterns; file I/O for e4mc), except JEI, below.
+  That is the chimera the stand-in hid (review round 2's ruling): the old rows graded a mod against a Fabric API that
+  never ran.
+- **Fabric API's client Mixin config (2 rows).** AdvancementScreenshot and EntityCulling run on the client side, where
+  Fabric API's `fabric-renderer-indigo` config names `IndigoMixinConfigPlugin`, a `net.fabricmc.fabric` class the
+  host serves parent-first; Mixin selection refuses it.
+- **Fabric's own refusal (8 rows).** InventoryProfilesNext, combat-hitbox, MoreCulling (`cloth-config`), bannerpoint,
+  entity_model_features, FancyMenu, Iris and Sodium Extra are refused at `resolve` for the same missing dependency
+  as before, now with Fabric's message.
+- **Resolves now.** JEI (Decaf's model said "requires mezz_config"; Fabric selects the copy JEI nests) reaches its own
+  entrypoint, which stops on a counted answer (one of the 23 above). MidnightLib (`fabric-resource-loader-v0`, which
+  the real Fabric API nests) now runs hollow.
+
+The other 6 Fabric rows (Lithium, Servux, cloth-config, ImmediatelyFast, CrashAssistant, Sodium) keep their grade and
+reason.
+
 ## hotspot-compat: the 8 December board, before and after
 
 Base `906ac7d9a` (hotspot after the lazyparse merge), against `hotspot-compat`. Both boards were run on 8 December with
