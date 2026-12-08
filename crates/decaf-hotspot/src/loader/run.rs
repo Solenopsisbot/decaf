@@ -28,11 +28,14 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             .as_ref()
             .map(facts::Facts::minecraft_classes)
             .unwrap_or_default();
+        let loader_exact = facts
+            .as_ref()
+            .is_ok_and(super::exact::loader_exact_shims_present);
         // `--facts-json`'s bootstrap phase reads the jar's listeners, which can parse a
         // dropped class again (lazyparse). That read is resolve's: a jar that changed on disk
         // by now refuses the launch at `load`, as it does during resolve.
         let prepared =
-            fabric::prepare_staged(&args.jars, &args.kind, &game_classes).and_then(|(jar, host, plan)| {
+            fabric::prepare_staged(&args.jars, &args.kind, &game_classes, loader_exact).and_then(|(jar, host, plan)| {
                 let bootstrap = if args.facts_json {
                     Some(fabric::refuse_changed_jar(|| {
                         Ok(json!({"stage": "bootstrap_mixins", "failures": plan.bootstrap_failures,

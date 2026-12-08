@@ -99,7 +99,9 @@ pub struct Prepared {
 pub fn prepare_fabric(launch: &FabricLaunch<'_>) -> Result<Prepared, String> {
     let facts = facts::Facts::read(launch.facts)?;
     let game_classes = facts.minecraft_classes();
-    let (jar, mut host, plan) = fabric::prepare(launch.jars, launch.kind, &game_classes)?;
+    let loader_exact = crate::loader::exact::loader_exact_shims_present(&facts);
+    let (jar, mut host, plan) =
+        fabric::prepare(launch.jars, launch.kind, &game_classes, loader_exact)?;
     horizon_native_java::release_unused_pool_text();
     crate::scale::trim_malloc();
     if let Some(version) = launch.game_version {

@@ -358,14 +358,19 @@ pub fn prepare(
     paths: &[String],
     kind: &str,
     game_classes: &[&str],
+    loader_exact: bool,
 ) -> Result<(NativeJar, StdHost, Plan), String> {
-    prepare_staged(paths, kind, game_classes).map_err(String::from)
+    prepare_staged(paths, kind, game_classes, loader_exact).map_err(String::from)
 }
 
+/// Resolve and seed one Fabric launch. `loader_exact` turns on HotSpot's exact loader surface
+/// (`StdHost::set_exact_fabric_mods`): pass `loader::exact::loader_exact_shims_present` of the
+/// launch's facts, so it is on only where every class it hands out has an exact shim.
 pub fn prepare_staged(
     paths: &[String],
     kind: &str,
     game_classes: &[&str],
+    loader_exact: bool,
 ) -> Result<(NativeJar, StdHost, Plan), Refusal> {
     // Allocate the archive guard on the caller thread so nothing owned by `Plan`
     // pins pages in the ephemeral resolve thread's glibc arena, while deferring
@@ -376,8 +381,9 @@ pub fn prepare_staged(
             .name("decaf-resolve".into())
             .stack_size(32 << 20)
             .spawn_scoped(scope, || {
-                let res =
-                    refuse_changed_jar(|| resolve(paths, kind, game_classes, archives.clone()))?;
+                let res = refuse_changed_jar(|| {
+                    resolve(paths, kind, game_classes, loader_exact, archives.clone())
+                })?;
                 // Sweep global interners and trim freed parse/resolve arenas before the
                 // resident thread allocates its compact copy so HWM stays bounded.
                 horizon_native_java::release_unused_pool_text();
@@ -527,6 +533,7 @@ fn resolve(
     paths: &[String],
     kind: &str,
     game_classes: &[&str],
+    loader_exact: bool,
     archives: std::sync::Arc<Archives>,
 ) -> Result<(NativeJar, StdHost, Plan), Refusal> {
     let mut steps = crate::scale::Steps::default();
@@ -694,7 +701,11 @@ fn resolve(
             &links,
         )
         .map_err(|e| Refusal::at("seed", e))?;
-    host.set_exact_fabric_mods(exact_fabric_mods(&providers, &exact_origins));
+    // Only with an exact shim for every class it hands out (`loader/exact.rs`); without one
+    // the run keeps the interpreter's loader model.
+    if loader_exact {
+        host.set_exact_fabric_mods(exact_fabric_mods(&providers, &exact_origins));
+    }
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();
@@ -1103,7 +1114,7 @@ mod tests {
         let file = dir.0.join("root.jar");
         fs::write(&file, root).unwrap();
         let files = [file.to_string_lossy().into_owned()];
-        let (_, _, plan) = prepare(&files, "fabric", &[]).unwrap();
+        let (_, _, plan) = prepare(&files, "fabric", &[], false).unwrap();
         assert_eq!(plan.paths.len(), 3);
         assert_eq!(fs::read(&plan.paths[1]).unwrap(), mid);
         assert_eq!(fs::read(&plan.paths[2]).unwrap(), leaf);
@@ -1119,10 +1130,10 @@ mod tests {
                 ("server", "x.Server", None)
             ]
         );
-        let (_, _, client_plan) = prepare(&files, "fabric-client", &[]).unwrap();
+        let (_, _, client_plan) = prepare(&files, "fabric-client", &[], false).unwrap();
         assert_eq!(client_plan.paths.len(), 4);
         assert_eq!(client_plan.entries.last().unwrap().1.class, "x.Client");
-        let (_, _, custom) = prepare(&files, "custom-client", &[]).unwrap();
+        let (_, _, custom) = prepare(&files, "custom-client", &[], false).unwrap();
         assert_eq!(custom.entries[0].1.method.as_deref(), Some("custom"));
     }
 
@@ -1151,14 +1162,14 @@ mod tests {
             roots.push(path.to_str().unwrap().to_owned());
         }
         for _ in 0..2 {
-            let (_, _, plan) = prepare(&roots, "main", &[]).unwrap();
+            let (_, _, plan) = prepare(&roots, "main", &[], false).unwrap();
             assert_eq!(plan.paths.len(), 3);
             assert_eq!(fs::read(&plan.paths[2]).unwrap(), selected);
             assert_eq!(plan.entries.len(), 1);
             assert_eq!(plan.entries[0].1.class, "x.New");
             assert!(plan.nested_entrypoints);
             assert!(
-                !prepare(&roots, "root-only", &[])
+                !prepare(&roots, "root-only", &[], false)
                     .unwrap()
                     .2
                     .nested_entrypoints
@@ -1166,7 +1177,7 @@ mod tests {
             roots.reverse();
         }
         assert_eq!(
-            prepare(&[roots[0].clone(), roots[0].clone()], "main", &[])
+            prepare(&[roots[0].clone(), roots[0].clone()], "main", &[], false)
                 .err()
                 .unwrap(),
             "duplicate mod aaa"
@@ -1185,7 +1196,9 @@ mod tests {
         .unwrap();
         fs::write(&b, archive(json!({"id":"b","version":"1"}), &[])).unwrap();
         assert_eq!(
-            prepare(&[a.clone(), b], "fabric", &[]).err().unwrap(),
+            prepare(&[a.clone(), b], "fabric", &[], false)
+                .err()
+                .unwrap(),
             "duplicate mod b"
         );
         fs::write(
@@ -1194,7 +1207,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            prepare(&[a], "fabric", &[]).err().unwrap(),
+            prepare(&[a], "fabric", &[], false).err().unwrap(),
             "a requires nope"
         );
     }
@@ -1207,7 +1220,9 @@ mod tests {
     }
 
     fn refusal(paths: &[String], kind: &str) -> (&'static str, String) {
-        let r = prepare_staged(paths, kind, &[]).err().expect("must refuse");
+        let r = prepare_staged(paths, kind, &[], false)
+            .err()
+            .expect("must refuse");
         (r.stage, r.reason)
     }
 
@@ -1268,7 +1283,7 @@ mod tests {
                 json!({"id":name,"version":"1","depends":depends,
                 "entrypoints":{"main":["x.Main"]}}),
             );
-            prepare_staged(&[path], "main", &[])
+            prepare_staged(&[path], "main", &[], false)
                 .map(|_| ())
                 .map_err(|r| (r.stage, r.reason))
         };
@@ -1343,7 +1358,7 @@ mod tests {
         let dir = Archives::new().unwrap();
         let alias = "com_github_llamalad7_mixinextras";
         let staged = |paths: &[String]| {
-            prepare_staged(paths, "main", &[])
+            prepare_staged(paths, "main", &[], false)
                 .map(|_| ())
                 .map_err(|r| (r.stage, r.reason))
         };
@@ -1928,7 +1943,7 @@ mod tests {
                 );
             }
             let paths = jij_folder(&dir, &case);
-            match prepare_staged(&paths, "main", &[]) {
+            match prepare_staged(&paths, "main", &[], false) {
                 Ok((_, _, plan)) => {
                     assert!(case.decaf_runs, "{}: launched, must refuse", case.name);
                     for path in &plan.paths {
@@ -2015,7 +2030,7 @@ mod tests {
                        "fabricloader":"*","minecraft":"*","java":"*"},
             "entrypoints":{"main":["x.User"]}}),
         );
-        let (_, _, plan) = prepare(&[lib, user], "main", &[]).unwrap();
+        let (_, _, plan) = prepare(&[lib, user], "main", &[], false).unwrap();
         // The dependency runs first.
         assert_eq!(
             plan.entries
@@ -2045,7 +2060,7 @@ mod tests {
             refusal(std::slice::from_ref(&both), "server"),
             ("discover", "no server entrypoint".to_owned())
         );
-        let (_, _, plan) = prepare(&[both], "fabric-client", &[]).unwrap();
+        let (_, _, plan) = prepare(&[both], "fabric-client", &[], false).unwrap();
         assert_eq!(plan.entries.len(), 1);
         assert_eq!(plan.entries[0].0, "client");
     }
@@ -2072,11 +2087,12 @@ mod tests {
             json!({"id":"all","version":"1","entrypoints":{"main":["x.Main"]}}),
         );
         // Alongside a mod that loads on the server, the client-only one contributes nothing.
-        let (_, _, plan) = prepare(&[client_only.clone(), main.clone()], "fabric", &[]).unwrap();
+        let (_, _, plan) =
+            prepare(&[client_only.clone(), main.clone()], "fabric", &[], false).unwrap();
         assert_eq!(plan.entries.len(), 1);
         assert_eq!(plan.entries[0].1.class, "x.Main");
         // On a client it loads.
-        let (_, _, plan) = prepare(&[client_only, main], "fabric-client", &[]).unwrap();
+        let (_, _, plan) = prepare(&[client_only, main], "fabric-client", &[], false).unwrap();
         assert_eq!(plan.entries.len(), 2);
     }
 }

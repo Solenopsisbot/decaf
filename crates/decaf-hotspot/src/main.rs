@@ -25,6 +25,8 @@ pub mod vm;
 mod bridge;
 mod facts;
 mod loader;
+/// The loader classes HotSpot hands out exactly, for `tests/fabric_modmeta.rs`.
+pub use loader::exact::{ExactShim, LOADER_EXACT_SHIMS};
 /// H7: Mixin on HotSpot (docs/hotspot/mixin.md).
 mod mixin;
 #[path = "bin/parity.rs"]

@@ -109,6 +109,14 @@ pub struct State {
     /// Java objects a host model holds: a strong root and a host retain, until
     /// [`State::release_for_model`].
     model_pins: BTreeMap<i64, ModelPin>,
+    /// Whether the facts hold an exact shim for every loader class HotSpot hands out
+    /// (`loader/exact.rs`): the same gate the launcher used to turn the exact surface on.
+    loader_exact: bool,
+    /// The Java objects of the loader's own per-run objects (containers, their metadata and
+    /// origins), by handle: strong roots for the session. Fabric keeps each for the JVM's
+    /// lifetime, so a mod that holds only a weak reference, or compares identity later, must
+    /// keep seeing the same object; a weakly held handle would let the next call mint another.
+    loader_pins: BTreeMap<i64, GlobalRef>,
     /// Shim classes whose initializer has already run on the owning thread,
     /// outside any state borrow.
     initialized: HashSet<String>,
@@ -626,6 +634,7 @@ impl State {
             facts: Arc::clone(&facts),
         };
         backend.open_session(host, Arc::default(), routes.len());
+        let loader_exact = crate::loader::exact::loader_exact_shims_present(&facts);
         Ok(Self {
             backend,
             facts,
@@ -637,6 +646,8 @@ impl State {
             live_lambdas: HashMap::new(),
             attachment_handlers: HashMap::new(),
             model_pins: BTreeMap::new(),
+            loader_exact,
+            loader_pins: BTreeMap::new(),
             initialized: HashSet::new(),
             carriers: HashMap::new(),
             jclasses: HashMap::new(),
@@ -1746,17 +1757,44 @@ impl State {
                     self.adopt(env, &obj, value)?;
                     return Ok(obj);
                 }
-                handle
-                    .class()
-                    .filter(|class| self.facts.contains_class(class))
-                    .or_else(|| {
-                        (declared == "java/lang/Object").then_some(())?;
-                        handle
-                            .declared_types()
-                            .iter()
-                            .copied()
-                            .find(|class| self.facts.contains_class(class))
-                    })
+                // The loader's own objects cross only as their exact class (`loader/exact.rs`):
+                // a container is a `ModContainerImpl` on every path that returns one, never the
+                // declared interface's `$$Impl`. A metadata or origin handle without its exact
+                // shim is refused (its producing call is counted, `count_unshimmed_loader`).
+                if crate::loader::exact::is_loader_singleton_kind(handle.kind())
+                    && (self.loader_exact || handle.kind() != HostKind::FabricModContainer)
+                {
+                    let exact = self
+                        .loader_exact
+                        .then(|| {
+                            crate::loader::exact::loader_exact_class(
+                                &self.facts,
+                                handle.kind(),
+                                handle.class(),
+                            )
+                        })
+                        .flatten();
+                    match exact {
+                        Some(class) => Some(class),
+                        None => {
+                            return Err(Fail::Refuse(format!(
+                                "{handle:?} declared {ty}: no exact loader shim"
+                            )));
+                        }
+                    }
+                } else {
+                    handle
+                        .class()
+                        .filter(|class| self.facts.contains_class(class))
+                        .or_else(|| {
+                            (declared == "java/lang/Object").then_some(())?;
+                            handle
+                                .declared_types()
+                                .iter()
+                                .copied()
+                                .find(|class| self.facts.contains_class(class))
+                        })
+                }
             }
             _ => None,
         };
@@ -1803,8 +1841,54 @@ impl State {
                 "{class_name} does not implement {ty}"
             )));
         }
-        self.adopt(env, &obj, value)?;
+        let singleton = self.loader_exact
+            && matches!(&value, Value::Host(handle)
+                if crate::loader::exact::is_loader_singleton_kind(handle.kind()));
+        let id = self.adopt(env, &obj, value)?;
+        if singleton {
+            self.pin_loader_singleton(env, id, &obj)?;
+        }
         Ok(obj)
+    }
+
+    /// Keep the Java object of a loader singleton (`loader_pins`) for the session.
+    fn pin_loader_singleton(
+        &mut self,
+        env: &mut JNIEnv,
+        id: i64,
+        obj: &JObject,
+    ) -> Result<(), Fail> {
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.loader_pins.entry(id) {
+            slot.insert(env.new_global_ref(obj)?);
+        }
+        Ok(())
+    }
+
+    /// A call that answered an exact loader metadata or origin handle the session cannot hand
+    /// out exactly (no exact shim, or the gate off) is counted at that call, and its answer
+    /// becomes the call's placeholder: never a `$$Impl` carrier (`loader/exact.rs`).
+    fn count_unshimmed_loader(&mut self, route: &Route, answer: Value) -> Result<Value, Fail> {
+        if let Value::Host(handle) = &answer
+            && matches!(
+                handle.kind(),
+                HostKind::FabricExactMetadata | HostKind::FabricExactOrigin
+            )
+            && !(self.loader_exact
+                && crate::loader::exact::loader_exact_class(
+                    &self.facts,
+                    handle.kind(),
+                    handle.class(),
+                )
+                .is_some())
+        {
+            self.backend
+                .session()
+                .enter()
+                .record_unknown_host_call(&route.member)
+                .map_err(native_fail)?;
+            return Ok(placeholder_value(&route.member));
+        }
+        Ok(answer)
     }
 
     /// A counted call's placeholder (`HostKind::UnknownValue`) as a Java object of the
@@ -2024,6 +2108,7 @@ impl State {
         let answer = self
             .backend
             .dispatch(&route, receiver.as_ref(), &args, &arrays)?;
+        let answer = self.count_unshimmed_loader(&route, answer)?;
         // Only a constructor and a route whose model keeps an argument need the
         // operands' handle IDs. Finding them is a reverse-index lookup per
         // operand, which every other call would pay for nothing.
@@ -2755,6 +2840,19 @@ pub(crate) enum Produced<'l> {
         route: i32,
     },
     Imc(ImcRead<'l>),
+    /// An interned `String` constant's text (`Route::interned_string`): encoded by
+    /// `String#intern`, so it is the JVM's one canonical object for that text.
+    Interned(String),
+}
+
+/// The JVM's interned `String` for `text`: the object every `ldc` of that literal resolves to.
+fn intern_string<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fail> {
+    let fresh: JObject<'l> = env.new_string(text)?.into();
+    let interned = env
+        .call_method(&fresh, "intern", "()Ljava/lang/String;", &[])?
+        .l()?;
+    env.delete_local_ref(fresh)?;
+    Ok(interned)
 }
 
 /// A route's answer, ready to encode. `receiver` is the handle the call read (0 for a static
@@ -2762,6 +2860,7 @@ pub(crate) enum Produced<'l> {
 /// answer is then encoded once per receiver, so repeated reads are one Java object.
 fn produced<'l>(route: &Route, id: i32, receiver: Option<i64>, answer: Value) -> Produced<'l> {
     match (route.stored_string, receiver, answer) {
+        (_, _, Value::Ref(Some(text))) if route.interned_string => Produced::Interned(text),
         (true, Some(receiver), Value::Ref(Some(text))) => Produced::Stored {
             text,
             receiver,
@@ -2872,6 +2971,15 @@ fn native_object<'l>(
                 return match retrying(env, |state, env| {
                     state.stored_string(env, &text, receiver, route)
                 }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::Interned(text)) => {
+                return match intern_string(env, &text) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
                         native_failure(env, fail, encoding_site);
