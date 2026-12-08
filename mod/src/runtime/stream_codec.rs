@@ -22,19 +22,81 @@ const STREAM_DECODER: &str = "net/minecraft/network/codec/StreamDecoder";
 const BYTE_BUF_CODECS: &str = "net/minecraft/network/codec/ByteBufCodecs";
 const CUSTOM_CODEC: &str = "net/minecraft/network/protocol/common/custom/CustomPacketPayload$1";
 const STREAM_CODEC_PREFIX: &str = "net/minecraft/network/codec/StreamCodec$";
-const BYTE_BUF_CODECS_BYTE_ARRAY: &str = "net/minecraft/network/codec/ByteBufCodecs$11";
-const BYTE_BUF_CODECS_STRING: &str = "net/minecraft/network/codec/ByteBufCodecs$14";
-const BYTE_BUF_CODECS_FIXED_BIT_SET: &str = "net/minecraft/network/codec/ByteBufCodecs$16";
-const BYTE_BUF_CODECS_OPTIONAL: &str = "net/minecraft/network/codec/ByteBufCodecs$25";
-const BYTE_BUF_CODECS_COLLECTION: &str = "net/minecraft/network/codec/ByteBufCodecs$26";
-const BYTE_BUF_CODECS_FIXED_COLLECTION: &str = "net/minecraft/network/codec/ByteBufCodecs$27";
-const BYTE_BUF_CODECS_MAP: &str = "net/minecraft/network/codec/ByteBufCodecs$28";
-const BYTE_BUF_CODECS_EITHER: &str = "net/minecraft/network/codec/ByteBufCodecs$29";
-const BYTE_BUF_CODECS_ID_MAPPER: &str = "net/minecraft/network/codec/ByteBufCodecs$31";
-const BYTE_BUF_CODECS_REGISTRY: &str = "net/minecraft/network/codec/ByteBufCodecs$32";
-const BYTE_BUF_CODECS_HOLDER: &str = "net/minecraft/network/codec/ByteBufCodecs$33";
-const BYTE_BUF_CODECS_HOLDER_SET: &str = "net/minecraft/network/codec/ByteBufCodecs$34";
-const BYTE_BUF_CODECS_LENIENT_JSON: &str = "net/minecraft/network/codec/ByteBufCodecs$37";
+const BYTE_BUF_CODECS_PREFIX: &str = "net/minecraft/network/codec/ByteBufCodecs$";
+
+/// Pure `ByteBufCodecs` factory implementations whose anonymous `$N` numbering
+/// differs between vanilla/Fabric 26.3 (`26.3.jar`) and NeoForge 26.3.0.101
+/// (`neoforge-26.3.0.101`, which places all 19 `<clinit>` classes at `$1..$19`
+/// and factory classes at `$20..$37`). Verified by `EnclosingMethod` on both
+/// `70d9b323f/fabric.tgz` and `70d9b323f/neoforge.tgz`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ByteBufFactory {
+    ByteArray,
+    StringUtf8,
+    FixedBitSet,
+    Optional,
+    Collection,
+    FixedCollection,
+    Map,
+    Either,
+    IdMapper,
+    Registry,
+    Holder,
+    HolderSet,
+    LenientJson,
+}
+
+impl ByteBufFactory {
+    const fn class(self, neoforge: bool) -> &'static str {
+        match (self, neoforge) {
+            (Self::ByteArray, false) => "net/minecraft/network/codec/ByteBufCodecs$11",
+            (Self::ByteArray, true) => "net/minecraft/network/codec/ByteBufCodecs$20",
+            (Self::StringUtf8, false) => "net/minecraft/network/codec/ByteBufCodecs$14",
+            (Self::StringUtf8, true) => "net/minecraft/network/codec/ByteBufCodecs$21",
+            (Self::FixedBitSet, false) => "net/minecraft/network/codec/ByteBufCodecs$16",
+            (Self::FixedBitSet, true) => "net/minecraft/network/codec/ByteBufCodecs$22",
+            (Self::Optional, false) => "net/minecraft/network/codec/ByteBufCodecs$25",
+            (Self::Optional, true) => "net/minecraft/network/codec/ByteBufCodecs$27",
+            (Self::Collection, false) => "net/minecraft/network/codec/ByteBufCodecs$26",
+            (Self::Collection, true) => "net/minecraft/network/codec/ByteBufCodecs$28",
+            (Self::FixedCollection, false) => "net/minecraft/network/codec/ByteBufCodecs$27",
+            (Self::FixedCollection, true) => "net/minecraft/network/codec/ByteBufCodecs$29",
+            (Self::Map, false) => "net/minecraft/network/codec/ByteBufCodecs$28",
+            (Self::Map, true) => "net/minecraft/network/codec/ByteBufCodecs$30",
+            (Self::Either, false) => "net/minecraft/network/codec/ByteBufCodecs$29",
+            (Self::Either, true) => "net/minecraft/network/codec/ByteBufCodecs$31",
+            (Self::IdMapper, false) => "net/minecraft/network/codec/ByteBufCodecs$31",
+            (Self::IdMapper, true) => "net/minecraft/network/codec/ByteBufCodecs$33",
+            (Self::Registry, false) => "net/minecraft/network/codec/ByteBufCodecs$32",
+            (Self::Registry, true) => "net/minecraft/network/codec/ByteBufCodecs$34",
+            (Self::Holder, false) => "net/minecraft/network/codec/ByteBufCodecs$33",
+            (Self::Holder, true) => "net/minecraft/network/codec/ByteBufCodecs$35",
+            (Self::HolderSet, false) => "net/minecraft/network/codec/ByteBufCodecs$34",
+            (Self::HolderSet, true) => "net/minecraft/network/codec/ByteBufCodecs$36",
+            (Self::LenientJson, false | true) => "net/minecraft/network/codec/ByteBufCodecs$37",
+        }
+    }
+
+    fn from_class(class: &str, neoforge: bool) -> Option<Self> {
+        [
+            Self::ByteArray,
+            Self::StringUtf8,
+            Self::FixedBitSet,
+            Self::Optional,
+            Self::Collection,
+            Self::FixedCollection,
+            Self::Map,
+            Self::Either,
+            Self::IdMapper,
+            Self::Registry,
+            Self::Holder,
+            Self::HolderSet,
+            Self::LenientJson,
+        ]
+        .into_iter()
+        .find(|&kind| kind.class(neoforge) == class)
+    }
+}
 
 const OP_LIST: &str = "list";
 const OP_COLLECTION: &str = "collection";
@@ -48,7 +110,7 @@ const DEFAULT_STRING_MAX_LEN: i32 = 32767;
 static NEXT_CODEC: AtomicU64 = AtomicU64::new(0);
 
 /// The static factories whose body is only allocation/lambda construction.
-pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
+pub(crate) fn static_call(r: &MethodRef, args: &[Value], neoforge: bool) -> Option<Value> {
     if r.owner == BYTE_BUF_CODECS {
         match (r.name.as_str(), r.descriptor.as_str(), args) {
             ("list", "()Lnet/minecraft/network/codec/StreamCodec$CodecOperation;", []) => {
@@ -94,7 +156,7 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 [ctor, elem],
             ) => {
                 return Some(codec(
-                    BYTE_BUF_CODECS_COLLECTION,
+                    ByteBufFactory::Collection.class(neoforge),
                     &[Value::Int(i32::MAX), ctor.clone(), elem.clone()],
                 ));
             }
@@ -104,7 +166,7 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 [ctor, elem, max],
             ) => {
                 return Some(codec(
-                    BYTE_BUF_CODECS_COLLECTION,
+                    ByteBufFactory::Collection.class(neoforge),
                     &[max.clone(), ctor.clone(), elem.clone()],
                 ));
             }
@@ -114,7 +176,7 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 [ctor, elem, size],
             ) => {
                 return Some(codec(
-                    BYTE_BUF_CODECS_FIXED_COLLECTION,
+                    ByteBufFactory::FixedCollection.class(neoforge),
                     &[ctor.clone(), size.clone(), elem.clone()],
                 ));
             }
@@ -124,7 +186,7 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 [ctor, key, val],
             ) => {
                 return Some(codec(
-                    BYTE_BUF_CODECS_MAP,
+                    ByteBufFactory::Map.class(neoforge),
                     &[Value::Int(i32::MAX), key.clone(), val.clone(), ctor.clone()],
                 ));
             }
@@ -134,7 +196,7 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 [ctor, key, val, max],
             ) => {
                 return Some(codec(
-                    BYTE_BUF_CODECS_MAP,
+                    ByteBufFactory::Map.class(neoforge),
                     &[max.clone(), key.clone(), val.clone(), ctor.clone()],
                 ));
             }
@@ -143,17 +205,26 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
                 [inner],
             ) => {
-                return Some(codec(BYTE_BUF_CODECS_OPTIONAL, std::slice::from_ref(inner)));
+                return Some(codec(
+                    ByteBufFactory::Optional.class(neoforge),
+                    std::slice::from_ref(inner),
+                ));
             }
             ("stringUtf8", "(I)Lnet/minecraft/network/codec/StreamCodec;", [max]) => {
-                return Some(codec(BYTE_BUF_CODECS_STRING, std::slice::from_ref(max)));
+                return Some(codec(
+                    ByteBufFactory::StringUtf8.class(neoforge),
+                    std::slice::from_ref(max),
+                ));
             }
             ("byteArray", "(I)Lnet/minecraft/network/codec/StreamCodec;", [max]) => {
-                return Some(codec(BYTE_BUF_CODECS_BYTE_ARRAY, std::slice::from_ref(max)));
+                return Some(codec(
+                    ByteBufFactory::ByteArray.class(neoforge),
+                    std::slice::from_ref(max),
+                ));
             }
             ("fixedBitSet", "(I)Lnet/minecraft/network/codec/StreamCodec;", [size]) => {
                 return Some(codec(
-                    BYTE_BUF_CODECS_FIXED_BIT_SET,
+                    ByteBufFactory::FixedBitSet.class(neoforge),
                     std::slice::from_ref(size),
                 ));
             }
@@ -163,7 +234,7 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 [left, right],
             ) => {
                 return Some(codec(
-                    BYTE_BUF_CODECS_EITHER,
+                    ByteBufFactory::Either.class(neoforge),
                     &[left.clone(), right.clone()],
                 ));
             }
@@ -173,7 +244,7 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 [by_id, to_id],
             ) => {
                 return Some(codec(
-                    BYTE_BUF_CODECS_ID_MAPPER,
+                    ByteBufFactory::IdMapper.class(neoforge),
                     &[by_id.clone(), to_id.clone()],
                 ));
             }
@@ -182,7 +253,10 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
                 [key],
             ) => {
-                return Some(codec(BYTE_BUF_CODECS_REGISTRY, std::slice::from_ref(key)));
+                return Some(codec(
+                    ByteBufFactory::Registry.class(neoforge),
+                    std::slice::from_ref(key),
+                ));
             }
             (
                 "holder",
@@ -190,7 +264,7 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 [key, direct],
             ) => {
                 return Some(codec(
-                    BYTE_BUF_CODECS_HOLDER,
+                    ByteBufFactory::Holder.class(neoforge),
                     &[key.clone(), direct.clone()],
                 ));
             }
@@ -199,11 +273,14 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
                 [key],
             ) => {
-                return Some(codec(BYTE_BUF_CODECS_HOLDER_SET, std::slice::from_ref(key)));
+                return Some(codec(
+                    ByteBufFactory::HolderSet.class(neoforge),
+                    std::slice::from_ref(key),
+                ));
             }
             ("lenientJson", "(I)Lnet/minecraft/network/codec/StreamCodec;", [max]) => {
                 return Some(codec(
-                    BYTE_BUF_CODECS_LENIENT_JSON,
+                    ByteBufFactory::LenientJson.class(neoforge),
                     std::slice::from_ref(max),
                 ));
             }
@@ -267,6 +344,7 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
 pub(crate) fn runtime_static_call(
     r: &MethodRef,
     args: &[Value],
+    neoforge: bool,
 ) -> Option<Result<Value, NativeError>> {
     if r.owner == BYTE_BUF_CODECS
         && r.name == "idMapper"
@@ -280,7 +358,7 @@ pub(crate) fn runtime_static_call(
             return Some(Err(npe()));
         }
         return Some(Ok(codec(
-            BYTE_BUF_CODECS_ID_MAPPER,
+            ByteBufFactory::IdMapper.class(neoforge),
             std::slice::from_ref(map),
         )));
     }
@@ -296,7 +374,7 @@ fn codec_op(kind: &str, args: &[Value]) -> Value {
     Value::Host(HostRef::of_values(HostKind::StreamCodecOperation, &values))
 }
 
-fn apply_codec_operation(op: &Value, element_codec: &Value) -> Option<Value> {
+fn apply_codec_operation(op: &Value, element_codec: &Value, neoforge: bool) -> Option<Value> {
     let Value::Host(handle) = op else {
         return None;
     };
@@ -311,7 +389,7 @@ fn apply_codec_operation(op: &Value, element_codec: &Value) -> Option<Value> {
         OP_LIST => {
             let max_size = held.get(2)?.clone();
             Some(codec(
-                BYTE_BUF_CODECS_COLLECTION,
+                ByteBufFactory::Collection.class(neoforge),
                 &[
                     max_size,
                     Value::Ref(Some(ARRAY_LIST_CTOR_SENTINEL.to_owned())),
@@ -323,14 +401,14 @@ fn apply_codec_operation(op: &Value, element_codec: &Value) -> Option<Value> {
             let max_size = held.get(2)?.clone();
             let ctor = held.get(3)?.clone();
             Some(codec(
-                BYTE_BUF_CODECS_COLLECTION,
+                ByteBufFactory::Collection.class(neoforge),
                 &[max_size, ctor, element_codec.clone()],
             ))
         }
         OP_FIXED_LIST => {
             let size = held.get(2)?.clone();
             Some(codec(
-                BYTE_BUF_CODECS_FIXED_COLLECTION,
+                ByteBufFactory::FixedCollection.class(neoforge),
                 &[
                     Value::Ref(Some(ARRAY_LIST_CTOR_SENTINEL.to_owned())),
                     size,
@@ -342,7 +420,7 @@ fn apply_codec_operation(op: &Value, element_codec: &Value) -> Option<Value> {
             let size = held.get(2)?.clone();
             let ctor = held.get(3)?.clone();
             Some(codec(
-                BYTE_BUF_CODECS_FIXED_COLLECTION,
+                ByteBufFactory::FixedCollection.class(neoforge),
                 &[ctor, size, element_codec.clone()],
             ))
         }
@@ -379,7 +457,11 @@ fn apply_jar_operation<H: Host>(
     if callback.ref_kind == Some(6) {
         let mut values = callback.captures.clone();
         values.push(receiver.clone());
-        if let Some(value) = static_call(&callback.target, &values) {
+        if let Some(value) = static_call(
+            &callback.target,
+            &values,
+            runtime.host.is_neoforge_game_classes(),
+        ) {
             return Ok(Some(value));
         }
     }
@@ -415,6 +497,7 @@ pub(crate) fn instance_call(
     r: &MethodRef,
     receiver: &Value,
     args: &[Value],
+    neoforge: bool,
 ) -> Option<Result<Value, NativeError>> {
     if let Value::Host(handle) = receiver
         && handle.kind() == HostKind::StreamCodecOperation
@@ -425,7 +508,7 @@ pub(crate) fn instance_call(
         && let [target] = args
         && is_stream_codec(target)
     {
-        return apply_codec_operation(receiver, target).map(Ok);
+        return apply_codec_operation(receiver, target, neoforge).map(Ok);
     }
 
     if !is_stream_codec(receiver) {
@@ -481,7 +564,7 @@ pub(crate) fn instance_call(
             == "(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;"
         && let [op] = args
     {
-        return apply_codec_operation(op, receiver).map(Ok);
+        return apply_codec_operation(op, receiver, neoforge).map(Ok);
     }
     if r.owner != STREAM_CODEC
         || r.name != "map"
@@ -613,7 +696,9 @@ pub(crate) fn runtime_instance_call<H: Host>(
         }
         // A modelled `CodecOperation` handle (list, collection, fixed-list or
         // fixed-collection) is answered exactly.
-        if let Some(value) = apply_codec_operation(op, receiver) {
+        if let Some(value) =
+            apply_codec_operation(op, receiver, runtime.host.is_neoforge_game_classes())
+        {
             return Some(Ok(value));
         }
         // Otherwise the operation is a jar-supplied callable (a lambda or method
@@ -1038,105 +1123,112 @@ fn encode_bytes_depth<H: Host>(
             };
             encode_bytes_depth(runtime, inner, &mapped, out, depth + 1)
         }
-        BYTE_BUF_CODECS_STRING => {
-            let Some(Value::Int(max_len)) = held.get(2) else {
-                return Ok(false);
-            };
-            match value {
-                Value::Ref(None) => Err(npe()),
-                Value::Ref(Some(text)) if crate::runtime::value_class::is_plain_string(text) => {
-                    write_utf8_string(out, text, *max_len)?;
+        other => {
+            let neoforge = runtime.host.is_neoforge_game_classes();
+            match ByteBufFactory::from_class(other, neoforge) {
+                Some(ByteBufFactory::StringUtf8) => {
+                    let Some(Value::Int(max_len)) = held.get(2) else {
+                        return Ok(false);
+                    };
+                    match value {
+                        Value::Ref(None) => Err(npe()),
+                        Value::Ref(Some(text)) if crate::runtime::value_class::is_plain_string(text) => {
+                            write_utf8_string(out, text, *max_len)?;
+                            Ok(true)
+                        }
+                        _ => Ok(false),
+                    }
+                }
+                Some(ByteBufFactory::Optional) => {
+                    let Some(inner) = held.get(2) else {
+                        return Ok(false);
+                    };
+                    if matches!(value, Value::Ref(None)) {
+                        return Err(npe());
+                    }
+                    if !crate::runtime::host_optional::is_optional(value) {
+                        return Ok(false);
+                    }
+                    if let Some(present) = crate::runtime::host_optional::optional_present(value) {
+                        out.push(1);
+                        encode_bytes_depth(runtime, inner, &present, out, depth + 1)
+                    } else {
+                        out.push(0);
+                        Ok(true)
+                    }
+                }
+                Some(ByteBufFactory::Collection) => {
+                    let (Some(Value::Int(max_size)), Some(elem_codec)) = (held.get(2), held.get(4))
+                    else {
+                        return Ok(false);
+                    };
+                    let Some(elements) = read_collection_elements(runtime, value)? else {
+                        return Ok(false);
+                    };
+                    let size = elements.len() as i32;
+                    if size > *max_size {
+                        return Err(encoder_exception(format!(
+                            "{size} elements exceeded max size of: {max_size}"
+                        )));
+                    }
+                    write_var_int(out, size);
+                    for elem in &elements {
+                        if !encode_bytes_depth(runtime, elem_codec, elem, out, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
                     Ok(true)
                 }
-                _ => Ok(false),
-            }
-        }
-        BYTE_BUF_CODECS_OPTIONAL => {
-            let Some(inner) = held.get(2) else {
-                return Ok(false);
-            };
-            if matches!(value, Value::Ref(None)) {
-                return Err(npe());
-            }
-            if !crate::runtime::host_optional::is_optional(value) {
-                return Ok(false);
-            }
-            if let Some(present) = crate::runtime::host_optional::optional_present(value) {
-                out.push(1);
-                encode_bytes_depth(runtime, inner, &present, out, depth + 1)
-            } else {
-                out.push(0);
-                Ok(true)
-            }
-        }
-        BYTE_BUF_CODECS_COLLECTION => {
-            let (Some(Value::Int(max_size)), Some(elem_codec)) = (held.get(2), held.get(4)) else {
-                return Ok(false);
-            };
-            let Some(elements) = read_collection_elements(runtime, value)? else {
-                return Ok(false);
-            };
-            let size = elements.len() as i32;
-            if size > *max_size {
-                return Err(encoder_exception(format!(
-                    "{size} elements exceeded max size of: {max_size}"
-                )));
-            }
-            write_var_int(out, size);
-            for elem in &elements {
-                if !encode_bytes_depth(runtime, elem_codec, elem, out, depth + 1)? {
-                    return Ok(false);
+                Some(ByteBufFactory::FixedCollection) => {
+                    let (Some(Value::Int(expected_size)), Some(elem_codec)) =
+                        (held.get(3), held.get(4))
+                    else {
+                        return Ok(false);
+                    };
+                    let Some(elements) = read_collection_elements(runtime, value)? else {
+                        return Ok(false);
+                    };
+                    let size = elements.len() as i32;
+                    if size != *expected_size {
+                        return Err(encoder_exception(format!(
+                            "Invalid list size, expected {expected_size}, but got {size}"
+                        )));
+                    }
+                    for elem in &elements {
+                        if !encode_bytes_depth(runtime, elem_codec, elem, out, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                _ => {
+                    let Some(n) = other
+                        .strip_prefix(STREAM_CODEC_PREFIX)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| (7..=20).contains(n))
+                    else {
+                        return Ok(false);
+                    };
+                    let arity = n - 6;
+                    // Held args after [serial, class]: codec1, getter1, ..., codecN, getterN, ctor.
+                    if held.len() != 2 + arity * 2 + 1 {
+                        return Ok(false);
+                    }
+                    for i in 0..arity {
+                        let comp_codec = &held[2 + i * 2];
+                        let getter = &held[2 + i * 2 + 1];
+                        let Some(part) =
+                            invoke_stream_callback(runtime, getter, std::slice::from_ref(value))?
+                        else {
+                            return Ok(false);
+                        };
+                        if !encode_bytes_depth(runtime, comp_codec, &part, out, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
                 }
             }
-            Ok(true)
-        }
-        BYTE_BUF_CODECS_FIXED_COLLECTION => {
-            let (Some(Value::Int(expected_size)), Some(elem_codec)) = (held.get(3), held.get(4))
-            else {
-                return Ok(false);
-            };
-            let Some(elements) = read_collection_elements(runtime, value)? else {
-                return Ok(false);
-            };
-            let size = elements.len() as i32;
-            if size != *expected_size {
-                return Err(encoder_exception(format!(
-                    "Invalid list size, expected {expected_size}, but got {size}"
-                )));
-            }
-            for elem in &elements {
-                if !encode_bytes_depth(runtime, elem_codec, elem, out, depth + 1)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        other => {
-            let Some(n) = other
-                .strip_prefix(STREAM_CODEC_PREFIX)
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|n| (7..=20).contains(n))
-            else {
-                return Ok(false);
-            };
-            let arity = n - 6;
-            // Held args after [serial, class]: codec1, getter1, ..., codecN, getterN, ctor.
-            if held.len() != 2 + arity * 2 + 1 {
-                return Ok(false);
-            }
-            for i in 0..arity {
-                let comp_codec = &held[2 + i * 2];
-                let getter = &held[2 + i * 2 + 1];
-                let Some(part) =
-                    invoke_stream_callback(runtime, getter, std::slice::from_ref(value))?
-                else {
-                    return Ok(false);
-                };
-                if !encode_bytes_depth(runtime, comp_codec, &part, out, depth + 1)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
         }
     }
 }
@@ -1302,130 +1394,141 @@ fn decode_bytes_depth<H: Host>(
             };
             invoke_stream_callback(runtime, to_cb, &[decoded])
         }
-        BYTE_BUF_CODECS_STRING => {
-            let Some(Value::Int(max_len)) = held.get(2) else {
-                return Ok(None);
-            };
-            let text = read_utf8_string(buf, pos, *max_len)?;
-            Ok(Some(Value::Ref(Some(text))))
-        }
-        BYTE_BUF_CODECS_OPTIONAL => {
-            let Some(inner) = held.get(2) else {
-                return Ok(None);
-            };
-            let b = read_exact(buf, pos, 1)?[0];
-            if b != 0 {
-                let Some(decoded) = decode_bytes_depth(runtime, inner, buf, pos, depth + 1)? else {
-                    return Ok(None);
-                };
-                if matches!(decoded, Value::Ref(None)) {
-                    return Err(npe());
-                }
-                Ok(Some(crate::runtime::optional_wrap(decoded)))
-            } else {
-                Ok(Some(crate::runtime::empty_optional()))
-            }
-        }
-        BYTE_BUF_CODECS_COLLECTION => {
-            let (Some(Value::Int(max_size)), Some(ctor), Some(elem_codec)) =
-                (held.get(2), held.get(3), held.get(4))
-            else {
-                return Ok(None);
-            };
-            let count = read_var_int(buf, pos)?;
-            if count > *max_size {
-                return Err(decoder_exception(format!(
-                    "{count} elements exceeded max size of: {max_size}"
-                )));
-            }
-            let init_cap = count.min(65536);
-            let Some(collection) = new_collection_from_ctor(runtime, ctor, init_cap)? else {
-                return Ok(None);
-            };
-            for _ in 0..count {
-                let Some(elem) = decode_bytes_depth(runtime, elem_codec, buf, pos, depth + 1)?
-                else {
-                    return Ok(None);
-                };
-                let before = runtime.host.counted_unknown_calls();
-                match runtime.call_virtual(
-                    crate::runtime::jdk_call::Site::Interface,
-                    "java/util/Collection",
-                    "add",
-                    "(Ljava/lang/Object;)Z",
-                    &collection,
-                    &[elem],
-                ) {
-                    Ok(_) if runtime.host.counted_unknown_calls() == before => {}
-                    Ok(_) => return Ok(None),
-                    Err(NativeError::UncaughtException { .. })
-                        if runtime.host.counted_unknown_calls() != before =>
-                    {
-                        return Ok(None);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            Ok(Some(collection))
-        }
-        BYTE_BUF_CODECS_FIXED_COLLECTION => {
-            let (Some(ctor), Some(Value::Int(size)), Some(elem_codec)) =
-                (held.get(2), held.get(3), held.get(4))
-            else {
-                return Ok(None);
-            };
-            let Some(collection) = new_collection_from_ctor(runtime, ctor, *size)? else {
-                return Ok(None);
-            };
-            for _ in 0..*size {
-                let Some(elem) = decode_bytes_depth(runtime, elem_codec, buf, pos, depth + 1)?
-                else {
-                    return Ok(None);
-                };
-                let before = runtime.host.counted_unknown_calls();
-                match runtime.call_virtual(
-                    crate::runtime::jdk_call::Site::Interface,
-                    "java/util/Collection",
-                    "add",
-                    "(Ljava/lang/Object;)Z",
-                    &collection,
-                    &[elem],
-                ) {
-                    Ok(_) if runtime.host.counted_unknown_calls() == before => {}
-                    Ok(_) => return Ok(None),
-                    Err(NativeError::UncaughtException { .. })
-                        if runtime.host.counted_unknown_calls() != before =>
-                    {
-                        return Ok(None);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            Ok(Some(collection))
-        }
         other => {
-            let Some(n) = other
-                .strip_prefix(STREAM_CODEC_PREFIX)
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|n| (7..=20).contains(n))
-            else {
-                return Ok(None);
-            };
-            let arity = n - 6;
-            if held.len() != 2 + arity * 2 + 1 {
-                return Ok(None);
+            let neoforge = runtime.host.is_neoforge_game_classes();
+            match ByteBufFactory::from_class(other, neoforge) {
+                Some(ByteBufFactory::StringUtf8) => {
+                    let Some(Value::Int(max_len)) = held.get(2) else {
+                        return Ok(None);
+                    };
+                    let text = read_utf8_string(buf, pos, *max_len)?;
+                    Ok(Some(Value::Ref(Some(text))))
+                }
+                Some(ByteBufFactory::Optional) => {
+                    let Some(inner) = held.get(2) else {
+                        return Ok(None);
+                    };
+                    let b = read_exact(buf, pos, 1)?[0];
+                    if b != 0 {
+                        let Some(decoded) =
+                            decode_bytes_depth(runtime, inner, buf, pos, depth + 1)?
+                        else {
+                            return Ok(None);
+                        };
+                        if matches!(decoded, Value::Ref(None)) {
+                            return Err(npe());
+                        }
+                        Ok(Some(crate::runtime::optional_wrap(decoded)))
+                    } else {
+                        Ok(Some(crate::runtime::empty_optional()))
+                    }
+                }
+                Some(ByteBufFactory::Collection) => {
+                    let (Some(Value::Int(max_size)), Some(ctor), Some(elem_codec)) =
+                        (held.get(2), held.get(3), held.get(4))
+                    else {
+                        return Ok(None);
+                    };
+                    let count = read_var_int(buf, pos)?;
+                    if count > *max_size {
+                        return Err(decoder_exception(format!(
+                            "{count} elements exceeded max size of: {max_size}"
+                        )));
+                    }
+                    let init_cap = count.min(65536);
+                    let Some(collection) = new_collection_from_ctor(runtime, ctor, init_cap)?
+                    else {
+                        return Ok(None);
+                    };
+                    for _ in 0..count {
+                        let Some(elem) =
+                            decode_bytes_depth(runtime, elem_codec, buf, pos, depth + 1)?
+                        else {
+                            return Ok(None);
+                        };
+                        let before = runtime.host.counted_unknown_calls();
+                        match runtime.call_virtual(
+                            crate::runtime::jdk_call::Site::Interface,
+                            "java/util/Collection",
+                            "add",
+                            "(Ljava/lang/Object;)Z",
+                            &collection,
+                            &[elem],
+                        ) {
+                            Ok(_) if runtime.host.counted_unknown_calls() == before => {}
+                            Ok(_) => return Ok(None),
+                            Err(NativeError::UncaughtException { .. })
+                                if runtime.host.counted_unknown_calls() != before =>
+                            {
+                                return Ok(None);
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Ok(Some(collection))
+                }
+                Some(ByteBufFactory::FixedCollection) => {
+                    let (Some(ctor), Some(Value::Int(size)), Some(elem_codec)) =
+                        (held.get(2), held.get(3), held.get(4))
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(collection) = new_collection_from_ctor(runtime, ctor, *size)? else {
+                        return Ok(None);
+                    };
+                    for _ in 0..*size {
+                        let Some(elem) =
+                            decode_bytes_depth(runtime, elem_codec, buf, pos, depth + 1)?
+                        else {
+                            return Ok(None);
+                        };
+                        let before = runtime.host.counted_unknown_calls();
+                        match runtime.call_virtual(
+                            crate::runtime::jdk_call::Site::Interface,
+                            "java/util/Collection",
+                            "add",
+                            "(Ljava/lang/Object;)Z",
+                            &collection,
+                            &[elem],
+                        ) {
+                            Ok(_) if runtime.host.counted_unknown_calls() == before => {}
+                            Ok(_) => return Ok(None),
+                            Err(NativeError::UncaughtException { .. })
+                                if runtime.host.counted_unknown_calls() != before =>
+                            {
+                                return Ok(None);
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Ok(Some(collection))
+                }
+                _ => {
+                    let Some(n) = other
+                        .strip_prefix(STREAM_CODEC_PREFIX)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| (7..=20).contains(n))
+                    else {
+                        return Ok(None);
+                    };
+                    let arity = n - 6;
+                    if held.len() != 2 + arity * 2 + 1 {
+                        return Ok(None);
+                    }
+                    let ctor = &held[2 + arity * 2];
+                    let mut decoded_parts = Vec::with_capacity(arity);
+                    for i in 0..arity {
+                        let comp_codec = &held[2 + i * 2];
+                        let Some(part) =
+                            decode_bytes_depth(runtime, comp_codec, buf, pos, depth + 1)?
+                        else {
+                            return Ok(None);
+                        };
+                        decoded_parts.push(part);
+                    }
+                    invoke_stream_callback(runtime, ctor, &decoded_parts)
+                }
             }
-            let ctor = &held[2 + arity * 2];
-            let mut decoded_parts = Vec::with_capacity(arity);
-            for i in 0..arity {
-                let comp_codec = &held[2 + i * 2];
-                let Some(part) = decode_bytes_depth(runtime, comp_codec, buf, pos, depth + 1)?
-                else {
-                    return Ok(None);
-                };
-                decoded_parts.push(part);
-            }
-            invoke_stream_callback(runtime, ctor, &decoded_parts)
         }
     }
 }
@@ -1575,27 +1678,27 @@ pub(crate) const STREAM_CODEC_METHODS: Methods = Methods {
     ..crate::runtime::host_events::DECLARED_TYPE_METHODS
 };
 
+const ITEM_STACK_STREAM_CODECS: &[&str] = &[
+    "net/minecraft/world/item/ItemStack$1",
+    "net/minecraft/world/item/ItemStack$2",
+];
+const OTHER_STREAM_CODECS: &[&str] = &[
+    CUSTOM_CODEC,
+    "net/minecraft/core/UUIDUtil$1",
+    "net/minecraft/core/BlockPos$1",
+];
+
 fn owns(class: &str) -> bool {
-    matches!(
-        class,
-        CUSTOM_CODEC
-            | BYTE_BUF_CODECS_BYTE_ARRAY
-            | BYTE_BUF_CODECS_STRING
-            | BYTE_BUF_CODECS_FIXED_BIT_SET
-            | BYTE_BUF_CODECS_OPTIONAL
-            | BYTE_BUF_CODECS_COLLECTION
-            | BYTE_BUF_CODECS_FIXED_COLLECTION
-            | BYTE_BUF_CODECS_MAP
-            | BYTE_BUF_CODECS_EITHER
-            | BYTE_BUF_CODECS_ID_MAPPER
-            | BYTE_BUF_CODECS_REGISTRY
-            | BYTE_BUF_CODECS_HOLDER
-            | BYTE_BUF_CODECS_HOLDER_SET
-            | BYTE_BUF_CODECS_LENIENT_JSON
-    ) || class
-        .strip_prefix(STREAM_CODEC_PREFIX)
-        .and_then(|number| number.parse::<u8>().ok())
-        .is_some_and(|number| (1..=20).contains(&number))
+    OTHER_STREAM_CODECS.contains(&class)
+        || ITEM_STACK_STREAM_CODECS.contains(&class)
+        || class
+            .strip_prefix(STREAM_CODEC_PREFIX)
+            .and_then(|number| number.parse::<u8>().ok())
+            .is_some_and(|number| (1..=20).contains(&number))
+        || class
+            .strip_prefix(BYTE_BUF_CODECS_PREFIX)
+            .and_then(|number| number.parse::<u8>().ok())
+            .is_some_and(|number| (1..=37).contains(&number))
 }
 
 fn class_instance_of(class: &str, wanted: &str, hierarchy: &dyn ClassHierarchy) -> Option<bool> {
@@ -1614,22 +1717,9 @@ fn classes() -> Vec<String> {
     let mut classes = (1..=20)
         .map(|number| format!("{STREAM_CODEC_PREFIX}{number}"))
         .collect::<Vec<_>>();
-    classes.extend([
-        CUSTOM_CODEC.to_owned(),
-        BYTE_BUF_CODECS_BYTE_ARRAY.to_owned(),
-        BYTE_BUF_CODECS_STRING.to_owned(),
-        BYTE_BUF_CODECS_FIXED_BIT_SET.to_owned(),
-        BYTE_BUF_CODECS_OPTIONAL.to_owned(),
-        BYTE_BUF_CODECS_COLLECTION.to_owned(),
-        BYTE_BUF_CODECS_FIXED_COLLECTION.to_owned(),
-        BYTE_BUF_CODECS_MAP.to_owned(),
-        BYTE_BUF_CODECS_EITHER.to_owned(),
-        BYTE_BUF_CODECS_ID_MAPPER.to_owned(),
-        BYTE_BUF_CODECS_REGISTRY.to_owned(),
-        BYTE_BUF_CODECS_HOLDER.to_owned(),
-        BYTE_BUF_CODECS_HOLDER_SET.to_owned(),
-        BYTE_BUF_CODECS_LENIENT_JSON.to_owned(),
-    ]);
+    classes.extend((1..=37).map(|number| format!("{BYTE_BUF_CODECS_PREFIX}{number}")));
+    classes.extend(ITEM_STACK_STREAM_CODECS.iter().map(|&s| s.to_owned()));
+    classes.extend(OTHER_STREAM_CODECS.iter().map(|&s| s.to_owned()));
     classes
 }
 

@@ -184,16 +184,38 @@ pub(crate) fn opaque_codec(declared: &str) -> Value {
 
 /// The opaque codec a library's `static final` field holds (`Codec.STRING`,
 /// `ByteBufCodecs.INT`): one object, keyed by the field (`HostRef::of_values`, which escapes):
-/// `[declared, owner, name]`. Every read of the field is that one object (canonical).
+/// `[declared, owner, name]` (or `[declared, owner, name, "neoforge"]` for NeoForge-renumbered
+/// `StreamCodec` fields). Every read of the field is that one object (canonical).
 pub(crate) fn static_codec(declared: &str, owner: &str, name: &str) -> Value {
-    Value::Host(HostRef::of_values(
-        HostKind::OpaqueCodec,
-        &[
-            Value::Ref(Some(declared.to_owned())),
-            Value::Ref(Some(owner.to_owned())),
-            Value::Ref(Some(name.to_owned())),
-        ],
-    ))
+    static_codec_for_loader(declared, owner, name, false)
+}
+
+pub(crate) fn static_codec_for_loader(
+    declared: &str,
+    owner: &str,
+    name: &str,
+    neoforge: bool,
+) -> Value {
+    if neoforge {
+        Value::Host(HostRef::of_values(
+            HostKind::OpaqueCodec,
+            &[
+                Value::Ref(Some(declared.to_owned())),
+                Value::Ref(Some(owner.to_owned())),
+                Value::Ref(Some(name.to_owned())),
+                Value::Ref(Some("neoforge".to_owned())),
+            ],
+        ))
+    } else {
+        Value::Host(HostRef::of_values(
+            HostKind::OpaqueCodec,
+            &[
+                Value::Ref(Some(declared.to_owned())),
+                Value::Ref(Some(owner.to_owned())),
+                Value::Ref(Some(name.to_owned())),
+            ],
+        ))
+    }
 }
 
 /// Whether `declared` names a codec type an unmodelled call answers an opaque codec for.
@@ -201,8 +223,8 @@ pub(crate) fn is_opaque_type(declared: &str) -> bool {
     OPAQUE_TYPES.contains(&declared)
 }
 
-/// The `[declared, owner, name]` of a static codec's key, `None` for a method result's.
-fn static_field(key: &str) -> Option<(String, String, String)> {
+/// The `(declared, owner, name, neoforge)` of a static codec's key, `None` for a method result's.
+fn static_field_with_loader(key: &str) -> Option<(String, String, String, bool)> {
     if is_opaque_type(key) {
         return None;
     }
@@ -214,9 +236,25 @@ fn static_field(key: &str) -> Option<(String, String, String)> {
             Value::Ref(Some(declared)),
             Value::Ref(Some(owner)),
             Value::Ref(Some(name)),
-        ] => Some((declared.clone(), owner.clone(), name.clone())),
+        ] => Some((declared.clone(), owner.clone(), name.clone(), false)),
+        [
+            Value::Ref(Some(declared)),
+            Value::Ref(Some(owner)),
+            Value::Ref(Some(name)),
+            Value::Ref(Some(loader)),
+        ] => Some((
+            declared.clone(),
+            owner.clone(),
+            name.clone(),
+            loader == "neoforge",
+        )),
         _ => None,
     }
+}
+
+/// The `[declared, owner, name]` of a static codec's key, `None` for a method result's.
+fn static_field(key: &str) -> Option<(String, String, String)> {
+    static_field_with_loader(key).map(|(declared, owner, name, _)| (declared, owner, name))
 }
 
 /// A static codec's key names one object; a method result's names only its declared type.
@@ -328,15 +366,107 @@ pub(crate) const OPAQUE_CODEC_METHODS: Methods = Methods {
 /// Exact 26.3 runtime class of an opaque codec handle when oracle-verified (`game_codecs.rs`),
 /// `None` for unmodelled call results and other opaque codecs.
 pub(crate) fn opaque_codec_class(key: &str) -> Option<&'static str> {
-    let (declared, owner, name) = static_field(key)?;
+    let (declared, owner, name, neoforge) = static_field_with_loader(key)?;
     if declared == CODEC {
         return crate::game_codecs::vanilla_dfu_codec_class(&owner, &name);
     }
     if declared == "net/minecraft/network/codec/StreamCodec" {
-        return crate::game_codecs::vanilla_stream_codec_class(&owner, &name);
+        return crate::game_codecs::vanilla_stream_codec_class(&owner, &name, neoforge);
     }
     None
 }
+
+const DFU_OPAQUE_CODEC_CLASSES: &[&str] = &[
+    "com/mojang/serialization/MapCodec$MapCodecCodec",
+    "net/minecraft/util/StringRepresentable$EnumCodec",
+    "com/mojang/serialization/Codec$RecursiveCodec",
+    "com/mojang/serialization/Codec$1",
+    "com/mojang/serialization/Codec$2",
+];
+
+fn opaque_codec_class_supertypes(class: &str) -> Option<&'static [&'static str]> {
+    match class {
+        "com/mojang/serialization/MapCodec$MapCodecCodec" => Some(&[
+            "com/mojang/serialization/MapCodec$MapCodecCodec",
+            "java/lang/Record",
+            CODEC,
+            "com/mojang/serialization/Encoder",
+            "com/mojang/serialization/Decoder",
+        ]),
+        "net/minecraft/util/StringRepresentable$EnumCodec" => Some(&[
+            "net/minecraft/util/StringRepresentable$EnumCodec",
+            "net/minecraft/util/StringRepresentable$StringRepresentableCodec",
+            CODEC,
+            "com/mojang/serialization/Encoder",
+            "com/mojang/serialization/Decoder",
+        ]),
+        "com/mojang/serialization/Codec$RecursiveCodec" => Some(&[
+            "com/mojang/serialization/Codec$RecursiveCodec",
+            CODEC,
+            "com/mojang/serialization/Encoder",
+            "com/mojang/serialization/Decoder",
+        ]),
+        "com/mojang/serialization/Codec$1" => Some(&[
+            "com/mojang/serialization/Codec$1",
+            CODEC,
+            "com/mojang/serialization/Encoder",
+            "com/mojang/serialization/Decoder",
+        ]),
+        "com/mojang/serialization/Codec$2" => Some(&[
+            "com/mojang/serialization/Codec$2",
+            CODEC,
+            "com/mojang/serialization/Encoder",
+            "com/mojang/serialization/Decoder",
+        ]),
+        _ => None,
+    }
+}
+
+fn opaque_codec_class_instance_of(
+    class: &str,
+    wanted: &str,
+    hierarchy: &dyn ClassHierarchy,
+) -> Option<bool> {
+    let supertypes = opaque_codec_class_supertypes(class)?;
+    if wanted == OBJECT
+        || supertypes.contains(&wanted)
+        || hierarchy.is_instance(class, wanted) == Some(true)
+    {
+        return Some(true);
+    }
+    if class == "com/mojang/serialization/MapCodec$MapCodecCodec"
+        && wanted != "java/lang/Record"
+        && hierarchy.is_interface(wanted) == Some(false)
+    {
+        return Some(false);
+    }
+    (hierarchy.is_interface(wanted) == Some(false) || exact_class_rules_out(class, wanted))
+        .then_some(false)
+}
+
+/// `ClassSide` for the 5 oracle-verified DFU `Codec` implementation classes owned by
+/// `HostKind::OpaqueCodec` (`STREAM_CODEC_CLASS_SIDE` owns all `StreamCodec` classes).
+pub(crate) const OPAQUE_CODEC_CLASS_SIDE: ClassSide = ClassSide {
+    owns: |class| DFU_OPAQUE_CODEC_CLASSES.contains(&class),
+    instance_of: opaque_codec_class_instance_of,
+    superclass: |class| match class {
+        "com/mojang/serialization/MapCodec$MapCodecCodec" => Some("java/lang/Record".to_owned()),
+        "net/minecraft/util/StringRepresentable$EnumCodec" => {
+            Some("net/minecraft/util/StringRepresentable$StringRepresentableCodec".to_owned())
+        }
+        "com/mojang/serialization/Codec$RecursiveCodec"
+        | "com/mojang/serialization/Codec$1"
+        | "com/mojang/serialization/Codec$2" => Some(OBJECT.to_owned()),
+        _ => None,
+    },
+    is_interface: |_| Some(false),
+    classes: || {
+        DFU_OPAQUE_CODEC_CLASSES
+            .iter()
+            .map(|&s| s.to_owned())
+            .collect()
+    },
+};
 
 /// The declared type of an opaque codec and every supertype it names (`javap`: DataFixerUpper
 /// 10.0.21, Minecraft 26.3).

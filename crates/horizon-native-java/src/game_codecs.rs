@@ -31,15 +31,16 @@ impl<H: Host> Runtime<'_, H> {
 /// is a canonical object in the game. Reading the field is pure and must not be
 /// counted; `encode`/`decode`/`parse`/`encodeStart`, `toString`, `hashCode` and
 /// `getClass` remain counted.
-pub(super) fn static_field(r: &MethodRef) -> Option<Value> {
+pub(super) fn static_field(r: &MethodRef, neoforge: bool) -> Option<Value> {
     let declared = r.descriptor.strip_prefix("L")?.strip_suffix(";")?;
     if declared == "net/minecraft/network/codec/StreamCodec" {
         let (declaring_owner, declaring_name) =
             game_codec_fields::stream_codec_field(&r.owner, &r.name)?;
-        return Some(host_codec::static_codec(
+        return Some(host_codec::static_codec_for_loader(
             declared,
             declaring_owner,
             declaring_name,
+            neoforge,
         ));
     }
     if declared == "com/mojang/serialization/Codec" {
@@ -167,12 +168,20 @@ pub(crate) fn vanilla_dfu_codec_class(owner: &str, name: &str) -> Option<&'stati
     vanilla_dfu_codec_field(owner, name).map(|(_, _, class, _)| class)
 }
 
-/// Exact 26.3 runtime class of a modelled vanilla static `StreamCodec` field
-/// (`javap -c` on `26.3.jar` under `unshare -rn`). Every listed class is an exact
-/// game shim implementing `StreamCodec` with no unguarded library default methods.
-pub(crate) fn vanilla_stream_codec_class(owner: &str, name: &str) -> Option<&'static str> {
-    match (owner, name) {
-        ("net/minecraft/network/codec/ByteBufCodecs", field) => match field {
+/// Exact 26.3 runtime class of a modelled vanilla static `StreamCodec` field,
+/// keyed on `neoforge` (vanilla/Fabric `26.3.jar` vs NeoForge `26.3.0.101`,
+/// where Vineflower recompilation places `<clinit>` classes at `$1..$19`,
+/// factory classes at `$20..$37`, and swaps `ItemStack$1`/`$2`). Every listed
+/// class is verified by `EnclosingMethod` on both `70d9b323f/fabric.tgz` and
+/// `70d9b323f/neoforge.tgz` and implements `StreamCodec` with no unguarded
+/// library default methods.
+pub(crate) fn vanilla_stream_codec_class(
+    owner: &str,
+    name: &str,
+    neoforge: bool,
+) -> Option<&'static str> {
+    match (owner, name, neoforge) {
+        ("net/minecraft/network/codec/ByteBufCodecs", field, false) => match field {
             "BOOL" => Some("net/minecraft/network/codec/ByteBufCodecs$1"),
             "BYTE" => Some("net/minecraft/network/codec/ByteBufCodecs$2"),
             "ROTATION_BYTE" => Some("net/minecraft/network/codec/StreamCodec$4"),
@@ -202,36 +211,96 @@ pub(crate) fn vanilla_stream_codec_class(owner: &str, name: &str) -> Option<&'st
             "RGB_COLOR" => Some("net/minecraft/network/codec/ByteBufCodecs$36"),
             _ => None,
         },
-        ("net/minecraft/resources/Identifier", "STREAM_CODEC") => {
+        ("net/minecraft/network/codec/ByteBufCodecs", field, true) => match field {
+            "BOOL" => Some("net/minecraft/network/codec/ByteBufCodecs$1"),
+            "BYTE" => Some("net/minecraft/network/codec/ByteBufCodecs$2"),
+            "ROTATION_BYTE" => Some("net/minecraft/network/codec/StreamCodec$4"),
+            "SHORT" => Some("net/minecraft/network/codec/ByteBufCodecs$3"),
+            "UNSIGNED_SHORT" => Some("net/minecraft/network/codec/ByteBufCodecs$4"),
+            "INT" => Some("net/minecraft/network/codec/ByteBufCodecs$5"),
+            "VAR_INT" => Some("net/minecraft/network/codec/ByteBufCodecs$6"),
+            "OPTIONAL_VAR_INT" => Some("net/minecraft/network/codec/StreamCodec$4"),
+            "LONG" => Some("net/minecraft/network/codec/ByteBufCodecs$7"),
+            "VAR_LONG" => Some("net/minecraft/network/codec/ByteBufCodecs$8"),
+            "FLOAT" => Some("net/minecraft/network/codec/ByteBufCodecs$9"),
+            "DOUBLE" => Some("net/minecraft/network/codec/ByteBufCodecs$10"),
+            "BYTE_ARRAY" => Some("net/minecraft/network/codec/ByteBufCodecs$11"),
+            "LONG_ARRAY" => Some("net/minecraft/network/codec/ByteBufCodecs$12"),
+            "BIT_SET" => Some("net/minecraft/network/codec/ByteBufCodecs$13"),
+            "OPTIONAL_COMPOUND_TAG" => Some("net/minecraft/network/codec/ByteBufCodecs$14"),
+            "VECTOR3F" => Some("net/minecraft/network/codec/ByteBufCodecs$15"),
+            "QUATERNIONF" => Some("net/minecraft/network/codec/ByteBufCodecs$16"),
+            "CONTAINER_ID" => Some("net/minecraft/network/codec/ByteBufCodecs$17"),
+            "GAME_PROFILE_PROPERTIES" => Some("net/minecraft/network/codec/ByteBufCodecs$18"),
+            "RGB_COLOR" => Some("net/minecraft/network/codec/ByteBufCodecs$19"),
+            "STRING_UTF8" | "PLAYER_NAME" => Some("net/minecraft/network/codec/ByteBufCodecs$21"),
+            "TAG" | "TRUSTED_TAG" => Some("net/minecraft/network/codec/ByteBufCodecs$24"),
+            "COMPOUND_TAG" | "TRUSTED_COMPOUND_TAG" | "INSTANT" | "PUBLIC_KEY" => {
+                Some("net/minecraft/network/codec/StreamCodec$4")
+            }
+            "GAME_PROFILE" => Some("net/minecraft/network/codec/StreamCodec$9"),
+            _ => None,
+        },
+        ("net/minecraft/resources/Identifier", "STREAM_CODEC", _) => {
             Some("net/minecraft/network/codec/StreamCodec$4")
         }
         (
             "net/minecraft/world/item/ItemStack",
             "OPTIONAL_STREAM_CODEC" | "OPTIONAL_UNTRUSTED_STREAM_CODEC",
+            false,
         ) => Some("net/minecraft/world/item/ItemStack$1"),
-        ("net/minecraft/world/item/ItemStack", "STREAM_CODEC") => {
+        (
+            "net/minecraft/world/item/ItemStack",
+            "OPTIONAL_STREAM_CODEC" | "OPTIONAL_UNTRUSTED_STREAM_CODEC",
+            true,
+        ) => Some("net/minecraft/world/item/ItemStack$2"),
+        ("net/minecraft/world/item/ItemStack", "STREAM_CODEC", false) => {
             Some("net/minecraft/world/item/ItemStack$2")
         }
-        ("net/minecraft/world/item/ItemStack", "OPTIONAL_LIST_STREAM_CODEC") => {
+        ("net/minecraft/world/item/ItemStack", "STREAM_CODEC", true) => {
+            Some("net/minecraft/world/item/ItemStack$1")
+        }
+        ("net/minecraft/world/item/ItemStack", "OPTIONAL_LIST_STREAM_CODEC", false) => {
             Some("net/minecraft/network/codec/ByteBufCodecs$26")
         }
-        ("net/minecraft/core/UUIDUtil", "STREAM_CODEC") => Some("net/minecraft/core/UUIDUtil$1"),
-        ("net/minecraft/core/BlockPos", "STREAM_CODEC") => Some("net/minecraft/core/BlockPos$1"),
-        ("net/minecraft/core/GlobalPos", "STREAM_CODEC") => {
+        ("net/minecraft/world/item/ItemStack", "OPTIONAL_LIST_STREAM_CODEC", true) => {
+            Some("net/minecraft/network/codec/ByteBufCodecs$28")
+        }
+        ("net/minecraft/core/UUIDUtil", "STREAM_CODEC", _) => Some("net/minecraft/core/UUIDUtil$1"),
+        ("net/minecraft/core/BlockPos", "STREAM_CODEC", _) => Some("net/minecraft/core/BlockPos$1"),
+        ("net/minecraft/core/GlobalPos", "STREAM_CODEC", _) => {
             Some("net/minecraft/network/codec/StreamCodec$8")
         }
         (
             "net/minecraft/network/chat/ComponentSerialization",
             "STREAM_CODEC" | "TRUSTED_STREAM_CODEC",
+            false,
         ) => Some("net/minecraft/network/codec/ByteBufCodecs$20"),
         (
             "net/minecraft/network/chat/ComponentSerialization",
+            "STREAM_CODEC" | "TRUSTED_STREAM_CODEC",
+            true,
+        ) => Some("net/minecraft/network/codec/ByteBufCodecs$26"),
+        (
+            "net/minecraft/network/chat/ComponentSerialization",
             "OPTIONAL_STREAM_CODEC" | "TRUSTED_OPTIONAL_STREAM_CODEC",
+            false,
         ) => Some("net/minecraft/network/codec/ByteBufCodecs$25"),
         (
             "net/minecraft/network/chat/ComponentSerialization",
+            "OPTIONAL_STREAM_CODEC" | "TRUSTED_OPTIONAL_STREAM_CODEC",
+            true,
+        ) => Some("net/minecraft/network/codec/ByteBufCodecs$27"),
+        (
+            "net/minecraft/network/chat/ComponentSerialization",
             "TRUSTED_CONTEXT_FREE_STREAM_CODEC",
+            false,
         ) => Some("net/minecraft/network/codec/ByteBufCodecs$19"),
+        (
+            "net/minecraft/network/chat/ComponentSerialization",
+            "TRUSTED_CONTEXT_FREE_STREAM_CODEC",
+            true,
+        ) => Some("net/minecraft/network/codec/ByteBufCodecs$25"),
         _ => None,
     }
 }

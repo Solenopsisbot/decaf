@@ -3428,6 +3428,7 @@ mod tests {
             "mods",
             "neoforge_mod_files",
             "run_loader",
+            "neoforge_game_classes",
             "own_loader_classes",
             "own_mod_id",
             "fabric_metadata",

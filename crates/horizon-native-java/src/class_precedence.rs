@@ -122,6 +122,13 @@ impl StdHost {
         self
     }
 
+    /// Select NeoForge's recompiled 26.3 game class numbering (anonymous `$N`
+    /// classes in `ByteBufCodecs` and `ItemStack`), vs vanilla/Fabric 26.3.
+    pub fn with_neoforge_game_classes(mut self, neoforge: bool) -> Self {
+        self.neoforge_game_classes = neoforge;
+        self
+    }
+
     /// Whether a jar in this run ships `class` and the run's loader does not
     /// provide it, so the jar's bytecode runs instead of the host's model.
     pub(crate) fn runs_jar_copy(&self, class: &str) -> bool {

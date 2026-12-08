@@ -137,6 +137,7 @@ fn stream_codec_string_forgery_stays_a_string() {
             descriptor: "(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;".into(),
         },
         &[Value::Ref(None), Value::Ref(None), Value::Ref(None)],
+        false,
     ).unwrap();
     let key = match codec {
         Value::Host(ref handle) => handle.key().to_owned(),
@@ -170,6 +171,7 @@ fn codec_construction_retains_callback_handles() {
             descriptor: "(Lnet/minecraft/network/codec/StreamEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;".into(),
         },
         &[callback.clone(), callback.clone()],
+        false,
     )
     .unwrap();
     let values = match codec {
@@ -215,13 +217,14 @@ fn cast_returns_the_same_codec_object() {
     let codec = crate::stream_codec::static_call(
         &crate::MethodRef { owner: crate::stream_codec::STREAM_CODEC.into(), name: "of".into(), descriptor: "(Lnet/minecraft/network/codec/StreamEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;".into() },
         &[Value::Ref(None), Value::Ref(None)],
+        false,
     ).unwrap();
     let call = crate::MethodRef {
         owner: crate::stream_codec::STREAM_CODEC.into(),
         name: "cast".into(),
         descriptor: "()Lnet/minecraft/network/codec/StreamCodec;".into(),
     };
-    let answer = crate::stream_codec::instance_call(&call, &codec, &[])
+    let answer = crate::stream_codec::instance_call(&call, &codec, &[], false)
         .unwrap()
         .unwrap();
     assert_eq!(answer, codec);
@@ -335,9 +338,9 @@ fn byte_buf_codecs_pure_factories_match_26_3_oracle() {
 
     for (name, desc, args, expected_class) in cases {
         let m = method(name, desc);
-        let first = crate::stream_codec::static_call(&m, args)
+        let first = crate::stream_codec::static_call(&m, args, false)
             .unwrap_or_else(|| panic!("{name}{desc} should be modelled"));
-        let second = crate::stream_codec::static_call(&m, args).unwrap();
+        let second = crate::stream_codec::static_call(&m, args, false).unwrap();
         assert_ne!(
             first, second,
             "{name} must allocate a fresh object per call"
@@ -348,7 +351,7 @@ fn byte_buf_codecs_pure_factories_match_26_3_oracle() {
         assert_eq!(h.kind(), HostKind::StreamCodec);
         assert_eq!(h.class(), Some(*expected_class), "{name}");
         assert_eq!(
-            crate::stream_codec::instance_call(&cast, &first, &[])
+            crate::stream_codec::instance_call(&cast, &first, &[], false)
                 .unwrap()
                 .unwrap(),
             first,
@@ -360,6 +363,7 @@ fn byte_buf_codecs_pure_factories_match_26_3_oracle() {
                 &encode,
                 &first,
                 &[Value::Ref(None), Value::Ref(None)],
+                false,
             )
             .is_none(),
             "{name}.encode must stay counted"
@@ -367,12 +371,12 @@ fn byte_buf_codecs_pure_factories_match_26_3_oracle() {
     }
 
     // `idMapper(IdMap)` calls `Objects.requireNonNull(map)`: null throws NPE,
-    // placeholder refuses, non-null returns `ByteBufCodecs$31`.
+    // placeholder refuses, non-null returns `ByteBufCodecs$31` on Fabric and `$33` on NeoForge.
     let id_map_m = method(
         "idMapper",
         "(Lnet/minecraft/core/IdMap;)Lnet/minecraft/network/codec/StreamCodec;",
     );
-    let err = crate::stream_codec::runtime_static_call(&id_map_m, &[Value::Ref(None)])
+    let err = crate::stream_codec::runtime_static_call(&id_map_m, &[Value::Ref(None)], false)
         .unwrap()
         .unwrap_err();
     assert!(matches!(
@@ -385,7 +389,7 @@ fn byte_buf_codecs_pure_factories_match_26_3_oracle() {
         r#"["demo/Foo","bar","()Lnet/minecraft/core/IdMap;"]"#,
     ));
     assert!(
-        crate::stream_codec::runtime_static_call(&id_map_m, &[placeholder])
+        crate::stream_codec::runtime_static_call(&id_map_m, &[placeholder], false)
             .unwrap()
             .is_err(),
         "placeholder IdMap must refuse instead of assuming non-null"
@@ -393,6 +397,7 @@ fn byte_buf_codecs_pure_factories_match_26_3_oracle() {
     let valid = crate::stream_codec::runtime_static_call(
         &id_map_m,
         &[crate::host_registry::registry("minecraft:block")],
+        false,
     )
     .unwrap()
     .unwrap();
@@ -403,4 +408,197 @@ fn byte_buf_codecs_pure_factories_match_26_3_oracle() {
         h.class(),
         Some("net/minecraft/network/codec/ByteBufCodecs$31")
     );
+    let valid_nf = crate::stream_codec::runtime_static_call(
+        &id_map_m,
+        &[crate::host_registry::registry("minecraft:block")],
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let Value::Host(h_nf) = valid_nf else {
+        panic!("expected StreamCodec handle");
+    };
+    assert_eq!(
+        h_nf.class(),
+        Some("net/minecraft/network/codec/ByteBufCodecs$33")
+    );
+}
+
+/// B1 regression: NeoForge 26.3.0.101 renumbers `ByteBufCodecs` (`<clinit>` at `$1..$19`,
+/// factories at `$20..$37`) and swaps `ItemStack$1`/`$2`. Verify both loader layouts.
+#[test]
+fn neoforge_and_fabric_anonymous_stream_codec_numbers_match_loader_layout() {
+    use crate::Host;
+    const BB: &str = "net/minecraft/network/codec/ByteBufCodecs";
+    const SC: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+    let mut fabric = StdHost::new();
+    let mut neoforge = StdHost::new().with_neoforge_game_classes(true);
+
+    let field_cases = [
+        (
+            BB,
+            "BOOL",
+            "net/minecraft/network/codec/ByteBufCodecs$1",
+            "net/minecraft/network/codec/ByteBufCodecs$1",
+        ),
+        (
+            BB,
+            "BYTE_ARRAY",
+            "net/minecraft/network/codec/ByteBufCodecs$12",
+            "net/minecraft/network/codec/ByteBufCodecs$11",
+        ),
+        (
+            BB,
+            "STRING_UTF8",
+            "net/minecraft/network/codec/ByteBufCodecs$14",
+            "net/minecraft/network/codec/ByteBufCodecs$21",
+        ),
+        (
+            BB,
+            "VECTOR3F",
+            "net/minecraft/network/codec/ByteBufCodecs$22",
+            "net/minecraft/network/codec/ByteBufCodecs$15",
+        ),
+        (
+            BB,
+            "RGB_COLOR",
+            "net/minecraft/network/codec/ByteBufCodecs$36",
+            "net/minecraft/network/codec/ByteBufCodecs$19",
+        ),
+        (
+            "net/minecraft/world/item/ItemStack",
+            "OPTIONAL_STREAM_CODEC",
+            "net/minecraft/world/item/ItemStack$1",
+            "net/minecraft/world/item/ItemStack$2",
+        ),
+        (
+            "net/minecraft/world/item/ItemStack",
+            "STREAM_CODEC",
+            "net/minecraft/world/item/ItemStack$2",
+            "net/minecraft/world/item/ItemStack$1",
+        ),
+        (
+            "net/minecraft/world/item/ItemStack",
+            "OPTIONAL_LIST_STREAM_CODEC",
+            "net/minecraft/network/codec/ByteBufCodecs$26",
+            "net/minecraft/network/codec/ByteBufCodecs$28",
+        ),
+        (
+            "net/minecraft/network/chat/ComponentSerialization",
+            "STREAM_CODEC",
+            "net/minecraft/network/codec/ByteBufCodecs$20",
+            "net/minecraft/network/codec/ByteBufCodecs$26",
+        ),
+        (
+            "net/minecraft/network/chat/ComponentSerialization",
+            "OPTIONAL_STREAM_CODEC",
+            "net/minecraft/network/codec/ByteBufCodecs$25",
+            "net/minecraft/network/codec/ByteBufCodecs$27",
+        ),
+    ];
+    for (owner, name, fab_cls, nf_cls) in field_cases {
+        let m = crate::MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: SC.into(),
+        };
+        let Value::Host(hf) = fabric.get_static(&m).unwrap() else {
+            panic!("fabric {owner}#{name}");
+        };
+        let Value::Host(hn) = neoforge.get_static(&m).unwrap() else {
+            panic!("neoforge {owner}#{name}");
+        };
+        assert_eq!(hf.class(), Some(fab_cls), "fabric {owner}#{name}");
+        assert_eq!(hn.class(), Some(nf_cls), "neoforge {owner}#{name}");
+    }
+
+    let key = crate::host_ids::registry_key_of("minecraft:item");
+    let int_codec = crate::host_codec::static_codec(crate::stream_codec::STREAM_CODEC, BB, "INT");
+    let factory_cases: &[(&str, &str, &[Value], &str, &str)] = &[
+        (
+            "byteArray",
+            "(I)Lnet/minecraft/network/codec/StreamCodec;",
+            &[Value::Int(16)],
+            "net/minecraft/network/codec/ByteBufCodecs$11",
+            "net/minecraft/network/codec/ByteBufCodecs$20",
+        ),
+        (
+            "stringUtf8",
+            "(I)Lnet/minecraft/network/codec/StreamCodec;",
+            &[Value::Int(32)],
+            "net/minecraft/network/codec/ByteBufCodecs$14",
+            "net/minecraft/network/codec/ByteBufCodecs$21",
+        ),
+        (
+            "fixedBitSet",
+            "(I)Lnet/minecraft/network/codec/StreamCodec;",
+            &[Value::Int(8)],
+            "net/minecraft/network/codec/ByteBufCodecs$16",
+            "net/minecraft/network/codec/ByteBufCodecs$22",
+        ),
+        (
+            "optional",
+            "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
+            std::slice::from_ref(&int_codec),
+            "net/minecraft/network/codec/ByteBufCodecs$25",
+            "net/minecraft/network/codec/ByteBufCodecs$27",
+        ),
+        (
+            "either",
+            "(Lnet/minecraft/network/codec/StreamCodec;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
+            &[int_codec.clone(), int_codec.clone()],
+            "net/minecraft/network/codec/ByteBufCodecs$29",
+            "net/minecraft/network/codec/ByteBufCodecs$31",
+        ),
+        (
+            "idMapper",
+            "(Ljava/util/function/IntFunction;Ljava/util/function/ToIntFunction;)Lnet/minecraft/network/codec/StreamCodec;",
+            &[Value::Ref(None), Value::Ref(None)],
+            "net/minecraft/network/codec/ByteBufCodecs$31",
+            "net/minecraft/network/codec/ByteBufCodecs$33",
+        ),
+        (
+            "registry",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
+            std::slice::from_ref(&key),
+            "net/minecraft/network/codec/ByteBufCodecs$32",
+            "net/minecraft/network/codec/ByteBufCodecs$34",
+        ),
+        (
+            "holder",
+            "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
+            &[key.clone(), int_codec.clone()],
+            "net/minecraft/network/codec/ByteBufCodecs$33",
+            "net/minecraft/network/codec/ByteBufCodecs$35",
+        ),
+        (
+            "holderSet",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
+            std::slice::from_ref(&key),
+            "net/minecraft/network/codec/ByteBufCodecs$34",
+            "net/minecraft/network/codec/ByteBufCodecs$36",
+        ),
+        (
+            "lenientJson",
+            "(I)Lnet/minecraft/network/codec/StreamCodec;",
+            &[Value::Int(256)],
+            "net/minecraft/network/codec/ByteBufCodecs$37",
+            "net/minecraft/network/codec/ByteBufCodecs$37",
+        ),
+    ];
+    for (name, desc, args, fab_cls, nf_cls) in factory_cases {
+        let m = crate::MethodRef {
+            owner: BB.into(),
+            name: (*name).into(),
+            descriptor: (*desc).into(),
+        };
+        let Value::Host(hf) = crate::stream_codec::static_call(&m, args, false).unwrap() else {
+            panic!("fabric {name}");
+        };
+        let Value::Host(hn) = crate::stream_codec::static_call(&m, args, true).unwrap() else {
+            panic!("neoforge {name}");
+        };
+        assert_eq!(hf.class(), Some(*fab_cls), "fabric {name}");
+        assert_eq!(hn.class(), Some(*nf_cls), "neoforge {name}");
+    }
 }

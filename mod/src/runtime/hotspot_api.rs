@@ -1783,7 +1783,9 @@ impl HostContext<'_, '_> {
         let identifier = |value: &Value| matches!(value, Value::Host(handle) if handle.kind() == HostKind::Identifier);
         Ok(match (fast, receiver, args) {
             (DirectModel::ContentBuilder, None, []) => rt.content_builder_call(m, None, args)?,
-            (DirectModel::StringCodec, None, [Value::Int(_)]) => stream_codec::static_call(m, args),
+            (DirectModel::StringCodec, None, [Value::Int(_)]) => {
+                stream_codec::static_call(m, args, rt.host.is_neoforge_game_classes())
+            }
             (DirectModel::EnumCodec, None, [Value::Host(h)]) if h.kind() == HostKind::Callback => {
                 rt.invoke_game_codec_factory(m)
             }

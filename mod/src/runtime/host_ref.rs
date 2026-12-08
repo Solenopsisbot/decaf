@@ -1013,6 +1013,10 @@ const CLASS_SIDES: &[(HostKind, &ClassSide)] = &[
         &crate::runtime::host_type_token::TOKEN_CLASS_SIDE,
     ),
     (
+        HostKind::OpaqueCodec,
+        &crate::runtime::host_codec::OPAQUE_CODEC_CLASS_SIDE,
+    ),
+    (
         HostKind::StreamCodec,
         &crate::runtime::stream_codec::STREAM_CODEC_CLASS_SIDE,
     ),

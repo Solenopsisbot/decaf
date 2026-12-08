@@ -2978,6 +2978,11 @@ pub trait Host {
         None
     }
     fn note_entity_data_hierarchy(&mut self, _entries: &[(String, String)]) {}
+    /// Whether this run uses NeoForge's recompiled 26.3 game classes (whose anonymous `$N`
+    /// numbering in `ByteBufCodecs` and `ItemStack` differs from vanilla/Fabric 26.3).
+    fn is_neoforge_game_classes(&self) -> bool {
+        false
+    }
 
     /// Whether a client-surface frame (`client_surface.rs`) is currently active.
     fn in_client_frame(&self) -> bool {
@@ -4575,6 +4580,9 @@ pub struct StdHost {
     /// The loader this run is on and the running jar's own loader-namespace
     /// classes, for class precedence (`class_precedence.rs`).
     run_loader: class_precedence::RunLoader,
+    /// Whether this run uses NeoForge's recompiled 26.3 game classes (explicitly seeded from a
+    /// NeoForge jar or configured via [`Self::with_neoforge_game_classes`]).
+    neoforge_game_classes: bool,
     own_loader_classes: BTreeSet<String>,
     /// The running jar's own mod id (its `fabric.mod.json`'s or `neoforge.mods.toml`'s): the one
     /// container whose files the host holds exactly (`fabric_builtin_pack.rs`).
@@ -5125,6 +5133,7 @@ impl StdHost {
             mods: BTreeMap::new(),
             neoforge_mod_files: BTreeMap::new(),
             run_loader: class_precedence::RunLoader::default(),
+            neoforge_game_classes: false,
             own_loader_classes: BTreeSet::new(),
             own_mod_id: None,
             fabric_metadata: BTreeMap::new(),
@@ -10746,6 +10755,10 @@ impl Host for StdHost {
         Some(class_precedence::HostClassPrecedence::Std(self.run_loader))
     }
 
+    fn is_neoforge_game_classes(&self) -> bool {
+        self.neoforge_game_classes
+    }
+
     /// A jar seeded with Fabric entrypoints runs on Fabric Loader, whose
     /// classes (and the Fabric API this host models) are on its class path.
     fn platform_class_present(&self, name: &str) -> bool {
@@ -11039,7 +11052,7 @@ impl Host for StdHost {
         if let Some(value) = attachment_codec::codec_static(r) {
             return Ok(value);
         }
-        if let Some(value) = game_codecs::static_field(r) {
+        if let Some(value) = game_codecs::static_field(r, self.neoforge_game_classes) {
             return Ok(value);
         }
         // `MixinEnvironment.Side` constants (`mixin_plugins.rs`).
@@ -27788,6 +27801,13 @@ impl NativeJar {
             }
         }
         host = host.with_run_loader(self.run_loader());
+        if !self.has_fabric_metadata()
+            && (self.neoforge_id.is_some()
+                || !self.neoforge_entrypoints.is_empty()
+                || !host.neoforge_mod_files.is_empty())
+        {
+            host.neoforge_game_classes = true;
+        }
         host.own_loader_classes = self.loader_namespace_classes();
         host.own_mod_id = self.fabric_id.clone().or_else(|| self.neoforge_id.clone());
         if let Some(id) = self.fabric_id.as_deref().or(self.neoforge_id.as_deref()) {
@@ -35938,10 +35958,11 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(Some(value));
         }
         // A game codec factory whose result a class only stores.
-        if let Some(value) = stream_codec::static_call(r, args) {
+        let neoforge_game = self.host.is_neoforge_game_classes();
+        if let Some(value) = stream_codec::static_call(r, args, neoforge_game) {
             return Ok(Some(value));
         }
-        if let Some(result) = stream_codec::runtime_static_call(r, args) {
+        if let Some(result) = stream_codec::runtime_static_call(r, args, neoforge_game) {
             return result.map(Some);
         }
         if let Some(value) = receiver
@@ -35949,8 +35970,8 @@ impl<H: Host> Runtime<'_, H> {
         {
             return value.map(Some);
         }
-        if let Some(value) =
-            receiver.and_then(|receiver| stream_codec::instance_call(r, receiver, args))
+        if let Some(value) = receiver
+            .and_then(|receiver| stream_codec::instance_call(r, receiver, args, neoforge_game))
         {
             return value.map(Some);
         }

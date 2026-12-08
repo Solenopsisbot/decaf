@@ -1660,6 +1660,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.host_instance_of(key, wanted).then_some(true)
     }
 
+    fn is_neoforge_game_classes(&self) -> bool {
+        self.inner.is_neoforge_game_classes()
+    }
+
     fn empty_iterator(&mut self) -> Value {
         self.inner.empty_iterator()
     }
