@@ -16,17 +16,28 @@ This document covers:
 **Recommendation:** run the real Mixin and MixinExtras in the embedded JVM. Do not port Decaf's bounded weaver to
 HotSpot. Phase 1 implements this.
 
-The runtime is the exact set Fabric Loader 0.19.3 ships:
+The runtime is the exact set a Minecraft 26.3 server on Fabric Loader 0.20.1 runs (its `libraries/`, same SHA-256s):
 
 | Library | Version | Licence |
 |---|---|---|
-| `net.fabricmc:sponge-mixin` | 0.17.3+mixin.0.8.7 | MIT |
+| `net.fabricmc:sponge-mixin` | 0.17.5+mixin.0.8.7 | MIT |
 | ASM (`asm`, `-analysis`, `-commons`, `-tree`, `-util`) | 9.10.1 | BSD-3-Clause |
-| `io.github.llamalad7:mixinextras-fabric` | 0.5.4 | MIT |
+| `io.github.llamalad7:mixinextras-fabric` | 0.5.5 | MIT |
 
 For MixinExtras, the jar Fabric Loader nests at `META-INF/jars/` has the same SHA-256.
 
-- **Size and source.** The seven jars total 2.53 MiB. None of it is Mojang code.
+**Fabric Loader 0.20.1 (`hotspot-compat`, 2026-12-08).** Until then this was Fabric Loader 0.19.3's set
+(sponge-mixin 0.17.3, MixinExtras 0.5.4), while the interpreter, the vanilla comparison and the parity target were
+already 0.20.1. `javap -c` of the two loader jars: `FabricMixinBootstrap`, its `MixinConfigDecorator`,
+`MixinServiceKnot`, `SemanticVersionImpl` and `VersionIntervalImpl` are the same bytecode. What changed for Mixin is
+the nested MixinExtras (0.5.4 to 0.5.5), the sponge-mixin dependency (0.17.3 to 0.17.5) and two new
+`FabricMixinVersions` rows, `0.20.0` → 17005 and `0.19.4` → 17004. Before the bump, 12 Fabric board jars that
+declare `fabricloader >=0.19.5` or `>=0.20.1` and ship mixins (Lithium, Runes, Architectury, Sodium Extra and eight
+more) were decorated `fabric-compat` 17001 where Fabric 0.20.1 gives 17004 or 17005, and every mod requiring
+`mixinextras >=0.5.5` (Lithium) was refused. `fetch_mixin.sh` also deletes any other build of these libraries
+from its directory, so a reused `scratch/libs` never has two Mixins on the class path.
+
+- **Size and source.** The seven jars total 2.54 MiB (2.53 MiB with 0.19.3's set). None of it is Mojang code.
 - **Fetching.** `scripts/fetch_mixin.sh` downloads each jar into `scratch/libs` and checks its pinned SHA-256.
   `scripts/fetch_inputs.sh` sources it, so `scripts/build.sh` and the parity board get it.
 - **Never committed.** The jars stay out of the repository, like the game libraries.
@@ -94,20 +105,40 @@ reflectively:
    `mixinextras`, in that order: after `lithium`, before `sodium`. On Fabric, MixinExtras is a builtin mod, so it
    sorts like any other. Its plugin calls `MixinExtrasBootstrap.init()`.
 
-   **Only MixinExtras 0.5.4.** Fabric resolves `mixinextras` like any mod id, so a mod that nests a newer copy
-   replaces the builtin one, and a `depends` range without 0.5.4 selects another copy or fails. The host's copy is
-   fixed on the parent class path when the JVM starts, and the embedded launch (H10) shares that JVM, so Decaf
-   cannot swap it per mod set. `mixin::config_rows` refuses the launch instead: a selected `mixinextras` newer than
-   0.5.4 (or with a version Decaf cannot parse), any mod whose `depends.mixinextras` does not admit 0.5.4, or any
-   mod whose `breaks.mixinextras` does (`mixinextras_breaks_range_refuses`). The
-   reason names the version Fabric would run. A nested copy at or below 0.5.4 is the case Fabric resolves to the
-   builtin 0.5.4, so it runs.
+   **Only MixinExtras 0.5.5.** Fabric resolves `mixinextras` and its alias `com_github_llamalad7_mixinextras` like
+   any mod id, choosing among every provider (the loader's own 0.5.5 included), and a `depends` range without 0.5.5
+   selects another copy or fails. The host's copy is fixed on the parent class path when the JVM starts, and the
+   embedded launch (H10) shares that JVM, so Decaf cannot swap it per mod set. Decaf does not model Fabric's choice
+   either; it refuses at stage `resolve`, before any mod code runs:
+   - any other provider of either id, a root jar or nested at any depth, through `id` or `provides`, at any version
+     (hotspot-compat review: a nested `mixinextras 0.4.1` providing the alias, or `fake_mx` providing
+     `mixinextras` at 0.9.0, would otherwise run beside a range only it answers);
+   - any mod whose `depends` range for either id does not admit 0.5.5, or whose `breaks` range for either id does
+     (`mixinextras_breaks_range_refuses`, `another_mixinextras_provider_or_an_alias_range_refuses_at_resolve`).
+   The provider check reads the selected jars' ids (`mixin::mixinextras_provider`); the ranges are read by
+   `mixin::config_rows`, which now runs right after dependency resolution. The reason names the builtin version.
+
+   The resolver (`loader::fabric`, stage `resolve`) answers a `depends` on `mixinextras` or its alias
+   `com_github_llamalad7_mixinextras` with the same rule: the builtin answers when `compat::admits` reads the range
+   and it admits 0.5.5. Before `hotspot-compat` it named the id as missing even though the host's `FabricLoader`
+   already listed the container. `compat::admits` is checked against the real loader:
+   `admits_gives_fabric_loader_0_20_1_answers_for_mixinextras` pins every range in its table with Fabric Loader
+   0.20.1's answer (0.5.5, plus pre-release ordering rows at other versions), and the ignored
+   `the_predicate_oracle_table_is_fabric_loaders_answer` reruns them through `tests/oracle/PredicateOracle.java` and
+   the real `fabric-loader-0.20.1.jar` (`DECAF_FABRIC_LOADER_JAR`). `admits` is an allow-list of shapes, not a copy
+   of `SemanticVersionImpl` (hotspot-compat review): tokens split on ASCII space only; components `0|[1-9][0-9]*`
+   below `i32::MAX`; a wildcard only as the last component and with no pre-release; pre-release and build
+   identifiers `DOT_SEPARATED_ID`; numeric pre-release identifiers compared as Fabric compares them. Every other
+   shape (`x`, `>=banana`, `0.5.x.99`, `0.5.x-alpha`, a tab, `-a_b`, `<=2147483648.0.0`, a leading zero…) is
+   unread, so it refuses at resolve whatever the loader would answer.
 4. **Decoration.** Each config gets `fabric-modId` and `fabric-compat`, as Fabric's decorator sets them.
-   `src/mixin/compat.rs` computes `fabric-compat` with Fabric Loader 0.19.3's `FabricMixinVersions` table and its
+   `src/mixin/compat.rs` computes `fabric-compat` with Fabric Loader 0.20.1's `FabricMixinVersions` table and its
    version-interval algebra:
 
    | Minimum `fabricloader` | `fabric-compat` |
    |---|---|
+   | ≥ 0.20.0 | 17005 |
+   | ≥ 0.19.4 | 17004 |
    | ≥ 0.19.0 | 17001 |
    | ≥ 0.18.4 | 17000 |
    | ≥ 0.17.3 | 16005 |
@@ -271,12 +302,12 @@ then. The set holds:
 
 ### Fabric fidelity
 
-| Matches Fabric Loader 0.19.3 | Differs, and how it is handled |
+| Matches Fabric Loader 0.20.1 | Differs, and how it is handled |
 |---|---|
 | Mixin, ASM and MixinExtras versions and bytes | Only mixins whose targets are all mod (or absent) classes reach Mixin. Each config is served with its `mixins`/`client`/`server` lists filtered (`Configs.java`). Everything else in the config is unchanged: package, plugin, refmap, priority, `required`, injector defaults. **Consequence:** a plugin's `acceptTargets` sees the reduced target set. |
 | Config order, `fabric-modId`, `fabric-compat` | A mixin that targets a mod class *and* a game class is left to H5a. Every load of its mod target counts (`unwoven_targets`); a `required` config's target loaded during selection is refused, as Fabric fails it. A mixin into a game library (Gson, Guava, fastutil, netty, JOML, LWJGL) is left out too, and its target counts (`unwoven_library_targets`): phase 2b. |
 | Side selection of configs and of `client`/`server` lists | A plugin's `getMixins()` extras bypass the filter. Their mod targets are kept targets. A game target there is inert: no game class is ever defined by the mod loader. When such a mixin also targets a game or library class, Decaf weaves only its mod targets, so those count on every load, and a library target Knot would weave counts once. |
-| Builtin MixinExtras 0.5.4 config at its mod-id place, compat 10000 | A mod set in which Fabric would resolve another MixinExtras (a newer nested copy, a `depends` range without 0.5.4) is refused before the JVM starts. |
+| Builtin MixinExtras 0.5.5 config at its mod-id place, compat 10000 | A mod set in which Fabric would resolve another MixinExtras (a newer nested copy, a `depends` range without 0.5.5) is refused before the JVM starts. |
 | Plugin `onLoad` before the first mod class | Plugins run in the JVM. The interpreter still runs them too, for its own checks. Any host calls they make are seen twice. A plugin is offered only the kept mixins, so state the interpreter's plugins set stays counted while a mixin of that plugin's jar is left to H5a, or its `acceptTargets` missed a target ("Plugin state" below). |
 | No refmap remapper | Fabric installs `MixinIntermediaryDevRemapper` only in development, so there is nothing to match. |
 | — | A method reference H6 sends through the boundary (`b::parallelStream`) gets a forwarder whose captured parameters are the call site's captured types. LambdaMetafactory requires them exactly, and the handle's owner may be a supertype (`Collection`), with or without a mixin (`method_references_to_a_mixin_added_default_count`, `bound_method_reference_to_an_inherited_method_links`). |
@@ -584,7 +615,7 @@ this branch.
 | `@Inject` `HEAD`/`RETURN`/`TAIL`, non-cancellable | woven by the bounded weaver | load refused (own-jar weave target) | woven by Mixin | MATCH if the interpreter's weave is exact |
 | Cancellable `@Inject` `HEAD` on a value-returning method | skipped (`Cancellable`), load counted | load counted, original class runs | woven | **HotSpot more correct** |
 | `@Redirect`, `@ModifyArg(s)`, `@ModifyVariable`, `@ModifyConstant`, `@Overwrite`, `INVOKE` anchors, slices | skipped (`UnsupportedFamily`/`NonHeadAnchor`/`SelectorModifier`), counted | counted | woven | **HotSpot more correct** |
-| MixinExtras on mod classes (`@WrapOperation`, `@ModifyExpressionValue`, `@WrapMethod`…) | discovered, not applied | counted | woven (host MixinExtras 0.5.4) | **HotSpot more correct** |
+| MixinExtras on mod classes (`@WrapOperation`, `@ModifyExpressionValue`, `@WrapMethod`…) | discovered, not applied | counted | woven (host MixinExtras 0.5.5) | **HotSpot more correct** |
 | `@Accessor`/`@Invoker` on mod classes | woven | refused (accessor owner) | woven | MATCH |
 | Config plugin (`onLoad`, `shouldApplyMixin`) | runs on the interpreter heap; plugin-gated plans skipped (`ConfigPlugin`) | second Java initialization counted (`Main#<load>()V`) | runs once in the JVM, veto honoured; its interpreted state still counts while any mixin is left to H5a | **HotSpot more correct** |
 | Cross-mod target (#714) | **wrong**: weaves nothing and counts nothing | load counted | woven | **HotSpot more correct**: the interpreter's answer is silently wrong |

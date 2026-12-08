@@ -34,8 +34,8 @@ import org.spongepowered.asm.service.ITransformerProvider;
 import org.spongepowered.asm.util.ReEntranceLock;
 
 /**
- * Decaf's Mixin host service, modelled on Fabric Loader 0.19.3's {@code MixinServiceKnot}
- * so Mixin sees the environment it sees on real Fabric: initial phase PREINIT, Java 8 to
+ * Decaf's Mixin host service, modelled on Fabric Loader 0.20.1's {@code MixinServiceKnot}
+ * (the same bytecode as 0.19.3's) so Mixin sees the environment it sees on real Fabric: initial phase PREINIT, Java 8 to
  * Java 25 compatibility, the default platform agent, one re-entrance level, no other class
  * transformers and no audit trail.
  *

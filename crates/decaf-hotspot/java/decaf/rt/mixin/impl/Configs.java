@@ -65,12 +65,13 @@ final class Configs {
     private static final String[] KNOT_EXCLUDED = {"java.", "javax.", "jdk.", "sun.", "com.sun.",
             "org.apache.logging.log4j.", "org.spongepowered.", "org.objectweb.asm.",
             "com.llamalad7.mixinextras."};
-    /** Fabric Loader 0.19.3 bundles this mod and adds its config itself (FabricMixinBootstrap). */
+    /** Fabric Loader 0.20.1 bundles this mod (0.5.5) and adds its config itself (FabricMixinBootstrap). */
     static final String MIXINEXTRAS_ID = "mixinextras";
     static final String MIXINEXTRAS_CONFIG = "mixinextras.init.mixins.json";
     /**
      * {@code fabric-compat} for the bundled MixinExtras: its fabric.mod.json depends on
-     * {@code fabricloader >=0.14.25}, which Fabric Loader 0.19.3's table maps to 0.10.0 (10000).
+     * {@code fabricloader >=0.14.25}, which Fabric Loader 0.20.1's table (and 0.19.3's) maps to
+     * 0.10.0 (10000).
      */
     static final int MIXINEXTRAS_COMPAT = 10000;
 

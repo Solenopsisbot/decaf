@@ -26,7 +26,7 @@ import org.spongepowered.asm.mixin.transformer.Config;
 import org.spongepowered.asm.service.MixinService;
 
 /**
- * The real SpongePowered Mixin, booted the way Fabric Loader 0.19.3 boots it
+ * The real SpongePowered Mixin, booted the way Fabric Loader 0.20.1 boots it
  * ({@code FabricMixinBootstrap.init}, then {@code FabricLauncherBase.finishMixinBootstrapping}):
  *
  * <ol>

@@ -73,6 +73,29 @@ final class Policy {
 
     private Policy() {}
 
+    /**
+     * hotspot-compat: the charset, encoder and decoder members that answer from the JDK object
+     * itself, as {@code owner#name descriptor}. A strict allow-list on name and descriptor: an
+     * overload not here (or a member of the same name on another owner) still counts.
+     */
+    private static final java.util.Set<String> CHARSET_ANSWERS = java.util.Set.of(
+            "java/nio/charset/Charset#displayName()Ljava/lang/String;",
+            "java/nio/charset/Charset#displayName(Ljava/util/Locale;)Ljava/lang/String;",
+            "java/nio/charset/Charset#newEncoder()Ljava/nio/charset/CharsetEncoder;",
+            "java/nio/charset/Charset#newDecoder()Ljava/nio/charset/CharsetDecoder;",
+            "java/nio/charset/Charset#canEncode()Z",
+            "java/nio/charset/Charset#contains(Ljava/nio/charset/Charset;)Z",
+            "java/nio/charset/CharsetEncoder#canEncode(C)Z",
+            "java/nio/charset/CharsetEncoder#canEncode(Ljava/lang/CharSequence;)Z",
+            "java/nio/charset/CharsetEncoder#isLegalReplacement([B)Z",
+            "java/nio/charset/CharsetEncoder#malformedInputAction()Ljava/nio/charset/CodingErrorAction;",
+            "java/nio/charset/CharsetEncoder#unmappableCharacterAction()Ljava/nio/charset/CodingErrorAction;",
+            "java/nio/charset/CharsetDecoder#malformedInputAction()Ljava/nio/charset/CodingErrorAction;",
+            "java/nio/charset/CharsetDecoder#unmappableCharacterAction()Ljava/nio/charset/CodingErrorAction;",
+            "java/nio/charset/CharsetDecoder#isAutoDetecting()Z",
+            "java/nio/charset/CharsetDecoder#isCharsetDetected()Z",
+            "java/nio/charset/CharsetDecoder#detectedCharset()Ljava/nio/charset/Charset;");
+
     static Action direct(String owner, String name, String type) {
         if (name.equals("printStackTrace") && type.equals("()V") && jdk(owner) &&
                 !internal(owner) && Audited.throwable(owner)) return Action.MODEL;
@@ -209,8 +232,23 @@ final class Policy {
             case "java/nio/charset/Charset" -> switch (name) {
                 case "defaultCharset" -> Action.MODEL;
                 case "name", "toString", "aliases", "isRegistered" -> Action.PASS;
-                default -> other(owner, name, type);
+                // hotspot-compat (docs/hotspot/parity.md, "Charset transcoding"): pure answers
+                // of the charset itself, each keyed on its exact JDK 25 descriptor
+                // (CHARSET_ANSWERS). The receiver is always a real JDK object: a counted call
+                // declared to return Charset, CharsetEncoder or CharsetDecoder refuses at return,
+                // since a type with instance fields has no placeholder (Placeholders.check,
+                // "instance field"). JDK 25's charsets answer displayName with name() in every
+                // locale (tests/fabric_entrypoints.rs, charset_transcoding_answers_*). forName,
+                // isSupported and availableCharsets read the installed providers and stay
+                // counted, and so does every member or overload not listed.
+                default -> CHARSET_ANSWERS.contains(owner + "#" + name + type) ? Action.PASS
+                        : other(owner, name, type);
             };
+            // hotspot-compat: an encoder's or decoder's own answers (CHARSET_ANSWERS). Every
+            // other member counts.
+            case "java/nio/charset/CharsetEncoder", "java/nio/charset/CharsetDecoder" ->
+                    CHARSET_ANSWERS.contains(owner + "#" + name + type) ? Action.PASS
+                            : other(owner, name, type);
             case "java/lang/reflect/Proxy" ->
                     name.equals("getInvocationHandler") ? Action.COUNT : Action.PASS;
             case "java/lang/reflect/Method", "java/lang/reflect/Constructor", "java/lang/reflect/Field",

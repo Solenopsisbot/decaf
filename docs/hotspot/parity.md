@@ -45,6 +45,126 @@ fewer calls than the interpreter, `baguettelib`, `runes`, `InventoryProfilesNext
 `sodium-extra` (NeoForge) leave unpairable diagnostics, and `armor-stand-poses` and `konkrete` have HotSpot progressing
 past an interpreter refusal.
 
+## hotspot-compat: the 8 December board, before and after
+
+Base `906ac7d9a` (hotspot after the lazyparse merge), against `hotspot-compat`. Both boards were run on 8 December with
+the same harness, shims `70d9b323f`, 70 jars, three runs each, on agentbox standard-4. Saved as
+`parity-906ac7d9a-2026-12-08.json` and `parity-hotspot-compat-eac3253e4-2026-12-08.json`. The board was run again on
+`0e27de971`, after the generated tables were regenerated (`26b9856f3`), and every row, verdict, stop and count was
+identical (`parity-hotspot-compat-final-2026-12-08.json`).
+
+| Grade | Before (F / NF / oracle) | After (F / NF / oracle) |
+|---|---|---|
+| MATCH | 26 (17 / 6 / 3) | 26 (17 / 6 / 3) |
+| HOTSPOT_UNVERIFIED | 9 (4 / 4 / 1) | 10 (4 / 5 / 1) |
+| HOTSPOT_WORSE | 11 (8 / 2 / 1) | 10 (8 / 1 / 1) |
+| NOT_REACHED | 4 | 4 |
+| DIVERGENT | 19 (10 / 5 / 4) | 19 (10 / 5 / 4) |
+| INTERPRETER_CENSUS_BUG | 1 | 1 |
+
+Three rows changed, and none went backwards:
+
+- **`fabric/lithium`**, DIVERGENT both times. Before, it refused at resolve (`lithium requires mixinextras`). After,
+  it resolves and stops on `FileInputStream` in its Mixin config plugin (file I/O, see below).
+- **`fabric/jei`**, DIVERGENT both times. Before, it stopped on the counted `Charset#newEncoder`. After, it runs the
+  JDK's encoder and stops on `Component#getString`, a #705 game-model gap.
+- **`neoforge/NoChatReports`**, HOTSPOT_WORSE → HOTSPOT_UNVERIFIED. Before, it refused at the counted
+  `Charset#displayName`. After, it runs clean with nothing counted. The interpreter counts its config write,
+  `Gson#toJson(Object, Appendable)`. HotSpot runs Gson, the library, on the modelled config writer, which is file
+  I/O's model (owned by `hotspot-fileio`).
+
+**Resolve decisions.** `DECAF_RESOLVE_ONLY=1 DECAF_RESOLVE_DECISIONS=…` was run with the base and the branch
+builds, each with its own Mixin pin, on every Fabric corpus jar alone and on two packs. The packs are the 33 jars that
+resolve without lithium, and those 33 plus lithium. Timing fields were left out of the comparison. Fix 2 does not touch
+resolve. Fix 1 changes it on purpose, and only here:
+
+- **32 single jars:** identical.
+- **Six single jars and the 33-jar pack:** identical except the Mixin compat level, 17001 → 17004.
+  `architectury`, `armor-stand-poses`, `baguettelib`, `konkrete`, `runes`, `shogi` and `takeitout` declare a
+  `fabric-loader` range that 0.20.1's `FabricMixinVersions` maps to `0.19.4` (17004), the level the real loader
+  gives them.
+- **lithium, alone and in the pack:** it used to refuse at resolve and now resolves.
+
+### Where HotSpot refuses or runs hollow, by cause
+
+The first HotSpot refusal of every non-clean row on the before board, grouped by cause. Two kinds are correct refusals
+and left out of the ranking:
+
+- **Missing dependencies (#727):** `InventoryProfilesNext` F, `bannerpoint`, `combat-hitbox`, `entity_model_features`,
+  `fancymenu` F, `iris`, `moreculling` F/NF, `sodium-extra` F, `waystones` (BalmModule), `visualworkbench` (puzzleslib).
+- **File I/O (owned by `hotspot-fileio`):** `PatPat`, `clientsort`, `e4mc` F/NF, `sodium` (config plugin), `xaerominimap`,
+  `xaeroworldmap`, `sound-physics-remastered`.
+
+| # | Cause (first HotSpot refusal) | Jars | Status |
+|---|---|---|---|
+| 1 | Fabric Loader 0.20.1's Mixin runtime and its builtin `mixinextras`. Decaf ran 0.19.3's sponge-mixin 0.17.3 and MixinExtras 0.5.4. Resolve refused a `mixinextras` dependency that the real loader answers with its nested MixinExtras. | `lithium` F refused at resolve. 12 jars declare a `fabric-loader` range that 0.19.3's compat table mapped low. Lithium is in nearly every pack. | **Fixed** (`fc0dd645d`, `2b3f4a916`). Runtime pinned to 0.20.1's sponge-mixin 0.17.5 and MixinExtras 0.5.5, and the compat table gains `0.20.0`/`0.19.4`. Resolve answers `mixinextras` / `com_github_llamalad7_mixinextras` only when the real loader's `VersionPredicate` admits 0.5.5. 42 predicate rows come from the real `fabric-loader-0.20.1.jar` on JDK 25. Must-refuse tests: an excluded range, a malformed range, other ids, and other missing deps. See [fabric.md](fabric.md) and [mixin.md](mixin.md). |
+| 2 | JDK charset transcoding counted. `Policy` counted every `Charset` instance member except `name`/`aliases`/`isRegistered`/`toString`, and all of `CharsetEncoder`/`CharsetDecoder`. | `jei` F (`newEncoder`, then `canEncode`), `NoChatReports` NF (`displayName`). JEI is in nearly every pack. | **Fixed** (`eac3253e4`). See "Charset transcoding" below. |
+| 3 | A counted answer with no placeholder, discarded by the mod (`System.setProperty(k, v);` then `pop`) and refused at return. | `CrashAssistant` F (WORSE). | **Skipped: needs `sandbox.rs`.** A prototype links a COUNT site whose reference answer is immediately `pop`ped as `void`. The loader holds the call back one element, and anything but a direct `pop` emits it unchanged, labels included. It passed its own tests: dropped calls count and run on; a stored answer and a `pop` that is also a branch target still refuse. But `sandbox.rs`'s `REFUSED_AT_RETURN` pins today's refusal for three probes (`process`, `define`, `propertySetter`), which would then match the interpreter exactly. That expectation is in a file this branch may not touch. It also unblocks no row alone: CrashAssistant next stops on `FabricLoader#getLaunchArguments`' counted `String[]` in a shim route. Patch: `hj-scratch/hotspot-compat-discarded-answer-2026-12-08.patch`. |
+| 4 | `enqueueWork` answers a host `DeferredWork` declared `CompletableFuture`, which has no shim carrier, then a `BootstrapMethodError` in the deferred work. | `Jade` NF. | **Skipped.** Bridge encoding work (a real `CompletableFuture` completed when the work runs), and Jade NF still refuses at `PayloadRegistrar#playToServer` after it. Only one row. |
+| 5 | `fabric-resource-loader-v0` not host-provided. | `midnightlib` F. | **Skipped: policy decision.** Whether the host answers Fabric API module ids is a resolver policy, not a fix. |
+| 6 | "No game event fires" (hollow): listeners for `BuildCreativeModeTabContentsEvent`, `NewDatapackRegistryEvent` and others. | `lithium` NF, `sodium-extra` NF, `NaturesCompass`, `TerraBlender`, `Jade` NF. | **Skipped:** game-event model work (H5b). |
+| 7 | #705 model gaps: a counted game member's answer used. | `balm`, `lithostitched`, `puzzleslib`, `runes`, `armor-stand-poses`, `swinginglanterns`, `shogi` ×2, `curios`, `BiomesOPlenty`, `servux`, `Jade` F, `jei` F (after fix 2). | **Skipped:** game models (H2/H4). |
+| 8 | NeoForge platform mixins not applied (method bodies that throw). | `GlitchCore`, `BiomesOPlenty`. | **Skipped:** NeoForge Mixin, out of scope. |
+| 9 | Accessor mixin on a game target, then an NPE in `Boundary$Site.runsDirect`. | `entityculling`. | **Skipped:** the NPE is in `Boundary.java` (off-limits). |
+| 10 | `CustomPlayerModels` `Type` model. | `CustomPlayerModels`. | **Skipped:** model work. |
+
+### Charset transcoding
+
+`Policy` passes a strict allow-list:
+
+- `Charset`: `displayName` (both), `newEncoder`, `newDecoder`, `canEncode`, `contains`.
+- `CharsetEncoder`: `canEncode` (both), `isLegalReplacement`, `malformedInputAction`, `unmappableCharacterAction`.
+- `CharsetDecoder`: the two actions, `isAutoDetecting`, `isCharsetDetected`, `detectedCharset`.
+
+Every other member of the three classes still goes through `other()` and counts. Some stay counted because they read
+the installed providers: `forName`, `isSupported` and `availableCharsets`. The rest (`encode`, `decode`, `compareTo`,
+`reset`, `onMalformedInput` and so on) stay counted because no pack row needs them. `defaultCharset` is still modelled.
+
+The receiver is always a real JDK object. A counted call declared to return one of these types refuses at return,
+because a type with instance fields and final methods has no placeholder (`Placeholders.overridable`).
+
+`tests/fabric_entrypoints.rs` (`charset_transcoding_answers_the_jdk_and_provider_reads_still_count`) runs the fixture on
+plain JDK 25 first, then on HotSpot:
+
+- On plain JDK 25 it checks `displayName() == name()` for every charset in every locale (over 10,000 pairs), so the
+  answer does not depend on the host's locale.
+- On HotSpot the run is `ran-clean`, nothing is counted, and every answer matches.
+- `isSupported`, `availableCharsets`, `compareTo` and `maxBytesPerChar` stay counted.
+- `forName` and `CharsetEncoder#reset` refuse at return.
+
+`PolicyProbe` pins the allow-list and the counted members.
+
+The two generated tables follow from that (`26b9856f3`):
+
+- **`GatedMembers`** drops 10 pairs, such as `canEncode` and `displayName(Locale)`, because a mod override of those is no
+  longer SELECT-gated. It gains sponge-mixin 0.17.5's `getMixin()`.
+- **`LibraryMembers`** passes 17 library members whose only gated reach was charset transcoding: nightconfig's
+  `CharsetUnicodeBom` and `ConfigParser#parse`, and netty's `ByteBufUtil#encodeString`/`isText` and
+  `Unpooled#copiedBuffer`.
+
+### Review fix round
+
+The Neon review (MERGE-AFTER-FIXES) found `compat::admits` reading shapes Fabric reads differently, and the alias id
+and `provides` bypassing the MixinExtras check. Both are now allow-lists ([mixin.md](mixin.md), "Only MixinExtras
+0.5.5"): a range outside the checked grammar refuses, and any provider of `mixinextras` or
+`com_github_llamalad7_mixinextras` other than the loader's own refuses at resolve. The board was rerun against
+`parity-hotspot-compat-final-2026-12-08.json` (`parity-hotspot-compat-review-2026-12-08.json`). One row changed:
+
+| Jar | Before | After | Why |
+|---|---|---|---|
+| `fabric/konkrete` | HOTSPOT_UNVERIFIED, ran-clean | DIVERGENT, refused at `resolve` | It nests `mixinextras-fabric-0.5.4.jar` (`id` `mixinextras`). Fabric picks between it and the loader's 0.5.5; Decaf runs only 0.5.5 and does not model the pick, so it refuses. `fancymenu`, the only other corpus jar that nests one, still stops earlier on its missing `konkrete`/`melody`. |
+
+Grades: MATCH 26, HOTSPOT_UNVERIFIED 9 (was 10), HOTSPOT_WORSE 10, NOT_REACHED 4, DIVERGENT 20 (was 19),
+INTERPRETER_CENSUS_BUG 1.
+
+The review also asked for `LibraryGen` to treat a COUNT-family class the jars hold as a sink, which would send
+netty's `ByteBufUtil#encodeString` and `AbstractByteBufAllocator#buffer` back to COUNT. Regenerated, it moves far more
+than netty: 1,802 `io/netty/buffer` members PASS → COUNT (111 REFUSE → COUNT, 65 PASS → REFUSE), 13 + 6 in
+`io/netty/buffer/search`, and 58 `com/google/common/cache` members (`CacheBuilder#build`, `LocalCache#get`, through
+guava's COUNT-family `util/concurrent` `ExecutionError`), plus a `com/google/common/eventbus` initializer. That is
+past the scope agreed for this round, so it is not landed; the tables are unchanged and the netty answers above stand
+until that call is made.
+
 ## Triage of the 7 December board
 
 Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section

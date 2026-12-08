@@ -21,8 +21,8 @@ const MIXIN_JARS: [&str; 7] = [
     "asm-commons-9.10.1.jar",
     "asm-tree-9.10.1.jar",
     "asm-util-9.10.1.jar",
-    "sponge-mixin-0.17.3+mixin.0.8.7.jar",
-    "mixinextras-fabric-0.5.4.jar",
+    "sponge-mixin-0.17.5+mixin.0.8.7.jar",
+    "mixinextras-fabric-0.5.5.jar",
 ];
 
 struct Work(PathBuf);
@@ -1309,7 +1309,7 @@ public class ApiMixin {
 }
 
 /// A mod nests a newer MixinExtras. Fabric resolves `mixinextras` like any mod id, so the
-/// newest copy would run; the host runs only 0.5.4, so the launch is refused.
+/// newest copy would run; the host runs only 0.5.5 (Fabric Loader 0.20.1's), so the launch is refused.
 #[test]
 fn bundled_newer_mixinextras_refuses() {
     let work = work("mixinextras");
@@ -1358,7 +1358,7 @@ fn bundled_newer_mixinextras_refuses() {
         );
         let report = rt.launch(&[&modjar], "main", true, "");
         assert_eq!(report["verdict"], "refused", "{report}");
-        assert!(report.to_string().contains("MixinExtras 0.5.4"), "{report}");
+        assert!(report.to_string().contains("MixinExtras 0.5.5"), "{report}");
         assert_eq!(observed(&report), "", "{report}");
     }
 }
@@ -2237,7 +2237,9 @@ fn reader_rewritten_before_its_mixin_target_fails_closed() {
 }
 
 /// A mod that `breaks` the builtin MixinExtras version makes Fabric select another copy (or
-/// fail); Decaf runs only the builtin one, so the launch is refused.
+/// fail); Decaf runs only the builtin one, so the launch is refused. (hotspot-compat review:
+/// this used to nest a `mixinextras` 0.4.1 as well. Another provider of the id now refuses on
+/// its own, before the range is read, so the `breaks` range is tested without one.)
 #[test]
 fn mixinextras_breaks_range_refuses() {
     let work = work("mx-breaks");
@@ -2250,24 +2252,16 @@ fn mixinextras_breaks_range_refuses() {
     throw new AssertionError("OBSERVED ran");
 } }"#,
     )]);
-    let nested = jar(
-        json!({"schemaVersion":1,"id":"mixinextras","version":"0.4.1"}),
-        vec![],
-    );
     let modjar = rt.jar(
         "mx-breaks.jar",
         json!({"id":"mxuser","version":"1","depends":{"mixinextras":"*"},
                "breaks":{"mixinextras":">=0.5.0"},
-               "jars":[{"file":"META-INF/jars/mixinextras-fabric-0.4.1.jar"}],
                "mixins":["mx.mixins.json"],"entrypoints":{"main":["mx.Use::run"]}}),
         &["mx/Use"],
-        vec![
-            (
-                "mx.mixins.json",
-                br#"{"required":true,"package":"mx.mixin","mixins":[]}"#.to_vec(),
-            ),
-            ("META-INF/jars/mixinextras-fabric-0.4.1.jar", nested),
-        ],
+        vec![(
+            "mx.mixins.json",
+            br#"{"required":true,"package":"mx.mixin","mixins":[]}"#.to_vec(),
+        )],
     );
     let report = rt.launch(&[&modjar], "main", true, "");
     assert_eq!(report["verdict"], "refused", "{report}");
