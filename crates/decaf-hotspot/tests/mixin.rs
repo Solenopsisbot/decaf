@@ -2237,7 +2237,9 @@ fn reader_rewritten_before_its_mixin_target_fails_closed() {
 }
 
 /// A mod that `breaks` the builtin MixinExtras version makes Fabric select another copy (or
-/// fail); Decaf runs only the builtin one, so the launch is refused.
+/// fail); Decaf runs only the builtin one, so the launch is refused. (hotspot-compat review:
+/// this used to nest a `mixinextras` 0.4.1 as well. Another provider of the id now refuses on
+/// its own, before the range is read, so the `breaks` range is tested without one.)
 #[test]
 fn mixinextras_breaks_range_refuses() {
     let work = work("mx-breaks");
@@ -2250,24 +2252,16 @@ fn mixinextras_breaks_range_refuses() {
     throw new AssertionError("OBSERVED ran");
 } }"#,
     )]);
-    let nested = jar(
-        json!({"schemaVersion":1,"id":"mixinextras","version":"0.4.1"}),
-        vec![],
-    );
     let modjar = rt.jar(
         "mx-breaks.jar",
         json!({"id":"mxuser","version":"1","depends":{"mixinextras":"*"},
                "breaks":{"mixinextras":">=0.5.0"},
-               "jars":[{"file":"META-INF/jars/mixinextras-fabric-0.4.1.jar"}],
                "mixins":["mx.mixins.json"],"entrypoints":{"main":["mx.Use::run"]}}),
         &["mx/Use"],
-        vec![
-            (
-                "mx.mixins.json",
-                br#"{"required":true,"package":"mx.mixin","mixins":[]}"#.to_vec(),
-            ),
-            ("META-INF/jars/mixinextras-fabric-0.4.1.jar", nested),
-        ],
+        vec![(
+            "mx.mixins.json",
+            br#"{"required":true,"package":"mx.mixin","mixins":[]}"#.to_vec(),
+        )],
     );
     let report = rt.launch(&[&modjar], "main", true, "");
     assert_eq!(report["verdict"], "refused", "{report}");

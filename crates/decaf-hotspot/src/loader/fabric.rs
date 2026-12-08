@@ -475,7 +475,39 @@ fn resolve(
             ),
         ));
     }
+    // hotspot-compat review: Fabric picks among every provider of `mixinextras` or its alias,
+    // the loader's own 0.5.5 included; Decaf runs only that one and does not model the pick.
+    // Any other provider, a root or nested at any depth, through `id` or `provides`, refuses.
+    // Mod-id order, so the reason is the same on every run.
+    if let Some((i, name)) = nodes.iter().find_map(|(i, _)| {
+        let jar = &providers[*i];
+        crate::mixin::mixinextras_provider(jar.fabric_id.as_deref(), &jar.fabric_provides)
+            .map(|name| (*i, name))
+    }) {
+        let jar = &providers[i];
+        return Err(Refusal::at(
+            "resolve",
+            format!(
+                "{}: mod {} {} provides {name}, so Fabric would choose between it and the \
+                 loader's own MixinExtras {}; Decaf runs only that one",
+                origins[i],
+                jar.fabric_id.as_deref().unwrap_or("jar"),
+                jar.fabric_version.as_deref().unwrap_or("?"),
+                crate::mixin::MIXINEXTRAS_VERSION
+            ),
+        ));
+    }
     steps.mark("graph");
+    // H7: Fabric adds configs in `getModsInternal()` order, which is mod-id order here. Read
+    // before any mod code runs (seed, config plugins): a `depends` or `breaks` range on either
+    // MixinExtras id that leaves the builtin copy out is a resolver answer, so it refuses here,
+    // at resolve; a `fabric.mod.json` the reader cannot take refuses at load as before.
+    let mixin_rows = crate::mixin::config_rows(&urls, nodes.iter().map(|(i, _)| *i), client)
+        .map_err(|e| match e {
+            crate::mixin::RowsError::MixinExtras(reason) => Refusal::at("resolve", reason),
+            crate::mixin::RowsError::Metadata(reason) => Refusal::at("load", reason),
+        })?;
+    steps.mark("mixin_rows");
     let links: Vec<_> = providers
         .iter()
         .enumerate()
@@ -626,7 +658,6 @@ fn resolve(
     }
     counted_classes.retain(|name| !refused_classes.contains(name));
     // H7: Fabric adds configs in `getModsInternal()` order, which is mod-id order here.
-    let mixin_rows = crate::mixin::config_rows(&urls, nodes.iter().map(|(i, _)| *i), client)?;
     steps.mark("state_and_rows");
     // Scale-2 (docs/hotspot/scale.md): the interpreter's work over the whole pack is done; from
     // here the JVM runs mod code, and the host's linked classes serve only what H4's models
@@ -1127,6 +1158,82 @@ mod tests {
                 Err(("resolve", format!("other requires {id}")))
             );
         }
+    }
+
+    /// hotspot-compat review: the alias id is read as `mixinextras` is, in `depends` and in
+    /// `breaks`, and any other provider of either id (top level or nested, through `id` or
+    /// `provides`) refuses at resolve; Decaf does not model which copy Fabric would pick.
+    #[test]
+    fn another_mixinextras_provider_or_an_alias_range_refuses_at_resolve() {
+        let dir = Archives::new().unwrap();
+        let alias = "com_github_llamalad7_mixinextras";
+        let staged = |paths: &[String]| {
+            prepare_staged(paths, "main", &[])
+                .map(|_| ())
+                .map_err(|r| (r.stage, r.reason))
+        };
+        // 1. `depends` alias "*" holds, but `breaks` alias ">=0.5.0" takes the builtin 0.5.5 in.
+        let breaker = root(
+            &dir,
+            "breaker",
+            json!({"id":"breaker","version":"1","depends":{alias:"*"},
+            "breaks":{alias:">=0.5.0"},"entrypoints":{"main":["x.Main"]}}),
+        );
+        let (stage, reason) = staged(&[breaker]).unwrap_err();
+        assert_eq!(stage, "resolve", "{reason}");
+        assert!(
+            reason.contains(&format!("breaks {alias} \">=0.5.0\""))
+                && reason.contains("MixinExtras 0.5.5"),
+            "{reason}"
+        );
+        // 2. A nested `mixinextras` 0.4.1 providing the alias, and a range only another copy
+        // could answer.
+        let old = archive(
+            json!({"id":"mixinextras","version":"0.4.1","provides":[alias]}),
+            &[],
+        );
+        let nester = archive(
+            json!({"id":"nester","version":"1","depends":{alias:">=0.6.0"},
+            "jars":[{"file":"META-INF/jars/mixinextras-fabric-0.4.1.jar"}],
+            "entrypoints":{"main":["x.Main"]}}),
+            &[("META-INF/jars/mixinextras-fabric-0.4.1.jar", &old)],
+        );
+        let file = dir.0.join("nester.jar");
+        fs::write(&file, nester).unwrap();
+        let (stage, reason) = staged(&[file.to_string_lossy().into_owned()]).unwrap_err();
+        assert_eq!(stage, "resolve", "{reason}");
+        assert!(reason.contains("mixinextras"), "{reason}");
+        // 3. A top-level mod that is not MixinExtras but provides `mixinextras`, at 0.9.0.
+        let fake = root(
+            &dir,
+            "fake_mx",
+            json!({"id":"fake_mx","version":"0.9.0","provides":["mixinextras"],
+            "entrypoints":{"main":["x.Fake"]}}),
+        );
+        let user = root(
+            &dir,
+            "user",
+            json!({"id":"user","version":"1","depends":{"mixinextras":"*"},
+            "entrypoints":{"main":["x.Main"]}}),
+        );
+        assert_eq!(
+            staged(&[user, fake.clone()]).unwrap_err(),
+            (
+                "resolve",
+                format!(
+                    "{fake}: mod fake_mx 0.9.0 provides mixinextras, so Fabric would choose \
+                     between it and the loader's own MixinExtras 0.5.5; Decaf runs only that one"
+                )
+            )
+        );
+        // Without a competing provider or a range on either id, nothing changes.
+        let plain = root(
+            &dir,
+            "plain",
+            json!({"id":"plain","version":"1","breaks":{alias:"<0.5.0"},
+            "entrypoints":{"main":["x.Main"]}}),
+        );
+        assert_eq!(staged(&[plain]), Ok(()));
     }
 
     #[test]

@@ -53,6 +53,23 @@ extern "system" fn counted_total(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
     })
 }
 
+/// Why [`config_rows`] gave no rows: a mod set whose MixinExtras is not the host's
+/// ([`mixinextras_matches`], a resolve-time refusal: Fabric's resolver is where the choice is
+/// made) or a `fabric.mod.json` the reader could not take (a load-time one).
+#[derive(Debug)]
+pub enum RowsError {
+    MixinExtras(String),
+    Metadata(String),
+}
+
+impl std::fmt::Display for RowsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MixinExtras(reason) | Self::Metadata(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// The four strings per config that `decaf.rt.mixin.Weaving.open` takes: mod id, config
 /// path, `fabric-compat` (or -1 when Decaf cannot compute Fabric's level) and the jar's
 /// index in `paths`. `order` lists the jars in `FabricLoader.getModsInternal()` order (mod
@@ -61,15 +78,15 @@ pub fn config_rows(
     paths: &[String],
     order: impl IntoIterator<Item = usize>,
     client: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, RowsError> {
     let indices: Vec<usize> = order.into_iter().collect();
-    let per_jar = |index: usize| -> Result<Vec<String>, String> {
+    let per_jar = |index: usize| -> Result<Vec<String>, RowsError> {
         let path = &paths[index];
-        let metadata = fabric_metadata(path)?;
+        let metadata = fabric_metadata(path).map_err(RowsError::Metadata)?;
         let Some(id) = metadata.get("id").and_then(Value::as_str) else {
             return Ok(Vec::new());
         };
-        mixinextras_matches(path, id, &metadata)?;
+        mixinextras_matches(path, id, &metadata).map_err(RowsError::MixinExtras)?;
         let compat = compat::level(&metadata).unwrap_or(-1);
         let configs = side_configs(&metadata, client);
         let mut out = Vec::with_capacity(configs.len() * 4);
@@ -91,7 +108,7 @@ pub fn config_rows(
         return Ok(rows);
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut results: Vec<Option<Result<Vec<String>, String>>> =
+    let mut results: Vec<Option<Result<Vec<String>, RowsError>>> =
         (0..indices.len()).map(|_| None).collect();
     let results_mu = std::sync::Mutex::new(&mut results);
     std::thread::scope(|scope| {
@@ -119,34 +136,76 @@ pub fn config_rows(
     Ok(rows)
 }
 
+/// The ids Fabric Loader 0.20.1's own nested MixinExtras answers to: its `id` and its one
+/// `provides` alias (`fabric-loader-0.20.1.jar`'s `META-INF/jars/mixinextras-fabric-0.5.5.jar`).
+pub(crate) const MIXINEXTRAS_IDS: [&str; 2] = ["mixinextras", "com_github_llamalad7_mixinextras"];
+
+/// The MixinExtras id a mod jar itself answers to, through its `id` or `provides`, or `None`.
+///
+/// hotspot-compat review: Fabric resolves those ids among every provider, the loader's own
+/// 0.5.5 included, and may pick another (a nested `mixinextras 0.4.1` providing the alias
+/// that a mod's range then needs, or `fake_mx` providing `mixinextras` at 0.9.0). Decaf runs
+/// only the host's copy and does not model that choice: any other provider refuses the
+/// launch at resolve. Compared without case, so a near-miss refuses too.
+pub(crate) fn mixinextras_provider<'a>(
+    id: Option<&'a str>,
+    provides: &'a [String],
+) -> Option<&'a str> {
+    id.into_iter()
+        .chain(provides.iter().map(String::as_str))
+        .find(|name| {
+            MIXINEXTRAS_IDS
+                .iter()
+                .any(|ours| name.eq_ignore_ascii_case(ours))
+        })
+}
+
 /// Refuse a mod set in which Fabric would run another MixinExtras than the host's.
 ///
-/// Fabric resolves `mixinextras` like any mod id: a mod that nests a newer copy replaces the
-/// builtin one, and a mod whose `depends` range leaves the builtin version out, or whose
-/// `breaks` range takes it in, selects another copy or fails. The host's MixinExtras is fixed on the parent class path
+/// Fabric resolves `mixinextras` and its alias like any mod id: another provider of either
+/// competes with the loader's own copy ([`mixinextras_provider`]), and a mod whose `depends`
+/// range for either id leaves the builtin version out, or whose `breaks` range takes it in,
+/// selects another copy or fails. The host's MixinExtras is fixed on the parent class path
 /// when the JVM starts, and H10's embedded launch shares that JVM, so Decaf cannot swap the
-/// copy per mod set; it refuses the launch instead of running the builtin copy silently.
+/// copy per mod set; it refuses the launch instead of running the builtin copy silently. A
+/// range `compat::admits` cannot read exactly refuses too.
 fn mixinextras_matches(path: &str, id: &str, metadata: &Value) -> Result<(), String> {
-    if id == "mixinextras" {
+    let provides: Vec<String> = metadata
+        .get("provides")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(name) = mixinextras_provider(Some(id), &provides) {
         let version = metadata
             .get("version")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        if compat::newer(version, MIXINEXTRAS_VERSION) != Some(false) {
-            return Err(format!(
-                "{path}: Fabric would run the bundled MixinExtras {version} (the newest copy \
-                 wins); Decaf runs only MixinExtras {MIXINEXTRAS_VERSION}"
-            ));
-        }
+            .unwrap_or("?");
+        return Err(format!(
+            "{path}: mod {id} {version} provides {name}, so Fabric would choose between it and \
+             the loader's own MixinExtras {MIXINEXTRAS_VERSION}; Decaf runs only that one"
+        ));
     }
     for (key, wanted) in [("depends", true), ("breaks", false)] {
-        if let Some(matcher) = metadata.get(key).and_then(|deps| deps.get("mixinextras"))
-            && compat::admits(matcher, MIXINEXTRAS_VERSION) != Some(wanted)
-        {
-            return Err(format!(
-                "{path}: mod {id} {key} mixinextras {matcher}, so Fabric would not run the \
-                 builtin MixinExtras {MIXINEXTRAS_VERSION}, the only one Decaf runs"
-            ));
+        let Some(entries) = metadata.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        for (dependency, matcher) in entries {
+            if MIXINEXTRAS_IDS
+                .iter()
+                .any(|ours| dependency.eq_ignore_ascii_case(ours))
+                && compat::admits(matcher, MIXINEXTRAS_VERSION) != Some(wanted)
+            {
+                return Err(format!(
+                    "{path}: mod {id} {key} {dependency} {matcher}, so Fabric would not run the \
+                     builtin MixinExtras {MIXINEXTRAS_VERSION}, the only one Decaf runs"
+                ));
+            }
         }
     }
     Ok(())
@@ -311,10 +370,28 @@ mod tests {
     fn only_the_hosts_mixinextras_runs() {
         let check =
             |id: &str, metadata: serde_json::Value| mixinextras_matches("m.jar", id, &metadata);
-        assert!(check("mixinextras", json!({"version": "0.5.4"})).is_ok());
-        assert!(check("mixinextras", json!({"version": "0.4.1"})).is_ok());
-        assert!(check("mixinextras", json!({"version": "0.9.0"})).is_err());
-        assert!(check("mixinextras", json!({"version": "${version}"})).is_err());
+        // hotspot-compat review: any other provider of either MixinExtras id refuses, older
+        // copies included (Fabric picks among providers; Decaf does not model the pick).
+        for version in ["0.5.4", "0.4.1", "0.5.5", "0.9.0", "${version}"] {
+            assert!(check("mixinextras", json!({"version": version})).is_err());
+        }
+        assert!(check("MixinExtras", json!({"version": "0.5.5"})).is_err());
+        assert!(check("com_github_llamalad7_mixinextras", json!({})).is_err());
+        assert!(check("fake_mx", json!({"provides": ["mixinextras"]})).is_err());
+        assert!(
+            check(
+                "fake_mx",
+                json!({"provides": ["com_github_llamalad7_mixinextras"]})
+            )
+            .is_err()
+        );
+        assert!(check("other", json!({"provides": ["something_else"]})).is_ok());
+        // Both ids are read alike in depends and breaks.
+        let alias = "com_github_llamalad7_mixinextras";
+        assert!(check("user", json!({"depends": {alias: "*"}})).is_ok());
+        assert!(check("user", json!({"depends": {alias: ">=0.6.0"}})).is_err());
+        assert!(check("user", json!({"breaks": {alias: ">=0.5.0"}})).is_err());
+        assert!(check("user", json!({"breaks": {alias: "<0.5.0"}})).is_ok());
         assert!(check("user", json!({"depends": {"mixinextras": ">=0.3.5"}})).is_ok());
         assert!(check("user", json!({"depends": {"mixinextras": ">=0.9.0"}})).is_err());
         assert!(check("user", json!({"depends": {"mixinextras": 5}})).is_err());
@@ -391,7 +468,7 @@ mod tests {
         for i in 0..8usize {
             let p = dir.join(format!("fail_{i}.jar"));
             match i {
-                // order[2] == 7 -> first error: incompatible bundled MixinExtras
+                // order[2] == 7 -> first error: another MixinExtras provider
                 7 => write_fabric_jar(
                     &p,
                     Some(&json!({"id": "mixinextras", "version": "0.9.0"}).to_string()),
@@ -409,9 +486,11 @@ mod tests {
         }
         let first_fail_path = &fail_paths[order[2]];
         for _ in 0..16 {
-            let err = config_rows(&fail_paths, order.iter().copied(), false).unwrap_err();
+            let err = config_rows(&fail_paths, order.iter().copied(), false)
+                .unwrap_err()
+                .to_string();
             assert!(
-                err.contains(first_fail_path) && err.contains("MixinExtras 0.9.0"),
+                err.contains(first_fail_path) && err.contains("mod mixinextras 0.9.0 provides"),
                 "expected first-in-order error for {first_fail_path}, got: {err}"
             );
         }
