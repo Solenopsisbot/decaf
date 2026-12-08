@@ -11,9 +11,10 @@
 //!    same jars at the same paths, and throws if they differ from the oracle's. The launch must
 //!    be `ran-clean` with nothing counted.
 //! 3. `probe.Counted` takes what stays counted (`getVersion` without an exact `Version` shim, a
-//!    built-in mod's metadata, a path, the metadata of a document with a duplicated root key, the
-//!    `toString` of a container whose version Fabric would re-spell) and the launch must count
-//!    exactly those.
+//!    built-in mod's metadata, a path, the `toString` of a container whose version Fabric would
+//!    re-spell) and the launch must count exactly those. A document with a duplicated root key
+//!    (`dup.json`: Fabric merges the two `custom` objects) is not in that launch: Decaf's one
+//!    `fabric.mod.json` reader (`fabric_json`) refuses it at `load`, which the test checks.
 //!
 //! The probe also checks, before anything else touches them, that a loader object keeps its
 //! identity under allocation pressure (no `System.gc()`), and that
@@ -314,7 +315,7 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
     );
 
     // Why the two extra cases are not exact: Fabric re-spells `2026.01.05`, and merges the two
-    // `custom` objects (serde would keep only the last).
+    // `custom` objects (serde would keep only the last; Decaf refuses the document, below).
     let extra = run_oracle(
         [("zeros", "zeros"), ("dup", "dup")]
             .iter()
@@ -469,9 +470,6 @@ public class Counted implements DedicatedServerModInitializer {
         kept = loader.getModContainer("modmeta_full").get().getRootPaths();
         kept = loader.getModContainer("fabricloader").get().getOrigin();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
-        // A repeated root key makes the document not exact, so even `containsCustomValue` (exact
-        // on a clean document) counts: Fabric merges both `custom` objects, serde keeps the last.
-        kept = loader.getModContainer("modmeta_dup").get().getMetadata().containsCustomValue("a");
         // A counted `String` cannot be a placeholder: the call throws once counted.
         try {
             kept = loader.getModContainer("modmeta_zeros").get().toString();
@@ -507,16 +505,23 @@ public class Counted implements DedicatedServerModInitializer {
         ));
     }
     fs::write(mods.join("full.jar"), jar(&entries)).unwrap();
-    let jars: Vec<PathBuf> = [
-        "full.jar",
-        "minimal.jar",
-        "emptyname.jar",
-        "zeros.jar",
-        "dup.jar",
-    ]
-    .iter()
-    .map(|name| mods.join(name))
-    .collect();
+    let jars: Vec<PathBuf> = ["full.jar", "minimal.jar", "emptyname.jar", "zeros.jar"]
+        .iter()
+        .map(|name| mods.join(name))
+        .collect();
+
+    // Fabric runs `dup.jar`, merging its two `custom` objects. Decaf does not model the merge
+    // and refuses the document at `load` rather than answer from one of them.
+    let with_dup: Vec<PathBuf> = jars.iter().cloned().chain([mods.join("dup.jar")]).collect();
+    let report = launch(&inputs, "main", &with_dup);
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert_eq!(report["stage"], "load", "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("dup.jar") && e.contains("\"custom\" appears twice")),
+        "{report}"
+    );
 
     let report = launch(&inputs, "main", &jars);
     assert_eq!(report["verdict"], "ran-clean", "{report}");
@@ -549,11 +554,6 @@ public class Counted implements DedicatedServerModInitializer {
             ),
             (
                 "net/fabricmc/loader/impl/metadata/V1ModMetadata#getAuthors()Ljava/util/Collection;"
-                    .to_owned(),
-                1
-            ),
-            (
-                "net/fabricmc/loader/impl/metadata/AbstractModMetadata#containsCustomValue(Ljava/lang/String;)Z"
                     .to_owned(),
                 1
             ),
