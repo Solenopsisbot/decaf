@@ -360,7 +360,9 @@ impl Pending {
         // Another process may be training this key: wait for it, but only within the budget.
         while lock.try_lock().is_err() {
             if began.elapsed() >= budget {
-                return Err(io::Error::other("the archive's lock stayed busy past the budget"));
+                return Err(io::Error::other(
+                    "the archive's lock stayed busy past the budget",
+                ));
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -663,7 +665,9 @@ mod tests {
         let (home, mut config, root) = selective_fixture();
         let log = home.path().join("launch.log");
         fs::write(&log, "the launch's own log").unwrap();
-        config.options.push(format!("-Xlog:class+load:file={}", log.display()));
+        config
+            .options
+            .push(format!("-Xlog:class+load:file={}", log.display()));
         let java = home.path().join("bin/java");
         fs::write(
             &java,
@@ -677,7 +681,10 @@ mod tests {
         fs::write(pending.list(), "java/lang/Object id: 0\n").unwrap();
         pending.publish(TEST_BUDGET).unwrap().expect("trained");
         let args = fs::read_to_string(home.path().join("args")).unwrap();
-        assert!(args.contains("-Xmx512m") && args.contains("-Xshare:dump"), "{args}");
+        assert!(
+            args.contains("-Xmx512m") && args.contains("-Xshare:dump"),
+            "{args}"
+        );
         assert!(!args.contains("-Xlog"), "{args}");
         assert_eq!(fs::read_to_string(&log).unwrap(), "the launch's own log");
     }
@@ -728,15 +735,25 @@ mod tests {
         let fresh = root.join(".tmpFRESH");
         fs::create_dir(&old).unwrap();
         fs::create_dir(&fresh).unwrap();
-        let day_and_a_bit = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
-        fs::File::open(&old).unwrap().set_modified(day_and_a_bit).unwrap();
+        let day_and_a_bit =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+        fs::File::open(&old)
+            .unwrap()
+            .set_modified(day_and_a_bit)
+            .unwrap();
         let pending = recording(&config, &root);
         assert!(!old.exists(), "a stale staging directory is removed");
-        assert!(fresh.exists(), "a recent one may belong to a running launch");
+        assert!(
+            fresh.exists(),
+            "a recent one may belong to a running launch"
+        );
         let stage = pending.stage.path().to_path_buf();
         *PENDING.lock().unwrap() = Some(pending);
         abandon();
-        assert!(!stage.exists(), "an abandoned recording leaves no directory");
+        assert!(
+            !stage.exists(),
+            "an abandoned recording leaves no directory"
+        );
         assert!(PENDING.lock().unwrap().is_none());
     }
 
