@@ -387,6 +387,51 @@ counted `#705` placeholder instead of a synthetic `UnknownClassCarrier`:
 - **`fabric/shogi-fabric-26.3-26.3.0.3.jar`** and **`oracle/shogi-neoforge-26.3-26.3.0.3.jar`**: both stay `MATCH`
   (each adds 1 honest `ByteBufCodecs#list()` count alongside `StreamCodec#dispatch`).
 
+### Round 5 unified allow-list gate board (`hotspot-gamemodels-r2`, rebased onto `d9efe1f1a`)
+
+Round 5 rebased `hotspot-gamemodels-r2` onto `origin/hotspot` (`d9efe1f1a`), derived `neoforge_game_classes` from the
+run kind (`main.rs`, `parity.rs`, `mod/src/{lib,client}.rs`, `loader/{fabric,neoforge}.rs`, `NativeJar::execute`),
+folded every bare `alloc_object` path (including kinds outside `requires_exact_shim`) into ONE explicit allow-list
+(`EXACT_SHIM_OBJECT_OVERRIDDEN` + `EXACT_SHIM_IDENTITY_OBJECT`, exact string literals rejecting `$+1`/`$01`), removed
+the runtime `isSafeFinalShim` fallback so `ClassRule::Unknown` kinds never bypass `UnknownClassCarrier`, strengthened
+`Carriers.isSafeFinalShim` (audit helper) to require `Facts`-declared `toString`/`equals`/`hashCode` bridge stubs,
+removed the `isJdkLibraryAdapter` / `$$Impl` wildcards from `Carriers.java` (materializing `HostKind::DeferredWork` as
+a real JDK `new CompletableFuture<>()` completed by `loader::neoforge::run_work`), added a monotonic `FACTS_EPOCH` and
+transitive ancestor/interface shim bits to `Carriers.Spec` so `Carriers.CACHE` never goes stale across sessions, and
+intercepted `Iterable#spliterator()` on bare shim iterables (`MappedRegistry` / `DefaultedMappedRegistry`) so
+`spliterator()` counts directly and returns a `#705` placeholder. Saved as `parity-hotspot-gamemodels-r5.json`:
+
+| Grade | Rebased R2 (`e6e55d26f`) | Round 3 (`13b5a12a7`) | Round 4 (`72c641000`) | Round 5 (`hotspot-gamemodels-r2`) |
+|---|---|---|---|---|
+| MATCH | 25 | 22 | 22 | **20** |
+| HOTSPOT_BETTER | 0 | 0 | 0 | 0 |
+| HOTSPOT_UNVERIFIED | 10 | 9 | 9 | **8** |
+| HOTSPOT_WORSE | 12 | 10 | 9 | **10** |
+| NOT_REACHED | 4 | 7 | 8 | **9** |
+| DIVERGENT | 18 | 21 | 21 | **22** |
+| INTERPRETER_CENSUS_BUG | 1 | 1 | 1 | 1 |
+| PROCESS_FAILURE | 0 | 0 | 0 | 0 |
+| UNSTABLE | 0 | 0 | 0 | 0 |
+
+Every one of the 6 rows whose stops or grade changed vs Round 4 is an honest result of the unified allow-list gate or
+the real `CompletableFuture` fix:
+
+- **`neoforge/BadOptimizations-2.4.1-26.3-forge.jar`**: `MATCH` → `HOTSPOT_WORSE` — `FMLLoader.getCurrent()`
+  (`HostKind::LoaderSingleton`, `ClassRule::Unknown`, `final` class inheriting `Object`'s `toString`/`equals`/`hashCode`)
+  now refuses cleanly instead of silently bare-allocating via the removed `isSafeFinalShim` fallback.
+- **`neoforge/sound-physics-remastered-neoforge-1.5.2+26.3.jar`**: `HOTSPOT_WORSE` → `HOTSPOT_WORSE` — same honest
+  refusal on `FMLLoader.getCurrent()`.
+- **`fabric/architectury-fabric-22.1.7.jar`**: `MATCH` → `NOT_REACHED` — `HostKind::FabricStaticIdentifier`
+  (`ClassRule::Unknown`, declared `final Identifier`) no longer bypasses `UnknownClassCarrier` via the removed fallback.
+- **`fabric/CustomPlayerModels-Fabric-26.3-0.6.27f.jar`**: `HOTSPOT_UNVERIFIED` → `DIVERGENT` — `HostKind::RegistryHolder`
+  (`Holder$Reference`, `E=0 H=0` on Fabric, declared sealed `Holder`) is not on the bare-alloc allow-list and refuses
+  cleanly.
+- **`fabric/runes-fabric-1.3.2+26.3.jar`**: `NOT_REACHED` → `NOT_REACHED` — `HostKind::GameValue` (`ClassRule::Unknown`,
+  declared `final SoundEvent`) no longer bypasses `UnknownClassCarrier` via the removed fallback.
+- **`neoforge/Jade-mc26.3-NeoForge-26.3.5.jar`**: `DIVERGENT` → `DIVERGENT` (improved) — the `Complete loading` refusal
+  on `DeferredWork declared CompletableFuture: no shim class` is gone now that `DeferredWork` materializes as a real JDK
+  `new CompletableFuture<>()`.
+
 ## Triage of the 7 December board
 
 Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section
