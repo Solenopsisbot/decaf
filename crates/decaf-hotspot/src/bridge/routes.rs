@@ -62,6 +62,10 @@ pub(super) struct Route {
     /// keeps in a field, so repeated reads are one Java object. The bridge encodes such an
     /// answer once per receiver (`State::stored_string`).
     pub(super) stored_string: bool,
+    /// The real member answers a `String` constant (an `ldc` literal, which the JVM interns), so
+    /// every call, on every receiver, is the one interned object a mod's own `"..."` literal is
+    /// too. The bridge encodes such an answer with `String#intern` (`Produced::Interned`).
+    pub(super) interned_string: bool,
 }
 
 /// What a route's model keeps of its arguments: listeners, consumers, deferred
@@ -261,6 +265,7 @@ impl Route {
                 && desc
                     == "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
             stored_string: stored_string(spec.kind, &spec.member),
+            interned_string: interned_string(spec.kind, &spec.member),
             kind: spec.kind,
             member: spec.member,
             result_code: result.as_bytes()[0],
@@ -836,6 +841,30 @@ const STORED_STRING_ACCESSORS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Accessors that answer an interned `String` constant, so their answer is one object across
+/// every receiver and equal (`==`) to the same literal in a mod's own class. Each was checked with
+/// `javap -c -p` on fabric-loader-0.20.1.jar (hotspot-modmeta review):
+/// - `V1ModMetadata.getType` is `ldc "fabric"; areturn`.
+/// - `BuiltinMetadataWrapper.getId` delegates to its parent `BuiltinModMetadata.getId`, a
+///   `getfield id`. The loader builds only two built-ins, and both ids are literals:
+///   `ModDiscoverer.createJavaMod` passes `ldc "java"`, and `MinecraftGameProvider.getGameId` is
+///   `ldc "minecraft"`. A built-in's `getName` is not listed: the `java` one is
+///   `System.getProperty("java.vm.name")`, which is not interned.
+const INTERNED_STRING_ACCESSORS: &[(&str, &str)] = &[
+    ("net/fabricmc/loader/impl/metadata/V1ModMetadata", "getType"),
+    (
+        "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper",
+        "getId",
+    ),
+];
+
+/// Whether a route's answer is an interned `String` constant (see `Route::interned_string`).
+fn interned_string(kind: RouteKind, member: &MethodRef) -> bool {
+    kind == RouteKind::Virtual
+        && member.descriptor == "()Ljava/lang/String;"
+        && INTERNED_STRING_ACCESSORS.contains(&(member.owner.as_str(), member.name.as_str()))
+}
+
 /// Whether a route's answer is a `String` the real JVM keeps in a field (see
 /// `Route::stored_string`): a `String` field read, or a listed accessor.
 fn stored_string(kind: RouteKind, member: &MethodRef) -> bool {
@@ -1185,7 +1214,7 @@ mod tests {
     /// Everything a call reads of a route.
     fn summary(r: &Route) -> String {
         format!(
-            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {:?} {} {:?} {} {}",
+            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {:?} {} {:?} {} {} {}",
             r.kind,
             r.member,
             r.params,
@@ -1202,6 +1231,7 @@ mod tests {
             r.interface_member,
             r.registration_returns_value,
             r.stored_string,
+            r.interned_string,
         )
     }
 
