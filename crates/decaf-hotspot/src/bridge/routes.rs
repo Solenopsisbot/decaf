@@ -10,7 +10,6 @@
 use crate::facts::Facts;
 use horizon_native_java::hotspot_api::{Access, Routes as ModelRoutes};
 use horizon_native_java::{HostKind, MethodRef, Value};
-use jni::signature::TypeSignature;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::{Arc, OnceLock};
@@ -208,25 +207,10 @@ pub(super) struct Models {
 /// descriptor. [`Routes`] runs it for every row when the row enters the table, so building the
 /// route later, at its first call, cannot fail (see [`Routes::get`]).
 fn shape(kind: RouteKind, desc: &str) -> Result<(Vec<String>, String), String> {
-    let (params, result) = match kind {
-        RouteKind::Static | RouteKind::Virtual => {
-            if !desc.starts_with('(') {
-                return Err(format!("invalid method descriptor {desc}"));
-            }
-            TypeSignature::from_str(desc).map_err(|e| e.to_string())?;
-            crate::facts::split_method(desc)
-        }
-        RouteKind::StaticField | RouteKind::InstanceField => {
-            TypeSignature::from_str(format!("(){desc}")).map_err(|e| e.to_string())?;
-            (Vec::new(), desc.to_owned())
-        }
-    };
-    // `Route::new` reads each type's first byte. A descriptor the parser accepts never has an
-    // empty type, but this keeps a panic out of a first call even if that changed.
-    if result.is_empty() || params.iter().any(String::is_empty) {
-        return Err(format!("invalid descriptor {desc}"));
-    }
-    Ok((params, result))
+    crate::facts::validate_member_descriptor(
+        matches!(kind, RouteKind::StaticField | RouteKind::InstanceField),
+        desc,
+    )
 }
 
 impl Route {
@@ -444,17 +428,15 @@ impl Direct {
     }
 }
 
-/// Where a row's member text lives.
-enum Text {
-    /// `Facts::members[i]`: a row of the table the session was installed with.
-    Fact(u32),
-    /// Its own copy: a table given as specs (`State::with_routes`) or a row linked later.
-    Own(Box<MethodRef>),
-}
+/// Two-level chunk size for lazily allocated [`Route`] slots over [`Facts`].
+/// 256 slots per chunk turns H3's ~169k rows (~6.5 MiB eager) into ~663 chunk
+/// pointers (~10.6 KiB empty), allocating only chunks whose routes are called.
+const CHUNK_SHIFT: usize = 8;
+const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 
-struct Row {
+struct ExtraRow {
     kind: RouteKind,
-    text: Text,
+    member: Box<MethodRef>,
     /// The route, built the first time its ID is read.
     route: OnceLock<Arc<Route>>,
 }
@@ -492,50 +474,91 @@ impl Hasher for Prehashed {
     }
 }
 
+#[inline]
+fn kind_of(field: bool, is_static: bool) -> RouteKind {
+    match (field, is_static) {
+        (false, false) => RouteKind::Virtual,
+        (false, true) => RouteKind::Static,
+        (true, false) => RouteKind::InstanceField,
+        (true, true) => RouteKind::StaticField,
+    }
+}
+
+#[inline]
+fn kind_flags(kind: RouteKind) -> (bool, bool) {
+    match kind {
+        RouteKind::Virtual => (false, false),
+        RouteKind::Static => (false, true),
+        RouteKind::InstanceField => (true, false),
+        RouteKind::StaticField => (true, true),
+    }
+}
+
+type RouteChunk = OnceLock<Box<[OnceLock<Option<Arc<Route>>>]>>;
+
 #[derive(Default)]
 pub(super) struct Routes {
     facts: Arc<Facts>,
-    rows: Vec<Row>,
-    by_member: MemberIndex,
+    /// Number of rows backed directly by `facts.try_member(0..fact_len)`.
+    fact_len: usize,
+    /// Two-level sparse cache of lazily-built [`Route`]s for `0..fact_len`.
+    fact_chunks: Vec<RouteChunk>,
+    /// Lazily-built member index used only when `facts` has no pre-built mmap hash table.
+    owned_fact_index: OnceLock<MemberIndex>,
+    #[cfg(test)]
+    collide_facts: bool,
+    /// Rows added via `from_table` or `link()`, indexed at `fact_len + i`.
+    extra_rows: Vec<ExtraRow>,
+    extra_by_member: MemberIndex,
 }
 
 impl Routes {
-    /// The table of a session's facts: row `i` is `facts.member(i)`, as the shim generator
-    /// numbered them. Every row is validated here, as an eagerly built table was; only the
-    /// route each row builds waits for its first call.
+    /// The table of a session's facts: row `i` is `facts.try_member(i)`, as the shim generator
+    /// numbered them. Every row is validated here (or pre-validated when written to the
+    /// checksum-verified mmap'd `facts.bin` cache); only the route each row builds waits for its
+    /// first call.
     pub(super) fn from_facts(facts: Arc<Facts>) -> Result<Self, String> {
         let count = facts.member_count();
-        let mut routes = Self {
-            facts: Arc::clone(&facts),
-            rows: Vec::with_capacity(count),
-            by_member: MemberIndex::with_capacity(count),
-        };
-        // A descriptor's shape depends on nothing else, so each distinct interned descriptor is
-        // checked once per kind (bit 1 = method, bit 2 = field). The first failing row is still
-        // the one reported: a failure is never remembered.
-        let mut checked = vec![0u8; facts.string_count()];
-        for (index, m) in facts.members().enumerate() {
-            let kind = match (m.field, m.is_static) {
-                (false, false) => RouteKind::Virtual,
-                (false, true) => RouteKind::Static,
-                (true, false) => RouteKind::InstanceField,
-                (true, true) => RouteKind::StaticField,
-            };
-            let id = routes.next_id()?;
-            let bit = if matches!(kind, RouteKind::Static | RouteKind::Virtual) {
-                1u8
-            } else {
-                2u8
-            };
-            let slot = &mut checked[m.desc_id as usize];
-            if *slot & bit == 0 {
-                shape(kind, m.desc)?;
-                *slot |= bit;
-            }
-            let index = u32::try_from(index).map_err(|e| e.to_string())?;
-            routes.push(id, kind, Text::Fact(index));
+        if count > 0 {
+            i32::try_from(count - 1).map_err(|e| e.to_string())?;
         }
-        Ok(routes)
+        if !facts.is_routes_validated() {
+            // A descriptor's shape depends on nothing else, so each distinct interned descriptor is
+            // checked once per kind (bit 1 = method, bit 2 = field). The first failing row is still
+            // the one reported: a failure is never remembered.
+            let mut checked = vec![0u8; facts.string_count()];
+            for i in 0..count {
+                let m = facts
+                    .try_member(i)
+                    .ok_or_else(|| format!("corrupted facts member row {i}"))?;
+                let kind = kind_of(m.field, m.is_static);
+                let bit = if matches!(kind, RouteKind::Static | RouteKind::Virtual) {
+                    1u8
+                } else {
+                    2u8
+                };
+                let slot = checked
+                    .get_mut(m.desc_id as usize)
+                    .ok_or_else(|| format!("corrupted facts descriptor id {}", m.desc_id))?;
+                if *slot & bit == 0 {
+                    shape(kind, m.desc)?;
+                    *slot |= bit;
+                }
+            }
+        }
+        let num_chunks = count.div_ceil(CHUNK_SIZE);
+        let mut fact_chunks = Vec::with_capacity(num_chunks);
+        fact_chunks.resize_with(num_chunks, OnceLock::new);
+        Ok(Self {
+            facts,
+            fact_len: count,
+            fact_chunks,
+            owned_fact_index: OnceLock::new(),
+            #[cfg(test)]
+            collide_facts: false,
+            extra_rows: Vec::new(),
+            extra_by_member: MemberIndex::default(),
+        })
     }
 
     pub(super) fn from_table(table: impl IntoIterator<Item = RouteSpec>) -> Result<Self, String> {
@@ -548,77 +571,134 @@ impl Routes {
 
     /// The route with this ID, built on its first read.
     pub(super) fn get(&self, id: i32) -> Option<&Arc<Route>> {
-        let row = self.rows.get(id as usize)?;
-        Some(row.route.get_or_init(|| {
-            let (owner, name, descriptor) = self.text(row);
+        if id < 0 {
+            return None;
+        }
+        let idx = id as usize;
+        if idx < self.fact_len {
+            let chunk = self.fact_chunks[idx >> CHUNK_SHIFT].get_or_init(|| {
+                let len = (self.fact_len - ((idx >> CHUNK_SHIFT) << CHUNK_SHIFT)).min(CHUNK_SIZE);
+                (0..len)
+                    .map(|_| OnceLock::new())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+            let slot = &chunk[idx & (CHUNK_SIZE - 1)];
+            return slot
+                .get_or_init(|| {
+                    let m = self.facts.try_member(idx)?;
+                    let spec = RouteSpec {
+                        kind: kind_of(m.field, m.is_static),
+                        member: MethodRef {
+                            owner: m.owner.into(),
+                            name: m.name.into(),
+                            descriptor: m.desc.into(),
+                        },
+                    };
+                    Route::new(spec).ok().map(Arc::new)
+                })
+                .as_ref();
+        }
+        let extra = self.extra_rows.get(idx - self.fact_len)?;
+        Some(extra.route.get_or_init(|| {
             let spec = RouteSpec {
-                kind: row.kind,
-                member: MethodRef {
-                    owner: owner.into(),
-                    name: name.into(),
-                    descriptor: descriptor.into(),
-                },
+                kind: extra.kind,
+                member: (*extra.member).clone(),
             };
-            // `shape` accepted this kind and descriptor when the row entered the table, and it
-            // is the only fallible step of `Route::new`.
             Arc::new(Route::new(spec).expect("a row's descriptor is validated when it is added"))
         }))
     }
 
     /// How many routes the table holds.
     pub(super) fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    fn text<'a>(&'a self, row: &'a Row) -> (&'a str, &'a str, &'a str) {
-        match &row.text {
-            Text::Fact(index) => {
-                let m = self.facts.member(*index as usize);
-                (m.owner, m.name, m.desc)
-            }
-            Text::Own(m) => (&m.owner, &m.name, &m.descriptor),
-        }
+        self.fact_len + self.extra_rows.len()
     }
 
     fn next_id(&self) -> Result<i32, String> {
-        i32::try_from(self.rows.len()).map_err(|e| e.to_string())
+        i32::try_from(self.len()).map_err(|e| e.to_string())
     }
 
-    /// Add a validated row as `id` (the next position), and make it its member's
-    /// first row if no earlier row has the same member.
-    fn push(&mut self, id: i32, kind: RouteKind, text: Text) {
-        debug_assert_eq!(id as usize, self.rows.len());
-        self.rows.push(Row {
-            kind,
-            text,
-            route: OnceLock::new(),
-        });
-        let (owner, name, desc) = self.text(&self.rows[id as usize]);
-        let hash = self.by_member.hash(kind, owner, name, desc);
-        // The new row is not indexed yet, so it cannot find itself.
-        if self.find(hash, kind, owner, name, desc).is_some() {
-            return;
-        }
-        match self.by_member.first.entry(hash) {
-            std::collections::hash_map::Entry::Occupied(_) => {
-                self.by_member.overflow.push((hash, id));
+    fn fact_index(&self) -> &MemberIndex {
+        self.owned_fact_index.get_or_init(|| {
+            let mut idx = MemberIndex::with_capacity(self.fact_len);
+            #[cfg(test)]
+            {
+                idx.collide = self.collide_facts;
             }
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(id);
+            for i in 0..self.fact_len {
+                let Some(m) = self.facts.try_member(i) else {
+                    continue;
+                };
+                let kind = kind_of(m.field, m.is_static);
+                let hash = idx.hash(kind, m.owner, m.name, m.desc);
+                if self
+                    .find_in_fact_index(&idx, hash, kind, m.owner, m.name, m.desc)
+                    .is_some()
+                {
+                    continue;
+                }
+                let id = i as i32;
+                match idx.first.entry(hash) {
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        idx.overflow.push((hash, id));
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(id);
+                    }
+                }
             }
-        }
+            idx
+        })
     }
 
-    fn find(&self, hash: u64, kind: RouteKind, owner: &str, name: &str, desc: &str) -> Option<i32> {
+    fn find_in_fact_index(
+        &self,
+        idx: &MemberIndex,
+        hash: u64,
+        kind: RouteKind,
+        owner: &str,
+        name: &str,
+        desc: &str,
+    ) -> Option<i32> {
         let matches = |id: i32| {
-            let row = &self.rows[id as usize];
-            row.kind == kind && self.text(row) == (owner, name, desc)
+            let Some(m) = self.facts.try_member(id as usize) else {
+                return false;
+            };
+            kind_of(m.field, m.is_static) == kind
+                && (m.owner, m.name, m.desc) == (owner, name, desc)
         };
-        let first = *self.by_member.first.get(&hash)?;
+        let first = *idx.first.get(&hash)?;
         if matches(first) {
             return Some(first);
         }
-        self.by_member
+        idx.overflow
+            .iter()
+            .find(|(h, id)| *h == hash && matches(*id))
+            .map(|(_, id)| *id)
+    }
+
+    fn find_in_extra(
+        &self,
+        hash: u64,
+        kind: RouteKind,
+        owner: &str,
+        name: &str,
+        desc: &str,
+    ) -> Option<i32> {
+        let matches = |id: i32| {
+            let row = &self.extra_rows[id as usize - self.fact_len];
+            row.kind == kind
+                && (
+                    row.member.owner.as_str(),
+                    row.member.name.as_str(),
+                    row.member.descriptor.as_str(),
+                ) == (owner, name, desc)
+        };
+        let first = *self.extra_by_member.first.get(&hash)?;
+        if matches(first) {
+            return Some(first);
+        }
+        self.extra_by_member
             .overflow
             .iter()
             .find(|(h, id)| *h == hash && matches(*id))
@@ -626,14 +706,69 @@ impl Routes {
     }
 
     fn lookup(&self, kind: RouteKind, owner: &str, name: &str, desc: &str) -> Option<i32> {
-        let hash = self.by_member.hash(kind, owner, name, desc);
-        self.find(hash, kind, owner, name, desc)
+        if self.fact_len > 0 {
+            let use_mapped = {
+                #[cfg(test)]
+                {
+                    !self.collide_facts && self.facts.has_member_hash()
+                }
+                #[cfg(not(test))]
+                {
+                    self.facts.has_member_hash()
+                }
+            };
+            if use_mapped {
+                let (field, is_static) = kind_flags(kind);
+                if let Some(id) = self
+                    .facts
+                    .lookup_member(field, is_static, owner, name, desc)
+                {
+                    return Some(id as i32);
+                }
+            } else {
+                let idx = self.fact_index();
+                let hash = idx.hash(kind, owner, name, desc);
+                if let Some(id) = self.find_in_fact_index(idx, hash, kind, owner, name, desc) {
+                    return Some(id);
+                }
+            }
+        }
+        if !self.extra_rows.is_empty() {
+            let hash = self.extra_by_member.hash(kind, owner, name, desc);
+            if let Some(id) = self.find_in_extra(hash, kind, owner, name, desc) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     fn append(&mut self, spec: RouteSpec) -> Result<i32, String> {
         let id = self.next_id()?;
         shape(spec.kind, &spec.member.descriptor)?;
-        self.push(id, spec.kind, Text::Own(Box::new(spec.member)));
+        let kind = spec.kind;
+        self.extra_rows.push(ExtraRow {
+            kind,
+            member: Box::new(spec.member),
+            route: OnceLock::new(),
+        });
+        let row = self.extra_rows.last().unwrap();
+        let (owner, name, desc) = (
+            row.member.owner.as_str(),
+            row.member.name.as_str(),
+            row.member.descriptor.as_str(),
+        );
+        let hash = self.extra_by_member.hash(kind, owner, name, desc);
+        if self.find_in_extra(hash, kind, owner, name, desc).is_some() {
+            return Ok(id);
+        }
+        match self.extra_by_member.first.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                self.extra_by_member.overflow.push((hash, id));
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(id);
+            }
+        }
         Ok(id)
     }
 
@@ -1081,24 +1216,17 @@ mod tests {
         let (eager_routes, first) = eager(&facts).expect("an eager table");
         let mut lazy = Routes::from_facts(Arc::clone(&facts)).expect("a lazy table");
         if collide {
-            let mut colliding = Routes {
-                facts: Arc::clone(&facts),
-                by_member: MemberIndex {
-                    collide: true,
-                    ..MemberIndex::default()
-                },
-                ..Routes::default()
-            };
-            for (index, m) in facts.members().enumerate() {
-                let id = colliding.next_id().unwrap();
-                colliding.push(id, spec_of(m).kind, Text::Fact(index as u32));
-            }
-            lazy = colliding;
+            lazy.collide_facts = true;
+            lazy.extra_by_member.collide = true;
         }
         assert_eq!(lazy.len(), eager_routes.len());
         assert!(
-            lazy.rows.iter().all(|row| row.route.get().is_none()),
-            "nothing is built at install"
+            lazy.fact_chunks.iter().all(|chunk| chunk.get().is_none()),
+            "no route chunk is allocated at install"
+        );
+        assert!(
+            lazy.owned_fact_index.get().is_none(),
+            "fallback member index is not built eagerly at install"
         );
         for (id, route) in eager_routes.iter().enumerate() {
             assert_eq!(
@@ -1262,5 +1390,60 @@ mod tests {
         assert_eq!(routes.link(virtual_route("external", "()I")).unwrap(), 3);
         assert_eq!(routes.link(virtual_route("external", "()I")).unwrap(), 3);
         assert!(routes.link(virtual_route("bad", "I")).is_err());
+    }
+
+    /// Blocking #2 defence in depth: even if a crafted `facts.bin` has a valid checksum and
+    /// `HEADER_FLAG_ROUTES_VALIDATED` set alongside a corrupt descriptor, lazy `Routes::get`
+    /// returns `None` cleanly instead of panicking.
+    #[test]
+    fn lazy_route_get_handles_corrupt_forged_facts_bin_without_panicking() {
+        let _env_guard = crate::facts::ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let txt = dir.path().join("facts.txt");
+        let cache = dir.path().join("cache");
+        std::fs::write(&txt, "M 0x0001 probe/Owner ok ()V\n").unwrap();
+        let prev_cache = std::env::var_os("DECAF_CACHE_DIR");
+        let prev_off = std::env::var_os("DECAF_FACTS_CACHE");
+        unsafe {
+            std::env::remove_var("DECAF_FACTS_CACHE");
+            std::env::set_var("DECAF_CACHE_DIR", &cache);
+        }
+        let seeded = Facts::read(txt.to_str().unwrap()).unwrap();
+        assert!(seeded.is_routes_validated());
+        let bin_file = std::fs::read_dir(cache.join("facts"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "factsbin"))
+            .expect("cached factsbin");
+        let mut raw = std::fs::read(&bin_file).unwrap();
+        // Restore env before assertions.
+        unsafe {
+            match prev_cache {
+                Some(v) => std::env::set_var("DECAF_CACHE_DIR", v),
+                None => std::env::remove_var("DECAF_CACHE_DIR"),
+            }
+            if let Some(v) = prev_off {
+                std::env::set_var("DECAF_FACTS_CACHE", v);
+            }
+        }
+        let off_strings = u32::from_le_bytes(raw[60..64].try_into().unwrap()) as usize;
+        let str_len = u32::from_le_bytes(raw[32..36].try_into().unwrap()) as usize;
+        let rel = raw[off_strings..off_strings + str_len]
+            .windows(3)
+            .position(|w| w == b"()V")
+            .expect("()V in string table");
+        raw[off_strings + rel..off_strings + rel + 3].copy_from_slice(b"XXX");
+        // Re-sign checksum so MappedFacts::open accepts it and exercises Routes::get defence in depth.
+        let forged = dir.path().join("forged.factsbin");
+        Facts::resign_binary_for_test(&mut raw);
+        std::fs::write(&forged, &raw).unwrap();
+        let forged_facts = Arc::new(Facts::open_binary_for_test(&forged).unwrap());
+        assert!(forged_facts.is_routes_validated());
+        let routes = Routes::from_facts(forged_facts).unwrap();
+        assert!(
+            routes.get(0).is_none(),
+            "corrupt descriptor must return None, not panic"
+        );
     }
 }

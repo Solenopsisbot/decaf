@@ -76,6 +76,30 @@ public final class Bridge {
      */
     public static native int declaredRoute(String declaringClass, String name, String descriptor);
 
+    /**
+     * Check whether {@code internalName} is a shim class of surface {@code digest} using Rust's
+     * mmap'd facts table: {@code 1} (shim), {@code 0} (not a shim), or {@code -1} if no bridge
+     * session with matching {@code digest} is installed.
+     */
+    public static native int isShim(String digest, String internalName);
+
+    private static volatile boolean isShimLinked;
+
+    /** Called by Rust from {@code register_on} once {@link #isShim} is bound via JNI. */
+    private static void nativesRegistered() {
+        isShimLinked = true;
+    }
+
+    static int tryIsShim(String digest, String internalName) {
+        if (!isShimLinked || digest == null) return -1;
+        try {
+            return isShim(digest, internalName);
+        } catch (UnsatisfiedLinkError e) {
+            isShimLinked = false;
+            return -1;
+        }
+    }
+
     public static native Refused refuseConstructor(int member, String externalSuperclass);
 
     /** Crossing benchmarks: an empty native, and one that reads a long and returns one. */
@@ -104,6 +128,7 @@ public final class Bridge {
     /** Called by Rust after closing native admission, while the owner is still attached. */
     private static void shutdown() {
         closed = true;
+        isShimLinked = false;
         REAPER.interrupt();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         boolean interrupted = false;

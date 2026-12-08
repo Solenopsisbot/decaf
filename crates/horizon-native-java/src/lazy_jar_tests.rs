@@ -703,3 +703,167 @@ fn a_refused_read_inside_the_model_poisons_its_session() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn linked_resources_deduplicated_preserve_markers_and_precedence() {
+    let dir = scratch("dedup-res");
+    let primary_path = write(
+        &dir,
+        "primary.jar",
+        &jar(
+            b"primary",
+            &[
+                entry(
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"p","version":"1"}"#.to_vec(),
+                    true,
+                ),
+                entry("shared.txt", b"from-primary".to_vec(), true),
+                entry("primary_only.txt", b"p".to_vec(), true),
+            ],
+        ),
+    );
+    let first_path = write(
+        &dir,
+        "first.jar",
+        &jar(
+            b"first",
+            &[
+                entry("shared.txt", b"from-first".to_vec(), true),
+                entry("linked_shared.txt", b"first-wins".to_vec(), true),
+                entry("module-info.class", Vec::new(), true),
+            ],
+        ),
+    );
+    let second_path = write(
+        &dir,
+        "second.jar",
+        &jar(
+            b"second",
+            &[
+                entry("linked_shared.txt", b"second-loses".to_vec(), true),
+                entry("second_only.txt", b"s2".to_vec(), true),
+            ],
+        ),
+    );
+    let primary = NativeJar::from_path_lazy(&primary_path).unwrap();
+    let first = NativeJar::from_path_lazy(&first_path).unwrap();
+    let second = NativeJar::from_path_lazy(&second_path).unwrap();
+
+    let mut host = primary.seed_host(StdHost::default());
+    host.link_jar("first", &first).unwrap();
+    host.link_jar("second", &second).unwrap();
+
+    // Exact jar-resource markers are preserved without duplicating into host.resources.
+    assert_eq!(host.resource("shared.txt"), Some("jar-resource/shared.txt"));
+    assert_eq!(
+        host.resource("linked_shared.txt"),
+        Some("jar-resource/linked_shared.txt")
+    );
+    assert_eq!(
+        host.resource("second_only.txt"),
+        Some("jar-resource/second_only.txt")
+    );
+    assert!(
+        !host.resources.contains_key("linked_shared.txt"),
+        "linked resources should live once in linked_classes"
+    );
+    assert!(
+        !host.resource_bytes.contains_key("second_only.txt"),
+        "linked resource bytes should live once in linked_classes"
+    );
+    // Precedence: primary beats first, first beats second.
+    assert_eq!(
+        host.linked_classes
+            .resource_payload("linked_shared.txt")
+            .unwrap()
+            .as_slice(),
+        b"first-wins"
+    );
+    assert_eq!(
+        host.linked_classes
+            .resource_payload("second_only.txt")
+            .unwrap()
+            .as_slice(),
+        b"s2"
+    );
+    assert_eq!(host.jar_module_descriptor(), Some(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rehome_after_resolve_preserves_dormant_classes_and_resources() {
+    let dir = scratch("rehome");
+    let root_path = write(&dir, "root.jar", &jar(b"root", &mod_entries()));
+    let dep_entries = vec![
+        entry(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"lazydemo_dep","version":"1.0"}"#.to_vec(),
+            true,
+        ),
+        entry(
+            "dep/Helper.class",
+            class_bytes("dep/Helper", &"x".repeat(4096)),
+            true,
+        ),
+        entry(
+            "assets/lazydemo_dep/lang/en_us.json",
+            br#"{"key":"value"}"#.to_vec(),
+            true,
+        ),
+    ];
+    let dep_path = write(&dir, "dep.jar", &jar(b"dep", &dep_entries));
+    let (mut root, mut host) = std::thread::spawn(move || {
+        let mut root = NativeJar::from_path_lazy(&root_path).unwrap();
+        let dep = NativeJar::from_path_lazy(&dep_path).unwrap();
+        let mut host = root.seed_host(StdHost::default());
+        host.link_jar("dep", &dep).unwrap();
+        host.make_linked_classes_dormant();
+        root.make_classes_dormant();
+        (root, host)
+    })
+    .join()
+    .unwrap();
+
+    let lang = "assets/lazydemo_dep/lang/en_us.json";
+    let expected_root_classes: Vec<_> = root.classes.keys().map(|k| k.to_string()).collect();
+    let expected_linked_classes: Vec<_> = host
+        .linked_classes
+        .classes
+        .keys()
+        .map(|k| k.to_string())
+        .collect();
+    let expected_marker = host.resource(lang).map(str::to_owned);
+    let expected_payload = host
+        .linked_classes
+        .resource_payload(lang)
+        .unwrap()
+        .as_slice()
+        .to_vec();
+
+    rehome_after_resolve(&mut root, &mut host);
+
+    let after_root_classes: Vec<_> = root.classes.keys().map(|k| k.to_string()).collect();
+    let after_linked_classes: Vec<_> = host
+        .linked_classes
+        .classes
+        .keys()
+        .map(|k| k.to_string())
+        .collect();
+    assert_eq!(after_root_classes, expected_root_classes);
+    assert_eq!(after_linked_classes, expected_linked_classes);
+    assert_eq!(host.resource(lang), expected_marker.as_deref());
+    assert_eq!(
+        host.linked_classes
+            .resource_payload(lang)
+            .unwrap()
+            .as_slice(),
+        expected_payload.as_slice()
+    );
+    // Reviving a dormant linked class still parses identically from its rehomed JarSource.
+    for name in &after_linked_classes {
+        let cf = host.linked_classes.get(name).unwrap();
+        assert_eq!(cf.name, *name);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

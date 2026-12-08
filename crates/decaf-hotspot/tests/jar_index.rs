@@ -62,3 +62,48 @@ fn jar_index_answers_what_url_class_loader_answers() {
         "{stdout}"
     );
 }
+
+#[test]
+fn fabric_parent_first_matches_reference() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let java = root.join("java");
+    let scratch = root
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("scratch")
+        .join(format!("parent-first-{}", std::process::id()));
+    let classes = scratch.join("classes");
+    std::fs::create_dir_all(&classes).unwrap();
+    let javac = Command::new("javac")
+        .args(["--release", "25", "-nowarn", "-sourcepath"])
+        .arg(&java)
+        .arg("-d")
+        .arg(&classes)
+        .arg(java.join("decaf/rt/fabric/FabricClassLoader.java"))
+        .arg(java.join("decaf/rt/fabric/fixtures/ParentFirstProbe.java"))
+        .output()
+        .expect("javac");
+    assert!(
+        javac.status.success(),
+        "{}",
+        String::from_utf8_lossy(&javac.stderr)
+    );
+    let out = Command::new("java")
+        .arg("-cp")
+        .arg(&classes)
+        .arg("decaf.rt.fabric.ParentFirstProbe")
+        .output()
+        .expect("java");
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    eprintln!("{stdout}");
+    assert!(stdout.contains("identical"), "{stdout}");
+}

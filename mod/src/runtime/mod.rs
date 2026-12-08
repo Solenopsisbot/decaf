@@ -6071,19 +6071,15 @@ impl StdHost {
     ) -> Result<usize, NativeError> {
         let id = id.into();
         self.try_record_loaded_mod(jar, nested)?;
-        let added = Arc::make_mut(&mut self.linked_classes).link_jar(id.clone(), jar)?;
-        // A real loader's class path also resolves resources and service
-        // descriptors from the selected sibling. Merge each once in class
-        // path order; unselected Jar-in-Jar copies never reach this method.
-        for (name, marker) in &jar.resources {
-            self.resources
-                .entry(name.clone())
-                .or_insert_with(|| marker.clone());
-        }
-        for (name, bytes) in &jar.resource_bytes {
-            self.resource_bytes
-                .entry(name.clone())
-                .or_insert_with(|| bytes.clone());
+        // Linked resources live once in `linked_classes` (preserving jar markers and
+        // first-wins order); `StdHost::resource`, `resource_stream`, `jar_module_descriptor`
+        // and `fabric_builtin_pack` all consult `linked_classes` after primary resources.
+        let added =
+            Arc::make_mut(&mut self.linked_classes).link_jar_with_markers(id.clone(), jar, true)?;
+        for (name, bytes) in jar.resource_bytes.range::<str, _>((
+            std::ops::Bound::Included("META-INF/services/"),
+            std::ops::Bound::Excluded("META-INF/services0"),
+        )) {
             if let Some(service) = name.strip_prefix("META-INF/services/")
                 && !service.is_empty()
                 && !service.contains('/')
@@ -9578,7 +9574,12 @@ impl Host for StdHost {
     }
 
     fn jar_module_descriptor(&self) -> Option<bool> {
-        reflect_override::module_descriptor_in(&self.resources)
+        reflect_override::module_descriptor_in_names(
+            self.resources
+                .keys()
+                .map(String::as_str)
+                .chain(self.linked_classes.resource_names()),
+        )
     }
 
     fn neoforge_attachments(
@@ -11330,7 +11331,10 @@ impl Host for StdHost {
             r,
             args,
             self.own_mod_id.as_deref(),
-            self.resources.keys().map(String::as_str),
+            self.resources
+                .keys()
+                .map(String::as_str)
+                .chain(self.linked_classes.resource_names()),
         ) {
             fabric_builtin_pack::Call::Other => {}
             fabric_builtin_pack::Call::Counted => return self.unknown_host_call(r),
@@ -23105,9 +23109,9 @@ pub struct LinkedClassTable {
     /// Plan #2: the names are `Arc<str>` shared with [`Self::jars`], the Mixin config sets
     /// and the jar they were linked from, instead of three `String` copies.
     classes: BTreeMap<Arc<str>, LinkedClass>,
-    /// The class names each jar declared, kept so a jar stays a named row
-    /// even when every class it holds is shadowed by an earlier jar.
-    jars: BTreeMap<String, BTreeSet<Arc<str>>>,
+    /// Registered jar identities, kept so a jar stays a named row even when
+    /// every class it holds is shadowed by an earlier jar.
+    jars: BTreeSet<String>,
     /// Service providers the linked jars' own `META-INF/services` files
     /// declare, keyed by service. A real class path exposes them to
     /// `ServiceLoader`; the bounded host still never scans the process class
@@ -23116,7 +23120,10 @@ pub struct LinkedClassTable {
     providers: usize,
     /// Each linked jar's resources by name, with the marker the host answers
     /// for them (`linked_resources.rs`).
-    resources: BTreeMap<String, (String, ResourceBytes)>,
+    resources: BTreeMap<Arc<str>, (String, ResourceBytes)>,
+    /// Rare marker-only resources from linked jars that had no stored bytes
+    /// (e.g., `module-info.class` or oversized resources).
+    marker_only_resources: BTreeMap<String, String>,
     /// Per-jar `data/` resource layers with Fabric metadata for datapack recipe/tag ordering.
     data_layers: Vec<pack_order::JarDataLayer>,
     /// Per-linked-jar Mixin configs, config sides, cached config plugins, and declared
@@ -23149,6 +23156,7 @@ pub struct LinkedClassTable {
 pub use jar_classes::{jar_class_reparse_trace, jar_class_reparses};
 #[doc(hidden)]
 pub use jar_classes::{LazyParseCheck, lazy_parse_equivalence};
+pub use interface_mixins::release_unused_mixin_meta;
 pub use pool_text::release_unused as release_unused_pool_text;
 
 /// Scale-2: how many dormant linked classes were parsed again ([`ClassFile::reparse`]).
@@ -23240,9 +23248,18 @@ impl LinkedClassTable {
         id: impl Into<String>,
         jar: &NativeJar,
     ) -> Result<usize, NativeError> {
+        self.link_jar_with_markers(id, jar, false)
+    }
+
+    pub(crate) fn link_jar_with_markers(
+        &mut self,
+        id: impl Into<String>,
+        jar: &NativeJar,
+        use_jar_markers: bool,
+    ) -> Result<usize, NativeError> {
         let id = id.into();
         if self.metadata_only {
-            self.link_resources(&id, jar);
+            self.link_resources_with_markers(&id, jar, use_jar_markers);
             self.link_services(jar);
             return Ok(0);
         }
@@ -23253,7 +23270,7 @@ impl LinkedClassTable {
                 .slots()
                 .map(|(name, class)| (Arc::clone(name), class.clone())),
         )?;
-        self.link_resources(&id, jar);
+        self.link_resources_with_markers(&id, jar, use_jar_markers);
         self.link_services(jar);
         let configs = jar.mixin_configs();
         if !configs.is_empty() {
@@ -23377,25 +23394,32 @@ impl LinkedClassTable {
         classes: impl IntoIterator<Item = (Arc<str>, jar_classes::JarClass)>,
     ) -> Result<usize, NativeError> {
         let id = id.into();
-        if self.jars.contains_key(&id) {
+        if self.jars.contains(&id) {
             return Err(NativeError::Metadata(format!(
                 "linked jar {id} is already registered; register each jar once"
             )));
         }
-        let table = classes
-            .into_iter()
-            .filter(|(name, _)| !is_platform_class(name))
-            .collect::<BTreeMap<_, _>>();
-        let added = table
-            .keys()
-            .filter(|name| !self.classes.contains_key(*name))
-            .count();
         if self.jars.len() + 1 > Self::MAX_JARS {
             return Err(NativeError::Metadata(format!(
                 "linked class table cannot hold more than {} jars",
                 Self::MAX_JARS
             )));
         }
+        let mut fresh: Vec<(Arc<str>, jar_classes::JarClass)> = Vec::new();
+        let mut seen_new: fx_hash::FxHashMap<Arc<str>, usize> = fx_hash::FxHashMap::default();
+        for (name, class) in classes {
+            if is_platform_class(&name) || self.classes.contains_key(&*name) {
+                continue;
+            }
+            if let Some(&idx) = seen_new.get(&name) {
+                fresh[idx].1 = class;
+            } else {
+                let idx = fresh.len();
+                seen_new.insert(Arc::clone(&name), idx);
+                fresh.push((name, class));
+            }
+        }
+        let added = fresh.len();
         if self.classes.len() + added > Self::MAX_CLASSES {
             return Err(NativeError::Metadata(format!(
                 "linked class table cannot hold more than {} classes",
@@ -23403,20 +23427,11 @@ impl LinkedClassTable {
             )));
         }
         // An earlier jar's class keeps the name; later jars only add what the class path has
-        // not resolved yet. Every row shares the one name the table holds (plan #2).
-        let mut names = BTreeSet::new();
-        for (name, class) in table {
-            let shared = match self.classes.get_key_value(&*name) {
-                Some((held, _)) => Arc::clone(held),
-                None => {
-                    self.classes
-                        .insert(Arc::clone(&name), LinkedClass::new(class));
-                    name
-                }
-            };
-            names.insert(shared);
+        // not resolved yet.
+        for (name, class) in fresh {
+            self.classes.insert(name, LinkedClass::new(class));
         }
-        self.jars.insert(id, names);
+        self.jars.insert(id);
         self.bump_cache_id();
         Ok(added)
     }
@@ -23570,7 +23585,7 @@ impl LinkedClassTable {
 
     /// The jar identities this table holds, in registration order.
     pub fn jar_ids(&self) -> impl Iterator<Item = &str> {
-        self.jars.keys().map(String::as_str)
+        self.jars.iter().map(String::as_str)
     }
 
     /// How many jars are registered.
@@ -23600,6 +23615,266 @@ impl LinkedClassTable {
     pub fn provider_count(&self) -> usize {
         self.providers
     }
+}
+
+/// Re-allocate the surviving resident state of `root` and `host` contiguously on
+/// the current thread's allocator arena after resolve drops its temporary parses,
+/// invoking `on_old_dropped` immediately after the old tables and global interners
+/// are released so the caller can return freed resolve arenas to the OS before the
+/// compact tables are rebuilt.
+///
+/// Resolve interleaves tens of megabytes of short-lived parsed classes and
+/// worker-thread allocations with the much smaller dormant tables kept for the
+/// lifetime of the VM, pinning pages in glibc arenas even after `malloc_trim`.
+/// Staging all temporary names and summary text in one contiguous buffer (which
+/// glibc backs with direct `mmap` and `munmap`s on drop), dropping the old
+/// copies, sweeping `pool_text` and `MIXIN_META`, calling `on_old_dropped`, and
+/// rebuilding the dormant summaries densely on the caller's clean arena lets the
+/// OS reclaim the freed resolve and parse-worker arenas without changing any
+/// observable value.
+pub fn rehome_after_resolve_with(
+    root: &mut NativeJar,
+    host: &mut StdHost,
+    on_old_dropped: impl FnOnce(),
+) {
+    use std::collections::HashMap;
+
+    let mut sources: HashMap<usize, Arc<jar_bytes::JarSource>> = HashMap::new();
+    let mut res_seen: HashMap<usize, ResourceBytes> = HashMap::new();
+    let mut strings = jar_classes::RehomeStrings::default();
+
+    // 1. Extract `host.linked_classes` onto this thread's arena without retaining
+    //    any `PoolText` references from dormant summaries.
+    let old_linked = &*host.linked_classes;
+    let linked_metadata_only = old_linked.metadata_only;
+    let linked_cache_id = old_linked.cache_id;
+    let linked_providers = old_linked.providers;
+    let mut extracted_linked_classes = Vec::with_capacity(old_linked.classes.len());
+    for (name, entry) in &old_linked.classes {
+        let name_idx = strings.push(name);
+        let extracted = entry.class.extract_for_rehome(&mut sources, &mut strings);
+        extracted_linked_classes.push((name_idx, entry.in_mixin_config_jar, entry.dormant, extracted));
+    }
+    let new_jars: BTreeSet<String> = old_linked.jars.iter().cloned().collect();
+    let new_services: BTreeMap<String, Vec<String>> = old_linked
+        .services
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let new_linked_resources: BTreeMap<Arc<str>, (String, ResourceBytes)> = old_linked
+        .resources
+        .iter()
+        .map(|(name, (marker, bytes))| {
+            (
+                Arc::from(name.as_ref()),
+                (marker.clone(), bytes.rehome(&mut sources, &mut res_seen)),
+            )
+        })
+        .collect();
+    let new_marker_only_resources: BTreeMap<String, String> = old_linked
+        .marker_only_resources
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let new_data_layers: Vec<pack_order::JarDataLayer> = old_linked
+        .data_layers
+        .iter()
+        .map(|layer| pack_order::JarDataLayer {
+            link_id: layer.link_id.clone(),
+            fabric_mod_id: layer.fabric_mod_id.clone(),
+            resource_load_order: layer.resource_load_order.clone(),
+            data_namespaces: layer.data_namespaces.iter().cloned().collect(),
+            data_namespaces_unknown: layer.data_namespaces_unknown,
+            resources: layer
+                .resources
+                .iter()
+                .map(|(k, v)| (k.clone(), v.rehome(&mut sources, &mut res_seen)))
+                .collect(),
+        })
+        .collect();
+    let extracted_mixin_configs: Vec<(
+        Vec<MixinConfig>,
+        BTreeMap<String, MixinSide>,
+        (usize, usize),
+        mixin_plugins::ConfigPlugins,
+        mixin_plugins::ConfigPlugins,
+    )> = old_linked
+        .mixin_configs
+        .iter()
+        .map(|set| {
+            (
+                set.configs.clone(),
+                set.config_sides.clone(),
+                strings.push_iter(set.classes.iter().map(Arc::as_ref)),
+                set.server_plugins.clone(),
+                set.client_plugins.clone(),
+            )
+        })
+        .collect();
+    let new_platform_mixin_classes: BTreeSet<String> = old_linked
+        .platform_mixin_config_classes
+        .iter()
+        .cloned()
+        .collect();
+    let new_mixin_annotated: std::sync::OnceLock<Arc<LinkedMixinDetails>> =
+        if let Some(existing) = old_linked.mixin_annotated.get() {
+            let copied: LinkedMixinDetails = existing
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_ref().map(|d| Arc::new((**d).clone()))))
+                .collect();
+            std::sync::OnceLock::from(Arc::new(copied))
+        } else {
+            std::sync::OnceLock::new()
+        };
+
+    // 2. Extract `root` onto this thread's arena without retaining `PoolText`.
+    let mut extracted_root_classes = Vec::with_capacity(root.classes.len());
+    for (name, slot) in root.classes.slots() {
+        let name_idx = strings.push(name);
+        let extracted = slot.extract_for_rehome(&mut sources, &mut strings);
+        extracted_root_classes.push((name_idx, extracted));
+    }
+    let new_root_shell = NativeJar {
+        classes: jar_classes::JarClasses::default(),
+        resources: root.resources.clone(),
+        resource_bytes: root
+            .resource_bytes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.rehome(&mut sources, &mut res_seen)))
+            .collect(),
+        data_namespaces: root.data_namespaces.clone(),
+        data_namespaces_unknown: root.data_namespaces_unknown,
+        fabric_id: root.fabric_id.clone(),
+        fabric_version: root.fabric_version.clone(),
+        fabric_provides: root.fabric_provides.clone(),
+        neoforge_id: root.neoforge_id.clone(),
+        neoforge_version: root.neoforge_version.clone(),
+        required_mods: root.required_mods.clone(),
+        client_side_only: root.client_side_only,
+        fabric_entrypoints: root.fabric_entrypoints.clone(),
+        neoforge_entrypoints: root.neoforge_entrypoints.clone(),
+        source_hash: root.source_hash,
+        source_path: root.source_path.clone(),
+        native_id: root.native_id.clone(),
+        native_declarations: root.native_declarations.clone(),
+        class_annotation_warnings: root.class_annotation_warnings.clone(),
+        server_config_plugins: Arc::new(std::sync::OnceLock::new()),
+        client_config_plugins: Arc::new(std::sync::OnceLock::new()),
+        server_failed_required_targets: Arc::new(std::sync::OnceLock::new()),
+        client_failed_required_targets: Arc::new(std::sync::OnceLock::new()),
+        meta_cache: Arc::new(interface_mixins::JarMetaCache::default()),
+    };
+
+    // 3. Deep-clone `host` onto this thread's arena, rehoming every `Arc` payload
+    //    and detaching the old `linked_classes`.
+    let mut new_host = host.clone();
+    new_host.linked_classes = Arc::new(LinkedClassTable::default());
+    new_host.game_block_classes = Arc::new((*host.game_block_classes).clone());
+    new_host.persistent_static_fields = Arc::new((*host.persistent_static_fields).clone());
+    new_host.persistent_initialized_classes =
+        Arc::new((*host.persistent_initialized_classes).clone());
+    new_host.resource_bytes = host
+        .resource_bytes
+        .iter()
+        .map(|(k, v)| (k.clone(), v.rehome(&mut sources, &mut res_seen)))
+        .collect();
+    new_host.primary_data_layer = host
+        .primary_data_layer
+        .iter()
+        .map(|(k, v)| (k.clone(), v.rehome(&mut sources, &mut res_seen)))
+        .collect();
+    new_host.data_pack_layers = host
+        .data_pack_layers
+        .iter()
+        .map(|(id, map)| {
+            (
+                id.clone(),
+                map.iter()
+                    .map(|(k, v)| (k.clone(), v.rehome(&mut sources, &mut res_seen)))
+                    .collect(),
+            )
+        })
+        .collect();
+    new_host.resource_streams = host
+        .resource_streams
+        .iter()
+        .map(|(k, (b, pos))| (k.clone(), (b.rehome(&mut sources, &mut res_seen), *pos)))
+        .collect();
+
+    // 4. Drop old `host` and `root` (and all old parse/resolve arena allocations,
+    //    `PoolText` references, and `MIXIN_META` references), sweep both global
+    //    interners, and let the caller trim freed arenas before rebuilding.
+    drop(sources);
+    drop(res_seen);
+    *host = new_host;
+    *root = new_root_shell;
+    pool_text::release_unused();
+    interface_mixins::release_unused_mixin_meta();
+    on_old_dropped();
+
+    // 5. Rebuild dormant classes densely on this clean arena, re-interning kept summary text.
+    let mut new_linked_classes = BTreeMap::new();
+    for (name_idx, in_mixin_config_jar, dormant, extracted) in extracted_linked_classes {
+        new_linked_classes.insert(
+            Arc::from(strings.get(name_idx)),
+            LinkedClass {
+                class: jar_classes::JarClass::from_rehomed(extracted, &strings),
+                in_mixin_config_jar,
+                dormant,
+            },
+        );
+    }
+    let new_mixin_configs: Vec<LinkedMixinConfigSet> = extracted_mixin_configs
+        .into_iter()
+        .map(
+            |(configs, config_sides, class_names, server_plugins, client_plugins)| {
+                let classes: BTreeSet<Arc<str>> = strings
+                    .get_range(class_names)
+                    .map(|name| {
+                        new_linked_classes
+                            .get_key_value(name)
+                            .map(|(held, _)| Arc::clone(held))
+                            .unwrap_or_else(|| Arc::from(name))
+                    })
+                    .collect();
+                LinkedMixinConfigSet {
+                    configs,
+                    config_sides,
+                    classes,
+                    server_plugins,
+                    client_plugins,
+                }
+            },
+        )
+        .collect();
+    host.linked_classes = Arc::new(LinkedClassTable {
+        metadata_only: linked_metadata_only,
+        classes: new_linked_classes,
+        jars: new_jars,
+        services: new_services,
+        providers: linked_providers,
+        resources: new_linked_resources,
+        marker_only_resources: new_marker_only_resources,
+        data_layers: new_data_layers,
+        mixin_configs: new_mixin_configs,
+        platform_mixin_config_classes: new_platform_mixin_classes,
+        cache_id: linked_cache_id,
+        mixin_annotated: new_mixin_annotated,
+        linked_meta: interface_mixins::LinkedMetaMemo::default(),
+        linked_mixin_indexes: interface_mixins::LinkedMixinIndexCache::default(),
+        linked_package_prefixes: [std::sync::OnceLock::new(), std::sync::OnceLock::new()],
+    });
+    for (name_idx, extracted) in extracted_root_classes {
+        root.classes.insert(
+            Arc::from(strings.get(name_idx)),
+            jar_classes::JarClass::from_rehomed(extracted, &strings),
+        );
+    }
+}
+
+/// Convenience wrapper over [`rehome_after_resolve_with`] with no mid-pass callback.
+pub fn rehome_after_resolve(root: &mut NativeJar, host: &mut StdHost) {
+    rehome_after_resolve_with(root, host, || {});
 }
 
 #[derive(Debug, Clone, Default)]

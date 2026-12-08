@@ -536,15 +536,18 @@ public final class CacheProbe {
                 .elementStream().filter(InvokeInstruction.class::isInstance)
                 .map(InvokeInstruction.class::cast).findFirst().orElseThrow();
 
-        // 1) Lazy load, clear, and reload of ShimFields.Index.overridden.
+        // 1) Lazy load, clear, and reload of ShimFields.Index.classes and .overridden.
         try (var parent = new URLClassLoader(new URL[] {shimJar.toUri().toURL()}, null)) {
             ShimFields.Index idx = ShimFields.index(parent, digest);
+            if (idx.hasClasses() || idx.hasOverridden()) {
+                throw new AssertionError("ShimFields.Index tables must be loaded lazily");
+            }
             if (!Boolean.FALSE.equals(idx.classes().get("shimprobe/BaseShim"))
                     || !Boolean.TRUE.equals(idx.classes().get("shimprobe/IfaceShim"))) {
                 throw new AssertionError("unexpected ShimFields classes map: " + idx.classes());
             }
-            if (idx.hasOverridden()) {
-                throw new AssertionError("ShimFields.Index.overridden must be loaded lazily");
+            if (!idx.hasClasses() || idx.hasOverridden()) {
+                throw new AssertionError("only classes map should be loaded before routedOwner()");
             }
             var inputs = new ClassInputs(parent::getResource);
             var sf = new ShimFields(parent, parent, inputs, idx);
@@ -556,8 +559,8 @@ public final class CacheProbe {
                 throw new AssertionError("overridden set should be loaded after routedOwner()");
             }
             sf.clearTransientCaches();
-            if (idx.hasOverridden()) {
-                throw new AssertionError("clearTransientCaches() must clear overridden set");
+            if (idx.hasClasses() || idx.hasOverridden()) {
+                throw new AssertionError("clearTransientCaches() must clear classes and overridden tables");
             }
             String reloaded = sf.routedOwner(tickCall);
             if (!"shimprobe/BaseShim".equals(reloaded) || !idx.hasOverridden()) {

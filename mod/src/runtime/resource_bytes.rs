@@ -56,6 +56,22 @@ impl ResourceBytes {
     pub(crate) fn from_jar(bytes: JarBytes) -> Self {
         Self(Arc::new(bytes))
     }
+
+    /// Re-allocate this payload on the current thread's allocator arena,
+    /// preserving sharing across maps that point to the same underlying bytes.
+    pub(crate) fn rehome(
+        &self,
+        sources: &mut std::collections::HashMap<usize, Arc<crate::runtime::jar_bytes::JarSource>>,
+        seen: &mut std::collections::HashMap<usize, Self>,
+    ) -> Self {
+        let key = Arc::as_ptr(&self.0) as usize;
+        if let Some(existing) = seen.get(&key) {
+            return existing.clone();
+        }
+        let fresh = Self(Arc::new(self.0.rehome(sources)));
+        seen.insert(key, fresh.clone());
+        fresh
+    }
 }
 
 impl Deref for ResourceBytes {

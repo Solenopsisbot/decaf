@@ -131,20 +131,19 @@ fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<(Installation, JLongArray<'
         ),
     ];
     let mut facts = Facts::default();
+    facts.set_full_surface_digest(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
     // Return the Identifier through a Java stub the fixture can instantiate.
-    facts
-        .classes
-        .insert("net/minecraft/resources/Identifier".into(), Shim::default());
-    facts.classes.insert(
-        "net/minecraft/network/chat/MutableComponent".into(),
+    facts.insert_class("net/minecraft/resources/Identifier", Shim::default());
+    facts.insert_class(
+        "net/minecraft/network/chat/MutableComponent",
         Shim::default(),
     );
     // A concrete shim class that is not final: its placeholder is a generated subclass.
-    facts
-        .classes
-        .insert("net/minecraft/core/Vec3i".into(), Shim::default());
-    facts.classes.insert(
-        "net/fabricmc/api/EnvType".into(),
+    facts.insert_class("net/minecraft/core/Vec3i", Shim::default());
+    facts.insert_class(
+        "net/fabricmc/api/EnvType",
         Shim {
             is_enum: true,
             constants: vec!["CLIENT".into(), "SERVER".into()],
@@ -791,6 +790,26 @@ mod tests {
                 panic!("{}", crate::java_error(env));
             }
         };
+        // Regression check for Bridge.isShimLinked: calling tryIsShim before register_on must
+        // return -1 without throwing and must NOT latch isShimLinked to false permanently once
+        // register_on binds natives inside scope().
+        {
+            let d = env
+                .new_string("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .unwrap();
+            let n = env.new_string("net/minecraft/core/Vec3i").unwrap();
+            let pre_reg = env
+                .call_static_method(
+                    "decaf/rt/Bridge",
+                    "tryIsShim",
+                    "(Ljava/lang/String;Ljava/lang/String;)I",
+                    &[JValue::Object(&d), JValue::Object(&n)],
+                )
+                .and_then(|v| v.i())
+                .unwrap_or_else(|_| panic!("{}", crate::java_error(&mut env)));
+            assert_eq!(pre_reg, -1, "tryIsShim before register_on must return -1");
+            assert!(!env.exception_check().unwrap());
+        }
         let result = thread::scope(|threads| {
             super::super::scope(&mut env, |env| {
                 // `Refused` logs itself through the sandbox's natives.
@@ -1079,6 +1098,112 @@ mod tests {
                     assert!(s.pinned_object(first).is_some());
                     assert_eq!(s.model_pin_count(), 1);
                 });
+                // Blocking #1: Bridge.isShim answers from Rust's facts table normally and returns
+                // -1 cleanly (without deadlocking or unwinding) when called re-entrantly while
+                // STATE is locked or THREAD_CONTEXT is InCall.
+                {
+                    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+                    fn call_is_shim(
+                        env: &mut JNIEnv<'_>,
+                        d: Option<&str>,
+                        name: Option<&str>,
+                    ) -> i32 {
+                        let d_obj = match d {
+                            Some(s) => jni::objects::JObject::from(env.new_string(s).unwrap()),
+                            None => jni::objects::JObject::null(),
+                        };
+                        let n_obj = match name {
+                            Some(s) => jni::objects::JObject::from(env.new_string(s).unwrap()),
+                            None => jni::objects::JObject::null(),
+                        };
+                        let ans = env
+                            .call_static_method(
+                                "decaf/rt/Bridge",
+                                "isShim",
+                                "(Ljava/lang/String;Ljava/lang/String;)I",
+                                &[JValue::Object(&d_obj), JValue::Object(&n_obj)],
+                            )
+                            .and_then(|v| v.i())
+                            .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                        assert!(!env.exception_check().unwrap());
+                        ans
+                    }
+                    assert_eq!(
+                        call_is_shim(env, Some(digest), Some("net/minecraft/core/Vec3i")),
+                        1
+                    );
+                    // Also check tryIsShim specifically: must answer 1/0 after register_on even
+                    // though tryIsShim was already called before register_on above.
+                    {
+                        let d_obj = env.new_string(digest).unwrap();
+                        let shim_name = env.new_string("net/minecraft/core/Vec3i").unwrap();
+                        let non_shim = env.new_string("not/A/Shim").unwrap();
+                        let yes = env
+                            .call_static_method(
+                                "decaf/rt/Bridge",
+                                "tryIsShim",
+                                "(Ljava/lang/String;Ljava/lang/String;)I",
+                                &[JValue::Object(&d_obj), JValue::Object(&shim_name)],
+                            )
+                            .and_then(|v| v.i())
+                            .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                        let no = env
+                            .call_static_method(
+                                "decaf/rt/Bridge",
+                                "tryIsShim",
+                                "(Ljava/lang/String;Ljava/lang/String;)I",
+                                &[JValue::Object(&d_obj), JValue::Object(&non_shim)],
+                            )
+                            .and_then(|v| v.i())
+                            .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                        assert_eq!(
+                            yes, 1,
+                            "tryIsShim must not stay latched false after register_on"
+                        );
+                        assert_eq!(
+                            no, 0,
+                            "tryIsShim must answer 0 for non-shim after register_on"
+                        );
+                    }
+                    assert_eq!(call_is_shim(env, Some(digest), Some("not/A/Shim")), 0);
+                    assert_eq!(
+                        call_is_shim(env, Some("wrong"), Some("net/minecraft/core/Vec3i")),
+                        -1
+                    );
+                    assert_eq!(
+                        call_is_shim(env, None, Some("net/minecraft/core/Vec3i")),
+                        -1
+                    );
+                    assert_eq!(call_is_shim(env, Some(digest), None), -1);
+                    // Re-entrancy case 1: JNI upcall while STATE.lock() is held on the same thread.
+                    let reentrant_under_lock =
+                        with(|_| call_is_shim(env, Some(digest), Some("net/minecraft/core/Vec3i")));
+                    assert_eq!(
+                        reentrant_under_lock, -1,
+                        "Bridge.isShim must return -1 instead of deadlocking while STATE is held"
+                    );
+                    // Re-entrancy case 2: THREAD_CONTEXT is InCall even without holding STATE.
+                    let prev_ctx =
+                        super::super::THREAD_CONTEXT.replace(super::super::ThreadContext::InCall);
+                    let reentrant_in_call =
+                        call_is_shim(env, Some(digest), Some("net/minecraft/core/Vec3i"));
+                    super::super::THREAD_CONTEXT.set(prev_ctx);
+                    assert_eq!(
+                        reentrant_in_call, -1,
+                        "Bridge.isShim must return -1 while THREAD_CONTEXT is InCall"
+                    );
+                }
+
+                // Plan #9: non-capturing ConstantCallSite fast path + capturing slow path + altMetafactory,
+                // plus SITES GC-shrink after ModClassLoader unload and concurrent keyOf stress.
+                call(env, "checkLambdaFastAndSlowPaths", "()V", &[]);
+                let scratch_str = env.new_string(out.to_str().unwrap()).unwrap();
+                call(
+                    env,
+                    "checkLambdaSiteGcAndConcurrency",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&scratch_str)],
+                );
                 // Lambdas a mod crosses are given back when the JVM collects them:
                 // neither side's table grows with the number crossed.
                 let crossed = with(|s| s.lambdas_crossed());

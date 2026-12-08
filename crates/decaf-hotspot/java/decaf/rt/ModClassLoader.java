@@ -75,7 +75,8 @@ public class ModClassLoader extends URLClassLoader {
     private final ClassFile plainClassFile = ClassFile.of();
     private final java.util.concurrent.ConcurrentHashMap<ClassDesc, ClassHierarchyResolver.ClassHierarchyInfo> hierarchyCache =
             new java.util.concurrent.ConcurrentHashMap<>();
-    private final ClassHierarchyResolver hierarchyBase = ClassHierarchyResolver.ofResourceParsing(this)
+    private final ClassHierarchyResolver hierarchyBase = ClassHierarchyResolver
+            .ofResourceParsing(this::openHierarchyResource)
             .orElse(ClassHierarchyResolver.defaultResolver())
             .orElse(desc -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object));
     private final ClassFile rewriteClassFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(type -> {
@@ -152,7 +153,7 @@ public class ModClassLoader extends URLClassLoader {
         String shimDigest = readFullSurfaceDigest(factsPath);
         if (shimDigest != null) {
             var shimIndex = ShimFields.index(parent, shimDigest);
-            shims = shimIndex.classes();
+            shims = null;
             fullFields = new ShimFields(this, parent, inputs, shimIndex);
             return;
         }
@@ -199,7 +200,7 @@ public class ModClassLoader extends URLClassLoader {
         if (shimDigest != null) {
             enumConstants.clear();
             var shimIndex = ShimFields.index(parent, shimDigest);
-            shims = shimIndex.classes();
+            shims = null;
             fullFields = new ShimFields(this, parent, inputs, shimIndex);
             return;
         }
@@ -311,6 +312,24 @@ public class ModClassLoader extends URLClassLoader {
             if (in != null) return in;
         }
         return ClassInputs.open(url);
+    }
+
+    /**
+     * Internal hierarchy stream provider for {@link #rewriteClass}: uses {@link #openResource}
+     * rather than {@link #getResourceAsStream} so Decaf's own bytecode rewriter does not pin
+     * {@code URLJarFile} entries in the JDK's global {@code JarFileFactory} cache. Mods never
+     * observe this stream.
+     */
+    private InputStream openHierarchyResource(ClassDesc desc) {
+        if (!desc.isClassOrInterface()) return null;
+        String descriptor = desc.descriptorString();
+        URL url = getResource(descriptor.substring(1, descriptor.length() - 1) + ".class");
+        if (url == null) return null;
+        try {
+            return openResource(url);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private Class<?> find(String name) throws ClassNotFoundException {
@@ -470,9 +489,22 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     @Override public void close() throws IOException {
+        IOException first = null;
         rewriteCache.flush();
-        if (index != null) index.close();
-        super.close();
+        if (index != null) {
+            try {
+                index.close();
+            } catch (IOException e) {
+                first = e;
+            }
+        }
+        try {
+            super.close();
+        } catch (IOException e) {
+            if (first == null) first = e;
+            else first.addSuppressed(e);
+        }
+        if (first != null) throw first;
     }
 
     /**
@@ -489,13 +521,27 @@ public class ModClassLoader extends URLClassLoader {
         return url == JarIndex.UNKNOWN ? super.findResource(name) : url;
     }
 
-    /** Route {@code findResources} through {@link JarIndex} too so {@code super.ucp} stays closed. */
+    /**
+     * Route {@code findResources} through {@link JarIndex} too so {@code super.ucp} stays closed.
+     *
+     * <p>{@code getResourceAsStream} is intentionally inherited from {@link URLClassLoader}
+     * (default {@code useCaches = true}), matching both Fabric Knot's {@code DynamicURLClassLoader}
+     * and NeoForge FML's {@code ModuleClassLoader} ({@code ClassLoader.getResourceAsStream} on
+     * {@code jar:file:...!/entry} URLs). Decaf's own internal class reads ({@link ShimFields},
+     * {@link ClassInputs}, {@link #openHierarchyResource}) use {@link #openResource}.
+     */
     @Override
     public Enumeration<URL> findResources(String name) throws IOException {
         JarIndex idx = this.index;
         if (idx == null || JarIndex.checking()) return super.findResources(name);
         Enumeration<URL> found = idx.findAll(name);
         return found == null ? super.findResources(name) : found;
+    }
+
+    /** Number of JarFile handles currently cached in {@link #index}'s LRU (0 when none/released). */
+    int openJarCount() {
+        JarIndex idx = this.index;
+        return idx == null ? 0 : idx.openJarCount();
     }
 
     /**
@@ -589,7 +635,7 @@ public class ModClassLoader extends URLClassLoader {
      */
     private boolean definesItself(String internalName) {
         return definesItself.computeIfAbsent(internalName, name -> {
-            if (shims.containsKey(name)) return true;
+            if (isShim(name)) return true;
             String path = name + ".class";
             if (childFirst(name)) return findResource(path) != null;
             return getParent().getResource(path) == null && findResource(path) != null;
@@ -597,7 +643,7 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     public boolean isShim(String name) {
-        return shims.containsKey(name);
+        return fullFields != null ? fullFields.isShim(name) : shims.containsKey(name);
     }
 
     public <T> ServiceLoader<T> localServices(Class<T> service) {

@@ -410,6 +410,65 @@ impl JarBytes {
         }
     }
 
+    /// Re-allocate this backing on the current thread's allocator arena so a
+    /// long-lived dormant class or resource does not pin pages in a short-lived
+    /// parse worker or resolve arena. Shared [`JarSource`] handles are
+    /// deduplicated by pointer through `sources`.
+    pub(crate) fn rehome(
+        &self,
+        sources: &mut std::collections::HashMap<usize, Arc<JarSource>>,
+    ) -> Self {
+        let rehome_source = |src: &Arc<JarSource>,
+                             map: &mut std::collections::HashMap<usize, Arc<JarSource>>|
+         -> Arc<JarSource> {
+            let key = Arc::as_ptr(src) as usize;
+            if let Some(existing) = map.get(&key) {
+                return Arc::clone(existing);
+            }
+            let fresh = match src.file.try_clone() {
+                Ok(file) => Arc::new(JarSource {
+                    file,
+                    path: src.path.clone(),
+                    identity: src.identity,
+                    keep: src.keep.clone(),
+                }),
+                Err(_) => Arc::clone(src),
+            };
+            map.insert(key, Arc::clone(&fresh));
+            fresh
+        };
+        let clone_inflated = |cell: &OnceLock<Box<[u8]>>| {
+            cell.get()
+                .map(|bytes| OnceLock::from(Box::<[u8]>::from(bytes.as_ref())))
+                .unwrap_or_default()
+        };
+        match &self.0 {
+            Repr::Plain(bytes) => Self(Repr::Plain(bytes.as_ref().into())),
+            Repr::Deflated {
+                deflated,
+                crc32,
+                len,
+                inflated,
+            } => Self(Repr::Deflated {
+                deflated: deflated.as_ref().into(),
+                crc32: *crc32,
+                len: *len,
+                inflated: clone_inflated(inflated),
+            }),
+            Repr::File { slice, inflated } => Self(Repr::File {
+                slice: FileSlice {
+                    source: rehome_source(&slice.source, sources),
+                    offset: slice.offset,
+                    stored: slice.stored,
+                    len: slice.len,
+                    crc32: slice.crc32,
+                    deflated: slice.deflated,
+                },
+                inflated: clone_inflated(inflated),
+            }),
+        }
+    }
+
     /// Whether the bytes live in the jar file until read ([`FileSlice`]).
     #[cfg(test)]
     pub(crate) fn is_disk_backed(&self) -> bool {

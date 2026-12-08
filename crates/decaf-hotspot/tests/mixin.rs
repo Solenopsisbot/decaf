@@ -3383,16 +3383,16 @@ fn library_policy_covers_the_parent_libraries() {
     )
     .unwrap();
     let body = loader
-        .split("private static boolean parentFirst(String name)")
+        .split("static final String[] PARENT_FIRST_PREFIXES = {")
         .nth(1)
         .unwrap()
-        .split("\n    }")
+        .split("\n    };")
         .next()
         .unwrap();
     let prefixes: Vec<&str> = body
-        .split("name.startsWith(\"")
-        .skip(1)
-        .map(|rest| rest.split('"').next().unwrap())
+        .lines()
+        .map(|line| line.split("//").next().unwrap())
+        .flat_map(|line| line.split('"').skip(1).step_by(2))
         .collect();
     assert!(prefixes.contains(&"io.netty."), "{prefixes:?}");
     let mut coverage = Command::new("java");

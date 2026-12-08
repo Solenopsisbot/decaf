@@ -71,6 +71,10 @@ pub enum Fail {
 /// (lazyjars: the jar changed on disk after resolve, `horizon_native_java::jar_bytes`).
 pub const POISONED_BY_JAR: &str =
     "decaf: jar file changed on disk after resolve; bridge session poisoned";
+/// The counted-call key recorded when the mapped `facts.bin` cache changed on disk during
+/// a launch (detected by end-of-launch `fstat` + XXH64 re-verification).
+pub const POISONED_BY_FACTS: &str =
+    "decaf: facts.bin changed on disk during launch; bridge session poisoned";
 /// The counted-call key of a bridge call that panicked for any other reason.
 pub const POISONED_BY_PANIC: &str = "decaf: panic in a bridge call; bridge session poisoned";
 /// The counted-call key of every call refused because an earlier one poisoned the session.
@@ -222,6 +226,10 @@ impl<T> Locked<T> {
         !self.held.swap(true, Ordering::Acquire)
     }
 
+    fn try_lock(&self) -> Option<Guard<'_, T>> {
+        self.try_take().then_some(Guard(self))
+    }
+
     fn lock(&self) -> Guard<'_, T> {
         if self.try_take() {
             return Guard(self);
@@ -296,6 +304,11 @@ impl<T> Locked<T> {
 struct Guard<'a, T>(&'a Locked<T>);
 
 impl<T> Guard<'_, T> {
+    fn as_ref(&self) -> &Option<T> {
+        // SAFETY: the guard holds the lock.
+        unsafe { &*self.0.value.get() }
+    }
+
     fn as_mut(&mut self) -> &mut Option<T> {
         // SAFETY: the guard holds the lock.
         unsafe { &mut *self.0.value.get() }
@@ -526,10 +539,11 @@ pub fn close_with_host<R>(read: impl FnOnce(&mut State) -> R) -> Result<(R, StdH
     let mut guard = STATE.lock();
     check_active().map_err(|fail| format!("bridge session: {fail:?}"))?;
     let state = guard.as_mut().as_mut().ok_or("no bridge session")?;
+    let _ = state.verify_facts();
     let answer = read(state);
     LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
-    // A poisoned model's state is whatever a panic left: it is not handed on to be run
-    // again, and the launch is not usable (the embedder's `Err`).
+    // A poisoned model's state is whatever a panic or mutated facts.bin left: it is not
+    // handed on to be run again, and the launch is not usable (the embedder's `Err`).
     if let Some(why) = &state.poisoned {
         return Err(format!("bridge session poisoned: {why}"));
     }
@@ -776,7 +790,27 @@ impl State {
         Err(text)
     }
 
-    /// Why a report's read of the resolved jar was refused ([`Self::read_jar`]), if one was.
+    /// Re-verify the mapped `facts.bin` cache's file identity (`fstat` on the retained open fd)
+    /// and XXH64 checksum at end-of-launch/report time.
+    ///
+    /// On any mismatch, poisons the session under [`POISONED_BY_FACTS`] (counted once), sets
+    /// [`Self::report_refused`], and returns `Err` so the launch report's verdict is `refused`
+    /// and never clean.
+    pub fn verify_facts(&mut self) -> Result<(), String> {
+        if let Err(why) = self.facts.verify_integrity() {
+            self.poison_counts
+                .entry(POISONED_BY_FACTS.to_owned())
+                .or_insert(1);
+            let text = format!("{POISONED_BY_FACTS}: {why}");
+            self.poisoned.get_or_insert_with(|| text.clone());
+            self.report_refused.get_or_insert_with(|| text.clone());
+            return Err(text);
+        }
+        Ok(())
+    }
+
+    /// Why a report's read of the resolved jar or facts cache was refused ([`Self::read_jar`],
+    /// [`Self::verify_facts`]), if one was.
     pub fn report_refused(&self) -> Option<&str> {
         self.report_refused.as_deref()
     }
@@ -1080,7 +1114,7 @@ impl State {
         ty: &str,
     ) -> Result<(), Fail> {
         if !self.carriers.contains_key(carrier) {
-            let class = match self.facts.classes.get(carrier) {
+            let class = match self.facts.class(carrier) {
                 Some(s) if !s.needs_adapter => carrier.to_owned(),
                 _ => format!("decaf/impl/{carrier}$$Impl"),
             };
@@ -1503,7 +1537,7 @@ impl State {
             horizon_native_java::callback_test_token(&lambda)
         } else if let (Some(name), true) = (
             self.handle_string_field(env, h, |f| f.enum_name.0)?,
-            self.facts.classes.get(&cls).is_some_and(|c| c.is_enum),
+            self.facts.class(&cls).is_some_and(|c| c.is_enum),
         ) {
             self.enum_constant(&cls, &name)?
         } else {
@@ -1673,28 +1707,27 @@ impl State {
                 }
                 handle
                     .class()
-                    .filter(|class| self.facts.classes.contains_key(*class))
+                    .filter(|class| self.facts.contains_class(class))
                     .or_else(|| {
                         (declared == "java/lang/Object").then_some(())?;
                         handle
                             .declared_types()
                             .iter()
                             .copied()
-                            .find(|class| self.facts.classes.contains_key(*class))
+                            .find(|class| self.facts.contains_class(class))
                     })
             }
             _ => None,
         };
         let carrier = runtime_class.unwrap_or(declared);
         // A shim enum: the constant whose host value this is.
-        if let Some(shim) = self
+        if let Some(constants) = self
             .facts
-            .classes
-            .get(carrier)
+            .class(carrier)
             .filter(|c| c.is_enum)
-            .cloned()
+            .map(|c| c.constants().map(str::to_owned).collect::<Vec<_>>())
         {
-            for name in &shim.constants {
+            for name in &constants {
                 let constant = self.enum_constant(carrier, name)?;
                 if !same_constant(&value, &constant) {
                     continue;
@@ -1761,7 +1794,7 @@ impl State {
                 return Ok(obj);
             }
         }
-        let shim = match self.facts.classes.get(declared) {
+        let shim = match self.facts.class(declared) {
             Some(class) if class.is_enum => return Err(Fail::Placeholder(call)),
             Some(_) => true,
             None => false,
@@ -2286,10 +2319,7 @@ impl Backend {
             .routes_mut()
             .ok_or_else(|| Fail::Refuse("the model route table is shared".into()))?;
         Ok(route.models(table, |owner| {
-            facts
-                .classes
-                .get(owner)
-                .is_some_and(|shim| shim.is_interface)
+            facts.class(owner).is_some_and(|shim| shim.is_interface)
         }))
     }
 
@@ -2487,7 +2517,7 @@ impl Backend {
             matches!(v, Value::Host(handle) if handle
                 .key()
                 .rsplit_once('#')
-                .is_some_and(|(class, _)| self.facts.classes.contains_key(class)))
+                .is_some_and(|(class, _)| self.facts.contains_class(class)))
         };
         let model_object = route.config_model || (has_model && receiver.is_some_and(shim_class));
         let jar_object = !model_object && receiver.is_some_and(java_allocated);
@@ -3331,6 +3361,44 @@ pub fn scope<'l, T>(
     result
 }
 
+/// `Bridge.isShim`: check whether `internal_name` is a shim class of surface `digest`
+/// directly from Rust's mmap'd `Facts` table, returning `1` (shim), `0` (not a shim),
+/// or `-1` when no bridge session with matching `digest` is installed or the session
+/// lock cannot be taken without re-entering.
+extern "system" fn is_shim(
+    mut env: JNIEnv,
+    _class: JClass,
+    digest: JString,
+    internal_name: JString,
+) -> jint {
+    decaf_hotspot::native::boundary(&mut env, -1, |env| {
+        if THREAD_CONTEXT.get() == ThreadContext::InCall
+            || digest.is_null()
+            || internal_name.is_null()
+        {
+            return -1;
+        }
+        let Ok(digest): Result<String, _> = env.get_string(&digest).map(Into::into) else {
+            let _ = env.exception_clear();
+            return -1;
+        };
+        let Ok(name): Result<String, _> = env.get_string(&internal_name).map(Into::into) else {
+            let _ = env.exception_clear();
+            return -1;
+        };
+        let Some(guard) = STATE.try_lock() else {
+            return -1;
+        };
+        let Some(state) = guard.as_ref() else {
+            return -1;
+        };
+        if state.facts.full_surface_digest() != Some(digest.as_str()) {
+            return -1;
+        }
+        i32::from(state.facts.contains_class(&name))
+    })
+}
+
 fn native(name: &str, sig: &str, fn_ptr: *mut std::ffi::c_void) -> jni::NativeMethod {
     jni::NativeMethod {
         name: name.into(),
@@ -3382,6 +3450,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             declared_route as *mut std::ffi::c_void,
         ),
         native(
+            "isShim",
+            "(Ljava/lang/String;Ljava/lang/String;)I",
+            is_shim as *mut std::ffi::c_void,
+        ),
+        native(
             "bindHandle",
             "(Ldecaf/rt/H;)J",
             link_handle as *mut std::ffi::c_void,
@@ -3392,7 +3465,10 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
     ];
     methods.extend(lanes::natives());
     env.register_native_methods(class, &methods)
-        .map_err(|e| format!("RegisterNatives: {e}"))
+        .map_err(|e| format!("RegisterNatives: {e}"))?;
+    env.call_static_method(class, "nativesRegistered", "()V", &[])
+        .map_err(|e| format!("Bridge.nativesRegistered: {e}: {}", crate::java_error(env)))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3407,6 +3483,18 @@ mod lock_tests {
         let text = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
         let ns: u64 = text.split_whitespace().next().unwrap().parse().unwrap();
         Duration::from_nanos(ns)
+    }
+
+    #[test]
+    fn try_lock_fails_while_held_and_succeeds_after_release() {
+        static LOCK: Locked<u64> = Locked::new(Some(42));
+        {
+            let guard = LOCK.lock();
+            assert!(LOCK.try_lock().is_none());
+            assert_eq!(*guard.as_ref(), Some(42));
+        }
+        let guard = LOCK.try_lock().expect("lock released");
+        assert_eq!(*guard.as_ref(), Some(42));
     }
 
     #[test]
@@ -3522,5 +3610,87 @@ mod lock_tests {
             "uncontended lock+unlock: parking lock {:.2} ns, spin lock it replaced {:.2} ns",
             best.0, best.1
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn verify_facts_poisons_session_on_in_place_mutation() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let _env_guard = crate::facts::ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let facts_txt = dir.path().join("facts.txt");
+        std::fs::write(
+            &facts_txt,
+            "C 0x0001 net/minecraft/world/Item java/lang/Object\n\
+             M 0x0001 net/minecraft/world/Item use ()V\n",
+        )
+        .unwrap();
+
+        let prev_cache = std::env::var_os("DECAF_CACHE_DIR");
+        let prev_off = std::env::var_os("DECAF_FACTS_CACHE");
+        unsafe {
+            std::env::remove_var("DECAF_FACTS_CACHE");
+            std::env::set_var("DECAF_CACHE_DIR", &cache);
+        }
+        let facts = crate::facts::Facts::read(facts_txt.to_str().unwrap()).unwrap();
+        unsafe {
+            match prev_cache {
+                Some(v) => std::env::set_var("DECAF_CACHE_DIR", v),
+                None => std::env::remove_var("DECAF_CACHE_DIR"),
+            }
+            if let Some(v) = prev_off {
+                std::env::set_var("DECAF_FACTS_CACHE", v);
+            }
+        }
+        assert!(facts.has_member_hash());
+        let bin_file = std::fs::read_dir(cache.join("facts"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "factsbin"))
+            .expect("cached factsbin");
+
+        let mut state = super::State::try_new(horizon_native_java::StdHost::default(), facts)
+            .expect("bridge state");
+        assert!(state.verify_facts().is_ok());
+        assert!(state.poisoned().is_none());
+        assert!(state.report_refused().is_none());
+
+        // Mutate the mapped facts.bin file in place (same size).
+        let mut raw = std::fs::read(&bin_file).unwrap();
+        let off_strings = u32::from_le_bytes(raw[60..64].try_into().unwrap()) as usize;
+        raw[off_strings] ^= 0x01;
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&bin_file)
+                .unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&raw).unwrap();
+        }
+
+        let err = state.verify_facts().unwrap_err();
+        assert!(err.starts_with(super::POISONED_BY_FACTS), "{err}");
+        assert!(
+            state
+                .poisoned()
+                .is_some_and(|why| why.starts_with(super::POISONED_BY_FACTS))
+        );
+        assert!(
+            state
+                .report_refused()
+                .is_some_and(|why| why.starts_with(super::POISONED_BY_FACTS))
+        );
+        assert_eq!(state.poison_count(), 1);
+        assert!(
+            state
+                .unknown_calls()
+                .contains(&(super::POISONED_BY_FACTS.to_owned(), 1))
+        );
+        // Repeated verification keeps a single count.
+        assert!(state.verify_facts().is_err());
+        assert_eq!(state.poison_count(), 1);
     }
 }

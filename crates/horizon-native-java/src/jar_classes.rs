@@ -244,6 +244,136 @@ impl JarClass {
     pub(crate) fn summary(&self) -> Option<&ClassSummary> {
         self.0.summary.as_ref()
     }
+
+    /// Extract this slot's state onto the current thread's allocator arena
+    /// without holding any [`PoolText`] reference (for dormant slots), packing
+    /// temporary text into `strings` so dropping the staging buffer leaves no
+    /// small-chunk holes on the destination arena.
+    pub(crate) fn extract_for_rehome(
+        &self,
+        sources: &mut std::collections::HashMap<usize, Arc<crate::jar_bytes::JarSource>>,
+        strings: &mut RehomeStrings,
+    ) -> ExtractedJarClass {
+        let pack_summary = |s: &ClassSummary, strings: &mut RehomeStrings| ExtractedSummary {
+            access_flags: s.access_flags,
+            super_name: strings.push(s.super_name.as_str()),
+            interfaces: strings.push_iter(s.interfaces.iter().map(|t| t.as_str())),
+            annotations: strings.push_iter(s.annotations.iter().map(|t| t.as_str())),
+        };
+        let raw = self.0.raw.as_ref().map(|jb| Arc::new(jb.rehome(sources)));
+        if let Some(class) = self.0.parsed.get() {
+            let summary = self.0.summary.as_ref().map(|s| pack_summary(s, strings));
+            return ExtractedJarClass::Parsed {
+                class: class.clone(),
+                raw,
+                summary,
+            };
+        }
+        let summary = self
+            .0
+            .summary
+            .as_ref()
+            .expect("an unparsed jar class keeps its summary");
+        ExtractedJarClass::Dormant {
+            raw,
+            summary: pack_summary(summary, strings),
+        }
+    }
+
+    /// Rebuild a slot extracted by [`Self::extract_for_rehome`] on the current
+    /// thread's allocator arena, re-interning its summary text cleanly.
+    pub(crate) fn from_rehomed(extracted: ExtractedJarClass, strings: &RehomeStrings) -> Self {
+        let intern_summary = |s: ExtractedSummary| ClassSummary {
+            access_flags: s.access_flags,
+            super_name: pool_text::intern_kept(strings.get(s.super_name)),
+            interfaces: strings
+                .get_range(s.interfaces)
+                .map(pool_text::intern_kept)
+                .collect(),
+            annotations: strings
+                .get_range(s.annotations)
+                .map(pool_text::intern_kept)
+                .collect(),
+        };
+        match extracted {
+            ExtractedJarClass::Dormant { raw, summary } => Self(Arc::new(Slot {
+                parsed: OnceLock::new(),
+                raw,
+                summary: Some(intern_summary(summary)),
+            })),
+            ExtractedJarClass::Parsed {
+                class,
+                raw,
+                summary,
+            } => Self(Arc::new(Slot {
+                parsed: OnceLock::from(class),
+                raw,
+                summary: summary.map(intern_summary),
+            })),
+        }
+    }
+}
+
+/// Contiguous string staging buffer for [`crate::rehome_after_resolve`].
+///
+/// Packing every temporary extracted class name and summary string into one
+/// large `String` and one span table lets glibc back the staging buffers with
+/// direct `mmap` regions that `munmap` cleanly on drop, instead of leaving
+/// tens of thousands of freed small-chunk holes in the destination arena.
+#[derive(Default)]
+pub(crate) struct RehomeStrings {
+    buf: String,
+    spans: Vec<(usize, usize)>,
+}
+
+impl RehomeStrings {
+    pub(crate) fn push(&mut self, s: &str) -> usize {
+        let start = self.buf.len();
+        self.buf.push_str(s);
+        let end = self.buf.len();
+        let idx = self.spans.len();
+        self.spans.push((start, end));
+        idx
+    }
+
+    pub(crate) fn push_iter<'a>(&mut self, iter: impl Iterator<Item = &'a str>) -> (usize, usize) {
+        let first = self.spans.len();
+        for s in iter {
+            self.push(s);
+        }
+        (first, self.spans.len() - first)
+    }
+
+    pub(crate) fn get(&self, idx: usize) -> &str {
+        let (start, end) = self.spans[idx];
+        &self.buf[start..end]
+    }
+
+    pub(crate) fn get_range(&self, (start, count): (usize, usize)) -> impl Iterator<Item = &str> {
+        self.spans[start..start + count]
+            .iter()
+            .map(|&(a, b)| &self.buf[a..b])
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ExtractedSummary {
+    access_flags: Option<u16>,
+    super_name: usize,
+    interfaces: (usize, usize),
+    annotations: (usize, usize),
+}
+
+pub(crate) enum ExtractedJarClass {
+    Dormant {
+        raw: Option<Arc<JarBytes>>,
+        summary: ExtractedSummary,
+    },
+    Parsed {
+        class: ClassFile,
+        raw: Option<Arc<JarBytes>>,
+        summary: Option<ExtractedSummary>,
+    },
 }
 
 /// A jar's classes by internal name: [`JarClass`]es, read like the map of parsed classes

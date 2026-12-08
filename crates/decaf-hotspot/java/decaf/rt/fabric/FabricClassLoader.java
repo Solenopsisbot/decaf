@@ -17,12 +17,123 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicIntegerArray;
-import java.util.stream.Collectors;
 
 /** One context loader for the entire selected set, including declared libraries and services. */
 final class FabricClassLoader extends ModClassLoader {
-    private static final Set<String> PLATFORM_PACKAGES = ModuleLayer.boot().modules().stream()
-            .flatMap(module -> module.getPackages().stream()).collect(Collectors.toUnmodifiableSet());
+    // The host models Fabric API, including its implementation state. Only libraries
+    // the game itself ships are parent-first: a mod may bundle its own copy of any other
+    // library (night-config, for instance), and Knot would load that copy first.
+    static final String[] PARENT_FIRST_PREFIXES = {
+        "java.", "decaf.",
+        "net.minecraft.", "com.mojang.",
+        "net.fabricmc.api.", "net.fabricmc.loader.", "net.fabricmc.fabric.",
+        "com.google.gson.", "com.google.common.", "com.google.thirdparty.", "com.google.errorprone.",
+        "org.slf4j.",
+        "it.unimi.dsi.fastutil.", "io.netty.",
+        "org.apache.", "org.joml.", "org.lwjgl.", "org.objectweb.asm.",
+        // H7: Mixin and the MixinExtras the host runs, as Knot shares them with every mod.
+        "org.spongepowered.", "com.llamalad7.mixinextras."
+    };
+    private static final String[][] DOT_PREFIXES_BY_CHAR = prefixesByFirstChar(PARENT_FIRST_PREFIXES, false);
+    private static final String[][] SLASH_PREFIXES_BY_CHAR = prefixesByFirstChar(PARENT_FIRST_PREFIXES, true);
+    private static final String[] NON_ASCII_DOT_PREFIXES = nonAsciiPrefixes(PARENT_FIRST_PREFIXES, false);
+    private static final String[] NON_ASCII_SLASH_PREFIXES = nonAsciiPrefixes(PARENT_FIRST_PREFIXES, true);
+
+    private static final Set<String> PLATFORM_PACKAGES = bootPackages();
+    private static final Set<String> PLATFORM_INTERNAL_PACKAGES = internalPackages(PLATFORM_PACKAGES);
+    /** Second-segment allow-lists for boot-layer packages under {@code com.*} and {@code org.*}. */
+    private static final String[] COM_PLATFORM_SEG2 = platformSecondSegments("com");
+    private static final String[] ORG_PLATFORM_SEG2 = platformSecondSegments("org");
+    private static final boolean PLATFORM_HAS_BARE_COM = PLATFORM_PACKAGES.contains("com");
+    private static final boolean PLATFORM_HAS_BARE_ORG = PLATFORM_PACKAGES.contains("org");
+    /** First segments of boot-layer packages outside {@code java}, {@code com} and {@code org}. */
+    private static final String[] OTHER_PLATFORM_ROOTS = otherPlatformRoots();
+    private static final boolean[] OTHER_PLATFORM_FIRST_ASCII = firstCharTable(OTHER_PLATFORM_ROOTS);
+
+    private static String[][] prefixesByFirstChar(String[] prefixes, boolean slash) {
+        int[] counts = new int[128];
+        for (String p : prefixes) {
+            if (!p.isEmpty() && p.charAt(0) < 128) counts[p.charAt(0)]++;
+        }
+        String[][] buckets = new String[128][];
+        int[] fill = new int[128];
+        for (int i = 0; i < 128; i++) {
+            if (counts[i] > 0) buckets[i] = new String[counts[i]];
+        }
+        for (String p : prefixes) {
+            if (!p.isEmpty() && p.charAt(0) < 128) {
+                int c = p.charAt(0);
+                buckets[c][fill[c]++] = slash ? p.replace('.', '/') : p;
+            }
+        }
+        return buckets;
+    }
+
+    private static String[] nonAsciiPrefixes(String[] prefixes, boolean slash) {
+        int count = 0;
+        for (String p : prefixes) {
+            if (!p.isEmpty() && p.charAt(0) >= 128) count++;
+        }
+        if (count == 0) return null;
+        String[] out = new String[count];
+        int i = 0;
+        for (String p : prefixes) {
+            if (!p.isEmpty() && p.charAt(0) >= 128) {
+                out[i++] = slash ? p.replace('.', '/') : p;
+            }
+        }
+        return out;
+    }
+
+    private static Set<String> bootPackages() {
+        var set = new java.util.HashSet<String>(512);
+        for (Module module : ModuleLayer.boot().modules()) {
+            set.addAll(module.getPackages());
+        }
+        return Set.copyOf(set);
+    }
+
+    private static Set<String> internalPackages(Set<String> dotPackages) {
+        var set = new java.util.HashSet<String>(dotPackages.size() * 2);
+        for (String pkg : dotPackages) {
+            set.add(pkg.replace('.', '/'));
+        }
+        return Set.copyOf(set);
+    }
+
+    private static String[] platformSecondSegments(String root) {
+        String prefix = root + ".";
+        var segs = new java.util.HashSet<String>();
+        for (String pkg : PLATFORM_PACKAGES) {
+            if (!pkg.startsWith(prefix)) continue;
+            int dot = pkg.indexOf('.', prefix.length());
+            segs.add(dot < 0 ? pkg.substring(prefix.length()) : pkg.substring(prefix.length(), dot));
+        }
+        return segs.toArray(new String[0]);
+    }
+
+    private static String[] otherPlatformRoots() {
+        var roots = new java.util.HashSet<String>();
+        for (String pkg : PLATFORM_PACKAGES) {
+            int dot = pkg.indexOf('.');
+            String root = dot < 0 ? pkg : pkg.substring(0, dot);
+            if (!root.equals("java") && !root.equals("com") && !root.equals("org")) {
+                roots.add(root);
+            }
+        }
+        return roots.toArray(new String[0]);
+    }
+
+    private static boolean[] firstCharTable(String[] roots) {
+        boolean[] table = new boolean[128];
+        for (String root : roots) {
+            if (!root.isEmpty()) {
+                char c = root.charAt(0);
+                if (c < 128) table[c] = true;
+            }
+        }
+        return table;
+    }
     private final Map<String, Integer> refused = new HashMap<>();
     private final AtomicIntegerArray counts;
     /** H7: counted loads made on each thread, for Weaving.Owners.countedLoads. */
@@ -110,21 +221,69 @@ final class FabricClassLoader extends ModClassLoader {
     // The host models Fabric API, including its implementation state. Only libraries
     // the game itself ships are parent-first: a mod may bundle its own copy of any other
     // library (night-config, for instance), and Knot would load that copy first.
-    private static boolean parentFirst(String name) {
-        int dot = name.lastIndexOf('.');
-        return (dot >= 0 && PLATFORM_PACKAGES.contains(name.substring(0, dot)))
-                || name.startsWith("java.") || name.startsWith("decaf.")
-                || name.startsWith("net.minecraft.") || name.startsWith("com.mojang.")
-                || name.startsWith("net.fabricmc.api.") || name.startsWith("net.fabricmc.loader.")
-                || name.startsWith("net.fabricmc.fabric.")
-                || name.startsWith("com.google.gson.") || name.startsWith("com.google.common.")
-                || name.startsWith("com.google.thirdparty.") || name.startsWith("com.google.errorprone.")
-                || name.startsWith("org.slf4j.")
-                || name.startsWith("it.unimi.dsi.fastutil.") || name.startsWith("io.netty.")
-                || name.startsWith("org.apache.") || name.startsWith("org.joml.")
-                || name.startsWith("org.lwjgl.") || name.startsWith("org.objectweb.asm.")
-                // H7: Mixin and the MixinExtras the host runs, as Knot shares them with every mod.
-                || name.startsWith("org.spongepowered.") || name.startsWith("com.llamalad7.mixinextras.");
+    static boolean parentFirst(String name) {
+        return parentFirst(name, name.length(), '.');
+    }
+
+    static boolean parentFirstResource(String name) {
+        int end = name.length() - 6;
+        // Strict allow-list: only scan in slash form when there is no literal '.' in [0, end),
+        // matching name.substring(0, end).replace('/', '.') for every possible string.
+        if (name.indexOf('.') == end) {
+            return parentFirst(name, end, '/');
+        }
+        return parentFirst(name.substring(0, end).replace('/', '.'));
+    }
+
+    static boolean parentFirstInternal(String name) {
+        if (name.indexOf('.') < 0) {
+            return parentFirst(name, name.length(), '/');
+        }
+        return parentFirst(name.replace('/', '.'));
+    }
+
+    private static boolean matchesAnySegment(String name, int start, int len, String[] segments) {
+        for (String seg : segments) {
+            if (seg.length() == len && name.regionMatches(start, seg, 0, len)) return true;
+        }
+        return false;
+    }
+
+    private static boolean inPlatformPackages(String name, int end, char sep) {
+        int lastSep = name.lastIndexOf(sep, end - 1);
+        if (lastSep < 0) return false;
+        Set<String> set = sep == '.' ? PLATFORM_PACKAGES : PLATFORM_INTERNAL_PACKAGES;
+        return set.contains(name.substring(0, lastSep));
+    }
+
+    private static boolean parentFirst(String name, int end, char sep) {
+        if (end <= 0) return false;
+        char c0 = name.charAt(0);
+        String[] bucket = c0 < 128
+                ? (sep == '.' ? DOT_PREFIXES_BY_CHAR[c0] : SLASH_PREFIXES_BY_CHAR[c0])
+                : (sep == '.' ? NON_ASCII_DOT_PREFIXES : NON_ASCII_SLASH_PREFIXES);
+        if (bucket != null) {
+            for (String prefix : bucket) {
+                if (end >= prefix.length() && name.startsWith(prefix)) return true;
+            }
+        }
+        int firstSep = name.indexOf(sep);
+        if (firstSep <= 0 || firstSep >= end) return false;
+        if (c0 == 'c' && firstSep == 3 && name.startsWith("com")) {
+            int secondSep = name.indexOf(sep, 4);
+            if (secondSep < 0 || secondSep >= end) return PLATFORM_HAS_BARE_COM;
+            return matchesAnySegment(name, 4, secondSep - 4, COM_PLATFORM_SEG2)
+                    && inPlatformPackages(name, end, sep);
+        }
+        if (c0 == 'o' && firstSep == 3 && name.startsWith("org")) {
+            int secondSep = name.indexOf(sep, 4);
+            if (secondSep < 0 || secondSep >= end) return PLATFORM_HAS_BARE_ORG;
+            return matchesAnySegment(name, 4, secondSep - 4, ORG_PLATFORM_SEG2)
+                    && inPlatformPackages(name, end, sep);
+        }
+        if (c0 < 128 && !OTHER_PLATFORM_FIRST_ASCII[c0]) return false;
+        return matchesAnySegment(name, 0, firstSep, OTHER_PLATFORM_ROOTS)
+                && inPlatformPackages(name, end, sep);
     }
 
     private static boolean entrypointQuery(CodeElement element) {
@@ -162,7 +321,7 @@ final class FabricClassLoader extends ModClassLoader {
     // Classfile hierarchy queries must see the same bytes that loadClass defines.
     @Override
     public URL getResource(String name) {
-        if (name.endsWith(".class") && !parentFirst(name.substring(0, name.length() - 6).replace('/', '.'))) {
+        if (name.endsWith(".class") && !parentFirstResource(name)) {
             URL selected = findResource(name);
             if (selected != null) return selected;
         }
@@ -172,7 +331,7 @@ final class FabricClassLoader extends ModClassLoader {
     // The rewrite cache fingerprints the copy this loader would define, not just a local one.
     @Override
     protected boolean childFirst(String name) {
-        return !parentFirst(name.replace('/', '.'));
+        return !parentFirstInternal(name);
     }
 
     @Override

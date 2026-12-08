@@ -455,6 +455,12 @@ impl RuntimeMixinIndex {
 /// The table [`RuntimeMixinIndex::meta`] values are interned through.
 static MIXIN_META: crate::interner::Interner<MixinClassMeta> = crate::interner::Interner::new();
 
+/// Release interned [`MixinClassMeta`] entries that no live index holds, and
+/// shrink the table's backing allocation onto the calling thread's arena.
+pub fn release_unused_mixin_meta() {
+    MIXIN_META.sweep();
+}
+
 /// What a linked Mixin class's [`MixinClassMeta`] depends on besides the class itself: the
 /// superclass walk and the targets it is active for as an interface injection. Two
 /// runtimes that agree on these build equal metadata ([`RuntimeMixinIndex::register_linked`]).
@@ -2401,6 +2407,13 @@ impl<H: Host> Runtime<'_, H> {
 
     pub(super) fn has_game_member_mixins(&self) -> bool {
         self.runtime_mixin_index().has_any_meta()
+    }
+
+    /// Whether any active `@Mixin` or interface-injection mixin targets `target`.
+    pub(super) fn has_mixin_for_target(&self, target: &str) -> bool {
+        let index = self.runtime_mixin_index();
+        !index.mixins_targeting(target).is_empty()
+            || !index.interface_mixins_targeting(target).is_empty()
     }
 
     /// Dispatch a method call on a game handle through an active interface-injection Mixin

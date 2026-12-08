@@ -107,8 +107,10 @@ fn census(
     missing: Vec<String>,
     start: Instant,
 ) -> Value {
-    // Read first: a refused re-parse (lazyparse, a jar changed on disk) is counted and
-    // refuses the verdict, so the counts and the label below include it.
+    // Re-verify mapped facts.bin and read the jar first: a mutated facts.bin or refused
+    // re-parse (lazyparse, a jar changed on disk) is counted and refuses the verdict, so
+    // the counts and the label below include it.
+    let _ = state.verify_facts();
     let events = event_facts(state, jar, server);
     let counted: std::collections::BTreeMap<_, _> = state.unknown_calls().into_iter().collect();
     let outside = super::bridge::outside_context_refusals();
