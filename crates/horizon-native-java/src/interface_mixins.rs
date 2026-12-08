@@ -1479,7 +1479,7 @@ pub(crate) fn inspect_mixin_class_own(class: &ClassFile) -> Option<MixinClassDet
         let key = format!("{}|{}", method.name, method.descriptor);
         let annotated = method_anns.get(&key);
         let descriptors: Option<Vec<String>> =
-            annotated.map(|list| list.iter().map(|a| a.descriptor.clone()).collect());
+            annotated.map(|list| list.iter().map(|a| a.descriptor.to_string()).collect());
         let invis = descriptors.as_ref();
         let is_shadow = has_annotation(invis, MIXIN_SHADOW_DESCRIPTOR)
             || method

@@ -829,9 +829,8 @@ fn rehome_after_resolve_preserves_dormant_classes_and_resources() {
     let expected_root_classes: Vec<_> = root.classes.keys().map(|k| k.to_string()).collect();
     let expected_linked_classes: Vec<_> = host
         .linked_classes
-        .classes
-        .keys()
-        .map(|k| k.to_string())
+        .class_names()
+        .map(str::to_owned)
         .collect();
     let expected_marker = host.resource(lang).map(str::to_owned);
     let expected_payload = host
@@ -843,15 +842,24 @@ fn rehome_after_resolve_preserves_dormant_classes_and_resources() {
 
     rehome_after_resolve(&mut root, &mut host);
 
+    // Disk-backed dormant classes and standard-marker resources moved into compact tables.
+    assert!(host.linked_classes.classes.is_empty());
+    assert!(host.linked_classes.compact_classes.is_some());
+    assert!(host.linked_classes.resources.is_empty());
+    assert!(host.linked_classes.compact_resources.is_some());
+
     let after_root_classes: Vec<_> = root.classes.keys().map(|k| k.to_string()).collect();
     let after_linked_classes: Vec<_> = host
         .linked_classes
-        .classes
-        .keys()
-        .map(|k| k.to_string())
+        .class_names()
+        .map(str::to_owned)
         .collect();
     assert_eq!(after_root_classes, expected_root_classes);
     assert_eq!(after_linked_classes, expected_linked_classes);
+    assert_eq!(
+        host.linked_classes.class_count(),
+        expected_linked_classes.len()
+    );
     assert_eq!(host.resource(lang), expected_marker.as_deref());
     assert_eq!(
         host.linked_classes
@@ -860,10 +868,135 @@ fn rehome_after_resolve_preserves_dormant_classes_and_resources() {
             .as_slice(),
         expected_payload.as_slice()
     );
-    // Reviving a dormant linked class still parses identically from its rehomed JarSource.
+    // Reviving a dormant linked class still parses identically from its rehomed JarSource,
+    // and `slot()` metadata helpers (`header`, `has_annotation`) work after compact rehome.
+    for name in &after_linked_classes {
+        let slot = host.linked_classes.slot(name).unwrap();
+        assert_eq!(slot.header().super_name, "java/lang/Object");
+        assert!(!slot.has_annotation("Lorg/spongepowered/asm/mixin/Mixin;"));
+        let cf = host.linked_classes.get(name).unwrap();
+        assert_eq!(cf.name, *name);
+    }
+
+    // Second rehome is idempotent over already-compacted tables.
+    rehome_after_resolve(&mut root, &mut host);
+    assert!(host.linked_classes.classes.is_empty());
+    assert!(host.linked_classes.compact_classes.is_some());
+    assert_eq!(
+        host.linked_classes.class_count(),
+        expected_linked_classes.len()
+    );
+    assert_eq!(host.resource(lang), expected_marker.as_deref());
+    assert_eq!(
+        host.linked_classes
+            .resource_payload(lang)
+            .unwrap()
+            .as_slice(),
+        expected_payload.as_slice()
+    );
     for name in &after_linked_classes {
         let cf = host.linked_classes.get(name).unwrap();
         assert_eq!(cf.name, *name);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compact_linked_rehome_refuses_tampered_jar_and_preserves_first_wins() {
+    let dir = scratch("rehome_tamper");
+    let root_path = write(&dir, "root.jar", &jar(b"root", &mod_entries()));
+    let dep_path = write(
+        &dir,
+        "dep.jar",
+        &jar(
+            b"dep",
+            &[
+                entry(
+                    "dep/Helper.class",
+                    class_bytes("dep/Helper", &"a".repeat(4096)),
+                    true,
+                ),
+                entry(
+                    "assets/dep/data.txt",
+                    "original-payload-".repeat(256).into_bytes(),
+                    true,
+                ),
+                entry("assets/dep/tiny.txt", b"tiny".to_vec(), true),
+            ],
+        ),
+    );
+    let dep2_path = write(
+        &dir,
+        "dep2.jar",
+        &jar(
+            b"dep2",
+            &[entry(
+                "dep/Helper.class",
+                class_bytes("dep/Helper", &"b".repeat(4096)),
+                true,
+            )],
+        ),
+    );
+
+    let mut root = NativeJar::from_path_lazy(&root_path).unwrap();
+    let dep = NativeJar::from_path_lazy(&dep_path).unwrap();
+    let dep2 = NativeJar::from_path_lazy(&dep2_path).unwrap();
+    let mut host = root.seed_host(StdHost::default());
+    host.link_jar("dep", &dep).unwrap();
+    host.make_linked_classes_dormant();
+    root.make_classes_dormant();
+    rehome_after_resolve(&mut root, &mut host);
+
+    // Linking a later jar with a colliding class name must preserve first-wins precedence
+    // against the compact table.
+    let added = host.link_jar("dep2", &dep2).unwrap();
+    assert_eq!(added, 0);
+    assert_eq!(host.linked_classes.class_count(), 1);
+    assert!(host.linked_classes.resources.is_empty());
+    assert!(host.linked_classes.compact_resources.is_some());
+    assert_eq!(
+        host.linked_classes
+            .resource_payload("assets/dep/tiny.txt")
+            .unwrap()
+            .as_slice(),
+        b"tiny"
+    );
+
+    // Rewriting `dep.jar` on disk after compact rehome must still be refused on revival.
+    std::fs::write(
+        &dep_path,
+        jar(
+            b"tampered",
+            &[entry(
+                "dep/Helper.class",
+                class_bytes("dep/Helper", &"z".repeat(4096)),
+                true,
+            )],
+        ),
+    )
+    .unwrap();
+    let (revived, _) = refused(|| {
+        host.linked_classes
+            .get("dep/Helper")
+            .unwrap()
+            .name
+            .as_bytes()
+            .to_vec()
+    });
+    assert!(
+        revived.is_err(),
+        "tampered jar must be refused on compact class revival"
+    );
+    let (res_read, _) = refused(|| {
+        host.linked_classes
+            .resource_payload("assets/dep/data.txt")
+            .unwrap()
+            .as_slice()
+            .to_vec()
+    });
+    assert!(
+        res_read.is_err(),
+        "tampered jar must be refused on compact resource read"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

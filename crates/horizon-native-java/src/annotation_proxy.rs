@@ -307,14 +307,8 @@ impl<H: Host> Runtime<'_, H> {
             return None;
         }
         let mut ordered: Vec<&Member> = bucketed.into_iter().map(|(_, member)| member).collect();
-        // Class-file order, then (a hand-built annotation keeps none) by name.
-        let listed = annotation.order.iter().map(String::as_str);
-        let unlisted = annotation
-            .values
-            .keys()
-            .map(String::as_str)
-            .filter(|name| !annotation.order.iter().any(|listed| listed == name));
-        for name in listed.chain(unlisted) {
+        // Entries are stored in class-file declaration order (or key order for hand-built maps).
+        for name in annotation.values.keys() {
             if let Some(member) = members
                 .iter()
                 .find(|member| member.name == name && !member.has_default)

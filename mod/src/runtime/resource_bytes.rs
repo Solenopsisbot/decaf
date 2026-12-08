@@ -57,6 +57,16 @@ impl ResourceBytes {
         Self(Arc::new(bytes))
     }
 
+    /// Borrow the underlying disk-backed [`crate::runtime::jar_bytes::FileSlice`], if present.
+    pub(crate) fn file_slice(&self) -> Option<&crate::runtime::jar_bytes::FileSlice> {
+        self.0.file_slice()
+    }
+
+    /// Borrow the underlying inline plain bytes, if stored inline (`Repr::Plain`).
+    pub(crate) fn plain_bytes(&self) -> Option<&[u8]> {
+        self.0.plain_bytes()
+    }
+
     /// Re-allocate this payload on the current thread's allocator arena,
     /// preserving sharing across maps that point to the same underlying bytes.
     pub(crate) fn rehome(

@@ -108,6 +108,7 @@ public final class ClassInputs {
     }
 
     public void dependAll(Set<String> owners) {
+        if (owners.isEmpty()) return;
         Set<String> names = recording.get();
         if (names != null) names.addAll(owners);
     }

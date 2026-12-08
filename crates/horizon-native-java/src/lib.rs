@@ -31,6 +31,7 @@ mod array_copy;
 mod array_data;
 mod array_deque;
 mod class_bytes;
+mod compact_linked;
 mod interner;
 mod jar_bytes;
 mod jar_classes;
@@ -602,24 +603,101 @@ pub struct MethodRef {
 /// A class's list also carries the `@Mixin` marker when the class file records
 /// it as invisible, which is where sponge-mixin's `CLASS` retention puts it;
 /// no other invisible annotation is surfaced.
+/// Compact insertion-ordered element list for one [`Annotation`].
+///
+/// Replaces `BTreeMap<String, AnnotationValue>` + `order: Vec<String>` with a single
+/// contiguous `Box<[(PoolText, AnnotationValue)]>`: zero heap allocation when empty
+/// and one flat allocation without BTreeMap leaf nodes or duplicate key strings when
+/// non-empty. Entries preserve class-file declaration order (with duplicate element
+/// names updating the first occurrence in place).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AnnotationEntries(Box<[(PoolText, AnnotationValue)]>);
+
+impl AnnotationEntries {
+    pub fn get(&self, key: &str) -> Option<&AnnotationValue> {
+        self.0
+            .iter()
+            .find_map(|(name, value)| (name.as_str() == key).then_some(value))
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.0.iter().any(|(name, _)| name.as_str() == key)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(name, _)| name.as_str())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &AnnotationValue)> {
+        self.0.iter().map(|(name, value)| (name.as_str(), value))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, key: PoolText, value: AnnotationValue) {
+        let mut entries = std::mem::take(&mut self.0).into_vec();
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|(name, _)| name.as_str() == key.as_str())
+        {
+            existing.1 = value;
+        } else {
+            entries.push((key, value));
+        }
+        self.0 = entries.into_boxed_slice();
+    }
+}
+
+impl From<Vec<(PoolText, AnnotationValue)>> for AnnotationEntries {
+    fn from(entries: Vec<(PoolText, AnnotationValue)>) -> Self {
+        Self(entries.into_boxed_slice())
+    }
+}
+
+impl<K: Into<PoolText>, const N: usize> From<[(K, AnnotationValue); N]> for AnnotationEntries {
+    fn from(entries: [(K, AnnotationValue); N]) -> Self {
+        Self(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.into(), v))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        )
+    }
+}
+
+impl From<BTreeMap<String, AnnotationValue>> for AnnotationEntries {
+    fn from(map: BTreeMap<String, AnnotationValue>) -> Self {
+        Self(
+            map.into_iter()
+                .map(|(k, v)| (PoolText::from(k), v))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Annotation {
-    pub descriptor: String,
-    pub values: BTreeMap<String, AnnotationValue>,
-    /// The element names in the order the class file lists them, which
-    /// `values` (sorted by name) does not keep. Reflection prints explicit
-    /// elements in this order; a hand-built annotation may leave it empty.
-    pub order: Vec<String>,
+    pub descriptor: PoolText,
+    pub values: AnnotationEntries,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnnotationValue {
-    String(String),
+    String(PoolText),
     Bool(bool),
     Int(i32),
     Long(i64),
     Float(f64),
-    Array(Vec<AnnotationValue>),
+    Array(Box<[AnnotationValue]>),
     Annotation(Box<Annotation>),
 }
 
@@ -5995,7 +6073,7 @@ impl StdHost {
         };
         let bytes = self.resource_bytes.get(name).cloned().or_else(|| {
             (!self.resources.contains_key(name))
-                .then(|| self.linked_classes.resource_payload(name).cloned())
+                .then(|| self.linked_classes.resource_payload(name))
                 .flatten()
         });
         if let Some(bytes) = bytes {
@@ -23106,6 +23184,9 @@ pub struct LinkedClassTable {
     /// Plan #2: the names are `Arc<str>` shared with [`Self::jars`], the Mixin config sets
     /// and the jar they were linked from, instead of three `String` copies.
     classes: BTreeMap<Arc<str>, LinkedClass>,
+    /// Post-resolve compact flat table for disk-backed dormant classes
+    /// (`rehome_after_resolve_with`). Disjoint from [`Self::classes`].
+    compact_classes: Option<compact_linked::CompactLinkedClasses>,
     /// Registered jar identities, kept so a jar stays a named row even when
     /// every class it holds is shadowed by an earlier jar.
     jars: BTreeSet<String>,
@@ -23118,6 +23199,9 @@ pub struct LinkedClassTable {
     /// Each linked jar's resources by name, with the marker the host answers
     /// for them (`linked_resources.rs`).
     resources: BTreeMap<Arc<str>, (String, ResourceBytes)>,
+    /// Post-resolve compact flat table for disk-backed resources with standard
+    /// markers (`rehome_after_resolve_with`). Disjoint from [`Self::resources`].
+    compact_resources: Option<compact_linked::CompactLinkedResources>,
     /// Rare marker-only resources from linked jars that had no stored bytes
     /// (e.g., `module-info.class` or oversized resources).
     marker_only_resources: BTreeMap<String, String>,
@@ -23285,14 +23369,34 @@ impl LinkedClassTable {
             for name in jar.classes.keys() {
                 if let Some(entry) = self.classes.get_mut(&**name) {
                     entry.in_mixin_config_jar = true;
+                } else if self
+                    .compact_classes
+                    .as_mut()
+                    .is_some_and(|compact| compact.mark_in_mixin_config_jar(name))
+                {
+                    // Updated in-place on the compact table.
                 } else {
                     self.platform_mixin_config_classes.insert(name.to_string());
                 }
             }
+            // `LinkedMixinIndex::build` only consults `set.classes` for names that carry
+            // `@Mixin` on the winning (first-wins) class in this table. Because `link_slots`
+            // already locked in the winning class for every non-platform name in `jar`, keeping
+            // only those `@Mixin` names here is exact while avoiding a ~55k-entry BTreeSet at
+            // 200 mods.
+            let mixin_classes: BTreeSet<Arc<str>> = jar
+                .classes
+                .keys()
+                .filter(|name| {
+                    self.slot(name)
+                        .is_some_and(|slot| slot.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR))
+                })
+                .cloned()
+                .collect();
             self.mixin_configs.push(LinkedMixinConfigSet {
                 configs,
                 config_sides: jar.mixin_config_sides(),
-                classes: jar.classes.keys().cloned().collect(),
+                classes: mixin_classes,
                 server_plugins,
                 client_plugins,
             });
@@ -23404,7 +23508,7 @@ impl LinkedClassTable {
         let mut fresh: Vec<(Arc<str>, jar_classes::JarClass)> = Vec::new();
         let mut seen_new: fx_hash::FxHashMap<Arc<str>, usize> = fx_hash::FxHashMap::default();
         for (name, class) in classes {
-            if is_platform_class(&name) || self.classes.contains_key(&*name) {
+            if is_platform_class(&name) || self.contains_key(&name) {
                 continue;
             }
             if let Some(&idx) = seen_new.get(&name) {
@@ -23416,7 +23520,7 @@ impl LinkedClassTable {
             }
         }
         let added = fresh.len();
-        if self.classes.len() + added > Self::MAX_CLASSES {
+        if self.class_count() + added > Self::MAX_CLASSES {
             return Err(NativeError::Metadata(format!(
                 "linked class table cannot hold more than {} classes",
                 Self::MAX_CLASSES
@@ -23448,14 +23552,23 @@ impl LinkedClassTable {
     /// declares it.
     #[track_caller]
     pub fn get(&self, name: &str) -> Option<&ClassFile> {
-        let class = self.classes.get(name)?;
-        Some(class.get())
+        if let Some(class) = self.classes.get(name) {
+            return Some(class.get());
+        }
+        self.compact_classes
+            .as_ref()?
+            .get(name, std::panic::Location::caller(), || {
+                LINKED_CLASS_REVIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })
     }
 
     /// The class `name` as the table holds it, without parsing it (lazyparse; see
     /// `Runtime::class_slot`). A read of its header or annotations is not a revival.
     pub(crate) fn slot(&self, name: &str) -> Option<&jar_classes::JarClass> {
-        self.classes.get(name).map(|class| &class.class)
+        self.classes
+            .get(name)
+            .map(|class| &class.class)
+            .or_else(|| self.compact_classes.as_ref().and_then(|c| c.slot(name)))
     }
 
     /// Scale-2 (docs/hotspot/scale.md): drop the parsed form of every linked class that can
@@ -23486,6 +23599,9 @@ impl LinkedClassTable {
             entry.dormant = true;
             slept += 1;
         }
+        if let Some(compact) = self.compact_classes.as_mut() {
+            slept += compact.make_dormant();
+        }
         slept
     }
 
@@ -23499,6 +23615,11 @@ impl LinkedClassTable {
         self.classes
             .get(class)
             .is_some_and(|entry| entry.in_mixin_config_jar)
+            || self
+                .compact_classes
+                .as_ref()
+                .and_then(|c| c.in_mixin_config_jar(class))
+                .unwrap_or(false)
             || self.platform_mixin_config_classes.contains(class)
     }
 
@@ -23556,25 +23677,49 @@ impl LinkedClassTable {
     /// only linked classes the runtime Mixin index can register.
     pub(crate) fn mixin_class_details(&self) -> &LinkedMixinDetails {
         self.mixin_annotated.get_or_init(|| {
-            Arc::new(
+            let mut details: LinkedMixinDetails = self
+                .classes
+                .iter()
                 // lazyparse: a class is parsed only once its summary says it is a mixin.
-                self.classes
-                    .iter()
-                    .filter(|(_, entry)| entry.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR))
-                    .map(|(name, entry)| {
-                        (
+                .filter(|(_, entry)| entry.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR))
+                .map(|(name, entry)| {
+                    (
+                        name.to_string(),
+                        interface_mixins::inspect_mixin_class_own(entry.get()).map(Arc::new),
+                    )
+                })
+                .collect();
+            if let Some(compact) = &self.compact_classes {
+                for (name, slot) in compact.iter_slots() {
+                    if slot.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR) {
+                        details.insert(
                             name.to_string(),
-                            interface_mixins::inspect_mixin_class_own(entry.get()).map(Arc::new),
-                        )
-                    })
-                    .collect(),
-            )
+                            interface_mixins::inspect_mixin_class_own(slot.get()).map(Arc::new),
+                        );
+                    }
+                }
+            }
+            Arc::new(details)
         })
     }
 
     /// Whether any linked jar declares `name`.
     pub fn contains_key(&self, name: &str) -> bool {
         self.classes.contains_key(name)
+            || self
+                .compact_classes
+                .as_ref()
+                .is_some_and(|c| c.contains_key(name))
+    }
+
+    /// Every class name declared by this table (from both the live map and the compact
+    /// post-resolve table).
+    #[cfg(test)]
+    pub(crate) fn class_names(&self) -> impl Iterator<Item = &str> {
+        self.classes
+            .keys()
+            .map(Arc::as_ref)
+            .chain(self.compact_classes.iter().flat_map(|c| c.names()))
     }
 
     /// The jar identities this table holds, in registration order.
@@ -23589,7 +23734,7 @@ impl LinkedClassTable {
 
     /// How many distinct class names the table holds.
     pub fn class_count(&self) -> usize {
-        self.classes.len()
+        self.classes.len() + self.compact_classes.as_ref().map_or(0, |c| c.len())
     }
 
     /// Whether no jar is registered.
@@ -23638,14 +23783,33 @@ pub fn rehome_after_resolve_with(
     let mut strings = jar_classes::RehomeStrings::default();
 
     // 1. Extract `host.linked_classes` onto this thread's arena without retaining
-    //    any `PoolText` references from dormant summaries.
+    //    any `PoolText` references from dormant summaries. Disk-backed dormant
+    //    classes and standard-marker resources are staged for flat compact tables
+    //    so post-resolve resident state drops per-class summaries and BTree nodes.
     let old_linked = &*host.linked_classes;
     let linked_metadata_only = old_linked.metadata_only;
     let linked_cache_id = old_linked.cache_id;
     let linked_providers = old_linked.providers;
-    let mut extracted_linked_classes = Vec::with_capacity(old_linked.classes.len());
+    let mut compact_class_staging: Vec<(usize, jar_bytes::FileSlice, bool, bool)> =
+        Vec::with_capacity(old_linked.class_count());
+    let mut extracted_linked_classes = Vec::new();
     for (name, entry) in &old_linked.classes {
         let name_idx = strings.push(name);
+        if entry.dormant
+            && let Some(slice) = entry.class.dormant_file_slice()
+        {
+            let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
+            let rehomed_slice = jar_bytes::FileSlice::from_parts(
+                rehomed,
+                slice.offset,
+                slice.stored,
+                slice.len,
+                slice.crc32,
+                slice.deflated,
+            );
+            compact_class_staging.push((name_idx, rehomed_slice, entry.in_mixin_config_jar, true));
+            continue;
+        }
         let extracted = entry.class.extract_for_rehome(&mut sources, &mut strings);
         extracted_linked_classes.push((
             name_idx,
@@ -23654,22 +23818,103 @@ pub fn rehome_after_resolve_with(
             extracted,
         ));
     }
+    if let Some(compact) = &old_linked.compact_classes {
+        for (name, slice, in_mixin_config_jar, dormant) in compact.entries_for_rehome() {
+            let name_idx = strings.push(name);
+            let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
+            let rehomed_slice = jar_bytes::FileSlice::from_parts(
+                rehomed,
+                slice.offset,
+                slice.stored,
+                slice.len,
+                slice.crc32,
+                slice.deflated,
+            );
+            compact_class_staging.push((name_idx, rehomed_slice, in_mixin_config_jar, dormant));
+        }
+    }
     let new_jars: BTreeSet<String> = old_linked.jars.iter().cloned().collect();
     let new_services: BTreeMap<String, Vec<String>> = old_linked
         .services
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let new_linked_resources: BTreeMap<Arc<str>, (String, ResourceBytes)> = old_linked
-        .resources
-        .iter()
-        .map(|(name, (marker, bytes))| {
-            (
-                Arc::from(name.as_ref()),
-                (marker.clone(), bytes.rehome(&mut sources, &mut res_seen)),
-            )
-        })
-        .collect();
+    enum StagedCompactResource {
+        File(jar_bytes::FileSlice),
+        Inline(usize, usize),
+    }
+    let is_standard_resource_marker = |name: &str, marker: &str| {
+        marker.strip_prefix("jar-resource/") == Some(name)
+            || marker.strip_prefix("resource-bytes/") == Some(name)
+    };
+    let mut compact_resource_staging: Vec<(usize, usize, StagedCompactResource)> =
+        Vec::with_capacity(old_linked.resources.len());
+    let mut staged_inline_bytes: Vec<u8> = Vec::new();
+    let mut fallback_linked_resources: Vec<(usize, usize, ResourceBytes)> = Vec::new();
+    for (name, (marker, bytes)) in &old_linked.resources {
+        let name_idx = strings.push(name);
+        let marker_idx = strings.push(marker);
+        if is_standard_resource_marker(name, marker) {
+            if let Some(slice) = bytes.file_slice() {
+                let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
+                let rehomed_slice = jar_bytes::FileSlice::from_parts(
+                    rehomed,
+                    slice.offset,
+                    slice.stored,
+                    slice.len,
+                    slice.crc32,
+                    slice.deflated,
+                );
+                compact_resource_staging.push((
+                    name_idx,
+                    marker_idx,
+                    StagedCompactResource::File(rehomed_slice),
+                ));
+                continue;
+            }
+            if let Some(plain) = bytes.plain_bytes() {
+                let start = staged_inline_bytes.len();
+                staged_inline_bytes.extend_from_slice(plain);
+                compact_resource_staging.push((
+                    name_idx,
+                    marker_idx,
+                    StagedCompactResource::Inline(start, staged_inline_bytes.len()),
+                ));
+                continue;
+            }
+        }
+        fallback_linked_resources.push((
+            name_idx,
+            marker_idx,
+            bytes.rehome(&mut sources, &mut res_seen),
+        ));
+    }
+    if let Some(compact) = &old_linked.compact_resources {
+        for (name, marker, payload) in compact.entries_for_rehome() {
+            let name_idx = strings.push(name);
+            let marker_idx = strings.push(marker);
+            let staged = match payload {
+                compact_linked::CompactResourcePayload::File(slice) => {
+                    let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
+                    let rehomed_slice = jar_bytes::FileSlice::from_parts(
+                        rehomed,
+                        slice.offset,
+                        slice.stored,
+                        slice.len,
+                        slice.crc32,
+                        slice.deflated,
+                    );
+                    StagedCompactResource::File(rehomed_slice)
+                }
+                compact_linked::CompactResourcePayload::Inline(plain) => {
+                    let start = staged_inline_bytes.len();
+                    staged_inline_bytes.extend_from_slice(plain);
+                    StagedCompactResource::Inline(start, staged_inline_bytes.len())
+                }
+            };
+            compact_resource_staging.push((name_idx, marker_idx, staged));
+        }
+    }
     let new_marker_only_resources: BTreeMap<String, String> = old_linked
         .marker_only_resources
         .iter()
@@ -23718,6 +23963,15 @@ pub fn rehome_after_resolve_with(
     let new_mixin_annotated: std::sync::OnceLock<Arc<LinkedMixinDetails>> =
         if let Some(existing) = old_linked.mixin_annotated.get() {
             let copied: LinkedMixinDetails = existing
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_ref().map(|d| Arc::new((**d).clone()))))
+                .collect();
+            std::sync::OnceLock::from(Arc::new(copied))
+        } else if !compact_class_staging.is_empty() {
+            // Capture `@Mixin` details while class summaries are still alive so compact
+            // classes never have to be revived if `mixin_class_details` is queried later.
+            let copied: LinkedMixinDetails = old_linked
+                .mixin_class_details()
                 .iter()
                 .map(|(k, v)| (k.clone(), v.as_ref().map(|d| Arc::new((**d).clone()))))
                 .collect();
@@ -23811,7 +24065,7 @@ pub fn rehome_after_resolve_with(
     interface_mixins::release_unused_mixin_meta();
     on_old_dropped();
 
-    // 5. Rebuild dormant classes densely on this clean arena, re-interning kept summary text.
+    // 5. Rebuild dormant classes and resources into compact flat tables on this clean arena.
     let mut new_linked_classes = BTreeMap::new();
     for (name_idx, in_mixin_config_jar, dormant, extracted) in extracted_linked_classes {
         new_linked_classes.insert(
@@ -23823,6 +24077,59 @@ pub fn rehome_after_resolve_with(
             },
         );
     }
+    let mut compact_class_builder =
+        compact_linked::CompactClassesBuilder::with_capacity(compact_class_staging.len());
+    for (name_idx, slice, in_mixin_config_jar, dormant) in compact_class_staging {
+        let name = strings.get(name_idx);
+        if !compact_class_builder.try_push(name, &slice, in_mixin_config_jar, dormant) {
+            new_linked_classes.insert(
+                Arc::from(name),
+                LinkedClass {
+                    class: jar_classes::JarClass::from_compact_slice(slice),
+                    in_mixin_config_jar,
+                    dormant,
+                },
+            );
+        }
+    }
+    let compact_classes = compact_class_builder.finish();
+    let mut new_linked_resources: BTreeMap<Arc<str>, (String, ResourceBytes)> = BTreeMap::new();
+    for (name_idx, marker_idx, bytes) in fallback_linked_resources {
+        new_linked_resources.insert(
+            Arc::from(strings.get(name_idx)),
+            (strings.get(marker_idx).to_owned(), bytes),
+        );
+    }
+    let mut compact_resource_builder =
+        compact_linked::CompactResourcesBuilder::with_capacity(compact_resource_staging.len());
+    for (name_idx, marker_idx, payload) in compact_resource_staging {
+        let name = strings.get(name_idx);
+        let marker = strings.get(marker_idx);
+        match payload {
+            StagedCompactResource::File(slice) => {
+                if !compact_resource_builder.try_push_file(name, marker, &slice) {
+                    new_linked_resources.insert(
+                        Arc::from(name),
+                        (
+                            marker.to_owned(),
+                            ResourceBytes::from_jar(JarBytes::from_file_slice(slice)),
+                        ),
+                    );
+                }
+            }
+            StagedCompactResource::Inline(start, end) => {
+                let bytes = &staged_inline_bytes[start..end];
+                if !compact_resource_builder.try_push_inline(name, marker, bytes) {
+                    new_linked_resources.insert(
+                        Arc::from(name),
+                        (marker.to_owned(), ResourceBytes::from(bytes)),
+                    );
+                }
+            }
+        }
+    }
+    drop(staged_inline_bytes);
+    let compact_resources = compact_resource_builder.finish();
     let new_mixin_configs: Vec<LinkedMixinConfigSet> = extracted_mixin_configs
         .into_iter()
         .map(
@@ -23849,10 +24156,12 @@ pub fn rehome_after_resolve_with(
     host.linked_classes = Arc::new(LinkedClassTable {
         metadata_only: linked_metadata_only,
         classes: new_linked_classes,
+        compact_classes,
         jars: new_jars,
         services: new_services,
         providers: linked_providers,
         resources: new_linked_resources,
+        compact_resources,
         marker_only_resources: new_marker_only_resources,
         data_layers: new_data_layers,
         mixin_configs: new_mixin_configs,
@@ -35019,7 +35328,7 @@ impl<H: Host> Runtime<'_, H> {
             .filter(|annotation| annotation.descriptor != MIXIN_ANNOTATION_DESCRIPTOR)
             .cloned()
             .collect();
-        let mut seen: std::collections::BTreeSet<String> = result
+        let mut seen: std::collections::BTreeSet<PoolText> = result
             .iter()
             .map(|annotation| annotation.descriptor.clone())
             .collect();
@@ -35056,7 +35365,7 @@ impl<H: Host> Runtime<'_, H> {
             .iter()
             .find(|annotation| annotation.descriptor == "Ljava/lang/annotation/Repeatable;")?;
         match repeatable.values.get("value") {
-            Some(AnnotationValue::String(value)) => Some(value.clone()),
+            Some(AnnotationValue::String(value)) => Some(value.to_string()),
             _ => None,
         }
     }
@@ -45189,6 +45498,13 @@ fn utf8(pool: &[Cp], index: u16) -> Result<String, NativeError> {
     }
 }
 
+fn utf8_pool(pool: &[Cp], index: u16) -> Result<PoolText, NativeError> {
+    match pool.get(index as usize) {
+        Some(Cp::Utf8(s)) => Ok(s.clone()),
+        x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
+    }
+}
+
 /// Rewrite raw control characters inside JSON string literals as escapes.
 ///
 /// Fabric reads `fabric.mod.json` with Gson's lenient parser, which accepts an
@@ -46726,24 +47042,26 @@ fn read_annotation_at(
     pool: &[Cp],
     depth: usize,
 ) -> Result<Annotation, NativeError> {
-    let descriptor = utf8(pool, r.u2()?)?;
+    let descriptor = utf8_pool(pool, r.u2()?)?;
     let pair_count = r.u2()? as usize;
-    let mut values = BTreeMap::new();
-    // At most `pair_count` names; a repeated element only makes it shorter.
-    let mut order = Vec::with_capacity(pair_count.min(MAX_ANNOTATION_PAIRS_RESERVED));
+    let mut entries: Vec<(PoolText, AnnotationValue)> =
+        Vec::with_capacity(pair_count.min(MAX_ANNOTATION_PAIRS_RESERVED));
     for _ in 0..pair_count {
-        let name = utf8(pool, r.u2()?)?;
+        let name = utf8_pool(pool, r.u2()?)?;
         let value = read_annotation_value_at(r, pool, depth + 1)?;
         // A repeated element keeps its first position, as the JDK's map does.
-        if values.insert(name.clone(), value).is_none() {
-            order.push(name);
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|(existing_name, _)| existing_name.as_str() == name.as_str())
+        {
+            existing.1 = value;
+        } else {
+            entries.push((name, value));
         }
     }
-    order.shrink_to_fit();
     Ok(Annotation {
         descriptor,
-        values,
-        order,
+        values: AnnotationEntries::from(entries),
     })
 }
 
@@ -46767,7 +47085,7 @@ fn read_annotation_value_at(
         ));
     }
     match r.u1()? {
-        b's' => Ok(AnnotationValue::String(utf8(pool, r.u2()?)?)),
+        b's' => Ok(AnnotationValue::String(utf8_pool(pool, r.u2()?)?)),
         b'Z' => match int_constant(pool, r.u2()?)? {
             0 => Ok(AnnotationValue::Bool(false)),
             1 => Ok(AnnotationValue::Bool(true)),
@@ -46781,13 +47099,15 @@ fn read_annotation_value_at(
         // Enum values keep the declared type and constant name as one stable
         // string; Mixin discovery only needs string-like identity here.
         b'e' => {
-            let enum_type = utf8(pool, r.u2()?)?;
-            let enum_name = utf8(pool, r.u2()?)?;
-            Ok(AnnotationValue::String(format!("{enum_type}.{enum_name}")))
+            let enum_type = utf8_pool(pool, r.u2()?)?;
+            let enum_name = utf8_pool(pool, r.u2()?)?;
+            Ok(AnnotationValue::String(pool_text::intern(format!(
+                "{enum_type}.{enum_name}"
+            ))))
         }
         // A class constant in an annotation is a field descriptor such as
         // `Lnet/minecraft/world/level/Level;`.
-        b'c' => Ok(AnnotationValue::String(utf8(pool, r.u2()?)?)),
+        b'c' => Ok(AnnotationValue::String(utf8_pool(pool, r.u2()?)?)),
         b'@' => Ok(AnnotationValue::Annotation(Box::new(read_annotation_at(
             r,
             pool,
@@ -46795,11 +47115,11 @@ fn read_annotation_value_at(
         )?))),
         b'[' => {
             let count = r.u2()? as usize;
-            let mut items = Vec::with_capacity(count);
+            let mut items = Vec::with_capacity(count.min(MAX_ANNOTATION_PAIRS_RESERVED));
             for _ in 0..count {
                 items.push(read_annotation_value_at(r, pool, depth + 1)?);
             }
-            Ok(AnnotationValue::Array(items))
+            Ok(AnnotationValue::Array(items.into_boxed_slice()))
         }
         // A byte, char, short or boolean with an unusual tag was already
         // covered above; this fallback names the tag so a future shape is a
@@ -46849,7 +47169,7 @@ fn annotation_is(annotation: &Annotation, wanted: &str) -> bool {
 /// Flatten a string or array-of-strings annotation value.
 fn annotation_strings(value: &AnnotationValue) -> Vec<String> {
     match value {
-        AnnotationValue::String(value) => vec![value.clone()],
+        AnnotationValue::String(value) => vec![value.to_string()],
         AnnotationValue::Array(items) => items.iter().flat_map(annotation_strings).collect(),
         _ => Vec::new(),
     }
@@ -60491,10 +60811,10 @@ mandatory = true
         let shallow = nested(3);
         let mut value = read_annotation_value(&mut Reader::new(&shallow), &pool).unwrap();
         for _ in 0..3 {
-            let AnnotationValue::Array(mut items) = value else {
+            let AnnotationValue::Array(items) = value else {
                 panic!("{value:?}")
             };
-            value = items.remove(0);
+            value = items[0].clone();
         }
         assert_eq!(value, AnnotationValue::Int(7));
     }
@@ -60762,8 +61082,7 @@ mandatory = true
             class.annotations,
             vec![Annotation {
                 descriptor: "Ldemo/Visible;".into(),
-                order: Vec::new(),
-                values: BTreeMap::new(),
+                values: AnnotationEntries::default(),
             }]
         );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -61879,30 +62198,29 @@ mandatory = true
             values
                 .iter()
                 .map(|value| AnnotationValue::String((*value).into()))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
         )
     }
 
     fn inject_annotation(method: &str, anchor: &str, cancellable: bool) -> Annotation {
         Annotation {
             descriptor: "Lorg/spongepowered/asm/mixin/injection/Inject;".into(),
-            order: Vec::new(),
-            values: BTreeMap::from([
-                ("method".into(), string_array(&[method])),
+            values: AnnotationEntries::from([
+                ("method", string_array(&[method])),
                 (
-                    "at".into(),
-                    AnnotationValue::Array(vec![AnnotationValue::Annotation(Box::new(
+                    "at",
+                    AnnotationValue::Array(Box::new([AnnotationValue::Annotation(Box::new(
                         Annotation {
                             descriptor: "Lorg/spongepowered/asm/mixin/injection/At;".into(),
-                            order: Vec::new(),
-                            values: BTreeMap::from([(
-                                "value".into(),
+                            values: AnnotationEntries::from([(
+                                "value",
                                 AnnotationValue::String(anchor.into()),
                             )]),
                         },
-                    ))]),
+                    ))])),
                 ),
-                ("cancellable".into(), AnnotationValue::Bool(cancellable)),
+                ("cancellable", AnnotationValue::Bool(cancellable)),
             ]),
         }
     }
@@ -61982,8 +62300,7 @@ mandatory = true
             )],
             annotations: vec![Annotation {
                 descriptor: "Lorg/spongepowered/asm/mixin/Mixin;".into(),
-                order: Vec::new(),
-                values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
+                values: AnnotationEntries::from([("targets", string_array(&["Ldemo/Target;"]))]),
             }],
             raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
@@ -62405,8 +62722,7 @@ mandatory = true
             )],
             annotations: vec![Annotation {
                 descriptor: "Lorg/spongepowered/asm/mixin/Mixin;".into(),
-                order: Vec::new(),
-                values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
+                values: AnnotationEntries::from([("targets", string_array(&["Ldemo/Target;"]))]),
             }],
             raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
@@ -62541,8 +62857,7 @@ mandatory = true
             )],
             annotations: vec![Annotation {
                 descriptor: "Lorg/spongepowered/asm/mixin/Mixin;".into(),
-                order: Vec::new(),
-                values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
+                values: AnnotationEntries::from([("targets", string_array(&["Ldemo/Target;"]))]),
             }],
             raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
@@ -62664,8 +62979,7 @@ mandatory = true
             )],
             annotations: vec![Annotation {
                 descriptor: "Lorg/spongepowered/asm/mixin/Mixin;".into(),
-                order: Vec::new(),
-                values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
+                values: AnnotationEntries::from([("targets", string_array(&["Ldemo/Target;"]))]),
             }],
             raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
@@ -62996,27 +63310,24 @@ mandatory = true
     }
 
     fn inject_invoke_annotation(method: &str, target: Option<&str>) -> Annotation {
-        let mut at_values =
-            BTreeMap::from([("value".into(), AnnotationValue::String("INVOKE".into()))]);
+        let mut at_values = vec![("value".into(), AnnotationValue::String("INVOKE".into()))];
         if let Some(target) = target {
-            at_values.insert("target".into(), AnnotationValue::String(target.into()));
+            at_values.push(("target".into(), AnnotationValue::String(target.into())));
         }
         Annotation {
             descriptor: "Lorg/spongepowered/asm/mixin/injection/Inject;".into(),
-            order: Vec::new(),
-            values: BTreeMap::from([
-                ("method".into(), string_array(&[method])),
+            values: AnnotationEntries::from([
+                ("method", string_array(&[method])),
                 (
-                    "at".into(),
-                    AnnotationValue::Array(vec![AnnotationValue::Annotation(Box::new(
+                    "at",
+                    AnnotationValue::Array(Box::new([AnnotationValue::Annotation(Box::new(
                         Annotation {
                             descriptor: "Lorg/spongepowered/asm/mixin/injection/At;".into(),
-                            order: Vec::new(),
-                            values: at_values,
+                            values: AnnotationEntries::from(at_values),
                         },
-                    ))]),
+                    ))])),
                 ),
-                ("cancellable".into(), AnnotationValue::Bool(false)),
+                ("cancellable", AnnotationValue::Bool(false)),
             ]),
         }
     }
@@ -63036,8 +63347,7 @@ mandatory = true
             )],
             annotations: vec![Annotation {
                 descriptor: "Lorg/spongepowered/asm/mixin/Mixin;".into(),
-                order: Vec::new(),
-                values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
+                values: AnnotationEntries::from([("targets", string_array(&["Ldemo/Target;"]))]),
             }],
             raw: Arc::new(JarBytes::plain(Vec::new())),
             meta: ClassParsedMeta::default(),
@@ -63979,13 +64289,48 @@ mandatory = true
     }
 
     #[test]
+    fn compact_annotation_layout_and_duplicate_element_order() {
+        assert_eq!(std::mem::size_of::<Annotation>(), 24);
+        assert_eq!(std::mem::size_of::<AnnotationValue>(), 24);
+        let pool = vec![
+            Cp::Empty,
+            Cp::Utf8(PoolText::from("Ldemo/Ann;")),
+            Cp::Utf8(PoolText::from("first")),
+            Cp::Utf8(PoolText::from("second")),
+            Cp::Integer(1),
+            Cp::Integer(2),
+            Cp::Integer(3),
+        ];
+        // @Ann(first = 1, second = 2, first = 3): repeated element updates first position in place.
+        let bytes = [
+            0, 1, // descriptor #1
+            0, 3, // 3 pairs
+            0, 2, b'I', 0, 4, // first = 1
+            0, 3, b'I', 0, 5, // second = 2
+            0, 2, b'I', 0, 6, // first = 3
+        ];
+        let ann = read_annotation(&mut Reader::new(&bytes), &pool).unwrap();
+        assert_eq!(ann.descriptor, "Ldemo/Ann;");
+        let keys: Vec<&str> = ann.values.keys().collect();
+        assert_eq!(keys, vec!["first", "second"]);
+        assert_eq!(ann.values.get("first"), Some(&AnnotationValue::Int(3)));
+        assert_eq!(ann.values.get("second"), Some(&AnnotationValue::Int(2)));
+        assert_eq!(ann.values.len(), 2);
+        // Hostile 0xFFFF array count on truncated input must fail cleanly without OOM.
+        let truncated_array = [b'[', 0xFF, 0xFF];
+        assert!(matches!(
+            read_annotation_value(&mut Reader::new(&truncated_array), &pool),
+            Err(NativeError::Truncated)
+        ));
+    }
+
+    #[test]
     fn mixin_target_owners_resolves_value_and_string_targets() {
         let mixin = Annotation {
             descriptor: MIXIN_ANNOTATION_DESCRIPTOR.into(),
-            order: Vec::new(),
-            values: BTreeMap::from([
+            values: AnnotationEntries::from([
                 (
-                    "value".into(),
+                    "value",
                     string_array(&[
                         "Lnet/minecraft/world/level/Level;",
                         "I",
@@ -63993,7 +64338,7 @@ mandatory = true
                     ]),
                 ),
                 (
-                    "targets".into(),
+                    "targets",
                     string_array(&[
                         "net/minecraft/core/AxisCycle$2",
                         "net.minecraft.world.entity.raid.Raider$RaiderMoveThroughVillageGoal",

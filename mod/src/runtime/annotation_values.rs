@@ -121,7 +121,9 @@ impl<H: Host> Runtime<'_, H> {
                         .unwrap_or(other),
                 })
             }
-            (AnnotationValue::String(text), "Ljava/lang/String;") => Value::Ref(Some(text.clone())),
+            (AnnotationValue::String(text), "Ljava/lang/String;") => {
+                Value::Ref(Some(text.to_string()))
+            }
             // Any other reference type holding a string is an enum constant,
             // stored as `Lpkg/Type;.NAME`.
             (AnnotationValue::String(constant), object) if object.starts_with('L') => {

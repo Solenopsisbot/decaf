@@ -286,35 +286,32 @@ final class FabricClassLoader extends ModClassLoader {
                 && inPlatformPackages(name, end, sep);
     }
 
+    private static final ClassDesc ENTRYPOINTS = ClassDesc.of("decaf.rt.fabric.Entrypoints");
+    private static final MethodTypeDesc GET_ENTRYPOINTS_DESC =
+            MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
+
     private static boolean entrypointQuery(CodeElement element) {
         return element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEINTERFACE
-                && call.owner().asInternalName().equals("net/fabricmc/loader/api/FabricLoader")
                 && call.name().equalsString("getEntrypoints")
+                && call.owner().asInternalName().equals("net/fabricmc/loader/api/FabricLoader")
                 && call.type().equalsString("(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
     }
 
     // Decaf's own entrypoint query joins the methods a weave rewrites: the JDK dispatches a
-    // proxy itself, so the query reaches the host's declarations instead.
+    // proxy itself, so the query reaches the host's declarations instead. Hooked directly into
+    // ModClassLoader's single-pass scan to avoid scanning every method's bytecode twice.
     @Override
-    protected Set<String> rewrittenMethods(ClassModel cm) {
-        Set<String> methods = super.rewrittenMethods(cm);
-        for (MethodModel mm : cm.methods()) {
-            if (mm.code().isPresent()
-                    && mm.code().get().elementStream().anyMatch(FabricClassLoader::entrypointQuery)) {
-                methods.add(methodKey(mm));
-            }
-        }
-        return methods;
+    protected boolean needsCustomRewrite(CodeElement element) {
+        return entrypointQuery(element);
     }
 
     @Override
-    protected void rewrite(CodeBuilder code, CodeElement element, String source, List<Integer> sites, int[] next,
+    protected void rewrite(CodeBuilder code, CodeElement element, String source, int siteOffset,
             Rewrite.Pass sandboxPass) {
         if (entrypointQuery(element)) {
-            code.invokestatic(ClassDesc.of("decaf.rt.fabric.Entrypoints"), "getEntrypoints",
-                    MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;"));
+            code.invokestatic(ENTRYPOINTS, "getEntrypoints", GET_ENTRYPOINTS_DESC);
         } else {
-            super.rewrite(code, element, source, sites, next, sandboxPass);
+            super.rewrite(code, element, source, siteOffset, sandboxPass);
         }
     }
 

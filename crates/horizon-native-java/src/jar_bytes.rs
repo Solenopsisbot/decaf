@@ -227,16 +227,34 @@ impl JarSource {
 /// Where one jar entry's stored data is in its jar file ([`JarSource`]).
 #[derive(Clone)]
 pub(crate) struct FileSlice {
-    source: Arc<JarSource>,
+    pub(crate) source: Arc<JarSource>,
     /// Offset of the entry's stored (possibly deflated) data in the file.
-    offset: u64,
-    stored: u32,
-    len: u32,
-    crc32: u32,
-    deflated: bool,
+    pub(crate) offset: u64,
+    pub(crate) stored: u32,
+    pub(crate) len: u32,
+    pub(crate) crc32: u32,
+    pub(crate) deflated: bool,
 }
 
 impl FileSlice {
+    /// Construct a slice directly from validated fields previously captured by [`Self::new`].
+    pub(crate) fn from_parts(
+        source: Arc<JarSource>,
+        offset: u64,
+        stored: u32,
+        len: u32,
+        crc32: u32,
+        deflated: bool,
+    ) -> Self {
+        Self {
+            source,
+            offset,
+            stored,
+            len,
+            crc32,
+            deflated,
+        }
+    }
     /// The slice for an entry whose stored data starts at `offset` and is
     /// `stored` bytes long, compressed with `method`, inflating to `len` bytes
     /// with `crc32`. `None` for a method other than stored or deflated, a size
@@ -410,6 +428,52 @@ impl JarBytes {
         }
     }
 
+    /// Deduplicate and re-allocate a [`JarSource`] handle onto the current thread's arena.
+    pub(crate) fn rehome_source(
+        src: &Arc<JarSource>,
+        sources: &mut std::collections::HashMap<usize, Arc<JarSource>>,
+    ) -> Arc<JarSource> {
+        let key = Arc::as_ptr(src) as usize;
+        if let Some(existing) = sources.get(&key) {
+            return Arc::clone(existing);
+        }
+        let fresh = match src.file.try_clone() {
+            Ok(file) => Arc::new(JarSource {
+                file,
+                path: src.path.clone(),
+                identity: src.identity,
+                keep: src.keep.clone(),
+            }),
+            Err(_) => Arc::clone(src),
+        };
+        sources.insert(key, Arc::clone(&fresh));
+        fresh
+    }
+
+    /// Borrow the underlying disk-backed [`FileSlice`], if these bytes live in a jar file.
+    pub(crate) fn file_slice(&self) -> Option<&FileSlice> {
+        match &self.0 {
+            Repr::File { slice, .. } => Some(slice),
+            _ => None,
+        }
+    }
+
+    /// Borrow the underlying plain in-memory bytes, if stored inline (`Repr::Plain`).
+    pub(crate) fn plain_bytes(&self) -> Option<&[u8]> {
+        match &self.0 {
+            Repr::Plain(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Reconstruct a disk-backed [`JarBytes`] from a validated [`FileSlice`].
+    pub(crate) fn from_file_slice(slice: FileSlice) -> Self {
+        Self(Repr::File {
+            slice,
+            inflated: OnceLock::new(),
+        })
+    }
+
     /// Re-allocate this backing on the current thread's allocator arena so a
     /// long-lived dormant class or resource does not pin pages in a short-lived
     /// parse worker or resolve arena. Shared [`JarSource`] handles are
@@ -418,25 +482,6 @@ impl JarBytes {
         &self,
         sources: &mut std::collections::HashMap<usize, Arc<JarSource>>,
     ) -> Self {
-        let rehome_source = |src: &Arc<JarSource>,
-                             map: &mut std::collections::HashMap<usize, Arc<JarSource>>|
-         -> Arc<JarSource> {
-            let key = Arc::as_ptr(src) as usize;
-            if let Some(existing) = map.get(&key) {
-                return Arc::clone(existing);
-            }
-            let fresh = match src.file.try_clone() {
-                Ok(file) => Arc::new(JarSource {
-                    file,
-                    path: src.path.clone(),
-                    identity: src.identity,
-                    keep: src.keep.clone(),
-                }),
-                Err(_) => Arc::clone(src),
-            };
-            map.insert(key, Arc::clone(&fresh));
-            fresh
-        };
         let clone_inflated = |cell: &OnceLock<Box<[u8]>>| {
             cell.get()
                 .map(|bytes| OnceLock::from(Box::<[u8]>::from(bytes.as_ref())))
@@ -457,7 +502,7 @@ impl JarBytes {
             }),
             Repr::File { slice, inflated } => Self(Repr::File {
                 slice: FileSlice {
-                    source: rehome_source(&slice.source, sources),
+                    source: Self::rehome_source(&slice.source, sources),
                     offset: slice.offset,
                     stored: slice.stored,
                     len: slice.len,

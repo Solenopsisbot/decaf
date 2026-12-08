@@ -111,6 +111,7 @@ final class ShimFields {
     private static final ClassFile CLASS_FILE = ClassFile.of();
     private static final Map<ClassLoader, Map<String, Index>> INDEXES = new WeakHashMap<>();
     private final Map<String, Boolean> modClasses = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> shimCache = new ConcurrentHashMap<>();
     private final Index index;
     private final ClassLoader loader;
     private final ClassLoader parent;
@@ -125,13 +126,24 @@ final class ShimFields {
     }
 
     boolean isShim(String owner) {
-        return index.isShim(parent, owner);
+        if (owner == null) return false;
+        Boolean cached = shimCache.get(owner);
+        if (cached != null) return cached;
+        boolean answer = index.isShim(parent, owner);
+        shimCache.put(owner, answer);
+        return answer;
+    }
+
+    /** Invalidate cached class shape after Mixin weaves {@code type}. */
+    void woven(String type) {
+        nodes.remove(type);
     }
 
     /** Release transient parsed class models and lazily-loaded surface tables after startup. */
     void clearTransientCaches() {
         nodes.clear();
         modClasses.clear();
+        shimCache.clear();
         index.clearClasses();
         index.clearOverridden();
     }
@@ -221,35 +233,70 @@ final class ShimFields {
         return lookup(node.parent, key, seen);
     }
 
+    private Hit lookupDirect(String owner, Key key) {
+        Node node = node(owner).orElse(null);
+        if (node == null) return null;
+        Field f = node.fields.get(key);
+        if (f != null) return new Hit(node, f);
+        if (node.interfaces.isEmpty() && node.parent == null) return null;
+        var seen = new HashSet<String>();
+        seen.add(owner);
+        for (String i : node.interfaces) {
+            Hit hit = lookup(i, key, seen);
+            if (hit != null) return hit;
+        }
+        return lookup(node.parent, key, seen);
+    }
+
     String routedOwner(java.lang.classfile.instruction.InvokeInstruction call) {
         String owner = call.owner().asInternalName();
-        if (call.name().stringValue().startsWith("<") || owner.startsWith("[") || Rewrite.platformOwner(owner)) return null;
-        var key = new Key(call.name().stringValue(), call.type().stringValue());
+        String methodName = call.name().stringValue();
+        if (methodName.startsWith("<") || owner.startsWith("[") || Rewrite.platformOwner(owner)) return null;
+        Key key = null;
         // Decaf walks the mod's own superclasses until it finds a body or leaves the mod.
-        var seen = new HashSet<String>();
+        Set<String> seen = null;
+        String firstOwner = null;
         while (!isShim(owner)) {
             inputs.dependLocal(owner);
-            if (!seen.add(owner) || !(loader instanceof ModClassLoader mods)
+            if (firstOwner == null) {
+                firstOwner = owner;
+            } else {
+                if (seen == null) {
+                    if (owner.equals(firstOwner)) return null;
+                    seen = new HashSet<>();
+                    seen.add(firstOwner);
+                }
+                if (!seen.add(owner)) return null;
+            }
+            if (!(loader instanceof ModClassLoader mods)
                     || !modClasses.computeIfAbsent(owner, n -> mods.findResource(n + ".class") != null)) return null;
             var mod = node(owner).orElse(null);
-            if (mod == null || mod.methods.contains(key) || mod.parent == null) return null;
+            if (mod == null) return null;
+            if (key == null) key = new Key(methodName, call.type().stringValue());
+            if (mod.methods.contains(key) || mod.parent == null) return null;
             owner = mod.parent;
         }
+        if (key == null) key = new Key(methodName, call.type().stringValue());
         var node = node(owner).orElseThrow();
         if (node.methods.contains(key)) {
             boolean virtual = call.opcode() == Opcode.INVOKEVIRTUAL || call.opcode() == Opcode.INVOKEINTERFACE;
             return virtual && (node.iface || index.overridden(parent).contains(owner + "#" + key.name + key.descriptor)) ? owner : null;
         }
-        if (declaresShimMethod(node.parent, key, new HashSet<>())
-                || node.interfaces.stream().anyMatch(i -> declaresShimMethod(i, key, new HashSet<>()))) return owner;
+        if (declaresShimMethod(node.parent, key, new HashSet<>())) return owner;
+        for (String iface : node.interfaces) {
+            if (declaresShimMethod(iface, key, new HashSet<>())) return owner;
+        }
         return null;
     }
 
     private boolean declaresShimMethod(String name, Key key, Set<String> seen) {
         if (!isShim(name) || !seen.add(name)) return false;
         Node n = node(name).orElseThrow();
-        return n.methods.contains(key) || declaresShimMethod(n.parent, key, seen)
-                || n.interfaces.stream().anyMatch(i -> declaresShimMethod(i, key, seen));
+        if (n.methods.contains(key) || declaresShimMethod(n.parent, key, seen)) return true;
+        for (String iface : n.interfaces) {
+            if (declaresShimMethod(iface, key, seen)) return true;
+        }
+        return false;
     }
 
     static final ClassDesc BRIDGE = ClassDesc.of("decaf.rt.Bridge");
@@ -276,9 +323,9 @@ final class ShimFields {
     }
 
     Access resolve(FieldInstruction fi) {
-        if (Rewrite.platformOwner(fi.owner().asInternalName())) return null;
-        Hit hit = lookup(fi.owner().asInternalName(), new Key(fi.name().stringValue(), fi.type().stringValue()),
-                new HashSet<>());
+        String ownerName = fi.owner().asInternalName();
+        if (Rewrite.platformOwner(ownerName)) return null;
+        Hit hit = lookupDirect(ownerName, new Key(fi.name().stringValue(), fi.type().stringValue()));
         if (hit == null || !hit.field.mediated) return null;
         boolean get = fi.opcode() == Opcode.GETSTATIC || fi.opcode() == Opcode.GETFIELD;
         boolean stat = fi.opcode() == Opcode.GETSTATIC || fi.opcode() == Opcode.PUTSTATIC;

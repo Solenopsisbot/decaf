@@ -168,15 +168,15 @@ public abstract class TargetMixin {
         .expect("class-level @Mixin annotation survives parsing");
     assert_eq!(
         mixin.values.get("value"),
-        Some(&AnnotationValue::Array(vec![AnnotationValue::String(
-            "Ldemo/Target;".into()
-        )]))
+        Some(&AnnotationValue::Array(Box::new([
+            AnnotationValue::String("Ldemo/Target;".into())
+        ])))
     );
     assert_eq!(
         mixin.values.get("targets"),
-        Some(&AnnotationValue::Array(vec![AnnotationValue::String(
-            "Ldemo/Target;".into()
-        )]))
+        Some(&AnnotationValue::Array(Box::new([
+            AnnotationValue::String("Ldemo/Target;".into())
+        ])))
     );
     let head_method = parsed
         .methods

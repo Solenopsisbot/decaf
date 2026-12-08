@@ -209,8 +209,28 @@ impl JarClass {
         self.0.parsed.get()
     }
 
+    /// Construct a dormant slot backed directly by a disk [`crate::runtime::jar_bytes::FileSlice`]
+    /// without a [`ClassSummary`] (post-resolve compact revival). If `has_annotation` or
+    /// `header` is ever queried on this slot, it revives from disk with full honesty checks.
+    pub(crate) fn from_compact_slice(slice: crate::runtime::jar_bytes::FileSlice) -> Self {
+        Self(Arc::new(Slot {
+            parsed: OnceLock::new(),
+            raw: Some(Arc::new(JarBytes::from_file_slice(slice))),
+            summary: None,
+        }))
+    }
+
+    /// The underlying disk [`crate::runtime::jar_bytes::FileSlice`] when this class is currently
+    /// unparsed and backed on disk (eligible for post-resolve flat compaction).
+    pub(crate) fn dormant_file_slice(&self) -> Option<&crate::runtime::jar_bytes::FileSlice> {
+        if self.0.parsed.get().is_some() {
+            return None;
+        }
+        self.0.raw.as_deref().and_then(JarBytes::file_slice)
+    }
+
     /// Whether the class carries an annotation with `descriptor`, from its summary when it
-    /// is not parsed (never parsing it for this).
+    /// is not parsed (never parsing it for this when a summary is present).
     pub(crate) fn has_annotation(&self, descriptor: &str) -> bool {
         match (self.0.parsed.get(), &self.0.summary) {
             (Some(class), _) => class
@@ -218,12 +238,16 @@ impl JarClass {
                 .iter()
                 .any(|annotation: &Annotation| annotation.descriptor == descriptor),
             (None, Some(summary)) => summary.has_annotation(descriptor),
-            (None, None) => unreachable!("an unparsed jar class keeps its summary"),
+            (None, None) => self
+                .get()
+                .annotations
+                .iter()
+                .any(|annotation: &Annotation| annotation.descriptor == descriptor),
         }
     }
 
     /// The class's [`Header`], from its parse when it has one and its summary otherwise
-    /// (never parsing it for this).
+    /// (never parsing it for this when a summary is present).
     pub(crate) fn header(&self) -> Header<'_> {
         match (self.0.parsed.get(), &self.0.summary) {
             (Some(class), _) => Header {
@@ -236,7 +260,14 @@ impl JarClass {
                 super_name: &summary.super_name,
                 interfaces: summary.interfaces.iter().map(PoolText::as_str).collect(),
             },
-            (None, None) => unreachable!("an unparsed jar class keeps its summary"),
+            (None, None) => {
+                let class = self.get();
+                Header {
+                    access_flags: class.access_flags(),
+                    super_name: &class.super_name,
+                    interfaces: class.interfaces().iter().map(String::as_str).collect(),
+                }
+            }
         }
     }
 

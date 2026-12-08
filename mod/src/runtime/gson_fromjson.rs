@@ -230,11 +230,11 @@ impl<H: Host> Runtime<'_, H> {
                 continue;
             }
             if let Some(AnnotationValue::String(primary)) = annotation.values.get("value") {
-                names[0] = primary.clone();
+                names[0] = primary.to_string();
             }
             if let Some(AnnotationValue::Array(alternates)) = annotation.values.get("alternate") {
                 names.extend(alternates.iter().filter_map(|value| match value {
-                    AnnotationValue::String(value) => Some(value.clone()),
+                    AnnotationValue::String(value) => Some(value.to_string()),
                     _ => None,
                 }));
             }

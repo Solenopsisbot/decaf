@@ -782,7 +782,10 @@ pub(crate) fn member_annotations(
             .map(|(member, annotations)| {
                 (
                     member,
-                    annotations.into_iter().map(|a| a.descriptor).collect(),
+                    annotations
+                        .into_iter()
+                        .map(|a| a.descriptor.to_string())
+                        .collect(),
                 )
             })
             .collect()
