@@ -173,4 +173,111 @@ Measured via HotSpot NMT (`-XX:NativeMemoryTracking=summary -XX:+PrintNMTStatist
 
 ## 5. Commit Progression & Final Results
 
-*(Populated below after implementing and benchmarking Commits 1–3 interleaved against `e2fef7904`.)*
+All measurements below are **interleaved (`A, B, A, B, A, B`), median of 3**, in `lowmem` mode (`DECAF_JVM_PROFILE=lowmem DECAF_ARCHIVE_MODE=none DECAF_SCALE_GC=1`), isolated per-variant `DECAF_CACHE_DIR` and `-Ddecaf.rewrite.cache=...`, on `standard-4` (`decaf-dev`, JDK 25 at `/opt/jdk25`) under `unshare -rn`. Every commit verified byte-identical `DECAF_RESOLVE_DECISIONS` against `e2fef7904` and identical launch verdict/entrypoints/counted/refusal/registration counts at all four pack sizes (`N = 10, 32, 84, 200`).
+
+### 5.1 Commits Implemented on `hotspot-optplan3` (from `e2fef7904`)
+
+| # | Commit | Summary |
+|---:|---|---|
+| **0** | `6c1038a12` | `docs(hotspot): add Pass-3 optimisation plan with measured attributions` |
+| **1** | `41e8b421a` | `perf(hotspot): compact post-resolve LinkedClassTable classes and resources` — flat sorted 32 B/entry `CompactLinkedClasses` & `CompactLinkedResources` (disk-backed `FileSlice` + contiguous inline bytes for `< MIN_FILE_LEN` resources) built in `rehome_after_resolve_with`, dropping dormant `ClassSummary`s, BTree nodes, and retained `PoolText`s while preserving exact lazy revival and `JarSource` tamper refusal; trims `LinkedMixinConfigSet.classes` to winning `@Mixin` classes only; vendored into `mod/src/runtime/`. |
+| **2** | `f7114599e` | `perf(hotspot): eliminate redundant scans and allocations in cold bytecode rewrite` — hooks `FabricClassLoader.entrypointQuery` into `ModClassLoader`'s single-pass `CodeModel.forEach` scan (`needsCustomRewrite`), tracks `invokedynamic` bytecode offsets on the fly (removing `indySites`), zero-alloc `Rewrite.objectCall`/`checkedOperands` strict allow-list switch, `Rewrite.site` fast-path for `Policy.jdk`/array owners, lazy `Rewrite.Pass.names`, plain loops in `Rewrite.validate`/`resolve`/`deniedBootstrap`, and `ShimFields.shimCache` + single-hop fast-paths. |
+| **3** | `3bcc6f11e` | `perf(hotspot): compact Annotation storage with PoolText and flat entries` — shrinks `Annotation` from `72 B` + `632 B` `BTreeMap` leaf + `order: Vec<String>` to `24 B` (`PoolText` descriptor + `Box<[(PoolText, AnnotationValue)]>`) and `AnnotationValue` from `32 B` to `24 B`; reuses constant-pool `PoolText` directly via `utf8_pool`, preserves exact class-file insertion order and first-position duplicate update semantics, and bounds array pre-allocation on truncated inputs; vendored into `mod/src/runtime/`. |
+| **4** | `dfe19e5ef` | `chore(hotspot): rustfmt, clippy collapsible_if, and integration-test Box<[AnnotationValue]> fixup` — formatting, `clippy::collapsible_if`, and `fixture_mixin_discovery.rs` array-type alignment. |
+
+---
+
+### 5.2 Per-Commit Interleaved Wins (Median of 3, `lowmem`)
+
+#### Commit 1 (`41e8b421a`) vs Baseline (`e2fef7904`)
+
+| Mode / N | RSS Entry (MiB) | GC-RSS (MiB) | Peak HWM (MiB) | Live Heap (MiB) | Malloc (MiB) | Total Time (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Resolve N=10** | `25.29 → 24.29` (`−1.00`) | — | `35.77 → 35.11` (`−0.66`) | — | `3.54 → 2.72` (`−0.82`) | `132.1 → 125.8` (`−4.8%`) |
+| **Resolve N=32** | `34.46 → 28.49` (`−5.97`) | — | `50.77 → 48.70` (`−2.07`) | — | `7.80 → 4.83` (`−2.97`) | `445.6 → 462.3` (`+3.7%`) |
+| **Resolve N=84** | `45.76 → 36.81` (`−8.95`) | — | `81.80 → 78.84` (`−2.96`) | — | `16.40 → 9.29` (`−7.11`) | `1,189.9 → 1,139.6` (`−4.2%`) |
+| **Resolve N=200** | `80.18 → 53.08` (`−27.10`) | — | `148.68 → 144.71` (`−3.97`) | — | `35.12 → 18.67` (`−16.45`) | `3,408.7 → 3,303.3` (`−3.1%`) |
+| **Cold N=10** | `126.21 → 125.30` (`−0.91`) | `112.57 → 111.70` (`−0.87`) | `128.26 → 127.41` (`−0.85`) | `9.47 → 9.45` | `21.51 → 20.71` (`−0.80`) | `1,492.1 → 1,535.8` (`+2.9%`) |
+| **Cold N=32** | `162.12 → 158.75` (`−3.37`) | `138.08 → 134.62` (`−3.46`) | `163.38 → 159.84` (`−3.54`) | `12.32 → 12.33` | `30.87 → 27.97` (`−2.90`) | `2,909.5 → 2,898.2` (`−0.4%`) |
+| **Cold N=84** | `208.20 → 197.72` (`−10.48`) | `173.11 → 162.57` (`−10.54`) | `209.53 → 199.25` (`−10.28`) | `16.75 → 16.75` | `44.47 → 37.31` (`−7.16`) | `5,057.4 → 5,142.2` (`+1.7%`) |
+| **Cold N=200** | `301.42 → 281.43` (`−19.99`) | `234.11 → 213.77` (`−20.34`) | `307.70 → 287.70` (`−20.00`) | `26.08 → 26.12` | `71.56 → 55.16` (`−16.40`) | `10,000.5 → 9,333.8` (`−6.7%`) |
+| **Warm N=10** | `113.20 → 112.16` (`−1.04`) | `105.88 → 104.91` (`−0.97`) | `115.28 → 114.30` (`−0.98`) | `8.85 → 8.86` | `20.87 → 20.04` (`−0.83`) | `973.0 → 967.0` (`−0.6%`) |
+| **Warm N=32** | `141.65 → 139.15` (`−2.50`) | `132.72 → 130.29` (`−2.43`) | `142.95 → 140.54` (`−2.41`) | `11.20 → 11.20` | `30.57 → 27.50` (`−3.07`) | `1,834.0 → 1,848.3` (`+0.8%`) |
+| **Warm N=84** | `181.25 → 169.31` (`−11.94`) | `165.79 → 154.94` (`−10.85`) | `182.62 → 170.60` (`−12.02`) | `15.45 → 14.90` | `44.03 → 36.95` (`−7.08`) | `3,257.9 → 3,221.9` (`−1.1%`) |
+| **Warm N=200** | `264.57 → 234.98` (`−29.59`) | `238.07 → 208.48` (`−29.59`) | `267.25 → 237.64` (`−29.61`) | `22.93 → 22.92` | `75.04 → 58.64` (`−16.40`) | `6,130.6 → 6,433.0` (`+4.9%`*) |
+
+*\*Warm N=200 timing note:* Every paired `seed_ms` (where 100% of Commit 1 executes) was faster (`2,875.2 → 2,837.7 ms`, `−37.5 ms`; `rehome` dropped `257.6 → 193.7 ms`, `−63.9 ms`); the `+4.9%` total-time median was a single cloud CPU-burst spike on untouched JVM `entry_ms` (`2,704.8 ms` vs `2,238.7 ms` on sample 2). In the final cumulative run, Warm N=200 is **`−7.7%` faster** (`6,635.6 → 6,122.3 ms`).
+
+#### Commit 2 (`f7114599e`) vs Commit 1 (`41e8b421a`)
+
+| Mode / N | RSS Entry (MiB) | GC-RSS (MiB) | Peak HWM (MiB) | Live Heap (MiB) | Malloc (MiB) | `Scale.REWRITE` (ms) | Total Time (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Cold N=10** | `125.80 → 123.56` (`−2.24`) | `111.77 → 111.72` (`−0.05`) | `127.82 → 125.61` (`−2.21`) | `9.48 → 9.36` | `20.73 → 20.74` | `400.2 → 353.1` (`−11.8%`) | `1,529.2 → 1,486.5` (`−2.8%`) |
+| **Cold N=32** | `158.09 → 157.90` (`−0.19`) | `134.16 → 134.44` (`+0.28`) | `159.29 → 159.10` (`−0.19`) | `12.29 → 12.30` | `27.95 → 27.90` | `736.6 → 680.7` (`−7.6%`) | `2,518.5 → 2,508.4` (`−0.4%`) |
+| **Cold N=84** | `197.36 → 195.98` (`−1.38`) | `162.23 → 161.29` (`−0.94`) | `198.87 → 197.45` (`−1.42`) | `16.76 → 16.77` | `37.30 → 37.30` | `1,339.3 → 1,316.9` (`−1.7%`) | `4,992.4 → 5,120.2` (`+2.6%`) |
+| **Cold N=200** | `280.15 → 277.15` (`−3.00`) | `212.41 → 213.75` (`+1.34`) | `286.48 → 283.30` (`−3.18`) | `25.97 → 25.80` | `55.15 → 55.16` | `2,711.8 → 2,535.1` (`−6.5%`) | `9,977.5 → 10,054.2` (`+0.8%`) |
+| **Warm N=10** | `111.59 → 112.07` (`+0.48`) | `104.34 → 104.82` (`+0.48`) | `113.54 → 114.11` (`+0.57`) | `8.62 → 8.86` | `20.13 → 20.06` | `0.0 → 0.0` | `902.0 → 923.9` (`+2.4%`) |
+| **Warm N=32** | `137.50 → 137.68` (`+0.18`) | `128.79 → 129.02` (`+0.23`) | `138.73 → 139.05` (`+0.32`) | `11.34 → 11.34` | `27.47 → 27.55` | `0.0 → 0.0` | `1,719.0 → 1,667.0` (`−3.0%`) |
+| **Warm N=84** | `173.07 → 169.31` (`−3.76`) | `157.59 → 155.45` (`−2.14`) | `174.37 → 170.58` (`−3.79`) | `15.45 → 14.82` | `36.94 → 36.81` | `0.0 → 0.0` | `3,237.2 → 3,208.7` (`−0.9%`) |
+| **Warm N=200** | `235.50 → 239.14` (`+3.64`) | `209.00 → 210.66` (`+1.66`) | `238.07 → 241.71` (`+3.64`) | `22.93 → 23.54` | `58.62 → 58.68` | `0.0 → 0.0` | `6,989.9 → 6,996.9` (`+0.1%`) |
+
+*(Note: A prototype of Commit 2 also memoized `ShimFields.routedOwner` in a `ConcurrentHashMap`, which added `+5–6 MiB` of transient cold-start HWM; removing that cache kept the full `−6.5% to −11.8%` `Scale.REWRITE` win while cutting cold HWM by `−1.4 to −3.2 MiB`. In the cumulative `base vs final` run, `Scale.REWRITE` at N=200 dropped `2,765.4 → 2,461.2 ms` (`−304.2 ms`, `−11.0%`).)*
+
+#### Commit 3 (`3bcc6f11e`) vs Commit 2 (`f7114599e`)
+
+| Mode / N | RSS Entry / Resolve (MiB) | GC-RSS (MiB) | Peak HWM (MiB) | Live Heap (MiB) | Malloc (MiB) | Total Time (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Resolve N=10** | `24.17 → 24.64` (`+0.47`) | — | `35.00 → 34.76` (`−0.24`) | — | `2.72 → 2.72` | `122.5 → 117.8` (`−3.8%`) |
+| **Resolve N=32** | `28.02 → 28.25` (`+0.23`) | — | `48.78 → 47.30` (`−1.48`) | — | `4.83 → 4.83` | `458.9 → 441.0` (`−3.9%`) |
+| **Resolve N=84** | `38.70 → 35.25` (`−3.45`) | — | `78.53 → 73.02` (`−5.51`) | — | `9.29 → 9.29` | `1,193.1 → 1,144.9` (`−4.0%`) |
+| **Resolve N=200** | `47.69 → 52.89` (`+5.20`) | — | `144.70 → 130.80` (`−13.90`) | — | `18.67 → 18.67` | `3,133.7 → 2,903.7` (`−7.3%`) |
+| **Cold N=10** | `123.32 → 124.04` (`+0.72`) | `111.34 → 112.25` (`+0.91`) | `125.48 → 126.09` (`+0.61`) | `9.36 → 9.36` | `20.64 → 20.86` | `1,428.2 → 1,449.9` (`+1.5%`) |
+| **Cold N=32** | `156.15 → 158.95` (`+2.80`) | `134.01 → 135.61` (`+1.60`) | `157.51 → 160.30` (`+2.79`) | `12.34 → 12.36` | `27.87 → 27.84` | `2,681.4 → 2,814.1` (`+5.0%`*) |
+| **Cold N=84** | `195.88 → 198.12` (`+2.24`) | `161.09 → 163.34` (`+2.25`) | `197.11 → 199.74` (`+2.63`) | `16.77 → 16.77` | `37.24 → 37.24` | `5,058.6 → 4,983.1` (`−1.5%`) |
+| **Cold N=200** | `283.86 → 282.36` (`−1.50`) | `217.01 → 215.46` (`−1.55`) | `290.00 → 288.56` (`−1.44`) | `25.81 → 25.81` | `55.20 → 55.19` | `9,897.3 → 9,710.1` (`−1.9%`) |
+| **Warm N=10** | `111.54 → 112.18` (`+0.64`) | `104.22 → 104.94` (`+0.72`) | `113.69 → 114.04` (`+0.35`) | `8.86 → 8.86` | `20.00 → 20.06` | `912.5 → 898.9` (`−1.5%`) |
+| **Warm N=32** | `138.50 → 137.89` (`−0.61`) | `129.93 → 129.27` (`−0.66`) | `139.91 → 139.28` (`−0.63`) | `11.42 → 11.40` | `27.46 → 27.48` | `1,902.5 → 1,895.9` (`−0.4%`) |
+| **Warm N=84** | `169.75 → 168.75` (`−1.00`) | `155.57 → 154.57` (`−1.00`) | `171.08 → 170.00` (`−1.08`) | `15.03 → 14.77` | `36.92 → 36.94` | `3,256.2 → 3,307.4` (`+1.6%`) |
+| **Warm N=200** | `246.34 → 238.39` (`−7.95`) | `217.98 → 210.04` (`−7.94`) | `249.08 → 241.11` (`−7.97`) | `23.53 → 23.53` | `58.68 → 58.68` | `7,012.9 → 6,867.5` (`−2.1%`) |
+
+*\*Cold N=32 timing note:* Commit 3 did not touch Java; resolve-only at N=32 was **`−17.9 ms` (`−3.9%`) faster**, while the `+5.0%` cold delta came from untouched JVM `Scale.REWRITE` variance (`727.6 → 762.7 ms`). In the cumulative `base vs final` run, Cold N=32 is **`−3.6 ms` (`−0.1%`) faster**.
+
+---
+
+### 5.3 Cumulative Before (`e2fef7904`) vs Final (`dfe19e5ef`) Interleaved Matrix (Median of 3, `lowmem`)
+
+| Mode / N | RSS Entry / Resolve (MiB) | GC-RSS (MiB) | Peak HWM (MiB) | Live Heap (MiB) | Malloc (MiB) | Total Time (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Resolve N=10** | `25.31 → 24.68` (**−0.63**) | — | `35.81 → 34.66` (**−1.15**) | — | `3.54 → 2.72` (**−0.82**) | `136.6 → 131.5` (**−3.7%**) |
+| **Resolve N=32** | `34.59 → 27.64` (**−6.95**) | — | `50.82 → 47.39` (**−3.43**) | — | `7.80 → 4.83` (**−2.97**) | `526.6 → 431.2` (**−18.1%**) |
+| **Resolve N=84** | `47.43 → 37.32` (**−10.11**) | — | `81.78 → 73.08` (**−8.70**) | — | `16.40 → 9.29` (**−7.11**) | `1,171.6 → 1,122.8` (**−4.2%**) |
+| **Resolve N=200** | `78.62 → 49.84` (**−28.78**) | — | `148.89 → 131.18` (**−17.71**) | — | `35.12 → 18.67` (**−16.45**) | `3,000.2 → 2,810.6` (**−6.3%**) |
+| **Cold N=10** | `126.05 → 124.45` (**−1.60**) | `112.38 → 111.39` (**−0.99**) | `128.10 → 126.57` (**−1.53**) | `9.48 → 9.51` | `21.58 → 20.64` (**−0.94**) | `1,633.3 → 1,589.9` (**−2.7%**) |
+| **Cold N=32** | `163.12 → 157.38` (**−5.74**) | `139.14 → 135.33` (**−3.81**) | `164.24 → 158.49` (**−5.75**) | `12.32 → 12.36` | `30.91 → 27.86` (**−3.05**) | `2,911.0 → 2,907.4` (**−0.1%**) |
+| **Cold N=84** | `206.50 → 197.21` (**−9.29**) | `171.49 → 162.47` (**−9.02**) | `207.99 → 198.66` (**−9.33**) | `16.75 → 16.77` | `44.40 → 37.44` (**−6.96**) | `4,945.8 → 4,793.8` (**−3.1%**) |
+| **Cold N=200** | `307.23 → 276.80` (**−30.43**) | `239.74 → 209.89` (**−29.85**) | `313.38 → 283.27` (**−30.11**) | `25.90 → 25.81` | `71.57 → 55.19` (**−16.38**) | `10,242.7 → 9,751.3` (**−4.8%**) |
+| **Warm N=10** | `112.80 → 111.82` (**−0.98**) | `105.55 → 104.56` (**−0.99**) | `114.82 → 114.01` (**−0.81**) | `8.86 → 8.86` | `20.83 → 20.00` (**−0.83**) | `999.2 → 985.1` (**−1.4%**) |
+| **Warm N=32** | `142.39 → 137.88` (**−4.51**) | `133.77 → 129.26` (**−4.51**) | `143.73 → 139.07` (**−4.66**) | `11.40 → 11.40` | `30.44 → 27.51` (**−2.93**) | `1,675.8 → 1,715.0` (`+2.3%`) |
+| **Warm N=84** | `182.81 → 168.43` (**−14.38**) | `167.41 → 154.49` (**−12.92**) | `183.91 → 169.75` (**−14.16**) | `15.45 → 14.77` | `44.03 → 36.94` (**−7.09**) | `3,368.1 → 3,032.9` (**−10.0%**) |
+| **Warm N=200** | `263.04 → 241.29` (**−21.75**) | `234.57 → 212.89` (**−21.68**) | `265.70 → 243.93` (**−21.77**) | `23.34 → 23.53` | `75.04 → 58.67` (**−16.37**) | `6,635.6 → 6,122.3` (**−7.7%**) |
+
+**Headline summary at 200 mods (`lowmem`, after GC):**
+- **Cold GC-RSS:** `239.74 → 209.89 MiB` (**−29.85 MiB**, peak HWM **−30.11 MiB**, cold time **−491.4 ms / −4.8%**, `Scale.REWRITE` **−304.2 ms / −11.0%**)
+- **Warm GC-RSS:** `234.57 → 212.89 MiB` (**−21.68 MiB**, peak HWM **−21.77 MiB**, warm time **−513.3 ms / −7.7%**)
+- **Resolve-only:** post-resolve RSS `78.62 → 49.84 MiB` (**−28.78 MiB**), resolve HWM `148.89 → 131.18 MiB` (**−17.71 MiB**), live `malloc` `35.12 → 18.67 MiB` (**−16.45 MiB**), resolve time **−189.6 ms (−6.3%)**
+- **Per-mod GC-RSS slope (N=10 → N=200):** warm dropped from `0.68 MiB/mod` to **`0.57 MiB/mod`** (`−16%`); cold dropped from `0.67 MiB/mod` to **`0.52 MiB/mod`** (`−23%`).
+
+---
+
+### 5.4 Verification & CI Gates
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all -- --check` (root + `crates/decaf-hotspot`, checked for `"Diff in"`) | **PASS** — `0 Diff in` |
+| `cargo clippy --all-targets -- -D warnings` (root workspace + `crates/decaf-hotspot`) | **PASS** — 0 warnings, 0 errors |
+| `python3 tools/vendor.py --check` | **PASS** — 358 vendored files match `crates/horizon-native-java/src` |
+| `source crates/decaf-hotspot/scripts/build.sh` + `DECAF_REQUIRE_MIXIN=1 cargo test` under `unshare -rn` | **PASS** — **126 passed, 0 failed** (52 unit + 73 integration incl. 49 `mixin.rs` & `facts_mutation.rs` & `jar_index.rs` & `neoforge.rs` & `placeholders.rs` + 1 doc-test) |
+| Whole `horizon-native-java` test suite (`--no-fail-fast`, all 455 test binaries + doc-tests) | **PASS** — **2,311 passed, 0 failed** (19 ignored) |
+| H8 70-jar Parity Board (`tools/hotspot_parity.py --agentbox`, compared vs `e2fef7904`) | **PASS** — **70 / 70 jars, 0 differences** (`{"MATCH": 26, "HOTSPOT_BETTER": 0, "HOTSPOT_UNVERIFIED": 9, "HOTSPOT_WORSE": 10, "NOT_REACHED": 4, "DIVERGENT": 20, "INTERPRETER_CENSUS_BUG": 1, "PROCESS_FAILURE": 0, "UNSTABLE": 0}`) |
+| `DECAF_RESOLVE_DECISIONS` byte-identical vs `e2fef7904` (`N = 10, 32, 84, 200`) | **PASS** — byte-identical at all 4 pack sizes (`24,009`, `75,635`, `193,902`, `459,056` bytes) |
+| Forbidden files check (`Boundary.java`, `FileStreams.java`, `Models.java`, `io_epoch.rs`, `sandbox.rs`, `Policy.java`, `LibraryGen.java`, `LibraryMembers`, `GatedMembers`, `nested_jars.rs`, `mixin/compat.rs`) | **PASS** — 0 forbidden files touched |
