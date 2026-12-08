@@ -250,18 +250,18 @@ public class TargetMixin {
     );
     javac(&["-cp", fixture.to_str().unwrap()], &[cross], fixture);
     let lib = jar(
-        json!({"id":"lib","version":"1","entrypoints":{"main":[{"value":"Stages$Library::start","adapter":"kotlin"}]}}),
+        json!({"schemaVersion":1,"id":"lib","version":"1","entrypoints":{"main":[{"value":"Stages$Library::start","adapter":"kotlin"}]}}),
         vec![(
             "Stages$Library.class",
             class(fixture, "Stages$Library.class"),
         )],
     );
     let middle = jar(
-        json!({"id":"middle","version":"1","jars":[{"file":"shared/lib.jar"}]}),
+        json!({"schemaVersion":1,"id":"middle","version":"1","jars":[{"file":"shared/lib.jar"}]}),
         vec![("shared/lib.jar", lib)],
     );
     let root = jar(
-        json!({"id":"root","version":"1","jars":[{"file":"inner/lib.jar"}],"depends":{"lib":"*"},
+        json!({"schemaVersion":1,"id":"root","version":"1","jars":[{"file":"inner/lib.jar"}],"depends":{"lib":"*"},
         "mixins":["hooks.json"], "entrypoints":{"main":["Stages$Main","Stages$Main"],
         "server":["Stages$Side"],"check":["Stages::custom"],"guard":["demo.Target::run"],"blocked":["Stages::sandbox"]}}),
         vec![
@@ -335,13 +335,13 @@ public class TargetMixin {
     // The declaring jar and its nested target share no class bytes. Decaf identifies
     // the external weave explicitly. HotSpot permits the original class with a load count.
     let target = jar(
-        json!({"id":"target","version":"1"}),
+        json!({"schemaVersion":1,"id":"target","version":"1"}),
         vec![("demo/Target.class", class(fixture, "demo/Target.class"))],
     );
     let sibling = work.0.join("sibling.jar");
     fs::write(&sibling, &target).unwrap();
     let external = jar(
-        json!({"id":"external","version":"1","mixins":["hooks.json"],
+        json!({"schemaVersion":1,"id":"external","version":"1","mixins":["hooks.json"],
         "jars":[{"file":"target.jar"}],"entrypoints":{"check":["Cross::run"]}}),
         vec![
             ("target.jar", target),
@@ -445,7 +445,7 @@ public class Main {
     fs::write(
         &caught,
         jar(
-            json!({"id":"ncdfe","version":"1","entrypoints":{"main":
+            json!({"schemaVersion":1,"id":"ncdfe","version":"1","entrypoints":{"main":
                 ["n.Main::lib", "n.Main::game", "n.Main::forname"]}}),
             vec![main_class.clone()],
         ),
@@ -472,7 +472,7 @@ public class Main {
     fs::write(
         &uncaught,
         jar(
-            json!({"id":"ncdfe","version":"1","entrypoints":{"main":["n.Main::uncaught"]}}),
+            json!({"schemaVersion":1,"id":"ncdfe","version":"1","entrypoints":{"main":["n.Main::uncaught"]}}),
             vec![main_class],
         ),
     )
@@ -567,7 +567,7 @@ public class InitPlugin implements IMixinConfigPlugin {
     fs::write(
         &plugin,
         jar(
-            json!({"id":"plugdemo","version":"1","mixins":["init.mixins.json"],
+            json!({"schemaVersion":1,"id":"plugdemo","version":"1","mixins":["init.mixins.json"],
                 "entrypoints":{"main":["demo.Main::run"]}}),
             vec![
                 ("demo/Main.class", class(&rt.fixture, "demo/Main.class")),
@@ -640,7 +640,7 @@ public class CountMixin {
     fs::write(
         &own,
         jar(
-            json!({"id":"own","version":"1","mixins":["h2.json"],"entrypoints":{"main":["Cross2::run"]}}),
+            json!({"schemaVersion":1,"id":"own","version":"1","mixins":["h2.json"],"entrypoints":{"main":["Cross2::run"]}}),
             vec![
                 ("demo/Target.class", class(&rt.fixture, "demo/Target.class")),
                 ("Cross2.class", class(&rt.fixture, "Cross2.class")),
@@ -698,7 +698,7 @@ fn a_missing_dependency_refuses_with_its_stage_and_reason() {
     fs::write(
         &needy,
         jar(
-            json!({"id":"needy","version":"1","depends":{"cloth-config":"*"},
+            json!({"schemaVersion":1,"id":"needy","version":"1","depends":{"cloth-config":"*"},
             "entrypoints":{"main":["Nothing"]}}),
             vec![],
         ),
@@ -707,19 +707,30 @@ fn a_missing_dependency_refuses_with_its_stage_and_reason() {
     let census = launch(&rt, &[&needy], "main", true);
     assert_eq!(census["verdict"], "refused", "{census}");
     assert_eq!(census["stage"], "resolve", "{census}");
-    assert_eq!(census["reason"], "needy requires cloth-config", "{census}");
+    // Fabric Loader 0.20.1's own message (`loader::real`).
+    let reason = census["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.starts_with("Fabric Loader 0.20.1 refuses the mod set: ")
+            && reason.contains(
+                "Mod 'needy' (needy) 1 requires any version of cloth-config, which is missing!"
+            ),
+        "{census}"
+    );
     assert_eq!(census["phases"], json!([]), "{census}");
     // The non-census report names the same stage and text.
     let report = launch(&rt, &[&needy], "main", false);
     assert_eq!(report["stage"], "resolve", "{report}");
-    assert_eq!(report["error"], "needy requires cloth-config", "{report}");
+    assert_eq!(report["error"], census["reason"], "{report}");
 
     // The resolver is satisfied by a sibling and the mod runs: dependencies a jar in the set
     // answers are not refusals.
     let lib = work.0.join("cloth.jar");
     fs::write(
         &lib,
-        jar(json!({"id":"cloth-config","version":"1"}), vec![]),
+        jar(
+            json!({"schemaVersion":1,"id":"cloth-config","version":"1"}),
+            vec![],
+        ),
     )
     .unwrap();
     let census = launch(&rt, &[&needy, &lib], "main", true);
@@ -731,7 +742,7 @@ fn a_missing_dependency_refuses_with_its_stage_and_reason() {
     fs::write(
         &quiet,
         jar(
-            json!({"id":"quiet","version":"1","entrypoints":{"client":["Nothing"]}}),
+            json!({"schemaVersion":1,"id":"quiet","version":"1","entrypoints":{"client":["Nothing"]}}),
             vec![],
         ),
     )
@@ -776,7 +787,7 @@ fn a_lazy_pack_reports_what_an_in_memory_pack_reports() {
     let rt = runtime(&work);
     let filler = "lazyjars ".repeat(300).into_bytes();
     let library = jar(
-        json!({"id":"lazylib","version":"1"}),
+        json!({"schemaVersion":1,"id":"lazylib","version":"1"}),
         vec![
             ("assets/lazylib/lang/en_us.json", filler.clone()),
             ("data/lazylib/tags/x.json", filler.clone()),
@@ -786,7 +797,7 @@ fn a_lazy_pack_reports_what_an_in_memory_pack_reports() {
     fs::write(
         &root,
         jar(
-            json!({"id":"lazyroot","version":"1","depends":{"lazylib":"*"},
+            json!({"schemaVersion":1,"id":"lazyroot","version":"1","depends":{"lazylib":"*"},
                 "jars":[{"file":"META-INF/jars/lazylib.jar"}],
                 "entrypoints":{"main":["Nothing"]}}),
             vec![
@@ -814,7 +825,7 @@ fn a_lazy_pack_reports_what_an_in_memory_pack_reports() {
     fs::write(
         &first,
         jar(
-            json!({"id":"first","version":"1","entrypoints":{"main":["Nothing"]}}),
+            json!({"schemaVersion":1,"id":"first","version":"1","entrypoints":{"main":["Nothing"]}}),
             vec![
                 ("a/Short.class", short),
                 ("a/Magic.class", bad_magic.clone()),
@@ -825,7 +836,7 @@ fn a_lazy_pack_reports_what_an_in_memory_pack_reports() {
     fs::write(
         &second,
         jar(
-            json!({"id":"second","version":"1","entrypoints":{"main":["Nothing"]}}),
+            json!({"schemaVersion":1,"id":"second","version":"1","entrypoints":{"main":["Nothing"]}}),
             vec![("b/Magic.class", bad_magic)],
         ),
     )
@@ -938,7 +949,7 @@ public class Main {
     fs::write(
         &main_jar,
         jar(
-            json!({"id":"lazymain","version":"1",
+            json!({"schemaVersion":1,"id":"lazymain","version":"1",
                 "entrypoints":{"main":["m.Main::own", "m.Main::library"]}}),
             vec![
                 ("m/Main.class", class(&rt.fixture, "m/Main.class")),
@@ -952,7 +963,8 @@ public class Main {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         zip.start_file("fabric.mod.json", SimpleFileOptions::default())
             .unwrap();
-        zip.write_all(br#"{"id":"lazylib","version":"1"}"#).unwrap();
+        zip.write_all(br#"{"schemaVersion":1,"id":"lazylib","version":"1"}"#)
+            .unwrap();
         let stored =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("assets/lazylib/big.txt", stored).unwrap();
@@ -1130,7 +1142,7 @@ public class Main {{
         fs::write(
             &path,
             jar(
-                json!({"id":"charsets","version":"1","entrypoints":{"main":[entry]}}),
+                json!({"schemaVersion":1,"id":"charsets","version":"1","entrypoints":{"main":[entry]}}),
                 classes(),
             ),
         )

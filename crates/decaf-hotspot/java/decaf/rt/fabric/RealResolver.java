@@ -1,0 +1,322 @@
+package decaf.rt.fabric;
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Properties;
+import java.util.Set;
+
+/**
+ * The real Fabric Loader 0.20.1's mod selection, run over exactly one launch's jars
+ * (docs/hotspot/fabric.md, "The real resolver"). Decaf does not model Fabric's resolver: this
+ * class runs Fabric's own discovery ({@code ClasspathModCandidateFinder}, which adds the loader's
+ * own jar and its nested MixinExtras, then the launch's jars) and {@code ModResolver.resolve}, and
+ * Decaf launches exactly the set it selects, or refuses with Fabric's own message.
+ *
+ * <p><b>Isolation.</b> The loader jar and ASM (SHA-256 pinned by the Rust caller) are opened in their own
+ * {@link URLClassLoader} whose parent is the platform class loader. Decaf's generated shims of
+ * {@code net.fabricmc.*} are on the application class path and the mods' class loader; neither is
+ * visible from here, and nothing here is visible to them: this class names no Fabric type (every
+ * call is reflection on the isolated loader's classes), keeps no reference after it returns, and
+ * closes the loader. No mod class loader exists yet when it runs. The thread's context class
+ * loader is the isolated one only for the call, and the system properties are put back as they
+ * were (none are expected to change; {@code properties} is the record of that).
+ *
+ * <p><b>Builtins.</b> As on the real 26.3 server: {@code minecraft 26.3} from the game provider,
+ * {@code java} (this JVM's version) added by the discoverer, and {@code fabricloader 0.20.1} with
+ * its nested {@code mixinextras 0.5.5} from the loader jar itself.
+ *
+ * <p><b>Answer.</b> One line per fact, tab separated. The first line is {@code ok},
+ * {@code error} or {@code decaf}. After {@code error} the rest of the text is Fabric's
+ * {@code ModResolutionException} message (with its causes); after {@code decaf}, why Decaf
+ * cannot run the set Fabric selected. After {@code ok}:
+ * <ul>
+ * <li>{@code builtin ID VERSION}: a selected mod Decaf's host supplies: {@code minecraft},
+ *     {@code java}, {@code fabricloader}, and a mod whose selected parents include
+ *     {@code fabricloader} (its nested MixinExtras);
+ * <li>{@code root INDEX ID VERSION}: a selected launch jar, by its index in {@code jars};
+ * <li>{@code nested FILE ID VERSION ORIGIN PARENTS ENTRY}: a selected nested jar, extracted by
+ *     Fabric's own {@code ModCandidateImpl.copyToDir} to {@code FILE} under {@code out}.
+ *     {@code ORIGIN} is the chain of jar entries it came from through its first selected parent
+ *     (by id), {@code PARENTS} the ids of its selected parents, comma separated and sorted, and
+ *     {@code ENTRY} its {@code ModCandidateImpl.getLocalPath()}, the jar entry its parents nest
+ *     it under. {@code ModResolver.resolve} has already taken every candidate it left out of
+ *     its children's {@code getParentMods()} (bytecode offsets 1006-1143), so these parents are
+ *     the ones a {@code ModContainerImpl}'s {@code NESTED} origin is built from.
+ * </ul>
+ * Mod ids and versions never hold a tab or a line break: Fabric's id grammar has neither, and a
+ * version with one refuses below.
+ */
+public final class RealResolver {
+    private RealResolver() {}
+
+    /**
+     * Run the real loader's selection. {@code classPath} is the pinned
+     * {@code fabric-loader-0.20.1.jar} first, then the ASM 9.10.1 jars its constructor links
+     * ({@code File.pathSeparator}-separated); {@code jars} the launch's root jars (absolute paths);
+     * {@code side} {@code CLIENT} or {@code SERVER}; {@code out} an empty private directory for
+     * the extracted nested jars and the loader's launch directory.
+     */
+    public static String resolve(String classPath, String[] jars, String side, String out) throws Exception {
+        String[] entries = classPath.split(java.io.File.pathSeparator);
+        Path loaderJar = Path.of(entries[0]).toAbsolutePath().normalize();
+        URL[] urls = new URL[entries.length];
+        for (int i = 0; i < entries.length; i++) urls[i] = Path.of(entries[i]).toAbsolutePath().toUri().toURL();
+        Path outDir = Path.of(out).toAbsolutePath().normalize();
+        Properties before = (Properties) System.getProperties().clone();
+        Thread thread = Thread.currentThread();
+        ClassLoader context = thread.getContextClassLoader();
+        try (URLClassLoader isolated = new URLClassLoader("decaf-fabric-resolver", urls,
+                ClassLoader.getPlatformClassLoader())) {
+            thread.setContextClassLoader(isolated);
+            return run(isolated, loaderJar, jars, side, outDir);
+        } finally {
+            thread.setContextClassLoader(context);
+            restore(before);
+        }
+    }
+
+    /** Put back every system property as it was, and drop any the loader added. */
+    private static void restore(Properties before) {
+        Properties now = System.getProperties();
+        for (String key : now.stringPropertyNames()) {
+            if (!before.containsKey(key)) now.remove(key);
+        }
+        for (String key : before.stringPropertyNames()) {
+            String value = before.getProperty(key);
+            if (!Objects.equals(now.getProperty(key), value)) now.setProperty(key, value);
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static String run(ClassLoader cl, Path loaderJar, String[] jars, String sideName, Path out)
+            throws Exception {
+        // Silence the loader's log before any of its classes logs: its built-in handler prints
+        // to stdout and writes a log file in the working directory.
+        Class<?> logHandler = cl.loadClass("net.fabricmc.loader.impl.util.log.LogHandler");
+        Object silent = Proxy.newProxyInstance(cl, new Class<?>[] {logHandler}, (proxy, method, args) ->
+                switch (method.getName()) {
+                    case "shouldLog" -> false;
+                    case "log", "close" -> null;
+                    default -> objectMethod(proxy, method, args);
+                });
+        cl.loadClass("net.fabricmc.loader.impl.util.log.Log").getMethod("init", logHandler).invoke(null, silent);
+
+        Class<?> envType = cl.loadClass("net.fabricmc.api.EnvType");
+        Object side = Enum.valueOf((Class) envType, sideName);
+        Class<?> launcher = cl.loadClass("net.fabricmc.loader.impl.launch.FabricLauncher");
+        Object launcherProxy = Proxy.newProxyInstance(cl, new Class<?>[] {launcher}, (proxy, method, args) ->
+                switch (method.getName()) {
+                    case "getEnvironmentType" -> side;
+                    case "isDevelopment" -> false;
+                    case "getClassPath" -> List.of();
+                    default -> unexpected(proxy, method, args);
+                });
+        cl.loadClass("net.fabricmc.loader.impl.launch.FabricLauncherBase")
+                .getMethod("setLauncher", launcher).invoke(null, launcherProxy);
+        Object loader = cl.loadClass("net.fabricmc.loader.impl.FabricLoaderImpl").getField("INSTANCE").get(null);
+
+        // The game provider answers the builtin `minecraft 26.3`, as the real server's does.
+        Class<?> builtinMod = cl.loadClass("net.fabricmc.loader.impl.game.GameProvider$BuiltinMod");
+        Class<?> builderType = cl.loadClass("net.fabricmc.loader.impl.metadata.BuiltinModMetadata$Builder");
+        Object minecraftMeta = builderType.getMethod("build")
+                .invoke(builderType.getConstructor(String.class, String.class).newInstance("minecraft", "26.3"));
+        Object minecraft = builtinMod
+                .getConstructor(List.class, cl.loadClass("net.fabricmc.loader.api.metadata.ModMetadata"))
+                .newInstance(List.of(), minecraftMeta);
+        Class<?> providerType = cl.loadClass("net.fabricmc.loader.impl.game.GameProvider");
+        Object arguments = cl.loadClass("net.fabricmc.loader.impl.util.Arguments").getConstructor().newInstance();
+        Object provider = Proxy.newProxyInstance(cl, new Class<?>[] {providerType}, (proxy, method, args) ->
+                switch (method.getName()) {
+                    case "getLaunchDirectory" -> out;
+                    case "getRawGameVersion", "getNormalizedGameVersion" -> "26.3";
+                    case "getArguments" -> arguments;
+                    case "isDevelopmentEnvironment" -> false;
+                    case "getBuiltinMods" -> List.of(minecraft);
+                    default -> unexpected(proxy, method, args);
+                });
+        loader.getClass().getMethod("setGameProvider", providerType).invoke(loader, provider);
+
+        Class<?> vo = cl.loadClass("net.fabricmc.loader.impl.metadata.VersionOverrides");
+        Class<?> dov = cl.loadClass("net.fabricmc.loader.impl.metadata.DependencyOverrides");
+        Object versionOverrides = vo.getConstructor().newInstance();
+        // No `config/fabric_loader_dependencies.json`: Decaf's launch has no config directory.
+        Object dependencyOverrides = dov.getConstructor(Path.class).newInstance(out.resolve("no-config"));
+        Class<?> discovererType = cl.loadClass("net.fabricmc.loader.impl.discovery.ModDiscoverer");
+        Object discoverer = discovererType.getConstructor(vo, dov).newInstance(versionOverrides, dependencyOverrides);
+        Class<?> finderType = cl.loadClass("net.fabricmc.loader.impl.discovery.ModCandidateFinder");
+        Method add = discovererType.getMethod("addCandidateFinder", finderType);
+        // Production's first finder: in a non-development launch it adds the loader's own jar.
+        add.invoke(discoverer, cl.loadClass("net.fabricmc.loader.impl.discovery.ClasspathModCandidateFinder")
+                .getConstructor().newInstance());
+        // Then exactly the launch's jars, where production scans the mods folder.
+        Class<?> consumerType = cl.loadClass("net.fabricmc.loader.impl.discovery.ModCandidateFinder$ModCandidateConsumer");
+        Method accept = consumerType.getMethod("accept", List.class, boolean.class);
+        List<Path> roots = new ArrayList<>();
+        for (String jar : jars) roots.add(Path.of(jar).toAbsolutePath().normalize());
+        add.invoke(discoverer, Proxy.newProxyInstance(cl, new Class<?>[] {finderType}, (proxy, method, args) -> {
+            if (!method.getName().equals("findCandidates")) return objectMethod(proxy, method, args);
+            for (Path root : roots) accept.invoke(args[0], List.of(root), false);
+            return null;
+        }));
+
+        Map<String, Set<Object>> disabled = new HashMap<>();
+        Class<?> candidate = cl.loadClass("net.fabricmc.loader.impl.discovery.ModCandidateImpl");
+        List<?> selected;
+        try {
+            List<?> candidates = (List<?>) discovererType.getMethod("discoverMods", loader.getClass(), Map.class)
+                    .invoke(discoverer, loader, disabled);
+            selected = (List<?>) cl.loadClass("net.fabricmc.loader.impl.discovery.ModResolver")
+                    .getMethod("resolve", Collection.class, envType, Map.class).invoke(null, candidates, side, disabled);
+        } catch (InvocationTargetException e) {
+            return refusal(e.getCause());
+        }
+
+        Method getId = candidate.getMethod("getId");
+        Method getVersion = candidate.getMethod("getVersion");
+        Method friendly = cl.loadClass("net.fabricmc.loader.api.Version").getMethod("getFriendlyString");
+        Method isBuiltin = candidate.getMethod("isBuiltin");
+        Method isRoot = candidate.getMethod("isRoot");
+        Method originPaths = candidate.getMethod("getOriginPaths");
+        Method localPath = candidate.getMethod("getLocalPath");
+        Method parentMods = candidate.getMethod("getParentMods");
+        Method copyToDir = candidate.getMethod("copyToDir", Path.class, boolean.class);
+
+        Map<Object, Boolean> chosen = new IdentityHashMap<>();
+        for (Object c : selected) chosen.put(c, true);
+        Object fabricLoader = null;
+        for (Object c : selected) {
+            List<Path> origin = (List<Path>) originPaths.invoke(c);
+            if ("fabricloader".equals(getId.invoke(c)) && origin.size() == 1
+                    && origin.get(0).toAbsolutePath().normalize().equals(loaderJar)) {
+                fabricLoader = c;
+            }
+        }
+        if (fabricLoader == null) {
+            // A mod whose id or `provides` is `fabricloader` with a higher version wins over the
+            // loader's own jar in Fabric's selection; Decaf runs only the pinned loader.
+            return "decaf\nFabric selected another fabricloader than the pinned " + loaderJar.getFileName()
+                    + "; Decaf runs only that loader";
+        }
+
+        StringBuilder answer = new StringBuilder("ok\n");
+        int extracted = 0;
+        for (Object c : selected) {
+            String id = (String) getId.invoke(c);
+            String version = (String) friendly.invoke(getVersion.invoke(c));
+            if (id.contains("\t") || id.contains("\n") || version.contains("\t") || version.contains("\n")) {
+                return "decaf\nDecaf cannot report mod " + id + " " + version + ": a tab or line break in it";
+            }
+            List<Object> parents = selectedParents(c, parentMods, getId, chosen);
+            if ((Boolean) isBuiltin.invoke(c) || c == fabricLoader || parents.contains(fabricLoader)) {
+                answer.append("builtin\t").append(id).append('\t').append(version).append('\n');
+            } else if ((Boolean) isRoot.invoke(c)) {
+                List<Path> origin = (List<Path>) originPaths.invoke(c);
+                int index = origin.size() == 1 ? roots.indexOf(origin.get(0).toAbsolutePath().normalize()) : -1;
+                if (index < 0) {
+                    return "decaf\nDecaf cannot match Fabric's root mod " + id + " " + version + " at " + origin
+                            + " to one launch jar";
+                }
+                answer.append("root\t").append(index).append('\t').append(id).append('\t').append(version).append('\n');
+            } else {
+                // One directory per candidate: Fabric names the copy after the entry, and two
+                // parents may nest different jars under the same name.
+                Path dir = Files.createDirectories(out.resolve("nested").resolve(Integer.toString(extracted++)));
+                String entry = (String) localPath.invoke(c);
+                if (entry.contains("\t") || entry.contains("\n")) {
+                    return "decaf\nDecaf cannot report mod " + id + " " + version
+                            + ": a tab or line break in its jar entry name";
+                }
+                Path file = (Path) copyToDir.invoke(c, dir, false);
+                List<String> ids = new ArrayList<>();
+                for (Object parent : parents) ids.add((String) getId.invoke(parent));
+                answer.append("nested\t").append(file.toAbsolutePath()).append('\t').append(id).append('\t')
+                        .append(version).append('\t').append(origin(c, roots, parentMods, getId, isRoot, originPaths,
+                                localPath, chosen))
+                        .append('\t').append(String.join(",", ids))
+                        .append('\t').append(entry).append('\n');
+            }
+        }
+        return answer.toString();
+    }
+
+    /** The selected parents of {@code c}, sorted by id (Fabric keeps them in a hash set). */
+    private static List<Object> selectedParents(Object c, Method parentMods, Method getId, Map<Object, Boolean> chosen)
+            throws Exception {
+        List<Object> parents = new ArrayList<>();
+        for (Object parent : (Collection<?>) parentMods.invoke(c)) {
+            if (chosen.containsKey(parent)) parents.add(parent);
+        }
+        parents.sort((a, b) -> {
+            try {
+                return ((String) getId.invoke(a)).compareTo((String) getId.invoke(b));
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        return parents;
+    }
+
+    /** Where a nested jar came from: its first selected parent's origin, then its own entry. */
+    @SuppressWarnings("unchecked")
+    private static String origin(Object c, List<Path> roots, Method parentMods, Method getId, Method isRoot,
+            Method originPaths, Method localPath, Map<Object, Boolean> chosen) throws Exception {
+        if ((Boolean) isRoot.invoke(c)) {
+            List<Path> origin = (List<Path>) originPaths.invoke(c);
+            return origin.isEmpty() ? "?" : origin.get(0).toString();
+        }
+        List<Object> parents = selectedParents(c, parentMods, getId, chosen);
+        String parent = parents.isEmpty() ? "?"
+                : origin(parents.get(0), roots, parentMods, getId, isRoot, originPaths, localPath, chosen);
+        return parent + "!/" + localPath.invoke(c);
+    }
+
+    /** Fabric's refusal, as its {@code ModResolutionException} reads, with every cause. */
+    private static String refusal(Throwable error) {
+        StringBuilder text = new StringBuilder("error\n");
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            String message = t.getMessage();
+            if (t != error) text.append('\n');
+            text.append(t == error && t.getClass().getSimpleName().equals("ModResolutionException")
+                    ? "" : t.getClass().getName() + ": ").append(message == null ? "" : message.strip());
+            if (t.getCause() == t) break;
+        }
+        return text.toString();
+    }
+
+    private static Object objectMethod(Object proxy, Method method, Object[] args) {
+        return switch (method.getName()) {
+            case "hashCode" -> System.identityHashCode(proxy);
+            case "equals" -> proxy == args[0];
+            case "toString" -> "decaf-fabric-resolver-proxy";
+            default -> throw new UnsupportedOperationException(method.toString());
+        };
+    }
+
+    /** A call the real discovery and resolution never make; failing beats a made-up answer. */
+    private static Object unexpected(Object proxy, Method method, Object[] args) {
+        if (method.getDeclaringClass() == Object.class) return objectMethod(proxy, method, args);
+        throw new UnsupportedOperationException("Decaf's Fabric resolver does not answer " + method);
+    }
+
+    /**
+     * The same selection in its own process, for launches with no JVM yet (unit tests,
+     * {@code DECAF_RESOLVE_ONLY}): {@code CLASSPATH SIDE OUT JAR...}. Prints {@link #resolve}'s answer.
+     */
+    public static void main(String[] args) throws Exception {
+        String[] jars = java.util.Arrays.copyOfRange(args, 3, args.length);
+        System.out.print(resolve(args[0], jars, args[1], args[2]));
+        System.out.flush();
+    }
+}

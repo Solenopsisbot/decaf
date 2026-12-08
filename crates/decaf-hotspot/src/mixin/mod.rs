@@ -160,59 +160,15 @@ pub(crate) fn mixinextras_provider<'a>(
         })
 }
 
-/// Whether Fabric Loader 0.20.1 provably drops this *nested* jar in favour of its own
-/// MixinExtras 0.5.5, given its `fabric.mod.json` (`metadata`), so Decaf may drop it too.
+/// Refuse a mod set in which a selected mod is itself a MixinExtras (by `id` or `provides`).
 ///
-/// hotspot-mixinextras-jij: checked against the real resolver (`tests/oracle/JijOracle.java`,
-/// `loader::fabric` tests `nested_mixinextras_*`). Fabric keeps the newest copy of an id, so
-/// a nested older `mixinextras` loses to the loader's 0.5.5, unless selecting it would load
-/// more: its own nested jars, or an extra `provides` some mod needs, make Fabric take the
-/// older copy instead. So the allow-list is: `id` exactly `mixinextras`; a `version` the
-/// strict grammar reads, strictly before 0.5.5; `provides` at most the alias; no `jars`; and
-/// no `depends`/`breaks` of its own on either MixinExtras id. The caller only asks this of
-/// a nested jar (a top-level copy beats the builtin one in Fabric whatever its version) and
-/// still checks every remaining range on either id against 0.5.5 ([`config_rows`]).
-pub(crate) fn dropped_for_builtin(metadata: &Value) -> bool {
-    let names_ours = |key: &str| {
-        metadata.get(key).is_some_and(|entries| {
-            entries.as_object().is_none_or(|entries| {
-                entries.keys().any(|id| {
-                    MIXINEXTRAS_IDS
-                        .iter()
-                        .any(|ours| id.eq_ignore_ascii_case(ours))
-                })
-            })
-        })
-    };
-    metadata.get("id").and_then(Value::as_str) == Some(MIXINEXTRAS_IDS[0])
-        && metadata
-            .get("version")
-            .and_then(Value::as_str)
-            .and_then(|version| compat::before(version, MIXINEXTRAS_VERSION))
-            == Some(true)
-        && metadata.get("provides").is_none_or(|provides| {
-            provides.as_array().is_some_and(|names| {
-                names
-                    .iter()
-                    .all(|name| name.as_str() == Some(MIXINEXTRAS_IDS[1]))
-            })
-        })
-        && metadata
-            .get("jars")
-            .is_none_or(|jars| jars.as_array().is_some_and(Vec::is_empty))
-        && !names_ours("depends")
-        && !names_ours("breaks")
-}
-
-/// Refuse a mod set in which Fabric would run another MixinExtras than the host's.
-///
-/// Fabric resolves `mixinextras` and its alias like any mod id: another provider of either
-/// competes with the loader's own copy ([`mixinextras_provider`]), and a mod whose `depends`
-/// range for either id leaves the builtin version out, or whose `breaks` range takes it in,
-/// selects another copy or fails. The host's MixinExtras is fixed on the parent class path
-/// when the JVM starts, and H10's embedded launch shares that JVM, so Decaf cannot swap the
-/// copy per mod set; it refuses the launch instead of running the builtin copy silently. A
-/// range `compat::admits` cannot read exactly refuses too.
+/// The host's MixinExtras is fixed on the parent class path when the JVM starts, and H10's
+/// embedded launch shares that JVM, so Decaf cannot swap the copy per mod set. Fabric Loader
+/// 0.20.1 selects the set (`loader::real`), and `real::parse` already refuses a selection
+/// without the loader's own MixinExtras 0.5.5, which covers a `depends` range that leaves
+/// 0.5.5 out and a `breaks` that takes it in (review round 3: the hand-read ranges that
+/// stood in for Fabric's choice are gone). This check stays as the guard that no other copy
+/// reaches the mod class loader beside it.
 fn mixinextras_matches(path: &str, id: &str, metadata: &Value) -> Result<(), String> {
     let provides: Vec<String> = metadata
         .get("provides")
@@ -234,23 +190,6 @@ fn mixinextras_matches(path: &str, id: &str, metadata: &Value) -> Result<(), Str
             "{path}: mod {id} {version} provides {name}, so Fabric would choose between it and \
              the loader's own MixinExtras {MIXINEXTRAS_VERSION}; Decaf runs only that one"
         ));
-    }
-    for (key, wanted) in [("depends", true), ("breaks", false)] {
-        let Some(entries) = metadata.get(key).and_then(Value::as_object) else {
-            continue;
-        };
-        for (dependency, matcher) in entries {
-            if MIXINEXTRAS_IDS
-                .iter()
-                .any(|ours| dependency.eq_ignore_ascii_case(ours))
-                && compat::admits(matcher, MIXINEXTRAS_VERSION) != Some(wanted)
-            {
-                return Err(format!(
-                    "{path}: mod {id} {key} {dependency} {matcher}, so Fabric would not run the \
-                     builtin MixinExtras {MIXINEXTRAS_VERSION}, the only one Decaf runs"
-                ));
-            }
-        }
     }
     Ok(())
 }
@@ -432,19 +371,11 @@ mod tests {
             .is_err()
         );
         assert!(check("other", json!({"provides": ["something_else"]})).is_ok());
-        // Both ids are read alike in depends and breaks.
+        // Ranges on either id are Fabric's to read now (`loader::real`): a `depends` or
+        // `breaks` here is not this check's business.
         let alias = "com_github_llamalad7_mixinextras";
-        assert!(check("user", json!({"depends": {alias: "*"}})).is_ok());
-        assert!(check("user", json!({"depends": {alias: ">=0.6.0"}})).is_err());
-        assert!(check("user", json!({"breaks": {alias: ">=0.5.0"}})).is_err());
-        assert!(check("user", json!({"breaks": {alias: "<0.5.0"}})).is_ok());
-        assert!(check("user", json!({"depends": {"mixinextras": ">=0.3.5"}})).is_ok());
-        assert!(check("user", json!({"depends": {"mixinextras": ">=0.9.0"}})).is_err());
-        assert!(check("user", json!({"depends": {"mixinextras": 5}})).is_err());
-        assert!(check("user", json!({"depends": {"fabricloader": ">=0.15"}})).is_ok());
-        assert!(check("user", json!({"breaks": {"mixinextras": ">=0.5.0"}})).is_err());
-        assert!(check("user", json!({"breaks": {"mixinextras": "<0.5.0"}})).is_ok());
-        assert!(check("user", json!({"breaks": {"mixinextras": ">=banana"}})).is_err());
+        assert!(check("user", json!({"depends": {alias: ">=0.6.0"}})).is_ok());
+        assert!(check("user", json!({"breaks": {"mixinextras": ">=0.5.0"}})).is_ok());
     }
 
     #[test]
@@ -484,6 +415,7 @@ mod tests {
         for i in 0..8usize {
             let p = dir.join(format!("mod_{i}.jar"));
             let meta = json!({
+                "schemaVersion": 1,
                 "id": format!("mod_{i}"),
                 "version": "1.0.0",
                 "mixins": [
@@ -517,7 +449,10 @@ mod tests {
                 // order[2] == 7 -> first error: another MixinExtras provider
                 7 => write_fabric_jar(
                     &p,
-                    Some(&json!({"id": "mixinextras", "version": "0.9.0"}).to_string()),
+                    Some(
+                        &json!({"schemaVersion": 1, "id": "mixinextras", "version": "0.9.0"})
+                            .to_string(),
+                    ),
                 ),
                 // order[4] == 4 -> second error: missing fabric.mod.json
                 4 => write_fabric_jar(&p, None),
@@ -525,7 +460,10 @@ mod tests {
                 6 => write_fabric_jar(&p, Some("{not valid json")),
                 _ => write_fabric_jar(
                     &p,
-                    Some(&json!({"id": format!("ok_{i}"), "version": "1.0.0"}).to_string()),
+                    Some(
+                        &json!({"schemaVersion": 1, "id": format!("ok_{i}"), "version": "1.0.0"})
+                            .to_string(),
+                    ),
                 ),
             }
             fail_paths.push(p.to_string_lossy().into_owned());

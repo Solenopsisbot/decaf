@@ -5,11 +5,13 @@
 //!
 //! What it adds over `loader::run` is ownership, not behaviour:
 //!
-//! * the launch is split at the JVM: [`prepare_fabric`] is Decaf's resolver and the
-//!   interpreter-side bootstrap, before any JVM exists, so an embedder can decline a pack the
-//!   resolver refuses without starting one, and runs it on a thread HotSpot has not attached
-//!   yet (`loader::fabric::prepare`'s own rule); [`start_prepared`] is the rest, on the attached
-//!   thread that owns the [`Vm`](crate::vm::Vm);
+//! * the launch is split in three: [`select_fabric`] asks the real Fabric Loader 0.20.1 which
+//!   mods load (`loader::real`, in the embedder's JVM, on its attached owner thread, before any
+//!   mod class loader exists), so a pack Fabric refuses is declined with Fabric's own message
+//!   before any mod code runs; [`prepare_fabric`] is the interpreter-side bootstrap over that
+//!   selection, run once the owner thread has detached again (`loader::fabric::prepare`'s own
+//!   rule); [`start_prepared`] is the rest, on the attached thread that owns the
+//!   [`Vm`](crate::vm::Vm);
 //! * the host comes back in [`FabricStart`], with every bridge refusal and every constructor the
 //!   bridge counted on its own side moved into the host's counted calls, so the embedder's
 //!   verdict (which reads `StdHost::unknown_host_call_count`) sees them;
@@ -45,6 +47,10 @@ pub struct FabricLaunch<'a> {
     /// The facts file the shims on the VM's class path were generated from. Route ids are
     /// positions in it, so it must be the one that generated those shims.
     pub facts: &'a str,
+    /// The real Fabric Loader's class path for [`select_fabric`]: the pinned
+    /// `fabric-loader-0.20.1.jar`, then ASM 9.10.1 (`DECAF_FABRIC_RESOLVER_CP`'s form, checked
+    /// against the pins). Never on the VM's class path.
+    pub resolver: &'a str,
     /// The running game's Minecraft version, which answers `minecraft`'s mod container and
     /// `SharedConstants.getCurrentVersion()` as the interpreter's `StdHost::with_game_version`
     /// does. `loader::fabric::prepare` seeds its host without one, so it is set after the
@@ -80,8 +86,24 @@ pub struct Session {
     _plan: fabric::Plan,
 }
 
-/// The part of a launch that runs before the JVM: the facts, Decaf's resolver, the seeded host,
-/// and the interpreter-side bootstrap (`loader::fabric::prepare`). Holds no JNI state.
+/// The real Fabric Loader's selection for one launch ([`select_fabric`]). Holds no JNI state:
+/// the extracted nested jars it names are files, removed when it is dropped.
+pub struct Selection(crate::loader::real::Selection);
+
+/// Ask the real Fabric Loader 0.20.1 which of the launch's jars and their nested jars load on
+/// this side (`loader::real::select_in_vm`), on the attached calling thread of a JVM whose class
+/// path has Decaf's runtime classes. [`FabricLaunch::resolver`] must name the pinned loader and
+/// ASM jars. `Err` is Fabric's own refusal ("Some of your mods are incompatible ..."), a set
+/// Decaf cannot run as Fabric selected it, or a missing or unpinned loader jar.
+pub fn select_fabric(env: &mut JNIEnv<'_>, launch: &FabricLaunch<'_>) -> Result<Selection, String> {
+    crate::loader::real::select_in_vm(env, launch.resolver, launch.jars, fabric::side(launch.kind))
+        .map(Selection)
+        .map_err(String::from)
+}
+
+/// The part of a launch that runs after the real selection and before the mod class loader:
+/// the facts, the seeded host, and the interpreter-side bootstrap (`loader::fabric::prepare`).
+/// Holds no JNI state.
 pub struct Prepared {
     jar: NativeJar,
     host: StdHost,
@@ -89,19 +111,25 @@ pub struct Prepared {
     facts: facts::Facts,
 }
 
-/// Resolve and prepare one Fabric launch without a JVM: read the facts, select the jars and seed
-/// one host (`loader::fabric::prepare`), and set the game version.
+/// Prepare one Fabric launch from the real loader's `selection` of it ([`select_fabric`]): read
+/// the facts, seed one host with the selected jars (`loader::fabric::prepare`), and set the
+/// game version.
 ///
-/// `Err` is the resolver's refusal (a client-only mod on the server, a missing dependency, no
-/// entrypoint for this side) or an unreadable jar or facts file. Run it on a thread HotSpot has
-/// not attached: the bootstrap injectors and config plugins it runs are Decaf's interpreter on
-/// this thread's native stack.
-pub fn prepare_fabric(launch: &FabricLaunch<'_>) -> Result<Prepared, String> {
+/// `Err` is Decaf's refusal of the selected set (no Fabric mod for this side, no entrypoint for
+/// it, a MixinExtras other than the loader's own) or an unreadable jar or facts file. Run it on
+/// a thread HotSpot has not attached (detach after [`select_fabric`]): the bootstrap injectors
+/// and config plugins it runs are Decaf's interpreter.
+pub fn prepare_fabric(launch: &FabricLaunch<'_>, selection: Selection) -> Result<Prepared, String> {
     let facts = facts::Facts::read(launch.facts)?;
     let game_classes = facts.minecraft_classes();
     let loader_exact = crate::loader::exact::loader_exact_shims_present(&facts);
-    let (jar, mut host, plan) =
-        fabric::prepare(launch.jars, launch.kind, &game_classes, loader_exact)?;
+    let (jar, mut host, plan) = fabric::prepare(
+        launch.jars,
+        launch.kind,
+        &game_classes,
+        loader_exact,
+        selection.0,
+    )?;
     horizon_native_java::release_unused_pool_text();
     crate::scale::trim_malloc();
     if let Some(version) = launch.game_version {
@@ -115,13 +143,14 @@ pub fn prepare_fabric(launch: &FabricLaunch<'_>) -> Result<Prepared, String> {
     })
 }
 
-/// Run one Fabric launch on the attached calling thread: [`prepare_fabric`], then
-/// [`start_prepared`]. For an embedder that does not need to decline between the two.
+/// Run one Fabric launch on the attached calling thread: [`select_fabric`], [`prepare_fabric`],
+/// then [`start_prepared`]. For an embedder that does not need to decline between them.
 pub fn start_fabric(
     env: &mut JNIEnv<'_>,
     launch: &FabricLaunch<'_>,
 ) -> Result<(FabricStart, Session), String> {
-    start_prepared(env, prepare_fabric(launch)?, launch.facts)
+    let selection = select_fabric(env, launch)?;
+    start_prepared(env, prepare_fabric(launch, selection)?, launch.facts)
 }
 
 /// Run a prepared launch on the attached calling thread: the shims' natives go to the prepared

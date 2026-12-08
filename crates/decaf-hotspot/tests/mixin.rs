@@ -367,7 +367,7 @@ fn own_jar(rt: &Runtime) -> PathBuf {
     ]);
     rt.jar(
         "own.jar",
-        json!({"id":"own","version":"1","mixins":["own.mixins.json"],
+        json!({"schemaVersion":1,"id":"own","version":"1","mixins":["own.mixins.json"],
                "entrypoints":{"woven":["own.Check::woven"]}}),
         &[
             "demo/Target",
@@ -453,7 +453,7 @@ public class Check {
     // refuse the load), so the launch without Mixin runs the original class.
     let jar = rt.jar(
         "cache.jar",
-        json!({"id":"cache","version":"1","mixins":["cache.mixins.json"],
+        json!({"schemaVersion":1,"id":"cache","version":"1","mixins":["cache.mixins.json"],
                "entrypoints":{"woven":["cache.Check::woven"],"plain":["cache.Check::plain"]}}),
         &["demo/Target", "cache/Check", "cache/mixin/CountMixin"],
         vec![(
@@ -501,13 +501,13 @@ fn entrypoints_run_in_mod_id_order() {
     ]);
     let zeta = rt.jar(
         "zeta.jar",
-        json!({"id":"zeta","version":"1","entrypoints":{"main":["demo.Z::run"]}}),
+        json!({"schemaVersion":1,"id":"zeta","version":"1","entrypoints":{"main":["demo.Z::run"]}}),
         &["demo/Z"],
         vec![],
     );
     let alpha = rt.jar(
         "alpha.jar",
-        json!({"id":"alpha","version":"1","depends":{"zeta":"*"},
+        json!({"schemaVersion":1,"id":"alpha","version":"1","depends":{"zeta":"*"},
             "entrypoints":{"main":["demo.A::run"]}}),
         &["demo/A"],
         vec![],
@@ -552,7 +552,7 @@ public class Cross { public static void run() {
     ]);
     let target = rt.jar(
         "target.jar",
-        json!({"id":"target","version":"1"}),
+        json!({"schemaVersion":1,"id":"target","version":"1"}),
         &["demo/Target"],
         vec![],
     );
@@ -560,7 +560,7 @@ public class Cross { public static void run() {
         "ext.mixins.json",
         br#"{"required":true,"package":"ext.mixin","mixins":["TargetMixin"]}"#.to_vec(),
     );
-    let ext_metadata = json!({"id":"external","version":"1","mixins":["ext.mixins.json"],
+    let ext_metadata = json!({"schemaVersion":1,"id":"external","version":"1","mixins":["ext.mixins.json"],
         "depends":{"target":"*"},"entrypoints":{"main":["ext.Cross::run"]}});
     let sibling = rt.jar(
         "external.jar",
@@ -573,7 +573,7 @@ public class Cross { public static void run() {
 
     let nested = rt.jar(
         "external-nested.jar",
-        json!({"id":"external","version":"1","mixins":["ext.mixins.json"],
+        json!({"schemaVersion":1,"id":"external","version":"1","mixins":["ext.mixins.json"],
             "jars":[{"file":"META-INF/jars/target.jar"}],"entrypoints":{"main":["ext.Cross::run"]}}),
         &["ext/Cross", "ext/mixin/TargetMixin"],
         vec![config, ("META-INF/jars/target.jar", fs::read(&target).unwrap())],
@@ -641,7 +641,7 @@ public class VetoMixin { /** @author d @reason t */ @Overwrite public static int
     ]);
     let plugin = rt.jar(
         "plugin.jar",
-        json!({"id":"plugdemo","version":"1","mixins":["init.mixins.json"],
+        json!({"schemaVersion":1,"id":"plugdemo","version":"1","mixins":["init.mixins.json"],
                "entrypoints":{"main":["demo.Main::run"]}}),
         &[
             "demo/Main",
@@ -714,7 +714,7 @@ public class GameMixin {}"#,
     ]);
     let jar = rt.jar(
         "state.jar",
-        json!({"id":"statedemo","version":"1","mixins":["state.mixins.json"],
+        json!({"schemaVersion":1,"id":"statedemo","version":"1","mixins":["state.mixins.json"],
                "entrypoints":{"main":["demo.Main::run"]}}),
         &[
             "demo/State",
@@ -772,7 +772,7 @@ public class MissingMixin {
     ]);
     let bad = rt.jar(
         "bad.jar",
-        json!({"id":"bad","version":"1","mixins":["bad.mixins.json"],"entrypoints":{"main":["bad.Use::run"]}}),
+        json!({"schemaVersion":1,"id":"bad","version":"1","mixins":["bad.mixins.json"],"entrypoints":{"main":["bad.Use::run"]}}),
         &["demo/Target", "bad/Use", "bad/mixin/MissingMixin"],
         vec![(
             "bad.mixins.json",
@@ -820,7 +820,7 @@ public class BothMixin {
     ]);
     let mixed = rt.jar(
         "mixed.jar",
-        json!({"id":"mixed","version":"1","mixins":["mixed.mixins.json"],"entrypoints":{"main":["mixed.Use::run"]}}),
+        json!({"schemaVersion":1,"id":"mixed","version":"1","mixins":["mixed.mixins.json"],"entrypoints":{"main":["mixed.Use::run"]}}),
         &["demo/Target", "mixed/Use", "mixed/mixin/BothMixin"],
         vec![(
             "mixed.mixins.json",
@@ -874,7 +874,7 @@ public class FailPlugin implements IMixinConfigPlugin {
     ]);
     let jar = rt.jar(
         "failing-plugin.jar",
-        json!({"id":"failplug","version":"1","mixins":["fail.mixins.json"],
+        json!({"schemaVersion":1,"id":"failplug","version":"1","mixins":["fail.mixins.json"],
                "entrypoints":{"main":["demo.Main::run"]}}),
         &["demo/Main", "demo/FailPlugin"],
         vec![(
@@ -937,7 +937,7 @@ public class VetoedMixin { /** @author d @reason t */ @Overwrite public static i
     ]);
     let jar = rt.jar(
         "swallowed-plugin.jar",
-        json!({"id":"vetoplug","version":"1","mixins":["veto.mixins.json"],
+        json!({"schemaVersion":1,"id":"vetoplug","version":"1","mixins":["veto.mixins.json"],
                "entrypoints":{"main":["demo.Main::run"]}}),
         &[
             "demo/Main",
@@ -1016,7 +1016,7 @@ public class KeepMixin { /** @author d @reason t */ @Overwrite public static int
     ]);
     let jar = rt.jar(
         "inner-plugin.jar",
-        json!({"id":"innerplug","version":"1","mixins":["inner.mixins.json"],
+        json!({"schemaVersion":1,"id":"innerplug","version":"1","mixins":["inner.mixins.json"],
                "entrypoints":{"main":["demo.Main::run"],"direct":["demo.Main::direct"]}}),
         &[
             "demo/Main",
@@ -1132,7 +1132,7 @@ public class BothMixin {
         );
         let jar = rt.jar(
             &format!("early-{required}.jar"),
-            json!({"id":"early","version":"1","mixins":["early.mixins.json"],
+            json!({"schemaVersion":1,"id":"early","version":"1","mixins":["early.mixins.json"],
                    "entrypoints":{"main":["demo.Observe::run"]}}),
             &[
                 "demo/Target",
@@ -1182,7 +1182,7 @@ fn early_load_of_a_woven_target_follows_mixin() {
         );
         let jar = rt.jar(
             &format!("early-{required}.jar"),
-            json!({"id":"early","version":"1","mixins":["early.mixins.json"],
+            json!({"schemaVersion":1,"id":"early","version":"1","mixins":["early.mixins.json"],
                    "entrypoints":{"main":["demo.Observe::run"]}}),
             &[
                 "demo/Target",
@@ -1240,7 +1240,7 @@ public class GsonMixin {
     ]);
     let jar = rt.jar(
         "lib.jar",
-        json!({"id":"libmix","version":"1","mixins":["lib.mixins.json"],"entrypoints":{"main":["lib.Use::run"]}}),
+        json!({"schemaVersion":1,"id":"libmix","version":"1","mixins":["lib.mixins.json"],"entrypoints":{"main":["lib.Use::run"]}}),
         &["lib/Use", "lib/mixin/GsonMixin"],
         vec![(
             "lib.mixins.json",
@@ -1294,7 +1294,7 @@ public class OwnedMixin {
     ]);
     let jar = rt.jar(
         "mcpkg.jar",
-        json!({"id":"mcpkg","version":"1","mixins":["own.mixins.json"],"entrypoints":{"main":["own.Use::run"]}}),
+        json!({"schemaVersion":1,"id":"mcpkg","version":"1","mixins":["own.mixins.json"],"entrypoints":{"main":["own.Use::run"]}}),
         &[
             "net/minecraft/decafprobe/Owned",
             "own/Use",
@@ -1337,7 +1337,7 @@ public class ApiMixin {
     ]);
     let jar = rt.jar(
         "fapi.jar",
-        json!({"id":"fapi","version":"1","mixins":["fapi.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
+        json!({"schemaVersion":1,"id":"fapi","version":"1","mixins":["fapi.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
         &["demo/Target", "demo/Observe", "demo/mixin/ApiMixin"],
         vec![(
             "fapi.mixins.json",
@@ -1383,7 +1383,7 @@ fn bundled_newer_mixinextras_refuses() {
     for depends in [">=0.9.0", "*"] {
         let modjar = rt.jar(
             &format!("mx-{}.jar", depends.len()),
-            json!({"id":"mxuser","version":"1","depends":{"mixinextras":depends},
+            json!({"schemaVersion":1,"id":"mxuser","version":"1","depends":{"mixinextras":depends},
                    "jars":[{"file":"META-INF/jars/mixinextras-fabric-0.9.0.jar"}],
                    "mixins":["mx.mixins.json"],"entrypoints":{"main":["mx.Use::run"]}}),
             &["mx/Use"],
@@ -1400,7 +1400,12 @@ fn bundled_newer_mixinextras_refuses() {
         );
         let report = rt.launch(&[&modjar], "main", true, "");
         assert_eq!(report["verdict"], "refused", "{report}");
-        assert!(report.to_string().contains("MixinExtras 0.5.5"), "{report}");
+        assert!(
+            report
+                .to_string()
+                .contains("without its builtin mixinextras"),
+            "{report}"
+        );
         assert_eq!(observed(&report), "", "{report}");
     }
 }
@@ -1418,7 +1423,7 @@ fn mixinextras_config_takes_its_mod_id_place() {
     ]);
     let target = rt.jar(
         "target.jar",
-        json!({"id":"target","version":"1","entrypoints":{"main":["demo.Observe::run"]}}),
+        json!({"schemaVersion":1,"id":"target","version":"1","entrypoints":{"main":["demo.Observe::run"]}}),
         &["demo/Target", "demo/Observe"],
         vec![],
     );
@@ -1427,7 +1432,7 @@ fn mixinextras_config_takes_its_mod_id_place() {
         let config = format!("{id}.mixins.json");
         jars.push(rt.jar(
             &format!("{id}.jar"),
-            json!({"id":id,"version":"1","mixins":[config.clone()]}),
+            json!({"schemaVersion":1,"id":id,"version":"1","mixins":[config.clone()]}),
             &[],
             vec![(
                 config.as_str(),
@@ -1458,7 +1463,7 @@ fn rewrite_cache_follows_the_mixin_jar() {
     ]);
     let target = rt.jar(
         "target.jar",
-        json!({"id":"target","version":"1","entrypoints":{"main":["demo.Observe::run"]}}),
+        json!({"schemaVersion":1,"id":"target","version":"1","entrypoints":{"main":["demo.Observe::run"]}}),
         &["demo/Target", "demo/Observe"],
         vec![],
     );
@@ -1488,7 +1493,7 @@ public class V {{
         fs::write(
             &mixjar,
             jar(
-                json!({"id":"mixer","version":"1","depends":{"target":"*"},"mixins":["m.mixins.json"]}),
+                json!({"schemaVersion":1,"id":"mixer","version":"1","depends":{"target":"*"},"mixins":["m.mixins.json"]}),
                 vec![
                     ("m/mixin/V.class", fs::read(dir.join("m/mixin/V.class")).unwrap()),
                     (
@@ -1579,7 +1584,7 @@ public abstract class BagMixin implements java.util.Collection<String> {
     ]);
     let jar = rt.jar(
         "par.jar",
-        json!({"id":"par","version":"1","mixins":["par.mixins.json"],"entrypoints":{"main":["demo.Use::run"]}}),
+        json!({"schemaVersion":1,"id":"par","version":"1","mixins":["par.mixins.json"],"entrypoints":{"main":["demo.Use::run"]}}),
         &["demo/Bag", "demo/Bag2", "demo/Use", "demo/mixin/BagMixin"],
         vec![(
             "par.mixins.json",
@@ -1636,7 +1641,7 @@ public class FileMixin {{
     ]);
     let jar = rt.jar(
         "sbx.jar",
-        json!({"id":"sbx","version":"1","mixins":["sbx.mixins.json"],
+        json!({"schemaVersion":1,"id":"sbx","version":"1","mixins":["sbx.mixins.json"],
                "entrypoints":{"woven":["demo.Observe::woven"],"own":["demo.Observe::own"]}}),
         &["demo/Target", "demo/Observe", "demo/mixin/FileMixin"],
         vec![(
@@ -1698,7 +1703,7 @@ fn plugin_decision_from_a_counted_call_counts_the_targets() {
     ]);
     let jar = rt.jar(
         "cp.jar",
-        json!({"id":"cp","version":"1","mixins":["cp.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
+        json!({"schemaVersion":1,"id":"cp","version":"1","mixins":["cp.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
         &["demo/Target", "demo/Observe", "demo/Plug", "demo/mixin/OnlyMixin"],
         vec![(
             "cp.mixins.json",
@@ -1741,7 +1746,7 @@ fn plugin_decision_from_a_placeholder_refuses_the_selection() {
     ]);
     let jar = rt.jar(
         "cp.jar",
-        json!({"id":"cp","version":"1","mixins":["cp.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
+        json!({"schemaVersion":1,"id":"cp","version":"1","mixins":["cp.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
         &["demo/Target", "demo/Observe", "demo/Plug", "demo/mixin/OnlyMixin"],
         vec![(
             "cp.mixins.json",
@@ -1816,7 +1821,7 @@ public class H {{
     rt.compile(&refs);
     let target = rt.jar(
         "target.jar",
-        json!({"id":"target","version":"1","entrypoints":{"main":["demo.Use::run"]}}),
+        json!({"schemaVersion":1,"id":"target","version":"1","entrypoints":{"main":["demo.Use::run"]}}),
         &["demo/Target", "demo/Use"],
         vec![],
     );
@@ -1827,7 +1832,7 @@ public class H {{
             let class = format!("{id}/mixin/H");
             rt.jar(
                 &format!("{id}.jar"),
-                json!({"id": id, "version":"1","depends":{"target":"*"},"mixins":[config.clone()]}),
+                json!({"schemaVersion": 1, "id": id, "version":"1","depends":{"target":"*"},"mixins":[config.clone()]}),
                 &[class.as_str()],
                 vec![(
                     config.as_str(),
@@ -1883,7 +1888,7 @@ public class Bad {
             format!(r#"{{"required":{required},"package":"demo.mixin","mixins":["Bad"]}}"#);
         let jar = rt.jar(
             &format!("shadow-{required}.jar"),
-            json!({"id":"shadow","version":"1","mixins":["shadow.mixins.json"],
+            json!({"schemaVersion":1,"id":"shadow","version":"1","mixins":["shadow.mixins.json"],
                    "entrypoints":{"main":["demo.Observe::run"]}}),
             &["demo/Target", "demo/Observe", "demo/mixin/Bad"],
             vec![("shadow.mixins.json", config.into_bytes())],
@@ -2189,7 +2194,7 @@ fn bag_jar_with(
     fs::write(
         &path,
         jar(
-            json!({"id":"par","version":"1","mixins":["par.mixins.json"],"entrypoints":stages}),
+            json!({"schemaVersion":1,"id":"par","version":"1","mixins":["par.mixins.json"],"entrypoints":stages}),
             files,
         ),
     )
@@ -2306,7 +2311,7 @@ fn mixinextras_breaks_range_refuses() {
     )]);
     let modjar = rt.jar(
         "mx-breaks.jar",
-        json!({"id":"mxuser","version":"1","depends":{"mixinextras":"*"},
+        json!({"schemaVersion":1,"id":"mxuser","version":"1","depends":{"mixinextras":"*"},
                "breaks":{"mixinextras":">=0.5.0"},
                "mixins":["mx.mixins.json"],"entrypoints":{"main":["mx.Use::run"]}}),
         &["mx/Use"],
@@ -2318,7 +2323,9 @@ fn mixinextras_breaks_range_refuses() {
     let report = rt.launch(&[&modjar], "main", true, "");
     assert_eq!(report["verdict"], "refused", "{report}");
     assert!(
-        report.to_string().contains("breaks mixinextras"),
+        report
+            .to_string()
+            .contains("incompatible with version 0.5.0 or later of mod 'MixinExtras'"),
         "{report}"
     );
     assert_eq!(observed(&report), "", "{report}");
@@ -2523,7 +2530,7 @@ public class SecondMixin {
     ]);
     let jar = rt.jar(
         "select-load.jar",
-        json!({"id":"sl","version":"1","mixins":["sl.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
+        json!({"schemaVersion":1,"id":"sl","version":"1","mixins":["sl.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
         &[
             "demo/Target",
             "demo/Second",
@@ -2600,7 +2607,7 @@ fn bound_method_reference_to_an_inherited_method_links() {
     )]);
     let jar = rt.jar(
         "plain-ref.jar",
-        json!({"id":"pr","version":"1","entrypoints":{"main":["demo.PlainRef::run"]}}),
+        json!({"schemaVersion":1,"id":"pr","version":"1","entrypoints":{"main":["demo.PlainRef::run"]}}),
         &["demo/PlainRef"],
         vec![],
     );
@@ -2903,7 +2910,7 @@ fn files_jar(rt: &Runtime, file: &str, config: &str) -> PathBuf {
     .collect();
     rt.jar(
         file,
-        json!({"id":"files","version":"1","mixins":["files.mixins.json"],"entrypoints":stages}),
+        json!({"schemaVersion":1,"id":"files","version":"1","mixins":["files.mixins.json"],"entrypoints":stages}),
         &[
             "demo/DebugT",
             "demo/mixin/DebugMixin",
@@ -3206,7 +3213,7 @@ fn duck_jar(rt: &Runtime) -> PathBuf {
         .collect();
     rt.jar(
         "ducks.jar",
-        json!({"id":"ducks","version":"1","mixins":["ducks.mixins.json"],"entrypoints":stages}),
+        json!({"schemaVersion":1,"id":"ducks","version":"1","mixins":["ducks.mixins.json"],"entrypoints":stages}),
         &classes,
         vec![(
             "ducks.mixins.json",
@@ -3589,7 +3596,7 @@ fn parent_library_calls_are_gated() {
         .collect();
     let jar = rt.jar(
         "libs.jar",
-        json!({"id":"libs","version":"1","entrypoints":entrypoints}),
+        json!({"schemaVersion":1,"id":"libs","version":"1","entrypoints":entrypoints}),
         &["demo/Addr", "demo/DuckMatrix", "demo/IoOp", "demo/Libs"],
         vec![],
     );
@@ -3755,7 +3762,7 @@ public class Order {
     ]);
     let jar = rt.jar(
         "select.jar",
-        json!({"id":"select","version":"1","entrypoints":{"order":["demo.Order::order"]}}),
+        json!({"schemaVersion":1,"id":"select","version":"1","entrypoints":{"order":["demo.Order::order"]}}),
         &["demo/PS", "demo/OrderBag", "demo/Order"],
         vec![],
     );
@@ -3783,7 +3790,7 @@ fn jdk_interface_calls_get_the_selected_class_policy() {
         .collect();
     let jar = rt.jar(
         "future.jar",
-        json!({"id":"future","version":"1","entrypoints":entrypoints}),
+        json!({"schemaVersion":1,"id":"future","version":"1","entrypoints":entrypoints}),
         &["demo/PS", "demo/OrderBag", "demo/Task", "demo/Select"],
         vec![],
     );
@@ -3855,7 +3862,7 @@ public class Names {
         .collect();
     let jar = rt.jar(
         "names.jar",
-        json!({"id":"names","version":"1","mixins":["names.mixins.json"],"entrypoints":entrypoints}),
+        json!({"schemaVersion":1,"id":"names","version":"1","mixins":["names.mixins.json"],"entrypoints":entrypoints}),
         &["demo/Names", "demo/Plain", "demo/mixin/PlainMixin"],
         vec![(
             "names.mixins.json",
@@ -3982,7 +3989,7 @@ public class GameMixin {}"#
         rt.compile(&borrowed);
         let state = rt.jar(
             "state.jar",
-            json!({"id":"statedemo","version":"1","mixins":["state.mixins.json"],
+            json!({"schemaVersion":1,"id":"statedemo","version":"1","mixins":["state.mixins.json"],
                    "entrypoints":{"main":["demo.Main::run"]}}),
             &[
                 "demo/State",
@@ -4000,7 +4007,7 @@ public class GameMixin {}"#
         let other = rt.jar(
             "other.jar",
             // An entrypoint, so the interpreter's check runs this plugin (and lists its state).
-            json!({"id":"otherdemo","version":"1","mixins":["other.mixins.json"],
+            json!({"schemaVersion":1,"id":"otherdemo","version":"1","mixins":["other.mixins.json"],
                    "entrypoints":{"main":["other.Thing::run"]}}),
             &[
                 "other/OtherPlugin",

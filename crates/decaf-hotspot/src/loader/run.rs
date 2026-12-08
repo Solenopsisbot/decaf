@@ -1,4 +1,4 @@
-use super::fabric;
+use super::{fabric, real};
 use crate::{
     Args, bridge, create_vm, crossings, extract_nested, facts, java_error, jstrings, ms, rss,
     sandbox, tick_bench,
@@ -18,8 +18,36 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         return crate::parity::warm(args, None);
     }
 
-    // 1. Decaf's own reading of the jar: metadata, entrypoints, and the host seeded with
-    // the jar (resources, mod list), exactly as `horizon-native-java`'s probe does.
+    // 1. The real Fabric Loader 0.20.1 selects the mods (`loader::real`), before any mod code:
+    // in the launch's own JVM, created first for it, or, for `DECAF_RESOLVE_ONLY` (no JVM), in
+    // a `java` process of its own running the same class.
+    let side = fabric::side(&args.kind);
+    let t = Instant::now();
+    let (selection, vm) = if std::env::var_os("DECAF_RESOLVE_ONLY").is_some() {
+        let selection =
+            real::select_in_process(real::Program::ClassPath(&args.cp), &args.jars, side);
+        (selection, None)
+    } else {
+        let rss_before_vm = rss();
+        let (vm, create_ms) = create_vm(owner, &args.cp)?;
+        let rss_after_vm = rss();
+        // A missing or unpinned loader jar refuses the launch like Fabric's own refusal; a
+        // failed attach or detach is an error of the run.
+        let selection = match real::class_path() {
+            Ok(cp) => {
+                crate::attached(vm, |env| Ok(real::select_in_vm(env, &cp, &args.jars, side)))?
+            }
+            Err(e) => Err(fabric::Refusal::at("resolve", e)),
+        };
+        (
+            selection,
+            Some((vm, rss_before_vm, create_ms, rss_after_vm)),
+        )
+    };
+    let select_ms = ms(t);
+
+    // 2. Decaf's own reading of the jars Fabric selected: metadata, entrypoints, and the host
+    // seeded with them (resources, mod list), exactly as `horizon-native-java`'s probe does.
     let t = Instant::now();
     let facts = facts::Facts::read(&args.facts);
     // NeoForge runs go through `loader::neoforge::run`; this path is Fabric only.
@@ -34,8 +62,17 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         // `--facts-json`'s bootstrap phase reads the jar's listeners, which can parse a
         // dropped class again (lazyparse). That read is resolve's: a jar that changed on disk
         // by now refuses the launch at `load`, as it does during resolve.
-        let prepared =
-            fabric::prepare_staged(&args.jars, &args.kind, &game_classes, loader_exact).and_then(|(jar, host, plan)| {
+        let prepared = selection
+            .and_then(|selection| {
+                fabric::prepare_staged(
+                    &args.jars,
+                    &args.kind,
+                    &game_classes,
+                    loader_exact,
+                    selection,
+                )
+            })
+            .and_then(|(jar, host, plan)| {
                 let bootstrap = if args.facts_json {
                     Some(fabric::refuse_changed_jar(|| {
                         Ok(json!({"stage": "bootstrap_mixins", "failures": plan.bootstrap_failures,
@@ -86,7 +123,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         }
         let plan = fabric.as_ref().expect("fabric plan");
         let report = json!({"status": "resolved", "entrypoints": entrypoints.len(),
-            "entry_failures": plan.entry_failures.len(), "seed_ms": seed_ms,
+            "entry_failures": plan.entry_failures.len(), "seed_ms": seed_ms, "real_select_ms": select_ms,
             "resolve_steps": plan.steps.json(), "rss_kib": rss().0, "hwm_kib": rss().1,
             "dormant": plan.dormant, "revived": horizon_native_java::linked_class_revivals(),
             "reparsed": horizon_native_java::jar_class_reparses(),
@@ -113,10 +150,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     let jar = std::sync::Arc::new(jar);
     let facts = facts?;
 
-    // 2. The JVM, the natives, the mod class loader.
-    let rss_before_vm = rss();
-    let (vm, create_ms) = create_vm(owner, &args.cp)?;
-    let rss_after_vm = rss();
+    // 3. The natives, the mod class loader, on the JVM step 1 created.
+    let (vm, rss_before_vm, create_ms, rss_after_vm) = vm.ok_or("no JVM")?;
     let mut attachment = vm.attach().map_err(|e| e.to_string())?;
     // SAFETY: JNI references stay inside this command and the dispatcher owns the VM.
     let mut env = unsafe { attachment.raw_env() };
@@ -270,7 +305,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                 "lambdas_live": s.live_lambdas(),
                 "model_pins": s.model_pin_count(),
                 "timing": {
-                    "seed_ms": seed_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,
+                    "seed_ms": seed_ms, "real_select_ms": select_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,
                     "open_ms": open_ms, "total_ms": ms(t_all), "classes_transformed": transformed,
                     "resolve_steps": fabric.as_ref().map(|p| p.steps.json()),
                     // Scale-2: classes resolve left dormant, and how many were parsed again.

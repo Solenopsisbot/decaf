@@ -13,9 +13,11 @@
 //!   generated shims with their facts are configured, the pack is one Fabric jar, Decaf's
 //!   resolver accepts it, and the JVM starts.
 //! * **Thread.** Everything runs on one owner thread this module starts (`decaf-jvm`, 32 MiB of
-//!   native stack like the CLI's): the resolver and the interpreter-side bootstrap
-//!   (`embed::prepare_fabric`) *before* the JVM exists, then creation, the attachment, the bridge
-//!   session, every Java call and the shutdown. The game thread waits for it with a deadline.
+//!   native stack like the CLI's): the JVM's creation, the real Fabric Loader's selection of the
+//!   pack (`embed::select_fabric`, attached, before any mod class loader exists), then, detached
+//!   again, the interpreter-side bootstrap (`embed::prepare_fabric`), then the attachment, the
+//!   bridge session, every Java call and the shutdown. The game thread waits for it with a
+//!   deadline.
 //! * **Start.** `embed::start_prepared` runs the jar's `main` and `server` entrypoints. The verdict
 //!   is the interpreter's rule over the same counts. A start that outlives [`START_BUDGET`] is
 //!   refused and the game goes on; a panic on the owner thread refuses the jar and the JVM is
@@ -55,6 +57,10 @@ const ENGINE: &str = "DECAF_ENGINE";
 const CLASS_PATH: &str = "DECAF_HOTSPOT_CP";
 /// The facts file those shims were generated from (route ids are positions in it).
 const FACTS: &str = "DECAF_HOTSPOT_FACTS";
+/// The real Fabric Loader the pack's mods are selected with: the pinned
+/// `fabric-loader-0.20.1.jar`, then ASM 9.10.1, `:`-separated, never on the JVM's class path
+/// (`embed::select_fabric`; docs/hotspot/fabric.md, "The real resolver").
+const RESOLVER: &str = "DECAF_FABRIC_RESOLVER_CP";
 /// The JVM's flag profile and extra options, as the CLI reads them (`VmConfig::from_env`).
 const PROFILE: &str = "DECAF_JVM_PROFILE";
 const OPTIONS: &str = "DECAF_JVM_OPTS";
@@ -112,6 +118,7 @@ fn mode_in(env: Env<'_>) -> Result<Mode, String> {
 struct Config {
     vm: VmConfig,
     facts: PathBuf,
+    resolver: String,
 }
 
 impl Config {
@@ -137,6 +144,10 @@ impl Config {
         if !facts.is_file() {
             return Err(format!("{FACTS}={} is not a file", facts.display()));
         }
+        // Checked against the pins when the pack is selected, in the JVM.
+        let resolver = text(env, RESOLVER)?.ok_or_else(|| {
+            format!("no Fabric Loader configured to select the pack ({RESOLVER})")
+        })?;
         let profile = text(env, PROFILE)?.unwrap_or_default();
         let options = text(env, OPTIONS)?.unwrap_or_default();
         let mut vm = VmConfig::with_settings(home, &class_path, &profile, &options)
@@ -146,7 +157,11 @@ impl Config {
         // shutdown instead of running Java shutdown hooks and `exit()` behind the world save.
         // Last, so no option before it turns it off again.
         vm.options.push("-Xrs".into());
-        Ok(Self { vm, facts })
+        Ok(Self {
+            vm,
+            facts,
+            resolver,
+        })
     }
 }
 
@@ -207,7 +222,14 @@ fn start_within(
     let id = NativeJar::from_bytes(bytes)
         .map(|jar| crate::jar_id(&jar, file))
         .unwrap_or_else(|_| file.trim_end_matches(".jar").to_owned());
-    let launched = Owner::launch(config.vm, file, bytes, &config.facts, game_version);
+    let launched = Owner::launch(
+        config.vm,
+        file,
+        bytes,
+        &config.facts,
+        &config.resolver,
+        game_version,
+    );
     let (mut owner, ready, started) = match launched {
         Ok(launched) => launched,
         Err(reason) => return give_up(state, files, format!("HotSpot did not start: {reason}")),
@@ -485,20 +507,22 @@ struct Owner {
     wedged: bool,
 }
 
-/// What the owner thread reports: `ready` once, when the resolver accepted the pack and the JVM is
-/// up and attached (or why not); `started` once, with the start.
+/// What the owner thread reports: `ready` once, when the JVM is up, the real Fabric Loader and
+/// Decaf accepted the pack and the thread is attached (or why not); `started` once, with the
+/// start.
 type Ready = Receiver<Result<(), String>>;
 type Started = Receiver<Result<FabricStart, String>>;
 
 impl Owner {
-    /// Copy the jar to a private folder and start the owner thread on it. The thread resolves and
-    /// prepares the pack first and creates the JVM only if that succeeds; the caller waits on
-    /// [`Ready`] and [`Started`] with its deadline.
+    /// Copy the jar to a private folder and start the owner thread on it. The thread creates the
+    /// JVM, has the real Fabric Loader select the pack and prepares it, destroying the JVM again
+    /// if either refuses; the caller waits on [`Ready`] and [`Started`] with its deadline.
     fn launch(
         config: VmConfig,
         file: &str,
         bytes: &[u8],
         facts: &Path,
+        resolver: &str,
         game_version: Option<&str>,
     ) -> Result<(Self, Ready, Started), String> {
         let folder = private_folder()?;
@@ -511,6 +535,7 @@ impl Owner {
         let launch = Launch {
             jar,
             facts: facts.to_owned(),
+            resolver: resolver.to_owned(),
             game_version: game_version.map(str::to_owned),
         };
         let (jobs, inbox) = mpsc::channel();
@@ -586,11 +611,12 @@ impl Owner {
 struct Launch {
     jar: PathBuf,
     facts: PathBuf,
+    resolver: String,
     game_version: Option<String>,
 }
 
-/// The owner thread: prepare the pack with Decaf's resolver while no JVM exists, then create the
-/// JVM, attach, start the pack and serve jobs until shutdown.
+/// The owner thread: create the JVM, have the real Fabric Loader select the pack's mods, prepare
+/// them with the thread detached, then attach, start the pack and serve jobs until shutdown.
 fn owner_main(
     config: VmConfig,
     launch: Launch,
@@ -604,25 +630,33 @@ fn owner_main(
         jars: &jars,
         kind: "fabric",
         facts: &facts,
+        resolver: &launch.resolver,
         game_version: launch.game_version.as_deref(),
-    };
-    // Before the JVM, on a thread HotSpot has not attached (`loader::fabric::prepare`): a pack the
-    // resolver refuses never starts one, and a panic here leaves no JVM behind.
-    let prepared = match crate::caught("the HotSpot resolver", || embed::prepare_fabric(&fabric)) {
-        Ok(Ok(prepared)) => prepared,
-        Ok(Err(reason)) => {
-            let _ = ready.send(Err(reason));
-            return;
-        }
-        Err(panic) => {
-            let _ = ready.send(Err(format!("the resolver panicked: {panic}")));
-            return;
-        }
     };
     let vm = match Vm::create(&config) {
         Ok(vm) => vm,
         Err(error) => {
             let _ = ready.send(Err(format!("HotSpot did not start: {error}")));
+            return;
+        }
+    };
+    // The real Fabric Loader selects the pack's mods in this JVM, attached, before any mod code
+    // (`embed::select_fabric`); then this thread detaches, and the interpreter-side bootstrap runs
+    // on a thread HotSpot has not attached (`loader::fabric::prepare`). A refusal of either is the
+    // engine's decline; the JVM it started stays until shutdown, like any other decline after
+    // creation. A declined pack's JVM is destroyed here once this thread has detached; after a
+    // failed attach or detach it is left running, as `serve` leaves it.
+    let prepared = match select_and_prepare(&vm, &fabric) {
+        Ok(prepared) => prepared,
+        Err((reason, detached)) => {
+            if detached {
+                // SAFETY: this thread is detached and made no JNI reference that outlives
+                // `select_and_prepare`; no native worker of ours exists yet.
+                if let Err(error) = unsafe { vm.destroy() } {
+                    log::warn!("{LOG}: HotSpot shutdown after a declined pack: {error}");
+                }
+            }
+            let _ = ready.send(Err(reason));
             return;
         }
     };
@@ -647,6 +681,31 @@ fn owner_main(
             let _ = reply.send(result);
         }
     }
+}
+
+/// The real selection on a short attachment of this thread, then the preparation detached.
+/// `Err` carries whether this thread is detached again (so the JVM may be destroyed).
+fn select_and_prepare(
+    vm: &Vm,
+    fabric: &FabricLaunch<'_>,
+) -> Result<embed::Prepared, (String, bool)> {
+    let mut attachment = vm.attach().map_err(|e| (e.to_string(), false))?;
+    let selection = {
+        // SAFETY: the environment and every reference derived from it stay inside this block,
+        // on this thread, before the attachment is detached.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::caught("the Fabric resolver", || {
+            embed::select_fabric(&mut env, fabric)
+        })
+        .unwrap_or_else(|panic| Err(format!("the Fabric resolver panicked: {panic}")))
+    };
+    attachment.detach().map_err(|e| (e.to_string(), false))?;
+    let selection = selection.map_err(|reason| (reason, true))?;
+    crate::caught("the HotSpot resolver", || {
+        embed::prepare_fabric(fabric, selection)
+    })
+    .unwrap_or_else(|panic| Err(format!("the resolver panicked: {panic}")))
+    .map_err(|reason| (reason, true))
 }
 
 /// Start the prepared pack on the attached owner thread, then serve jobs. `Ok(Some(reply))` is a
@@ -850,10 +909,19 @@ mod tests {
             ])
             .contains("is not a file")
         );
+        assert!(
+            declined(&[
+                ("JAVA_HOME", home),
+                (CLASS_PATH, "shims.jar"),
+                (FACTS, facts)
+            ])
+            .contains("no Fabric Loader configured")
+        );
         let full = [
             ("JAVA_HOME", home),
             (CLASS_PATH, "shims.jar"),
             (FACTS, facts),
+            (RESOLVER, "fabric-loader-0.20.1.jar"),
         ];
         assert_eq!(declined(&full), "taken");
         let unknown = [&full[..], &[(PROFILE, "turbo")]].concat();
@@ -914,16 +982,19 @@ mod tests {
         );
     }
 
-    /// Decaf's resolver runs before the JVM: a jar it refuses is declined under `auto` with the
-    /// resolver's reason, and no JVM is created (the fake runtime has none: an attempt would say
-    /// "HotSpot did not start").
+    /// The real Fabric Loader selects the pack inside the JVM (`embed::select_fabric`), so no
+    /// selection happens without one: under `auto`, a pack Fabric would refuse (a missing
+    /// dependency) and a pack it would accept are both declined with the JVM's own failure on the
+    /// fake runtime, and nothing of either runs or is recorded. The selection's own refusals are
+    /// `crates/decaf-hotspot`'s tests (`loader::real`, `loader::fabric`).
     #[test]
-    fn the_resolver_refuses_before_any_jvm() {
+    fn the_pack_is_selected_in_the_jvm() {
         let scratch = Scratch::new("resolver");
         let env = env_of(&[
             ("JAVA_HOME", scratch.home.as_str()),
             (CLASS_PATH, "shims.jar"),
             (FACTS, scratch.facts.as_str()),
+            (RESOLVER, "fabric-loader-0.20.1.jar"),
         ]);
         let declined = |bytes: Vec<u8>| {
             let mut state = State::default();
@@ -942,19 +1013,9 @@ mod tests {
             r#"{"main":["probe.Main"]}"#,
             r#","depends":{"no-such-mod":"*"}"#,
         ));
-        assert!(missing.contains("no-such-mod"), "{missing}");
-        let client_only = declined(fabric_jar_with(
-            r#"{"main":["probe.Main"]}"#,
-            r#","environment":"client""#,
-        ));
-        // The pack check may see it first (no server-side entrypoint); either way, before the JVM.
-        assert!(
-            client_only.contains("no Fabric mod for this side")
-                || client_only.contains("no main or server entrypoint"),
-            "{client_only}"
-        );
-        for reason in [&missing, &client_only] {
-            assert!(!reason.contains("HotSpot did not start"), "{reason}");
+        let plain = declined(fabric_jar(r#"{"main":["probe.Main"]}"#));
+        for reason in [&missing, &plain] {
+            assert!(reason.contains("HotSpot did not start"), "{reason}");
         }
         assert!(OWNER.lock().unwrap().is_none());
         assert!(runs_on_interpreter("probe.jar"));
