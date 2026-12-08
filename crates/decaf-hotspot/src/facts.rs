@@ -257,8 +257,58 @@ impl ExactSizeIterator for EnumConsts<'_> {
     }
 }
 
+/// Open-fd file identity recorded when a `facts.bin` mapping is created so end-of-launch
+/// verification can detect in-place overwrites or truncations via `fstat` on the open fd
+/// without being disturbed by a concurrent temp+fsync+rename rebuild onto a new inode.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl FileIdentity {
+    fn of(file: &File) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        })
+    }
+}
+
 /// Read-only memory-mapped (on linux-gnu) or heap-buffered binary `facts.bin`.
+///
+/// On Linux, `PROT_READ | MAP_PRIVATE` shares clean file-backed pages with the kernel page cache
+/// (it is **not** a snapshot; `MADV_DONTNEED` also causes subsequent reads to fault back from the
+/// backing inode). Soundness and honesty therefore rely on three invariants:
+///
+/// 1. Every Decaf writer of `.factsbin` creates a temp file in the same directory, calls
+///    `sync_all()`, and atomically `rename`s (`persist`) it into place — never writing in place.
+///    A concurrent rebuild replaces the directory entry with a new inode while our open `file`
+///    descriptor and mapping remain bound to the original, untouched inode.
+/// 2. The backing `File` descriptor stays open for the lifetime of the mapping with its recorded
+///    `(dev, ino, len, mtime)`. At the end of every launch/report, [`MappedFacts::verify_integrity`]
+///    re-checks `fstat` on the open fd and re-hashes the mapped bytes with XXH64 (followed by
+///    `MADV_DONTNEED`); any mismatch poisons the session (`bridge::POISONED_BY_FACTS`) so the run
+///    is reported as `refused` and never as clean.
+/// 3. External third-party truncation of Decaf's private cache file in place while a launch is
+///    running can still deliver `SIGBUS` on a page fault (a loud crash, never a silent wrong
+///    answer); protecting against hostile third-party in-place truncation of Decaf's own cache
+///    directory is out of scope.
 struct MmapBytes {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    file: File,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    identity: FileIdentity,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     ptr: *mut libc::c_void,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -267,8 +317,9 @@ struct MmapBytes {
     buf: Box<[u8]>,
 }
 
-// SAFETY: `MmapBytes` owns an immutable private read-only mapping (`PROT_READ | MAP_PRIVATE`)
-// that is unmapped only on `Drop`.
+// SAFETY: `MmapBytes` owns the `PROT_READ | MAP_PRIVATE` mapping and its backing `File` handle,
+// only performs read-only accesses to the mapped bytes, and unmaps before closing the file in
+// `Drop`. No Decaf code writes through the mapping or mutates the backing inode in place.
 unsafe impl Send for MmapBytes {}
 unsafe impl Sync for MmapBytes {}
 
@@ -277,13 +328,16 @@ impl MmapBytes {
     fn open(path: &Path) -> std::io::Result<Self> {
         use std::os::unix::io::AsRawFd;
         let file = File::open(path)?;
-        let len = usize::try_from(file.metadata()?.len())
+        let identity = FileIdentity::of(&file)?;
+        let len = usize::try_from(identity.len)
             .map_err(|_| std::io::Error::other("facts.bin exceeds address space"))?;
         if len < HEADER_SIZE + TRAILER.len() {
             return Err(std::io::Error::other("facts.bin truncated"));
         }
-        // SAFETY: `file` is open and readable, `len > 0`, `PROT_READ | MAP_PRIVATE` creates a
-        // private immutable mapping that remains valid after `file` is closed.
+        // SAFETY: `file` is open and readable and stays open in `Self` until after `munmap` in
+        // `Drop`; `len > 0` matches the file's length from `fstat`. Clean `MAP_PRIVATE` pages
+        // share the page cache (see type-level doc comment on temp+fsync+rename writers,
+        // end-of-launch verification, and third-party in-place truncation SIGBUS).
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -297,7 +351,12 @@ impl MmapBytes {
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Self { ptr, len })
+        Ok(Self {
+            file,
+            identity,
+            ptr,
+            len,
+        })
     }
 
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
@@ -313,13 +372,46 @@ impl MmapBytes {
     fn as_slice(&self) -> &[u8] {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
-            // SAFETY: `ptr` was returned by `mmap` for `len` readable bytes and lives until `Drop`.
+            // SAFETY: `ptr` was returned by `mmap` for `len` bytes and remains mapped until `Drop`.
+            // All Decaf writers replace `.factsbin` via temp+fsync+rename rather than writing in
+            // place; third-party in-place overwrites are detected at end-of-launch verification
+            // (and third-party in-place truncation may SIGBUS, which is documented as out of scope).
             unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
         }
         #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         {
             &self.buf
         }
+    }
+
+    /// Re-check the open fd's `(dev, ino, len, mtime)` against the identity recorded at open.
+    ///
+    /// Runs `fstat` on the retained open fd (never re-opening the path), so a concurrent atomic
+    /// temp+fsync+rename rebuild onto a new inode leaves this identity unchanged while an
+    /// in-place write or truncation of our mapped inode is detected cleanly before touching bytes.
+    fn verify_identity(&self) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let current =
+                FileIdentity::of(&self.file).map_err(|e| format!("facts.bin fstat failed: {e}"))?;
+            if current != self.identity {
+                return Err(format!(
+                    "facts.bin backing file identity changed (opened dev={} ino={} len={} mtime={}.{:09}, \
+                     now dev={} ino={} len={} mtime={}.{:09})",
+                    self.identity.dev,
+                    self.identity.ino,
+                    self.identity.len,
+                    self.identity.mtime_sec,
+                    self.identity.mtime_nsec,
+                    current.dev,
+                    current.ino,
+                    current.len,
+                    current.mtime_sec,
+                    current.mtime_nsec,
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Release clean file-backed PTEs from process RSS after whole-file checksum verification
@@ -329,7 +421,7 @@ impl MmapBytes {
         {
             // SAFETY: `ptr` and `len` are a valid `PROT_READ | MAP_PRIVATE` file-backed mapping.
             // `MADV_DONTNEED` on clean file-backed pages only unmaps PTEs and faults them back
-            // from the file on future reads.
+            // from the backing inode on future reads.
             unsafe {
                 let _ = libc::madvise(self.ptr, self.len, libc::MADV_DONTNEED);
             }
@@ -340,7 +432,8 @@ impl MmapBytes {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 impl Drop for MmapBytes {
     fn drop(&mut self) {
-        // SAFETY: `ptr` and `len` came from the matching `mmap` call in `MmapBytes::open`.
+        // SAFETY: `ptr` and `len` came from the matching `mmap` call in `MmapBytes::open`, and
+        // `Drop::drop` runs before `self.file` is dropped.
         unsafe {
             libc::munmap(self.ptr, self.len);
         }
@@ -358,6 +451,7 @@ impl std::fmt::Debug for MmapBytes {
 #[derive(Debug)]
 pub struct MappedFacts {
     bytes: MmapBytes,
+    checksum: u64,
     checksum_verified: bool,
     flags: u32,
     digest_str_id: u32,
@@ -400,7 +494,8 @@ impl MappedFacts {
         if &data[data.len() - TRAILER.len()..] != TRAILER {
             return Err("facts.bin bad trailer".into());
         }
-        let expected_len = read_u64(data, 8) as usize;
+        let expected_len = usize::try_from(read_u64(data, 8))
+            .map_err(|_| "facts.bin length exceeds address space".to_owned())?;
         if expected_len != data.len() {
             return Err("facts.bin length mismatch".into());
         }
@@ -410,6 +505,8 @@ impl MappedFacts {
         if stored_checksum != facts_checksum(data) {
             return Err("facts.bin checksum mismatch".into());
         }
+        // Re-check fd identity after hashing so an in-place write racing with `open` is rejected.
+        bytes.verify_identity()?;
         let checksum_verified = true;
         let flags = read_u32(data, 24);
         let digest_str_id = read_u32(data, 28);
@@ -493,6 +590,7 @@ impl MappedFacts {
 
         let mapped = Self {
             bytes,
+            checksum: stored_checksum,
             checksum_verified,
             flags,
             digest_str_id,
@@ -519,6 +617,27 @@ impl MappedFacts {
         // stay out of process RSS until needed.
         mapped.bytes.advise_dontneed();
         Ok(mapped)
+    }
+
+    /// End-of-launch integrity verification: re-check the retained fd's `(dev, ino, len, mtime)`
+    /// via `fstat` and re-hash the mapped bytes with XXH64 against the checksum verified at open,
+    /// then drop the touched PTEs with `MADV_DONTNEED`.
+    pub fn verify_integrity(&self) -> Result<(), String> {
+        // Check fd identity before touching mapped bytes so an in-place truncation fails cleanly
+        // here rather than faulting with SIGBUS during the scan.
+        self.bytes.verify_identity()?;
+        let data = self.bytes.as_slice();
+        let actual = facts_checksum(data);
+        self.bytes.advise_dontneed();
+        if actual != self.checksum {
+            return Err(format!(
+                "facts.bin checksum changed during launch (expected {:#018x}, got {:#018x})",
+                self.checksum, actual
+            ));
+        }
+        // Re-check fd identity after scanning to narrow any write racing with the end of the scan.
+        self.bytes.verify_identity()?;
+        Ok(())
     }
 
     #[inline]
@@ -1062,6 +1181,7 @@ fn write_binary_cache(
 
     let mut stage = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     stage.write_all(&buf).map_err(|e| e.to_string())?;
+    stage.as_file().sync_all().map_err(|e| e.to_string())?;
     stage.persist(dest).map_err(|e| e.error.to_string())?;
     Ok(())
 }
@@ -1220,6 +1340,15 @@ impl Facts {
     #[inline]
     pub fn has_member_hash(&self) -> bool {
         matches!(&self.0, FactsRepr::Mapped(_))
+    }
+
+    /// Re-verify the mapped `facts.bin` cache's file identity (`fstat` on the retained open fd)
+    /// and XXH64 checksum at end-of-launch/report time. Owned in-memory facts always succeed.
+    pub fn verify_integrity(&self) -> Result<(), String> {
+        match &self.0 {
+            FactsRepr::Owned(_) => Ok(()),
+            FactsRepr::Mapped(m) => m.verify_integrity(),
+        }
     }
 
     #[inline]
@@ -1531,18 +1660,24 @@ mod tests {
         let second = Facts::read(file.to_str().unwrap()).unwrap();
         assert!(second.has_member_hash());
         assert_eq!(second.try_member(3).unwrap().name, "AIR");
+        assert!(first.verify_integrity().is_ok());
+        assert!(second.verify_integrity().is_ok());
 
-        // Corrupt the cached .factsbin file: Facts::read must recover transparently.
+        // Replace the cached .factsbin atomically (temp+fsync+rename) with corrupt bytes:
+        // live mappings stay intact on their original inode, and a new Facts::read recovers.
         let bin_file = fs::read_dir(cache.join("facts"))
             .unwrap()
             .filter_map(Result::ok)
             .map(|e| e.path())
             .find(|p| p.extension().is_some_and(|e| e == "factsbin"))
             .expect("cached factsbin file");
-        fs::write(&bin_file, b"CORRUPT").unwrap();
+        atomic_replace_file(&bin_file, b"CORRUPT");
+        assert!(first.verify_integrity().is_ok());
+        assert!(second.verify_integrity().is_ok());
         let recovered = Facts::read(file.to_str().unwrap()).unwrap();
         assert!(recovered.has_member_hash());
         assert_eq!(recovered.member_count(), 4);
+        assert!(recovered.verify_integrity().is_ok());
 
         // Malformed descriptor: must NOT be marked validated or cached as valid.
         let bad_file = dir.path().join("bad-facts.txt");
@@ -1552,6 +1687,16 @@ mod tests {
         assert!(!bad.has_member_hash());
 
         unsafe { std::env::remove_var("DECAF_CACHE_DIR") };
+    }
+
+    /// Replace `dest` atomically via temp file in the same directory + `sync_all` + `persist`,
+    /// obeying the `facts.bin` writer contract (never writing in place over a mapped inode).
+    fn atomic_replace_file(dest: &Path, bytes: &[u8]) {
+        let dir = dest.parent().expect("dest parent dir");
+        let mut stage = tempfile::NamedTempFile::new_in(dir).unwrap();
+        stage.write_all(bytes).unwrap();
+        stage.as_file().sync_all().unwrap();
+        stage.persist(dest).unwrap();
     }
 
     #[test]
@@ -1616,9 +1761,10 @@ mod tests {
             std::env::set_var("DECAF_CACHE_DIR", &cache);
         }
 
-        // Seed a valid facts.bin cache file.
+        // Seed a valid facts.bin cache file, then drop the live mapping before replacing.
         let seeded = Facts::read(file.to_str().unwrap()).unwrap();
         assert!(seeded.has_member_hash());
+        drop(seeded);
         let bin_file = fs::read_dir(cache.join("facts"))
             .unwrap()
             .filter_map(Result::ok)
@@ -1632,7 +1778,7 @@ mod tests {
         let off_member_hash = read_u32(&good_bytes, 84) as usize;
 
         let verify_clean_fallback = |mutated: &[u8], label: &str| {
-            fs::write(&bin_file, mutated).unwrap();
+            atomic_replace_file(&bin_file, mutated);
             // Direct MappedFacts::open must reject the corrupted checksum.
             assert!(
                 MappedFacts::open(&bin_file).is_err(),
@@ -1667,25 +1813,30 @@ mod tests {
         // Defence in depth for Case 1 (forged valid checksum):
         // (a) hash_cap == member_count is rejected on open even with a valid checksum.
         let mut tight_cap = good_bytes.clone();
-        // Set member_count = 16 (hash_cap = 16) — actually set hash_cap = 2? Not power of two >= 3;
-        // set hash_cap = 4 and member_count = 4? Members section only has 3 records, so shrink hash_cap
-        // to 2 (member_count = 3 -> hash_cap <= member_count).
         tight_cap[56..60].copy_from_slice(&2u32.to_le_bytes());
         resign_facts_bin(&mut tight_cap);
         let forged_path = dir.path().join("forged.factsbin");
-        fs::write(&forged_path, &tight_cap).unwrap();
+        atomic_replace_file(&forged_path, &tight_cap);
         assert!(
             MappedFacts::open(&forged_path).is_err(),
             "hash_cap <= member_count must be rejected even with valid checksum"
         );
         // (b) hash_cap > member_count with all slots filled + valid checksum terminates cleanly.
         resign_facts_bin(&mut all_full);
-        fs::write(&forged_path, &all_full).unwrap();
-        let mapped_full = MappedFacts::open(&forged_path).unwrap();
-        assert_eq!(
-            mapped_full.lookup_member(false, false, "net/minecraft/world/Item", "absent", "()V"),
-            None
-        );
+        atomic_replace_file(&forged_path, &all_full);
+        {
+            let mapped_full = MappedFacts::open(&forged_path).unwrap();
+            assert_eq!(
+                mapped_full.lookup_member(
+                    false,
+                    false,
+                    "net/minecraft/world/Item",
+                    "absent",
+                    "()V"
+                ),
+                None
+            );
+        }
 
         // Case 2: member ID >= member_count in member_hash.
         let mut oob_id = good_bytes.clone();
@@ -1696,13 +1847,15 @@ mod tests {
         verify_clean_fallback(&oob_id, "member id >= member_count");
         // Defence in depth with forged checksum: must not panic.
         resign_facts_bin(&mut oob_id);
-        fs::write(&forged_path, &oob_id).unwrap();
-        let mapped_oob = MappedFacts::open(&forged_path).unwrap();
-        assert_eq!(
-            mapped_oob.lookup_member(false, false, "net/minecraft/world/Item", "use", "()V"),
-            None
-        );
-        assert!(mapped_oob.try_member(999_999).is_none());
+        atomic_replace_file(&forged_path, &oob_id);
+        {
+            let mapped_oob = MappedFacts::open(&forged_path).unwrap();
+            assert_eq!(
+                mapped_oob.lookup_member(false, false, "net/minecraft/world/Item", "use", "()V"),
+                None
+            );
+            assert!(mapped_oob.try_member(999_999).is_none());
+        }
 
         // Case 3: flipped byte in string table creating invalid UTF-8.
         let mut bad_utf8 = good_bytes.clone();
@@ -1717,13 +1870,15 @@ mod tests {
         verify_clean_fallback(&bad_utf8, "invalid UTF-8 in string table");
         // Defence in depth with forged checksum: fallible decoding returns None, never panics.
         resign_facts_bin(&mut bad_utf8);
-        fs::write(&forged_path, &bad_utf8).unwrap();
-        let mapped_utf8 = MappedFacts::open(&forged_path).unwrap();
-        assert!(mapped_utf8.try_member(0).is_none());
-        assert_eq!(
-            mapped_utf8.lookup_member(false, false, "net/minecraft/world/Item", "use", "()V"),
-            None
-        );
+        atomic_replace_file(&forged_path, &bad_utf8);
+        {
+            let mapped_utf8 = MappedFacts::open(&forged_path).unwrap();
+            assert!(mapped_utf8.try_member(0).is_none());
+            assert_eq!(
+                mapped_utf8.lookup_member(false, false, "net/minecraft/world/Item", "use", "()V"),
+                None
+            );
+        }
 
         // Case 4: HEADER_FLAG_ROUTES_VALIDATED set with corrupt descriptor ("()V" -> "XXX").
         let mut bad_desc = good_bytes.clone();
@@ -1734,6 +1889,153 @@ mod tests {
             "HEADER_FLAG_ROUTES_VALIDATED must be set"
         );
         verify_clean_fallback(&bad_desc, "ROUTES_VALIDATED with corrupt descriptor");
+
+        unsafe { std::env::remove_var("DECAF_CACHE_DIR") };
+    }
+
+    /// Concurrent rebuild through temp+fsync+rename replaces the directory entry with a new inode,
+    /// leaving an already-open `MappedFacts` bound to the original inode: reads and
+    /// `verify_integrity()` both stay intact.
+    #[test]
+    fn concurrent_atomic_rebuild_leaves_live_mapping_intact() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let file = dir.path().join("facts.txt");
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        fs::write(
+            &file,
+            format!(
+                "# decaf-shims 1 {digest}\n\
+                 C 0x0001 net/minecraft/world/Item java/lang/Object\n\
+                 M 0x0001 net/minecraft/world/Item use ()V\n"
+            ),
+        )
+        .unwrap();
+
+        unsafe {
+            std::env::remove_var("DECAF_FACTS_CACHE");
+            std::env::set_var("DECAF_CACHE_DIR", &cache);
+        }
+
+        let live = Facts::read(file.to_str().unwrap()).unwrap();
+        assert!(live.has_member_hash());
+        let bin_file = fs::read_dir(cache.join("facts"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "factsbin"))
+            .expect("cached factsbin file");
+
+        // Simulate a concurrent process atomically replacing the cache file (temp+fsync+rename),
+        // even with different bytes, and then rebuilding it again through `Facts::read`.
+        atomic_replace_file(&bin_file, b"replaced by another process");
+        assert!(
+            live.verify_integrity().is_ok(),
+            "live mapping must remain valid across atomic rename replacement"
+        );
+        assert_eq!(
+            live.lookup_member(false, false, "net/minecraft/world/Item", "use", "()V"),
+            Some(0)
+        );
+        assert_eq!(live.try_member(0).unwrap().desc, "()V");
+
+        let rebuilt = Facts::read(file.to_str().unwrap()).unwrap();
+        assert!(rebuilt.has_member_hash());
+        assert!(live.verify_integrity().is_ok());
+        assert!(rebuilt.verify_integrity().is_ok());
+
+        unsafe { std::env::remove_var("DECAF_CACHE_DIR") };
+    }
+
+    /// In-place mutation of the mapped `.factsbin` inode (byte flip, preserved-mtime flip,
+    /// forged-checksum overwrite, or truncation) is caught cleanly by `verify_integrity()`.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn in_place_mutation_detected_by_verify_integrity() {
+        use std::io::{Seek, SeekFrom};
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let file = dir.path().join("facts.txt");
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        fs::write(
+            &file,
+            format!(
+                "# decaf-shims 1 {digest}\n\
+                 C 0x0001 net/minecraft/world/Item java/lang/Object\n\
+                 M 0x0001 net/minecraft/world/Item use ()V\n"
+            ),
+        )
+        .unwrap();
+
+        unsafe {
+            std::env::remove_var("DECAF_FACTS_CACHE");
+            std::env::set_var("DECAF_CACHE_DIR", &cache);
+        }
+
+        let live = Facts::read(file.to_str().unwrap()).unwrap();
+        assert!(live.has_member_hash());
+        assert!(live.verify_integrity().is_ok());
+        let bin_file = fs::read_dir(cache.join("facts"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "factsbin"))
+            .expect("cached factsbin file");
+        let orig_bytes = fs::read(&bin_file).unwrap();
+        let orig_mtime = fs::metadata(&bin_file).unwrap().modified().unwrap();
+
+        // 1. Same-size byte flip in place, restoring original mtime so XXH64 must catch it.
+        let mut flipped = orig_bytes.clone();
+        let off_strings = read_u32(&flipped, 60) as usize;
+        flipped[off_strings] ^= 0x01;
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&bin_file).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&flipped).unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        let err = live.verify_integrity().unwrap_err();
+        assert!(err.contains("checksum changed"), "unexpected err: {err}");
+
+        // 2. Re-signed forged checksum in place with original mtime: still caught because
+        //    verify_integrity compares against the checksum recorded at open().
+        resign_facts_bin(&mut flipped);
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&bin_file).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&flipped).unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        let err = live.verify_integrity().unwrap_err();
+        assert!(err.contains("checksum changed"), "unexpected err: {err}");
+
+        // 3. Restore original bytes with a different mtime: caught by fstat identity check.
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&bin_file).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&orig_bytes).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(7))
+                .unwrap();
+        }
+        let err = live.verify_integrity().unwrap_err();
+        assert!(
+            err.contains("backing file identity changed"),
+            "unexpected err: {err}"
+        );
+
+        // 4. Truncation in place: caught cleanly via fstat length check BEFORE hashing (no SIGBUS).
+        {
+            let f = fs::OpenOptions::new().write(true).open(&bin_file).unwrap();
+            f.set_len(16).unwrap();
+        }
+        let err = live.verify_integrity().unwrap_err();
+        assert!(
+            err.contains("backing file identity changed"),
+            "unexpected err: {err}"
+        );
 
         unsafe { std::env::remove_var("DECAF_CACHE_DIR") };
     }

@@ -78,6 +78,9 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     // alive, so a heap profiler run on the process sees what resolve leaves resident. No JVM
     // is created.
     if std::env::var_os("DECAF_RESOLVE_ONLY").is_some() {
+        if let Ok(ref read) = facts {
+            read.verify_integrity()?;
+        }
         let plan = fabric.as_ref().expect("fabric plan");
         let report = json!({"status": "resolved", "entrypoints": entrypoints.len(),
             "entry_failures": plan.entry_failures.len(), "seed_ms": seed_ms,
@@ -211,8 +214,10 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
 
         // 4. The report, in the probe's terms.
         let mut report = bridge::with(|s| {
-            // Read first: a refused re-parse of a dropped listener class (lazyparse, a jar
-            // changed on disk) is counted, poisons the session and refuses the verdict.
+            // Re-verify mapped facts.bin and read the jar first: a mutated facts.bin or
+            // refused re-parse of a dropped listener class (lazyparse) is counted, poisons
+            // the session and refuses the verdict.
+            let _ = s.verify_facts();
             let listeners = s.read_jar(|s| s.backend.host().game_listeners(&jar, server));
             let outside = bridge::outside_context_refusals();
             let reentrant = bridge::reentrant_refusals();

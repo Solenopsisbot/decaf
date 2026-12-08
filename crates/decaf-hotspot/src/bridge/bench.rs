@@ -790,6 +790,26 @@ mod tests {
                 panic!("{}", crate::java_error(env));
             }
         };
+        // Regression check for Bridge.isShimLinked: calling tryIsShim before register_on must
+        // return -1 without throwing and must NOT latch isShimLinked to false permanently once
+        // register_on binds natives inside scope().
+        {
+            let d = env
+                .new_string("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .unwrap();
+            let n = env.new_string("net/minecraft/core/Vec3i").unwrap();
+            let pre_reg = env
+                .call_static_method(
+                    "decaf/rt/Bridge",
+                    "tryIsShim",
+                    "(Ljava/lang/String;Ljava/lang/String;)I",
+                    &[JValue::Object(&d), JValue::Object(&n)],
+                )
+                .and_then(|v| v.i())
+                .unwrap_or_else(|_| panic!("{}", crate::java_error(&mut env)));
+            assert_eq!(pre_reg, -1, "tryIsShim before register_on must return -1");
+            assert!(!env.exception_check().unwrap());
+        }
         let result = thread::scope(|threads| {
             super::super::scope(&mut env, |env| {
                 // `Refused` logs itself through the sandbox's natives.
@@ -1112,6 +1132,39 @@ mod tests {
                         call_is_shim(env, Some(digest), Some("net/minecraft/core/Vec3i")),
                         1
                     );
+                    // Also check tryIsShim specifically: must answer 1/0 after register_on even
+                    // though tryIsShim was already called before register_on above.
+                    {
+                        let d_obj = env.new_string(digest).unwrap();
+                        let shim_name = env.new_string("net/minecraft/core/Vec3i").unwrap();
+                        let non_shim = env.new_string("not/A/Shim").unwrap();
+                        let yes = env
+                            .call_static_method(
+                                "decaf/rt/Bridge",
+                                "tryIsShim",
+                                "(Ljava/lang/String;Ljava/lang/String;)I",
+                                &[JValue::Object(&d_obj), JValue::Object(&shim_name)],
+                            )
+                            .and_then(|v| v.i())
+                            .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                        let no = env
+                            .call_static_method(
+                                "decaf/rt/Bridge",
+                                "tryIsShim",
+                                "(Ljava/lang/String;Ljava/lang/String;)I",
+                                &[JValue::Object(&d_obj), JValue::Object(&non_shim)],
+                            )
+                            .and_then(|v| v.i())
+                            .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                        assert_eq!(
+                            yes, 1,
+                            "tryIsShim must not stay latched false after register_on"
+                        );
+                        assert_eq!(
+                            no, 0,
+                            "tryIsShim must answer 0 for non-shim after register_on"
+                        );
+                    }
                     assert_eq!(call_is_shim(env, Some(digest), Some("not/A/Shim")), 0);
                     assert_eq!(
                         call_is_shim(env, Some("wrong"), Some("net/minecraft/core/Vec3i")),

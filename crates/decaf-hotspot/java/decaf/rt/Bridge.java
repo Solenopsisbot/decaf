@@ -83,7 +83,12 @@ public final class Bridge {
      */
     public static native int isShim(String digest, String internalName);
 
-    private static volatile boolean isShimLinked = true;
+    private static volatile boolean isShimLinked;
+
+    /** Called by Rust from {@code register_on} once {@link #isShim} is bound via JNI. */
+    private static void nativesRegistered() {
+        isShimLinked = true;
+    }
 
     static int tryIsShim(String digest, String internalName) {
         if (!isShimLinked || digest == null) return -1;
@@ -123,6 +128,7 @@ public final class Bridge {
     /** Called by Rust after closing native admission, while the owner is still attached. */
     private static void shutdown() {
         closed = true;
+        isShimLinked = false;
         REAPER.interrupt();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         boolean interrupted = false;

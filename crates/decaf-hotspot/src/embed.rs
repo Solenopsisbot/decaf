@@ -127,9 +127,10 @@ pub fn start_fabric(
 /// path [`prepare_fabric`] read.
 ///
 /// `Err` means the launch stopped before or while opening the mod class loader (the loader
-/// failed), or a panic poisoned the bridge session (`bridge::State::poison`, e.g. a pack jar
-/// changed on disk after resolve): nothing of the result is usable. Entrypoint failures are not errors; they are in
-/// [`FabricStart::failures`].
+/// failed), or a panic or mutated `facts.bin` cache poisoned the bridge session
+/// (`bridge::State::poison` / `bridge::State::verify_facts`, e.g. a pack jar or `facts.bin`
+/// changed on disk after resolve): nothing of the result is usable. Entrypoint failures are not
+/// errors; they are in [`FabricStart::failures`].
 ///
 /// It registers H6's sandbox natives; the bridge registers its own each time its session opens.
 pub fn start_prepared(

@@ -127,23 +127,30 @@ pub fn run(
             }));
         }
         let mut report = bridge::with(|s| {
+            let _ = s.verify_facts();
             let outside = bridge::outside_context_refusals();
             let reentrant = bridge::reentrant_refusals();
             let unknown_calls = s.unknown_calls();
             let unknown_count = s.unknown_count();
             let counted = unknown_count + s.refusals.len() + outside + reentrant;
             let listeners = s.backend.host().game_listeners(&jar, server);
+            let verdict = match s.report_refused() {
+                Some(_) => "refused",
+                None => horizon_native_java::verdict::verdict(ran, failures.len(), counted),
+            };
             serde_json::json!({
                 "status": "ok",
                 "runtime": "hotspot",
                 "kind": args.kind,
                 "entrypoints": entrypoints.iter().map(|e| &e.class).collect::<Vec<_>>(),
-                "verdict": horizon_native_java::verdict::verdict(ran, failures.len(), counted),
+                "verdict": verdict,
+                "report_refused": s.report_refused(),
                 "failed": failures,
                 "host_calls": s.backend.host_calls,
                 "unknown_host_call_count": unknown_count,
                 "unknown_host_calls": unknown_calls,
                 "bridge_refusals": s.refusals,
+                "bridge_poisoned": s.poisoned(),
                 "outside_context_refusals": outside,
                 "reentrant_bridge_refusals": reentrant,
                 "registrations": horizon_native_java::verdict::registration_facts(s.backend.host()),
