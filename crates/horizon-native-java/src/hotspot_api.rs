@@ -545,6 +545,7 @@ struct StreamTables {
     io_stream_paths: BTreeMap<String, String>,
     io_stream_wraps: BTreeMap<String, String>,
     io_counted_streams: BTreeSet<String>,
+    io_touched_streams: BTreeSet<String>,
     io_channel_streams: BTreeSet<String>,
     io_writers: BTreeMap<String, String>,
     io_closed: BTreeSet<String>,
@@ -564,6 +565,7 @@ macro_rules! stream_tables {
             io_stream_paths,
             io_stream_wraps,
             io_counted_streams,
+            io_touched_streams,
             io_channel_streams,
             io_writers,
             io_closed,
@@ -608,6 +610,13 @@ impl Runtime<'_, StdHost> {
         {
             self.io_mark_file_unknown(&path);
         }
+        // Review round 6 (R5-H5): a wrapper collected open may have read ahead of what it gave
+        // out (a `BufferedReader`'s buffer): what it wraps is no longer the model's to answer.
+        if !self.io_stream_closed(marker)
+            && let Some(inner) = self.io_stream_wraps.get(marker).cloned()
+        {
+            self.io_poison_stream(&inner);
+        }
         // A collected stream is closed for good (Java never flushed what it buffered): its
         // file's sink rows go with the last open stream over that file, as at `close`.
         self.io_closed.insert(marker.to_owned());
@@ -620,6 +629,7 @@ impl Runtime<'_, StdHost> {
         // Its link to what it wraps (a wrapped stream outlives its wrapper: the wrapper holds it).
         self.io_stream_wraps.remove(marker);
         self.io_counted_streams.remove(marker);
+        self.io_touched_streams.remove(marker);
         self.io_channel_streams.remove(marker);
         self.io_closed.remove(marker);
         self.io_stream_positions.remove(marker);

@@ -60,6 +60,19 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)I".into(),
                 fn_ptr: count as *mut c_void,
             },
+            // Review round 6: the shared JDK-data classes and option allow-list
+            // (`horizon_native_java::io_epoch`), read by `Boundary.tierOf` and `optionsAllowed`.
+            NativeMethod {
+                name: "jdkDataClasses".into(),
+                sig: "()[Ljava/lang/String;".into(),
+                fn_ptr: jdk_data_classes as *mut c_void,
+            },
+            NativeMethod {
+                name: "optionAllowed".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"
+                    .into(),
+                fn_ptr: option_allowed as *mut c_void,
+            },
             NativeMethod {
                 name: "io".into(),
                 sig: "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;[Ljava/lang/String;)Ljava/lang/Object;"
@@ -75,6 +88,56 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
         ],
     )
     .map_err(|e| format!("RegisterNatives (sandbox): {e}"))
+}
+
+/// `Boundary.jdkDataClasses`: [`horizon_native_java::JDK_DATA_CLASSES`] as binary names
+/// (`sun.nio.fs.UnixPath`), the one list both runtimes classify JDK data by.
+extern "system" fn jdk_data_classes<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> jobject {
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        (|| -> jni::errors::Result<jobject> {
+            let names = horizon_native_java::JDK_DATA_CLASSES;
+            let array =
+                env.new_object_array(names.len() as i32, "java/lang/String", JObject::null())?;
+            for (index, name) in names.iter().enumerate() {
+                let text = env.new_string(name.replace('/', "."))?;
+                env.set_object_array_element(&array, index as i32, &text)?;
+                env.delete_local_ref(text)?;
+            }
+            Ok(array.into_raw())
+        })()
+        .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+/// `Boundary.optionAllowed`: [`horizon_native_java::option_allowed`] for one option
+/// (`java/nio/file/StandardOpenOption/READ`) of a call of `owner#name descriptor`. 1 when allowed.
+extern "system" fn option_allowed<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    descriptor: JString<'l>,
+    option: JString<'l>,
+) -> i32 {
+    native::boundary(&mut env, 0, |env| {
+        let text = |env: &mut JNIEnv<'l>, value: &JString<'l>| -> Option<String> {
+            env.get_string(value).ok().map(String::from)
+        };
+        let (Some(owner), Some(name), Some(descriptor), Some(option)) = (
+            text(env, &owner),
+            text(env, &name),
+            text(env, &descriptor),
+            text(env, &option),
+        ) else {
+            return 0;
+        };
+        i32::from(horizon_native_java::option_allowed(
+            &owner,
+            &name,
+            &descriptor,
+            &option,
+        ))
+    })
 }
 
 extern "system" fn log_refusal(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString<'_>) {
@@ -966,11 +1029,13 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
         _ => {
             // H6 review round 2: a whole-file read of a file a counted call may have written
             // counts here, before `VfsCalls` would carry the placeholder into its own
-            // `Base64`/stream code.
+            // `Base64`/stream code. Review round 6 (R5-M1): so does `readAllBytes` of a
+            // directory, which the model counts (JDK 25: `IOException: Is a directory`).
             if matches!(call.name.as_str(), "readAllBytes" | "list")
-                && text
-                    .as_deref()
-                    .is_some_and(|text| host.io_file_unknown(text))
+                && text.as_deref().is_some_and(|text| {
+                    host.io_file_unknown(text)
+                        || (call.name == "readAllBytes" && host.io_is_directory(text))
+                })
             {
                 return host.unknown_operand_call(call).map(Answer::Value);
             }
@@ -1532,6 +1597,13 @@ mod tests {
             ("r4NullPath", 1),
             ("r4SurrogateFile", 1),
             ("r4StrictPaths", 2),
+            // Review round 6: a counted `String`, `byte[]` or `List` (a directory read, or a
+            // read after the epoch).
+            ("r6DeleteOnClose", 1),
+            ("r6ProxyWatch", 1),
+            ("r6ProxyAttributes", 1),
+            ("r6SneakyFile", 1),
+            ("r6DirReads", 2),
         ];
         const PROBES: &[(&str, &str, Counts, Option<Counts>)] = &[
             // Round 4 first, filled in from the table as run.
@@ -1588,6 +1660,89 @@ mod tests {
                     2,
                 )],
                 None,
+            ),
+            // Review round 6: the round-5 re-review's probes. Each count sets the epoch (an
+            // option off its member's list, a proxy, a mod's `File`), so the read after it is
+            // counted and refused at its return. The filter and the two readers run through the
+            // JDK's own wrappers, exactly (JDK 25: 97, -1, 5; 104, -1).
+            (
+                "r6DeleteOnClose",
+                "opened|decaf.rt.Refused",
+                &[
+                    (
+                        "java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "r6ProxyWatch",
+                "opened|decaf.rt.Refused",
+                &[
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/WatchService#poll()Ljava/nio/file/WatchKey;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "r6ProxyAttributes",
+                "opened|decaf.rt.Refused",
+                &[
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
+                    ("java/nio/file/attribute/BasicFileAttributes#size()J", 1),
+                ],
+                None,
+            ),
+            (
+                "r6SneakyFile",
+                "opened|opened|opened|decaf.rt.Refused",
+                &[
+                    ("java/io/File#delete()Z", 1),
+                    ("java/io/File#exists()Z", 1),
+                    ("java/io/FileInputStream#<init>(Ljava/io/File;)V", 1),
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            ("r6Filter", "97,-1,5", &[], None),
+            ("r6TwoReaders", "104,-1", &[], None),
+            (
+                "r6DirReads",
+                "decaf.rt.Refused|decaf.rt.Refused",
+                &[
+                    (
+                        "java/nio/file/Files#readAllBytes(Ljava/nio/file/Path;)[B",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#readAllLines(Ljava/nio/file/Path;)Ljava/util/List;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "r6LinesExec",
+                "[a, b]|[]|[a, b]|[a, b]|[, ]|[x]|true,false",
+                &[],
+                Some(&[]),
             ),
             ("outputBytes", "[1, 2, 3, 65, 66, 67]", &[], Some(&[])),
             ("outputTruncates", "[7]", &[], Some(&[])),
@@ -2516,7 +2671,6 @@ mod tests {
                 "intSummary" => Some("5"),
                 "uncheckedIo" => Some("java.io.IOException: u"),
                 "hexFormat" => Some("0a0b"),
-                "inheritedModel" => Some("false"),
                 "crc32" => Some("1438416925"),
                 _ => None,
             };

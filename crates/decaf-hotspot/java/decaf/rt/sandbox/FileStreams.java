@@ -199,8 +199,24 @@ public final class FileStreams {
         throw (T) t;
     }
 
+    /**
+     * Review round 6 (R5-H6): the marker of a stand-in whose constructor was counted. It names
+     * no session, so every later call on the stream is counted, with tier OTHER (the `io`
+     * native's "stream this session cannot see").
+     */
+    private static final String COUNTED_STREAM = "-1|counted";
+
     /** Construct the interpreter's object for {@code stream}; its marker. */
     private static String open(Object stream, String owner, String desc, Object... args) {
+        // Review round 6 (R5-H6): a mod's `File` subclass names whatever its `getPath` says;
+        // only an exact `java.io.File` is answered. The constructor is counted (OTHER: the
+        // epoch is set) and so is every call on the stream.
+        for (Object arg : args) {
+            if (arg instanceof File file && file.getClass() != File.class) {
+                Boundary.count(owner, "<init>", desc, Boundary.OTHER);
+                return track(stream, COUNTED_STREAM);
+            }
+        }
         Object marker = Boundary.io(CONSTRUCTOR, owner, "<init>", desc, null, operands(args), collected());
         return track(stream, (String) marker);
     }
@@ -284,8 +300,9 @@ public final class FileStreams {
                 case null -> null;
                 case StandardOpenOption option -> "enum/java/nio/file/StandardOpenOption/" + option.name();
                 case LinkOption option -> "enum/java/nio/file/LinkOption/" + option.name();
-                default -> throw Bridge.refuse("java/nio/file/Files (unsupported open option "
-                        + options[i].getClass().getName() + ")");
+                // Review round 6 (R5-H1): a mod's own option is on no member's list: the model
+                // counts the call, which sets the epoch.
+                default -> "mod-option/" + options[i].getClass().getName();
             };
         }
         return markers;

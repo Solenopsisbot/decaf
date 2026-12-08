@@ -125,7 +125,8 @@ a file outside the game directory) is refused at return with `UnknownValueUsed`.
 ## Files
 
 Round 4 of the file-model review replaced every per-path rule with five coarse ones; round 5
-turned the epoch's deny-list into an allow-list. This section is the source of truth: the
+turned the epoch's deny-list into an allow-list; round 6 made "JDK data" an exact-class list and
+added the option and wrapper-chain rules (6 and 4). This section is the source of truth: the
 interpreter (`Runtime::io_unknown_file_gate`, `io_epoch.rs`) and HotSpot
 (`HostContext::stream_verdict`, `Boundary.operandTier`, the `count`, `model` and `io` natives)
 apply the same rules, and anything they do not answer under them is counted.
@@ -138,11 +139,16 @@ apply the same rules, and anything they do not answer under them is counted.
    member and the richest *operand tier* it stays inert with, receiver included
    (`io_epoch::OperandTier`):
    - **Pure**: primitives, boxes, `null`, plain `String`s.
-   - **JDK data**: also JDK enum constants, charsets, an exact `java.io.File`, a `URI`, a JDK
-     file system's `Path`, `FileTime`, attribute snapshots and watch objects, and arrays of
-     these or of primitives. HotSpot reads the real classes (boot or platform loader, not a
-     hidden class); the interpreter its value kinds, and as the *receiver* of a read, a stream
-     the model built itself over a file or a text.
+   - **JDK data**: also values whose runtime class is *exactly* one of
+     `io_epoch::JDK_DATA_CLASSES` (round 6: the option and attribute enums, the JDK charsets,
+     `java.io.File`, `URI`, `UnixPath`, `ZipPath`, `FileTime`, the Unix attribute snapshots
+     and owner, the Linux watch service, its keys and events), and arrays of these or of
+     primitives. The list is the one source both runtimes read (HotSpot through the
+     `jdkDataClasses` native); neither decides from a loader or a package. A subclass, a
+     `Proxy`, a hidden class or a mod's class is Other, and so is a *receiver* of that kind:
+     a mod's subclass of `FileInputStream`, `StringReader` or `File` counts every call (the
+     interpreter also counts a mod object passed where a `File` is taken). As a receiver of a
+     read, the interpreter also takes a stream the model built itself over a file or a text.
    - **Other**: anything else (a lambda or functional interface, a `Runnable`, `Callable` or
      `Thread`, a mod type, a JDK stream that may wrap a mod's, a collection). Never inert.
 
@@ -186,7 +192,13 @@ apply the same rules, and anything they do not answer under them is counted.
    `createNewFile`, `mkdir` and `mkdirs` answer false, `createFile` and `createDirectory` throw
    `FileAlreadyExistsException`; `mkdirs` records every directory it makes. A directory is
    never a `Files.move` source or target, and an `ATOMIC_MOVE` onto a path that exists is
-   counted. `Files.lines`, `walk` and `list` are lazy in the JDK and always counted.
+   counted. `Files.lines`, `walk` and `list` are lazy in the JDK and always counted. A whole-file
+   read (`readString`, `readAllBytes`, `readAllLines`) of a directory is counted (JDK 25 throws
+   `IOException: Is a directory`, an OS `strerror`); `readAllLines` splits as
+   `BufferedReader.readLine` does (`\n`, `\r`, `\r\n`, no trailing empty line).
+   `isExecutable` answers true for a directory, false for a missing path and false for a file
+   the model created (the JDK creates files `0666 & ~umask`, never executable); a file only a
+   jar seeds is the host's, with a mode the model does not know, and is counted.
    `Files.write(path, lines)` is counted (it stored an empty file). **`IO_ANSWER_WRITES`** (`lib.rs`) is the switch: off, every create, write,
    move, delete and open for writing is counted on both runtimes, and the model answers reads
    only.
@@ -202,12 +214,40 @@ apply the same rules, and anything they do not answer under them is counted.
    poisons the chain and its file. The one exception is exact: `close` of the inner stream
    once its wrapper was closed (two-resource try-with-resources), a no-op in every JDK stream. Every call on a chain holding a stream whose constructor was
    counted is counted, its `close` included. An appending `FileWriter` registers like every
-   other writer.
+   other writer. Round 6 narrows the chain to the shape the model follows exactly: a stream
+   has at most **one** wrapper, and it was open and untouched (no call but its constructor)
+   when wrapped. Wrapping a stream a second time, wrapping a closed one or one already read
+   or written is counted and poisons the inner stream, its chain and its file (the JDK's
+   `BufferedWriter`/`InputStreamReader` buffers make the later text depend on what the
+   model does not track). In the interpreter a `FilterInputStream` (`BufferedInputStream`,
+   `DataInputStream`, `PushbackInputStream`) over a file-backed stream counts at its
+   constructor; over a memory or resource stream it is linked like any wrapper, and a call
+   after it was closed answers only `close`. A jar subclass of `FilterInputStream` still
+   forwards to what it wraps, but a bulk read through a jar override of `read([BII)I` and
+   `skip`/`mark`/`reset` over a buffering filter count and poison the chain. HotSpot runs
+   these filters as the real JDK classes over its stand-ins, so they stay exact there.
 5. **Streams across invocations.** The interpreter's stream tables end with its invocation.
    A stream still open when `persist_io_state` runs leaves its file unknown and is poisoned (a
    `?poisoned:<marker>` row): every later call on it is counted. HotSpot's streams are Java
    objects whose session keeps their tables, so they stay exact; a writer Java collects before
    it was closed leaves its file unknown (the JDK flushed some of it, in 8192-byte blocks).
+6. **Open, copy and link options** (round 6, `io_epoch::option_allowed`). A member taking
+   `OpenOption`, `CopyOption` or `LinkOption` varargs is answered only when every option is
+   on that member's list; anything else (`DELETE_ON_CLOSE`, `NOFOLLOW_LINKS` off a stat, a
+   mod's option, an option on a member with no list) is counted and sets the epoch.
+   `newInputStream` takes `READ`; the writes (`newOutputStream`, `newBufferedWriter`,
+   `write`, `writeString`) take `READ`, `WRITE`, `APPEND`, `TRUNCATE_EXISTING`, `CREATE`,
+   `CREATE_NEW` and also `SPARSE`, `SYNC` and `DSYNC`, which change durability and layout,
+   never contents (Sound Physics writes its configs with `SYNC`); `copy` takes
+   `REPLACE_EXISTING`; `move` takes `REPLACE_EXISTING` and `ATOMIC_MOVE` (rule 3 still
+   applies). A copy option the JDK *rejects* on a member before touching a file is listed
+   too, since the model throws the same: `ATOMIC_MOVE` on `copy(Path, Path)`,
+   `COPY_ATTRIBUTES` on `move`, both on `copy(InputStream, Path)` (`UnsupportedOperationException`,
+   the `files_move` and `files_copy` fixtures). `COPY_ATTRIBUTES` on `copy(Path, Path)` is
+   honoured by the JDK and counted. The list is keyed by member and descriptor; the stats (`exists`, `notExists`, `isDirectory`, `isRegularFile`,
+   `readAttributes`, `getAttribute`, `getLastModifiedTime`, `getPosixFilePermissions`,
+   `getOwner`) and `Path.toRealPath` take `NOFOLLOW_LINKS`, exact because the model keeps no
+   symbolic links.
 
 Where the JDK's text depends on what the model does not keep (an OS `strerror`, a path's
 resolution), the call is counted. No mark ever goes away: not by a truncating open, a write

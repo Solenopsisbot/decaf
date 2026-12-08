@@ -819,3 +819,205 @@ fn round5_directory_and_atomic_moves_count() {
         "{counted:?}"
     );
 }
+
+const ROUND6: &str = include_str!("fixtures/file-streams-honesty/demo/Round6.java");
+const ROUND6_ORACLE: &str = include_str!("fixtures/file-streams-honesty/java25-round6.txt");
+
+/// Review round 6 (`Round6.java`): as [`round5`], one fresh host per probe.
+fn round6(ticks: &[&str]) -> (Vec<String>, Vec<(String, usize)>) {
+    let f =
+        javac_fixture::Fixture::build("file-streams-honesty-6", &[("demo/Round6.java", ROUND6)]);
+    let mut host = f.jar.seed_host(StdHost::new());
+    let texts = ticks
+        .iter()
+        .map(|name| {
+            text(
+                f.jar
+                    .invoke_method_with_args(
+                        "demo/Round6",
+                        name,
+                        "()Ljava/lang/String;",
+                        None,
+                        &[],
+                        &mut host,
+                    )
+                    .unwrap(),
+            )
+        })
+        .collect();
+    (texts, host.unknown_host_calls())
+}
+
+/// Assert `probe` ran to `expected` with each `(call prefix, times)` counted.
+fn round6_counts(probe: &str, expected: &str, calls: &[(&str, usize)]) {
+    let (texts, counted) = round6(&[probe]);
+    assert_eq!(texts, vec![expected], "{probe}: {counted:?}");
+    for (call, n) in calls {
+        assert_eq!(times(&counted, call), *n, "{probe}, {call}: {counted:?}");
+    }
+}
+
+/// R5-H1: `newInputStream(p, DELETE_ON_CLOSE)` is off `newInputStream`'s option list: counted,
+/// and it sets the epoch, so the read after it counts (JDK 25: the file is gone, the read
+/// throws `NoSuchFileException`; round 5: "secret", answered).
+#[test]
+fn round6_delete_on_close_counts_and_sets_the_epoch() {
+    round6_counts(
+        "deleteOnClose",
+        "ok,ok",
+        &[
+            ("java/nio/file/Files#newInputStream(", 1),
+            ("java/nio/file/Files#readString(", 1),
+        ],
+    );
+}
+
+/// R5-H3: a JDK filter over a file stream is counted outright, and so is every call after it,
+/// the wrapped stream's included (JDK 25: "new" after the thread; 97, -1, 5; round 5: "old",
+/// 97, 98, 100, answered).
+#[test]
+fn round6_filter_streams_over_files_count() {
+    round6_counts(
+        "filterEpoch",
+        "ok,ok",
+        &[
+            ("java/io/BufferedInputStream#<init>(", 1),
+            ("java/nio/file/Files#readString(", 1),
+        ],
+    );
+    round6_counts(
+        "dataFilter",
+        "ok",
+        &[("java/io/DataInputStream#<init>(", 1)],
+    );
+    round6_counts(
+        "filterInner",
+        "ok,ok,ok",
+        &[
+            ("java/io/BufferedInputStream#<init>(", 1),
+            ("java/io/FileInputStream#read(", 1),
+        ],
+    );
+}
+
+/// R5-H3: a closed JDK filter answers with its own check ("Stream closed"): counted, and a
+/// second `close` does nothing, as in JDK 25.
+#[test]
+fn round6_closed_filter_counts() {
+    round6_counts(
+        "filterClosed",
+        "ok,ok",
+        &[("java/io/BufferedInputStream#read(", 1)],
+    );
+}
+
+/// R5-H4: a mod's subclass of `FileInputStream` or `StringReader` is never a model stream:
+/// its constructor and every call on it are counted and set the epoch, so the read of the file
+/// its override wrote counts (JDK 25: "evil"; round 5: "old", answered).
+#[test]
+fn round6_stream_subclasses_count_and_set_the_epoch() {
+    for probe in ["evilSkip", "evilRead", "evilReader"] {
+        round6_counts(probe, "ok,ok", &[("java/nio/file/Files#readString(", 1)]);
+    }
+    let (_, counted) = round6(&["evilSkip"]);
+    assert_eq!(
+        times(&counted, "java/io/FileInputStream#<init>("),
+        1,
+        "{counted:?}"
+    );
+    let (_, counted) = round6(&["evilReader"]);
+    assert_eq!(
+        times(&counted, "java/io/StringReader#<init>("),
+        1,
+        "{counted:?}"
+    );
+}
+
+/// R5-H5: a second wrapper over one stream, a wrapper over a closed stream, and a wrapper over
+/// a stream already read are counted, and poison the chain and its file (JDK 25: 104 then -1;
+/// "Stream closed" and "one"; "Stream Closed"; 'h' then 'e').
+#[test]
+fn round6_wrappers_need_an_open_untouched_unwrapped_stream() {
+    round6_counts(
+        "twoReaders",
+        "ok,ok",
+        &[
+            ("java/io/InputStreamReader#<init>(", 1),
+            ("java/io/InputStreamReader#read(", 2),
+        ],
+    );
+    round6_counts(
+        "twoWriters",
+        "ok,ok,ok,ok,ok",
+        &[
+            ("java/io/BufferedWriter#<init>(", 1),
+            ("java/nio/file/Files#readString(", 1),
+        ],
+    );
+    round6_counts(
+        "wrapClosedReader",
+        "ok",
+        &[("java/io/InputStreamReader#<init>(", 1)],
+    );
+    round6_counts(
+        "wrapClosedWriter",
+        "ok,ok",
+        &[
+            ("java/io/BufferedWriter#<init>(", 1),
+            ("java/nio/file/Files#readString(", 1),
+        ],
+    );
+    round6_counts(
+        "wrapRead",
+        "ok,ok",
+        &[("java/io/InputStreamReader#<init>(", 1)],
+    );
+}
+
+/// R5-H6: a mod's `File` subclass is counted wherever the model would have answered for it
+/// (JDK 25 reads `File`'s own path in `exists`/`delete` but asks `getPath` in
+/// `FileInputStream`), and it sets the epoch (round 5: true, true, and the fake file deleted).
+/// Its `super(..)` call into `File`'s constructor is answered, as on HotSpot: it only
+/// normalises the path and calls nothing the subclass can override.
+#[test]
+fn round6_file_subclasses_count_and_set_the_epoch() {
+    round6_counts(
+        "sneakyFile",
+        "ok,ok,ok,ok",
+        &[
+            ("java/io/File#<init>(", 0),
+            ("java/io/File#exists(", 1),
+            ("java/io/File#delete(", 1),
+            ("java/io/FileInputStream#<init>(", 1),
+            ("java/nio/file/Files#readString(", 1),
+        ],
+    );
+}
+
+/// R5-M1: a whole-file read of a directory fails with the OS's words (JDK 25 on Linux:
+/// `IOException: Is a directory`): counted, `config` on a fresh host included.
+#[test]
+fn round6_directory_reads_count() {
+    round6_counts(
+        "dirReads",
+        "ok,ok,ok",
+        &[
+            ("java/nio/file/Files#readString(", 1),
+            ("java/nio/file/Files#readAllBytes(", 1),
+            ("java/nio/file/Files#readAllLines(", 1),
+        ],
+    );
+}
+
+/// R5-M1, exactly as JDK 25: `readAllLines` splits as `BufferedReader.readLine`, `isExecutable`
+/// is true for folders and false for files the model created, and `NOFOLLOW_LINKS` on a stat
+/// is answered (the option list's answered side). Nothing is counted.
+#[test]
+fn round6_lines_exec_and_nofollow_answer_as_java25() {
+    let mut oracle = ROUND6_ORACLE.lines();
+    for probe in ["lines", "exec", "noFollow"] {
+        let (texts, counted) = round6(&[probe]);
+        assert_eq!(texts[0], oracle.next().unwrap(), "{probe}");
+        assert_eq!(counted, vec![], "{probe}");
+    }
+}

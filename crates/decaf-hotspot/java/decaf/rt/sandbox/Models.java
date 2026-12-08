@@ -131,13 +131,18 @@ final class Models {
         if (owner.endsWith("ClassLoader") || owner.equals("java/lang/Class") || args.length > 0 &&
                 args[0] instanceof ClassLoader) return resource(name, args);
         if (args[0] instanceof File file) {
+            // Review round 6 (R5-H6): only an exact `java.io.File` is answered. JDK 25's `File`
+            // members read its private `path` field, but a mod's subclass may override
+            // `getPath`, which this model would have read: every call on one is counted, and
+            // (its tier being OTHER) sets the epoch.
+            if (file.getClass() != File.class) return counted("java/io/File", name, desc, Boundary.OTHER);
             String path = file.getPath();
             // Review round 3: a NUL makes the JDK's `File` invalid (`exists` false, `length` 0,
             // `mkdir` false, …). Round 4 (review round 3, H5): a lone surrogate is a name the
             // JDK cannot encode, and `Path.of` threw `InvalidPathException` here, uncounted.
             // Both are counted; the text goes to the model as the `File` holds it, where the
             // strict path rule reads it (`Runtime::io_path_answerable`).
-            if (!plainText(path)) return counted("java/io/File", name, desc, Boundary.operandTier(args));
+            if (!plainText(path)) return counted("java/io/File", name, desc, Boundary.operandTier("java/io/File", name, desc, args));
             return Boundary.model("java/io/File", name, desc, new String[] { path });
         }
         if (owner.equals("java/nio/file/Files")) {
@@ -149,11 +154,14 @@ final class Models {
             // Review round 5 (R4-H4): `Files.list` is lazy in JDK 25 (the directory is read as
             // the stream is consumed); the model keeps no lazy stream, so it is counted, as the
             // interpreter counts it, with the stream's placeholder.
-            if (name.equals("list")) return counted(owner, name, desc, Boundary.operandTier(args));
+            if (name.equals("list")) return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
+            // Review round 6 (R5-H1): an option not on the member's list (`DELETE_ON_CLOSE`, a mod's
+            // option) is counted, and sets the epoch.
+            if (!Boundary.optionsAllowed(owner, name, desc, args)) return counted(owner, name, desc, Boundary.OTHER);
             Path path = (Path) args[0];
             // Round 4 (review round 3, M1): a null path is counted, never this code's own NPE
             // (`new File(null)` for `newBufferedWriter`) in place of the JDK's.
-            if (path == null) return counted(owner, name, desc, Boundary.operandTier(args));
+            if (path == null) return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
             String text = pathText(path);
             String payload = null;
             int options = 0;
@@ -168,7 +176,7 @@ final class Models {
                     // placeholder (review round 4, low), never an empty list or `null`. A
                     // write sets the epoch, so every later file call is counted; a read
                     // (`readAllLines(path, ISO_8859_1)`) is file-inert (review round 5).
-                    return counted(owner, name, desc, Boundary.operandTier(args));
+                    return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
                 }
                 else if (arg instanceof Object[] arr) {
                     for (Object entry : arr) {
@@ -182,7 +190,7 @@ final class Models {
                 if (options != 0) {
                     // Counted (`APPEND` and the other options are not modelled here), which
                     // sets the epoch; the answer is the writer's placeholder, never `null`.
-                    return counted(owner, name, desc, Boundary.operandTier(args));
+                    return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
                 }
                 // Review round 3 (finding 6): the JDK's writer is an encoder over
                 // `newOutputStream(path)`. Here it is a `BufferedWriter` over the `FileWriter`

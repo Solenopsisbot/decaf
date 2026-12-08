@@ -733,6 +733,98 @@ public final class FileProbe {
                 + opened(() -> Files.readString(Path.of("config/" + "n".repeat(256))));
     }
 
+    // --- Review round 6: the round-5 re-review's probes on HotSpot ------------------------
+
+    /** R5-H1: `DELETE_ON_CLOSE` is off `newInputStream`'s option list: counted, epoch set. */
+    public static String r6DeleteOnClose() throws Exception {
+        Path p = Path.of("config/h6-fs-r6-secret.txt");
+        Files.writeString(p, "secret");
+        return opened(() -> Files.newInputStream(p, StandardOpenOption.DELETE_ON_CLOSE)) + "|"
+                + opened(() -> Files.readString(p));
+    }
+
+    /**
+     * R5-H2: a boot-loader proxy is a mod's code, never JDK data. Its handler writes a file (JDK
+     * 25 runs it on `poll`); the counted `poll` therefore sets the epoch, and the read after it
+     * is counted.
+     */
+    public static String r6ProxyWatch() throws Exception {
+        Path dst = Path.of("config/h6-fs-r6-proxy.txt");
+        Files.writeString(dst, "old");
+        var ws = (java.nio.file.WatchService) java.lang.reflect.Proxy.newProxyInstance(null,
+                new Class<?>[] {java.nio.file.WatchService.class}, (self, method, args) -> {
+                    Files.writeString(dst, "handler");
+                    return null;
+                });
+        return opened(() -> ws.poll()) + "|" + opened(() -> Files.readString(dst));
+    }
+
+    /** R5-H2: the same for a proxy `BasicFileAttributes` (JDK 25 runs the handler on `size`). */
+    public static String r6ProxyAttributes() throws Exception {
+        Path dst = Path.of("config/h6-fs-r6-attrs.txt");
+        Files.writeString(dst, "old");
+        var attrs = (java.nio.file.attribute.BasicFileAttributes) java.lang.reflect.Proxy.newProxyInstance(null,
+                new Class<?>[] {java.nio.file.attribute.BasicFileAttributes.class}, (self, method, args) -> {
+                    Files.writeString(dst, "handler");
+                    return 0L;
+                });
+        return opened(() -> attrs.size()) + "|" + opened(() -> Files.readString(dst));
+    }
+
+    /** A mod's `File` whose `getPath` names another file. */
+    public static final class SneakyFile extends File {
+        public SneakyFile(String path) { super(path); }
+        @Override public String getPath() { return "config/h6-fs-r6-fake.txt"; }
+    }
+
+    /** R5-H6: every model call on a mod's `File` subclass is counted and sets the epoch. */
+    public static String r6SneakyFile() throws Exception {
+        Path fake = Path.of("config/h6-fs-r6-fake.txt");
+        Files.writeString(fake, "fake");
+        SneakyFile f = new SneakyFile("config/h6-fs-r6-real.txt");
+        return opened(() -> f.exists()) + "|" + opened(() -> f.delete()) + "|"
+                + opened(() -> new FileInputStream(f)) + "|" + opened(() -> Files.readString(fake));
+    }
+
+    /** R5-H3: HotSpot answers a `BufferedInputStream` exactly, through the JDK's own wrapper. */
+    public static String r6Filter() throws Exception {
+        Path p = Path.of("config/h6-fs-r6-abc.txt");
+        Files.writeString(p, "abcdef");
+        var fis = new FileInputStream(p.toFile());
+        var bis = new java.io.BufferedInputStream(fis);
+        return attempt(() -> bis.read()) + "," + attempt(() -> fis.read()) + "," + attempt(() -> bis.skip(100));
+    }
+
+    /** R5-H5: two `InputStreamReader`s over one stream, through the JDK's own decoders. */
+    public static String r6TwoReaders() throws Exception {
+        Path p = Path.of("config/h6-fs-r6-h.txt");
+        Files.writeString(p, "h");
+        var fis = new FileInputStream(p.toFile());
+        var r1 = new InputStreamReader(fis);
+        var r2 = new InputStreamReader(fis);
+        return attempt(() -> r1.read()) + "," + attempt(() -> r2.read());
+    }
+
+    /** R5-M1: whole-file reads of a directory are counted (the OS's words). */
+    public static String r6DirReads() throws Exception {
+        Files.createDirectories(Path.of("config/h6-fs-r6-dir"));
+        return opened(() -> Files.readAllBytes(Path.of("config/h6-fs-r6-dir")).length) + "|"
+                + opened(() -> Files.readAllLines(Path.of("config/h6-fs-r6-dir")));
+    }
+
+    /** R5-M1: `readAllLines` as `BufferedReader.readLine`, and `isExecutable`. */
+    public static String r6LinesExec() throws Exception {
+        StringBuilder out = new StringBuilder();
+        for (String text : new String[] {"a\nb\n", "", "a\r\nb", "a\rb\r", "\n\n", "x\r"}) {
+            Path p = Path.of("config/h6-fs-r6-l.txt");
+            Files.writeString(p, text);
+            out.append(Files.readAllLines(p)).append('|');
+        }
+        Files.createDirectories(Path.of("config/h6-fs-r6-x"));
+        return out + "" + Files.isExecutable(Path.of("config/h6-fs-r6-x")) + ","
+                + Files.isExecutable(Path.of("config/h6-fs-r6-l.txt"));
+    }
+
     private static String nullFailure(NullPointerException e) {
         return e.getMessage() + " @" + e.getStackTrace()[0].getClassName();
     }

@@ -81,7 +81,10 @@ public class Extra {
     }
     /** Mod override of a MODEL'd JDK method (File.delete), via the JDK owner. */
     public static String overrideModelViaJdk() { File f = new SafeFile(); return "" + f.delete(); }
-    /** Inherited, not overridden: File.exists through a mod subclass must stay modelled. */
+    /**
+     * Inherited, not overridden: File.exists through a mod subclass. Counted on both runtimes
+     * since review round 6 (R5-H6: only an exact-class File is answered).
+     */
     static final class PlainFile extends File { PlainFile() { super("config/h6-missing.txt"); } }
     public static String inheritedModel() { return "" + new PlainFile().exists(); }
 
