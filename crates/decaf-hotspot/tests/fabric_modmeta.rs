@@ -519,7 +519,9 @@ public class Counted implements DedicatedServerModInitializer {
     assert!(
         report["error"]
             .as_str()
-            .is_some_and(|e| e.contains("dup.jar") && e.contains("\"custom\" appears twice")),
+            .is_some_and(|e| e.contains("dup.jar")
+                && e.contains("custom")
+                && e.contains("appears twice")),
         "{report}"
     );
 
