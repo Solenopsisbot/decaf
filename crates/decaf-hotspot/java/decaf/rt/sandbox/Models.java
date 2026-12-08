@@ -137,7 +137,7 @@ final class Models {
             // JDK cannot encode, and `Path.of` threw `InvalidPathException` here, uncounted.
             // Both are counted; the text goes to the model as the `File` holds it, where the
             // strict path rule reads it (`Runtime::io_path_answerable`).
-            if (!plainText(path)) return counted("java/io/File", name, desc);
+            if (!plainText(path)) return counted("java/io/File", name, desc, Boundary.operandTier(args));
             return Boundary.model("java/io/File", name, desc, new String[] { path });
         }
         if (owner.equals("java/nio/file/Files")) {
@@ -146,10 +146,14 @@ final class Models {
             if (name.equals("newOutputStream") || name.equals("newInputStream")) {
                 return FileStreams.openChannel(name, desc, (Path) args[0], (java.nio.file.OpenOption[]) args[1]);
             }
+            // Review round 5 (R4-H4): `Files.list` is lazy in JDK 25 (the directory is read as
+            // the stream is consumed); the model keeps no lazy stream, so it is counted, as the
+            // interpreter counts it, with the stream's placeholder.
+            if (name.equals("list")) return counted(owner, name, desc, Boundary.operandTier(args));
             Path path = (Path) args[0];
             // Round 4 (review round 3, M1): a null path is counted, never this code's own NPE
             // (`new File(null)` for `newBufferedWriter`) in place of the JDK's.
-            if (path == null) return counted(owner, name, desc);
+            if (path == null) return counted(owner, name, desc, Boundary.operandTier(args));
             String text = pathText(path);
             String payload = null;
             int options = 0;
@@ -160,10 +164,11 @@ final class Models {
                 else if (name.equals("write") && arg instanceof Iterable<?>) continue;
                 else if (arg == StandardCharsets.UTF_8) continue;
                 else if (arg instanceof java.nio.charset.Charset) {
-                    // A write in another charset happened, unseen: the count sets the epoch
-                    // (round 4), so every later file call is counted.
-                    Boundary.count(owner, name, desc);
-                    return name.equals("readAllLines") ? new java.util.ArrayList<>() : null;
+                    // Another charset is not modelled: counted, answering the counted call's
+                    // placeholder (review round 4, low), never an empty list or `null`. A
+                    // write sets the epoch, so every later file call is counted; a read
+                    // (`readAllLines(path, ISO_8859_1)`) is file-inert (review round 5).
+                    return counted(owner, name, desc, Boundary.operandTier(args));
                 }
                 else if (arg instanceof Object[] arr) {
                     for (Object entry : arr) {
@@ -175,9 +180,9 @@ final class Models {
             }
             if (name.equals("newBufferedWriter")) {
                 if (options != 0) {
-                    // Counted, which sets the epoch (round 4).
-                    Boundary.count(owner, name, desc);
-                    return null;
+                    // Counted (`APPEND` and the other options are not modelled here), which
+                    // sets the epoch; the answer is the writer's placeholder, never `null`.
+                    return counted(owner, name, desc, Boundary.operandTier(args));
                 }
                 // Review round 3 (finding 6): the JDK's writer is an encoder over
                 // `newOutputStream(path)`. Here it is a `BufferedWriter` over the `FileWriter`
@@ -211,8 +216,6 @@ final class Models {
             Object result = Boundary.model(owner, name, desc, new String[] { text, payload, Integer.toString(options) });
             if (name.equals("readAllLines")) return result == null ? null
                     : new java.util.ArrayList<>(java.util.Arrays.asList((String[]) result));
-            if (name.equals("list")) return result == null ? null
-                    : java.util.Arrays.stream((String[]) result).map(Path::of);
             if (name.equals("readAllBytes")) {
                 return result == null ? new byte[0] : Base64.getDecoder().decode((String) result);
             }
@@ -242,8 +245,13 @@ final class Models {
 
     /** A counted file call, answered as {@link Boundary#counted} answers its declared type. */
     private static Object counted(String owner, String name, String desc) {
+        return counted(owner, name, desc, Boundary.OTHER);
+    }
+
+    /** A counted file call whose operands {@link Boundary#operandTier} classified as {@code tier}. */
+    private static Object counted(String owner, String name, String desc, int tier) {
         Class<?> result = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();
-        return Boundary.counted(owner, name, desc, result);
+        return Boundary.counted(owner, name, desc, result, tier);
     }
 
     static String pathText(Path path) {

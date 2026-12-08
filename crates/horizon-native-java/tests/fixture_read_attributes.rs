@@ -26,7 +26,7 @@ fn file_kinds_and_read_attributes_answer_like_jdk_25() {
          UnsupportedOperationException:null|\
          NullPointerException:Cannot invoke \"java.nio.file.Path.getFileSystem()\" because \"path\" is null|\
          NullPointerException:Cannot invoke \"java.nio.file.Path.getFileSystem()\" because \"path\" is null|\
-         false|false/false,NoSuchFileException:f|false/false,true/false|1"
+         false|false/false,NoSuchFileException:f|1"
     );
     assert_eq!(
         host.unknown_host_call_count(),

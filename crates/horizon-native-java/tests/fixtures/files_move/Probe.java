@@ -32,6 +32,9 @@ public final class Probe {
         Files.move(a, b, StandardCopyOption.REPLACE_EXISTING);
         out.append(Files.readString(b)).append('|');
         Files.writeString(c, "three");
+        // Review round 5 (R4-M3): an `ATOMIC_MOVE` onto a path that exists is counted, so the
+        // atomic move here goes to a missing target (the answer JDK 25 prints is the same).
+        Files.delete(b);
         Files.move(c, b, StandardCopyOption.ATOMIC_MOVE);
         out.append(Files.readString(b)).append(',').append(Files.exists(c)).append('|');
         out.append(Files.copy(b, a)).append(',').append(Files.readString(a)).append(',')

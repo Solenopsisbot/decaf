@@ -73,7 +73,9 @@ public final class Probe {
         out.append(step(service, "K", () -> Files.move(w.resolve("b.txt"), w.resolve("b2.txt"))));
         out.append(step(service, "L", () -> {
             Files.writeString(w.resolve("t.new"), "q");
-            return Files.move(w.resolve("t.new"), a, StandardCopyOption.ATOMIC_MOVE);
+            // Review round 5 (R4-M3): an `ATOMIC_MOVE` onto a path that exists is counted, so
+            // the atomic move here goes to a new name (`L2` still replaces `a.txt`).
+            return Files.move(w.resolve("t.new"), w.resolve("a2.txt"), StandardCopyOption.ATOMIC_MOVE);
         }));
         out.append(step(service, "L2", () -> {
             Files.writeString(w.resolve("t.new"), "r");
@@ -214,14 +216,17 @@ public final class Probe {
             out.append(event.kind()).append(event.kind() == ENTRY_MODIFY ? event.count() : 1);
         }
         key.reset();
-        // Nothing pending: take() would block for ever.
-        out.append(',').append(service.take());
         // A writer holding unflushed text: whether the JVM wrote it depends
         // on its buffer.
         BufferedWriter writer = Files.newBufferedWriter(w.resolve("b.txt"));
         writer.write("pending");
-        out.append(',').append(service.poll() == key);
+        WatchKey again = service.poll();
         writer.close();
+        // Nothing pending: take() would block for ever. Both placeholders are only used
+        // after both calls ran (review round 5): comparing or appending a placeholder ends
+        // the method, and an earlier use would hide the later counted call.
+        WatchKey taken = service.take();
+        out.append(',').append(again == key).append(',').append(taken);
         return out.toString();
     }
 }

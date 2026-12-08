@@ -10,7 +10,7 @@ H2:w/n1
 I:null ENTRY_DELETE/c.txtx1 reset=true
 J:false
 K:w/b2.txt ENTRY_DELETE/b.txtx1 ENTRY_CREATE/b2.txtx1 reset=true
-L:w/a.txt ENTRY_CREATE/t.newx1 ENTRY_MODIFY/t.new ENTRY_DELETE/t.newx1 ENTRY_CREATE/a.txtx1 reset=true
+L:w/a2.txt ENTRY_CREATE/t.newx1 ENTRY_MODIFY/t.new ENTRY_DELETE/t.newx1 ENTRY_CREATE/a2.txtx1 reset=true
 L2:w/a.txt ENTRY_CREATE/t.newx1 ENTRY_MODIFY/t.new ENTRY_DELETE/a.txtx1 ENTRY_DELETE/t.newx1 ENTRY_CREATE/a.txtx1 reset=true
 M:other/b2.txt ENTRY_DELETE/b2.txtx1 reset=true
 N:w/b3.txt ENTRY_CREATE/b3.txtx1 reset=true

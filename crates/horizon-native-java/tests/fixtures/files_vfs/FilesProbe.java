@@ -30,7 +30,7 @@ public final class FilesProbe {
             + ",isReg=" + Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)
             + ",read=" + Files.isReadable(p) + ",sym=" + Files.isSymbolicLink(p)
             + ",exec=" + Files.isExecutable(p) + ",text=" + Files.readString(p));
-        r.add("list=" + Files.list(sub).count());
+        // Review round 5 (R4-H4): `Files.list` is lazy, so counted; its row left this oracle.
         Files.delete(p);
         r.add("afterDelete=" + Files.exists(p, LinkOption.NOFOLLOW_LINKS) + ",not=" + Files.notExists(p));
         Path missing = d.resolve("missing.txt");

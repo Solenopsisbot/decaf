@@ -112,6 +112,7 @@ name = "horizon-native-java"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "horizon-native-java",
  "libc",
  "serde_json",
  "zip",
