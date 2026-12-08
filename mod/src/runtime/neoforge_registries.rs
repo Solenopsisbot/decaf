@@ -79,13 +79,24 @@ const KEY_FIELDS: &[(&str, &str)] = &[
     ("STRUCTURE_MODIFIERS", "neoforge:structure_modifier"),
 ];
 
+/// Whether `id` is one of the 10 NeoForge 26.3.0.101 `NeoForgeRegistries` built-in
+/// `MappedRegistry` instances (`RegistryBuilder#create`, `Lifecycle.stable()`).
+/// Verified under `unshare -rn` (`OracleNeoForgeB4`, 2026-12-08): all 10 are
+/// `net.minecraft.core.MappedRegistry` with `toString()`
+/// `Registry[ResourceKey[minecraft:root / <id>] (Stable)]`.
+pub(crate) fn is_built_in(id: &str) -> bool {
+    REGISTRY_FIELDS
+        .iter()
+        .any(|&(_, registry_id)| registry_id == id)
+}
+
 /// Answer an allow-listed `NeoForgeRegistries` or `NeoForgeRegistries$Keys` static field,
 /// or `None` for any other field or descriptor so the caller counts it.
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
     match (r.owner.as_str(), r.descriptor.as_str()) {
-        (REGISTRIES, REGISTRY_DESC) => REGISTRY_FIELDS
-            .iter()
-            .find_map(|&(name, id)| (name == r.name).then(|| host_registry::registry(id))),
+        (REGISTRIES, REGISTRY_DESC) => REGISTRY_FIELDS.iter().find_map(|&(name, id)| {
+            (name == r.name).then(|| host_registry::built_registry(host_registry::MAPPED, id))
+        }),
         (KEYS, KEY_DESC) => KEY_FIELDS
             .iter()
             .find_map(|&(name, id)| (name == r.name).then(|| host_ids::registry_key_of(id))),
@@ -279,5 +290,85 @@ mod tests {
             "{:?}",
             host.unknown_host_calls()
         );
+    }
+
+    // Verified against neoforge-26.3.0.101-universal.jar under `unshare -rn`
+    // (`OracleNeoForgeB4`, 2026-12-08): all 10 NeoForgeRegistries fields are MappedRegistry
+    // with `toString() == "Registry[ResourceKey[minecraft:root / <id>] (Stable)]"`.
+    #[test]
+    fn neoforge_registries_are_mapped_with_oracle_to_string_and_counted_unknowns() {
+        let mut host = StdHost::with_counted_history().with_environment_type("SERVER");
+        let to_string = field("java/lang/Object", "toString", "()Ljava/lang/String;");
+        let wrap_as_holder = field(
+            "net/minecraft/core/Registry",
+            "wrapAsHolder",
+            "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;",
+        );
+        let iterable_iter = field("java/lang/Iterable", "iterator", "()Ljava/util/Iterator;");
+        let registry_iter = field(
+            "net/minecraft/core/Registry",
+            "iterator",
+            "()Ljava/util/Iterator;",
+        );
+        for &(name, id) in REGISTRY_FIELDS {
+            let reg = host
+                .get_static(&field(REGISTRIES, name, REGISTRY_DESC))
+                .unwrap();
+            let Value::Host(handle) = &reg else {
+                panic!("expected host handle for {name}");
+            };
+            assert!(
+                handle.key().starts_with(host_registry::MAPPED),
+                "{name} must be MAPPED, got {:?}",
+                handle.key()
+            );
+            assert!(
+                handle
+                    .declared_types()
+                    .contains(&"net/minecraft/core/MappedRegistry"),
+                "{name} must declare MappedRegistry"
+            );
+            assert!(
+                handle
+                    .declared_types()
+                    .contains(&"net/minecraft/core/WritableRegistry"),
+                "{name} must declare WritableRegistry"
+            );
+            let text = host.invoke_instance(&to_string, &reg, &[]).unwrap();
+            assert_eq!(
+                text,
+                Value::Ref(Some(format!(
+                    "Registry[ResourceKey[minecraft:root / {id}] (Stable)]"
+                ))),
+                "{name}"
+            );
+        }
+        assert!(
+            host.unknown_host_calls().is_empty(),
+            "{:?}",
+            host.unknown_host_calls()
+        );
+
+        // B1: wrapAsHolder on an unknown value must count, never answer Holder$Direct.
+        let fluid = host
+            .get_static(&field(REGISTRIES, "FLUID_TYPES", REGISTRY_DESC))
+            .unwrap();
+        let before = host.unknown_host_call_count();
+        let wrapped = host
+            .invoke_instance(&wrap_as_holder, &fluid, &[Value::Ref(Some("dummy".into()))])
+            .unwrap();
+        assert_eq!(host.unknown_host_call_count(), before + 1);
+        assert_eq!(
+            wrapped,
+            Value::Ref(None),
+            "unknown wrapAsHolder must return counted neutral null (wrapped to UnknownValue by Runtime), not Holder$Direct"
+        );
+
+        // B4: iterator() through both Registry and Iterable must count cleanly, never crash.
+        let before = host.unknown_host_call_count();
+        host.invoke_instance(&registry_iter, &fluid, &[]).unwrap();
+        assert_eq!(host.unknown_host_call_count(), before + 1);
+        host.invoke_instance(&iterable_iter, &fluid, &[]).unwrap();
+        assert_eq!(host.unknown_host_call_count(), before + 2);
     }
 }

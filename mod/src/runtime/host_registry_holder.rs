@@ -530,6 +530,9 @@ fn registry_call(
             let Some(value) = args.first() else {
                 return Some(host.unknown_host_call(r));
             };
+            if let Some(id) = vanilla_value_id(registry, value) {
+                return Some(Ok(vanilla(registry, id, value.clone())));
+            }
             if let Some(entry) = host
                 .registrations()
                 .iter()
@@ -544,7 +547,9 @@ fn registry_call(
                     false,
                 )));
             }
-            Some(Ok(direct_holder(value.clone(), Value::Ref(None))))
+            // Real registries already hold vanilla, NeoForge, and other mods' entries
+            // whose values Decaf does not tabulate; returning Holder$Direct would guess.
+            Some(host.unknown_host_call(r))
         }
         ("getValue", "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;")
         | ("getValue", "(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/Object;")

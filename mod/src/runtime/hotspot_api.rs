@@ -1496,6 +1496,91 @@ impl HostContext<'_, '_> {
         Ok(())
     }
 
+    /// Answer `value instanceof wanted` for a host carrier whose JVM class is not the
+    /// model's exact runtime class (`UnknownClassCarrier`), using the interpreter's own
+    /// `HostRef::instance_of` and `ClassHierarchy`. Unknown answers are counted under
+    /// `<wanted>#<instanceof>(Ljava/lang/Object;)Z`, matching the interpreter.
+    pub fn carrier_instance_of(
+        &mut self,
+        value: &Value,
+        wanted: &str,
+    ) -> Result<bool, NativeError> {
+        self.guarded(|cx| {
+            refuse_unknown_value(value)?;
+            let Value::Host(handle) = value else {
+                return Err(NativeError::Metadata(
+                    "carrier_instance_of called on non-host value".into(),
+                ));
+            };
+            cx.runtime.handle_instance_of(handle, wanted)
+        })
+    }
+
+    /// Check `(target) value` for a host carrier whose JVM class is not the model's exact
+    /// runtime class (`UnknownClassCarrier`).
+    /// - Returns `Ok(None)` when the cast is proven valid (`Some(true)`).
+    /// - Returns `Ok(Some(call))` when unknown: `<target>#<checkcast>...` is counted once
+    ///   and the caller must refuse with `call` instead of letting HotSpot leak a fake
+    ///   carrier `ClassCastException`.
+    /// - Returns `Err(UncaughtException(ClassCastException))` when proven invalid (`Some(false)`),
+    ///   counting `<target>#<checkcast>...` first when the exact class is unknown (matching
+    ///   `HostCast::FailsCounted`).
+    pub fn carrier_check_cast(
+        &mut self,
+        value: &Value,
+        target: &str,
+    ) -> Result<Option<String>, NativeError> {
+        self.guarded(|cx| {
+            refuse_unknown_value(value)?;
+            if matches!(value, Value::Ref(None)) || target == "java/lang/Object" {
+                return Ok(None);
+            }
+            let Value::Host(handle) = value else {
+                return Err(NativeError::Metadata(
+                    "carrier_check_cast called on non-host value".into(),
+                ));
+            };
+            let desc = if target.starts_with('[') {
+                format!("(Ljava/lang/Object;){target}")
+            } else {
+                format!("(Ljava/lang/Object;)L{target};")
+            };
+            let call = format!("{target}#<checkcast>{desc}");
+            match handle.instance_of(target, &*cx.runtime) {
+                Some(true) => Ok(None),
+                Some(false) => {
+                    if let Some(exact) = handle.class() {
+                        Err(checkcast::class_cast_exception(exact, target))
+                    } else {
+                        cx.runtime.count_cast(value, target)?;
+                        Err(checkcast::cast_failed_counted(target))
+                    }
+                }
+                None => {
+                    cx.runtime.count_cast(value, target)?;
+                    Ok(Some(call))
+                }
+            }
+        })
+    }
+
+    /// Handle `Object.getClass()` on a host carrier whose JVM class is not the model's
+    /// exact runtime class (`UnknownClassCarrier`). Always counts
+    /// `java/lang/Object#getClass()Ljava/lang/Class;` and returns the call key to refuse
+    /// (since no real `Class<?>` exists on the JVM for an unknown or unshimmed class).
+    pub fn carrier_get_class(&mut self, value: &Value) -> Result<String, NativeError> {
+        self.guarded(|cx| {
+            refuse_unknown_value(value)?;
+            let r = MethodRef {
+                owner: "java/lang/Object".into(),
+                name: "getClass".into(),
+                descriptor: "()Ljava/lang/Class;".into(),
+            };
+            let _ = cx.runtime.host.unknown_host_call(&r)?;
+            Ok("java/lang/Object#getClass()Ljava/lang/Class;".to_owned())
+        })
+    }
+
     /// Invoke a prebound member. A constructor accepts either an already
     /// allocated receiver or `None` for a fresh allocation of its owner.
     pub fn call(

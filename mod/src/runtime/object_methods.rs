@@ -1345,6 +1345,13 @@ impl<H: Host> Runtime<'_, H> {
             let text = self.host_ref_text(handle, class, method)?;
             return Ok(text.map(|text| Value::Ref(Some(text))));
         }
+        if r.name == "toString"
+            && r.descriptor == "()Ljava/lang/String;"
+            && args.is_empty()
+            && let Some(text) = self.host.registry_text(&Value::Host(handle.clone()))
+        {
+            return Ok(Some(Value::Ref(Some(text))));
+        }
         let mut nested = RuntimeNested {
             runtime: self,
             class,
