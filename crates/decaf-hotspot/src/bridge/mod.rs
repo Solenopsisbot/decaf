@@ -1888,8 +1888,34 @@ impl State {
             }
             let obj = self.make_dynamic_carrier(env, declared, extra_types, unknown_class)?;
             if obj.is_null() {
-                // Never fall back to a bare declared shim (which may be non-final/sealed and
-                // lacks host Object/type-check routing): refuse cleanly.
+                // `Carriers.make` cannot subclass a `final` concrete shim class (e.g.
+                // `Identifier`, `Minecraft`, `SoundEvent`, `FMLLoader`). Only when the
+                // declared shim itself is `final` (never for sealed non-final shims) is the
+                // concrete shim class guaranteed to be the exact runtime class.
+                if let Some(s) = self.facts.class(declared)
+                    && !s.needs_adapter
+                {
+                    let is_final = match env.find_class(declared) {
+                        Ok(jclass) => {
+                            let mods = env.call_method(&jclass, "getModifiers", "()I", &[])?.i()?;
+                            env.delete_local_ref(jclass)?;
+                            (mods & 0x0010) != 0
+                        }
+                        Err(_) => {
+                            env.exception_clear()?;
+                            false
+                        }
+                    };
+                    if is_final {
+                        self.require_carrier(env, declared, &value, declared)?;
+                        let obj = {
+                            let class = &self.carriers[declared];
+                            env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?
+                        };
+                        self.adopt(env, &obj, value)?;
+                        return Ok(obj);
+                    }
+                }
                 return Err(Fail::Refuse(format!(
                     "{value:?} declared {ty}: no shim class"
                 )));

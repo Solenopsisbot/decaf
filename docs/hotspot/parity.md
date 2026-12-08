@@ -308,6 +308,46 @@ Note on `fabric/servux-fabric-26.3-0.12.3.jar`: `Reference.<clinit>` now gets `"
 immediately proceeds to `ModMetadata#getVersion()` for `"minecraft"`, which stays honestly counted because the parity
 harness leaves `StdHost::game_version` unseeded (`None`).
 
+### Round 3 exact-class-or-placeholder board (`hotspot-gamemodels-r2` vs `e6e55d26f`)
+
+After rebasing `hotspot-gamemodels` onto `origin/hotspot` (`7fbb6b8ba`) at `e6e55d26f` (`parity-hotspot-gamemodels-r2.json`,
+identical to `d31d2c168` across all 70 rows), Round 3 switched the touched game-model families (`OpaqueCodec` + static
+codec fields, `StreamCodec`/`ByteBufCodecs`, `Registry` for NeoForge + `BuiltInRegistries`, `FabricVersion`,
+`ModelledCodec`, `DfuCodec`, `DfuEither`) to an exact-class-or-placeholder allow-list on HotSpot, gated the
+`bridge/mod.rs` null-carrier fallback on `ACC_FINAL`, and fixed carrier F4/F5 (`Carriers.java`). Both boards ran on
+agentbox `standard-4` (shims `70d9b323f`, 70 jars × 3 runs, Temurin 25):
+
+| Grade | Rebased R2 (`e6e55d26f`) | Round 3 (`hotspot-gamemodels-r2`) |
+|---|---|---|
+| MATCH | 25 | **22** |
+| HOTSPOT_BETTER | 0 | 0 |
+| HOTSPOT_UNVERIFIED | 10 | **9** |
+| HOTSPOT_WORSE | 12 | **10** |
+| NOT_REACHED | 4 | **7** |
+| DIVERGENT | 18 | **21** |
+| INTERPRETER_CENSUS_BUG | 1 | 1 |
+| PROCESS_FAILURE | 0 | 0 |
+| UNSTABLE | 0 | 0 |
+
+Exact-class shims materialized cleanly without carriers (`ResourceKey`, `MappedRegistry`, `DefaultedMappedRegistry`,
+`SemanticVersionImpl`, `ByteBufCodecs$*`, `StreamCodec$*`, `ItemStack$1..2`, `UUIDUtil$1`, `BlockPos$1`). Every one
+of the 8 rows that changed vs `e6e55d26f` gave back HotSpot progress for one of two honest reasons: (a) a DFU `Codec` /
+`MapCodec` / unmapped `StreamCodec` whose exact runtime class is missing from the frozen `70d9b323f` shims now stays a
+`#705` counted placeholder on HotSpot instead of materializing a synthetic `UnknownClassCarrier`, or (b) a non-final
+shim (`net.minecraft.client.Minecraft`) is refused now that the `bridge/mod.rs` null-carrier fallback requires
+`ACC_FINAL`:
+
+| Jar | R2 (`e6e55d26f`) | Round 3 | Why it changed |
+|---|---|---|---|
+| `fabric/armor-stand-poses-fabric-26.3-1.4.0.jar` | MATCH | DIVERGENT | `ExtraCodecs#intRange(II)` (`DfuCodec`, DFU class absent from frozen shims) is now a `#705` placeholder on HotSpot, refusing on `Codec#optionalFieldOf`; the interpreter still answers `intRange` and stops at `optionalFieldOf`. |
+| `fabric/entityculling-fabric-1.12.2-mc26.3.jar` | HOTSPOT_WORSE | NOT_REACHED | `GameSingleton("client/minecraft")` declared `net/minecraft/client/Minecraft` (non-final in 26.3) is now refused by the `ACC_FINAL`-gated fallback instead of allocating a bare non-final shim. |
+| `fabric/runes-fabric-1.3.2+26.3.jar` | HOTSPOT_WORSE | NOT_REACHED | `ItemStackTemplate#CODEC` and `Recipe$CommonInfo#MAP_CODEC` (DFU codecs absent from frozen shims) now stay `#705` placeholders on HotSpot. |
+| `neoforge/Bookshelf-neoforge-MC26.3-26.3.0.4.jar` | MATCH | DIVERGENT | `Identifier#CODEC` (exact class `com/mojang/serialization/Codec$1`, absent from frozen shims) is now a `#705` placeholder on HotSpot, refusing on `Codec#xmap`. |
+| `neoforge/Jade-mc26.3-NeoForge-26.3.5.jar` | DIVERGENT | DIVERGENT | Same two `LoadComplete` stops, plus a `NetworkSetup` stop on `PayloadRegistrar#playToServer` from an unmapped `StreamCodec` placeholder. |
+| `neoforge/lithostitched-2.0.6-neoforge-26.3.jar` | DIVERGENT | DIVERGENT | `BlockState#CODEC` (exact class `com/mojang/serialization/Codec$2`, absent from frozen shims) is now a `#705` placeholder on HotSpot, refusing earlier on `Codec#fieldOf`. |
+| `oracle/NaturesCompass-26.3-3.3.1-neoforge.jar` | HOTSPOT_UNVERIFIED | NOT_REACHED | `BlockPos#CODEC` (DFU codec absent from frozen shims) is now a `#705` placeholder on HotSpot, refusing on `Codec#listOf()`. |
+| `oracle/balm-neoforge-26.3-26.3.0.3.jar` | MATCH | DIVERGENT | `Identifier#CODEC` (exact class `com/mojang/serialization/Codec$1`, absent from frozen shims) is now a `#705` placeholder on HotSpot, refusing on `Codec#fieldOf`. |
+
 ## Triage of the 7 December board
 
 Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section

@@ -332,6 +332,9 @@ pub(crate) fn opaque_codec_class(key: &str) -> Option<&'static str> {
     if declared == CODEC {
         return crate::game_codecs::vanilla_dfu_codec_class(&owner, &name);
     }
+    if declared == "net/minecraft/network/codec/StreamCodec" {
+        return crate::game_codecs::vanilla_stream_codec_class(&owner, &name);
+    }
     None
 }
 
@@ -339,45 +342,51 @@ pub(crate) fn opaque_codec_class(key: &str) -> Option<&'static str> {
 /// 10.0.21, Minecraft 26.3).
 pub(crate) fn opaque_codec_types(key: &str) -> &'static [&'static str] {
     if let Some(exact) = opaque_codec_class(key) {
-        return match exact {
-            "com/mojang/serialization/MapCodec$MapCodecCodec" => &[
-                "com/mojang/serialization/MapCodec$MapCodecCodec",
-                "java/lang/Record",
-                CODEC,
-                "com/mojang/serialization/Encoder",
-                "com/mojang/serialization/Decoder",
-            ],
-            "net/minecraft/util/StringRepresentable$EnumCodec" => &[
-                "net/minecraft/util/StringRepresentable$EnumCodec",
-                "net/minecraft/util/StringRepresentable$StringRepresentableCodec",
-                CODEC,
-                "com/mojang/serialization/Encoder",
-                "com/mojang/serialization/Decoder",
-            ],
-            "com/mojang/serialization/Codec$RecursiveCodec" => &[
-                "com/mojang/serialization/Codec$RecursiveCodec",
-                CODEC,
-                "com/mojang/serialization/Encoder",
-                "com/mojang/serialization/Decoder",
-            ],
-            "com/mojang/serialization/Codec$1" => &[
-                "com/mojang/serialization/Codec$1",
-                CODEC,
-                "com/mojang/serialization/Encoder",
-                "com/mojang/serialization/Decoder",
-            ],
-            "com/mojang/serialization/Codec$2" => &[
-                "com/mojang/serialization/Codec$2",
-                CODEC,
-                "com/mojang/serialization/Encoder",
-                "com/mojang/serialization/Decoder",
-            ],
-            _ => &[
-                CODEC,
-                "com/mojang/serialization/Encoder",
-                "com/mojang/serialization/Decoder",
-            ],
-        };
+        match exact {
+            "com/mojang/serialization/MapCodec$MapCodecCodec" => {
+                return &[
+                    "com/mojang/serialization/MapCodec$MapCodecCodec",
+                    "java/lang/Record",
+                    CODEC,
+                    "com/mojang/serialization/Encoder",
+                    "com/mojang/serialization/Decoder",
+                ];
+            }
+            "net/minecraft/util/StringRepresentable$EnumCodec" => {
+                return &[
+                    "net/minecraft/util/StringRepresentable$EnumCodec",
+                    "net/minecraft/util/StringRepresentable$StringRepresentableCodec",
+                    CODEC,
+                    "com/mojang/serialization/Encoder",
+                    "com/mojang/serialization/Decoder",
+                ];
+            }
+            "com/mojang/serialization/Codec$RecursiveCodec" => {
+                return &[
+                    "com/mojang/serialization/Codec$RecursiveCodec",
+                    CODEC,
+                    "com/mojang/serialization/Encoder",
+                    "com/mojang/serialization/Decoder",
+                ];
+            }
+            "com/mojang/serialization/Codec$1" => {
+                return &[
+                    "com/mojang/serialization/Codec$1",
+                    CODEC,
+                    "com/mojang/serialization/Encoder",
+                    "com/mojang/serialization/Decoder",
+                ];
+            }
+            "com/mojang/serialization/Codec$2" => {
+                return &[
+                    "com/mojang/serialization/Codec$2",
+                    CODEC,
+                    "com/mojang/serialization/Encoder",
+                    "com/mojang/serialization/Decoder",
+                ];
+            }
+            _ => {}
+        }
     }
     let declared = match static_field(key) {
         Some((declared, ..)) => declared,
