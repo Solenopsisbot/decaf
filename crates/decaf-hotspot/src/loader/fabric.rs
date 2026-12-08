@@ -463,7 +463,7 @@ fn resolve(
                     .is_some_and(|m| loader_builtin_answers(id, m))
             })
             .collect();
-        (!left.is_empty()).then(|| (index, left))
+        (!left.is_empty()).then_some((index, left))
     });
     if let Some((index, missing)) = missing {
         return Err(Refusal::at(
