@@ -437,7 +437,14 @@ public class Probe implements ModInitializer {{
             if (!meta.getClass().getName().equals(c[1]) || !meta.getId().equals(c[0])
                     || meta != FabricLoader.getInstance().getModContainer(c[0]).get().getMetadata())
                 throw new AssertionError(c[0] + " " + meta.getClass().getName());
+            // `java` and `minecraft` are built from `ldc` literals (`ModDiscoverer.createJavaMod`,
+            // `MinecraftGameProvider.getGameId`), so their id is the interned literal itself.
+            if (c[1].endsWith("BuiltinMetadataWrapper") && meta.getId() != c[0])
+                throw new AssertionError(c[0] + ": getId() is not the interned literal");
         }}
+        // `V1ModMetadata.getType()` is `ldc "fabric"` in 0.20.1: the interned literal.
+        if (FabricLoader.getInstance().getModContainer("modmeta_full").get().getMetadata().getType() != "fabric")
+            throw new AssertionError("getType() is not the interned literal");
         int seen = 0;
         for (var container : FabricLoader.getInstance().getAllMods()) {{
             if (container.getMetadata().getId().equals("modmeta_full")) seen++;
@@ -462,7 +469,9 @@ public class Counted implements DedicatedServerModInitializer {
         kept = loader.getModContainer("modmeta_full").get().getRootPaths();
         kept = loader.getModContainer("fabricloader").get().getOrigin();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
-        kept = loader.getModContainer("modmeta_dup").get().getMetadata().getContact();
+        // A repeated root key makes the document not exact, so even `containsCustomValue` (exact
+        // on a clean document) counts: Fabric merges both `custom` objects, serde keeps the last.
+        kept = loader.getModContainer("modmeta_dup").get().getMetadata().containsCustomValue("a");
         // A counted `String` cannot be a placeholder: the call throws once counted.
         try {
             kept = loader.getModContainer("modmeta_zeros").get().toString();
@@ -544,7 +553,7 @@ public class Counted implements DedicatedServerModInitializer {
                 1
             ),
             (
-                "net/fabricmc/loader/impl/metadata/V1ModMetadata#getContact()Lnet/fabricmc/loader/api/metadata/ContactInformation;"
+                "net/fabricmc/loader/impl/metadata/AbstractModMetadata#containsCustomValue(Ljava/lang/String;)Z"
                     .to_owned(),
                 1
             ),

@@ -461,14 +461,22 @@ impl StdHost {
     /// are not (`id_only` in [`Self::exact_metadata_call`]):
     /// - `java` and `minecraft` are game-provider built-ins;
     /// - any other container whose document is schema 1 (the loader's nested `mixinextras`, the Fabric API modules the host provides, a Jar-in-Jar copy with
-    ///   two parents) is parsed by `V1ModMetadataParser`, whatever the rest of the document.
+    ///   two parents) is parsed by `V1ModMetadataParser`, whatever the rest of the document,
+    ///   provided its `version` is a non-empty string. Fabric's `VersionParser.parse` throws on a
+    ///   missing, non-string or empty `version` ("Version must be a non-empty string!"), so no
+    ///   `V1ModMetadata` exists for such a document and its class is not certain.
     fn id_only_metadata_class(&self, id: &str) -> Option<bool> {
         if BUILTIN_WRAPPED_IDS.contains(&id) {
             return Some(true);
         }
         let document = self.fabric_document(id)?;
-        (document.get("schemaVersion")?.as_i64()? == 1 && document.get("id")?.as_str()? == id)
-            .then_some(false)
+        (document.get("schemaVersion")?.as_i64()? == 1
+            && document.get("id")?.as_str()? == id
+            && document
+                .get("version")?
+                .as_str()
+                .is_some_and(|v| !v.is_empty()))
+        .then_some(false)
     }
 
     fn exact_metadata_call(
@@ -1001,6 +1009,38 @@ mod tests {
             ),
             &[],
         );
+    }
+
+    /// A schema-1 document whose `version` is missing, not a string, or empty never becomes a
+    /// `V1ModMetadata` in Fabric Loader 0.20.1 (`VersionParser.parse` throws "Version must be a
+    /// non-empty string!"), so even the id-only metadata object is not handed out: counted.
+    #[test]
+    fn a_document_fabric_cannot_parse_has_no_id_only_metadata() {
+        let mut host = host();
+        for (id, version) in [
+            ("decaf_empty_version", Some(serde_json::json!(""))),
+            ("decaf_number_version", Some(serde_json::json!(1))),
+            ("decaf_no_version", None),
+        ] {
+            let mut document = serde_json::json!({"schemaVersion": 1, "id": id});
+            if let Some(version) = version {
+                document["version"] = version;
+            }
+            host.fabric_metadata.insert(id.to_owned(), document);
+            let before = host.unknown_host_call_count();
+            host.fabric_exact_instance(
+                &call(
+                    CONTAINER_IMPL,
+                    "getMetadata",
+                    "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
+                ),
+                &loader::container(id, None),
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(host.unknown_host_call_count(), before + 1, "{id}");
+        }
     }
 
     /// `fabricloader` answers from the 0.20.1 jar's own document; its origin is counted.
