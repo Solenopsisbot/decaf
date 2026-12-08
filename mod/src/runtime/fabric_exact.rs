@@ -200,6 +200,12 @@ impl FabricExactMod {
 impl NativeJar {
     /// This jar as an exact mod at `origin` ([`FabricExactMod::from_bytes`] over its own
     /// `fabric.mod.json`), or `None`.
+    ///
+    /// On a HotSpot launch every jar handed here was already read through
+    /// [`crate::runtime::fabric_json::fabric_mod_json`] at load, and a document that reader refuses (a
+    /// duplicated root key, the B4 case) refuses the launch there. So `from_bytes`'s refusal
+    /// of such a document is not reached from a launch; it stays because this is a public entry
+    /// that cannot assume its caller loaded the jar that way, and its unit test pins it.
     pub fn fabric_exact_mod(&self, origin: FabricExactOrigin) -> Option<FabricExactMod> {
         let id = self.fabric_id.as_deref()?;
         let bytes = self.resource_bytes.get("fabric.mod.json")?;

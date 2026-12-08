@@ -75,7 +75,7 @@ Every reader of `fabric.mod.json` goes through one function, `horizon_native_jav
 - content after the root object.
 
 It refuses:
-- a key named twice outside `custom` (inside it, Fabric's last-wins map is modelled);
+- a key named twice outside `custom` (inside it, Fabric's last-wins map is modelled). This is a fail-closed departure: Fabric Loader 0.20.1 loads such a document. Checked with `RealResolver` on a dedicated server, each jar alone: `{"custom":{"a":1},"custom":{"modmenu":2}}` is selected, and its metadata answers both `a` and `modmenu` (the two objects merge; `tests/modmeta`'s oracle pins it); two `name` keys are selected; two `version` keys are selected at the last one (`1.0.0` then `2.0.0` reports `2.0.0`); two `depends` objects are both read (each missing id is reported). Decaf refuses every one of them at `load`, so a mod Fabric runs does not run. No real-pack or board jar has one;
 - invalid UTF-8;
 - a non-object root;
 - a missing `schemaVersion` (Fabric's V0 format), or one that is not the integer 1;
