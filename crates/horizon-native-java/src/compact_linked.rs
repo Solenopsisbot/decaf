@@ -177,9 +177,7 @@ impl CompactLinkedClasses {
             .map(|(idx, entry)| (self.name_at(entry), self.slot_at(idx)))
     }
 
-    pub(crate) fn entries_for_rehome(
-        &self,
-    ) -> impl Iterator<Item = (&str, FileSlice, bool, bool)> {
+    pub(crate) fn entries_for_rehome(&self) -> impl Iterator<Item = (&str, FileSlice, bool, bool)> {
         self.entries.iter().map(|entry| {
             let slice = FileSlice::from_parts(
                 Arc::clone(&self.sources[entry.source_idx as usize]),
@@ -290,8 +288,10 @@ impl CompactClassesBuilder {
         let names = self.names.into_boxed_str();
         let mut entries = self.entries;
         let is_sorted = entries.windows(2).all(|w| {
-            let a = &names[w[0].name_start as usize..w[0].name_start as usize + w[0].name_len as usize];
-            let b = &names[w[1].name_start as usize..w[1].name_start as usize + w[1].name_len as usize];
+            let a =
+                &names[w[0].name_start as usize..w[0].name_start as usize + w[0].name_len as usize];
+            let b =
+                &names[w[1].name_start as usize..w[1].name_start as usize + w[1].name_len as usize];
             a < b
         });
         if !is_sorted {
@@ -466,12 +466,7 @@ impl CompactResourcesBuilder {
         }
     }
 
-    pub(crate) fn try_push_file(
-        &mut self,
-        name: &str,
-        marker: &str,
-        slice: &FileSlice,
-    ) -> bool {
+    pub(crate) fn try_push_file(&mut self, name: &str, marker: &str, slice: &FileSlice) -> bool {
         let Some(prefix_flag) = Self::marker_prefix_flag(name, marker) else {
             return false;
         };

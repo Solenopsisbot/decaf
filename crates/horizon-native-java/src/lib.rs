@@ -23798,25 +23798,25 @@ pub fn rehome_after_resolve_with(
     let mut extracted_linked_classes = Vec::new();
     for (name, entry) in &old_linked.classes {
         let name_idx = strings.push(name);
-        if entry.dormant {
-            if let Some(slice) = entry.class.dormant_file_slice() {
-                let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
-                let rehomed_slice = jar_bytes::FileSlice::from_parts(
-                    rehomed,
-                    slice.offset,
-                    slice.stored,
-                    slice.len,
-                    slice.crc32,
-                    slice.deflated,
-                );
-                compact_class_staging.push((
-                    name_idx,
-                    rehomed_slice,
-                    entry.in_mixin_config_jar,
-                    true,
-                ));
-                continue;
-            }
+        if entry.dormant
+            && let Some(slice) = entry.class.dormant_file_slice()
+        {
+            let rehomed = JarBytes::rehome_source(&slice.source, &mut sources);
+            let rehomed_slice = jar_bytes::FileSlice::from_parts(
+                rehomed,
+                slice.offset,
+                slice.stored,
+                slice.len,
+                slice.crc32,
+                slice.deflated,
+            );
+            compact_class_staging.push((
+                name_idx,
+                rehomed_slice,
+                entry.in_mixin_config_jar,
+                true,
+            ));
+            continue;
         }
         let extracted = entry.class.extract_for_rehome(&mut sources, &mut strings);
         extracted_linked_classes.push((name_idx, entry.in_mixin_config_jar, entry.dormant, extracted));

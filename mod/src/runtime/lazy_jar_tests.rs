@@ -856,7 +856,10 @@ fn rehome_after_resolve_preserves_dormant_classes_and_resources() {
         .collect();
     assert_eq!(after_root_classes, expected_root_classes);
     assert_eq!(after_linked_classes, expected_linked_classes);
-    assert_eq!(host.linked_classes.class_count(), expected_linked_classes.len());
+    assert_eq!(
+        host.linked_classes.class_count(),
+        expected_linked_classes.len()
+    );
     assert_eq!(host.resource(lang), expected_marker.as_deref());
     assert_eq!(
         host.linked_classes
@@ -879,7 +882,10 @@ fn rehome_after_resolve_preserves_dormant_classes_and_resources() {
     rehome_after_resolve(&mut root, &mut host);
     assert!(host.linked_classes.classes.is_empty());
     assert!(host.linked_classes.compact_classes.is_some());
-    assert_eq!(host.linked_classes.class_count(), expected_linked_classes.len());
+    assert_eq!(
+        host.linked_classes.class_count(),
+        expected_linked_classes.len()
+    );
     assert_eq!(host.resource(lang), expected_marker.as_deref());
     assert_eq!(
         host.linked_classes
@@ -977,7 +983,10 @@ fn compact_linked_rehome_refuses_tampered_jar_and_preserves_first_wins() {
             .as_bytes()
             .to_vec()
     });
-    assert!(revived.is_err(), "tampered jar must be refused on compact class revival");
+    assert!(
+        revived.is_err(),
+        "tampered jar must be refused on compact class revival"
+    );
     let (res_read, _) = refused(|| {
         host.linked_classes
             .resource_payload("assets/dep/data.txt")
