@@ -168,9 +168,19 @@ final class ShimFields {
 
     private Optional<Node> read(String owner) {
         if (owner.startsWith("[")) return Optional.empty();
-        try (InputStream in = loader.getResourceAsStream(owner + ".class")) {
-            if (in == null) return Optional.empty();
-            ClassModel cm = CLASS_FILE.parse(in.readAllBytes());
+        try {
+            InputStream stream;
+            if (loader instanceof ModClassLoader mod) {
+                java.net.URL url = mod.getResource(owner + ".class");
+                stream = url == null ? null : mod.openResource(url);
+            } else {
+                stream = loader.getResourceAsStream(owner + ".class");
+            }
+            if (stream == null) return Optional.empty();
+            ClassModel cm;
+            try (InputStream in = stream) {
+                cm = CLASS_FILE.parse(in.readAllBytes());
+            }
             var fields = new HashMap<Key, Field>();
             var getters = new HashSet<Key>();
             var methods = new HashSet<Key>();

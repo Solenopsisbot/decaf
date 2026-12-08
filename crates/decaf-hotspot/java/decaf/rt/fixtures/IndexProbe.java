@@ -281,17 +281,20 @@ public final class IndexProbe {
             if ((int) after.getMethod("answer").invoke(null) != 119) {
                 throw new AssertionError("wrong answer after release");
             }
+            if (loader.openJarCount() == 0) {
+                throw new AssertionError("expected class loading to open through JarIndex");
+            }
+            loader.releaseStartupCaches();
+            if (loader.openJarCount() != 0) {
+                throw new AssertionError("releaseStartupCaches left open jars: " + loader.openJarCount());
+            }
             try (InputStream in = loader.getResourceAsStream("p7/data.txt")) {
                 if (in == null || !new String(in.readAllBytes(), StandardCharsets.UTF_8).equals("jar-7")) {
                     throw new AssertionError("resource stream failed after releaseStartupCaches");
                 }
             }
-            if (loader.openJarCount() == 0) {
-                throw new AssertionError("expected getResourceAsStream to open through JarIndex");
-            }
-            loader.releaseStartupCaches();
             if (loader.openJarCount() != 0) {
-                throw new AssertionError("releaseStartupCaches left open jars: " + loader.openJarCount());
+                throw new AssertionError("getResourceAsStream must not retain JarIndex handles: " + loader.openJarCount());
             }
             List<String> foundResources = urlsToStrings(loader.findResources("common/shared.txt"));
             if (foundResources.size() != total) {
@@ -304,10 +307,10 @@ public final class IndexProbe {
     }
 
     /**
-     * ModClassLoader.getResourceAsStream must match URLClassLoader semantics (normal entries,
-     * multi-release, space/unicode fallback, directory entries, parent resources, null NPE,
-     * missing -> null) while opening mod jars through JarIndex's bounded LRU (0 leaked handles
-     * after releaseStartupCaches()).
+     * ModClassLoader.getResourceAsStream must stay JDK-exact: same stream implementation class
+     * (e.g. JarURLConnection$JarURLInputStream), same markSupported(), same available(), same
+     * bytes, and read-after-loader.close() throwing IOException: Stream closed just like a plain
+     * URLClassLoader over the same jars.
      */
     private static void checkResourceStream(
             Path dir, Path a, Path b, Path c, Path d, Path mr, Path dirs) throws Exception {
@@ -315,47 +318,136 @@ public final class IndexProbe {
         var pack = List.of(mr, dirs, a, b, c, d);
         Path facts = Files.writeString(parDir.resolve("facts"), "");
         String[] jarStrings = pack.stream().map(Path::toString).toArray(String[]::new);
+        URL[] jarUrls = new URL[pack.size()];
+        for (int i = 0; i < pack.size(); i++) jarUrls[i] = pack.get(i).toUri().toURL();
+        ClassLoader parent = IndexProbe.class.getClassLoader();
         String oldCache = System.setProperty("decaf.rewrite.cache", "off");
-        try (var loader = new ModClassLoader(jarStrings, facts.toString(), IndexProbe.class.getClassLoader())) {
-            boolean threwNpe = false;
-            try {
-                loader.getResourceAsStream(null);
-            } catch (NullPointerException expected) {
-                threwNpe = true;
-            }
-            if (!threwNpe) throw new AssertionError("getResourceAsStream(null) must throw NPE");
-            if (loader.getResourceAsStream("no/such/resource.txt") != null) {
-                throw new AssertionError("missing resource must return null");
-            }
-            // Normal mod entry, multi-release entry, space & unicode (%-encoded fallback), directory, parent.
-            assertStreamEquals(loader, "a/A.class", "a/A.class");
-            assertStreamEquals(loader, "mr/Both.class", "META-INF/versions/11/mr/Both.class");
-            assertStreamEquals(loader, "space name/x.txt", "space name/x.txt");
-            assertStreamEquals(loader, "unicode/café.txt", "unicode/café.txt");
-            assertStreamEquals(loader, "dir/", "");
-            try (InputStream parentIn = loader.getResourceAsStream("java/lang/Object.class")) {
-                if (parentIn == null || parentIn.readAllBytes().length == 0) {
-                    throw new AssertionError("parent resource stream failed");
+        try {
+            try (var loader = new ModClassLoader(jarStrings, facts.toString(), parent);
+                 var stock = new URLClassLoader(jarUrls, parent)) {
+                boolean modNpe = false;
+                try {
+                    loader.getResourceAsStream(null);
+                } catch (NullPointerException expected) {
+                    modNpe = true;
                 }
+                boolean stockNpe = false;
+                try {
+                    stock.getResourceAsStream(null);
+                } catch (NullPointerException expected) {
+                    stockNpe = true;
+                }
+                if (!modNpe || !stockNpe) throw new AssertionError("getResourceAsStream(null) must throw NPE");
+                if (loader.getResourceAsStream("no/such/resource.txt") != null
+                        || stock.getResourceAsStream("no/such/resource.txt") != null) {
+                    throw new AssertionError("missing resource must return null");
+                }
+                // Compare stream class, markSupported(), available(), and bytes against plain URLClassLoader.
+                assertStreamMatchesJdk(loader, stock, "a/A.class", "a/A.class");
+                assertStreamMatchesJdk(loader, stock, "mr/Both.class", "META-INF/versions/11/mr/Both.class");
+                assertStreamMatchesJdk(loader, stock, "space name/x.txt", "space name/x.txt");
+                assertStreamMatchesJdk(loader, stock, "unicode/café.txt", "unicode/café.txt");
+                assertStreamMatchesJdk(loader, stock, "dir/", "");
+                // Parent resource stream (jrt:) also matches JDK class, markSupported, available, bytes.
+                try (InputStream modIn = loader.getResourceAsStream("java/lang/Object.class");
+                     InputStream stockIn = stock.getResourceAsStream("java/lang/Object.class")) {
+                    if (modIn == null || stockIn == null) throw new AssertionError("parent resource stream null");
+                    if (modIn.getClass() != stockIn.getClass()) {
+                        throw new AssertionError("parent stream class mismatch: " + modIn.getClass() + " vs " + stockIn.getClass());
+                    }
+                    if (modIn.markSupported() != stockIn.markSupported()) {
+                        throw new AssertionError("parent markSupported mismatch");
+                    }
+                    if (modIn.available() != stockIn.available()) {
+                        throw new AssertionError("parent available mismatch: " + modIn.available() + " vs " + stockIn.available());
+                    }
+                    if (!Arrays.equals(modIn.readAllBytes(), stockIn.readAllBytes())) {
+                        throw new AssertionError("parent resource bytes mismatch");
+                    }
+                }
+                loader.releaseStartupCaches();
+                if (loader.openJarCount() != 0) {
+                    throw new AssertionError("openJarCount after release: " + loader.openJarCount());
+                }
+                assertStreamMatchesJdk(loader, stock, "d/D.class", "d/D.class");
             }
-            if (loader.openJarCount() == 0 || loader.openJarCount() > 16) {
-                throw new AssertionError("unexpected openJarCount: " + loader.openJarCount());
+
+            // Read-after-loader.close(): open streams on both loaders, read 1 byte, close both
+            // loaders, and assert subsequent reads fail identically with IOException (Stream closed).
+            var modLoader = new ModClassLoader(jarStrings, facts.toString(), parent);
+            var stockLoader = new URLClassLoader(jarUrls, parent);
+            InputStream modHeld = modLoader.getResourceAsStream("a/A.class");
+            InputStream stockHeld = stockLoader.getResourceAsStream("a/A.class");
+            if (modHeld == null || stockHeld == null) {
+                throw new AssertionError("expected non-null streams before close");
             }
-            loader.releaseStartupCaches();
-            if (loader.openJarCount() != 0) {
-                throw new AssertionError("openJarCount after release: " + loader.openJarCount());
+            if (modHeld.getClass() != stockHeld.getClass()) {
+                throw new AssertionError("held stream class mismatch: " + modHeld.getClass() + " vs " + stockHeld.getClass());
             }
-            assertStreamEquals(loader, "d/D.class", "d/D.class");
+            if (modHeld.markSupported() || stockHeld.markSupported()) {
+                throw new AssertionError("jar resource stream must report markSupported() == false");
+            }
+            int b1 = modHeld.read();
+            int b2 = stockHeld.read();
+            if (b1 != b2 || b1 < 0) {
+                throw new AssertionError("first byte mismatch before close: " + b1 + " vs " + b2);
+            }
+            modLoader.close();
+            stockLoader.close();
+            IOException modErr = expectIoException(modHeld);
+            IOException stockErr = expectIoException(stockHeld);
+            if (modErr.getClass() != stockErr.getClass()) {
+                throw new AssertionError("read-after-close exception class mismatch: "
+                        + modErr.getClass() + " vs " + stockErr.getClass());
+            }
+            if (!"Stream closed".equals(modErr.getMessage()) || !"Stream closed".equals(stockErr.getMessage())) {
+                throw new AssertionError("read-after-close message mismatch: mod=" + modErr.getMessage()
+                        + " stock=" + stockErr.getMessage());
+            }
         } finally {
             if (oldCache == null) System.clearProperty("decaf.rewrite.cache");
             else System.setProperty("decaf.rewrite.cache", oldCache);
         }
     }
 
-    private static void assertStreamEquals(ModClassLoader loader, String name, String expected) throws IOException {
-        try (InputStream in = loader.getResourceAsStream(name)) {
-            if (in == null) throw new AssertionError("null stream for " + name);
-            String actual = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+    private static IOException expectIoException(InputStream in) {
+        try {
+            int next = in.read();
+            throw new AssertionError("expected IOException after loader.close(), read returned " + next);
+        } catch (IOException expected) {
+            return expected;
+        }
+    }
+
+    private static void assertStreamMatchesJdk(
+            ModClassLoader loader, URLClassLoader stock, String name, String expected) throws IOException {
+        try (InputStream modIn = loader.getResourceAsStream(name);
+             InputStream stockIn = stock.getResourceAsStream(name)) {
+            if (modIn == null || stockIn == null) {
+                throw new AssertionError("null stream for " + name + ": mod=" + modIn + " stock=" + stockIn);
+            }
+            if (modIn.getClass() != stockIn.getClass()) {
+                throw new AssertionError("stream class mismatch for " + name + ": mod="
+                        + modIn.getClass().getName() + " stock=" + stockIn.getClass().getName());
+            }
+            if (modIn.markSupported() != stockIn.markSupported()) {
+                throw new AssertionError("markSupported mismatch for " + name + ": mod="
+                        + modIn.markSupported() + " stock=" + stockIn.markSupported());
+            }
+            if (modIn.available() != stockIn.available()) {
+                throw new AssertionError("available mismatch before read for " + name + ": mod="
+                        + modIn.available() + " stock=" + stockIn.available());
+            }
+            byte[] modBytes = modIn.readAllBytes();
+            byte[] stockBytes = stockIn.readAllBytes();
+            if (!Arrays.equals(modBytes, stockBytes)) {
+                throw new AssertionError("bytes mismatch for " + name);
+            }
+            if (modIn.available() != stockIn.available()) {
+                throw new AssertionError("available mismatch after read for " + name + ": mod="
+                        + modIn.available() + " stock=" + stockIn.available());
+            }
+            String actual = new String(modBytes, StandardCharsets.UTF_8);
             if (!actual.equals(expected)) {
                 throw new AssertionError("getResourceAsStream(" + name + "): got=" + actual + " want=" + expected);
             }

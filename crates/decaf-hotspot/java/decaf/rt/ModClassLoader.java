@@ -7,6 +7,7 @@ import decaf.rt.sandbox.Boundary;
 import decaf.rt.sandbox.Rewrite;
 import decaf.rt.sandbox.RewriteCache;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.classfile.ClassBuilder;
@@ -32,8 +33,10 @@ import java.lang.constant.DirectMethodHandleDesc;
 import java.lang.constant.DynamicCallSiteDesc;
 import java.lang.constant.MethodHandleDesc;
 import java.lang.constant.MethodTypeDesc;
+import java.net.JarURLConnection;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -103,6 +106,8 @@ public class ModClassLoader extends URLClassLoader {
     };
     /** Scale-2: package to jars, so a lookup asks only the jars that can answer (null: off). */
     private final JarIndex index;
+    /** Weak set of jar/file streams handed out by {@link #getResourceAsStream}, closed on {@link #close()}. */
+    private final java.util.WeakHashMap<Closeable, Void> openStreams = new java.util.WeakHashMap<>();
     public int cacheHits;
     public int transformed;
     public long transformNanos;
@@ -470,9 +475,36 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     @Override public void close() throws IOException {
+        IOException first = null;
+        List<Closeable> toClose;
+        synchronized (openStreams) {
+            toClose = new ArrayList<>(openStreams.keySet());
+            openStreams.clear();
+        }
+        for (Closeable stream : toClose) {
+            try {
+                stream.close();
+            } catch (IOException e) {
+                if (first == null) first = e;
+                else first.addSuppressed(e);
+            }
+        }
         rewriteCache.flush();
-        if (index != null) index.close();
-        super.close();
+        if (index != null) {
+            try {
+                index.close();
+            } catch (IOException e) {
+                if (first == null) first = e;
+                else first.addSuppressed(e);
+            }
+        }
+        try {
+            super.close();
+        } catch (IOException e) {
+            if (first == null) first = e;
+            else first.addSuppressed(e);
+        }
+        if (first != null) throw first;
     }
 
     /**
@@ -499,9 +531,9 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     /**
-     * Route {@code getResourceAsStream} through {@link #openResource} instead of
-     * {@code URLClassLoader}'s default {@code url.openConnection()} (which caches every opened
-     * {@code URLJarFile} permanently in HotSpot's process-global {@code JarFileFactory}).
+     * Open the JDK's own resource stream without polluting HotSpot's process-global
+     * {@code JarFileFactory} cache ({@code setUseCaches(false)}), and track handed-out jar/file
+     * streams weakly so {@link #close()} closes them exactly as {@code URLClassLoader} does.
      */
     @Override
     public InputStream getResourceAsStream(String name) {
@@ -509,7 +541,15 @@ public class ModClassLoader extends URLClassLoader {
         URL url = getResource(name);
         if (url == null) return null;
         try {
-            return openResource(url);
+            URLConnection conn = url.openConnection();
+            conn.setUseCaches(false);
+            InputStream in = conn.getInputStream();
+            if (conn instanceof JarURLConnection || "file".equals(url.getProtocol())) {
+                synchronized (openStreams) {
+                    openStreams.put(in, null);
+                }
+            }
+            return in;
         } catch (IOException e) {
             return null;
         }
