@@ -237,9 +237,21 @@ mod tests {
     fn unmodelled_codec_fields_and_wrong_descriptors_stay_counted() {
         let mut host = StdHost::new();
         for (owner, name, desc) in [
-            ("net/minecraft/network/chat/ComponentSerialization", "UNKNOWN", CODEC_DESC),
-            ("net/minecraft/world/level/block/state/BlockState", "CODEC", "Lnet/minecraft/network/codec/StreamCodec;"),
-            ("net/minecraft/world/level/block/state/BlockState", "CODEC", "Lcom/mojang/serialization/MapCodec;"),
+            (
+                "net/minecraft/network/chat/ComponentSerialization",
+                "UNKNOWN",
+                CODEC_DESC,
+            ),
+            (
+                "net/minecraft/world/level/block/state/BlockState",
+                "CODEC",
+                "Lnet/minecraft/network/codec/StreamCodec;",
+            ),
+            (
+                "net/minecraft/world/level/block/state/BlockState",
+                "CODEC",
+                "Lcom/mojang/serialization/MapCodec;",
+            ),
         ] {
             let before = host.unknown_host_call_count();
             let _ = host.get_static(&field(owner, name, desc)).unwrap();

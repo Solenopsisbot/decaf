@@ -199,10 +199,7 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
                 [key],
             ) => {
-                return Some(codec(
-                    BYTE_BUF_CODECS_HOLDER_SET,
-                    std::slice::from_ref(key),
-                ));
+                return Some(codec(BYTE_BUF_CODECS_HOLDER_SET, std::slice::from_ref(key)));
             }
             ("lenientJson", "(I)Lnet/minecraft/network/codec/StreamCodec;", [max]) => {
                 return Some(codec(
@@ -273,8 +270,7 @@ pub(crate) fn runtime_static_call(
 ) -> Option<Result<Value, NativeError>> {
     if r.owner == BYTE_BUF_CODECS
         && r.name == "idMapper"
-        && r.descriptor
-            == "(Lnet/minecraft/core/IdMap;)Lnet/minecraft/network/codec/StreamCodec;"
+        && r.descriptor == "(Lnet/minecraft/core/IdMap;)Lnet/minecraft/network/codec/StreamCodec;"
         && let [map] = args
     {
         if let Err(err) = crate::runtime::refuse_unknown_value(map) {

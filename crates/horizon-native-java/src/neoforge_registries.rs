@@ -20,7 +20,10 @@ const KEY_DESC: &str = "Lnet/minecraft/resources/ResourceKey;";
 /// All 10 `public static final Registry` fields declared on `NeoForgeRegistries`
 /// in NeoForge 26.3.0.101, paired with their exact registry id.
 const REGISTRY_FIELDS: &[(&str, &str)] = &[
-    ("ENTITY_DATA_SERIALIZERS", "neoforge:entity_data_serializers"),
+    (
+        "ENTITY_DATA_SERIALIZERS",
+        "neoforge:entity_data_serializers",
+    ),
     (
         "GLOBAL_LOOT_MODIFIER_SERIALIZERS",
         "neoforge:global_loot_modifier_serializers",
@@ -47,7 +50,10 @@ const REGISTRY_FIELDS: &[(&str, &str)] = &[
 /// All 12 `public static final ResourceKey` fields declared on `NeoForgeRegistries$Keys`
 /// in NeoForge 26.3.0.101, paired with their exact registry id.
 const KEY_FIELDS: &[(&str, &str)] = &[
-    ("ENTITY_DATA_SERIALIZERS", "neoforge:entity_data_serializers"),
+    (
+        "ENTITY_DATA_SERIALIZERS",
+        "neoforge:entity_data_serializers",
+    ),
     (
         "GLOBAL_LOOT_MODIFIER_SERIALIZERS",
         "neoforge:global_loot_modifier_serializers",
@@ -131,11 +137,7 @@ mod tests {
         // Zero pairwise aliasing.
         for i in 0..seen.len() {
             for j in (i + 1)..seen.len() {
-                assert_ne!(
-                    seen[i].1, seen[j].1,
-                    "{} aliased {}",
-                    seen[i].0, seen[j].0
-                );
+                assert_ne!(seen[i].1, seen[j].1, "{} aliased {}", seen[i].0, seen[j].0);
             }
         }
     }
@@ -180,11 +182,7 @@ mod tests {
         assert_eq!(seen.len(), 10);
         for i in 0..seen.len() {
             for j in (i + 1)..seen.len() {
-                assert_ne!(
-                    seen[i].1, seen[j].1,
-                    "{} aliased {}",
-                    seen[i].0, seen[j].0
-                );
+                assert_ne!(seen[i].1, seen[j].1, "{} aliased {}", seen[i].0, seen[j].0);
             }
         }
     }
