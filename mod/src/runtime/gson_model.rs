@@ -1079,7 +1079,7 @@ impl<H: Host> Runtime<'_, H> {
                 annotation.descriptor == "Lcom/google/gson/annotations/SerializedName;"
             })
             .and_then(|annotation| match annotation.values.get("value") {
-                Some(crate::runtime::AnnotationValue::String(value)) => Some(value.clone()),
+                Some(crate::runtime::AnnotationValue::String(value)) => Some(value.to_string()),
                 _ => None,
             })
     }
@@ -1144,7 +1144,7 @@ impl<H: Host> Runtime<'_, H> {
                 annotation.descriptor == "Lcom/google/gson/annotations/SerializedName;"
             })
             .and_then(|annotation| match annotation.values.get("value") {
-                Some(crate::runtime::AnnotationValue::String(value)) => Some(value.clone()),
+                Some(crate::runtime::AnnotationValue::String(value)) => Some(value.to_string()),
                 _ => None,
             });
         serialized.unwrap_or_else(|| style.field_name(name))

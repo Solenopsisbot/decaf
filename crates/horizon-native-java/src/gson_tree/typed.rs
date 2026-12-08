@@ -658,7 +658,7 @@ impl<H: Host> Runtime<'_, H> {
             let mut json_name = constant_name.clone();
             if let Some(annotation) = serialized {
                 match annotation.values.get("value") {
-                    Some(crate::AnnotationValue::String(value)) => json_name = value.clone(),
+                    Some(crate::AnnotationValue::String(value)) => json_name = value.to_string(),
                     _ => return Ok(Some(None)),
                 }
                 if let Some(alternates) = annotation.values.get("alternate") {
@@ -669,7 +669,7 @@ impl<H: Host> Runtime<'_, H> {
                         let crate::AnnotationValue::String(alternate) = alternate else {
                             return Ok(Some(None));
                         };
-                        by_name.push((alternate.clone(), constant.clone()));
+                        by_name.push((alternate.to_string(), constant.clone()));
                     }
                 }
             }

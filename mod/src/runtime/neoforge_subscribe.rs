@@ -192,7 +192,7 @@ impl<H: Host> Runtime<'_, H> {
         target: &Value,
         class: &str,
         method: &Method,
-        values: &std::collections::BTreeMap<String, AnnotationValue>,
+        values: &crate::runtime::AnnotationEntries,
     ) -> Result<(), NativeError> {
         let parameters = crate::runtime::descriptor_arguments(&method.descriptor);
         if parameters.len() != 1 {
