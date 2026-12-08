@@ -21,6 +21,9 @@ import threading
 import time
 import zipfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fabric_api  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 SPIKE = ROOT / "crates/decaf-hotspot"
 DEFAULT_OUTPUT = Path("scratch/results/parity.json")
@@ -368,6 +371,10 @@ def parity_env(runtime, work):
         for key in ("DECAF_ARCHIVE_MODE", "DECAF_ARCHIVE_DIR"):
             if key in os.environ:
                 env[key] = os.environ[key]
+        # The pinned Fabric Loader that selects every Fabric launch (scripts/fetch_loader.sh).
+        # Without it HotSpot refuses every Fabric jar at `resolve`; `run` checks it is set.
+        if "DECAF_FABRIC_RESOLVER_CP" in os.environ:
+            env["DECAF_FABRIC_RESOLVER_CP"] = os.environ["DECAF_FABRIC_RESOLVER_CP"]
     return env
 
 
@@ -582,6 +589,15 @@ def run(args):
         raise ValueError("missing runtime libraries in scratch/libs")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.output.parent.resolve()
+    # Fabric Loader 0.20.1 selects every HotSpot launch, and Decaf no longer stands in for Fabric
+    # API: a Fabric jar that depends on one of the pinned Fabric API jar's ids runs with that
+    # jar, as it would under real Fabric (tools/fabric_api.py). The interpreter keeps its own
+    # stand-in and runs the jar alone.
+    if "DECAF_FABRIC_RESOLVER_CP" not in os.environ:
+        raise ValueError("DECAF_FABRIC_RESOLVER_CP is unset: source crates/decaf-hotspot/scripts/build.sh")
+    if not fabric_api.verified(args.fabric_api):
+        raise ValueError(f"--fabric-api is not the pinned jar: {args.fabric_api}")
+    api_ids = fabric_api.api_ids(args.fabric_api)
     shim_artifacts = {side: {f: hashlib.sha256((SHIMS / side / f).read_bytes()).hexdigest()
                             for f in ("shims.jar", "facts.txt")} for side in SHIM_ARCHIVES}
     for jar in jars:
@@ -602,14 +618,18 @@ def run(args):
             first = sample(cmd, "decaf", kind, args.timeout, tmp)
             if (first["verdict"], first["reason"]) != ("refused", "no entrypoint"):
                 break
+        with_api = loader == "fabric" and fabric_api.needs([jar], api_ids)
         hcmd = [SPIKE / "target/release/decaf-hotspot", "run", "--facts-json", "--facts",
                 SHIMS / artifact / "facts.txt", "--cp", cp, "--kind", kind, jar]
+        if with_api:
+            hcmd.append(args.fabric_api.resolve())
         decaf = summarize([first] + [sample(cmd, "decaf", kind, args.timeout, tmp)
                                      for _ in range(args.runs - 1)])
         hotspot = summarize([sample(hcmd, "hotspot", kind, args.timeout, tmp)
                              for _ in range(args.runs)])
         row = {"jar": str(rel), "sha256": digest, "shim_artifact": artifact,
-               "kind": kind, "decaf": decaf, "hotspot": hotspot, **diff(decaf, hotspot, digest)}
+               "kind": kind, "with_fabric_api": with_api,
+               "decaf": decaf, "hotspot": hotspot, **diff(decaf, hotspot, digest)}
         print(row["class"], rel, flush=True)
         if row["class"] == "DIVERGENT":
             print("  " + json.dumps(row["first_difference"], ensure_ascii=False), flush=True)
@@ -617,7 +637,8 @@ def run(args):
     warm_measurements(results, root, args, tmp, libs)
     counts = Counter(r["class"] for r in results)
     data = {"schema_version": 2, "repetitions": args.runs,
-            "root_causes": root_causes(results), "shim_release": SHIM_RELEASE, "shim_sha256": shim_artifacts,
+            "root_causes": root_causes(results), "fabric_api": fabric_api.pin()["filename"],
+            "shim_release": SHIM_RELEASE, "shim_sha256": shim_artifacts,
             "counts": {k: counts[k] for k in CLASSES}, "jars": results}
     with tempfile.NamedTemporaryFile("w", dir=args.output.parent, delete=False) as pending:
         json.dump(data, pending, indent=2, ensure_ascii=False)
@@ -651,6 +672,7 @@ tar xf "$archive" -C "scratch/parity-shims/{group}"
   curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/pack-memory/$group.tar" |
     tar xf - -C "$corpus"
 done
+api=$(python3 tools/fabric_api.py fetch scratch/fabric-api)
 export DECAF_JVM_OPTS="-XX:+UseSerialGC -XX:+UseCompactObjectHeaders -Xmx640m"
 '''
     if args.archive != "none":
@@ -662,7 +684,7 @@ mkdir -p "$DECAF_ARCHIVE_DIR"
     for group, count in (("fabric", 40), ("neoforge", 20), ("oracle", 10)):
         payload += f'test "$(find "$corpus/{group}" -name \'*.jar\' | wc -l)" -eq {count}\n'
     payload += shlex.join(["python3", "tools/hotspot_parity.py", "--runs", str(args.runs),
-                           "--timeout", str(args.timeout)]) + ' --corpus "$corpus"'
+                           "--timeout", str(args.timeout)]) + ' --corpus "$corpus" --fabric-api "$api"'
     if args.archive != "none":
         payload += f'''
 cp scratch/results/parity.json scratch/results/parity{suffix}.json
@@ -698,7 +720,7 @@ def self_test():
             jar = Path(tmp) / "mod.jar"
             with zipfile.ZipFile(jar, "w") as archive:
                 archive.writestr("fabric.mod.json", json.dumps(
-                    {"id": "demo", "version": "1", "entrypoints": {"main": ["demo.Missing"]}}))
+                    {"schemaVersion": 1, "id": "demo", "version": "1", "entrypoints": {"main": ["demo.Missing"]}}))
             env = parity_env("decaf", tmp)
             old = subprocess.run([cli, "--json", jar, "main"], env=env, capture_output=True)
             expected = (br'{"status":"error","stage":"execute","registrations":[],"error":"main demo.Missing: MissingMethod(\"class demo.Missing\")",'
@@ -883,6 +905,8 @@ def main():
     p.add_argument("--timeout", type=int, default=90, help="seconds per process")
     p.add_argument("--corpus", type=Path, default=Path("scratch/parity/corpus"))
     p.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    p.add_argument("--fabric-api", type=Path, default=Path("scratch/fabric-api") / fabric_api.pin()["filename"],
+                   help="the pinned Fabric API jar (tools/fabric_api.py fetch scratch/fabric-api)")
     args = p.parse_args()
     if args.runs < 1 or args.timeout < 1:
         p.error("--runs and --timeout must be positive")

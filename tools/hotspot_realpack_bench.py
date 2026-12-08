@@ -34,6 +34,7 @@ import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fabric_api  # noqa: E402
 import hotspot_pack_bench as hp  # noqa: E402
 
 
@@ -59,6 +60,22 @@ class Pack:
                     seen.add(d)
                     todo.extend(direct[d])
             self.closure[slug] = seen
+        # Modrinth's `required` list is not Fabric's: a mod can depend on a Fabric API module in
+        # fabric.mod.json without listing Fabric API on Modrinth. Fabric Loader 0.20.1 selects
+        # every launch and Decaf no longer stands in for Fabric API, so a closure whose jars
+        # (root or nested) depend on one of the pinned Fabric API jar's ids gets that jar, as a
+        # real pack would hold it (tools/fabric_api.py). `api_added` records where this differs
+        # from Modrinth's list.
+        api = self.jar["fabric-api"]
+        if not fabric_api.verified(api):
+            raise ValueError(f"not the pinned Fabric API jar: {api}")
+        ids = fabric_api.api_ids(api)
+        self.api_added = set()
+        for slug in direct:
+            group = self.closure[slug] | {slug}
+            if "fabric-api" not in group and fabric_api.needs([self.jar[s] for s in group], ids):
+                self.closure[slug] |= {"fabric-api"} | self.closure["fabric-api"]
+                self.api_added.add(slug)
         self.order = {m["slug"]: i for i, m in enumerate(self.mods)}
 
     def ordered(self, slugs):
@@ -230,7 +247,8 @@ def phase_verdicts(args, pack, hs, log, out):
         row = {"verdict": verdict, "entrypoints": entries, "failed": failed, "counted": counted,
                "first_stop": stop, "cause": cause_group(stop) if stop else None, "closure": sorted(closure),
                "base_booted": base["booted"] if base else None, "alone_status": full["status"],
-               "alone_stage": full.get("stage"), "mod_size": m["size"]}
+               "alone_stage": full.get("stage"), "mod_size": m["size"],
+               "fabric_api_added": slug in pack.api_added}
         if args.interpreter:
             ib = ilaunch(closure) if closure else None
             iful = ilaunch(closure | {slug})
@@ -360,6 +378,8 @@ def main():
         logf.flush()
 
     pack = Pack(args)
+    log(f"Fabric API added to {len(pack.api_added)} closures beyond Modrinth's required list: "
+        f"{sorted(pack.api_added)}")
     hs = Runner(args, out)
     for phase in args.phase.split(","):
         hs.clear_cache()
