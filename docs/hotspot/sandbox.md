@@ -724,7 +724,7 @@ appenders only where a mod cannot look:
 
 The appenders also format the event's timestamp and thread name. A mod never sees that text.
 
-**Why the answers are the game's.** `tests/logging/LogRows.java` asks 74 questions. They cover logger names and
+**Why the answers are the game's.** `tests/logging/LogRows.java` asks 76 questions. They cover logger names and
 classes, every level with and without the game's markers, how often each argument, message and throwable is
 formatted (counted by the probe's own `toString`, `getFormattedMessage` and `getStackTrace`), event-builder
 classes, marker identity and links, the MDC and Log4j's `ThreadContext`. `tests/logging/oracle/oracle.sh` ran
@@ -732,7 +732,7 @@ the probe as a mod on the real Fabric 26.3 server and the real NeoForge 26.3.0.1
 `unshare -rn`), and under the launcher's client configuration. Its rows are `tests/logging/*.txt`, and the three
 configurations differ a lot. A Fabric server never formats a debug argument and renders a throwable three times
 (`3/3/3`). On NeoForge, debug and trace are on, marker filters decide, and a throwable is read `5/4/5`. The
-client's XML layout asks a `MultiformatMessage` for its formats. `tests/game_logging.rs` installs each
+client's XML layout asks a `MultiformatMessage` for its formats. The root logger's `NETWORK_PACKETS` filter shows only in what the appenders render, since Log4j formats a parameterized message when it creates the event, before the logger's filters: the real server reads a filtered throwable `0/0/0`. `tests/game_logging.rs` installs each
 configuration in a plain JVM and gets every row exactly, with nothing on stdout or stderr.
 `fabric_mods_log_through_the_games_log4j` (tests/mixin.rs) and `neoforge_mods_log_through_fmls_configuration`
 (tests/neoforge.rs) run the same probe as a Decaf mod and get every row but the counted ones below.

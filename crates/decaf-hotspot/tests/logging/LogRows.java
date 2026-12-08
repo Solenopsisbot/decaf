@@ -243,6 +243,13 @@ public final class LogRows {
         boom = chained();
         a.debug("x", boom);
         row("throwable.chain.debug", chainCounts(boom));
+        if (!skip("NETWORK_PACKETS")) {
+            // Log4j formats the message when it makes the event, before the root logger's filter:
+            // only what the appenders render (here the throwable) shows the filter's decision.
+            boom = new Boom();
+            a.info(MarkerFactory.getMarker("NETWORK_PACKETS"), "x", boom);
+            row("throwable.info.NETWORK_PACKETS", boom.counts());
+        }
     }
 
     /** The game's own marker links, as a mod sees them when it starts. */
@@ -351,6 +358,11 @@ public final class LogRows {
         msg = new Msg();
         l.trace(msg);
         row("log4j.message.trace", msg.counts());
+        if (!skip("NETWORK_PACKETS")) {
+            msg = new Msg();
+            l.info(org.apache.logging.log4j.MarkerManager.getMarker("NETWORK_PACKETS"), msg);
+            row("log4j.message.NETWORK_PACKETS", msg.counts());
+        }
         MultiMsg multi = new MultiMsg();
         l.info(multi);
         row("log4j.multi.info", multi.counts());

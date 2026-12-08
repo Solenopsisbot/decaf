@@ -3766,7 +3766,7 @@ fn logging_probe(
 /// The real game's rows (`tests/logging/<file>`) a Decaf mod reads, ';'-separated as
 /// `DecafProbe.rows` reports them: all but the rows whose calls Decaf counts.
 fn logging_rows(file: &str) -> String {
-    const COUNTED: [&str; 8] = [
+    const COUNTED: [&str; 10] = [
         "link.NETWORK_PACKETS",
         "link.PACKET_RECEIVED",
         "link.PACKET_SENT",
@@ -3774,6 +3774,8 @@ fn logging_rows(file: &str) -> String {
         "format.info.NETWORK_PACKETS",
         "format.warn.NETWORK_PACKETS",
         "log4j.format.NETWORK_PACKETS",
+        "throwable.info.NETWORK_PACKETS",
+        "log4j.message.NETWORK_PACKETS",
         "marker.exists",
     ];
     let text = fs::read_to_string(

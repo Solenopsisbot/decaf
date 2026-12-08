@@ -476,7 +476,7 @@ fn neoforge_mods_log_through_fmls_configuration() {
             .args(["--cp", &format!("runtime:logging-impl:shims:{jars_cp}")])
             .arg("logprobe.jar"),
     );
-    const COUNTED: [&str; 8] = [
+    const COUNTED: [&str; 10] = [
         "link.NETWORK_PACKETS",
         "link.PACKET_RECEIVED",
         "link.PACKET_SENT",
@@ -484,6 +484,8 @@ fn neoforge_mods_log_through_fmls_configuration() {
         "format.info.NETWORK_PACKETS",
         "format.warn.NETWORK_PACKETS",
         "log4j.format.NETWORK_PACKETS",
+        "throwable.info.NETWORK_PACKETS",
+        "log4j.message.NETWORK_PACKETS",
         "marker.exists",
     ];
     let expected: String = fs::read_to_string(root.join("tests/logging/neoforge-server.txt"))
