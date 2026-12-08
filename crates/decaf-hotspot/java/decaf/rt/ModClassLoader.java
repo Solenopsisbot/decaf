@@ -366,6 +366,7 @@ public class ModClassLoader extends URLClassLoader {
             // H7: H6's hierarchy queries read the woven class, mixin-added supertypes included.
             inputs.woven(internal, woven);
             sandbox.woven(internal);
+            if (fullFields != null) fullFields.woven(internal);
             hierarchyCache.remove(ClassDesc.ofInternalName(internal));
         }
         Scale.begin();
@@ -584,11 +585,16 @@ public class ModClassLoader extends URLClassLoader {
             public void accept(ClassBuilder clb, ClassElement ce) {
                 if (ce instanceof MethodModel mm && methods.contains(methodKey(mm))) {
                     String source = cls + "#" + mm.methodName().stringValue();
-                    List<Integer> sites = indySites(mm.code().get());
-                    int[] next = {0};
+                    int[] offset = {0};
                     clb.transformMethod(mm, (mb, me) -> {
                         if (me instanceof CodeModel code) {
-                            mb.transformCode(code, (cob, coe) -> rewrite(cob, coe, source, sites, next, sandboxPass));
+                            mb.transformCode(code, (cob, coe) -> {
+                                int siteOffset = offset[0];
+                                if (coe instanceof Instruction ins) {
+                                    offset[0] = advanceOffset(siteOffset, ins);
+                                }
+                                rewrite(cob, coe, source, siteOffset, sandboxPass);
+                            });
                         } else {
                             mb.with(me);
                         }
@@ -609,20 +615,39 @@ public class ModClassLoader extends URLClassLoader {
         return method.methodName().stringValue() + method.methodType().stringValue();
     }
 
+    /** Subclass hook for loader-specific instructions rewritten in {@link #rewrite}. */
+    protected boolean needsCustomRewrite(CodeElement element) {
+        return false;
+    }
+
+    /**
+     * Single-pass scan over every method's bytecode without materializing
+     * {@code CompoundElement.elementList()}. Checks cheap O(1) guards first and short-circuits
+     * once a rewritten instruction is found.
+     */
     protected Set<String> rewrittenMethods(ClassModel cm) {
-        Set<String> methods = new HashSet<>();
+        Set<String> methods = null;
         for (MethodModel mm : cm.methods()) {
-            if (mm.code().isEmpty()) continue;
-            for (CodeElement e : mm.code().get()) {
-                if (e instanceof InvokeInstruction call && fullFields != null && fullFields.routedOwner(call) != null ||
-                        e instanceof FieldInstruction fi && rewritesField(fi) ||
-                        e instanceof InvokeDynamicInstruction idi && isLambda(idi) || sandbox.needs(e)) {
-                    methods.add(methodKey(mm));
-                    break;
+            var opt = mm.code();
+            if (opt.isEmpty()) continue;
+            boolean[] found = {false};
+            opt.get().forEach(e -> {
+                if (found[0]) return;
+                if (sandbox.fastNeeds(e)
+                        || needsCustomRewrite(e)
+                        || e instanceof InvokeDynamicInstruction idi && (isLambda(idi) || sandbox.needsInvokeDynamic(idi))
+                        || e instanceof InvokeInstruction call
+                            && (fullFields != null && fullFields.routedOwner(call) != null || sandbox.needsInvoke(call))
+                        || e instanceof FieldInstruction fi && rewritesField(fi)) {
+                    found[0] = true;
                 }
+            });
+            if (found[0]) {
+                if (methods == null) methods = new HashSet<>();
+                methods.add(methodKey(mm));
             }
         }
-        return methods;
+        return methods == null ? Set.of() : methods;
     }
 
     private final java.util.concurrent.ConcurrentHashMap<String, Boolean> definesItself =
@@ -666,41 +691,32 @@ public class ModClassLoader extends URLClassLoader {
                 && (bsm.methodName().equals("metafactory") || bsm.methodName().equals("altMetafactory"));
     }
 
-    /**
-     * Each invokedynamic's bytecode offset in order, as Decaf's interpreter numbers call
-     * sites (the transform visits them in the same order).
-     */
-    static List<Integer> indySites(CodeModel code) {
-        List<Integer> out = new ArrayList<>();
-        int at = 0;
-        for (CodeElement e : code) {
-            if (!(e instanceof Instruction ins)) continue;
-            if (ins instanceof InvokeDynamicInstruction) out.add(at);
-            int pad = (4 - ((at + 1) % 4)) % 4;
-            if (ins instanceof TableSwitchInstruction ts) {
-                at += 1 + pad + 12 + 4 * (ts.highValue() - ts.lowValue() + 1);
-            } else if (ins instanceof LookupSwitchInstruction ls) {
-                at += 1 + pad + 8 + 8 * ls.cases().size();
-            } else {
-                at += ins.sizeInBytes();
-            }
+    /** Next bytecode offset after {@code ins} at {@code pos}, matching Decaf's interpreter. */
+    private static int advanceOffset(int pos, Instruction ins) {
+        if (ins instanceof TableSwitchInstruction ts) {
+            int pad = (4 - ((pos + 1) % 4)) % 4;
+            return pos + 1 + pad + 12 + 4 * (ts.highValue() - ts.lowValue() + 1);
         }
-        return out;
+        if (ins instanceof LookupSwitchInstruction ls) {
+            int pad = (4 - ((pos + 1) % 4)) % 4;
+            return pos + 1 + pad + 8 + 8 * ls.cases().size();
+        }
+        return pos + ins.sizeInBytes();
     }
 
     static final DirectMethodHandleDesc LAMBDAS = MethodHandleDesc.ofMethod(
             DirectMethodHandleDesc.Kind.STATIC, ClassDesc.ofInternalName("decaf/rt/Lambdas"), "metafactory",
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_Object.arrayType()));
+    private static final DirectMethodHandleDesc SYMBOLIC_BOOTSTRAP = MethodHandleDesc.ofMethod(
+            DirectMethodHandleDesc.Kind.STATIC, ClassDesc.of("decaf.rt.SymbolicCall"), "bootstrap",
+            MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_MethodHandle, CD_String));
 
-    protected void rewrite(CodeBuilder cob, CodeElement coe, String source, List<Integer> sites, int[] next,
+    protected void rewrite(CodeBuilder cob, CodeElement coe, String source, int siteOffset,
             Rewrite.Pass sandboxPass) {
         // A refused constructor can make a local slot unreachable. Keep line numbers.
         if (coe instanceof java.lang.classfile.instruction.LocalVariable ||
                 coe instanceof java.lang.classfile.instruction.LocalVariableType) return;
-        if (sandbox.rewrite(cob, coe)) {
-            if (coe instanceof InvokeDynamicInstruction) next[0]++;
-            return;
-        }
+        if (sandbox.rewrite(cob, coe)) return;
         if (coe instanceof InvokeInstruction call && fullFields != null) {
             String symbolic = fullFields.routedOwner(call);
             if (symbolic == null) { cob.with(coe); return; }
@@ -717,10 +733,7 @@ public class ModClassLoader extends URLClassLoader {
             if (call.opcode() != Opcode.INVOKESTATIC)
                 type = type.insertParameterTypes(0, call.opcode() == Opcode.INVOKESPECIAL
                         ? ClassDesc.ofInternalName(source.substring(0, source.lastIndexOf('#'))) : owner);
-            var bootstrap = MethodHandleDesc.ofMethod(DirectMethodHandleDesc.Kind.STATIC,
-                    ClassDesc.of("decaf.rt.SymbolicCall"), "bootstrap", MethodTypeDesc.of(CD_CallSite,
-                            CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_MethodHandle, CD_String));
-            cob.invokedynamic(DynamicCallSiteDesc.of(bootstrap, call.name().stringValue(), type,
+            cob.invokedynamic(DynamicCallSiteDesc.of(SYMBOLIC_BOOTSTRAP, call.name().stringValue(), type,
                     target, symbolic));
             return;
         }
@@ -745,7 +758,6 @@ public class ModClassLoader extends URLClassLoader {
             return;
         }
         if (coe instanceof InvokeDynamicInstruction idi) {
-            int site = sites.get(next[0]++);
             if (!isLambda(idi)) {
                 cob.with(coe);
                 return;
@@ -753,7 +765,7 @@ public class ModClassLoader extends URLClassLoader {
             List<ConstantDesc> args = new ArrayList<>(idi.bootstrapArgs());
             args.add(sandboxPass.lambda(idi, args));
             args.add(source);
-            args.add(site);
+            args.add(siteOffset);
             args.add(idi.bootstrapMethod().methodName().equals("altMetafactory") ? "alt" : "meta");
             cob.invokedynamic(DynamicCallSiteDesc.of(LAMBDAS, idi.name().stringValue(), idi.typeSymbol(),
                     args.toArray(ConstantDesc[]::new)));

@@ -98,19 +98,37 @@ public final class Rewrite {
     }
 
     public void validate(ClassModel model) {
-        if (model.methods().stream().anyMatch(m -> (m.flags().flagsMask() & ClassFile.ACC_NATIVE) != 0)) {
-            throw Bridge.refuse(model.thisClass().asInternalName() + "#native member");
+        for (var m : model.methods()) {
+            if ((m.flags().flagsMask() & ClassFile.ACC_NATIVE) != 0) {
+                throw Bridge.refuse(model.thisClass().asInternalName() + "#native member");
+            }
         }
     }
 
-    public boolean needs(CodeElement element) {
-        if (placeholderUse(element)) return true; // H2: see placeholderUse
+    /** Cheap O(1) checks that do not require hierarchy resolution or site cache lookups. */
+    public boolean fastNeeds(CodeElement element) {
+        if (placeholderUse(element)) return true;
         return switch (element) {
-            case InvokeInstruction i -> site(i).action != Action.PASS;
             case FieldInstruction f -> consoleField(f) || deniedField(f);
             case TypeCheckInstruction t -> executorCast(t);
             case LoadConstantInstruction c -> unsafeConstant(c.constantValue());
-            case InvokeDynamicInstruction i -> deniedBootstrap(i) || lambdaSite(i) != null;
+            default -> false;
+        };
+    }
+
+    public boolean needsInvoke(InvokeInstruction i) {
+        return site(i).action != Action.PASS;
+    }
+
+    public boolean needsInvokeDynamic(InvokeDynamicInstruction i) {
+        return deniedBootstrap(i) || lambdaSite(i) != null;
+    }
+
+    public boolean needs(CodeElement element) {
+        if (fastNeeds(element)) return true;
+        return switch (element) {
+            case InvokeInstruction i -> needsInvoke(i);
+            case InvokeDynamicInstruction i -> needsInvokeDynamic(i);
             default -> false;
         };
     }
@@ -120,23 +138,29 @@ public final class Rewrite {
     }
 
     public final class Pass {
+        private final ClassModel model;
         private final ClassDesc owner;
         private final boolean isInterface;
         private final int majorVersion;
-        private final Set<String> names = new HashSet<>();
-        private final List<Forwarder> forwarders = new ArrayList<>();
+        private Set<String> names;
+        private List<Forwarder> forwarders;
 
         private Pass(ClassModel model) {
+            this.model = model;
             owner = model.thisClass().asSymbol();
             isInterface = (model.flags().flagsMask() & ClassFile.ACC_INTERFACE) != 0;
             majorVersion = model.majorVersion();
-            model.methods().forEach(m -> names.add(m.methodName().stringValue()));
         }
 
         /** The mod loader retains ownership of the LambdaMetafactory bootstrap and its keys. */
         public String lambda(InvokeDynamicInstruction i, List<ConstantDesc> args) {
             Site site = lambdaSite(i);
             if (site == null) return "";
+            if (names == null) {
+                names = new HashSet<>();
+                for (var m : model.methods()) names.add(m.methodName().stringValue());
+            }
+            if (forwarders == null) forwarders = new ArrayList<>();
             DirectMethodHandleDesc old = (DirectMethodHandleDesc) args.get(1);
             String name;
             int suffix = forwarders.size();
@@ -162,6 +186,7 @@ public final class Rewrite {
         }
 
         public void finish(ClassBuilder builder) {
+            if (forwarders == null || forwarders.isEmpty()) return;
             int access = isInterface && majorVersion < 53 ? ClassFile.ACC_PUBLIC : ClassFile.ACC_PRIVATE;
             for (Forwarder f : forwarders) {
                 builder.withMethodBody(f.name, f.type,
@@ -248,28 +273,6 @@ public final class Rewrite {
     private static final MethodTypeDesc STORE = MethodTypeDesc.of(CD_void, CD_Object.arrayType(), CD_int, CD_Object);
     private static final MethodTypeDesc ARRAYCOPY = MethodTypeDesc.of(CD_void, CD_Object, CD_int, CD_Object, CD_int, CD_int);
     /**
-     * The calls whose reference operands the guard checks first, by owner#name+descriptor, to
-     * how many of the top stack operands are checked (1: the top; 2: the one under it, then
-     * the top; -2: only the one under the top). For {@code append} the top is the argument.
-     * Object's methods are matched by name and descriptor on any owner ({@link #objectCall}).
-     */
-    private static final java.util.Map<String, Integer> CHECKED_CALLS = java.util.Map.ofEntries(
-            java.util.Map.entry("java/lang/System#identityHashCode(Ljava/lang/Object;)I", 1),
-            java.util.Map.entry("java/util/Objects#requireNonNull(Ljava/lang/Object;)Ljava/lang/Object;", 1),
-            java.util.Map.entry("java/util/Objects#requireNonNull(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;", -2),
-            java.util.Map.entry("java/util/Objects#requireNonNull(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;", -2),
-            java.util.Map.entry("java/util/Objects#isNull(Ljava/lang/Object;)Z", 1),
-            java.util.Map.entry("java/util/Objects#nonNull(Ljava/lang/Object;)Z", 1),
-            java.util.Map.entry("java/util/Objects#hashCode(Ljava/lang/Object;)I", 1),
-            java.util.Map.entry("java/util/Objects#toString(Ljava/lang/Object;)Ljava/lang/String;", 1),
-            java.util.Map.entry("java/util/Objects#toString(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;", -2),
-            java.util.Map.entry("java/util/Objects#equals(Ljava/lang/Object;Ljava/lang/Object;)Z", 2),
-            // javac turns a concatenation's non-String operand into a String with
-            // String.valueOf before the indy (JDK 19+), so the bootstrap only sees Strings.
-            java.util.Map.entry("java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;", 1),
-            java.util.Map.entry("java/lang/StringBuilder#append(Ljava/lang/Object;)Ljava/lang/StringBuilder;", 1),
-            java.util.Map.entry("java/lang/StringBuffer#append(Ljava/lang/Object;)Ljava/lang/StringBuffer;", 1));
-    /**
      * {@code -Ddecaf.placeholders.unguarded=true} leaves the guard out, only to measure what
      * it costs. Read once, before any mod class loads (and H6 refuses a mod's
      * {@code System.setProperty}). Part of {@link RewriteCache}'s version.
@@ -305,26 +308,63 @@ public final class Rewrite {
 
     /** {@code getClass}, {@code toString}, {@code hashCode} and {@code equals} through any owner. */
     private static boolean objectCall(InvokeInstruction i) {
-        if (i.opcode() != Opcode.INVOKEVIRTUAL && i.opcode() != Opcode.INVOKEINTERFACE) return false;
-        String key = i.name().stringValue() + i.type().stringValue();
-        return key.equals("getClass()Ljava/lang/Class;") || key.equals("toString()Ljava/lang/String;")
-                || key.equals("hashCode()I") || key.equals("equals(Ljava/lang/Object;)Z");
+        Opcode op = i.opcode();
+        if (op != Opcode.INVOKEVIRTUAL && op != Opcode.INVOKEINTERFACE) return false;
+        var name = i.name();
+        var type = i.type();
+        return name.equalsString("getClass") && type.equalsString("()Ljava/lang/Class;")
+                || name.equalsString("toString") && type.equalsString("()Ljava/lang/String;")
+                || name.equalsString("hashCode") && type.equalsString("()I")
+                || name.equalsString("equals") && type.equalsString("(Ljava/lang/Object;)Z");
     }
 
     /**
      * How many of a call's top operands the guard checks: 1 (the top), 2 (the one under it,
-     * then the top), -2 (only the one under the top), or 0.
+     * then the top), -2 (only the one under the top), or 0. Strict allow-list matching the
+     * exact 13 JDK calls (plus {@link #objectCall}) without per-call string concatenation.
      */
     private static int checkedOperands(InvokeInstruction i) {
         if (objectCall(i)) return i.name().equalsString("equals") ? 2 : 1;
         if (i.opcode() == Opcode.INVOKESPECIAL) return 0;
-        return CHECKED_CALLS.getOrDefault(i.owner().asInternalName() + "#" + i.name().stringValue()
-                + i.type().stringValue(), 0);
+        String owner = i.owner().asInternalName();
+        return switch (owner) {
+            case "java/lang/System" ->
+                    i.name().equalsString("identityHashCode") && i.type().equalsString("(Ljava/lang/Object;)I") ? 1 : 0;
+            case "java/util/Objects" -> {
+                var name = i.name();
+                var type = i.type();
+                if (name.equalsString("requireNonNull")) {
+                    if (type.equalsString("(Ljava/lang/Object;)Ljava/lang/Object;")) yield 1;
+                    if (type.equalsString("(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;")
+                            || type.equalsString("(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;")) {
+                        yield -2;
+                    }
+                    yield 0;
+                }
+                if (name.equalsString("equals") && type.equalsString("(Ljava/lang/Object;Ljava/lang/Object;)Z")) yield 2;
+                if ((name.equalsString("isNull") || name.equalsString("nonNull"))
+                        && type.equalsString("(Ljava/lang/Object;)Z")) yield 1;
+                if (name.equalsString("hashCode") && type.equalsString("(Ljava/lang/Object;)I")) yield 1;
+                if (name.equalsString("toString")) {
+                    if (type.equalsString("(Ljava/lang/Object;)Ljava/lang/String;")) yield 1;
+                    if (type.equalsString("(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;")) yield -2;
+                }
+                yield 0;
+            }
+            case "java/lang/String" ->
+                    i.name().equalsString("valueOf") && i.type().equalsString("(Ljava/lang/Object;)Ljava/lang/String;") ? 1 : 0;
+            case "java/lang/StringBuilder" ->
+                    i.name().equalsString("append") && i.type().equalsString("(Ljava/lang/Object;)Ljava/lang/StringBuilder;") ? 1 : 0;
+            case "java/lang/StringBuffer" ->
+                    i.name().equalsString("append") && i.type().equalsString("(Ljava/lang/Object;)Ljava/lang/StringBuffer;") ? 1 : 0;
+            default -> 0;
+        };
     }
 
     private static boolean arraycopy(InvokeInstruction i) {
-        return i.opcode() == Opcode.INVOKESTATIC && i.owner().asInternalName().equals("java/lang/System")
+        return i.opcode() == Opcode.INVOKESTATIC
                 && i.name().equalsString("arraycopy")
+                && i.owner().asInternalName().equals("java/lang/System")
                 && i.type().equalsString("(Ljava/lang/Object;ILjava/lang/Object;II)V");
     }
 
@@ -443,7 +483,23 @@ public final class Rewrite {
         return site.action == Action.PASS ? null : site;
     }
 
+    private static final Site PASS_SITE = new Site("", "", "", Action.PASS, 0);
+
     private Site site(String owner, String name, String descriptor, int kind) {
+        // Strict allow-list fast-path: JDK and array owners have no class-input dependencies
+        // and never consult `shapes` or `chains`, matching `resolve()` exactly while avoiding
+        // `Member`/`Resolution` allocations and `ConcurrentHashMap` traffic on ~55% of calls.
+        boolean jdk = Policy.jdk(owner);
+        if (jdk || owner.startsWith("[")) {
+            Action action = Policy.direct(owner, name, descriptor);
+            if (action == Action.PASS) {
+                if (kind == 0 && jdk && GatedMembers.interfaceSelects(owner, name, descriptor)) {
+                    return new Site(owner, name, descriptor, Action.SELECT, 0);
+                }
+                return PASS_SITE;
+            }
+            return new Site(owner, name, descriptor, action, kind);
+        }
         Member member = new Member(owner, name, descriptor, kind);
         Resolution result = sites.computeIfAbsent(member, this::resolve);
         inputs.dependAll(result.inputs);
@@ -482,14 +538,13 @@ public final class Rewrite {
         // an invokespecial ({@code super.parallelStream()} in a subclass of the target)
         // reaches an inherited default the same way. A static call cannot: interface statics
         // are not inherited, and a mixin cannot change a class's superclass.
-        if (member.kind != 1 && chain.inputs.stream().anyMatch(inputs::keptTarget)
+        if (member.kind != 1 && anyKeptTarget(chain.inputs)
                 && declaration(owner, key, new HashSet<>(), dependencies).isEmpty()) {
             return new Resolution(new Site(owner, name, descriptor, Action.COUNT, member.kind),
                     Set.copyOf(dependencies));
         }
         boolean monitor = name.equals("wait") || name.equals("notify") || name.equals("notifyAll");
-        if (monitor || chain.gatedOwners.stream().anyMatch(parent ->
-                Policy.direct(parent, name, descriptor) != Action.PASS)) {
+        if (monitor || anyGatedParent(chain.gatedOwners, name, descriptor)) {
             String declared = declaration(owner, key, new HashSet<>(), dependencies);
             if (!declared.isEmpty()) {
                 Action inherited = Policy.direct(declared, name, descriptor);
@@ -501,6 +556,21 @@ public final class Rewrite {
             site = new Site(owner, name, descriptor, Action.SELECT, 0);
         }
         return new Resolution(site, Set.copyOf(dependencies));
+    }
+
+    private boolean anyKeptTarget(Set<String> chainInputs) {
+        for (String t : chainInputs) {
+            if (inputs.keptTarget(t)) return true;
+        }
+        return false;
+    }
+
+    private static boolean anyGatedParent(Set<String> gatedOwners, String name, String descriptor) {
+        if (gatedOwners.isEmpty()) return false;
+        for (String parent : gatedOwners) {
+            if (Policy.direct(parent, name, descriptor) != Action.PASS) return true;
+        }
+        return false;
     }
 
     /**
@@ -626,25 +696,43 @@ public final class Rewrite {
         String name = b.methodName();
         if (isLambda(b)) {
             List<ConstantDesc> args = i.bootstrapArgs();
-            return args.size() < 3 || !(args.get(1) instanceof DirectMethodHandleDesc h) ||
-                    switch (h.kind()) {
-                        case GETTER, SETTER, STATIC_GETTER, STATIC_SETTER -> true;
-                        default -> args.stream().anyMatch(a -> a != h && unsafeConstant(a));
-                    };
+            if (args.size() < 3 || !(args.get(1) instanceof DirectMethodHandleDesc h)) return true;
+            return switch (h.kind()) {
+                case GETTER, SETTER, STATIC_GETTER, STATIC_SETTER -> true;
+                default -> {
+                    for (ConstantDesc a : args) {
+                        if (a != h && unsafeConstant(a)) yield true;
+                    }
+                    yield false;
+                }
+            };
         }
         if (owner.equals("Ljava/lang/runtime/ObjectMethods;") && name.equals("bootstrap")) {
             // Record object methods are allowed to read the record's own fields.
-            return i.bootstrapArgs().stream().anyMatch(a -> a instanceof DynamicConstantDesc<?> ||
-                    a instanceof DirectMethodHandleDesc h && h.kind() != DirectMethodHandleDesc.Kind.GETTER);
+            for (ConstantDesc a : i.bootstrapArgs()) {
+                if (a instanceof DynamicConstantDesc<?>
+                        || a instanceof DirectMethodHandleDesc h && h.kind() != DirectMethodHandleDesc.Kind.GETTER) {
+                    return true;
+                }
+            }
+            return false;
         }
         if (owner.equals("Ljava/lang/runtime/SwitchBootstraps;") && name.equals("typeSwitch")) {
-            return i.bootstrapArgs().stream().anyMatch(arg -> unsafeConstant(arg) && !enumLabel(arg));
+            for (ConstantDesc arg : i.bootstrapArgs()) {
+                if (unsafeConstant(arg) && !enumLabel(arg)) return true;
+            }
+            return false;
         }
-        return !(owner.equals("Ljava/lang/invoke/StringConcatFactory;") &&
-                (name.equals("makeConcat") || name.equals("makeConcatWithConstants")) ||
-                owner.equals("Ljava/lang/runtime/SwitchBootstraps;") &&
-                (name.equals("typeSwitch") || name.equals("enumSwitch"))) ||
-                i.bootstrapArgs().stream().anyMatch(Rewrite::unsafeConstant);
+        if (!(owner.equals("Ljava/lang/invoke/StringConcatFactory;")
+                && (name.equals("makeConcat") || name.equals("makeConcatWithConstants"))
+                || owner.equals("Ljava/lang/runtime/SwitchBootstraps;")
+                && (name.equals("typeSwitch") || name.equals("enumSwitch")))) {
+            return true;
+        }
+        for (ConstantDesc arg : i.bootstrapArgs()) {
+            if (unsafeConstant(arg)) return true;
+        }
+        return false;
     }
 
     private static boolean enumLabel(ConstantDesc label) {
