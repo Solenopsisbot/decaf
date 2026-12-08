@@ -21,9 +21,49 @@ import java.util.List;
  * A plain case builds the candidate Fabric's discovery builds for a jar in the mods folder
  * (`createPlain` over the jar's real path, `LoaderUtil.normalizeExistingPath`); a nested case
  * builds a Jar-in-Jar candidate (`createNested` with the zip entry name, one parent added).
+ *
+ * Two other modes, each taking the whole argument list:
+ *   shape   CLASS...  one line per class, as tests/modmeta/shapes.txt pins it: modifiers,
+ *                     superclass, interfaces, and the class declaring equals, hashCode and
+ *                     toString. Classes are loaded without initialization, so the same mode
+ *                     reads the production shim jar.
+ *   version TEXT...   one line per text: the class and `toString` Fabric's version parser
+ *                     (`VersionParser.parse(text, false)`, as V1ModMetadataParser calls it) makes
+ *                     of it, or `throws`.
  */
 public final class Oracle {
     public static void main(String[] args) throws Throwable {
+        if (args.length > 0 && args[0].equals("shape")) {
+            for (int i = 1; i < args.length; i++) {
+                Class<?> c = Class.forName(args[i], false, Oracle.class.getClassLoader());
+                StringBuilder interfaces = new StringBuilder();
+                for (Class<?> each : c.getInterfaces()) {
+                    interfaces.append(interfaces.length() == 0 ? "" : ",").append(each.getName());
+                }
+                System.out.println(c.getName() + " [" + java.lang.reflect.Modifier.toString(c.getModifiers())
+                        + "] extends " + c.getSuperclass().getName() + " implements [" + interfaces + "]"
+                        + " equals@" + c.getMethod("equals", Object.class).getDeclaringClass().getName()
+                        + " hashCode@" + c.getMethod("hashCode").getDeclaringClass().getName()
+                        + " toString@" + c.getMethod("toString").getDeclaringClass().getName());
+            }
+            return;
+        }
+        if (args.length > 0 && args[0].equals("version")) {
+            Method parseVersion = Class.forName("net.fabricmc.loader.impl.util.version.VersionParser")
+                    .getMethod("parse", String.class, boolean.class);
+            for (int i = 1; i < args.length; i++) {
+                String line;
+                try {
+                    net.fabricmc.loader.api.Version v =
+                            (net.fabricmc.loader.api.Version) parseVersion.invoke(null, args[i], false);
+                    line = v.getClass().getSimpleName() + " " + v; // what ModContainerImpl.toString formats
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    line = "throws";
+                }
+                System.out.println("[" + args[i] + "] " + line);
+            }
+            return;
+        }
         Class<?> parser = Class.forName("net.fabricmc.loader.impl.metadata.ModMetadataParser");
         Class<?> vo = Class.forName("net.fabricmc.loader.impl.metadata.VersionOverrides");
         Class<?> dov = Class.forName("net.fabricmc.loader.impl.metadata.DependencyOverrides");

@@ -11,7 +11,22 @@
 //!    same jars at the same paths, and throws if they differ from the oracle's. The launch must
 //!    be `ran-clean` with nothing counted.
 //! 3. `probe.Counted` takes what stays counted (`getVersion` without an exact `Version` shim, a
-//!    built-in mod's metadata, a path) and the launch must count exactly those.
+//!    built-in mod's metadata, a path, the metadata of a document with a duplicated root key, the
+//!    `toString` of a container whose version Fabric would re-spell) and the launch must count
+//!    exactly those.
+//!
+//! The probe also checks, before anything else touches them, that a loader object keeps its
+//! identity under allocation pressure (no `System.gc()`), and that
+//! `EntrypointContainer.getProvider()` is the very `ModContainerImpl` `getModContainer` and
+//! `getAllMods` give.
+//!
+//! Two more tests read the real loader through the oracle:
+//! * `every_loader_exact_shim_matches_the_real_loader`: each class of the exact-shim allow-list
+//!   (`loader/exact.rs`) has `tests/modmeta/shapes.txt`'s shape in the real loader jar and in the
+//!   production shim jar.
+//! * `the_version_classifier_agrees_with_fabrics_parser`: wherever
+//!   `fabric_version_display_class` names a class, Fabric's parser makes that class and prints
+//!   the text unchanged.
 //!
 //! Inputs (skipped without them, failed with `DECAF_REQUIRE_MODMETA=1`):
 //! * `DECAF_FABRIC_LOADER_JAR`: `fabric-loader-0.20.1.jar` (sha256 `d0c5a082…5110ad`, the 26.3
@@ -109,6 +124,57 @@ fn case(name: &str) -> Vec<u8> {
     fs::read(Path::new(CASES).join("cases").join(name)).unwrap()
 }
 
+/// A fresh work directory under the temp dir, removed on drop.
+fn work(tag: &str) -> Work {
+    let work =
+        Work(std::env::temp_dir().join(format!("decaf-modmeta-{tag}-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+    work
+}
+
+/// `Oracle.java` and `Lines.java`, compiled against the real loader into `work/oracle`.
+fn compile_oracle(work: &Path, loader: &str) -> PathBuf {
+    let classes = work.join("oracle");
+    javac(
+        &["-cp", loader],
+        &[
+            Path::new(CASES).join("Oracle.java"),
+            Path::new(CASES).join("Lines.java"),
+        ],
+        &classes,
+    );
+    classes
+}
+
+/// The oracle's output over `args`, with `cp` after its own classes, run in `work`. The
+/// loader's own log lines (`[hh:mm:ss] [WARN] ...`, e.g. the non-semver `abc` warning) share
+/// stdout and carry a timestamp: dropped.
+fn oracle_output(work: &Path, classes: &Path, cp: &str, args: &[String]) -> String {
+    // `stdout.encoding` pins UTF-8 whatever the box's locale (a POSIX locale prints `é` as `?`).
+    let oracle = Command::new("java")
+        .arg("-Dstdout.encoding=UTF-8")
+        .arg("-cp")
+        .arg(format!("{}:{cp}", classes.display()))
+        .arg("Oracle")
+        .args(args)
+        // The loader writes `fabricloader.log` to its working directory: keep it out of the tree.
+        .current_dir(work)
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    String::from_utf8(oracle.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !is_loader_log(line))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 /// The oracle's arguments for the cases `expected.txt` holds, with `mods` as the jar folder.
 fn oracle_args(mods: &Path) -> Vec<String> {
     let cases = Path::new(CASES).join("cases");
@@ -181,8 +247,7 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
     let Some(inputs) = inputs() else {
         return;
     };
-    let work = Work(std::env::temp_dir().join(format!("decaf-modmeta-{}", std::process::id())));
-    let _ = fs::remove_dir_all(&work.0);
+    let work = work("probe");
     let mods = work.0.join("mods");
     fs::create_dir_all(&mods).unwrap();
     let mods = fs::canonicalize(&mods).unwrap();
@@ -194,50 +259,22 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
         ("minimal.jar", "minimal.json"),
         ("emptyname.jar", "emptyname.json"),
         ("client.jar", "client.json"),
+        // `2026.01.05`: Fabric prints the container as `modmeta_zeros 2026.1.5`, so its
+        // `toString` is counted.
+        ("zeros.jar", "zeros.json"),
+        // Two root `custom` keys: Fabric merges them, so the document is not exact.
+        ("dup.jar", "dup.json"),
     ] {
         fs::write(mods.join(file), jar(&[("fabric.mod.json", case(json))])).unwrap();
     }
 
     // 1. The real loader's answers, pinned.
-    let oracle_classes = work.0.join("oracle");
-    javac(
-        &["-cp", loader],
-        &[
-            Path::new(CASES).join("Oracle.java"),
-            Path::new(CASES).join("Lines.java"),
-        ],
-        &oracle_classes,
-    );
+    let oracle_classes = compile_oracle(&work.0, loader);
     // `full.jar` is written below with the probe's classes; the oracle needs only its path.
     fs::write(mods.join("full.jar"), b"").unwrap();
     let run_oracle = |args: Vec<String>| -> String {
-        // `stdout.encoding` pins UTF-8 whatever the box's locale (a POSIX locale prints `é` as
-        // `?`).
-        let oracle = Command::new("java")
-            .arg("-Dstdout.encoding=UTF-8")
-            .arg("-cp")
-            .arg(format!("{}:{loader}", oracle_classes.display()))
-            .arg("Oracle")
-            .args(args)
-            // The loader writes `fabricloader.log` to its working directory: keep it out of the
-            // tree.
-            .current_dir(&work.0)
-            .output()
-            .unwrap();
-        assert!(
-            oracle.status.success(),
-            "{}",
-            String::from_utf8_lossy(&oracle.stderr)
-        );
-        // The loader's own log lines (`[hh:mm:ss] [WARN] ...`, e.g. the non-semver `abc`
-        // warning) share stdout and carry a timestamp: dropped.
-        String::from_utf8(oracle.stdout)
-            .unwrap()
+        oracle_output(&work.0, &oracle_classes, loader, &args)
             .replace(mods.to_str().unwrap(), "MODS")
-            .lines()
-            .filter(|line| !is_loader_log(line))
-            .map(|line| format!("{line}\n"))
-            .collect()
     };
     let oracle = run_oracle(oracle_args(&mods));
     assert_eq!(
@@ -276,6 +313,37 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
         "{loader_lines}"
     );
 
+    // Why the two extra cases are not exact: Fabric re-spells `2026.01.05`, and merges the two
+    // `custom` objects (serde would keep only the last).
+    let extra = run_oracle(
+        [("zeros", "zeros"), ("dup", "dup")]
+            .iter()
+            .flat_map(|(name, file)| {
+                [
+                    "plain".to_owned(),
+                    (*name).to_owned(),
+                    Path::new(CASES)
+                        .join("cases")
+                        .join(format!("{file}.json"))
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                    mods.join(format!("{file}.jar"))
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                ]
+            })
+            .collect(),
+    );
+    for line in [
+        "zeros container.toString = modmeta_zeros 2026.1.5\n",
+        "dup meta.containsCustomValue(modmenu) = true\n",
+        "dup meta.containsCustomValue(a) = true\n",
+    ] {
+        assert!(extra.contains(line), "{line}{extra}");
+    }
+
     // 2. The probe: what HotSpot answers must be the oracle's lines for the cases the launch
     // holds (`client` is skipped on a dedicated server), less `getVersion`'s (counted until the
     // version crosses as `SemanticVersionImpl`), with the real paths back in.
@@ -298,9 +366,57 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
             r#"package probe;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
+import java.lang.ref.WeakReference;
 public class Probe implements ModInitializer {{
     static final String EXPECTED = {expected:?};
+    public static Object sink;
+    /// The loader objects of a container nothing has touched yet, held only weakly (and as
+    /// `WeakHashMap` keys), with a control object as young as they are.
+    static WeakReference<?>[] mint(java.util.Map<Object, Boolean> weak) {{
+        var c = FabricLoader.getInstance().getModContainer("modmeta_min").get();
+        Object m = c.getMetadata(), o = c.getOrigin();
+        weak.put(c, true); weak.put(m, true); weak.put(o, true);
+        return new WeakReference<?>[] {{new WeakReference<>(c), new WeakReference<>(m),
+                new WeakReference<>(o), new WeakReference<>(new Object())}};
+    }}
+    /// Fabric keeps every container, metadata and origin for the JVM's lifetime: once ordinary
+    /// allocation has collected the control, each must still be the object the loader answers.
+    static void identity() {{
+        var weak = new java.util.WeakHashMap<Object, Boolean>();
+        var refs = mint(weak);
+        for (int i = 0; refs[3].get() != null; i++) {{
+            if (i == 1_000_000) throw new AssertionError("no collection under allocation pressure");
+            sink = new byte[1 << 16];
+        }}
+        sink = null;
+        var c = FabricLoader.getInstance().getModContainer("modmeta_min").get();
+        if (refs[0].get() != c || refs[1].get() != c.getMetadata() || refs[2].get() != c.getOrigin())
+            throw new AssertionError("a loader object was collected or minted again");
+        if (weak.size() != 3 || !weak.containsKey(c) || !weak.containsKey(c.getMetadata())
+                || !weak.containsKey(c.getOrigin()))
+            throw new AssertionError("WeakHashMap lost a loader object: " + weak.size());
+    }}
+    /// `getProvider()` (declared `ModContainer`) is the container itself, asked before anything
+    /// else fetches this mod's container.
+    static void provider() {{
+        var loader = FabricLoader.getInstance();
+        int n = 0;
+        for (var entry : loader.getEntrypointContainers("main", ModInitializer.class)) {{
+            var p = entry.getProvider();
+            if (!p.getClass().getName().equals("net.fabricmc.loader.impl.ModContainerImpl"))
+                throw new AssertionError("provider " + p.getClass().getName());
+            if (p != loader.getModContainer(p.getMetadata().getId()).get())
+                throw new AssertionError("provider is not getModContainer's");
+            boolean listed = false;
+            for (var c : loader.getAllMods()) listed |= c == p;
+            if (!listed) throw new AssertionError("provider is not in getAllMods");
+            n++;
+        }}
+        if (n == 0) throw new AssertionError("no main entrypoint");
+    }}
     @Override public void onInitialize() {{
+        identity();
+        provider();
         StringBuilder actual = new StringBuilder();
         String[][] cases = {{{{"full", "modmeta_full"}}, {{"minimal", "modmeta_min"}},
                 {{"emptyname", "modmeta_empty"}}, {{"lib", "modmeta_lib"}}}};
@@ -346,6 +462,13 @@ public class Counted implements DedicatedServerModInitializer {
         kept = loader.getModContainer("modmeta_full").get().getRootPaths();
         kept = loader.getModContainer("fabricloader").get().getOrigin();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
+        kept = loader.getModContainer("modmeta_dup").get().getMetadata().getContact();
+        // A counted `String` cannot be a placeholder: the call throws once counted.
+        try {
+            kept = loader.getModContainer("modmeta_zeros").get().toString();
+        } catch (Throwable counted) {
+            kept = counted;
+        }
     }
 }"#,
     )
@@ -375,10 +498,16 @@ public class Counted implements DedicatedServerModInitializer {
         ));
     }
     fs::write(mods.join("full.jar"), jar(&entries)).unwrap();
-    let jars: Vec<PathBuf> = ["full.jar", "minimal.jar", "emptyname.jar"]
-        .iter()
-        .map(|name| mods.join(name))
-        .collect();
+    let jars: Vec<PathBuf> = [
+        "full.jar",
+        "minimal.jar",
+        "emptyname.jar",
+        "zeros.jar",
+        "dup.jar",
+    ]
+    .iter()
+    .map(|name| mods.join(name))
+    .collect();
 
     let report = launch(&inputs, "main", &jars);
     assert_eq!(report["verdict"], "ran-clean", "{report}");
@@ -414,7 +543,113 @@ public class Counted implements DedicatedServerModInitializer {
                     .to_owned(),
                 1
             ),
+            (
+                "net/fabricmc/loader/impl/metadata/V1ModMetadata#getContact()Lnet/fabricmc/loader/api/metadata/ContactInformation;"
+                    .to_owned(),
+                1
+            ),
+            (
+                "net/fabricmc/loader/impl/ModContainerImpl#toString()Ljava/lang/String;".to_owned(),
+                1
+            ),
         ]),
         "{report}"
     );
+}
+
+/// Each class of the exact-shim allow-list has the same shape in the real loader and in the
+/// production shim jar: `tests/modmeta/shapes.txt`, which `loader/exact.rs` also pins the list's
+/// `final` and overrides to.
+#[test]
+fn every_loader_exact_shim_matches_the_real_loader() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("shape");
+    let loader = inputs.loader.to_str().unwrap();
+    let classes = compile_oracle(&work.0, loader);
+    let mut args = vec!["shape".to_owned()];
+    args.extend(
+        decaf_hotspot::LOADER_EXACT_SHIMS
+            .iter()
+            .map(|shim| shim.class.replace('/', ".")),
+    );
+    let pinned = fs::read_to_string(Path::new(CASES).join("shapes.txt")).unwrap();
+    assert_eq!(
+        oracle_output(&work.0, &classes, loader, &args),
+        pinned,
+        "the real loader"
+    );
+    // The production shim jar first on the class path: the classes a mod is handed.
+    assert_eq!(
+        oracle_output(&work.0, &classes, &inputs.cp, &args),
+        pinned,
+        "the production shims"
+    );
+}
+
+/// Wherever `fabric_version_display_class` names a class, Fabric's parser (as
+/// `V1ModMetadataParser` calls it) makes that class and prints the text unchanged, so a
+/// container's `toString` is the text as written. Everything else is counted.
+#[test]
+fn the_version_classifier_agrees_with_fabrics_parser() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let texts = [
+        "1.0.0",
+        "0.20.1",
+        "1",
+        "10.0",
+        "1.2.3+build.4",
+        "1.0.0-rc.1+build.5",
+        "1.0.0-beta-2",
+        "1.0.0-01",
+        "1.0.0-rc.01",
+        "2.3.3+26.3.x",
+        "999999999.0",
+        "2026.01.05",
+        "2026.1.5",
+        "01",
+        "1234567890.0",
+        "abc",
+        "Abc",
+        "x",
+        "X",
+        "v1.0.0",
+        "1.x",
+        "1..0",
+        "1.0.0-",
+        "1.0.0+",
+        "1.0.0-rc..1",
+        "1.0.0-r_c",
+        "1.0.0+a+b",
+        "",
+    ];
+    let work = work("version");
+    let loader = inputs.loader.to_str().unwrap();
+    let classes = compile_oracle(&work.0, loader);
+    let args: Vec<String> = std::iter::once("version")
+        .chain(texts)
+        .map(str::to_owned)
+        .collect();
+    let out = oracle_output(&work.0, &classes, loader, &args);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), texts.len(), "{out}");
+    let mut exact = 0;
+    for (text, line) in texts.iter().zip(&lines) {
+        let Some(class) = horizon_native_java::fabric_version_display_class(text) else {
+            continue;
+        };
+        let simple = class.rsplit('/').next().unwrap();
+        assert_eq!(*line, format!("[{text}] {simple} {text}"), "{out}");
+        exact += 1;
+    }
+    assert!(exact >= 10, "{out}");
+    // The review's cases: Fabric re-spells leading zeros, and refuses an empty version.
+    assert!(
+        lines.contains(&"[2026.01.05] SemanticVersionImpl 2026.1.5"),
+        "{out}"
+    );
+    assert!(lines.contains(&"[] throws"), "{out}");
 }
