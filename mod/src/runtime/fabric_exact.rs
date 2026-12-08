@@ -164,12 +164,23 @@ impl FabricExactMod {
     /// The mod read from its jar's `fabric.mod.json` bytes, or `None` for a document Decaf's
     /// reader does not take (strict JSON) or that is not schema 1 with this `id`: those stay
     /// counted, since Fabric's lenient reader or its V0 parser would build something else.
+    ///
+    /// Two more documents are not exact:
+    /// - an empty `version`: `VersionParser.parse` throws on it ("Version must be a non-empty
+    ///   string!") and Fabric does not load the mod;
+    /// - a root key that appears twice: `V1ModMetadataParser` reads every occurrence (a second
+    ///   `custom` merges into the first, a second `name` replaces it), while the parsed
+    ///   `serde_json::Value` keeps only the last ([`root_keys_unique`]).
     pub fn from_bytes(id: &str, bytes: &[u8], origin: FabricExactOrigin) -> Option<Self> {
         let document: serde_json::Value = serde_json::from_slice(bytes).ok()?;
         let fields = document.as_object()?;
         (fields.get("schemaVersion")?.as_i64()? == 1
             && fields.get("id")?.as_str()? == id
-            && fields.get("version")?.is_string())
+            && fields
+                .get("version")?
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+            && root_keys_unique(bytes)?)
         .then_some(Self {
             document,
             origin: Some(origin),
@@ -199,13 +210,93 @@ impl NativeJar {
 }
 
 /// The metadata handle's class: its key is `[id]` for a `V1ModMetadata` and `[id, "builtin"]`
-/// for a `BuiltinMetadataWrapper` ([`metadata`]).
+/// for a `BuiltinMetadataWrapper` ([`metadata`]). The key is read back as its markers, so an id
+/// that itself ends in `builtin` cannot change the class.
 pub(crate) fn metadata_class(key: &str) -> &'static str {
-    if key.ends_with(&format!(",{}", crate::runtime::value_marker(&text(BUILTIN_TAG)))) {
+    let builtin = crate::runtime::split_capture_markers(key).is_ok_and(|markers| {
+        markers.len() == 2
+            && crate::runtime::parse_value_marker(&markers[1]).is_ok_and(|tag| tag == text(BUILTIN_TAG))
+    });
+    if builtin {
         BUILTIN_METADATA_WRAPPER
     } else {
         V1_MOD_METADATA
     }
+}
+
+/// Whether every key of the root object of `bytes` (already parsed as strict JSON) appears
+/// once, compared as decoded strings (`"a"` and `"\u0061"` are one key). `None` when `bytes`
+/// is not a JSON object. A small scanner, not a parser: the document is known to be valid.
+fn root_keys_unique(bytes: &[u8]) -> Option<bool> {
+    let mut seen = BTreeSet::new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                // The string's end: the next `"` not escaped by a `\`.
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                let end = (i + 1).min(bytes.len());
+                // A key is a depth-1 string followed (after whitespace) by `:`.
+                let mut j = end;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if depth == 1 && bytes.get(j) == Some(&b':') {
+                    let key: String = serde_json::from_slice(&bytes[start..end]).ok()?;
+                    if !seen.insert(key) {
+                        return Some(false);
+                    }
+                }
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(true)
+}
+
+/// The `Version` class Fabric Loader 0.20.1's `VersionParser.parse(text, false)` builds for
+/// `text`, for the texts whose `toString` is `text` itself, or `None` where Decaf cannot be
+/// sure (that text's `toString` is then counted). No parser: two conservative shapes, both
+/// checked against the real loader on every run (`crates/decaf-hotspot/tests/fabric_modmeta.rs`):
+/// - `SemanticVersionImpl`, whose `toString` is `buildFriendlyName()` (components joined by
+///   `.`, then `-prerelease`, then `+build`): one or more components of 1 to 9 digits without
+///   a leading zero (so `parseInt` gives the text back; `"2026.01.05"` prints `2026.1.5` and is
+///   left out), then optional `-` and `+` parts of dot-separated `[0-9A-Za-z-]` identifiers;
+/// - `StringVersion`, whose `toString` is the text: letters only (no digit, so no component
+///   parses), other than `x` (a wildcard component).
+pub fn fabric_version_display_class(text: &str) -> Option<&'static str> {
+    fn identifiers(part: &str) -> bool {
+        part.split('.')
+            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    }
+    let (rest, build) = match text.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
+        None => (text, None),
+    };
+    let (core, prerelease) = match rest.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (rest, None),
+    };
+    let components = core.split('.').all(|c| {
+        (1..=9).contains(&c.len())
+            && c.bytes().all(|b| b.is_ascii_digit())
+            && (c == "0" || !c.starts_with('0'))
+    });
+    if components && prerelease.is_none_or(identifiers) && build.is_none_or(identifiers) {
+        return Some("net/fabricmc/loader/impl/util/version/SemanticVersionImpl");
+    }
+    if !text.is_empty() && text != "x" && text.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Some("net/fabricmc/loader/impl/util/version/StringVersion");
+    }
+    None
 }
 pub(crate) fn origin_class(_: &str) -> &'static str {
     MOD_ORIGIN_IMPL
@@ -306,12 +397,15 @@ impl StdHost {
     }
 
     /// The version text a container's `toString` may show (`"%s %s"` of the id and
-    /// `info.getVersion()`, whose `toString` is the text as written for both
-    /// `SemanticVersionImpl` and `StringVersion`): only an exact mod's, in exact mode.
+    /// `info.getVersion()`): only an exact mod's, in exact mode, and only where the version's
+    /// `toString` is surely the text as written ([`fabric_version_display_class`]). Any other
+    /// container's `toString` is counted.
     pub(crate) fn exact_container_version(&self, id: &str) -> Option<Option<String>> {
         self.fabric_exact.as_ref().map(|mods| {
             mods.get(id)
-                .and_then(|exact| exact.document["version"].as_str().map(str::to_owned))
+                .and_then(|exact| exact.document["version"].as_str())
+                .filter(|text| fabric_version_display_class(text).is_some())
+                .map(str::to_owned)
         })
     }
 
@@ -978,8 +1072,85 @@ mod tests {
             br#"{"schemaVersion":1,"id":"b","version":"1.0.0"}"#,
             br#"{"schemaVersion":1,"id":"a","version":1}"#,
             b"{\"schemaVersion\":1,\"id\":\"a\",\"version\":\"1.0.0\",\"description\":\"tab\there\"}",
+            // Fabric throws on an empty version and does not load the mod.
+            br#"{"schemaVersion":1,"id":"a","version":""}"#,
+            // A duplicated root key: Fabric merges a second `custom`, serde keeps the last.
+            br#"{"schemaVersion":1,"id":"a","version":"1.0.0","custom":{"x":1},"custom":{"y":2}}"#,
+            br#"{"schemaVersion":1,"id":"a","version":"1.0.0","name":"A","n\u0061me":"B"}"#,
         ] {
-            assert!(FabricExactMod::from_bytes("a", bytes, origin.clone()).is_none());
+            assert!(
+                FabricExactMod::from_bytes("a", bytes, origin.clone()).is_none(),
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        // A repeated key below the root is not a root key, nor is a string value that looks
+        // like one.
+        for bytes in [
+            &br#"{"schemaVersion":1,"id":"a","version":"1.0.0","custom":{"k":{"id":1,"id":2}}}"#[..],
+            br#"{"schemaVersion":1,"id":"a","version":"1.0.0","description":"id\":\"x","authors":["id"]}"#,
+            br#"{"schemaVersion":1,"id":"a","version":"1.0.0","custom":{"q":["schemaVersion"]}}"#,
+        ] {
+            assert!(
+                FabricExactMod::from_bytes("a", bytes, origin.clone()).is_some(),
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    /// The version texts whose `toString` is surely the text, and the class Fabric builds.
+    #[test]
+    fn version_display_class_is_conservative() {
+        let semantic = Some("net/fabricmc/loader/impl/util/version/SemanticVersionImpl");
+        let string = Some("net/fabricmc/loader/impl/util/version/StringVersion");
+        for text in [
+            "1.0.0",
+            "0.20.1",
+            "2.3.3+26.3.x",
+            "1.0.0-beta.1+b-2",
+            "26",
+            "1.2.3.4",
+        ] {
+            assert_eq!(fabric_version_display_class(text), semantic, "{text}");
+        }
+        assert_eq!(fabric_version_display_class("abc"), string);
+        for text in [
+            "",
+            "x",
+            "2026.01.05",
+            "01",
+            "1..0",
+            "1.0.",
+            ".1",
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0-a..b",
+            "1.0.0+b+c",
+            "v1.0.0",
+            "1.x",
+            "1234567890",
+            "1.0 ",
+            "1.0.0-be_ta",
+            "é",
+        ] {
+            assert_eq!(fabric_version_display_class(text), None, "{text:?}");
+        }
+    }
+
+    /// The metadata class reads the key's markers: an id spelled like the tag is still V1.
+    #[test]
+    fn metadata_class_reads_the_key() {
+        for (value, class) in [
+            (metadata("builtin", false), V1_MOD_METADATA),
+            (metadata("a,builtin", false), V1_MOD_METADATA),
+            (metadata("minecraft", true), BUILTIN_METADATA_WRAPPER),
+            (metadata("builtin", true), BUILTIN_METADATA_WRAPPER),
+        ] {
+            let Value::Host(handle) = &value else {
+                panic!()
+            };
+            assert_eq!(handle.class(), Some(class), "{value:?}");
         }
     }
 

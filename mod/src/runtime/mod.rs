@@ -104,7 +104,7 @@ mod fabric_block_api;
 mod fabric_builtin_pack;
 mod fabric_creative_tab;
 mod fabric_exact;
-pub use fabric_exact::{FabricExactMod, FabricExactOrigin};
+pub use fabric_exact::{FabricExactMod, FabricExactOrigin, fabric_version_display_class};
 mod fabric_mods;
 mod fabric_registry;
 mod fabric_resource_conditions;

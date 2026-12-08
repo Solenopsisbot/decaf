@@ -1838,6 +1838,69 @@ mod tests {
         assert_eq!(selected[0].jar.fabric_id.as_deref(), Some("shared-lib"));
     }
 
+    /// Every jar that bundles the same nested bytes is one of its direct parents, once, in the
+    /// order the walk met it: across root jars (`selected_fabric_archives_with_parents`'s merge)
+    /// and within one root's walk (`discover`'s by-hash merge). A NESTED origin is answered only
+    /// for a single parent (`loader/fabric.rs`), so a lost parent would answer a wrong origin.
+    #[test]
+    fn a_nested_archive_keeps_every_direct_parent() {
+        let fabric = |id: &str, jars: &str| {
+            format!(r#"{{"schemaVersion":1,"id":"{id}","version":"1","jars":[{jars}]}}"#)
+        };
+        let leaf = zip_bytes(&jar(&[("fabric.mod.json", fabric("leaf", "").as_bytes())]));
+        let shared = zip_bytes(&jar(&[(
+            "fabric.mod.json",
+            fabric("shared", "").as_bytes(),
+        )]));
+        let only = zip_bytes(&jar(&[("fabric.mod.json", fabric("only", "").as_bytes())]));
+        let mid = |id: &str| {
+            zip_bytes(&jar(&[
+                (
+                    "fabric.mod.json",
+                    fabric(id, r#"{"file":"META-INF/jars/leaf.jar"}"#).as_bytes(),
+                ),
+                ("META-INF/jars/leaf.jar", &leaf),
+            ]))
+        };
+        let (mid_a, mid_b) = (mid("mid-a"), mid("mid-b"));
+        let first = jar(&[
+            (
+                "fabric.mod.json",
+                fabric(
+                    "first",
+                    r#"{"file":"META-INF/jars/a.jar"},{"file":"META-INF/jars/b.jar"},{"file":"META-INF/jars/shared.jar"},{"file":"META-INF/jars/only.jar"}"#,
+                )
+                .as_bytes(),
+            ),
+            ("META-INF/jars/a.jar", &mid_a),
+            ("META-INF/jars/b.jar", &mid_b),
+            ("META-INF/jars/shared.jar", &shared),
+            ("META-INF/jars/only.jar", &only),
+        ]);
+        let second = jar(&[
+            (
+                "fabric.mod.json",
+                fabric("second", r#"{"file":"META-INF/jars/shared.jar"}"#).as_bytes(),
+            ),
+            ("META-INF/jars/shared.jar", &shared),
+        ]);
+        let parents: BTreeMap<String, Vec<String>> =
+            NativeJar::selected_fabric_archives_with_parents(&[first, second], "SERVER")
+                .unwrap()
+                .into_iter()
+                .map(|a| (a.jar.fabric_id.clone().unwrap(), a.direct_parents))
+                .collect();
+        let strings = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parents["leaf"], strings(&["mid-a", "mid-b"]), "{parents:?}");
+        assert_eq!(
+            parents["shared"],
+            strings(&["first", "second"]),
+            "{parents:?}"
+        );
+        assert_eq!(parents["only"], strings(&["first"]), "{parents:?}");
+        assert_eq!(parents["mid-a"], strings(&["first"]), "{parents:?}");
+    }
+
     #[test]
     fn discarded_candidate_is_not_linked() {
         let older = jar(&[
