@@ -142,7 +142,7 @@ mod hook_shapes;
 mod interface_mixins;
 mod io_epoch;
 pub use interface_mixins::MixinInterfacePlan;
-pub use io_epoch::OperandTier;
+pub use io_epoch::{JDK_DATA_CLASSES, OperandTier, option_allowed};
 mod bootstrap_constants;
 mod host_array;
 mod host_attachment;
@@ -5357,6 +5357,19 @@ impl StdHost {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn reset_file_marks_for_test(&mut self) {
         self.io_paths.retain(|key, _| !key.starts_with("?unknown-"));
+    }
+
+    /// Whether `path` (a `Path`'s text) is a directory the model knows, as
+    /// `Runtime::file_kind` decides it. Review round 6 (R5-M1): HotSpot counts a whole-file
+    /// read of one before `VfsCalls` would carry the counted read's placeholder into its own
+    /// `Base64` code (decaf-hotspot `sandbox.rs`).
+    pub fn io_is_directory(&self, path: &str) -> bool {
+        let canonical = host_path::sandbox_canonical(path);
+        file_attributes::known_directory(
+            &self.io_dirs,
+            &self.io_files,
+            canonical.trim_end_matches('/'),
+        )
     }
 
     /// Whether the file at `path` (a `Path`'s text) is unknown to the model, as
@@ -27893,6 +27906,7 @@ impl NativeJar {
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -28180,6 +28194,7 @@ impl NativeJar {
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -28326,6 +28341,7 @@ impl NativeJar {
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -28586,6 +28602,7 @@ impl NativeJar {
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -30873,6 +30890,10 @@ struct Runtime<'a, H: Host> {
     /// `io_stream_paths` so later calls on them re-mark it, and every call on them counts,
     /// `close` included.
     io_counted_streams: BTreeSet<String>,
+    /// Review round 6 (R5-H5): streams a call was made on (a read, a write, a skip, any
+    /// member but a constructor). A wrapper is answered only over a stream that was open and
+    /// untouched when it was wrapped (`io_wrap_breaks_chain`).
+    io_touched_streams: BTreeSet<String>,
     io_channel_streams: BTreeSet<String>,
     /// Text each `java.io` writer this invocation built holds, keyed by its
     /// sink: `file:<path>` for a writer over a virtual file, `mem:<marker>` for
@@ -36119,6 +36140,11 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     pub(crate) fn io_path_of(&self, value: &Value) -> Option<String> {
+        // Review round 6 (R5-H6): a mod's `File` subclass names whatever its `getPath` says,
+        // which JDK 25 asks virtually: no path the model can answer for.
+        if self.io_mod_object(value) {
+            return None;
+        }
         if let Some(path) = host_path::path_key(value) {
             return Some(host_path::sandbox_canonical(path));
         }
@@ -36527,6 +36553,55 @@ impl<H: Host> Runtime<'_, H> {
         false
     }
 
+    /// Review round 6: whether `marker` is a stream the model follows: one in the registry, a
+    /// text reader, a scanner, or a writer with a sink.
+    fn io_known_stream(&self, marker: &str) -> bool {
+        self.io_stream_paths.contains_key(marker)
+            || self.string_readers.contains_key(marker)
+            || self.scanners.contains_key(marker)
+            || self.io_writer_sinks.contains_key(marker)
+            || (self.io_is_writer_marker(marker) && self.io_paths.contains_key(marker))
+            // A host stream (a jar resource) the model read from or wrapped already.
+            || self.io_touched_streams.contains(marker)
+            || self.io_stream_wraps.values().any(|wrapped| wrapped == marker)
+    }
+
+    /// Review round 6 (R5-H5): whether wrapping `inner` leaves a chain the model cannot follow.
+    /// A wrapper is answered only when `inner` is open, untouched (no read, write or skip
+    /// yet: a reader's buffer or a writer's encoder may hold what the model gave out), not
+    /// counted, and not wrapped already. JDK 25 gives each wrapper its own buffer, so two
+    /// `InputStreamReader`s over one stream read different bytes, and two `BufferedWriter`s
+    /// over one writer flush in close order; the model's shared text and sink can do neither.
+    fn io_wrap_breaks_chain(&self, inner: &str) -> bool {
+        self.io_stream_closed(inner)
+            || self.io_touched_streams.contains(inner)
+            || self.io_chain_counted(inner)
+            || self
+                .io_stream_wraps
+                .values()
+                .any(|wrapped| wrapped == inner)
+    }
+
+    /// Count `marker` and everything it wraps for good, and make their file unknown.
+    pub(crate) fn io_poison_stream(&mut self, marker: &str) {
+        let mut current = marker.to_owned();
+        for _ in 0..16 {
+            self.io_counted_streams.insert(current.clone());
+            if let Some(path) = self
+                .io_stream_paths
+                .get(&current)
+                .or_else(|| self.io_paths.get(&current))
+                .cloned()
+            {
+                self.io_mark_file_unknown(&path);
+            }
+            match self.io_stream_wraps.get(&current) {
+                Some(next) => current = next.clone(),
+                None => break,
+            }
+        }
+    }
+
     /// The innermost stream `marker` wraps (itself when it wraps none).
     fn io_stream_root<'m>(&'m self, marker: &'m str) -> &'m str {
         let mut current = marker;
@@ -36660,6 +36735,68 @@ impl<H: Host> Runtime<'_, H> {
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
         let counted = |rt: &mut Self| rt.host.unknown_operand_call(r).map(Some);
+        let file_owner = r.owner.starts_with("java/io/")
+            || r.owner.starts_with("java/nio/")
+            || r.owner == "java/util/Scanner";
+        // Review round 6 (R5-H4, R5-H6): the model answers for the JDK's own classes only. A
+        // mod's subclass of a stream class, `StringReader` or `File` may override what the JDK
+        // calls virtually (`skip` under `skipNBytes`, `getPath` under `FileInputStream(File)`),
+        // so every call on one, or naming one as a `File`, is counted (and, its tier being
+        // `Other`, sets the epoch). A stream whose constructor ran on a mod's object stays
+        // counted for good.
+        if file_owner {
+            // A jar subclass of `FilterInputStream` is the one exception: the model forwards
+            // its inherited members to the stream it wraps exactly as JDK 25's
+            // `FilterInputStream` does, and counts every member whose JDK body would call one
+            // the subclass overrides (`library_dispatch::invoke_filter_stream`).
+            let filter_subclass = |rt: &Self, value: &Value| {
+                r.owner == "java/io/FilterInputStream"
+                    || jar_object::instance_key(value).is_some_and(|key| {
+                        rt.fields.contains_key(&format!(
+                            "{key}|java/io/FilterInputStream#inLjava/io/InputStream;"
+                        ))
+                    })
+            };
+            // Only a call the JVM sends to a JDK body counts: a member the mod's class declares
+            // itself runs as the mod's code (`Reader.read()` on a jar `Reader`), as it always
+            // did. And only a subclass of a concrete JDK class the model answers for: a mod's
+            // `InputStream`, `OutputStream`, `Reader` or `Writer` is no stream the model opens.
+            let mod_receiver = receiver.is_some_and(|value| {
+                self.io_mod_object(value)
+                    && !filter_subclass(self, value)
+                    && self.io_mod_receiver_runs_jdk_body(r, value)
+            });
+            let mod_file = crate::jdk_string_builder::parameters(&r.descriptor)
+                .into_iter()
+                .zip(args)
+                .any(|(param, value)| param == "Ljava/io/File;" && self.io_mod_object(value));
+            // Each such call is counted on its own; the receiver is not marked counted, so a
+            // member the mod declares itself still runs as the mod's code afterwards.
+            if mod_receiver || mod_file {
+                return counted(self);
+            }
+            // Review round 6 (R5-H1): an option not on the member's list
+            // (`io_epoch::option_allowed`) is counted, and sets the epoch.
+            if !self.io_options_allowed(r, args) {
+                return counted(self);
+            }
+        }
+        // Review round 6 (R5-H5): a constructor that wraps a stream the model follows is
+        // answered only over a stream that is open, untouched and not wrapped yet.
+        if file_owner
+            && r.name == "<init>"
+            && let Some(wrapper) = receiver.and_then(expect_ref).cloned()
+            && let Some(inner) = args
+                .iter()
+                .filter_map(expect_ref)
+                .find(|inner| self.io_known_stream(inner))
+                .cloned()
+            && self.io_wrap_breaks_chain(&inner)
+        {
+            self.io_poison_stream(&inner);
+            self.io_counted_streams.insert(wrapper);
+            return counted(self);
+        }
         // 0. A stream an earlier invocation left open, or one whose constructor was counted.
         //    (Every stream member is declared under `java/io`, `java/nio` or `Scanner`; the
         //    owner test keeps the lookups off every other call.)
@@ -36669,6 +36806,11 @@ impl<H: Host> Runtime<'_, H> {
             && let Some(marker) = receiver.and_then(expect_ref)
         {
             let marker = marker.clone();
+            // Review round 6: any call but a constructor touches the stream (a `File` or a
+            // `Path` is no stream).
+            if r.name != "<init>" && io_epoch::stream_class(&r.owner) {
+                self.io_touched_streams.insert(marker.clone());
+            }
             if self.io_chain_counted(&marker) {
                 return counted(self);
             }
@@ -36837,6 +36979,32 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(Some(Value::Void));
         }
         counted(self)
+    }
+
+    /// The lines `BufferedReader.readLine` returns for `text` in JDK 25 (`Files.readAllLines`,
+    /// review round 6, R5-M1): a line ends at `\n`, `\r` or `\r\n`; a terminator at the end of
+    /// the text starts no further line, and an empty text has none.
+    fn io_read_lines(text: &str) -> Vec<&str> {
+        let mut lines = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            match rest.find(['\n', '\r']) {
+                Some(end) => {
+                    lines.push(&rest[..end]);
+                    let terminator = if rest[end..].starts_with("\r\n") {
+                        2
+                    } else {
+                        1
+                    };
+                    rest = &rest[end + terminator..];
+                }
+                None => {
+                    lines.push(rest);
+                    rest = "";
+                }
+            }
+        }
+        lines
     }
 
     /// Count a write on `marker` the model cannot follow. The sink's text is then unknown
@@ -37859,6 +38027,19 @@ impl<H: Host> Runtime<'_, H> {
                 // `config` and `mods` folders, which every game folder holds, exist.
                 let present =
                     present || self.file_kind(&path) != file_attributes::FileKind::Missing;
+                // Review round 6 (R5-M1): a whole-file read of a directory (the loader's `config`
+                // and `mods` on a fresh host too) fails in JDK 25 with
+                // `IOException: Is a directory`, which is Linux's `strerror(EISDIR)`: the OS's
+                // words, so counted, as every other OS-worded failure is. A read is file-inert,
+                // so the count leaves the epoch alone.
+                if matches!(
+                    r.name.as_str(),
+                    "readString" | "readAllBytes" | "readAllLines"
+                ) && r.descriptor.starts_with("(Ljava/nio/file/Path;")
+                    && self.file_kind(&path) == file_attributes::FileKind::Directory
+                {
+                    return self.host.unknown_operand_call(r).map(Some);
+                }
                 Ok(Some(match (r.name.as_str(), r.descriptor.as_str()) {
                     ("exists", descriptor) if descriptor.starts_with("(Ljava/nio/file/Path;") => {
                         Value::Int(i32::from(present))
@@ -37888,10 +38069,21 @@ impl<H: Host> Runtime<'_, H> {
                     {
                         Value::Int(0)
                     }
+                    // Review round 6 (R5-M1): a directory is searchable (`config` and `mods` on a
+                    // fresh host too: JDK 25 answers true). A file the model holds was created
+                    // with JDK 25's default mode, `0666` less the umask, which never has an
+                    // execute bit: false, as for a missing path. A file only a jar seeds is the
+                    // host's, whose mode the model does not know: counted.
                     ("isExecutable", descriptor)
                         if descriptor.starts_with("(Ljava/nio/file/Path;") =>
                     {
-                        Value::Int(i32::from(self.io_dirs.contains(&path)))
+                        match self.file_kind(&path) {
+                            file_attributes::FileKind::Directory => Value::Int(1),
+                            _ if !self.io_files.contains_key(&path) && seeded_text.is_some() => {
+                                return self.host.unknown_operand_call(r).map(Some);
+                            }
+                            _ => Value::Int(0),
+                        }
                     }
                     ("readAllBytes", descriptor)
                         if descriptor.starts_with("(Ljava/nio/file/Path;") =>
@@ -37912,9 +38104,8 @@ impl<H: Host> Runtime<'_, H> {
                         let Some(text) = self.io_files.get(&path).cloned() else {
                             return Ok(None);
                         };
-                        let lines = text
-                            .split('\n')
-                            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                        let lines = Self::io_read_lines(&text)
+                            .into_iter()
                             .map(|line| Value::Ref(Some(line.to_owned())))
                             .collect();
                         self.new_array_list(lines)?
@@ -38396,6 +38587,15 @@ impl<H: Host> Runtime<'_, H> {
                 let Some(_) = self.io_sink_key(&marker) else {
                     return Ok(None);
                 };
+                // Review round 6 (R5-H5): closed through its chain (the stream it wraps, or a
+                // wrapper around it) but not itself: JDK 25's answer is another class's (its
+                // message, its buffer), so the call is counted. `close` stays answered.
+                if r.name != "close"
+                    && self.io_stream_closed(&marker)
+                    && !self.io_stream_closed_itself(&marker)
+                {
+                    return self.host.unknown_operand_call(r).map(Some);
+                }
                 let is_closed = self.io_closed.contains(&marker);
                 // `FileWriter` and `OutputStreamWriter` write through a `StreamEncoder`, and
                 // `BufferedWriter` checks its own state: each says "Stream closed" (lower
@@ -39149,6 +39349,15 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 if !self.string_readers.contains_key(&marker) {
                     return Ok(None);
+                }
+                // Review round 6 (R5-H5): as for writers, a reader closed through its chain
+                // only (a `FileInputStream` closed under an `InputStreamReader` says "Stream
+                // Closed", the reader's own check "Stream closed") is counted.
+                if r.name != "close"
+                    && self.io_stream_closed(&marker)
+                    && !self.io_stream_closed_itself(&marker)
+                {
+                    return self.host.unknown_operand_call(r).map(Some);
                 }
                 // Every modelled reader (`StreamDecoder`, `BufferedReader`, `StringReader`)
                 // checks it is open first and fails with Java's own text; `close` again
@@ -51228,6 +51437,7 @@ mod tests {
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -51320,6 +51530,7 @@ mod tests {
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -58701,6 +58912,7 @@ mandatory = true
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -58942,6 +59154,7 @@ mandatory = true
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -59151,6 +59364,7 @@ mandatory = true
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -59539,6 +59753,7 @@ mandatory = true
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -59868,6 +60083,7 @@ mandatory = true
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -65336,6 +65552,7 @@ mandatory = true
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -65415,6 +65632,7 @@ mandatory = true
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
@@ -65741,6 +65959,7 @@ mandatory = true
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),

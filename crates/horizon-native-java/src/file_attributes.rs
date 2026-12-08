@@ -130,6 +130,25 @@ fn null_path() -> NativeError {
 }
 
 /// Whether `ancestor` is a proper parent of `path`, by path text.
+/// Whether `path` (canonical, no trailing `/`) is a directory the model knows: the working
+/// directory, a loader folder or one above it, a recorded directory, or the parent of a
+/// recorded directory or file. Shared by [`Runtime::file_kind`] and
+/// `StdHost::io_is_directory` (HotSpot's file bridge).
+pub(crate) fn known_directory(
+    dirs: &BTreeSet<String>,
+    files: &BTreeMap<String, String>,
+    path: &str,
+) -> bool {
+    path.is_empty()
+        || path == "."
+        || dirs.contains(path)
+        || LOADER_DIRECTORIES
+            .iter()
+            .any(|root| *root == path || is_parent_of(path, root))
+        || dirs.iter().any(|known| is_parent_of(path, known))
+        || files.keys().any(|known| is_parent_of(path, known))
+}
+
 fn is_parent_of(ancestor: &str, path: &str) -> bool {
     let ancestor = ancestor.trim_end_matches('/');
     path.strip_prefix(ancestor)
@@ -143,15 +162,7 @@ impl<H: Host> Runtime<'_, H> {
         let absolute = host_path::sandbox_canonical(path);
         let path = absolute.trim_end_matches('/');
         // The working directory (`Path.of("")`, `Path.of(".")`) always exists.
-        if path.is_empty()
-            || path == "."
-            || self.io_dirs.contains(path)
-            || LOADER_DIRECTORIES
-                .iter()
-                .any(|root| *root == path || is_parent_of(path, root))
-            || self.io_dirs.iter().any(|known| is_parent_of(path, known))
-            || self.io_files.keys().any(|known| is_parent_of(path, known))
-        {
+        if known_directory(&self.io_dirs, &self.io_files, path) {
             return FileKind::Directory;
         }
         if self.io_files.contains_key(path)

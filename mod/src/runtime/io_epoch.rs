@@ -75,6 +75,153 @@ impl OperandTier {
     }
 }
 
+/// **The JDK-data classes** (review round 6, R5-H2/H4/H6): an operand or receiver is
+/// [`OperandTier::JdkData`] only when its runtime class is *exactly* one of these, by
+/// internal name. Never a subclass, a `Proxy`, a hidden class, or a class some other loader
+/// defined under one of these names (decaf-hotspot also requires the boot or platform loader;
+/// the interpreter never builds these classes from a jar). Each holds data and no caller code:
+///
+/// - `File`, `URI`, `FileTime` and the JDK's own `Path` classes (`UnixPath`, the zip file
+///   system's `ZipPath`);
+/// - the charsets JDK 25 defines in `java.base` that the sandbox passes on;
+/// - the option, permission and time-unit enums file members take (an enum constant with a
+///   body has a class of its own, which is not listed);
+/// - the attribute snapshots, file owner and watch objects Linux's provider returns.
+///
+/// Both runtimes read this one list: the interpreter for its jar objects and enum texts
+/// ([`Runtime::io_operand_tier`]), decaf-hotspot through the `Boundary.jdkDataClasses` native.
+/// The JDK 25.0.4.1 class of each was printed on Linux, not guessed.
+pub const JDK_DATA_CLASSES: &[&str] = &[
+    "java/io/File",
+    "java/net/URI",
+    "java/nio/file/attribute/FileTime",
+    "sun/nio/fs/UnixPath",
+    "jdk/nio/zipfs/ZipPath",
+    "sun/nio/cs/UTF_8",
+    "sun/nio/cs/ISO_8859_1",
+    "sun/nio/cs/US_ASCII",
+    "sun/nio/cs/UTF_16",
+    "sun/nio/cs/UTF_16BE",
+    "sun/nio/cs/UTF_16LE",
+    "sun/nio/cs/UTF_32",
+    "sun/nio/cs/UTF_32BE",
+    "sun/nio/cs/UTF_32LE",
+    "sun/nio/cs/CESU_8",
+    "sun/nio/cs/MS1252",
+    "sun/nio/cs/ISO_8859_15",
+    "java/nio/file/StandardOpenOption",
+    "java/nio/file/LinkOption",
+    "java/nio/file/StandardCopyOption",
+    "java/nio/file/FileVisitOption",
+    "java/nio/file/AccessMode",
+    "java/nio/file/attribute/PosixFilePermission",
+    "java/util/concurrent/TimeUnit",
+    "sun/nio/fs/UnixFileAttributes",
+    "sun/nio/fs/UnixFileAttributes$UnixAsBasicFileAttributes",
+    "sun/nio/fs/UnixUserPrincipals$User",
+    "sun/nio/fs/LinuxWatchService",
+    "sun/nio/fs/LinuxWatchService$LinuxWatchKey",
+    "sun/nio/fs/AbstractWatchKey$Event",
+    "java/nio/file/StandardWatchEventKinds$StdWatchEventKind",
+];
+
+/// Whether internal class name `class` is exactly one of [`JDK_DATA_CLASSES`].
+pub fn is_jdk_data_class(class: &str) -> bool {
+    JDK_DATA_CLASSES.contains(&class)
+}
+
+/// **Option allow-list** (review round 6, R5-H1). A `Files` member that takes `OpenOption`,
+/// `CopyOption` or `LinkOption` varargs is answered only when every option is on its list
+/// here. Any other option (`DELETE_ON_CLOSE`, a mod's own option, `NOFOLLOW_LINKS` on an
+/// open or a copy) counts the call and sets the epoch, whatever the member's allow-list
+/// entry says. `option` is the constant as `<enum class>/<NAME>`
+/// (`java/nio/file/StandardOpenOption/READ`).
+///
+/// - The stats (`exists`, `readAttributes`, ...) allow `NOFOLLOW_LINKS`: the model keeps no
+///   symbolic links (creating one is a counted write that sets the epoch), so for every path
+///   it answers, following a link and not following one give the same answer.
+/// - `newInputStream` allows `READ`, the default it adds itself.
+/// - The writers allow the options `open_options.rs` checks as JDK 25 does. Within them it
+///   answers only the exact combinations (create-or-truncate, `writeString`'s own) and counts
+///   the rest. `SYNC`, `DSYNC` and `SPARSE` are listed: they decide when the bytes reach the
+///   disk and how they are laid out there, never what the file holds, which is all the model
+///   answers (Sound Physics' configs save with `CREATE, SYNC, TRUNCATE_EXISTING`). `READ` is
+///   listed because the model throws JDK 25's `IllegalArgumentException("READ not allowed")`
+///   before anything opens.
+/// - `copy` allows `REPLACE_EXISTING`; `move` allows `REPLACE_EXISTING` and `ATOMIC_MOVE`,
+///   which the file gate answers only when the source is missing (`NoSuchFileException`).
+///   A `StandardCopyOption` the JDK *rejects* on a member is listed too, because the JDK
+///   throws before it touches a file and the model throws the same (`files_move.rs`,
+///   `files_copy.rs`, oracled by the `files_move` and `files_copy` fixtures):
+///   `copy(Path, Path)` rejects `ATOMIC_MOVE` ("Unsupported copy option: ATOMIC_MOVE"),
+///   `move` rejects `COPY_ATTRIBUTES` ("Unsupported option: COPY_ATTRIBUTES"), and
+///   `copy(InputStream, Path)` rejects both ("ATOMIC_MOVE not supported"). `COPY_ATTRIBUTES`
+///   on `copy(Path, Path)` is honoured by the JDK and counts.
+/// - `Path.toRealPath` allows `NOFOLLOW_LINKS`, for the stats' reason.
+///
+/// `descriptor` tells `copy(InputStream, Path, ..)` from `copy(Path, Path, ..)`.
+pub fn option_allowed(owner: &str, name: &str, descriptor: &str, option: &str) -> bool {
+    const NOFOLLOW: &str = "java/nio/file/LinkOption/NOFOLLOW_LINKS";
+    let open = |names: &[&str]| {
+        option
+            .strip_prefix("java/nio/file/StandardOpenOption/")
+            .is_some_and(|constant| names.contains(&constant))
+    };
+    let copy = |names: &[&str]| {
+        option
+            .strip_prefix("java/nio/file/StandardCopyOption/")
+            .is_some_and(|constant| names.contains(&constant))
+    };
+    match (owner, name) {
+        (
+            "java/nio/file/Files",
+            "exists"
+            | "notExists"
+            | "isDirectory"
+            | "isRegularFile"
+            | "readAttributes"
+            | "getAttribute"
+            | "getLastModifiedTime"
+            | "getPosixFilePermissions"
+            | "getOwner",
+        )
+        | ("java/nio/file/Path", "toRealPath") => option == NOFOLLOW,
+        ("java/nio/file/Files", "newInputStream") => open(&["READ"]),
+        (
+            "java/nio/file/Files",
+            "newOutputStream" | "newBufferedWriter" | "write" | "writeString",
+        ) => open(&[
+            "READ",
+            "WRITE",
+            "APPEND",
+            "TRUNCATE_EXISTING",
+            "CREATE",
+            "CREATE_NEW",
+            "SPARSE",
+            "SYNC",
+            "DSYNC",
+        ]),
+        ("java/nio/file/Files", "copy") if descriptor.starts_with("(Ljava/io/InputStream;") => {
+            copy(&["REPLACE_EXISTING", "ATOMIC_MOVE", "COPY_ATTRIBUTES"])
+        }
+        ("java/nio/file/Files", "copy") => copy(&["REPLACE_EXISTING", "ATOMIC_MOVE"]),
+        ("java/nio/file/Files", "move") => {
+            copy(&["REPLACE_EXISTING", "ATOMIC_MOVE", "COPY_ATTRIBUTES"])
+        }
+        _ => false,
+    }
+}
+
+/// Whether descriptor parameter `param` is an option varargs array.
+pub(crate) fn option_array_param(param: &str) -> bool {
+    matches!(
+        param,
+        "[Ljava/nio/file/OpenOption;"
+            | "[Ljava/nio/file/CopyOption;"
+            | "[Ljava/nio/file/LinkOption;"
+    )
+}
+
 /// The JDK input owners whose read-side members are file-inert on a model-built stream
 /// (allow-list entry D). Reading moves the stream's position and nothing else, and the
 /// stream's own source is a file or a text the model opened. A read on any other stream
@@ -256,7 +403,7 @@ pub(crate) fn read_only_file_member(owner: &str, name: &str) -> bool {
 /// later call on such a stream is counted (`io_unknown_file_gate`, step 0). This is
 /// bookkeeping for the stream registry only; whether the call sets the epoch is the
 /// allow-list's question.
-fn stream_class(class: &str) -> bool {
+pub(crate) fn stream_class(class: &str) -> bool {
     class.starts_with("java/nio/channels/")
         || class.starts_with("java/util/zip/")
         || class.starts_with("java/util/jar/")
@@ -310,6 +457,11 @@ impl<H: Host> Runtime<'_, H> {
     /// a receiver can be [`OperandTier::JdkData`]. A stream over a mod's object is never
     /// registered as answered, because its constructor was counted (`io_counted_streams`).
     fn io_model_stream(&self, marker: &str) -> bool {
+        // Review round 6 (R5-H4): a mod's subclass of a stream class is never a model stream,
+        // whatever rows its super constructor left.
+        if self.io_mod_class_marker(marker) {
+            return false;
+        }
         if self.scanners.contains_key(marker) || self.string_readers.contains_key(marker) {
             return true;
         }
@@ -361,20 +513,32 @@ impl<H: Host> Runtime<'_, H> {
             return OperandTier::JdkData;
         }
         if let Some(class) = jar_object::object_class(value) {
-            // Exactly these final or value classes. A mod's `File` subclass has its own class.
-            return if matches!(
-                class,
-                "java/io/File" | "java/net/URI" | "java/nio/file/attribute/FileTime"
-            ) {
+            // Exactly a JDK-data class (review round 6). A mod's `File` subclass has its own
+            // class, and so does a jar class under a JDK name.
+            return if is_jdk_data_class(class)
+                && !self.has_class(class)
+                && !self.linked.contains_key(class)
+            {
                 OperandTier::JdkData
             } else {
                 OperandTier::Other
             };
         }
-        if let Value::Ref(Some(text)) = value
-            && (text.starts_with("charset/") || text.starts_with("enum/java/"))
-        {
-            return OperandTier::JdkData;
+        if let Value::Ref(Some(text)) = value {
+            // A charset the model built (`charset/UTF-8`): `Charset.forName` and the
+            // `StandardCharsets` constants give only the JDK's own, and a mod's `Charset`
+            // subclass is a jar object (above), never this text.
+            if text.starts_with("charset/") {
+                return OperandTier::JdkData;
+            }
+            // A JDK enum constant (`enum/java/nio/file/StandardOpenOption/READ`), only of the
+            // listed enum classes.
+            if let Some(constant) = text.strip_prefix("enum/")
+                && let Some((class, _)) = constant.rsplit_once('/')
+                && is_jdk_data_class(class)
+            {
+                return OperandTier::JdkData;
+            }
         }
         if let Some(elements) = self.owned_array(value) {
             return elements
@@ -393,6 +557,15 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> OperandTier {
+        // Review round 6 (R5-H1): an option not on the member's list makes the call's tier
+        // `Other`, so the counted call sets the epoch (`DELETE_ON_CLOSE` unlinks the file).
+        if !self.io_options_allowed(r, args) {
+            return OperandTier::Other;
+        }
+        // Review round 6 (R5-H4): the new object of a mod's subclass is the mod's.
+        if r.name == "<init>" && receiver.is_some_and(|value| self.io_mod_object(value)) {
+            return OperandTier::Other;
+        }
         let receiver = receiver.filter(|_| r.name != "<init>");
         let mut tier = receiver.map_or(OperandTier::Pure, |value| {
             self.io_operand_tier(value, true, 0)
@@ -404,6 +577,94 @@ impl<H: Host> Runtime<'_, H> {
             tier = tier.max(self.io_operand_tier(value, false, 0));
         }
         tier
+    }
+
+    /// Review round 6 (R5-H4/H6): whether `value` is an object of a class a jar defines or
+    /// links (a mod's subclass of `FileInputStream`, `StringReader` or `File`). The file model
+    /// answers only for the JDK's own classes; a mod's subclass may override what the JDK
+    /// calls virtually (`getPath`, `read(byte[], int, int)`, `skip`), so every call it makes
+    /// or takes part in is counted and sets the epoch.
+    pub(crate) fn io_mod_object(&self, value: &Value) -> bool {
+        jar_object::object_key(value).is_some_and(|key| self.io_mod_class_marker(key))
+    }
+
+    /// [`Self::io_mod_object`] for an object marker (`demo/EvilFIS#3`). Plain text such as a
+    /// path `config/a#1` names no jar class, so it is never one.
+    pub(crate) fn io_mod_class_marker(&self, marker: &str) -> bool {
+        jar_object::packaged_key_class(marker)
+            .is_some_and(|class| self.has_class(class) || self.linked.contains_key(class))
+    }
+
+    /// Review round 6 (R5-H4): whether a call `r` on `value`, a mod's object, would run a JDK
+    /// body the model answers for: `r` is a constructor (the `super(..)` call) or a member the
+    /// mod's class does not declare itself, and the first JDK class above the mod's is a
+    /// concrete one (`FileInputStream`, `StringReader`, `File`), not one of the abstract
+    /// stream bases a mod implements itself. `File`'s constructors are the exception: they
+    /// only normalise the path text and call nothing a subclass can override, so the
+    /// `super(..)` call stays answered (HotSpot runs the JDK's own there too).
+    pub(crate) fn io_mod_receiver_runs_jdk_body(&self, r: &MethodRef, value: &Value) -> bool {
+        let Some(class) = jar_object::object_key(value).and_then(jar_object::packaged_key_class)
+        else {
+            return false;
+        };
+        if r.name != "<init>"
+            && self
+                .member_owner(class, &r.name, &r.descriptor)
+                .is_some_and(|(_, jar_owned)| jar_owned)
+        {
+            return false;
+        }
+        let mut current = class.to_owned();
+        for _ in 0..64 {
+            match self.class(&current) {
+                Some(file) if !file.super_name.is_empty() => current = file.super_name.clone(),
+                Some(_) => return false,
+                None => break,
+            }
+        }
+        if r.name == "<init>" && current == "java/io/File" {
+            return false;
+        }
+        !matches!(
+            current.as_str(),
+            "java/lang/Object"
+                | "java/io/InputStream"
+                | "java/io/OutputStream"
+                | "java/io/Reader"
+                | "java/io/Writer"
+        )
+    }
+
+    /// Review round 6 (R5-H1): whether every option `r` takes in `args` is on
+    /// [`option_allowed`]'s list for `r`. A `null` element passes: JDK 25 throws its
+    /// `NullPointerException` before anything opens, which the model answers. Anything that is
+    /// not one of the JDK's constants (a mod's option, a placeholder) does not.
+    pub(crate) fn io_options_allowed(&self, r: &MethodRef, args: &[Value]) -> bool {
+        for (param, value) in crate::runtime::jdk_string_builder::parameters(&r.descriptor)
+            .into_iter()
+            .zip(args)
+        {
+            if !option_array_param(param)
+                || *value == Value::Ref(None)
+                || self.io_empty_array(value)
+            {
+                continue;
+            }
+            let Some(elements) = self.owned_array(value) else {
+                return false;
+            };
+            for element in elements.iter() {
+                match element {
+                    Value::Ref(None) => {}
+                    Value::Ref(Some(text))
+                        if text.strip_prefix("enum/").is_some_and(|option| {
+                            option_allowed(&r.owner, &r.name, &r.descriptor, option)
+                        }) => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
     }
 
     /// After a counted call (`post_dispatch_counted_taint`). Sets the epoch unless the call is
@@ -428,6 +689,18 @@ impl<H: Host> Runtime<'_, H> {
             && let Some(marker) = receiver.and_then(expect_ref)
         {
             self.io_counted_streams.insert(marker.clone());
+            // Review round 6 (R5-H5): a stream the model follows, handed to a counted stream
+            // constructor (`GZIPInputStream(fis)`), feeds a wrapper Java reads ahead through:
+            // it and its file are no longer the model's.
+            let wrapped: Vec<String> = args
+                .iter()
+                .filter_map(expect_ref)
+                .filter(|inner| self.io_known_stream(inner))
+                .cloned()
+                .collect();
+            for inner in wrapped {
+                self.io_poison_stream(&inner);
+            }
         }
         // A jar or linked class under a JDK name is not the JDK's class.
         let jdk_owner = !self.has_class(&r.owner) && !self.linked.contains_key(&r.owner);

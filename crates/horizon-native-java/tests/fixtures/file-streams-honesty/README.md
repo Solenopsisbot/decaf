@@ -24,3 +24,12 @@ one):
 rm -rf hon5 && mkdir -p config
 "$J/javac" --release 21 demo/Round5.java && "$J/java" -cp . demo.Round5
 ```
+
+`Round6.java` is review round 6, one method per reviewer probe. Decaf answers three of them
+(`lines`, `exec`, `noFollow`), the three lines of `java25-round6.txt`, from the same folder
+(`config/` and `mods/` both exist in every game folder); the test lists every call the others
+count. JDK 25's answers for the counted ones are in the method comments.
+```sh
+rm -rf hon6 && mkdir -p config mods
+"$J/javac" --release 21 demo/Round6.java && "$J/java" -cp . demo.Round6
+```

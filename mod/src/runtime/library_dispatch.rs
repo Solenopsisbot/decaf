@@ -1612,15 +1612,34 @@ impl<H: Host> Runtime<'_, H> {
                     | ("markSupported", "()Z")
                     | ("readAllBytes" | "readNBytes", "()[B")
             );
-        if !is_init && !forwarded {
-            return Ok(None);
-        }
         let Some(marker) = receiver
             .and_then(crate::runtime::jar_object::instance_key)
             .map(str::to_owned)
         else {
             return Ok(None);
         };
+        let modelled = self
+            .fields
+            .contains_key(&format!("{marker}|{FILTER}{IN_FIELD}"));
+        // Review round 6 (R5-H3): any other stream member of a filter this model forwards
+        // (`unread`, `readInt`, `readUTF`) is counted, and leaves a wrapper whose position the
+        // model no longer knows: every later call on it is counted too.
+        if !is_init && !forwarded {
+            if modelled
+                && matches!(
+                    r.owner.as_str(),
+                    "java/io/InputStream"
+                        | FILTER
+                        | "java/io/BufferedInputStream"
+                        | "java/io/DataInputStream"
+                        | "java/io/PushbackInputStream"
+                )
+            {
+                self.io_counted_streams.insert(marker);
+                return self.host.unknown_operand_call(r).map(Some);
+            }
+            return Ok(None);
+        }
         let Some(receiver_class) = crate::runtime::jar_object::marker_class(&marker) else {
             return Ok(None);
         };
@@ -1640,6 +1659,22 @@ impl<H: Host> Runtime<'_, H> {
                 return Ok(None);
             }
             let wrapped = args.first().cloned().unwrap_or(Value::Ref(None));
+            // Review round 6 (R5-H3): over a file stream (or a chain reaching one) the filter is
+            // counted outright, and so is everything after it: HotSpot answers these exactly
+            // through the JDK's own wrapper, and the model's forwarding is not the JDK's buffer
+            // (`BufferedInputStream.skip` skips what it buffered, `FileInputStream.skip` seeks).
+            // The counted constructor poisons the stream it wraps (`io_counted_call`).
+            if self.io_filter_reaches_file(&wrapped) {
+                return self.host.unknown_operand_call(r).map(Some);
+            }
+            // Linked like every other wrapper (R5-H5): a call on the wrapped stream, or a
+            // second wrapper around it, is counted (`io_unknown_file_gate`).
+            if let Some(inner) = crate::runtime::jar_object::instance_key(&wrapped)
+                .or_else(|| expect_ref(&wrapped).map(String::as_str))
+                .map(str::to_owned)
+            {
+                self.io_link_wrapper(&marker, &inner);
+            }
             // The JVM's field is `FilterInputStream.in`; a subclass's own
             // `getfield in` resolves under its own name here, so both keys
             // hold the stream.
@@ -1649,8 +1684,36 @@ impl<H: Host> Runtime<'_, H> {
                 .insert(format!("{marker}|{receiver_class}{IN_FIELD}"), wrapped);
             return Ok(Some(Value::Void));
         }
-        if !forwarded {
+        // Only a filter this model built (its `in` field is set) forwards here. Anything else
+        // reached through `InputStream`'s members (a `FileInputStream`, a resource stream) is
+        // answered by its own model, closed checks included ("Stream Closed").
+        if !forwarded || !modelled {
             return Ok(None);
+        }
+        // Review round 6: a filter whose chain the model lost, or one already closed (each
+        // JDK filter then answers with its own check and text), is counted; a second `close`
+        // does nothing, as in JDK 25.
+        if self.io_chain_counted(&marker) || self.io_counted_streams.contains(&marker) {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
+        if self.io_closed.contains(&marker) {
+            if r.name == "close" {
+                return Ok(Some(Value::Void));
+            }
+            return self.host.unknown_operand_call(r).map(Some);
+        }
+        // JDK 25's `FilterInputStream.read(byte[])` and `InputStream.readAllBytes`/
+        // `readNBytes` call `read(byte[], int, int)` virtually: a jar override of it runs
+        // there, which forwarding would skip. Counted, and the wrapper with it.
+        if matches!(
+            (r.name.as_str(), r.descriptor.as_str()),
+            ("read", "([B)I") | ("readAllBytes" | "readNBytes", "()[B")
+        ) && self
+            .member_owner(&receiver_class, "read", "([BII)I")
+            .is_some_and(|(_, jar_owned)| jar_owned)
+        {
+            self.io_counted_streams.insert(marker);
+            return self.host.unknown_operand_call(r).map(Some);
         }
         let Some(mut wrapped) = self
             .fields
@@ -1687,12 +1750,24 @@ impl<H: Host> Runtime<'_, H> {
             }
             wrapped = next;
         }
+        // A `BufferedInputStream` or `PushbackInputStream` on the chain answers `skip`,
+        // `mark`, `reset` and `markSupported` from its own buffer, which the model does not
+        // keep: counted, and the wrapper's position is lost.
+        if matches!(r.name.as_str(), "skip" | "mark" | "reset" | "markSupported")
+            && self.io_filter_chain_buffers(&marker)
+        {
+            self.io_counted_streams.insert(marker);
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         if wrapped == Value::Ref(None) {
             return Err(NativeError::UncaughtException {
                 class: "java/lang/NullPointerException".into(),
                 message: None,
                 frame: None,
             });
+        }
+        if r.name == "close" {
+            self.io_closed.insert(marker.clone());
         }
         let inner = MethodRef {
             owner: "java/io/InputStream".into(),
@@ -1714,6 +1789,64 @@ impl<H: Host> Runtime<'_, H> {
                 .map(Some);
         }
         self.host.invoke_instance(&inner, &wrapped, args).map(Some)
+    }
+
+    /// Review round 6 (R5-H3): whether a filter over `wrapped` reaches a file stream: the
+    /// stream, or one it reaches through further filters or wrappers, is in the file registry,
+    /// opened a file, or was counted.
+    fn io_filter_reaches_file(&self, wrapped: &Value) -> bool {
+        const IN: &str = "|java/io/FilterInputStream#inLjava/io/InputStream;";
+        let mut current = crate::runtime::jar_object::instance_key(wrapped)
+            .or_else(|| expect_ref(wrapped).map(String::as_str))
+            .map(str::to_owned);
+        for _ in 0..MAX_FILTER_CHAIN {
+            let Some(marker) = current else {
+                return false;
+            };
+            if self.io_stream_paths.contains_key(&marker)
+                || (self.io_paths.contains_key(&marker)
+                    && crate::runtime::jar_object::packaged_key_class(&marker) != Some("java/io/File"))
+                || self.io_counted_streams.contains(&marker)
+                || self.io_chain_counted(&marker)
+            {
+                return true;
+            }
+            current = self
+                .fields
+                .get(&format!("{marker}{IN}"))
+                .and_then(|next| {
+                    crate::runtime::jar_object::instance_key(next)
+                        .or_else(|| expect_ref(next).map(String::as_str))
+                })
+                .map(str::to_owned)
+                .or_else(|| self.io_stream_wraps.get(&marker).cloned());
+        }
+        true
+    }
+
+    /// Whether the filter chain from `marker` down holds a JDK `BufferedInputStream` or
+    /// `PushbackInputStream`, whose `skip`/`mark`/`reset`/`markSupported` answer from their
+    /// own buffer.
+    fn io_filter_chain_buffers(&self, marker: &str) -> bool {
+        const IN: &str = "|java/io/FilterInputStream#inLjava/io/InputStream;";
+        let mut current = Some(marker.to_owned());
+        for _ in 0..MAX_FILTER_CHAIN {
+            let Some(marker) = current else {
+                return false;
+            };
+            if matches!(
+                crate::runtime::jar_object::marker_class(&marker),
+                Some("java/io/BufferedInputStream" | "java/io/PushbackInputStream")
+            ) {
+                return true;
+            }
+            current = self
+                .fields
+                .get(&format!("{marker}{IN}"))
+                .and_then(crate::runtime::jar_object::instance_key)
+                .map(str::to_owned);
+        }
+        true
     }
 
     /// Byte-exact reads into runtime-owned arrays: a host resource stream

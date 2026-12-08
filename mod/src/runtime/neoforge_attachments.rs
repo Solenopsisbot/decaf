@@ -1437,6 +1437,7 @@ impl NativeJar {
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
             io_counted_streams: BTreeSet::new(),
+            io_touched_streams: BTreeSet::new(),
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),

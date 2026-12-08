@@ -87,10 +87,10 @@ public final class Boundary {
 
     /**
      * Operand tiers (the interpreter's {@code OperandTier}, by wire value). {@link #PURE}:
-     * primitives, boxes, {@code null} and {@code String}s. {@link #JDK_DATA}: also JDK data
-     * objects that hold no code and that no mod can subclass (JDK enum constants, charsets,
-     * an exact {@code java.io.File}, a {@code URI}, a JDK file system's {@code Path}, file times,
-     * attribute snapshots and the JDK's watch service objects) and arrays of these or of
+     * primitives, boxes, {@code null} and {@code String}s. {@link #JDK_DATA}: also objects whose
+     * runtime class is exactly one of {@code io_epoch::JDK_DATA_CLASSES} (review round 6: an
+     * exact {@code java.io.File}, {@code UnixPath}, the JDK's charsets, option enums, attribute
+     * snapshots and watch objects; never a subclass or a proxy) and arrays of these or of
      * primitives. {@link #OTHER}: anything else, a JDK stream included (it may wrap a mod's).
      */
     static final int PURE = 0, JDK_DATA = 1, OTHER = 2;
@@ -101,12 +101,51 @@ public final class Boundary {
      * mod's code: only classes, {@code instanceof} and array elements are read.
      */
     static int operandTier(Object[] args) {
+        return operandTier(null, null, null, args);
+    }
+
+    /**
+     * Review round 6 (R5-H1): {@link #operandTier(Object[])} for a call of {@code owner#name desc}. An
+     * option not on the member's list ({@code io_epoch::option_allowed}: {@code DELETE_ON_CLOSE},
+     * a mod's own option) makes the call {@link #OTHER}, so the counted call sets the epoch.
+     */
+    static int operandTier(String owner, String name, String desc, Object[] args) {
+        if (owner != null && !optionsAllowed(owner, name, desc, args)) return OTHER;
         int tier = PURE;
         for (Object arg : args) {
             tier = Math.max(tier, tierOf(arg, 0));
             if (tier == OTHER) break;
         }
         return tier;
+    }
+
+    /**
+     * Review round 6 (R5-H1): whether every option among {@code args} (the elements of an
+     * {@code OpenOption[]}, {@code CopyOption[]} or {@code LinkOption[]}) is one of the JDK's own
+     * constants on {@code owner#name}'s list. A {@code null} element passes (JDK 25 throws its
+     * own {@code NullPointerException} first); a mod's option never does.
+     */
+    static boolean optionsAllowed(String owner, String name, String desc, Object[] args) {
+        for (Object arg : args) {
+            if (!(arg instanceof java.nio.file.OpenOption[] || arg instanceof java.nio.file.CopyOption[])) continue;
+            for (Object option : (Object[]) arg) {
+                if (option == null) continue;
+                Class<?> type = option.getClass();
+                if (!(option instanceof Enum<?> constant) || type.getClassLoader() != null
+                        || !JdkData.CLASSES.contains(type.getName())) return false;
+                String key = type.getName().replace('.', '/') + "/" + constant.name();
+                if (optionAllowed(owner, name, desc, key) == 0) return false;
+            }
+        }
+        return true;
+    }
+
+    private static native String[] jdkDataClasses();
+    private static native int optionAllowed(String owner, String name, String desc, String option);
+
+    /** The shared JDK-data classes, read once the natives are registered. */
+    private static final class JdkData {
+        static final java.util.Set<String> CLASSES = java.util.Set.of(jdkDataClasses());
     }
 
     private static int tierOf(Object value, int depth) {
@@ -126,21 +165,15 @@ public final class Boundary {
             }
             return tier;
         }
-        // A JDK class: the boot or platform loader, and not a hidden class (a lambda's class
-        // is hidden, defined in its caller's loader or, for a JDK lambda, still running code
-        // it captured).
+        // Review round 6 (R5-H2): JDK data only when the runtime class is EXACTLY one of the
+        // shared list (`io_epoch::JDK_DATA_CLASSES`), defined by the boot or platform loader,
+        // and neither hidden (a lambda's class) nor a `Proxy` class: `Proxy.newProxyInstance`
+        // with a null loader defines `jdk.proxy1.$Proxy*` in the boot loader, and its handler
+        // is a mod's code. A subclass of a listed class has a name of its own.
         ClassLoader loader = type.getClassLoader();
-        if (type.isHidden() || (loader != null && loader != ClassLoader.getPlatformClassLoader())) return OTHER;
-        if (value instanceof Enum<?> || value instanceof java.nio.charset.Charset
-                || type == java.io.File.class || type == java.net.URI.class
-                || value instanceof java.nio.file.Path
-                || value instanceof java.nio.file.attribute.FileTime
-                || value instanceof java.nio.file.attribute.BasicFileAttributes
-                || value instanceof java.nio.file.WatchService || value instanceof java.nio.file.WatchKey
-                || value instanceof java.nio.file.WatchEvent<?>) {
-            return JDK_DATA;
-        }
-        return OTHER;
+        if (type.isHidden() || java.lang.reflect.Proxy.isProxyClass(type)
+                || (loader != null && loader != ClassLoader.getPlatformClassLoader())) return OTHER;
+        return JdkData.CLASSES.contains(type.getName()) ? JDK_DATA : OTHER;
     }
 
     /**
@@ -496,7 +529,7 @@ public final class Boundary {
                 throw decaf.rt.Placeholders.used(args[0], owner + "#" + name + desc);
             }
             return switch (plan) {
-                case COUNT -> counted(owner, name, desc, result, operandTier(args));
+                case COUNT -> counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
                 case MODEL -> Models.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args);
                 case GUARD -> guarded(args);

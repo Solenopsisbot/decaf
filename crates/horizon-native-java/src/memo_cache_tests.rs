@@ -318,6 +318,7 @@ fn with_test_runtime<R>(
         io_stream_paths: Default::default(),
         io_stream_wraps: Default::default(),
         io_counted_streams: Default::default(),
+        io_touched_streams: Default::default(),
         io_channel_streams: Default::default(),
         io_writers: Default::default(),
         io_closed: Default::default(),
