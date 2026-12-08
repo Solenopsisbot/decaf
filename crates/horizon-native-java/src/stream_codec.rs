@@ -22,11 +22,19 @@ const STREAM_DECODER: &str = "net/minecraft/network/codec/StreamDecoder";
 const BYTE_BUF_CODECS: &str = "net/minecraft/network/codec/ByteBufCodecs";
 const CUSTOM_CODEC: &str = "net/minecraft/network/protocol/common/custom/CustomPacketPayload$1";
 const STREAM_CODEC_PREFIX: &str = "net/minecraft/network/codec/StreamCodec$";
+const BYTE_BUF_CODECS_BYTE_ARRAY: &str = "net/minecraft/network/codec/ByteBufCodecs$11";
 const BYTE_BUF_CODECS_STRING: &str = "net/minecraft/network/codec/ByteBufCodecs$14";
+const BYTE_BUF_CODECS_FIXED_BIT_SET: &str = "net/minecraft/network/codec/ByteBufCodecs$16";
 const BYTE_BUF_CODECS_OPTIONAL: &str = "net/minecraft/network/codec/ByteBufCodecs$25";
 const BYTE_BUF_CODECS_COLLECTION: &str = "net/minecraft/network/codec/ByteBufCodecs$26";
 const BYTE_BUF_CODECS_FIXED_COLLECTION: &str = "net/minecraft/network/codec/ByteBufCodecs$27";
 const BYTE_BUF_CODECS_MAP: &str = "net/minecraft/network/codec/ByteBufCodecs$28";
+const BYTE_BUF_CODECS_EITHER: &str = "net/minecraft/network/codec/ByteBufCodecs$29";
+const BYTE_BUF_CODECS_ID_MAPPER: &str = "net/minecraft/network/codec/ByteBufCodecs$31";
+const BYTE_BUF_CODECS_REGISTRY: &str = "net/minecraft/network/codec/ByteBufCodecs$32";
+const BYTE_BUF_CODECS_HOLDER: &str = "net/minecraft/network/codec/ByteBufCodecs$33";
+const BYTE_BUF_CODECS_HOLDER_SET: &str = "net/minecraft/network/codec/ByteBufCodecs$34";
+const BYTE_BUF_CODECS_LENIENT_JSON: &str = "net/minecraft/network/codec/ByteBufCodecs$37";
 
 const OP_LIST: &str = "list";
 const OP_COLLECTION: &str = "collection";
@@ -140,6 +148,68 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
             ("stringUtf8", "(I)Lnet/minecraft/network/codec/StreamCodec;", [max]) => {
                 return Some(codec(BYTE_BUF_CODECS_STRING, std::slice::from_ref(max)));
             }
+            ("byteArray", "(I)Lnet/minecraft/network/codec/StreamCodec;", [max]) => {
+                return Some(codec(BYTE_BUF_CODECS_BYTE_ARRAY, std::slice::from_ref(max)));
+            }
+            ("fixedBitSet", "(I)Lnet/minecraft/network/codec/StreamCodec;", [size]) => {
+                return Some(codec(
+                    BYTE_BUF_CODECS_FIXED_BIT_SET,
+                    std::slice::from_ref(size),
+                ));
+            }
+            (
+                "either",
+                "(Lnet/minecraft/network/codec/StreamCodec;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
+                [left, right],
+            ) => {
+                return Some(codec(
+                    BYTE_BUF_CODECS_EITHER,
+                    &[left.clone(), right.clone()],
+                ));
+            }
+            (
+                "idMapper",
+                "(Ljava/util/function/IntFunction;Ljava/util/function/ToIntFunction;)Lnet/minecraft/network/codec/StreamCodec;",
+                [by_id, to_id],
+            ) => {
+                return Some(codec(
+                    BYTE_BUF_CODECS_ID_MAPPER,
+                    &[by_id.clone(), to_id.clone()],
+                ));
+            }
+            (
+                "registry" | "holderRegistry",
+                "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
+                [key],
+            ) => {
+                return Some(codec(BYTE_BUF_CODECS_REGISTRY, std::slice::from_ref(key)));
+            }
+            (
+                "holder",
+                "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
+                [key, direct],
+            ) => {
+                return Some(codec(
+                    BYTE_BUF_CODECS_HOLDER,
+                    &[key.clone(), direct.clone()],
+                ));
+            }
+            (
+                "holderSet",
+                "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
+                [key],
+            ) => {
+                return Some(codec(
+                    BYTE_BUF_CODECS_HOLDER_SET,
+                    std::slice::from_ref(key),
+                ));
+            }
+            ("lenientJson", "(I)Lnet/minecraft/network/codec/StreamCodec;", [max]) => {
+                return Some(codec(
+                    BYTE_BUF_CODECS_LENIENT_JSON,
+                    std::slice::from_ref(max),
+                ));
+            }
             _ => {}
         }
     }
@@ -190,6 +260,33 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Value> {
             }?;
             return Some(codec(&class, args));
         }
+    }
+    None
+}
+
+/// Static `ByteBufCodecs` factories that perform eager null validation before
+/// constructing their anonymous `StreamCodec` (`ByteBufCodecs.idMapper(IdMap)`
+/// calls `Objects.requireNonNull(map)` before delegating to `idMapper(IntFunction, ToIntFunction)`).
+pub(crate) fn runtime_static_call(
+    r: &MethodRef,
+    args: &[Value],
+) -> Option<Result<Value, NativeError>> {
+    if r.owner == BYTE_BUF_CODECS
+        && r.name == "idMapper"
+        && r.descriptor
+            == "(Lnet/minecraft/core/IdMap;)Lnet/minecraft/network/codec/StreamCodec;"
+        && let [map] = args
+    {
+        if let Err(err) = crate::refuse_unknown_value(map) {
+            return Some(Err(err));
+        }
+        if matches!(map, Value::Ref(None)) {
+            return Some(Err(npe()));
+        }
+        return Some(Ok(codec(
+            BYTE_BUF_CODECS_ID_MAPPER,
+            std::slice::from_ref(map),
+        )));
     }
     None
 }
@@ -1486,11 +1583,19 @@ fn owns(class: &str) -> bool {
     matches!(
         class,
         CUSTOM_CODEC
+            | BYTE_BUF_CODECS_BYTE_ARRAY
             | BYTE_BUF_CODECS_STRING
+            | BYTE_BUF_CODECS_FIXED_BIT_SET
             | BYTE_BUF_CODECS_OPTIONAL
             | BYTE_BUF_CODECS_COLLECTION
             | BYTE_BUF_CODECS_FIXED_COLLECTION
             | BYTE_BUF_CODECS_MAP
+            | BYTE_BUF_CODECS_EITHER
+            | BYTE_BUF_CODECS_ID_MAPPER
+            | BYTE_BUF_CODECS_REGISTRY
+            | BYTE_BUF_CODECS_HOLDER
+            | BYTE_BUF_CODECS_HOLDER_SET
+            | BYTE_BUF_CODECS_LENIENT_JSON
     ) || class
         .strip_prefix(STREAM_CODEC_PREFIX)
         .and_then(|number| number.parse::<u8>().ok())
@@ -1515,11 +1620,19 @@ fn classes() -> Vec<String> {
         .collect::<Vec<_>>();
     classes.extend([
         CUSTOM_CODEC.to_owned(),
+        BYTE_BUF_CODECS_BYTE_ARRAY.to_owned(),
         BYTE_BUF_CODECS_STRING.to_owned(),
+        BYTE_BUF_CODECS_FIXED_BIT_SET.to_owned(),
         BYTE_BUF_CODECS_OPTIONAL.to_owned(),
         BYTE_BUF_CODECS_COLLECTION.to_owned(),
         BYTE_BUF_CODECS_FIXED_COLLECTION.to_owned(),
         BYTE_BUF_CODECS_MAP.to_owned(),
+        BYTE_BUF_CODECS_EITHER.to_owned(),
+        BYTE_BUF_CODECS_ID_MAPPER.to_owned(),
+        BYTE_BUF_CODECS_REGISTRY.to_owned(),
+        BYTE_BUF_CODECS_HOLDER.to_owned(),
+        BYTE_BUF_CODECS_HOLDER_SET.to_owned(),
+        BYTE_BUF_CODECS_LENIENT_JSON.to_owned(),
     ]);
     classes
 }
