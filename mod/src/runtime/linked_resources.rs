@@ -68,7 +68,7 @@ impl LinkedClassTable {
             let fabric_doc = jar
                 .resource_bytes
                 .get("fabric.mod.json")
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok());
+                .and_then(|bytes| crate::runtime::fabric_json::fabric_mod_json(bytes).ok());
             let fabric_mod_id = jar.fabric_id.clone().or_else(|| {
                 fabric_doc
                     .as_ref()

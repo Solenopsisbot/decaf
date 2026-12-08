@@ -284,14 +284,16 @@ pub(crate) fn fabric_metadata(path: &str) -> Result<Value, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let mut zip =
         zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| format!("{path}: {e}"))?;
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     zip.by_name("fabric.mod.json")
         .map_err(|e| format!("{path}: fabric.mod.json: {e}"))?
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("{path}: fabric.mod.json: {e}"))?;
-    // Fabric's metadata parser accepts what serde_json does for these keys; a document it
-    // cannot read never got this far (H5a's resolver parsed it already).
-    serde_json::from_str(&text).map_err(|e| format!("{path}: fabric.mod.json: {e}"))
+    // Real pack: the shared reader, which accepts exactly the JSON Fabric Loader 0.20.1's
+    // reader does (raw control characters in strings and the rest of its oracle-checked
+    // allow-list) and refuses anything else, so this agrees with the resolver's own read.
+    horizon_native_java::fabric_mod_json(&bytes)
+        .map_err(|e| format!("{path}: fabric.mod.json: {e}"))
 }
 
 /// Count every load the weave could not answer, read once outside any JNI callback (see

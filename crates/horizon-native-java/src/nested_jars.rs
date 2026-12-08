@@ -61,7 +61,7 @@ fn fabric_entries(jar: &NativeJar) -> Vec<String> {
     let Some(bytes) = jar.resource_bytes.get("fabric.mod.json") else {
         return Vec::new();
     };
-    serde_json::from_slice::<serde_json::Value>(bytes)
+    crate::fabric_json::fabric_mod_json(bytes)
         .ok()
         .and_then(|v| v.get("jars").cloned())
         .and_then(|v| v.as_array().cloned())
@@ -1219,7 +1219,7 @@ fn constraint_blocks_forced_newest(
         let Some(document) = source
             .resource_bytes
             .get("fabric.mod.json")
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .and_then(|bytes| crate::fabric_json::fabric_mod_json(bytes).ok())
         else {
             continue;
         };
@@ -1260,7 +1260,7 @@ fn constraint_blocks_forced_newest(
         .jar
         .resource_bytes
         .get("fabric.mod.json")
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())?;
+        .and_then(|bytes| crate::fabric_json::fabric_mod_json(bytes).ok())?;
     let dependencies = document
         .get("depends")
         .and_then(serde_json::Value::as_object)?;

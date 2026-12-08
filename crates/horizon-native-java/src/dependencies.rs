@@ -138,8 +138,8 @@ type Entries<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
 ///
 /// At `depth` 0 the jar is the top-level one, whose id is already counted.
 fn fabric_provided(entry: &Entries<'_>, depth: usize, budget: &mut usize, ids: &mut Vec<String>) {
-    let Some(metadata) = entry("fabric.mod.json")
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    let Some(metadata) =
+        entry("fabric.mod.json").and_then(|bytes| crate::fabric_json::fabric_mod_json(&bytes).ok())
     else {
         return;
     };

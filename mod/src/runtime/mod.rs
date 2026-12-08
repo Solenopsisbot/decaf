@@ -105,6 +105,10 @@ mod fabric_builtin_pack;
 mod fabric_creative_tab;
 mod fabric_exact;
 pub use fabric_exact::{FabricExactMod, FabricExactOrigin, fabric_version_display_class};
+mod fabric_json;
+pub use fabric_json::fabric_mod_json;
+#[cfg(test)]
+use fabric_json::lenient_json_text;
 mod fabric_mods;
 mod fabric_registry;
 mod fabric_resource_conditions;
@@ -26549,7 +26553,7 @@ impl NativeJar {
         jar.fabric_provides = jar
             .resource_bytes
             .get("fabric.mod.json")
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+            .and_then(|b| fabric_json::fabric_mod_json(b).ok())
             .map(|v| {
                 v.get("provides")
                     .and_then(serde_json::Value::as_array)
@@ -47300,77 +47304,12 @@ fn utf8_pool(pool: &[Cp], index: u16) -> Result<PoolText, NativeError> {
     }
 }
 
-/// Rewrite raw control characters inside JSON string literals as escapes.
-///
-/// Fabric reads `fabric.mod.json` with Gson's lenient parser, which accepts an
-/// unescaped C0 control character inside a string. Real jars put multiline
-/// `description` values there, and a strict parser rejects the whole document,
-/// so the jar loads with no id and no entrypoints. The rewrite only touches
-/// characters inside a string literal and escapes them as JSON requires, so a
-/// valid document is returned unchanged; invalid backslash escapes remain for
-/// serde_json to reject.
-fn lenient_json_text(text: &str) -> Cow<'_, str> {
-    // A UTF-8 BOM is not JSON whitespace, but editors on Windows write one
-    // into `fabric.mod.json`. Strip it before parsing instead of rejecting the
-    // whole jar with "expected value at line 1 column 1".
-    let (text, mut changed) = match text.strip_prefix('\u{feff}') {
-        Some(text) => (text, true),
-        None => (text, false),
-    };
-    let mut out = String::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    for value in text.chars() {
-        if !in_string {
-            if value == '"' {
-                in_string = true;
-            }
-            out.push(value);
-            continue;
-        }
-        if escaped {
-            escaped = false;
-            out.push(value);
-            continue;
-        }
-        match value {
-            '\\' => {
-                escaped = true;
-                out.push(value);
-            }
-            '"' => {
-                in_string = false;
-                out.push(value);
-            }
-            value if (value as u32) < 0x20 => {
-                changed = true;
-                match value {
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    '\u{0008}' => out.push_str("\\b"),
-                    '\u{000C}' => out.push_str("\\f"),
-                    value => {
-                        out.push_str(&format!("\\u{:04x}", value as u32));
-                    }
-                }
-            }
-            value => out.push(value),
-        }
-    }
-    if changed {
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(text)
-    }
-}
-
 /// Whether a `fabric.mod.json` declares the mod for the client environment
 /// only. A string `"client"` is the only client-only form; `"*"`, `"server"`, a
 /// missing key or unreadable metadata keep the mod loadable on a server (the
 /// last is diagnosed by [`parse_metadata`] itself).
 fn fabric_environment_is_client(text: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(&lenient_json_text(text))
+    fabric_json::fabric_mod_json_text(text)
         .ok()
         .and_then(|value| {
             value
@@ -47392,8 +47331,8 @@ fn parse_metadata(
     ),
     NativeError,
 > {
-    let v: serde_json::Value = serde_json::from_str(&lenient_json_text(text))
-        .map_err(|e| NativeError::Metadata(e.to_string()))?;
+    let v: serde_json::Value =
+        fabric_json::fabric_mod_json_text(text).map_err(NativeError::Metadata)?;
     let id = v.get("id").and_then(|x| x.as_str()).map(str::to_owned);
     let version = v.get("version").and_then(|x| match x {
         serde_json::Value::String(s) => Some(s.to_owned()),
@@ -47465,7 +47404,7 @@ fn parse_metadata(
 /// files eligible for the fallback; `Some([])` is a declaration that loads
 /// nothing.
 fn fabric_mixin_config_paths(text: &str) -> Option<Vec<String>> {
-    let value = serde_json::from_str::<serde_json::Value>(&lenient_json_text(text)).ok()?;
+    let value = fabric_json::fabric_mod_json_text(text).ok()?;
     let mixins = value.get("mixins")?;
     let values = match mixins {
         serde_json::Value::Array(values) => values.clone(),
@@ -47632,7 +47571,7 @@ fn push_mixin_config_path(paths: &mut Vec<String>, path: String) {
 /// Only `{config, environment}` entries naming `client` or `server` appear: a
 /// bare string, `*` and a missing environment all apply on both sides.
 fn fabric_mixin_config_sides(text: &str) -> BTreeMap<String, MixinSide> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+    let Ok(value) = fabric_json::fabric_mod_json_text(text) else {
         return BTreeMap::new();
     };
     let entries = match value.get("mixins") {

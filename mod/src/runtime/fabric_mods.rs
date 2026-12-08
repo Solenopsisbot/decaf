@@ -172,7 +172,7 @@ impl StdHost {
         let Some(document) = jar
             .resource_bytes
             .get("fabric.mod.json")
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .and_then(|bytes| crate::runtime::fabric_json::fabric_mod_json(bytes).ok())
         else {
             return Ok(());
         };
@@ -295,7 +295,7 @@ impl StdHost {
         let own = self
             .resource_bytes
             .get("fabric.mod.json")
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .and_then(|bytes| crate::runtime::fabric_json::fabric_mod_json(bytes).ok())
             .filter(|document| document.get("id").and_then(serde_json::Value::as_str) == Some(id));
         if let Some(document) = own {
             return Some(std::borrow::Cow::Owned(document));

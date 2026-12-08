@@ -48,6 +48,17 @@ Three more resolver answers come from the real-pack loader round (2026-12-09). E
 
 A Fabric API module's own entrypoints (`NetworkingImpl::init`, `CommonPacketsImpl::init` and so on) name classes the host serves as generated shims, since `net.fabricmc.fabric.` loads parent-first. Such an entrypoint is counted, as `<class>#<method>()V`: neither the module's code nor the shim runs, and the run says what it skipped (`Entrypoints.hostShim`). The allow-list has three conditions: the name is in `net.fabricmc.fabric.`, the parent defined the class, and the class has ShimGen's `(decaf.rt.Marker)` constructor. Any other entrypoint class outside the mod set still fails "outside the selected mod set". Before, all 18 Fabric API entrypoints of the real pack failed that way.
 
+### `fabric.mod.json`
+
+Every reader of `fabric.mod.json` goes through one function, `horizon_native_java::fabric_mod_json` (`fabric_json.rs`). It accepts exactly the leniencies of Fabric 0.20.1's reader that its module docs list, each checked against the real loader:
+- raw control characters in strings;
+- a BOM;
+- `\'`;
+- a backslash before a line feed;
+- content after the root object.
+
+It refuses a key named twice outside `custom` (inside it, Fabric's last-wins map is modelled), invalid UTF-8 and a non-object root. Five real-pack documents (BCLib, BetterEnd, BetterNether and two of WorldWeaver's nested mods) have raw newlines in `description`. Decaf refused those mods at load, and other sites read the documents strictly and silently got nothing (BCLib's nested jars, `provides`).
+
 ### Mixins and load counts
 
 The launcher runs Decaf's bootstrap mixins once over the selected providers. A throwing callback prevents entrypoint stages. Until H7 runs bootstrap on HotSpot, Java can initialize a second copy of a class whose static state already exists in the interpreter. H5a permits the load and counts `Owner#<load>()V`. Runes exercises four such classes, including the owner of its registered BundleAPI component. The two heaps still hold distinct objects. The snapshot of initialized classes is taken after the entrypoint checks, because a mixin config plugin's `onLoad` runs there on the same host and sets statics the mod's entrypoint reads. Collective's two config plugins initialize three `DuskConfig` classes that way.
