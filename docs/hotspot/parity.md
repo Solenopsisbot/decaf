@@ -432,6 +432,45 @@ the real `CompletableFuture` fix:
   on `DeferredWork declared CompletableFuture: no shim class` is gone now that `DeferredWork` materializes as a real JDK
   `new CompletableFuture<>()`.
 
+### Round 6 session pinning, `DeferredWorkQueue` fidelity, and spliterator removal (`hotspot-gamemodels-r2`)
+
+Round 6 added ONE general session-pinning mechanism (`State::session_pins` + `PinPolicy` on every `ExactShimEntry`,
+subsuming `hotspot-modmeta`'s `loader_pins`) so static final singletons (`ByteBufCodecs.*`, `Registries.*`,
+`NeoForgeRegistries$Keys.*`), registered `AttachmentType`s, and `FMLLoader` keep exact identity under allocation
+pressure and inter-stage GC (while dynamic `ResourceKey.create` stays weak, matching real `ResourceKey.VALUES`),
+fixed `DeferredWork` `CompletableFuture` to match NeoForge 26.3.0.101 `DeferredWorkQueue` (monotonic per-host serials,
+`State::deferred_pins` until `run_work` without orphaning `Bridge.IDS`, completing exceptionally without swallowing
+`decaf.rt.Refused`), deleted the `Rewrite.java` `spliterator()` intercept (restoring `Policy` enforcement on
+`DirectoryStream#spliterator()`), removed `MappedRegistry`/`DefaultedMappedRegistry` from the exact allow-list so all
+`spliterator`/`forEach` paths refuse cleanly as `#705` placeholders with zero exceptions in `auditAllowlist`, added a
+defense-in-depth `is_verified_exact_shim` check before `alloc_object` (which surfaced and audited the `final record`
+`CustomPacketPayload$TypeAndCodec`), deleted the dead `$$Impl` branch in `require_carrier`, made `auditAllowlist` fail
+hard on load errors, and cleared `Bridge.IDS` on `install` as well as `scope`. Saved as
+`parity-hotspot-gamemodels-r6.json`:
+
+| Grade | Rebased R2 (`e6e55d26f`) | R3 (`13b5a12a7`) | R4 (`72c641000`) | R5 (`340832626`) | **R6 (`hotspot-gamemodels-r2`)** |
+|---|---|---|---|---|---|
+| MATCH | 25 | 22 | 22 | 20 | **21** |
+| HOTSPOT_BETTER | 0 | 0 | 0 | 0 | 0 |
+| HOTSPOT_UNVERIFIED | 10 | 9 | 9 | 8 | **8** |
+| HOTSPOT_WORSE | 12 | 10 | 9 | 10 | **9** |
+| NOT_REACHED | 4 | 7 | 8 | 9 | **9** |
+| DIVERGENT | 18 | 21 | 21 | 22 | **22** |
+| INTERPRETER_CENSUS_BUG | 1 | 1 | 1 | 1 | 1 |
+| PROCESS_FAILURE | 0 | 0 | 0 | 0 | 0 |
+| UNSTABLE | 0 | 0 | 0 | 0 | 0 |
+
+Three rows changed vs Round 5 (zero regressions from removing `MappedRegistry`/`DefaultedMappedRegistry`, plus both
+`FMLLoader` rows recovered):
+
+- **`neoforge/BadOptimizations-2.4.1-26.3-forge.jar`**: `HOTSPOT_WORSE` → **`MATCH`** (`ran-clean`, 0 counts) —
+  recovered by adding `FMLLoader` as a pinned exact identity singleton (`FMLLoader.current`).
+- **`neoforge/sound-physics-remastered-neoforge-1.5.2+26.3.jar`**: `HOTSPOT_WORSE` → `HOTSPOT_WORSE` (improved) —
+  recovered past `FMLLoader.getCurrent()` and now stops on `Files#newOutputStream` (`hotspot-fileio` surface).
+- **`fabric/runes-fabric-1.3.2+26.3.jar`**: `NOT_REACHED` → `NOT_REACHED` — identical grade, stops, and registrations;
+  adds 1 honest `BuiltInRegistries#SOUND_EVENT` unpaired count now that `MappedRegistry`/`DefaultedMappedRegistry` are
+  counted `#705` placeholders on HotSpot.
+
 ## Triage of the 7 December board
 
 Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section
