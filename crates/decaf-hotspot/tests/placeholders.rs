@@ -530,6 +530,13 @@ fn final_jdk_types_still_refuse_at_return() {
 /// failed with "entrypoint class outside the selected mod set". Now each is counted as a
 /// host effect Decaf skipped: neither the module's code nor the shim runs. An entrypoint
 /// naming a host class that is not a Fabric API shim still fails.
+///
+/// Only an entrypoint Fabric Loader 0.20.1's `DefaultLanguageAdapter.create` would build is
+/// counted (B6). Fabric fails an abstract class, a class-only entry its stage interface is not
+/// assignable from, an overloaded `::name` ("Found multiple") and a non-public method, so
+/// Decaf fails those too, rather than reporting a hollow run. A class in Fabric API's package
+/// served by the host that is not a generated shim (no `(decaf.rt.Marker)` constructor) is
+/// outside the mod set.
 #[test]
 fn fabric_api_module_entrypoints_are_counted() {
     let work = tempfile::tempdir().unwrap();
@@ -548,11 +555,98 @@ public class ModuleInit {
 }"#,
     )
     .unwrap();
+    let odd = source.with_file_name("OddInit.java");
+    fs::write(
+        &odd,
+        r#"package net.fabricmc.fabric.impl.fixture;
+public class OddInit {
+    public void onInitialize() { throw new AssertionError("OBSERVED module code ran"); }
+    public static void twice() { throw new AssertionError("OBSERVED module code ran"); }
+    public static void twice(int i) { throw new AssertionError("OBSERVED module code ran"); }
+    static void hidden() { throw new AssertionError("OBSERVED module code ran"); }
+}"#,
+    )
+    .unwrap();
     let classes = dir.join("classes");
     run(Command::new("javac")
         .args(["--release", "25", "-d"])
         .arg(&classes)
-        .arg(&source));
+        .arg(&source)
+        .arg(&odd));
+    // The fixture's facts give Fabric API's classes to the spike generator, which makes every
+    // class and method public and concrete. The production surface comes from `ShimGen --full`,
+    // which keeps the original class and method flags, and `DefaultLanguageAdapter` reads those.
+    // So the entrypoint classes here are generated the production way, from real classes, over
+    // the spike copies.
+    let api = work.join("fullapi");
+    let api_sources = [
+        (
+            "net/fabricmc/api/ModInitializer.java",
+            "package net.fabricmc.api; public interface ModInitializer { void onInitialize(); }",
+        ),
+        (
+            "net/fabricmc/fabric/impl/fixture/ModuleInit.java",
+            "package net.fabricmc.fabric.impl.fixture; public class ModuleInit implements net.fabricmc.api.ModInitializer { public void onInitialize() {} public static void init() {} }",
+        ),
+        (
+            "net/fabricmc/fabric/impl/fixture/AbstractInit.java",
+            "package net.fabricmc.fabric.impl.fixture; public abstract class AbstractInit implements net.fabricmc.api.ModInitializer { public void onInitialize() {} }",
+        ),
+        (
+            "net/fabricmc/fabric/impl/fixture/OddInit.java",
+            "package net.fabricmc.fabric.impl.fixture; public class OddInit { public void onInitialize() {} public static void twice() {} public static void twice(int i) {} static void hidden() {} }",
+        ),
+    ];
+    let mut api_files = Vec::new();
+    for (path, text) in api_sources {
+        let file = api.join("src").join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+        api_files.push(file);
+    }
+    run(Command::new("javac")
+        .args(["--release", "25", "-d"])
+        .arg(api.join("classes"))
+        .args(&api_files));
+    run(Command::new("jar")
+        .arg("cf")
+        .arg(api.join("api.jar"))
+        .arg("-C")
+        .arg(api.join("classes"))
+        .arg("."));
+    fs::create_dir_all(api.join("out")).unwrap();
+    run(Command::new("java")
+        .arg("-cp")
+        .arg(work.join("runtime"))
+        .arg("decaf.rt.ShimGen")
+        .arg("--full")
+        .arg(api.join("out"))
+        .arg(api.join("api.jar")));
+    run(Command::new("jar")
+        .current_dir(work.join("shims"))
+        .arg("xf")
+        .arg(api.join("out/shims.jar"))
+        .args([
+            "net/fabricmc/api/ModInitializer.class",
+            "net/fabricmc/fabric/impl/fixture/ModuleInit.class",
+            "net/fabricmc/fabric/impl/fixture/AbstractInit.class",
+            "net/fabricmc/fabric/impl/fixture/OddInit.class",
+        ]));
+    // A class in Fabric API's package that the host serves but ShimGen did not generate.
+    let plain = work.join("plain/net/fabricmc/fabric/impl/fixture/Plain.java");
+    fs::create_dir_all(plain.parent().unwrap()).unwrap();
+    fs::write(
+        &plain,
+        r#"package net.fabricmc.fabric.impl.fixture;
+public class Plain {
+    public static void init() { throw new AssertionError("OBSERVED plain code ran"); }
+}"#,
+    )
+    .unwrap();
+    run(Command::new("javac")
+        .args(["--release", "25", "-d"])
+        .arg(work.join("shims"))
+        .arg(&plain));
     let module = |name: &str, entrypoints: &str| {
         fs::write(
             classes.join("fabric.mod.json"),
@@ -587,6 +681,27 @@ public class ModuleInit {
         ]),
         "{report}"
     );
+    let jar = module(
+        "fabric-odd-v1",
+        r#"["net.fabricmc.fabric.impl.fixture.AbstractInit","net.fabricmc.fabric.impl.fixture.AbstractInit::onInitialize","net.fabricmc.fabric.impl.fixture.OddInit","net.fabricmc.fabric.impl.fixture.OddInit::twice","net.fabricmc.fabric.impl.fixture.OddInit::hidden","net.fabricmc.fabric.impl.fixture.Plain::init"]"#,
+    );
+    let report = hotspot(work, &jar, &[]);
+    assert_eq!(
+        report["unknown_host_calls"],
+        serde_json::json!([]),
+        "{report}"
+    );
+    let failed = report["failed"].to_string();
+    for expected in [
+        "AbstractInit fails in Fabric's DefaultLanguageAdapter: the class is abstract",
+        "AbstractInit::onInitialize fails in Fabric's DefaultLanguageAdapter: the class is abstract",
+        "OddInit fails in Fabric's DefaultLanguageAdapter: it cannot be cast to net.fabricmc.api.ModInitializer",
+        "OddInit::twice fails in Fabric's DefaultLanguageAdapter: Fabric finds multiple methods named twice",
+        "OddInit::hidden fails in Fabric's DefaultLanguageAdapter: the method is not public",
+        "entrypoint class outside the selected mod set: net.fabricmc.fabric.impl.fixture.Plain",
+    ] {
+        assert!(failed.contains(expected), "{expected}: {report}");
+    }
     let jar = module("not-fabric-api", r#"["fixture.api.Init"]"#);
     let report = hotspot(work, &jar, &[]);
     assert!(

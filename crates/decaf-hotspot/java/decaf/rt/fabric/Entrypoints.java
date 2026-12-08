@@ -8,6 +8,8 @@ import java.util.Objects;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 
 /** Decaf's resolved Java/Kotlin entrypoint contract. Every declaration gets its own receiver. */
 public final class Entrypoints {
@@ -74,12 +76,7 @@ public final class Entrypoints {
     public static List<?> getEntrypoints(Object loader, String kind, Class<?> type) throws Throwable {
         Objects.requireNonNull(loader);
         var result = new ArrayList<>();
-        String initializer = switch (kind) {
-            case "main" -> "net.fabricmc.api.ModInitializer";
-            case "server" -> "net.fabricmc.api.DedicatedServerModInitializer";
-            case "client" -> "net.fabricmc.api.ClientModInitializer";
-            default -> "";
-        };
+        String initializer = Objects.requireNonNullElse(stageInterface(kind), "");
         for (int i = 0; i < declarations.length; i++) {
             var row = declarations[i];
             if (!row.kind.equals(kind)) continue;
@@ -151,13 +148,96 @@ public final class Entrypoints {
         return refusal == null ? outcome : refusal;
     }
 
-    /** Whether the host shim {@code cls} itself declares the no-argument {@code void method()}. */
-    private static boolean declaresEntrypoint(Class<?> cls, String method) {
-        try {
-            return cls.getDeclaredMethod(method).getReturnType() == void.class;
-        } catch (NoSuchMethodException e) {
-            return false;
+    /** The interface Fabric gives {@code DefaultLanguageAdapter.create} for a stage, or null. */
+    private static String stageInterface(String kind) {
+        return switch (kind) {
+            case "main" -> "net.fabricmc.api.ModInitializer";
+            case "server" -> "net.fabricmc.api.DedicatedServerModInitializer";
+            case "client" -> "net.fabricmc.api.ClientModInitializer";
+            default -> null;
+        };
+    }
+
+    /**
+     * Real pack: null when Fabric Loader 0.20.1's {@code DefaultLanguageAdapter.create} would
+     * build the entrypoint the declaration at {@code slot} names in the host shim {@code cls}, or
+     * why it would fail. Strict allow-list: every shape this does not accept refuses, though
+     * Fabric may build some of them (a static field, a method returning a value).
+     * <ul>
+     * <li>The declaration uses the default adapter, for a stage whose interface is known.</li>
+     * <li>The class is public: {@code create} instantiates it reflectively and unreflects its
+     * method with its own lookup, from another package.</li>
+     * <li>Class only ({@code "a.B"}): the stage interface is assignable from it ({@code
+     * type.isAssignableFrom(c)}, else "cannot be cast"), and it is a concrete class with a public
+     * no-argument constructor ({@code getDeclaredConstructor().newInstance()}).</li>
+     * <li>{@code "a.B::m"}: no field named {@code m} (Fabric would take the field, or call it
+     * ambiguous), exactly one declared method named {@code m} (none is "Could not find", more
+     * is "Found multiple"), public, taking no arguments and returning void. An instance method
+     * also needs the concrete class and public no-argument constructor above.</li>
+     * </ul>
+     */
+    private static String shimEntrypointProblem(Class<?> cls, int slot) {
+        var row = declarations[slot];
+        if (!row.adapter.isEmpty() && !row.adapter.equals("default")) {
+            return "language adapter " + row.adapter;
         }
+        String stage = stageInterface(row.kind);
+        if (stage == null) {
+            return "entrypoint key " + row.kind;
+        }
+        if (!Modifier.isPublic(cls.getModifiers())) {
+            return "the class is not public";
+        }
+        if (row.method.isEmpty()) {
+            Class<?> type;
+            try {
+                type = Class.forName(stage, false, cls.getClassLoader());
+            } catch (ClassNotFoundException e) {
+                return stage + " is not on the host";
+            }
+            if (!type.isAssignableFrom(cls)) {
+                return "it cannot be cast to " + stage;
+            }
+            return constructible(cls);
+        }
+        for (var field : cls.getDeclaredFields()) {
+            if (field.getName().equals(row.method)) {
+                return "it names a field " + row.method + ", which Decaf does not model";
+            }
+        }
+        Method found = null;
+        for (var candidate : cls.getDeclaredMethods()) {
+            if (!candidate.getName().equals(row.method)) continue;
+            if (found != null) {
+                return "Fabric finds multiple methods named " + row.method;
+            }
+            found = candidate;
+        }
+        if (found == null) {
+            return "Fabric cannot find a method named " + row.method;
+        }
+        if (!Modifier.isPublic(found.getModifiers())) {
+            return "the method is not public";
+        }
+        if (found.getParameterCount() != 0 || found.getReturnType() != void.class) {
+            return "the method is not ()V";
+        }
+        return Modifier.isStatic(found.getModifiers()) ? null : constructible(cls);
+    }
+
+    /** Null when {@code create} can instantiate {@code cls}: concrete, public no-arg constructor. */
+    private static String constructible(Class<?> cls) {
+        if (cls.isInterface() || Modifier.isAbstract(cls.getModifiers())) {
+            return "the class is abstract";
+        }
+        try {
+            if (!Modifier.isPublic(cls.getDeclaredConstructor().getModifiers())) {
+                return "its no-argument constructor is not public";
+            }
+        } catch (NoSuchMethodException e) {
+            return "it has no no-argument constructor";
+        }
+        return null;
     }
 
     private static String run(String binaryName, String method, int slot) {
@@ -170,7 +250,15 @@ public final class Entrypoints {
                 // neither the real code nor the shim (the shim would call the host for an answer
                 // to a call the mod never made). It counts the entrypoint as a host effect it
                 // skipped, so the run still says it is incomplete.
-                if (COUNT != null && hostShim(cls) && declaresEntrypoint(cls, method)) {
+                // Only an entrypoint Fabric's DefaultLanguageAdapter would build is counted; one
+                // it fails on fails here too, with Fabric's reason.
+                if (COUNT != null && hostShim(cls)) {
+                    String problem = shimEntrypointProblem(cls, slot);
+                    if (problem != null) {
+                        return "Fabric API entrypoint " + binaryName
+                                + (declarations[slot].method.isEmpty() ? "" : "::" + declarations[slot].method)
+                                + " fails in Fabric's DefaultLanguageAdapter: " + problem;
+                    }
                     COUNT.invokeExact(binaryName.replace('.', '/'), method, "()V");
                     return null;
                 }
