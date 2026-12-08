@@ -95,10 +95,28 @@ pub struct Selection(crate::loader::real::Selection);
 /// path has Decaf's runtime classes. [`FabricLaunch::resolver`] must name the pinned loader and
 /// ASM jars. `Err` is Fabric's own refusal ("Some of your mods are incompatible ..."), a set
 /// Decaf cannot run as Fabric selected it, or a missing or unpinned loader jar.
+///
+/// The real resolver's `minecraft` builtin is [`crate::loader::real::MINECRAFT`]: a launch whose
+/// [`FabricLaunch::game_version`] names another version refuses before the resolver runs, since
+/// Fabric would have selected that game's mods against that game's version. `None` (the
+/// `decaf-hotspot run` launches, which have no running game) selects for that version.
 pub fn select_fabric(env: &mut JNIEnv<'_>, launch: &FabricLaunch<'_>) -> Result<Selection, String> {
+    resolvable_game_version(launch.game_version)?;
     crate::loader::real::select_in_vm(env, launch.resolver, launch.jars, fabric::side(launch.kind))
         .map(Selection)
         .map_err(String::from)
+}
+
+/// `Ok` when the real resolver's `minecraft` builtin is the running game's version.
+fn resolvable_game_version(game_version: Option<&str>) -> Result<(), String> {
+    match game_version {
+        Some(version) if version != crate::loader::real::MINECRAFT => Err(format!(
+            "the real Fabric Loader selects for Minecraft {}; Decaf does not resolve a pack \
+             against Minecraft {version}",
+            crate::loader::real::MINECRAFT
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The part of a launch that runs after the real selection and before the mod class loader:
@@ -372,6 +390,17 @@ mod tests {
     /// game-hook scan (which parses the `@Mixin` classes resolve dropped again) is refused,
     /// counted once in the host, and never unwinds into the embedder; a read that parses
     /// nothing (the listeners of a host that recorded none) still answers.
+    #[test]
+    fn only_the_resolvers_minecraft_version_selects() {
+        assert_eq!(crate::loader::real::MINECRAFT, "26.3");
+        assert!(resolvable_game_version(None).is_ok());
+        assert!(resolvable_game_version(Some("26.3")).is_ok());
+        for other in ["26.2", "26.3.1", "1.21.11", "26.3 "] {
+            let refused = resolvable_game_version(Some(other)).unwrap_err();
+            assert!(refused.contains(&format!("Minecraft {other}")), "{refused}");
+        }
+    }
+
     #[test]
     fn a_jar_changed_after_the_start_refuses_the_embedders_reads_counted_once() {
         let dir = std::env::temp_dir().join(format!("decaf-embed-read-jar-{}", std::process::id()));

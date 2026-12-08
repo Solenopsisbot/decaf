@@ -71,13 +71,38 @@ def fetch(directory):
     return dest
 
 
+def _fabric_json(text):
+    """A fabric.mod.json document as Fabric Loader 0.20.1's Gson reader reads it, for the
+    leniencies Decaf's own reader allows (crates/horizon-native-java/src/fabric_json.rs): raw
+    control characters in strings (`strict=False`), the escape `\\'` as `'`, a backslash before a
+    raw line feed as a line feed, and anything after the root value ignored. Raises ValueError
+    on anything else."""
+    out, in_string, escaped = [], False, False
+    for ch in text:
+        if escaped:
+            escaped = False
+            if ch == "'":
+                out[-1] = "'"  # drop the backslash: `\'` is a plain quote
+                continue
+            if ch == "\n":
+                out.append("n")  # `\<LF>` is a line feed: the escape `\n`
+                continue
+        elif in_string and ch == "\\":
+            escaped = True
+        elif ch == '"':
+            in_string = not in_string
+        out.append(ch)
+    value, _ = json.JSONDecoder(strict=False).raw_decode("".join(out).lstrip(" \t\r\n"))
+    return value
+
+
 def _metadata(data):
     """Every fabric.mod.json in a jar's bytes: its own, then its nested jars' (recursively).
     A jar without one, or with one that does not parse, contributes nothing: Fabric's own
     refusal of such a jar is the resolver's to report, not this helper's."""
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
-        meta = json.loads(zf.read("fabric.mod.json").decode("utf-8-sig"), strict=False)
+        meta = _fabric_json(zf.read("fabric.mod.json").decode("utf-8-sig"))
     except (zipfile.BadZipFile, KeyError, ValueError):
         return []
     if not isinstance(meta, dict):

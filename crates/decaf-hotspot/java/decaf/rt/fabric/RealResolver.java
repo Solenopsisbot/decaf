@@ -37,14 +37,22 @@ import java.util.Set;
  * {@code java} (this JVM's version) added by the discoverer, and {@code fabricloader 0.20.1} with
  * its nested {@code mixinextras 0.5.5} from the loader jar itself.
  *
- * <p><b>Answer.</b> One line per fact, tab separated. The first line is {@code ok},
- * {@code error} or {@code decaf}. After {@code error} the rest of the text is Fabric's
- * {@code ModResolutionException} message (with its causes); after {@code decaf}, why Decaf
- * cannot run the set Fabric selected. After {@code ok}:
+ * <p><b>Answer.</b> One line per fact, ended by {@code \n}, its fields tab separated and each
+ * escaped ({@link #escape}: backslash, tab, line feed and carriage return), so a version, path or
+ * jar entry name holding any of them still reads back whole. The first line is {@code ok},
+ * {@code error}, {@code decaf} or {@code fail}. After {@code error} the rest of the text is
+ * Fabric's own refusal ({@code ModResolutionException} or {@code FormattedException}, with its
+ * causes); after {@code decaf}, why Decaf cannot run the set Fabric selected; after
+ * {@code fail}, an exception that is not Fabric's refusal (Decaf's proxies, I/O, memory). After
+ * {@code ok}:
  * <ul>
  * <li>{@code builtin ID VERSION}: a selected mod Decaf's host supplies: {@code minecraft},
  *     {@code java}, {@code fabricloader}, and a mod whose selected parents include
  *     {@code fabricloader} (its nested MixinExtras);
+ * <li>{@code dependency ID KIND TARGET RANGES}: one dependency of the builtin {@code ID} as
+ *     Fabric's selected candidate has it ({@code KIND} its key, {@code RANGES} its version
+ *     predicates joined by {@code " || "}), so the caller can check the builtins are the real
+ *     server's;
  * <li>{@code root INDEX ID VERSION}: a selected launch jar, by its index in {@code jars};
  * <li>{@code nested FILE ID VERSION ORIGIN PARENTS ENTRY}: a selected nested jar, extracted by
  *     Fabric's own {@code ModCandidateImpl.copyToDir} to {@code FILE} under {@code out}.
@@ -55,8 +63,10 @@ import java.util.Set;
  *     its children's {@code getParentMods()} (bytecode offsets 1006-1143), so these parents are
  *     the ones a {@code ModContainerImpl}'s {@code NESTED} origin is built from.
  * </ul>
- * Mod ids and versions never hold a tab or a line break: Fabric's id grammar has neither, and a
- * version with one refuses below.
+ *
+ * <p><b>System properties.</b> Every {@code fabric.*} property is cleared for the call and put
+ * back after it: the loader reads several ({@code fabric.debug.disableModIds},
+ * {@code fabric.debug.replaceVersion}, ...), and the server Decaf answers for sets none.
  */
 public final class RealResolver {
     private RealResolver() {}
@@ -75,6 +85,14 @@ public final class RealResolver {
         for (int i = 0; i < entries.length; i++) urls[i] = Path.of(entries[i]).toAbsolutePath().toUri().toURL();
         Path outDir = Path.of(out).toAbsolutePath().normalize();
         Properties before = (Properties) System.getProperties().clone();
+        // The loader reads `fabric.*` system properties (`fabric.debug.disableModIds`,
+        // `fabric.debug.replaceVersion`, `fabric.debug.discoveryTimeout`, ...), and the JVM's
+        // options can set them (`DECAF_JVM_OPTS`, `JAVA_TOOL_OPTIONS`). The 26.3 server Decaf
+        // answers for sets none, so none is seen here, in this JVM or in a resolver process
+        // (review round 3, B2). `restore` puts them back.
+        for (String key : before.stringPropertyNames()) {
+            if (key.startsWith("fabric.")) System.clearProperty(key);
+        }
         Thread thread = Thread.currentThread();
         ClassLoader context = thread.getContextClassLoader();
         try (URLClassLoader isolated = new URLClassLoader("decaf-fabric-resolver", urls,
@@ -127,11 +145,22 @@ public final class RealResolver {
                 .getMethod("setLauncher", launcher).invoke(null, launcherProxy);
         Object loader = cl.loadClass("net.fabricmc.loader.impl.FabricLoaderImpl").getField("INSTANCE").get(null);
 
-        // The game provider answers the builtin `minecraft 26.3`, as the real server's does.
+        // The game provider answers the builtin `minecraft 26.3`, as the real server's
+        // `MinecraftGameProvider.getBuiltinMods` builds it (javap, 0.20.1): named `Minecraft`
+        // (`getGameName`), depending on `java >=N` where N is the game's class file version
+        // minus 44. 26.3's classes are version 69 (`net/minecraft/server/Main.class`), so
+        // `java >=25`.
         Class<?> builtinMod = cl.loadClass("net.fabricmc.loader.impl.game.GameProvider$BuiltinMod");
         Class<?> builderType = cl.loadClass("net.fabricmc.loader.impl.metadata.BuiltinModMetadata$Builder");
-        Object minecraftMeta = builderType.getMethod("build")
-                .invoke(builderType.getConstructor(String.class, String.class).newInstance("minecraft", "26.3"));
+        Class<?> dependencyApi = cl.loadClass("net.fabricmc.loader.api.metadata.ModDependency");
+        Class<?> kindType = cl.loadClass("net.fabricmc.loader.api.metadata.ModDependency$Kind");
+        Object javaDependency = cl.loadClass("net.fabricmc.loader.impl.metadata.ModDependencyImpl")
+                .getConstructor(kindType, String.class, List.class)
+                .newInstance(Enum.valueOf((Class) kindType, "DEPENDS"), "java", List.of(">=25"));
+        Object minecraftBuilder = builderType.getConstructor(String.class, String.class).newInstance("minecraft", "26.3");
+        builderType.getMethod("setName", String.class).invoke(minecraftBuilder, "Minecraft");
+        builderType.getMethod("addDependency", dependencyApi).invoke(minecraftBuilder, javaDependency);
+        Object minecraftMeta = builderType.getMethod("build").invoke(minecraftBuilder);
         Object minecraft = builtinMod
                 .getConstructor(List.class, cl.loadClass("net.fabricmc.loader.api.metadata.ModMetadata"))
                 .newInstance(List.of(), minecraftMeta);
@@ -180,7 +209,14 @@ public final class RealResolver {
             selected = (List<?>) cl.loadClass("net.fabricmc.loader.impl.discovery.ModResolver")
                     .getMethod("resolve", Collection.class, envType, Map.class).invoke(null, candidates, side, disabled);
         } catch (InvocationTargetException e) {
-            return refusal(e.getCause());
+            // Fabric's own refusal is a `ModResolutionException` (or a `FormattedException`);
+            // anything else (Decaf's proxies, I/O, memory) is not Fabric's answer about the set.
+            Throwable cause = e.getCause();
+            if (cl.loadClass("net.fabricmc.loader.impl.discovery.ModResolutionException").isInstance(cause)
+                    || cl.loadClass("net.fabricmc.loader.impl.FormattedException").isInstance(cause)) {
+                return refusal(cause);
+            }
+            return failure(cause);
         }
 
         Method getId = candidate.getMethod("getId");
@@ -192,6 +228,11 @@ public final class RealResolver {
         Method localPath = candidate.getMethod("getLocalPath");
         Method parentMods = candidate.getMethod("getParentMods");
         Method copyToDir = candidate.getMethod("copyToDir", Path.class, boolean.class);
+        Method getDependencies = candidate.getMethod("getDependencies");
+        Method dependencyKind = dependencyApi.getMethod("getKind");
+        Method dependencyId = dependencyApi.getMethod("getModId");
+        Method requirements = dependencyApi.getMethod("getVersionRequirements");
+        Method kindKey = cl.loadClass("net.fabricmc.loader.api.metadata.ModDependency$Kind").getMethod("getKey");
 
         Map<Object, Boolean> chosen = new IdentityHashMap<>();
         for (Object c : selected) chosen.put(c, true);
@@ -215,12 +256,15 @@ public final class RealResolver {
         for (Object c : selected) {
             String id = (String) getId.invoke(c);
             String version = (String) friendly.invoke(getVersion.invoke(c));
-            if (id.contains("\t") || id.contains("\n") || version.contains("\t") || version.contains("\n")) {
-                return "decaf\nDecaf cannot report mod " + id + " " + version + ": a tab or line break in it";
-            }
             List<Object> parents = selectedParents(c, parentMods, getId, chosen);
             if ((Boolean) isBuiltin.invoke(c) || c == fabricLoader || parents.contains(fabricLoader)) {
-                answer.append("builtin\t").append(id).append('\t').append(version).append('\n');
+                line(answer, "builtin", id, version);
+                for (Object dependency : (Collection<?>) getDependencies.invoke(c)) {
+                    List<String> ranges = new ArrayList<>();
+                    for (Object range : (Collection<?>) requirements.invoke(dependency)) ranges.add(range.toString());
+                    line(answer, "dependency", id, (String) kindKey.invoke(dependencyKind.invoke(dependency)),
+                            (String) dependencyId.invoke(dependency), String.join(" || ", ranges));
+                }
             } else if ((Boolean) isRoot.invoke(c)) {
                 List<Path> origin = (List<Path>) originPaths.invoke(c);
                 int index = origin.size() == 1 ? roots.indexOf(origin.get(0).toAbsolutePath().normalize()) : -1;
@@ -228,27 +272,50 @@ public final class RealResolver {
                     return "decaf\nDecaf cannot match Fabric's root mod " + id + " " + version + " at " + origin
                             + " to one launch jar";
                 }
-                answer.append("root\t").append(index).append('\t').append(id).append('\t').append(version).append('\n');
+                line(answer, "root", Integer.toString(index), id, version);
             } else {
                 // One directory per candidate: Fabric names the copy after the entry, and two
                 // parents may nest different jars under the same name.
                 Path dir = Files.createDirectories(out.resolve("nested").resolve(Integer.toString(extracted++)));
                 String entry = (String) localPath.invoke(c);
-                if (entry.contains("\t") || entry.contains("\n")) {
-                    return "decaf\nDecaf cannot report mod " + id + " " + version
-                            + ": a tab or line break in its jar entry name";
-                }
                 Path file = (Path) copyToDir.invoke(c, dir, false);
                 List<String> ids = new ArrayList<>();
                 for (Object parent : parents) ids.add((String) getId.invoke(parent));
-                answer.append("nested\t").append(file.toAbsolutePath()).append('\t').append(id).append('\t')
-                        .append(version).append('\t').append(origin(c, roots, parentMods, getId, isRoot, originPaths,
-                                localPath, chosen))
-                        .append('\t').append(String.join(",", ids))
-                        .append('\t').append(entry).append('\n');
+                line(answer, "nested", file.toAbsolutePath().toString(), id, version,
+                        origin(c, roots, parentMods, getId, isRoot, originPaths, localPath, chosen),
+                        String.join(",", ids), entry);
             }
         }
         return answer.toString();
+    }
+
+    /** One answer line: the fields, each escaped ({@link #escape}), tab separated. */
+    private static void line(StringBuilder answer, String... fields) {
+        for (int i = 0; i < fields.length; i++) {
+            if (i > 0) answer.append('\t');
+            answer.append(escape(fields[i]));
+        }
+        answer.append('\n');
+    }
+
+    /**
+     * A field as the answer carries it: a backslash, tab, line feed and carriage return become
+     * {@code \\}, {@code \t}, {@code \n} and {@code \r}, so no version, path or jar entry name can
+     * split a line or a field (review round 3, B4). The Rust reader undoes exactly these.
+     */
+    static String escape(String field) {
+        StringBuilder out = new StringBuilder(field.length());
+        for (int i = 0; i < field.length(); i++) {
+            char c = field.charAt(i);
+            switch (c) {
+                case '\\' -> out.append("\\\\");
+                case '\t' -> out.append("\\t");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                default -> out.append(c);
+            }
+        }
+        return out.toString();
     }
 
     /** The selected parents of {@code c}, sorted by id (Fabric keeps them in a hash set). */
@@ -284,7 +351,16 @@ public final class RealResolver {
 
     /** Fabric's refusal, as its {@code ModResolutionException} reads, with every cause. */
     private static String refusal(Throwable error) {
-        StringBuilder text = new StringBuilder("error\n");
+        return chain("error\n", error);
+    }
+
+    /** The resolver failing for a reason that is not Fabric's refusal of the set. */
+    private static String failure(Throwable error) {
+        return chain("fail\n", error);
+    }
+
+    private static String chain(String status, Throwable error) {
+        StringBuilder text = new StringBuilder(status);
         for (Throwable t = error; t != null; t = t.getCause()) {
             String message = t.getMessage();
             if (t != error) text.append('\n');

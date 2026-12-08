@@ -80,7 +80,13 @@ const BUILTIN_MODS: &[&str] = &["java", "minecraft", "fabricloader", "mixinextra
 /// `jars` list: the metadata its `fabricloader` container reports.
 const LOADER_METADATA: &str = r#"{"schemaVersion":1,"id":"fabricloader","name":"Fabric Loader","version":"0.19.5","environment":"*","description":"The base mod loader.","contact":{"homepage":"https://fabricmc.net","irc":"ircs://irc.esper.net:6697/fabric","issues":"https://github.com/FabricMC/fabric-loader/issues","sources":"https://github.com/FabricMC/fabric-loader"},"license":"Apache-2.0","icon":"assets/fabricloader/icon.png","authors":["FabricMC"]}"#;
 
-/// MixinExtras 0.5.5's `fabric.mod.json` (MIT), the jar Fabric Loader 0.19.5
+/// Fabric Loader 0.20.1's own `fabric.mod.json`, less its `jars` list: the metadata the
+/// `fabricloader` container reports under [`StdHost::with_real_fabric_selection`], where the
+/// real 0.20.1 resolver chose the mod set (HotSpot). It differs from [`LOADER_METADATA`] only in
+/// `version`; the interpreter keeps 0.19.5, the loader its models are ported from.
+const LOADER_METADATA_0_20_1: &str = r#"{"schemaVersion":1,"id":"fabricloader","name":"Fabric Loader","version":"0.20.1","environment":"*","description":"The base mod loader.","contact":{"homepage":"https://fabricmc.net","irc":"ircs://irc.esper.net:6697/fabric","issues":"https://github.com/FabricMC/fabric-loader/issues","sources":"https://github.com/FabricMC/fabric-loader"},"license":"Apache-2.0","icon":"assets/fabricloader/icon.png","authors":["FabricMC"]}"#;
+
+/// MixinExtras 0.5.5's `fabric.mod.json` (MIT), the jar Fabric Loader 0.19.5 (and 0.20.1)
 /// bundles, less its `mixins` list.
 const MIXINEXTRAS_METADATA: &str = r#"{"schemaVersion":1,"id":"mixinextras","provides":["com_github_llamalad7_mixinextras"],"version":"0.5.5","name":"MixinExtras","description":"Companion library to Mixin with lots of features to improve the compatibility and concision of your mixins!","authors":["LlamaLad7"],"contact":{"homepage":"https://github.com/LlamaLad7/MixinExtras","sources":"https://github.com/LlamaLad7/MixinExtras"},"license":"MIT","environment":"*","depends":{"fabricloader":">=0.14.25"},"custom":{"modmenu":{"badges":["library"]}}}"#;
 
@@ -301,6 +307,7 @@ impl StdHost {
             return Some(std::borrow::Cow::Owned(document));
         }
         let loader = match id {
+            "fabricloader" if self.real_fabric_selection => LOADER_METADATA_0_20_1,
             "fabricloader" => LOADER_METADATA,
             "mixinextras" => MIXINEXTRAS_METADATA,
             "fabric-api" => FABRIC_API_METADATA,
@@ -993,6 +1000,31 @@ mod tests {
             )]),
             ..NativeJar::default()
         }
+    }
+
+    #[test]
+    fn the_real_selections_loader_is_fabric_loader_0_20_1() {
+        let interpreter = StdHost::new();
+        assert_eq!(
+            interpreter.fabric_version("fabricloader").as_deref(),
+            Some("0.19.5")
+        );
+        let real = StdHost::new().with_real_fabric_selection();
+        assert_eq!(
+            real.fabric_version("fabricloader").as_deref(),
+            Some("0.20.1")
+        );
+        // The 0.20.1 jar's own document, less `jars` (the list the container does not report).
+        let mut jar = crate::runtime::fabric_exact::FabricExactMod::fabric_loader().document;
+        jar.as_object_mut().unwrap().remove("jars");
+        assert_eq!(
+            real.fabric_document("fabricloader").unwrap().into_owned(),
+            jar
+        );
+        // The two loaders' documents differ only in `version`.
+        let mut old: serde_json::Value = serde_json::from_str(LOADER_METADATA).unwrap();
+        old["version"] = "0.20.1".into();
+        assert_eq!(old, jar);
     }
 
     #[test]

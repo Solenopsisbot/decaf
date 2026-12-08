@@ -2,8 +2,7 @@
 //! archive is both a class path entry and an entrypoint provider.
 use horizon_native_java::{
     BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactMod, FabricExactOrigin, Host, MethodRef,
-    MixinSide, MixinSkipReason, NativeJar, StdHost, dependencies,
-    run_selected_bootstrap_injectors,
+    MixinSide, MixinSkipReason, NativeJar, StdHost, dependencies, run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
 use jni::objects::{JObject, JObjectArray, JValue};
@@ -392,7 +391,14 @@ pub fn prepare_staged(
             .stack_size(32 << 20)
             .spawn_scoped(scope, || {
                 let res = refuse_changed_jar(|| {
-                    resolve(paths, kind, game_classes, loader_exact, archives.clone(), selection)
+                    resolve(
+                        paths,
+                        kind,
+                        game_classes,
+                        loader_exact,
+                        archives.clone(),
+                        selection,
+                    )
                 })?;
                 // Sweep global interners and trim freed parse/resolve arenas before the
                 // resident thread allocates its compact copy so HWM stays bounded.
@@ -445,8 +451,18 @@ pub(crate) fn refuse_changed_jar<T>(
 /// Whether Decaf reads `jar` as the mod the real loader selected (`id` and `version`, as
 /// Fabric's `ModCandidateImpl` reports them). Both read the same `fabric.mod.json`; a jar they
 /// read differently refuses, since Decaf would launch a mod Fabric did not select.
+///
+/// Fabric reports a version as `Version.getFriendlyString()`, and Decaf holds the document's
+/// text. Those are equal for a `StringVersion`; a `SemanticVersionImpl` prints its components
+/// as integers, so `2026.04.01` reads back as `2026.4.1` (review round 3, B4). The version
+/// matches when Fabric's text is Decaf's, or is what [`fabric_semantic_friendly`] makes of it.
 fn same_mod(jar: &NativeJar, id: &str, version: &str, origin: &str) -> Result<(), Refusal> {
-    if jar.fabric_id.as_deref() == Some(id) && jar.fabric_version.as_deref() == Some(version) {
+    let read = jar.fabric_version.as_deref();
+    if jar.fabric_id.as_deref() == Some(id)
+        && read.is_some_and(|read| {
+            read == version || fabric_semantic_friendly(read).as_deref() == Some(version)
+        })
+    {
         return Ok(());
     }
     Err(Refusal::at(
@@ -457,6 +473,52 @@ fn same_mod(jar: &NativeJar, id: &str, version: &str, origin: &str) -> Result<()
             jar.fabric_version.as_deref().unwrap_or("no version")
         ),
     ))
+}
+
+/// `getFriendlyString()` of the `SemanticVersionImpl` Fabric Loader 0.20.1's
+/// `VersionParser.parse(text, false)` builds from `text`, or `None` where it would build a
+/// `StringVersion` (whose friendly string is `text`) or Decaf cannot be sure. The constructor
+/// (javap, and checked against the real `VersionParser`): the build is everything after the
+/// first `+`, unchecked; the prerelease everything after the first `-` before it, which must
+/// be empty or dot-separated `[0-9A-Za-z-]+` identifiers; the rest is one or more
+/// `.`-separated components, none empty, each an `Integer.parseInt` in range. The friendly
+/// string joins the components as integers (`04` is `4`), then `-prerelease`, then `+build`.
+/// Only ASCII digits are read: Java's `parseInt` takes other Unicode digits too (`１.2` is
+/// `1.2`), and such a version stays `None`, so `same_mod` refuses it.
+fn fabric_semantic_friendly(text: &str) -> Option<String> {
+    let (rest, build) = match text.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
+        None => (text, None),
+    };
+    let (core, prerelease) = match rest.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (rest, None),
+    };
+    if let Some(prerelease) = prerelease
+        && !prerelease.is_empty()
+        && !prerelease.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return None;
+    }
+    let mut components = Vec::new();
+    for part in core.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        components.push(part.parse::<i32>().ok()?.to_string());
+    }
+    let mut friendly = components.join(".");
+    if let Some(prerelease) = prerelease {
+        friendly.push('-');
+        friendly.push_str(prerelease);
+    }
+    if let Some(build) = build {
+        friendly.push('+');
+        friendly.push_str(build);
+    }
+    Some(friendly)
 }
 
 /// Fabric Loader 0.20.1's built-in mods: their metadata is `BuiltinModMetadata` (in a
@@ -1292,7 +1354,11 @@ mod tests {
         let selection =
             crate::loader::real::tests::select(&[pa.clone(), carrier, pb_new], "SERVER").unwrap();
         let ids: Vec<_> = selection.nested.iter().map(|n| n.id.as_str()).collect();
-        assert_eq!(ids, ["leaf"], "Fabric keeps the root pb 2 and drops the nested pb 1");
+        assert_eq!(
+            ids,
+            ["leaf"],
+            "Fabric keeps the root pb 2 and drops the nested pb 1"
+        );
         let found = &selection.nested[0];
         assert_eq!(found.parents, ["pa"]);
         assert_eq!(found.entry, entry);
@@ -1309,6 +1375,103 @@ mod tests {
         assert_eq!(both.nested.len(), 1);
         assert_eq!(both.nested[0].parents, ["pa", "pc"]);
         assert_eq!(nested_origin(&both.nested[0]), None);
+    }
+
+    /// `fabric_semantic_friendly` against Fabric Loader 0.20.1's own `VersionParser.parse(text,
+    /// false).getFriendlyString()`, run on each text (2026-12-09): `Some` for every
+    /// `SemanticVersionImpl` with ASCII digits, `None` for every `StringVersion`.
+    #[test]
+    fn the_semantic_friendly_string_is_fabric_loaders() {
+        for (text, fabric) in [
+            ("2026.04.01", Some("2026.4.1")),
+            ("1.0.0", Some("1.0.0")),
+            ("01.2", Some("1.2")),
+            ("1.0.0-beta.01+b.02", Some("1.0.0-beta.01+b.02")),
+            ("1.0.0+", Some("1.0.0+")),
+            ("1.0.0-", Some("1.0.0-")),
+            ("1.0.0+bu@ild", Some("1.0.0+bu@ild")),
+            ("2147483647", Some("2147483647")),
+            ("1.0.0-rc.1-2", Some("1.0.0-rc.1-2")),
+            ("00", Some("0")),
+            ("1.2.3.4.5", Some("1.2.3.4.5")),
+            ("1.0.0+a+b", Some("1.0.0+a+b")),
+            ("1.0.0-a-b+c-d", Some("1.0.0-a-b+c-d")),
+            ("1.0\r", None),
+            ("1..2", None),
+            ("1.2.", None),
+            ("+1", None),
+            (".1", None),
+            ("1.0.0-be ta", None),
+            ("2147483648", None),
+            ("1.x", None),
+            ("x", None),
+            ("abc", None),
+            ("1.0 ", None),
+            (" 1.0", None),
+            ("1.-2", None),
+            ("1.+2", None),
+            // Fabric reads `１` (U+FF11) as 1; Decaf reads only ASCII digits and refuses.
+            ("\u{ff11}.2", None),
+        ] {
+            assert_eq!(
+                fabric_semantic_friendly(text).as_deref(),
+                fabric,
+                "{text:?}"
+            );
+        }
+    }
+
+    /// Review round 3, B4: what Fabric's answer can carry. A version holding a carriage return,
+    /// a nested jar entry holding a tab, and a CalVer version whose friendly string drops its
+    /// leading zeros all launch as Fabric selects them; before, the first two broke the answer's
+    /// lines and the third refused at `load`.
+    #[test]
+    fn versions_and_entry_names_fabric_reports_read_back() {
+        let dir = Archives::new().unwrap();
+        let write = |name: &str, bytes: Vec<u8>| {
+            let path = dir.0.join(format!("{name}.jar"));
+            fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let main = json!({"main":["x.Main"]});
+        let cr = write(
+            "cr",
+            archive(
+                json!({"schemaVersion":1,"id":"crmod","version":"1.0\r","entrypoints":main}),
+                &[],
+            ),
+        );
+        let cal = write(
+            "cal",
+            archive(
+                json!({"schemaVersion":1,"id":"calmod","version":"2026.04.01"}),
+                &[],
+            ),
+        );
+        let inner = archive(json!({"schemaVersion":1,"id":"inner","version":"2"}), &[]);
+        let tab = write(
+            "tab",
+            archive(
+                json!({"schemaVersion":1,"id":"tabp","version":"1",
+                       "jars":[{"file":"META-INF/jars/a\tb.jar"}]}),
+                &[("META-INF/jars/a\tb.jar", &inner)],
+            ),
+        );
+        let selection =
+            crate::loader::real::tests::select(&[cr.clone(), cal.clone(), tab.clone()], "SERVER")
+                .unwrap();
+        let roots: Vec<_> = selection
+            .roots
+            .iter()
+            .map(|(_, id, v)| (id.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            roots,
+            [("crmod", "1.0\r"), ("calmod", "2026.4.1"), ("tabp", "1")]
+        );
+        assert_eq!(selection.nested[0].entry, "META-INF/jars/a\tb.jar");
+        let (_, _, plan) = prepare(&[cr, cal, tab], "main", &[]).unwrap();
+        assert_eq!(plan.paths.len(), 4, "three roots and the nested jar");
     }
 
     fn refusal(paths: &[String], kind: &str) -> (&'static str, String) {
@@ -1526,9 +1689,11 @@ mod tests {
         jars: Vec<(&'static str, Vec<u8>)>,
     }
 
-    /// hotspot-mixinextras-jij: the shapes checked against the real resolver. Decaf runs only
-    /// where Fabric provably keeps its own 0.5.5; every other row refuses (some, marked, where
-    /// Fabric would also keep 0.5.5 but the shape is outside the allow-list).
+    /// hotspot-mixinextras-jij: the shapes checked against the real resolver. Since review
+    /// round 3 the real Fabric Loader 0.20.1 resolver selects the set, so Decaf runs every row
+    /// where Fabric keeps its own 0.5.5 (and every library row Fabric accepts) and refuses the
+    /// rest. `decaf_runs` still marks the rows the earlier hand model ran; the rows it refused
+    /// as outside its allow-list (`g_fake_nested`, `g_extra_provides_unused`) now run too.
     fn jij_cases() -> Vec<JijCase> {
         const ALIAS: &str = "com_github_llamalad7_mixinextras";
         let leaf = |metadata: Value| archive(metadata, &[]);
@@ -1877,7 +2042,8 @@ mod tests {
                     user("fake_mx", json!({"provides":["mixinextras"]}), &[]),
                 )],
             ),
-            // Fabric keeps 0.5.5 here, but the shape is outside the allow-list: refused.
+            // Fabric keeps 0.5.5 here. The hand model refused the shape as outside its
+            // allow-list (`decaf_runs: false`); with the real resolver it runs.
             case(
                 "g_fake_nested",
                 "mixinextras",
@@ -1897,6 +2063,7 @@ mod tests {
                     ),
                 )],
             ),
+            // As `g_fake_nested`: the unused extra alias kept the hand model out; it runs now.
             case(
                 "g_extra_provides_unused",
                 "mixinextras",
@@ -2043,6 +2210,7 @@ mod tests {
                         "{}: launched, Fabric answers {}",
                         case.name, case.fabric
                     );
+                    let mut selected = Vec::new();
                     for path in &plan.paths {
                         let metadata = crate::mixin::fabric_metadata(path).unwrap();
                         assert_ne!(
@@ -2050,9 +2218,39 @@ mod tests {
                             "{}: {path} selected",
                             case.name
                         );
+                        selected.push(format!(
+                            "{} {}",
+                            metadata["id"].as_str().unwrap(),
+                            metadata["version"].as_str().unwrap()
+                        ));
+                    }
+                    // A library row runs Fabric's own choice: the copy it names, and (for
+                    // `x_lib_old_nests`) that older copy's nested child with it.
+                    if !case.watch.ends_with("mixinextras") {
+                        let version = case.fabric.split(' ').next().unwrap();
+                        let chosen = format!("{} {version}", case.watch);
+                        assert!(selected.contains(&chosen), "{}: {selected:?}", case.name);
+                        if case.name == "x_lib_old_nests" {
+                            assert!(
+                                selected.contains(&"inner 1.0.0".to_owned()),
+                                "{}: {selected:?}",
+                                case.name
+                            );
+                            assert!(
+                                !selected.contains(&"libx 2.0.0".to_owned()),
+                                "{}: {selected:?}",
+                                case.name
+                            );
+                        }
                     }
                 }
                 Err(refusal) => {
+                    assert!(
+                        case.watch.ends_with("mixinextras") || case.fabric == "error",
+                        "{}: Fabric accepts this library set, Decaf refused: {}",
+                        case.name,
+                        refusal.reason
+                    );
                     assert_eq!(
                         refusal.stage, "resolve",
                         "{}: {}",

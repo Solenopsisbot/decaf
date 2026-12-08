@@ -27781,8 +27781,14 @@ impl NativeJar {
                 .unwrap_or("unknown");
             host = host.with_mod(id, version);
         }
-        for dependency in &self.required_mods {
-            host = host.with_mod(dependency, "unknown");
+        // The interpreter's model stands in for a required mod it never saw. With the real
+        // loader's selection (HotSpot) only what Fabric selected is loaded: a dependency it
+        // left out (a client-only mod on a server, which `findCompatibleSet` turns into a
+        // suggestion) answers `isModLoaded` false, as on real Fabric (review round 3, B1).
+        if !host.real_fabric_selection {
+            for dependency in &self.required_mods {
+                host = host.with_mod(dependency, "unknown");
+            }
         }
         for declaration in &self.native_declarations {
             host.declared_registrations.insert(declaration.key());
@@ -51982,6 +51988,42 @@ mod tests {
             assert!(model.always_loaded_mod(id), "{id}");
         }
         assert!(!real.always_loaded_mod("fabric-api"));
+        // The host's Fabric API stand-in answers its ids as loaded only without the real
+        // selection (`builtin_fabric_mod`).
+        for id in [
+            "fabric-api",
+            "fabric-api-base",
+            "fabric-lifecycle-events-v1",
+        ] {
+            assert!(!real.fabric_mod_present(id), "{id}");
+            assert!(model.fabric_mod_present(id), "{id}");
+        }
+    }
+
+    /// Review round 3, B1: with the real loader's selection, a required mod Fabric did not
+    /// select is not loaded. On a server, `srvmod` depends on the client-only `clientmod`;
+    /// Fabric Loader 0.20.1 selects `srvmod` alone (`envDisabledMods` makes the dependency a
+    /// suggestion), and `isModLoaded("clientmod")` is false there. Without the real selection
+    /// the interpreter's model still stands in for it.
+    #[test]
+    fn real_fabric_selection_loads_only_what_fabric_selected() {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(
+            br#"{"schemaVersion":1,"id":"srvmod","version":"1","depends":{"clientmod":"*","fabric-api":"*"}}"#,
+        )
+        .unwrap();
+        let jar = NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap();
+        let real = jar
+            .seed_selected_fabric(StdHost::new().with_real_fabric_selection(), &[])
+            .unwrap();
+        assert!(real.fabric_mod_present("srvmod"));
+        assert!(!real.fabric_mod_present("clientmod"));
+        assert!(!real.fabric_mod_present("fabric-api"));
+        let model = jar.seed_selected_fabric(StdHost::new(), &[]).unwrap();
+        assert!(model.fabric_mod_present("clientmod"));
+        assert!(model.fabric_mod_present("fabric-api"));
     }
 
     #[test]

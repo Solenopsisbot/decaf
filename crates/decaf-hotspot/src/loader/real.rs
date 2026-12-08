@@ -7,9 +7,12 @@
 //! launches exactly that set.
 //!
 //! **Pinned.** The loader and the ASM jars its constructor links come from
-//! `DECAF_FABRIC_RESOLVER_CP` (`:`-separated, the loader first; `scripts/fetch_loader.sh` fetches
+//! `DECAF_FABRIC_RESOLVER_CP` (a path list, the loader first; `scripts/fetch_loader.sh` fetches
 //! them). Every entry must have one of the SHA-256s in [`PINNED`], and the first must be the
-//! loader's. They are never on the JVM's class path: `RealResolver` opens them in its own
+//! loader's. Each is read into memory once, hashed there, and written to the selection's private
+//! folder (mode 0700), and `RealResolver` opens only those copies, so the bytes it runs are the
+//! bytes that were checked: a jar swapped on disk after the check is never loaded (review
+//! round 3, B3). They are never on the JVM's class path: `RealResolver` opens them in its own
 //! class loader (parent: the platform loader), so the real `net.fabricmc.loader.impl.*` never
 //! meets Decaf's shims of the same names, and nothing of it is reachable from a mod.
 //!
@@ -21,6 +24,7 @@
 use super::fabric::Refusal;
 use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValue};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// The class path variable: the loader jar, then the ASM jars.
@@ -56,8 +60,17 @@ pub const PINNED: &[(&str, &str)] = &[
     ),
 ];
 
-/// The game version the builtin `minecraft` mod has, as `RealResolver` gives it.
-const MINECRAFT: &str = "26.3";
+/// The game version the builtin `minecraft` mod has, as `RealResolver` gives it. A launch that
+/// names another game version is refused (`embed::select_fabric`): the selection would be
+/// for a game it does not run.
+pub const MINECRAFT: &str = "26.3";
+/// The Java version the builtin `java` mod must have: the JVM the 26.3 server runs on, and the
+/// one `RealResolver`'s `minecraft` depends on (`>=25`, as `MinecraftGameProvider` derives it
+/// from the game's class file version 69).
+const JAVA: &str = "25";
+/// The one dependency of the real 26.3 server's builtin `minecraft`, as `RealResolver` reports
+/// it (`kind target ranges`).
+const MINECRAFT_DEPENDS: &str = "depends java >=25";
 /// The loader version the pinned jar is.
 const FABRIC_LOADER: &str = "0.20.1";
 
@@ -107,35 +120,68 @@ pub fn class_path() -> Result<String, String> {
     checked(&value)
 }
 
-/// `value` as a resolver class path, if every entry is pinned and the loader is first.
-pub fn checked(value: &str) -> Result<String, String> {
-    let entries: Vec<&str> = value.split(':').filter(|e| !e.is_empty()).collect();
-    for (i, entry) in entries.iter().enumerate() {
-        let file = std::fs::File::open(entry).map_err(|e| format!("{CLASS_PATH}: {entry}: {e}"))?;
-        let digest =
-            crate::file_digest::hash(file).map_err(|e| format!("{CLASS_PATH}: {entry}: {e}"))?;
+/// Each entry of the class path `value` (a path list, `std::env::split_paths`) with its bytes,
+/// read once and hashed in memory, if every one is pinned and the loader is first.
+fn verified(value: &str) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    let entries: Vec<PathBuf> = std::env::split_paths(value)
+        .filter(|e| !e.as_os_str().is_empty())
+        .collect();
+    if entries.is_empty() {
+        return Err(format!("{CLASS_PATH} is empty"));
+    }
+    let mut jars = Vec::new();
+    for (i, entry) in entries.into_iter().enumerate() {
+        let shown = entry.display().to_string();
+        let bytes = std::fs::read(&entry).map_err(|e| format!("{CLASS_PATH}: {shown}: {e}"))?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let pinned = PINNED.iter().find(|(_, sha)| *sha == hex);
         match (i, pinned) {
             (0, Some((_, sha))) if *sha == LOADER_SHA256 => {}
             (0, _) => {
                 return Err(format!(
-                    "{CLASS_PATH}: the first entry {entry} is not the pinned \
+                    "{CLASS_PATH}: the first entry {shown} is not the pinned \
                      fabric-loader-{FABRIC_LOADER}.jar (SHA-256 {hex})"
                 ));
             }
             (_, Some(_)) => {}
             (_, None) => {
                 return Err(format!(
-                    "{CLASS_PATH}: {entry} is not a pinned jar (SHA-256 {hex})"
+                    "{CLASS_PATH}: {shown} is not a pinned jar (SHA-256 {hex})"
                 ));
             }
         }
+        jars.push((entry, bytes));
     }
-    if entries.is_empty() {
-        return Err(format!("{CLASS_PATH} is empty"));
+    Ok(jars)
+}
+
+/// `value` as a resolver class path, if every entry is pinned and the loader is first.
+pub fn checked(value: &str) -> Result<String, String> {
+    let entries = verified(value)?;
+    let joined = std::env::join_paths(entries.iter().map(|(path, _)| path))
+        .map_err(|e| format!("{CLASS_PATH}: {e}"))?;
+    Ok(joined.to_string_lossy().into_owned())
+}
+
+/// The pinned jars of `value`, as private copies under `folder`: the bytes [`verified`] hashed,
+/// written to files only this process's user can reach (the folder is 0700), and their class
+/// path. `RealResolver` opens these, never the caller's paths.
+fn private_class_path(value: &str, folder: &Path) -> Result<String, String> {
+    let dir = folder.join("resolver-cp");
+    std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut copies = Vec::new();
+    for (i, (entry, bytes)) in verified(value)?.into_iter().enumerate() {
+        let name = entry
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "entry.jar".to_owned());
+        let copy = dir.join(format!("{i}-{name}"));
+        std::fs::write(&copy, &bytes).map_err(|e| format!("{}: {e}", copy.display()))?;
+        copies.push(copy);
     }
-    Ok(entries.join(":"))
+    let joined = std::env::join_paths(&copies).map_err(|e| format!("{CLASS_PATH}: {e}"))?;
+    Ok(joined.to_string_lossy().into_owned())
 }
 
 fn folder() -> Result<tempfile::TempDir, Refusal> {
@@ -168,9 +214,10 @@ pub fn select_in_vm(
     jars: &[String],
     side: &str,
 ) -> Result<Selection, Refusal> {
-    let cp = checked(class_path).map_err(|e| Refusal::at("resolve", e))?;
     let jars = absolute(jars)?;
     let folder = folder()?;
+    let cp =
+        private_class_path(class_path, folder.path()).map_err(|e| Refusal::at("resolve", e))?;
     let text = (|| -> Result<String, String> {
         let jcp = env.new_string(&cp).map_err(|e| e.to_string())?;
         let jjars = crate::jstrings(env, &jars)?;
@@ -211,21 +258,64 @@ pub enum Program<'a> {
     Source(&'a Path),
 }
 
-/// Run the real selection in its own `java` process (`$JAVA_HOME/bin/java`, else `java`), for a
-/// launch with no JVM yet. Same program, same answer as [`select_in_vm`].
+/// Run the real selection in its own `java` process, for a launch with no JVM yet. Same
+/// program, same answer as [`select_in_vm`]: the same JVM (`DECAF_JAVA_HOME`, then `JAVA_HOME`,
+/// as `vm.rs` chooses it, else `java` on the path), and no JVM options from the caller's
+/// environment (`fabric.*` properties are cleared inside `RealResolver` in both transports).
 pub fn select_in_process(
     program: Program<'_>,
     jars: &[String],
     side: &str,
 ) -> Result<Selection, Refusal> {
-    let cp = class_path().map_err(|e| Refusal::at("resolve", e))?;
-    let jars = absolute(jars)?;
-    let folder = folder()?;
-    let java = std::env::var_os("JAVA_HOME")
+    select_in_process_with(program, &[], jars, side)
+}
+
+/// The variables a resolver process never inherits: each adds JVM options (`-D`, agents) the
+/// in-process resolver's JVM would not have, so the two transports could answer differently.
+const DROPPED_JAVA_ENV: &[&str] = &["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"];
+
+/// The `java` a resolver process runs: the JVM `vm.rs` starts for a launch (`DECAF_JAVA_HOME`,
+/// then `JAVA_HOME`), else `java` on the path.
+fn java_binary(
+    decaf_java_home: Option<std::ffi::OsString>,
+    java_home: Option<std::ffi::OsString>,
+) -> PathBuf {
+    decaf_java_home
+        .filter(|home| !home.is_empty())
+        .or_else(|| java_home.filter(|home| !home.is_empty()))
         .map(|home| PathBuf::from(home).join("bin").join("java"))
         .filter(|java| java.exists())
-        .unwrap_or_else(|| PathBuf::from("java"));
+        .unwrap_or_else(|| PathBuf::from("java"))
+}
+
+/// [`select_in_process`] with `jvm_args` before the program (the tests' only use: to show a
+/// `-D` option cannot change the answer).
+fn select_in_process_with(
+    program: Program<'_>,
+    jvm_args: &[&str],
+    jars: &[String],
+    side: &str,
+) -> Result<Selection, Refusal> {
+    let value = std::env::var(CLASS_PATH).map_err(|_| {
+        Refusal::at(
+            "resolve",
+            class_path()
+                .err()
+                .unwrap_or_else(|| format!("{CLASS_PATH} is not set")),
+        )
+    })?;
+    let jars = absolute(jars)?;
+    let folder = folder()?;
+    let cp = private_class_path(&value, folder.path()).map_err(|e| Refusal::at("resolve", e))?;
+    let java = java_binary(
+        std::env::var_os("DECAF_JAVA_HOME"),
+        std::env::var_os("JAVA_HOME"),
+    );
     let mut command = std::process::Command::new(java);
+    command.args(jvm_args);
+    for name in DROPPED_JAVA_ENV {
+        command.env_remove(name);
+    }
     match program {
         Program::ClassPath(classes) => {
             command.args(["-cp", classes, "decaf.rt.fabric.RealResolver"])
@@ -237,9 +327,6 @@ pub fn select_in_process(
         .arg(side)
         .arg(folder.path())
         .args(&jars)
-        // The loader's own options never come from the caller's environment.
-        .env_remove("JAVA_TOOL_OPTIONS")
-        .env_remove("JDK_JAVA_OPTIONS")
         .output()
         .map_err(|e| {
             Refusal::at(
@@ -262,9 +349,34 @@ pub fn select_in_process(
     parse(&text, jars.len(), folder)
 }
 
+/// One field of `RealResolver`'s answer, unescaped: it writes `\\`, `\t`, `\n` and `\r` for a
+/// backslash, tab, line feed and carriage return, so no field can split a line or a field.
+/// `None` for any other escape, which `RealResolver` never writes.
+fn unescape(field: &str) -> Option<String> {
+    let mut out = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next()? {
+            '\\' => '\\',
+            't' => '\t',
+            'n' => '\n',
+            'r' => '\r',
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
 /// Read `RealResolver`'s answer (its class comment has the format). `error` is Fabric's refusal,
-/// verbatim; `decaf` a set Fabric selected that Decaf cannot run (another `fabricloader`). A builtin other than the ones Decaf's host supplies at the versions it supplies
-/// them refuses: Decaf would run a different set.
+/// verbatim; `decaf` a set Fabric selected that Decaf cannot run (another `fabricloader`); `fail`
+/// the resolver failing for a reason that is not Fabric's refusal (Decaf's own proxies, an
+/// I/O error, memory). A builtin other than the ones Decaf's host supplies at the versions it
+/// supplies them refuses: Decaf would run a different set. Lines end at `\n` only, and every
+/// field is unescaped ([`unescape`]).
 fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selection, Refusal> {
     let (status, rest) = text.split_once('\n').unwrap_or((text, ""));
     match status {
@@ -287,6 +399,12 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
                 ),
             ));
         }
+        "fail" => {
+            return Err(Refusal::at(
+                "resolve",
+                format!("the real Fabric resolver failed: {}", rest.trim_end()),
+            ));
+        }
         other => {
             return Err(Refusal::at(
                 "resolve",
@@ -301,10 +419,22 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
         )
     };
     let (mut roots, mut nested, mut builtins) = (Vec::new(), Vec::new(), Vec::new());
-    for line in rest.lines().filter(|line| !line.is_empty()) {
-        let fields: Vec<&str> = line.split('\t').collect();
+    let mut minecraft_dependencies = Vec::new();
+    for line in rest.split('\n').filter(|line| !line.is_empty()) {
+        let fields = line
+            .split('\t')
+            .map(unescape)
+            .collect::<Option<Vec<String>>>()
+            .ok_or_else(|| bad(line))?;
+        let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
         match fields.as_slice() {
             ["builtin", id, version] => builtins.push((id.to_string(), version.to_string())),
+            ["dependency", "minecraft", kind, target, ranges] => {
+                minecraft_dependencies.push(format!("{kind} {target} {ranges}"));
+            }
+            // Another builtin's own dependencies (MixinExtras on `fabricloader`): Fabric has
+            // checked them, and they come from the pinned loader jar.
+            ["dependency", _, _, _, _] => {}
             ["root", index, id, version] => {
                 let index: usize = index.parse().map_err(|_| bad(line))?;
                 if index >= launch {
@@ -335,11 +465,12 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
     }
     for (id, version) in &builtins {
         let expected = match id.as_str() {
-            "minecraft" => Some(MINECRAFT),
-            "fabricloader" => Some(FABRIC_LOADER),
-            "mixinextras" => Some(crate::mixin::MIXINEXTRAS_VERSION),
-            // The JVM's own version: Decaf runs the game on this JVM.
-            "java" => None,
+            "minecraft" => MINECRAFT,
+            "fabricloader" => FABRIC_LOADER,
+            "mixinextras" => crate::mixin::MIXINEXTRAS_VERSION,
+            // The JVM the resolver ran on, which is the JVM Decaf runs the game on (the same
+            // JVM in-process; the same `DECAF_JAVA_HOME`/`JAVA_HOME` as a process).
+            "java" => JAVA,
             _ => {
                 return Err(Refusal::at(
                     "resolve",
@@ -350,12 +481,11 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
                 ));
             }
         };
-        if expected.is_some_and(|expected| expected != version) {
+        if expected != version {
             return Err(Refusal::at(
                 "resolve",
                 format!(
-                    "Fabric selected the builtin {id} {version}; Decaf's host supplies {}",
-                    expected.unwrap_or_default()
+                    "Fabric selected the builtin {id} {version}; Decaf's host supplies {expected}"
                 ),
             ));
         }
@@ -375,6 +505,18 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
                 ),
             ));
         }
+    }
+    // The builtin `minecraft` must be the real server's: `MinecraftGameProvider` gives it one
+    // dependency, `java >=25` (26.3's class file version 69, minus 44). A resolver that built
+    // it otherwise would answer for a different game.
+    if minecraft_dependencies != [MINECRAFT_DEPENDS] {
+        return Err(Refusal::at(
+            "resolve",
+            format!(
+                "the real Fabric resolver's builtin minecraft has the dependencies \
+                 {minecraft_dependencies:?}, not the 26.3 server's [{MINECRAFT_DEPENDS:?}]"
+            ),
+        ));
     }
     roots.sort_by_key(|(index, _, _)| *index);
     roots.dedup_by_key(|(index, _, _)| *index);
@@ -399,6 +541,214 @@ pub(crate) mod tests {
 
     fn folder() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    /// A jar holding only `metadata` as its `fabric.mod.json`, written under `dir`.
+    fn mod_jar(dir: &Path, name: &str, metadata: &str) -> String {
+        use std::io::Write;
+        let path = dir.join(format!("{name}.jar"));
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(metadata.as_bytes()).unwrap();
+        zip.finish().unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The well-formed answer every `parse` test builds on: the four builtins as the real
+    /// server has them, then `lines`.
+    fn answer(lines: &str) -> String {
+        format!(
+            "ok\nbuiltin\tfabricloader\t0.20.1\nbuiltin\tjava\t25\nbuiltin\tminecraft\t26.3\n\
+             dependency\tminecraft\tdepends\tjava\t>=25\nbuiltin\tmixinextras\t0.5.5\n\
+             dependency\tmixinextras\tdepends\tfabricloader\t>=0.14.25\n{lines}"
+        )
+    }
+
+    /// Review round 3, B4: every field is escaped, so a carriage return in a version and a
+    /// tab or line feed in a path or entry name read back whole, and lines end at `\n` only.
+    #[test]
+    fn escaped_fields_read_back_whole() {
+        let dir = folder();
+        let file = dir.path().join("nested/0/a.jar");
+        let file_field = file.to_string_lossy().replace('\\', "\\\\");
+        let selection = parse(
+            &answer(&format!(
+                "root\t0\tcrmod\t1.0\\r\n\
+                 nested\t{file_field}\tinner\t2\t/x\\ty.jar!/META-INF/jars/a\\nb.jar\tcrmod\tMETA-INF/jars/a\\nb.jar\n"
+            )),
+            1,
+            dir,
+        )
+        .unwrap();
+        assert_eq!(
+            selection.roots,
+            [(0, "crmod".to_owned(), "1.0\r".to_owned())]
+        );
+        assert_eq!(
+            selection.nested[0].origin,
+            "/x\ty.jar!/META-INF/jars/a\nb.jar"
+        );
+        assert_eq!(selection.nested[0].entry, "META-INF/jars/a\nb.jar");
+        // An escape `RealResolver` never writes.
+        assert_eq!(
+            parse(&answer("root\t0\taa\t1\\x\n"), 1, folder())
+                .unwrap_err()
+                .stage,
+            "resolve"
+        );
+    }
+
+    /// Review round 3, non-blocking 1: a failure that is not Fabric's refusal is never
+    /// reported as one.
+    #[test]
+    fn a_resolver_failure_is_not_fabrics_refusal() {
+        let refusal = parse(
+            "fail\njava.lang.UnsupportedOperationException: Decaf's Fabric resolver does not answer x",
+            1,
+            folder(),
+        )
+        .unwrap_err();
+        assert_eq!(refusal.stage, "resolve");
+        assert!(
+            refusal
+                .reason
+                .starts_with("the real Fabric resolver failed: "),
+            "{}",
+            refusal.reason
+        );
+        assert!(!refusal.reason.contains("refuses"));
+    }
+
+    /// Review round 3, B2: the builtins are the real 26.3 server's, on Java 25. Another `java`,
+    /// or a `minecraft` without the `java >=25` dependency `MinecraftGameProvider` gives it,
+    /// refuses.
+    #[test]
+    fn the_builtins_are_the_real_servers() {
+        assert!(parse(&answer("root\t0\taa\t1\n"), 1, folder()).is_ok());
+        let java27 = answer("root\t0\taa\t1\n").replace("java\t25", "java\t27");
+        assert!(
+            parse(&java27, 1, folder())
+                .unwrap_err()
+                .reason
+                .contains("builtin java 27; Decaf's host supplies 25")
+        );
+        let no_dependency =
+            answer("root\t0\taa\t1\n").replace("dependency\tminecraft\tdepends\tjava\t>=25\n", "");
+        assert!(
+            parse(&no_dependency, 1, folder())
+                .unwrap_err()
+                .reason
+                .contains("builtin minecraft has the dependencies")
+        );
+        // The real loader's own answer, through `RealResolver`.
+        let dir = folder();
+        let jar = mod_jar(
+            dir.path(),
+            "aa",
+            r#"{"schemaVersion":1,"id":"aa","version":"1"}"#,
+        );
+        let selection = select(&[jar], "SERVER").unwrap();
+        assert!(
+            selection
+                .builtins
+                .contains(&("minecraft".to_owned(), MINECRAFT.to_owned()))
+        );
+    }
+
+    /// Review round 3, B2: no `fabric.*` system property reaches the loader. With
+    /// `fabric.debug.disableModIds=breaker` the real loader would drop `breaker` and run
+    /// `victim`; the 26.3 server sets none, so Fabric refuses the pair.
+    #[test]
+    fn fabric_system_properties_do_not_reach_the_loader() {
+        let dir = folder();
+        let victim = mod_jar(
+            dir.path(),
+            "victim",
+            r#"{"schemaVersion":1,"id":"victim","version":"1"}"#,
+        );
+        let breaker = mod_jar(
+            dir.path(),
+            "breaker",
+            r#"{"schemaVersion":1,"id":"breaker","version":"1","breaks":{"victim":"*"}}"#,
+        );
+        // Fabric would also read the game as `minecraft 99.0` and select this one.
+        let future = mod_jar(
+            dir.path(),
+            "future",
+            r#"{"schemaVersion":1,"id":"future","version":"1","depends":{"minecraft":">=99"}}"#,
+        );
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt/fabric/RealResolver.java");
+        for (property, jars) in [
+            (
+                "-Dfabric.debug.disableModIds=breaker",
+                vec![victim, breaker],
+            ),
+            ("-Dfabric.debug.replaceVersion=minecraft:99.0", vec![future]),
+        ] {
+            let refusal =
+                select_in_process_with(Program::Source(&source), &[property], &jars, "SERVER")
+                    .unwrap_err();
+            assert!(
+                refusal
+                    .reason
+                    .starts_with("Fabric Loader 0.20.1 refuses the mod set"),
+                "{property}: {}",
+                refusal.reason
+            );
+        }
+    }
+
+    /// Review round 3, B2: a resolver process runs the JVM a launch runs, `DECAF_JAVA_HOME`
+    /// first, and inherits no JVM options from the environment.
+    #[test]
+    fn a_resolver_process_runs_the_launchs_jvm() {
+        let dir = folder();
+        let decaf = dir.path().join("decaf");
+        let plain = dir.path().join("plain");
+        for home in [&decaf, &plain] {
+            std::fs::create_dir_all(home.join("bin")).unwrap();
+            std::fs::write(home.join("bin/java"), b"").unwrap();
+        }
+        let java = |decaf: Option<&Path>, plain: Option<&Path>| {
+            java_binary(
+                decaf.map(|p| p.as_os_str().to_owned()),
+                plain.map(|p| p.as_os_str().to_owned()),
+            )
+        };
+        assert_eq!(java(Some(&decaf), Some(&plain)), decaf.join("bin/java"));
+        assert_eq!(java(None, Some(&plain)), plain.join("bin/java"));
+        assert_eq!(java(None, None), PathBuf::from("java"));
+        for name in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+            assert!(DROPPED_JAVA_ENV.contains(&name), "{name}");
+        }
+    }
+
+    /// Review round 3, B3: the resolver runs private copies of the bytes that were hashed. Once
+    /// `private_class_path` has copied the pinned jars, replacing them on disk changes nothing
+    /// the resolver opens.
+    #[test]
+    fn the_resolver_opens_the_bytes_that_were_checked() {
+        let pinned = class_path().expect("the pinned Fabric resolver (DECAF_FABRIC_RESOLVER_CP)");
+        let staged = folder();
+        let mut originals = Vec::new();
+        for (i, entry) in std::env::split_paths(&pinned).enumerate() {
+            let copy = staged.path().join(format!("{i}.jar"));
+            std::fs::copy(&entry, &copy).unwrap();
+            originals.push(copy);
+        }
+        let value = std::env::join_paths(&originals).unwrap();
+        let selection = folder();
+        let private = private_class_path(value.to_str().unwrap(), selection.path()).unwrap();
+        for original in &originals {
+            std::fs::write(original, b"replaced after the check").unwrap();
+        }
+        for entry in std::env::split_paths(&private) {
+            assert!(entry.starts_with(selection.path()), "{}", entry.display());
+        }
+        assert_eq!(checked(&private).unwrap(), private);
+        assert!(checked(value.to_str().unwrap()).is_err());
     }
 
     #[test]
@@ -432,7 +782,7 @@ pub(crate) mod tests {
             );
         }
         let ok = parse(
-            "ok\nroot\t0\taa\t1\nbuiltin\tfabricloader\t0.20.1\nbuiltin\tjava\t25\nbuiltin\tminecraft\t26.3\nbuiltin\tmixinextras\t0.5.5\n",
+            "ok\nroot\t0\taa\t1\nbuiltin\tfabricloader\t0.20.1\nbuiltin\tjava\t25\nbuiltin\tminecraft\t26.3\ndependency\tminecraft\tdepends\tjava\t>=25\nbuiltin\tmixinextras\t0.5.5\n",
             1,
             folder(),
         )
@@ -480,18 +830,22 @@ pub(crate) mod tests {
         let fake = fake.to_string_lossy().into_owned();
         assert!(checked(&fake).unwrap_err().contains("is not the pinned"));
         assert!(checked("").unwrap_err().contains("is empty"));
-        // The pinned loader, then a jar that is not pinned.
-        if let Ok(pinned) = class_path() {
-            let loader = pinned.split(':').next().unwrap().to_owned();
-            assert!(
-                checked(&format!("{loader}:{fake}"))
-                    .unwrap_err()
-                    .contains("is not a pinned jar")
-            );
-            // ASM alone is pinned but is not the loader.
-            if let Some(asm) = pinned.split(':').nth(1) {
-                assert!(checked(asm).unwrap_err().contains("is not the pinned"));
-            }
-        }
+        // The pinned loader, then a jar that is not pinned. Every unit test that selects needs
+        // the pinned class path; this one fails without it too, rather than skip.
+        let pinned = class_path().expect("the pinned Fabric resolver (DECAF_FABRIC_RESOLVER_CP)");
+        let entries: Vec<PathBuf> = std::env::split_paths(&pinned).collect();
+        let with_fake = std::env::join_paths([entries[0].clone(), PathBuf::from(&fake)]).unwrap();
+        assert!(
+            checked(with_fake.to_str().unwrap())
+                .unwrap_err()
+                .contains("is not a pinned jar")
+        );
+        // ASM alone is pinned but is not the loader.
+        let asm = entries.get(1).expect("ASM after the loader");
+        assert!(
+            checked(asm.to_str().unwrap())
+                .unwrap_err()
+                .contains("is not the pinned")
+        );
     }
 }
