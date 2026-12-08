@@ -816,6 +816,24 @@ impl MemberIndex {
 const STORED_STRING_ACCESSORS: &[(&str, &str)] = &[
     ("net/minecraft/resources/Identifier", "getPath"),
     ("net/minecraft/resources/Identifier", "getNamespace"),
+    // hotspot-modmeta, `javap -c -p` on fabric-loader-0.20.1.jar: `V1ModMetadata.getId` and
+    // `getDescription` are `getfield; areturn`; `ModOriginImpl.getParentModId` and
+    // `getParentSubLocation` check the kind, then `getfield; areturn` (the host counts the
+    // throwing branch). `getName` is left out: it answers the `id` field's object when `name`
+    // is empty, which a per-route kept `String` would not.
+    ("net/fabricmc/loader/impl/metadata/V1ModMetadata", "getId"),
+    (
+        "net/fabricmc/loader/impl/metadata/V1ModMetadata",
+        "getDescription",
+    ),
+    (
+        "net/fabricmc/loader/impl/metadata/ModOriginImpl",
+        "getParentModId",
+    ),
+    (
+        "net/fabricmc/loader/impl/metadata/ModOriginImpl",
+        "getParentSubLocation",
+    ),
 ];
 
 /// Whether a route's answer is a `String` the real JVM keeps in a field (see

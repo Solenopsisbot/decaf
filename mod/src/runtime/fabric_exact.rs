@@ -1,0 +1,805 @@
+//! Fabric Loader 0.20.1's `ModContainer` metadata and origin, answered exactly for the HotSpot
+//! launcher (`docs/hotspot/fabric.md`, "ModContainer metadata").
+//!
+//! HotSpot hands a mod a live object, and the mod can see its class (`getClass()`), its
+//! `toString`, its identity and every member. A handle that crosses must therefore be an object
+//! of the class real Fabric Loader 0.20.1 returns, with that class's real name and hierarchy (the
+//! shim surface holds every loader class under its own name). The interpreter's handles in
+//! `host_fabric_loader.rs` carry no exact class and answer from Fabric Loader 0.19.5's metadata
+//! for the loader's built-in mods, so on HotSpot they would be wrong where they are not counted.
+//! This module is the HotSpot side's allow-list instead. It is off unless the launcher calls
+//! [`StdHost::set_exact_fabric_mods`], which the interpreter never does.
+//!
+//! **What the launcher hands over.** For each mod jar in the run whose container Decaf can place
+//! exactly (`decaf-hotspot`'s `loader/fabric.rs`): the jar's own `fabric.mod.json` (parsed from
+//! its bytes) and its origin. Real Fabric parses that same document with `V1ModMetadataParser`,
+//! and the run holds the same jar:
+//!
+//! * a jar given on the command line is what Fabric finds in its mods folder: a `PATH` origin
+//!   over the jar's real path (`ModDiscoverer` takes `LoaderUtil.normalizeExistingPath`, which is
+//!   `Path.toRealPath()`), whose `toString` is that path;
+//! * a Jar-in-Jar archive is a `NESTED` origin over its one parent's mod id and its zip entry
+//!   name (`ModContainerImpl.<init>`: `new ModOriginImpl(parentModId, candidate.getLocalPath())`,
+//!   the local path being `ZipEntry.getName()`). An archive two parents declare has its parents
+//!   added in parallel-discovery order, and the container names the first, so the launcher
+//!   leaves it out.
+//!
+//! A mod not handed over (the loader's built-ins `java`, `minecraft`, `fabricloader`,
+//! `mixinextras`, the Fabric API ids the host provides, an ambiguous Jar-in-Jar copy) keeps its
+//! container, but `getMetadata` and `getOrigin` are counted: Decaf has no exact copy of the
+//! object 0.20.1 builds for it.
+//!
+//! **Answered**, each checked against the real loader by `crates/decaf-hotspot/tests/modmeta/`
+//! (`Oracle.java`, run under `unshare -rn`):
+//!
+//! | Receiver | Member | Answer |
+//! |---|---|---|
+//! | `ModContainerImpl` | `getMetadata` (both descriptors), `getInfo` | the `V1ModMetadata` handle |
+//! | `ModContainerImpl` | `getOrigin` | the `ModOriginImpl` handle |
+//! | `V1ModMetadata` | `getId`, `getType` (`fabric`), `getSchemaVersion` (`1`) | |
+//! | `V1ModMetadata` | `getName` | `name`, or the id when absent or empty |
+//! | `V1ModMetadata` | `getDescription` | `description`, or `""` when absent |
+//! | `V1ModMetadata` | `getEnvironment` | `*` or absent `UNIVERSAL`, `client`, `server` |
+//! | `V1ModMetadata` | `containsCustomValue`, `containsCustomElement` | `custom` has the key |
+//! | `V1ModMetadata` | `getVersion` | the version handle, only where its class is exact |
+//! | `ModOriginImpl` | `getKind`, `toString` | |
+//! | `ModOriginImpl` | `getParentModId`, `getParentSubLocation` | on a `NESTED` origin |
+//!
+//! `getClass()`, `equals`, `hashCode` and `Object.toString` on the metadata are the JVM's own on
+//! the shim object: `V1ModMetadata` and `ModOriginImpl` override none of them but
+//! `ModOriginImpl.toString`, which is above.
+//!
+//! **Counted**: every other member (authors, contributors, contact, license, provides,
+//! dependencies, custom values, icon paths, `getPaths`), each of which hands out an object of a
+//! loader class this module does not model (`SimplePerson`, `ContactInformationImpl`,
+//! `CustomValueImpl$…`, `ModDependencyImpl`, the loader's own lists), and the members that throw
+//! on the origin's kind (`getPaths` on `NESTED`, the parent accessors on `PATH`). A metadata
+//! document whose `schemaVersion` is not `1` (Fabric's `V0ModMetadata`) is never handed out, nor
+//! an `environment` other than a string, nor an argument of `null`.
+
+use super::*;
+use crate::runtime::host_fabric_loader as loader;
+use crate::runtime::host_ref::{HostKind, HostRef, Methods, Nested};
+
+pub(crate) const CONTAINER_IMPL: &str = "net/fabricmc/loader/impl/ModContainerImpl";
+pub(crate) const V1_MOD_METADATA: &str = "net/fabricmc/loader/impl/metadata/V1ModMetadata";
+pub(crate) const MOD_ORIGIN_IMPL: &str = "net/fabricmc/loader/impl/metadata/ModOriginImpl";
+
+/// The owners a call on a container can name: the API interface, the deprecated class the
+/// implementation extends, and the implementation (a HotSpot shim stub names its own class).
+const CONTAINER_OWNERS: &[&str] = &[
+    "net/fabricmc/loader/api/ModContainer",
+    "net/fabricmc/loader/ModContainer",
+    CONTAINER_IMPL,
+];
+/// `V1ModMetadata`'s hierarchy: the owners a call on its object can name.
+const METADATA_OWNERS: &[&str] = &[
+    "net/fabricmc/loader/api/metadata/ModMetadata",
+    "net/fabricmc/loader/metadata/LoaderModMetadata",
+    "net/fabricmc/loader/impl/metadata/LoaderModMetadata",
+    "net/fabricmc/loader/impl/metadata/AbstractModMetadata",
+    V1_MOD_METADATA,
+];
+const ORIGIN_OWNERS: &[&str] = &[
+    "net/fabricmc/loader/api/metadata/ModOrigin",
+    MOD_ORIGIN_IMPL,
+];
+/// Container members that hand out a path. Fabric's answer is the jar's own file system (or the
+/// extracted copy of a nested jar), which Decaf does not give a mod: counted in exact mode,
+/// where the interpreter answers its virtual `/horizon/mods/<id>` root.
+const CONTAINER_PATH_MEMBERS: &[&str] = &[
+    "getRootPaths",
+    "getRootPath",
+    "getPath",
+    "findPath",
+    "getCodeSourcePaths",
+];
+
+/// Where Fabric Loader 0.20.1 says a container came from (`ModOriginImpl`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FabricExactOrigin {
+    /// `Kind.PATH` over one path: the jar's real path, as `toRealPath()` gives it.
+    Path(String),
+    /// `Kind.NESTED`: the one parent's mod id and the zip entry name in that parent.
+    Nested { parent: String, entry: String },
+}
+
+/// One mod the launcher can place exactly: its own `fabric.mod.json` and its origin.
+#[derive(Clone, Debug)]
+pub struct FabricExactMod {
+    pub document: serde_json::Value,
+    pub origin: FabricExactOrigin,
+}
+
+impl FabricExactMod {
+    /// The mod read from its jar's `fabric.mod.json` bytes, or `None` for a document Decaf's
+    /// reader does not take (strict JSON) or that is not schema 1 with this `id`: those stay
+    /// counted, since Fabric's lenient reader or its V0 parser would build something else.
+    pub fn from_bytes(id: &str, bytes: &[u8], origin: FabricExactOrigin) -> Option<Self> {
+        let document: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let fields = document.as_object()?;
+        (fields.get("schemaVersion")?.as_i64()? == 1
+            && fields.get("id")?.as_str()? == id
+            && fields.get("version")?.is_string())
+        .then_some(Self { document, origin })
+    }
+}
+
+impl NativeJar {
+    /// This jar as an exact mod at `origin` ([`FabricExactMod::from_bytes`] over its own
+    /// `fabric.mod.json`), or `None`.
+    pub fn fabric_exact_mod(&self, origin: FabricExactOrigin) -> Option<FabricExactMod> {
+        let id = self.fabric_id.as_deref()?;
+        let bytes = self.resource_bytes.get("fabric.mod.json")?;
+        FabricExactMod::from_bytes(id, &bytes.transient(), origin)
+    }
+}
+
+pub(crate) fn metadata_class(_: &str) -> &'static str {
+    V1_MOD_METADATA
+}
+pub(crate) fn origin_class(_: &str) -> &'static str {
+    MOD_ORIGIN_IMPL
+}
+
+fn text(value: &str) -> Value {
+    Value::Ref(Some(value.to_owned()))
+}
+
+fn strings(value: &Value, kind: HostKind) -> Option<Vec<String>> {
+    match value {
+        Value::Host(handle) if handle.kind() == kind => handle
+            .values()?
+            .into_iter()
+            .map(|value| match value {
+                Value::Ref(Some(text)) => Some(text),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// The metadata of mod `id`: one object per container, as `ModContainerImpl.info` is.
+pub(crate) fn metadata(id: &str) -> Value {
+    Value::Host(HostRef::of_values(
+        HostKind::FabricExactMetadata,
+        &[text(id)],
+    ))
+}
+
+fn metadata_id(value: &Value) -> Option<String> {
+    strings(value, HostKind::FabricExactMetadata)?
+        .into_iter()
+        .next()
+}
+
+/// The origin of mod `id`: `[id, kind, first, second]`, where `PATH` holds its path and `""`,
+/// and `NESTED` its parent and entry. The id keeps two containers' origins apart.
+pub(crate) fn origin(id: &str, origin: &FabricExactOrigin) -> Value {
+    let (kind, first, second) = match origin {
+        FabricExactOrigin::Path(path) => ("PATH", path.as_str(), ""),
+        FabricExactOrigin::Nested { parent, entry } => ("NESTED", parent.as_str(), entry.as_str()),
+    };
+    Value::Host(HostRef::of_values(
+        HostKind::FabricExactOrigin,
+        &[text(id), text(kind), text(first), text(second)],
+    ))
+}
+
+fn origin_parts(value: &Value) -> Option<(String, String, String)> {
+    match strings(value, HostKind::FabricExactOrigin)?.as_slice() {
+        [_, kind, first, second] => Some((kind.clone(), first.clone(), second.clone())),
+        _ => None,
+    }
+}
+
+/// `ModOriginImpl.toString`: a `PATH` origin's paths joined with `File.pathSeparator` (one path
+/// here), a `NESTED` one's `String.format("%s:%s", parentModId, parentSubLocation)`.
+fn origin_text(handle: &HostRef, _: &mut dyn Nested) -> Result<Option<String>, NativeError> {
+    Ok(
+        origin_parts(&Value::Host(handle.clone())).and_then(|(kind, first, second)| {
+            match kind.as_str() {
+                "PATH" => Some(first),
+                "NESTED" => Some(format!("{first}:{second}")),
+                _ => None,
+            }
+        }),
+    )
+}
+
+/// `V1ModMetadata` keeps `Object`'s `toString`, `hashCode` and `equals`. On HotSpot the JVM
+/// answers them on the shim object; a host-side `toString` or identity hash is counted.
+pub(crate) const METADATA_METHODS: Methods = loader::OBJECT_METHODS;
+pub(crate) const ORIGIN_METHODS: Methods = Methods {
+    to_string: origin_text,
+    ..loader::OBJECT_METHODS
+};
+
+impl StdHost {
+    /// Turn on HotSpot's exact Fabric Loader 0.20.1 answers for these mods (keyed by mod id),
+    /// and off the interpreter's 0.19.5 ones for every other container (module docs).
+    pub fn set_exact_fabric_mods(&mut self, mods: BTreeMap<String, FabricExactMod>) {
+        self.fabric_exact = Some(mods);
+    }
+
+    pub(crate) fn fabric_exact_mode(&self) -> bool {
+        self.fabric_exact.is_some()
+    }
+
+    fn exact_mod(&self, id: &str) -> Option<&FabricExactMod> {
+        self.fabric_exact.as_ref()?.get(id)
+    }
+
+    /// The version text a container's `toString` may show (`"%s %s"` of the id and
+    /// `info.getVersion()`, whose `toString` is the text as written for both
+    /// `SemanticVersionImpl` and `StringVersion`): only an exact mod's, in exact mode.
+    pub(crate) fn exact_container_version(&self, id: &str) -> Option<Option<String>> {
+        self.fabric_exact.as_ref().map(|mods| {
+            mods.get(id)
+                .and_then(|exact| exact.document["version"].as_str().map(str::to_owned))
+        })
+    }
+
+    /// Answer a call whose receiver is a container (exact mode only), an exact metadata or an
+    /// exact origin, or `None` for any other call.
+    pub(crate) fn fabric_exact_instance(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        if let Some(id) = metadata_id(receiver) {
+            return Some(self.exact_metadata_call(r, &id, args));
+        }
+        if let Some(parts) = origin_parts(receiver) {
+            return Some(self.exact_origin_call(r, parts));
+        }
+        if !self.fabric_exact_mode() || !CONTAINER_OWNERS.contains(&r.owner.as_str()) {
+            return None;
+        }
+        let id = loader::container_id(receiver)?;
+        Some(match (r.name.as_str(), r.descriptor.as_str()) {
+            (
+                "getMetadata",
+                "()Lnet/fabricmc/loader/api/metadata/ModMetadata;"
+                | "()Lnet/fabricmc/loader/impl/metadata/LoaderModMetadata;",
+            )
+            | (
+                "getInfo",
+                "()Lnet/fabricmc/loader/impl/metadata/LoaderModMetadata;"
+                | "()Lnet/fabricmc/loader/metadata/LoaderModMetadata;",
+            ) => match self.exact_mod(&id) {
+                Some(_) => Ok(metadata(&id)),
+                None => self.unknown_host_call(r),
+            },
+            ("getOrigin", "()Lnet/fabricmc/loader/api/metadata/ModOrigin;") => {
+                match self.exact_mod(&id).map(|exact| exact.origin.clone()) {
+                    Some(exact) => Ok(origin(&id, &exact)),
+                    None => self.unknown_host_call(r),
+                }
+            }
+            (name, _) if CONTAINER_PATH_MEMBERS.contains(&name) => self.unknown_host_call(r),
+            _ => return None,
+        })
+    }
+
+    fn exact_metadata_call(
+        &mut self,
+        r: &MethodRef,
+        id: &str,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let document = match self.exact_mod(id) {
+            Some(exact) if METADATA_OWNERS.contains(&r.owner.as_str()) => exact.document.clone(),
+            _ => return self.unknown_host_call(r),
+        };
+        let field = |name: &str| document.get(name);
+        let answer = match (r.name.as_str(), r.descriptor.as_str(), args) {
+            ("getId", "()Ljava/lang/String;", []) => field("id").and_then(|v| v.as_str()).map(text),
+            ("getType", "()Ljava/lang/String;", []) => Some(text("fabric")),
+            ("getSchemaVersion", "()I", []) => Some(Value::Int(1)),
+            // `V1ModMetadata.getName`: `name == null || name.isEmpty() ? id : name`.
+            ("getName", "()Ljava/lang/String;", []) => match field("name") {
+                None => field("id").and_then(|v| v.as_str()).map(text),
+                Some(serde_json::Value::String(name)) if name.is_empty() => {
+                    field("id").and_then(|v| v.as_str()).map(text)
+                }
+                Some(serde_json::Value::String(name)) => Some(text(name)),
+                Some(_) => None,
+            },
+            // The parser starts from `""` and keeps it when the key is absent.
+            ("getDescription", "()Ljava/lang/String;", []) => match field("description") {
+                None => Some(text("")),
+                Some(serde_json::Value::String(description)) => Some(text(description)),
+                Some(_) => None,
+            },
+            ("getEnvironment", "()Lnet/fabricmc/loader/api/metadata/ModEnvironment;", []) => {
+                match field("environment") {
+                    None => Some("UNIVERSAL"),
+                    Some(serde_json::Value::String(side)) => match side.as_str() {
+                        "*" => Some("UNIVERSAL"),
+                        "client" => Some("CLIENT"),
+                        "server" => Some("SERVER"),
+                        _ => None,
+                    },
+                    Some(_) => None,
+                }
+                .map(|name| {
+                    Value::Ref(Some(format!(
+                        "enum/net/fabricmc/loader/api/metadata/ModEnvironment/{name}"
+                    )))
+                })
+            }
+            // `getCustomValues().containsKey(key)`.
+            (
+                "containsCustomValue" | "containsCustomElement",
+                "(Ljava/lang/String;)Z",
+                [Value::Ref(Some(key))],
+            ) => match field("custom") {
+                None => Some(Value::Int(0)),
+                Some(serde_json::Value::Object(custom)) => {
+                    Some(Value::Int(i32::from(custom.contains_key(key))))
+                }
+                Some(_) => None,
+            },
+            ("getVersion", "()Lnet/fabricmc/loader/api/Version;", []) => field("version")
+                .and_then(|v| v.as_str())
+                .and_then(exact_version),
+            _ => None,
+        };
+        match answer {
+            Some(value) => Ok(value),
+            None => self.unknown_host_call(r),
+        }
+    }
+
+    fn exact_origin_call(
+        &mut self,
+        r: &MethodRef,
+        (kind, first, second): (String, String, String),
+    ) -> Result<Value, NativeError> {
+        if !ORIGIN_OWNERS.contains(&r.owner.as_str()) {
+            return self.unknown_host_call(r);
+        }
+        let nested = kind == "NESTED";
+        let answer = match (r.name.as_str(), r.descriptor.as_str()) {
+            ("getKind", "()Lnet/fabricmc/loader/api/metadata/ModOrigin$Kind;") => {
+                crate::runtime::mod_origin::kind_value(&kind)
+            }
+            ("getParentModId", "()Ljava/lang/String;") if nested => Some(text(&first)),
+            ("getParentSubLocation", "()Ljava/lang/String;") if nested => Some(text(&second)),
+            _ => None,
+        };
+        match answer {
+            Some(value) => Ok(value),
+            None => self.unknown_host_call(r),
+        }
+    }
+}
+
+/// `getVersion()`'s object, only where it crosses as the class Fabric builds for `text`: the
+/// version handle's class rule must name it exactly (`hotspot-gamemodels-r2` makes it
+/// `SemanticVersionImpl`). Until then, and for every text `fabric_version.rs` does not parse
+/// (`StringVersion`), the call is counted.
+fn exact_version(text: &str) -> Option<Value> {
+    let value = crate::runtime::fabric_version::version_value(text)?;
+    match &value {
+        Value::Host(handle) if handle.class().is_some() => Some(value),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `crates/decaf-hotspot/tests/modmeta/cases/full.json`, copied: the
+    /// oracle printed `tests/modmeta/expected.txt` for that file.
+    pub(crate) const FULL: &str = r#"{"schemaVersion":1,"id":"modmeta_full","version":"1.2.3+build.4","name":"Mod Meta é Full","description":"A \"quoted\" description.\nSecond line.","environment":"*","authors":["A"],"contact":{"homepage":"https://example.invalid"},"license":"MIT","custom":{"modmenu":{"badges":["library"]},"a":1,"":null},"entrypoints":{"main":["probe.Probe"],"server":["probe.Counted"]},"jars":[{"file":"META-INF/jars/lib-0.3.0.jar"}]}"#;
+    /// `crates/decaf-hotspot/tests/modmeta/cases/minimal.json`, copied: the
+    /// oracle printed `tests/modmeta/expected.txt` for that file.
+    pub(crate) const MINIMAL: &str = r#"{"schemaVersion":1,"id":"modmeta_min","version":"1.0.0"}"#;
+    /// `crates/decaf-hotspot/tests/modmeta/cases/emptyname.json`, copied: the
+    /// oracle printed `tests/modmeta/expected.txt` for that file.
+    pub(crate) const EMPTY_NAME: &str = r#"{"schemaVersion":1,"id":"modmeta_empty","version":"abc","name":"","description":"","environment":"server","custom":{}}"#;
+    /// `crates/decaf-hotspot/tests/modmeta/cases/client.json`, copied: the
+    /// oracle printed `tests/modmeta/expected.txt` for that file.
+    pub(crate) const CLIENT: &str = r#"{"schemaVersion":1,"id":"modmeta_client","version":"2.0.0-beta.1","environment":"client"}"#;
+    /// `crates/decaf-hotspot/tests/modmeta/cases/nested.json`, copied: the
+    /// oracle printed `tests/modmeta/expected.txt` for that file.
+    pub(crate) const NESTED: &str =
+        r#"{"schemaVersion":1,"id":"modmeta_lib","version":"0.3.0","name":"Lib"}"#;
+
+    fn exact(json: &str, origin: FabricExactOrigin) -> FabricExactMod {
+        let id = serde_json::from_str::<serde_json::Value>(json).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        FabricExactMod::from_bytes(&id, json.as_bytes(), origin).unwrap()
+    }
+
+    fn call(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    fn host() -> StdHost {
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::from([
+            (
+                "modmeta_full".to_owned(),
+                exact(FULL, FabricExactOrigin::Path("/srv/mods/full.jar".into())),
+            ),
+            (
+                "modmeta_min".to_owned(),
+                exact(MINIMAL, FabricExactOrigin::Path("/srv/mods/min.jar".into())),
+            ),
+            (
+                "modmeta_empty".to_owned(),
+                exact(
+                    EMPTY_NAME,
+                    FabricExactOrigin::Path("/srv/mods/empty.jar".into()),
+                ),
+            ),
+            (
+                "modmeta_client".to_owned(),
+                exact(
+                    CLIENT,
+                    FabricExactOrigin::Path("/srv/mods/client.jar".into()),
+                ),
+            ),
+            (
+                "modmeta_lib".to_owned(),
+                exact(
+                    NESTED,
+                    FabricExactOrigin::Nested {
+                        parent: "modmeta_full".into(),
+                        entry: "META-INF/jars/lib-0.3.0.jar".into(),
+                    },
+                ),
+            ),
+        ]));
+        host
+    }
+
+    fn answer(host: &mut StdHost, receiver: &Value, r: MethodRef, args: &[Value]) -> Value {
+        host.fabric_exact_instance(&r, receiver, args)
+            .expect("an exact receiver is always answered or counted")
+            .unwrap()
+    }
+
+    fn string(value: Value) -> String {
+        match value {
+            Value::Ref(Some(text)) => text,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The values `tests/modmeta/Oracle.java` printed on Fabric Loader 0.20.1 (JDK 25, unshare
+    /// -rn) for the same documents: `crates/decaf-hotspot/tests/modmeta/expected.txt`.
+    #[test]
+    fn metadata_and_origin_answer_what_the_real_loader_printed() {
+        let mut host = host();
+        let meta = "net/fabricmc/loader/api/metadata/ModMetadata";
+        let rows = [
+            (
+                "modmeta_full",
+                "Mod Meta \u{e9} Full",
+                "A \"quoted\" description.\nSecond line.",
+                "UNIVERSAL",
+                [true, true, false, true],
+            ),
+            ("modmeta_min", "modmeta_min", "", "UNIVERSAL", [false; 4]),
+            ("modmeta_empty", "modmeta_empty", "", "SERVER", [false; 4]),
+            ("modmeta_client", "modmeta_client", "", "CLIENT", [false; 4]),
+            ("modmeta_lib", "Lib", "", "UNIVERSAL", [false; 4]),
+        ];
+        for (id, name, description, environment, custom) in rows {
+            let container = loader::container(id, None);
+            for (owner, descriptor) in [
+                (
+                    CONTAINER_IMPL,
+                    "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
+                ),
+                (
+                    CONTAINER_IMPL,
+                    "()Lnet/fabricmc/loader/impl/metadata/LoaderModMetadata;",
+                ),
+                (
+                    "net/fabricmc/loader/api/ModContainer",
+                    "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
+                ),
+            ] {
+                let got = answer(
+                    &mut host,
+                    &container,
+                    call(owner, "getMetadata", descriptor),
+                    &[],
+                );
+                assert_eq!(got, metadata(id));
+                assert_eq!(
+                    match &got {
+                        Value::Host(handle) => handle.class(),
+                        _ => None,
+                    },
+                    Some(V1_MOD_METADATA)
+                );
+            }
+            let m = metadata(id);
+            for owner in [meta, V1_MOD_METADATA] {
+                assert_eq!(
+                    string(answer(
+                        &mut host,
+                        &m,
+                        call(owner, "getId", "()Ljava/lang/String;"),
+                        &[]
+                    )),
+                    id
+                );
+                assert_eq!(
+                    string(answer(
+                        &mut host,
+                        &m,
+                        call(owner, "getName", "()Ljava/lang/String;"),
+                        &[]
+                    )),
+                    name
+                );
+                assert_eq!(
+                    string(answer(
+                        &mut host,
+                        &m,
+                        call(owner, "getDescription", "()Ljava/lang/String;"),
+                        &[]
+                    )),
+                    description
+                );
+                assert_eq!(
+                    string(answer(
+                        &mut host,
+                        &m,
+                        call(owner, "getType", "()Ljava/lang/String;"),
+                        &[]
+                    )),
+                    "fabric"
+                );
+                assert_eq!(
+                    string(answer(
+                        &mut host,
+                        &m,
+                        call(
+                            owner,
+                            "getEnvironment",
+                            "()Lnet/fabricmc/loader/api/metadata/ModEnvironment;"
+                        ),
+                        &[]
+                    )),
+                    format!("enum/net/fabricmc/loader/api/metadata/ModEnvironment/{environment}")
+                );
+            }
+            for (key, expected) in Lines::CUSTOM.iter().zip(custom) {
+                let got = answer(
+                    &mut host,
+                    &m,
+                    call(
+                        "net/fabricmc/loader/impl/metadata/AbstractModMetadata",
+                        "containsCustomValue",
+                        "(Ljava/lang/String;)Z",
+                    ),
+                    &[text(key)],
+                );
+                assert_eq!(got, Value::Int(i32::from(expected)), "{id} {key}");
+            }
+            assert_eq!(host.unknown_host_call_count(), 0, "{id}");
+        }
+        let origin_of = |host: &mut StdHost, id: &str| {
+            answer(
+                host,
+                &loader::container(id, None),
+                call(
+                    CONTAINER_IMPL,
+                    "getOrigin",
+                    "()Lnet/fabricmc/loader/api/metadata/ModOrigin;",
+                ),
+                &[],
+            )
+        };
+        let path = origin_of(&mut host, "modmeta_full");
+        let Value::Host(handle) = &path else { panic!() };
+        assert_eq!(handle.class(), Some(MOD_ORIGIN_IMPL));
+        assert_eq!(
+            origin_text(handle, &mut crate::runtime::MarkerText)
+                .unwrap()
+                .as_deref(),
+            Some("/srv/mods/full.jar")
+        );
+        let nested = origin_of(&mut host, "modmeta_lib");
+        let Value::Host(nested_handle) = &nested else {
+            panic!()
+        };
+        assert_eq!(
+            origin_text(nested_handle, &mut crate::runtime::MarkerText)
+                .unwrap()
+                .as_deref(),
+            Some("modmeta_full:META-INF/jars/lib-0.3.0.jar")
+        );
+        for (name, expected) in [
+            ("getParentModId", "modmeta_full"),
+            ("getParentSubLocation", "META-INF/jars/lib-0.3.0.jar"),
+        ] {
+            assert_eq!(
+                string(answer(
+                    &mut host,
+                    &nested,
+                    call(MOD_ORIGIN_IMPL, name, "()Ljava/lang/String;"),
+                    &[]
+                )),
+                expected
+            );
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+        assert_eq!(
+            answer(
+                &mut host,
+                &nested,
+                call(
+                    MOD_ORIGIN_IMPL,
+                    "getKind",
+                    "()Lnet/fabricmc/loader/api/metadata/ModOrigin$Kind;"
+                ),
+                &[]
+            ),
+            crate::runtime::mod_origin::kind_value("NESTED").unwrap()
+        );
+    }
+
+    /// Everything off the allow-list is counted: path members, the throwing accessors, the
+    /// loader objects this module does not build, a built-in mod, a `null` argument.
+    #[test]
+    fn off_the_allow_list_is_counted() {
+        let mut host = host();
+        let m = metadata("modmeta_full");
+        let mut counted = 0;
+        let mut expect_counted =
+            |host: &mut StdHost, receiver: &Value, r: MethodRef, args: &[Value]| {
+                host.fabric_exact_instance(&r, receiver, args)
+                    .unwrap()
+                    .unwrap();
+                counted += 1;
+                assert_eq!(host.unknown_host_call_count(), counted, "{r:?}");
+            };
+        for (name, descriptor) in [
+            ("getAuthors", "()Ljava/util/Collection;"),
+            ("getContributors", "()Ljava/util/Collection;"),
+            (
+                "getContact",
+                "()Lnet/fabricmc/loader/api/metadata/ContactInformation;",
+            ),
+            ("getLicense", "()Ljava/util/Collection;"),
+            ("getProvides", "()Ljava/util/Collection;"),
+            ("getDependencies", "()Ljava/util/Collection;"),
+            ("getCustomValues", "()Ljava/util/Map;"),
+            (
+                "getCustomValue",
+                "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;",
+            ),
+            ("getIconPath", "(I)Ljava/util/Optional;"),
+        ] {
+            let args: &[Value] = match descriptor {
+                "(I)Ljava/util/Optional;" => &[Value::Int(16)],
+                d if d.starts_with("(Ljava/lang/String;)") => &[Value::Ref(Some("a".into()))],
+                _ => &[],
+            };
+            expect_counted(&mut host, &m, call(V1_MOD_METADATA, name, descriptor), args);
+        }
+        expect_counted(
+            &mut host,
+            &m,
+            call(
+                V1_MOD_METADATA,
+                "containsCustomValue",
+                "(Ljava/lang/String;)Z",
+            ),
+            &[Value::Ref(None)],
+        );
+        let path = origin(
+            "modmeta_full",
+            &FabricExactOrigin::Path("/srv/mods/full.jar".into()),
+        );
+        for name in ["getPaths", "getParentModId", "getParentSubLocation"] {
+            let descriptor = if name == "getPaths" {
+                "()Ljava/util/List;"
+            } else {
+                "()Ljava/lang/String;"
+            };
+            expect_counted(
+                &mut host,
+                &path,
+                call(MOD_ORIGIN_IMPL, name, descriptor),
+                &[],
+            );
+        }
+        let container = loader::container("modmeta_full", None);
+        for (name, descriptor) in [
+            ("getRootPaths", "()Ljava/util/List;"),
+            ("getRootPath", "()Ljava/nio/file/Path;"),
+            ("getPath", "(Ljava/lang/String;)Ljava/nio/file/Path;"),
+            ("findPath", "(Ljava/lang/String;)Ljava/util/Optional;"),
+        ] {
+            let args: &[Value] = if descriptor.starts_with("(Ljava") {
+                &[Value::Ref(Some("x".into()))]
+            } else {
+                &[]
+            };
+            expect_counted(
+                &mut host,
+                &container,
+                call(CONTAINER_IMPL, name, descriptor),
+                args,
+            );
+        }
+        for id in ["minecraft", "java", "fabricloader", "fabric-api-base"] {
+            let container = loader::container(id, None);
+            expect_counted(
+                &mut host,
+                &container,
+                call(
+                    CONTAINER_IMPL,
+                    "getMetadata",
+                    "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
+                ),
+                &[],
+            );
+            expect_counted(
+                &mut host,
+                &container,
+                call(
+                    CONTAINER_IMPL,
+                    "getOrigin",
+                    "()Lnet/fabricmc/loader/api/metadata/ModOrigin;",
+                ),
+                &[],
+            );
+        }
+    }
+
+    /// A document Fabric reads as something else is never handed over.
+    #[test]
+    fn only_strict_schema_one_documents_with_this_id_are_exact() {
+        let origin = FabricExactOrigin::Path("/x.jar".into());
+        let ok = br#"{"schemaVersion":1,"id":"a","version":"1.0.0"}"#;
+        assert!(FabricExactMod::from_bytes("a", ok, origin.clone()).is_some());
+        for bytes in [
+            &br#"{"id":"a","version":"1.0.0"}"#[..],
+            br#"{"schemaVersion":0,"id":"a","version":"1.0.0"}"#,
+            br#"{"schemaVersion":1,"id":"b","version":"1.0.0"}"#,
+            br#"{"schemaVersion":1,"id":"a","version":1}"#,
+            b"{\"schemaVersion\":1,\"id\":\"a\",\"version\":\"1.0.0\",\"description\":\"tab\there\"}",
+        ] {
+            assert!(FabricExactMod::from_bytes("a", bytes, origin.clone()).is_none());
+        }
+    }
+
+    /// Without the launcher's table (the interpreter) nothing changes.
+    #[test]
+    fn interpreter_mode_is_untouched() {
+        let mut host = StdHost::default();
+        let container = loader::container("modmeta_full", Some("1.0.0"));
+        let r = call(
+            "net/fabricmc/loader/api/ModContainer",
+            "getMetadata",
+            "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
+        );
+        assert!(host.fabric_exact_instance(&r, &container, &[]).is_none());
+    }
+
+    struct Lines;
+    impl Lines {
+        /// `Lines.CUSTOM` in `tests/modmeta/Lines.java`.
+        const CUSTOM: [&'static str; 4] = ["modmenu", "a", "missing", ""];
+    }
+}

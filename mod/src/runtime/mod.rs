@@ -103,6 +103,8 @@ mod fabric_biome_modifications;
 mod fabric_block_api;
 mod fabric_builtin_pack;
 mod fabric_creative_tab;
+mod fabric_exact;
+pub use fabric_exact::{FabricExactMod, FabricExactOrigin};
 mod fabric_mods;
 mod fabric_registry;
 mod fabric_resource_conditions;
@@ -291,6 +293,7 @@ mod neoforge_loader;
 mod neoforge_payload;
 mod neoforge_subscribe;
 mod nested_jars;
+pub use nested_jars::SelectedArchive;
 mod night_config;
 mod null_checks;
 mod object_methods;
@@ -4559,6 +4562,9 @@ pub struct StdHost {
     /// Fabric Loader origin kind and argument for each loaded mod. Direct jars
     /// are PATH origins; jars discovered in META-INF/jars are NESTED origins.
     fabric_origins: BTreeMap<String, (String, String)>,
+    /// The HotSpot launcher's exact Fabric Loader 0.20.1 containers (`fabric_exact.rs`). `None`
+    /// on the interpreter, whose answers stay those of `fabric_mods.rs` and `mod_origin.rs`.
+    fabric_exact: Option<BTreeMap<String, FabricExactMod>>,
     environment_type: String,
     /// The game version a caller seeded for `ModList` and `DetectedVersion`.
     /// `None` keeps both questions unanswered instead of inventing a release.
@@ -5092,6 +5098,7 @@ impl StdHost {
             fabric_resolution_errors: Vec::new(),
             loaded_nested_hashes: BTreeSet::new(),
             fabric_origins: BTreeMap::new(),
+            fabric_exact: None,
             environment_type: "CLIENT".into(),
             game_version: None,
             development_environment: false,
@@ -13227,6 +13234,11 @@ impl Host for StdHost {
         }
         if let Some(value) = neoforge_payload::instance_call(r, receiver, args) {
             return Ok(value);
+        }
+        // HotSpot's exact Fabric Loader 0.20.1 containers, metadata and origins
+        // (`fabric_exact.rs`); nothing on the interpreter, which never turns it on.
+        if let Some(value) = self.fabric_exact_instance(r, receiver, args) {
+            return value;
         }
         // Fabric's container list and per-mod metadata (`fabric_mods.rs`).
         if let Some(value) = self.fabric_mods_instance(r, receiver, args) {

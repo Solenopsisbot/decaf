@@ -381,6 +381,10 @@ pub enum HostKind {
     /// A Fabric `ModOrigin`: key its kind and argument.
     FabricModOrigin,
     FabricModOriginKind,
+    /// HotSpot's exact `V1ModMetadata` (`fabric_exact.rs`): key the mod id.
+    FabricExactMetadata,
+    /// HotSpot's exact `ModOriginImpl`: key the mod id, the kind and its two texts.
+    FabricExactOrigin,
     /// A Fabric metadata `Person`: key the mod id and JSON pointer.
     FabricPerson,
     /// A Fabric `ContactInformation`: key the mod id and JSON pointer, or no
@@ -2011,6 +2015,23 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Fixed(crate::runtime::mod_origin::ORIGIN_KIND),
         canonical: always_canonical,
         methods: &crate::runtime::mod_origin::KIND_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactMetadata,
+        tag: "fxmd",
+        // `FromKey`, so the class stays off `HostKind::of_class`: the shim surface owns it.
+        class: ClassRule::FromKey(crate::runtime::fabric_exact::metadata_class),
+        // `ModContainerImpl.info`: one per container.
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_exact::METADATA_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactOrigin,
+        tag: "fxmo",
+        class: ClassRule::FromKey(crate::runtime::fabric_exact::origin_class),
+        // `ModContainerImpl.origin`: one per container.
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_exact::ORIGIN_METHODS,
     },
     KindInfo {
         kind: HostKind::FabricPerson,

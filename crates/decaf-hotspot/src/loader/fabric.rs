@@ -1,8 +1,9 @@
 //! Assemble one shared Fabric class path from Decaf's checked resolver. A selected JiJ
 //! archive is both a class path entry and an entrypoint provider.
 use horizon_native_java::{
-    BootstrapUnit, Entrypoint, ExecutionBudget, Host, MethodRef, MixinSide, MixinSkipReason,
-    NativeJar, StdHost, dependencies, run_selected_bootstrap_injectors,
+    BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactMod, FabricExactOrigin, Host, MethodRef,
+    MixinSide, MixinSkipReason, NativeJar, SelectedArchive, StdHost, dependencies,
+    run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
 use jni::objects::{JObject, JObjectArray, JValue};
@@ -461,6 +462,62 @@ fn loader_builtin_answers(id: &str, metadata: &Value) -> bool {
         })
 }
 
+/// Fabric Loader 0.20.1's built-in mods: their metadata is `BuiltinModMetadata` (in a
+/// `BuiltinMetadataWrapper`) or the loader's own document, never a jar of the run's, so a jar
+/// claiming one of these ids is never answered exactly.
+const LOADER_BUILTIN_IDS: &[&str] = &["java", "minecraft", "fabricloader", "mixinextras"];
+
+/// A root jar's origin: what Fabric's `ModDiscoverer` makes of a jar in its mods folder, a
+/// `PATH` origin over `LoaderUtil.normalizeExistingPath(path)`, which is `Path.toRealPath()`.
+/// `fs::canonicalize` is `realpath(3)`, the call `UnixPath.toRealPath` makes. A path that is not
+/// UTF-8 or cannot be resolved has no exact origin (counted).
+fn root_origin(path: &str) -> Option<FabricExactOrigin> {
+    let real = fs::canonicalize(path).ok()?;
+    Some(FabricExactOrigin::Path(real.to_str()?.to_owned()))
+}
+
+/// The containers whose metadata and origin HotSpot answers exactly (`fabric_exact.rs` in
+/// horizon-native-java, `docs/hotspot/fabric.md`, "ModContainer metadata"): each provider with a
+/// placeable origin, a strict schema-1 `fabric.mod.json` and an id that is not the loader's own.
+/// A nested origin's parent must itself be a provider of the run: Fabric names a parent
+/// *candidate's* id, and a parent the resolver did not keep is a case Decaf has not checked.
+fn exact_fabric_mods(
+    providers: &[Cow<'_, NativeJar>],
+    origins: &[Option<FabricExactOrigin>],
+) -> BTreeMap<String, FabricExactMod> {
+    let ids: BTreeSet<&str> = providers
+        .iter()
+        .filter_map(|jar| jar.fabric_id.as_deref())
+        .collect();
+    let mut exact = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for (jar, origin) in providers.iter().zip(origins) {
+        let Some(id) = jar.fabric_id.as_deref() else {
+            continue;
+        };
+        // Two providers of one id: the resolver refuses that; never guess which one is meant.
+        if !seen.insert(id) {
+            exact.remove(id);
+            continue;
+        }
+        if LOADER_BUILTIN_IDS.contains(&id) {
+            continue;
+        }
+        let Some(origin) = origin.clone() else {
+            continue;
+        };
+        if let FabricExactOrigin::Nested { parent, .. } = &origin
+            && !ids.contains(parent.as_str())
+        {
+            continue;
+        }
+        if let Some(found) = jar.fabric_exact_mod(origin) {
+            exact.insert(id.to_owned(), found);
+        }
+    }
+    exact
+}
+
 fn resolve(
     paths: &[String],
     kind: &str,
@@ -487,9 +544,20 @@ fn resolve(
     let mut urls: Vec<String> = root_paths.iter().map(|s| s.to_string()).collect();
     let mut origins = urls.clone();
     let mut providers: Vec<_> = root_jars.iter().map(Cow::Borrowed).collect();
-    for (jar, bytes, origin) in NativeJar::selected_fabric_archives(&root_jars, side)
+    // hotspot-modmeta: where Fabric Loader 0.20.1 says each container came from, for the ones
+    // Decaf can place exactly (`exact_fabric_mods`). Indexed like `providers`.
+    let mut exact_origins: Vec<Option<FabricExactOrigin>> =
+        root_paths.iter().map(|path| root_origin(path)).collect();
+    for archive in NativeJar::selected_fabric_archives_with_parents(&root_jars, side)
         .map_err(|e| Refusal::at("resolve", e))?
     {
+        let SelectedArchive {
+            jar,
+            bytes,
+            origin,
+            entry,
+            direct_parents,
+        } = archive;
         let file = archives_dir.join(format!("{}.jar", urls.len()));
         fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
         // hotspot-mixinextras-jij: a nested older MixinExtras that Fabric provably drops for
@@ -519,6 +587,13 @@ fn resolve(
         urls.push(file.to_string_lossy().into_owned());
         origins.push(origin);
         providers.push(Cow::Owned(jar));
+        exact_origins.push(match direct_parents.as_slice() {
+            [parent] if !parent.is_empty() => Some(FabricExactOrigin::Nested {
+                parent: parent.clone(),
+                entry,
+            }),
+            _ => None,
+        });
     }
     steps.mark("nested");
     let mut nodes = providers
@@ -614,6 +689,7 @@ fn resolve(
             &links,
         )
         .map_err(|e| Refusal::at("seed", e))?;
+    host.set_exact_fabric_mods(exact_fabric_mods(&providers, &exact_origins));
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();

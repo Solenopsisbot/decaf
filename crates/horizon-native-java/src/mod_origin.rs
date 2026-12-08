@@ -34,7 +34,7 @@ pub(crate) fn root_path(id: &str) -> String {
     format!("/horizon/mods/{id}")
 }
 
-fn kind_value(name: &str) -> Option<Value> {
+pub(crate) fn kind_value(name: &str) -> Option<Value> {
     matches!(name, "PATH" | "NESTED" | "UNKNOWN").then(|| {
         Value::Host(HostRef::of_values(
             crate::host_ref::HostKind::FabricModOriginKind,

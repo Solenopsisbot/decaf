@@ -48,6 +48,37 @@ A class on no path counts as well. The JVM raises `NoClassDefFoundError` where b
 
 The H8 facts snapshot records loader counts before serializing, distinguishes the interpreted bootstrap phase from entrypoints and includes `nested_entrypoints`. With H6 present, the stage checks the trusted sandbox refusal counter around each invocation. A mod that catches a sandbox exception still leaves a failed stage. H1 owns the VM attachment, native boundary and shutdown after the archive directory drops.
 
+### ModContainer metadata
+
+A mod that asks its container for its metadata or origin (`ModContainer#getMetadata`, `#getOrigin`) gets the object Fabric Loader 0.20.1 builds, or the call is counted. On HotSpot every call on a container dispatches through the shim `ModContainerImpl`, so a call names that class as its owner. Before `hotspot-modmeta` (2026-12-09) no host arm matched it, and every such call was a counted placeholder (real-pack row 4 in [scale.md](scale.md)).
+
+**Approach: a host model over the production shim classes, not the real loader's classes.** The shim surface already holds `ModContainerImpl`, `V1ModMetadata` and `ModOriginImpl` under their real names and hierarchy, so a handle the host allocates as one of them has the exact class `getClass()` reports on real Fabric. Running the real loader classes (Fabric Loader is Apache-2.0) was considered and rejected for this round:
+
+* they would replace the shims of the same names in the production shim artifact, which is the shim workstream's;
+* the closure behind `V1ModMetadata` and `ModContainerImpl` is large (`ModCandidateImpl`, the loader's gson reader, `Log`, the dependency and version classes);
+* `SemanticVersionImpl` would fork `hotspot-gamemodels-r2`'s exact shim for it;
+* the host's mod set and a Java-side loader would have to agree on identity.
+
+The answers live in an allow-list, `horizon-native-java/src/fabric_exact.rs`, which is on only when the HotSpot launcher calls `StdHost::set_exact_fabric_mods`. The module's docs carry the full member table. In short:
+
+| Member | On HotSpot |
+|---|---|
+| `ModContainerImpl#getMetadata` (both descriptors), `#getInfo`, `#getOrigin` | exact: a `V1ModMetadata` / `ModOriginImpl` handle |
+| `getId`, `getType`, `getSchemaVersion`, `getName`, `getDescription`, `getEnvironment`, `containsCustomValue`, `containsCustomElement` | exact |
+| `getClass`, `equals`, `hashCode`, `Object.toString` on the metadata | exact (the JVM's own on the shim object) |
+| `ModOriginImpl#getKind`, `#toString`; `#getParentModId`, `#getParentSubLocation` on `NESTED` | exact |
+| `getVersion` | exact only once the version crosses as `SemanticVersionImpl` (`hotspot-gamemodels-r2`); counted until then |
+| authors, contributors, contact, license, provides, dependencies, custom values, icon path, `getPaths` | counted (each returns a loader class Decaf does not model) |
+| a member that throws on real Fabric for the origin's kind | counted |
+| `ModContainerImpl#getRootPaths`, `#getRootPath`, `#getPath`, `#findPath`, `#getCodeSourcePaths` | counted (Decaf's file systems are not the loader's) |
+
+A mod is exact only when Decaf holds the same document and the same jar real Fabric would: a jar-sourced, strict-JSON, `schemaVersion` 1 `fabric.mod.json` whose id is the provider's, met once in the run. A command-line jar has a `PATH` origin over its real path, which is what `ModDiscoverer` takes (`LoaderUtil.normalizeExistingPath`, `toRealPath()`) for a mods-folder jar and for `fabric.addMods` alike. This is a judgement call: a pack installed elsewhere prints its own path, and Decaf prints the path of the jar it opened. A Jar-in-Jar archive has a `NESTED` origin over its one parent's id and its zip entry name. An archive with two parents is left out, because real Fabric names whichever parent parallel discovery added first. The loader's built-ins (`java`, `minecraft`, `fabricloader`, `mixinextras`), the Fabric API modules the host provides, `schemaVersion` 0 or lenient documents, and a duplicate id keep their container, but `getMetadata` and `getOrigin` on it are counted.
+
+`crates/decaf-hotspot/tests/fabric_modmeta.rs` pins the answers against the real loader. `tests/modmeta/Oracle.java` builds containers with Fabric Loader 0.20.1's own `ModMetadataParser`, `ModCandidateImpl` and `ModContainerImpl` (plain and nested). Its output must equal `tests/modmeta/expected.txt`, and a probe mod must see the same lines on HotSpot. Set `DECAF_FABRIC_LOADER_JAR`, `DECAF_MODMETA_SHIMS` (the production `fabric` shim release) and `DECAF_FABRIC_CP` to run it, and `DECAF_REQUIRE_MODMETA=1` to make a missing input fail. Run it under `unshare -rn`. Two identity residuals remain:
+
+* a canonical handle that is collected and asked for again is a new object, where real Fabric keeps one for the run;
+* real Fabric shares one `""` across every mod without a description, and the bridge does not.
+
 ## Per-jar comparison
 
 Each row summarizes three fresh processes per runtime on x86-64 agentbox standard-4 with Temurin 25.0.5+8 and the shared H3 Fabric surface. S runs `main,server`, C runs `main,client`. The client role applies to a client-only root or a root declaring client without main. Each root runs with its declared libraries. All 120 HotSpot processes exited with status zero. The three repetitions agreed on verdict, registration sequence and call multiplicities.

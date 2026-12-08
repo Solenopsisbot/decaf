@@ -41,6 +41,13 @@ pub struct NestedCandidate {
     pub hash: u64,
     /// Parent candidates, nearest first, for Fabric's recursive tie-break.
     parent_chain: Vec<(String, Option<String>, usize)>,
+    /// The mod ids of the jars that declare this entry directly, one per distinct parent, in the
+    /// order Decaf's walk met them. Fabric Loader 0.20.1 keeps one candidate per nested hash and
+    /// adds every parent to it (`ModCandidateImpl.addParent`); its `ModContainerImpl` names the
+    /// first of those parents in a `NESTED` origin. That order comes from parallel discovery, so
+    /// the HotSpot launcher answers the origin only when there is exactly one
+    /// (`docs/hotspot/fabric.md`, "ModContainer metadata").
+    pub direct_parents: Vec<String>,
     /// NeoForge JarJar's `group:artifact` identity, when declared.
     pub neoforge_coordinate: Option<String>,
     /// JarJar's selected artifact version and requested Maven range.
@@ -206,6 +213,10 @@ fn discover(
                         candidate.parent_chain.push(parent.clone());
                     }
                 }
+                let direct = candidate_id(jar);
+                if !candidate.direct_parents.contains(&direct) {
+                    candidate.direct_parents.push(direct);
+                }
                 continue;
             }
             let Ok(nested) = NativeJar::from_bytes(bytes) else {
@@ -249,6 +260,7 @@ fn discover(
                 order: *ordinal,
                 hash,
                 parent_chain: parent_chain.to_vec(),
+                direct_parents: vec![candidate_id(jar)],
                 neoforge_coordinate,
                 neoforge_artifact_version,
                 neoforge_version_range,
@@ -1491,6 +1503,18 @@ impl NativeJar {
         roots: &[Self],
         side: &str,
     ) -> Result<Vec<(NativeJar, Vec<u8>, String)>, String> {
+        Ok(Self::selected_fabric_archives_with_parents(roots, side)?
+            .into_iter()
+            .map(|archive| (archive.jar, archive.bytes, archive.origin))
+            .collect())
+    }
+
+    /// [`Self::selected_fabric_archives`], with each archive's entry name and the mod ids of
+    /// the jars that declare it directly ([`NestedCandidate::direct_parents`]).
+    pub fn selected_fabric_archives_with_parents(
+        roots: &[Self],
+        side: &str,
+    ) -> Result<Vec<SelectedArchive>, String> {
         let mut bytes = Vec::new();
         let mut candidates = Vec::<NestedCandidate>::new();
         let mut seen = std::collections::BTreeMap::<u64, usize>::new();
@@ -1507,6 +1531,11 @@ impl NativeJar {
                             existing.parent_chain.push(parent);
                         }
                     }
+                    for parent in candidate.direct_parents {
+                        if !existing.direct_parents.contains(&parent) {
+                            existing.direct_parents.push(parent);
+                        }
+                    }
                     continue;
                 }
                 bytes.push(std::mem::take(&mut archives[candidate.order]));
@@ -1519,12 +1548,28 @@ impl NativeJar {
         winners.sort_by_key(|c| c.order);
         Ok(winners
             .into_iter()
-            .map(|c| {
-                let origin = format!("{}!{}", c.parent, c.entry);
-                (c.jar, std::mem::take(&mut bytes[c.order]), origin)
+            .map(|c| SelectedArchive {
+                origin: format!("{}!{}", c.parent, c.entry),
+                bytes: std::mem::take(&mut bytes[c.order]),
+                jar: c.jar,
+                entry: c.entry,
+                direct_parents: c.direct_parents,
             })
             .collect())
     }
+}
+
+/// One nested archive [`NativeJar::selected_fabric_archives_with_parents`] selected.
+pub struct SelectedArchive {
+    pub jar: NativeJar,
+    pub bytes: Vec<u8>,
+    /// `<parent chain>!<entry>`, the archive's class-path origin.
+    pub origin: String,
+    /// The `jars[].file` entry name in its parent, which is the zip entry's name: Fabric's
+    /// `ModCandidateImpl.localPath` (`ZipEntry.getName()` in `ModScanTask.computeNestedMods`).
+    pub entry: String,
+    /// See [`NestedCandidate::direct_parents`].
+    pub direct_parents: Vec<String>,
 }
 
 fn select_candidates(
@@ -2433,6 +2478,7 @@ mod tests {
                         order: *order,
                         hash: 0,
                         parent_chain,
+                        direct_parents: Vec::new(),
                         neoforge_coordinate: None,
                         neoforge_artifact_version: None,
                         neoforge_version_range: None,

@@ -417,7 +417,12 @@ impl StdHost {
             .get(id)
             .map(String::as_str)
             .unwrap_or(id);
-        loader::container(owner, self.fabric_version(owner).as_deref())
+        // HotSpot (`fabric_exact.rs`): the version `toString` shows is an exact mod's own text,
+        // and no other container's (the host's built-ins describe Fabric Loader 0.19.5).
+        let version = self
+            .exact_container_version(owner)
+            .unwrap_or_else(|| self.fabric_version(owner));
+        loader::container(owner, version.as_deref())
     }
 
     /// The origin that Fabric Loader would attach to this run's container.

@@ -3419,6 +3419,7 @@ mod tests {
             "fabric_metadata",
             "fabric_aliases",
             "fabric_origins",
+            "fabric_exact",
             "fabric_resolution_errors",
             "loaded_nested_hashes",
             "environment_type",
