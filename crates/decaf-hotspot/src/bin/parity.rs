@@ -249,8 +249,13 @@ fn warm_load(row: &Value, mut env: Option<&mut JNIEnv>) -> Result<Value, String>
     let start = Instant::now();
     let jar = NativeJar::from_path(path).map_err(|e| e.to_string())?;
     let entries = jar.discover_entrypoints_on(kind.trim_end_matches("-client"), side);
+    let is_neoforge = kind.starts_with("neoforge");
     let mut host = jar
-        .try_seed_host(StdHost::with_counted_history().with_environment_type(side))
+        .try_seed_host(
+            StdHost::with_counted_history()
+                .with_environment_type(side)
+                .with_neoforge_game_classes(is_neoforge),
+        )
         .map_err(|e| e.to_string())?;
     let mut errors = Vec::new();
     let nested = std::env::temp_dir().join(format!("warm-parity-{}", std::process::id()));

@@ -3896,9 +3896,12 @@ pub(crate) fn prepare_jar(
         };
         return Err(JarRow::refused(&file, id, reason.to_owned()));
     }
+    let is_neoforge = entrypoints.iter().any(|(kind, _)| *kind == "neoforge");
     // The game's own version, when it gave one, answers `minecraft`'s container and
     // `DetectedVersion` (`State::ensure_loaded`).
-    let mut seed = StdHost::with_counted_history().with_environment_type("SERVER");
+    let mut seed = StdHost::with_counted_history()
+        .with_environment_type("SERVER")
+        .with_neoforge_game_classes(is_neoforge);
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }

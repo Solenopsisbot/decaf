@@ -601,4 +601,23 @@ fn neoforge_and_fabric_anonymous_stream_codec_numbers_match_loader_layout() {
         assert_eq!(hf.class(), Some(*fab_cls), "fabric {name}");
         assert_eq!(hn.class(), Some(*nf_cls), "neoforge {name}");
     }
+
+    // NB1: STREAM_CODEC_CLASS_SIDE.owns rejects non-canonical spellings ($+1, $01, $0, out-of-range).
+    let owns = crate::stream_codec::STREAM_CODEC_CLASS_SIDE.owns;
+    assert!(owns("net/minecraft/network/codec/StreamCodec$1"));
+    assert!(owns("net/minecraft/network/codec/StreamCodec$20"));
+    assert!(owns("net/minecraft/network/codec/ByteBufCodecs$1"));
+    assert!(owns("net/minecraft/network/codec/ByteBufCodecs$37"));
+    for bogus in [
+        "net/minecraft/network/codec/StreamCodec$+1",
+        "net/minecraft/network/codec/StreamCodec$01",
+        "net/minecraft/network/codec/StreamCodec$0",
+        "net/minecraft/network/codec/StreamCodec$21",
+        "net/minecraft/network/codec/ByteBufCodecs$+1",
+        "net/minecraft/network/codec/ByteBufCodecs$01",
+        "net/minecraft/network/codec/ByteBufCodecs$0",
+        "net/minecraft/network/codec/ByteBufCodecs$38",
+    ] {
+        assert!(!owns(bogus), "must reject non-canonical {bogus}");
+    }
 }

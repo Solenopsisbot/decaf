@@ -22,7 +22,6 @@ const STREAM_DECODER: &str = "net/minecraft/network/codec/StreamDecoder";
 const BYTE_BUF_CODECS: &str = "net/minecraft/network/codec/ByteBufCodecs";
 const CUSTOM_CODEC: &str = "net/minecraft/network/protocol/common/custom/CustomPacketPayload$1";
 const STREAM_CODEC_PREFIX: &str = "net/minecraft/network/codec/StreamCodec$";
-const BYTE_BUF_CODECS_PREFIX: &str = "net/minecraft/network/codec/ByteBufCodecs$";
 
 /// Pure `ByteBufCodecs` factory implementations whose anonymous `$N` numbering
 /// differs between vanilla/Fabric 26.3 (`26.3.jar`) and NeoForge 26.3.0.101
@@ -1678,27 +1677,75 @@ pub(crate) const STREAM_CODEC_METHODS: Methods = Methods {
     ..crate::runtime::host_events::DECLARED_TYPE_METHODS
 };
 
-const ITEM_STACK_STREAM_CODECS: &[&str] = &[
+/// Exact canonical list of anonymous `StreamCodec` classes in vanilla/Fabric 26.3 and
+/// NeoForge 26.3.0.101. Matching by exact string rejects non-canonical spellings (`$+1`, `$01`).
+const STREAM_CODEC_CLASSES: &[&str] = &[
+    "net/minecraft/network/codec/StreamCodec$1",
+    "net/minecraft/network/codec/StreamCodec$2",
+    "net/minecraft/network/codec/StreamCodec$3",
+    "net/minecraft/network/codec/StreamCodec$4",
+    "net/minecraft/network/codec/StreamCodec$5",
+    "net/minecraft/network/codec/StreamCodec$6",
+    "net/minecraft/network/codec/StreamCodec$7",
+    "net/minecraft/network/codec/StreamCodec$8",
+    "net/minecraft/network/codec/StreamCodec$9",
+    "net/minecraft/network/codec/StreamCodec$10",
+    "net/minecraft/network/codec/StreamCodec$11",
+    "net/minecraft/network/codec/StreamCodec$12",
+    "net/minecraft/network/codec/StreamCodec$13",
+    "net/minecraft/network/codec/StreamCodec$14",
+    "net/minecraft/network/codec/StreamCodec$15",
+    "net/minecraft/network/codec/StreamCodec$16",
+    "net/minecraft/network/codec/StreamCodec$17",
+    "net/minecraft/network/codec/StreamCodec$18",
+    "net/minecraft/network/codec/StreamCodec$19",
+    "net/minecraft/network/codec/StreamCodec$20",
+    "net/minecraft/network/codec/ByteBufCodecs$1",
+    "net/minecraft/network/codec/ByteBufCodecs$2",
+    "net/minecraft/network/codec/ByteBufCodecs$3",
+    "net/minecraft/network/codec/ByteBufCodecs$4",
+    "net/minecraft/network/codec/ByteBufCodecs$5",
+    "net/minecraft/network/codec/ByteBufCodecs$6",
+    "net/minecraft/network/codec/ByteBufCodecs$7",
+    "net/minecraft/network/codec/ByteBufCodecs$8",
+    "net/minecraft/network/codec/ByteBufCodecs$9",
+    "net/minecraft/network/codec/ByteBufCodecs$10",
+    "net/minecraft/network/codec/ByteBufCodecs$11",
+    "net/minecraft/network/codec/ByteBufCodecs$12",
+    "net/minecraft/network/codec/ByteBufCodecs$13",
+    "net/minecraft/network/codec/ByteBufCodecs$14",
+    "net/minecraft/network/codec/ByteBufCodecs$15",
+    "net/minecraft/network/codec/ByteBufCodecs$16",
+    "net/minecraft/network/codec/ByteBufCodecs$17",
+    "net/minecraft/network/codec/ByteBufCodecs$18",
+    "net/minecraft/network/codec/ByteBufCodecs$19",
+    "net/minecraft/network/codec/ByteBufCodecs$20",
+    "net/minecraft/network/codec/ByteBufCodecs$21",
+    "net/minecraft/network/codec/ByteBufCodecs$22",
+    "net/minecraft/network/codec/ByteBufCodecs$23",
+    "net/minecraft/network/codec/ByteBufCodecs$24",
+    "net/minecraft/network/codec/ByteBufCodecs$25",
+    "net/minecraft/network/codec/ByteBufCodecs$26",
+    "net/minecraft/network/codec/ByteBufCodecs$27",
+    "net/minecraft/network/codec/ByteBufCodecs$28",
+    "net/minecraft/network/codec/ByteBufCodecs$29",
+    "net/minecraft/network/codec/ByteBufCodecs$30",
+    "net/minecraft/network/codec/ByteBufCodecs$31",
+    "net/minecraft/network/codec/ByteBufCodecs$32",
+    "net/minecraft/network/codec/ByteBufCodecs$33",
+    "net/minecraft/network/codec/ByteBufCodecs$34",
+    "net/minecraft/network/codec/ByteBufCodecs$35",
+    "net/minecraft/network/codec/ByteBufCodecs$36",
+    "net/minecraft/network/codec/ByteBufCodecs$37",
+    CUSTOM_CODEC,
     "net/minecraft/world/item/ItemStack$1",
     "net/minecraft/world/item/ItemStack$2",
-];
-const OTHER_STREAM_CODECS: &[&str] = &[
-    CUSTOM_CODEC,
     "net/minecraft/core/UUIDUtil$1",
     "net/minecraft/core/BlockPos$1",
 ];
 
 fn owns(class: &str) -> bool {
-    OTHER_STREAM_CODECS.contains(&class)
-        || ITEM_STACK_STREAM_CODECS.contains(&class)
-        || class
-            .strip_prefix(STREAM_CODEC_PREFIX)
-            .and_then(|number| number.parse::<u8>().ok())
-            .is_some_and(|number| (1..=20).contains(&number))
-        || class
-            .strip_prefix(BYTE_BUF_CODECS_PREFIX)
-            .and_then(|number| number.parse::<u8>().ok())
-            .is_some_and(|number| (1..=37).contains(&number))
+    STREAM_CODEC_CLASSES.contains(&class)
 }
 
 fn class_instance_of(class: &str, wanted: &str, hierarchy: &dyn ClassHierarchy) -> Option<bool> {
@@ -1714,13 +1761,7 @@ fn is_interface(_: &str) -> Option<bool> {
 }
 
 fn classes() -> Vec<String> {
-    let mut classes = (1..=20)
-        .map(|number| format!("{STREAM_CODEC_PREFIX}{number}"))
-        .collect::<Vec<_>>();
-    classes.extend((1..=37).map(|number| format!("{BYTE_BUF_CODECS_PREFIX}{number}")));
-    classes.extend(ITEM_STACK_STREAM_CODECS.iter().map(|&s| s.to_owned()));
-    classes.extend(OTHER_STREAM_CODECS.iter().map(|&s| s.to_owned()));
-    classes
+    STREAM_CODEC_CLASSES.iter().map(|&s| s.to_owned()).collect()
 }
 
 pub(crate) const STREAM_CODEC_CLASS_SIDE: ClassSide = ClassSide {

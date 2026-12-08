@@ -1596,7 +1596,10 @@ fn prepare_jar(
     if entrypoints.is_empty() {
         return Err(Row::refused(&file, id, "no client entrypoint"));
     }
-    let mut seed = StdHost::with_counted_history().with_environment_type("CLIENT");
+    let is_neoforge = entrypoints.iter().any(|(kind, _)| *kind == "neoforge");
+    let mut seed = StdHost::with_counted_history()
+        .with_environment_type("CLIENT")
+        .with_neoforge_game_classes(is_neoforge);
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }

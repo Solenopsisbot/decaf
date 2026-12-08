@@ -125,7 +125,7 @@ impl StdHost {
     /// Select NeoForge's recompiled 26.3 game class numbering (anonymous `$N`
     /// classes in `ByteBufCodecs` and `ItemStack`), vs vanilla/Fabric 26.3.
     pub fn with_neoforge_game_classes(mut self, neoforge: bool) -> Self {
-        self.neoforge_game_classes = neoforge;
+        self.neoforge_game_classes = Some(neoforge);
         self
     }
 

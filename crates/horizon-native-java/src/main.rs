@@ -980,7 +980,12 @@ fn main() -> ExitCode {
     } else {
         "SERVER"
     };
-    let mut seed = StdHost::with_counted_history().with_environment_type(side);
+    let is_neoforge_run = kind
+        .split(',')
+        .any(|stage| stage == "neoforge" || stage == "neoforge-client");
+    let mut seed = StdHost::with_counted_history()
+        .with_environment_type(side)
+        .with_neoforge_game_classes(is_neoforge_run);
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }

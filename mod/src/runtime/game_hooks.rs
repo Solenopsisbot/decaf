@@ -1664,6 +1664,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.is_neoforge_game_classes()
     }
 
+    fn set_neoforge_game_classes_if_unset(&mut self, neoforge: bool) {
+        self.inner.set_neoforge_game_classes_if_unset(neoforge);
+    }
+
     fn empty_iterator(&mut self) -> Value {
         self.inner.empty_iterator()
     }

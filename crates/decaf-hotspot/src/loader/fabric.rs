@@ -751,7 +751,8 @@ fn resolve(
         .seed_selected_fabric(
             StdHost::with_counted_history()
                 .with_environment_type(side)
-                .with_real_fabric_selection(),
+                .with_real_fabric_selection()
+                .with_neoforge_game_classes(false),
             &links,
         )
         .map_err(|e| Refusal::at("seed", e))?;
