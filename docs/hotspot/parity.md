@@ -259,6 +259,48 @@ The 12 jar rows whose first HotSpot stop is a counted game/loader member's place
 4. **Fabric `SemanticVersion` exact parser** — **1 row** (`servux`; also drops `ModMetadata#getVersion()` counts across `CrashAssistant`, `lithium`, `sodium`); exact `SemanticVersionImpl(text, false)` grammar from Fabric Loader 0.20.1, `StringVersion` texts remain counted.
 5. **Skipped (off-limits / bridge callback or mutable-map carrier):** `swinginglanterns` (1 row, `WeatheringCopperCollection#forEach`), `puzzleslib` (1 row, `Util#make`), `runes` (1 row, `ALL_MANIPULATORS` `monitorenter`).
 
+### After-change board (`hotspot-gamemodels` vs `e61e42e98`)
+
+Both boards ran on 8 December 2026 with the same harness (`tools/hotspot_parity.py --agentbox`, shims `70d9b323f`,
+70 jars × 3 runs, Temurin 25, agentbox `standard-4`): `parity-e61e42e98-base.json` vs
+`parity-hotspot-gamemodels-after.json` (head `110546b08`, the four model commits + rustfmt).
+
+| Grade | Before (`e61e42e98`) | After (`110546b08`) |
+|---|---|---|
+| MATCH | 26 | 22 |
+| HOTSPOT_BETTER | 0 | 0 |
+| HOTSPOT_UNVERIFIED | 10 | 11 |
+| HOTSPOT_WORSE | 10 | 12 |
+| NOT_REACHED | 4 | 5 |
+| DIVERGENT | 19 | 19 |
+| INTERPRETER_CENSUS_BUG | 1 | 1 |
+| PROCESS_FAILURE | 0 | 0 |
+| UNSTABLE | 0 | 0 |
+
+Thirteen of 70 rows changed; every changed row progressed further or eliminated counted calls, and none became wrong
+(the four `MATCH` rows that moved were previously refused-matches on a counted placeholder and now run further on one or
+both runtimes until reaching a later gap):
+
+| Jar | Before (grade; dc / hs) | After (grade; dc / hs) | Why it changed |
+|---|---|---|---|
+| `fabric/armor-stand-poses-fabric-26.3-1.4.0.jar` | MATCH (`refused` / `refused`) | HOTSPOT_UNVERIFIED (`refused` / **`ran-clean`**) | `ComponentSerialization#CODEC` is modelled (family 3). HotSpot runs DFU's `optionalFieldOf` on the bridge adapter and finishes clean with 0 stops and 0 counts; the interpreter advances one step and stops at `Codec#optionalFieldOf`. |
+| `fabric/BedrockSkins-26.3-2.2.0.jar` | HOTSPOT_UNVERIFIED (`hollow` / `hollow`, 8 counts) | HOTSPOT_UNVERIFIED (`hollow` / **`ran-clean`**, 0 counts) | `ByteBufCodecs#byteArray(I)` is modelled (family 2), removing all 8 HotSpot counts (`byteArray`, `StreamCodec#composite`, `PayloadTypeRegistry#register`). |
+| `neoforge/Bookshelf-neoforge-MC26.3-26.3.0.4.jar` | NOT_REACHED (`refused` / `hollow`, 10 unpaired) | NOT_REACHED (`refused` / `hollow`, 2 unpaired) | All 8 counted game `Codec` fields (`UUIDUtil#CODEC`, `ComponentSerialization#CODEC`, `ExtraCodecs#VECTOR3F`, `MobEffectInstance#CODEC`, `AttributeModifier#CODEC`, `AttributeModifier$Operation#CODEC`, `ItemStack#CODEC`, `BlockState#FULL_CODEC`) are now answered cleanly (family 3); only the two `no game event fires` listeners remain. |
+| `neoforge/Jade-mc26.3-NeoForge-26.3.5.jar` | DIVERGENT (`partial` / `partial`, 7 counts) | DIVERGENT (`partial` / `partial`, 0 counts) | `ByteBufCodecs#idMapper` is modelled (family 2), removing all 7 HotSpot counted calls (`idMapper`, `composite`, `apply`, `PayloadRegistrar#playToServer`) and the interpreter's `NetworkSetup` stop. |
+| `fabric/Jade-mc26.3-Fabric-26.3.5.jar` | MATCH (`refused` / `refused`, 9 counts) | HOTSPOT_WORSE (`hollow` / `refused`, 0 counts) | `ByteBufCodecs#registry` and `idMapper` are modelled (family 2). Both runtimes pass codec setup with 0 counted calls and register `register_commands` and `server_started`; the interpreter completes (`hollow`) while HotSpot reaches a later classloader gap (`ClassNotFoundException: com.mojang.logging.LogUtils` in `Jade.<clinit>`). |
+| `fabric/shogi-fabric-26.3-26.3.0.3.jar` | MATCH (`refused` / `refused`) | MATCH (`refused` / `refused`) | Both runtimes pass `ByteBufCodecs#lenientJson(I)` and `StreamCodec#cast()` (family 2) and now match on the next unmodelled codec combinator, `StreamCodec#dispatch(Function, Function)`. |
+| `oracle/shogi-neoforge-26.3-26.3.0.3.jar` | MATCH (`refused` / `refused`) | MATCH (`refused` / `refused`) | Same as `fabric/shogi`: both runtimes pass `ByteBufCodecs#lenientJson(I)` and `StreamCodec#cast()`, now matching at `StreamCodec#dispatch`. |
+| `oracle/balm-neoforge-26.3-26.3.0.3.jar` | DIVERGENT (`refused` / `refused`, 0 regs, 1 event) | DIVERGENT (`refused` / `refused`, **3 regs, 3 events**) | `NeoForgeRegistries#CONDITION_SERIALIZERS` is modelled (family 1). HotSpot registers 3 entries (including `neoforge:condition_codecs/balm`) and 2 more events (`player_join`, `player_leave`) before stopping later on `Capabilities$Item#BLOCK`. |
+| `oracle/curios-neoforge-17.0.0+26.3.jar` | MATCH (`refused` / `refused`, 3 regs, 0 events) | NOT_REACHED (`partial` / `refused`, **5 regs, 1+ events**) | `NeoForgeRegistries$Keys#ATTACHMENT_TYPES` is modelled (family 1). Both runtimes pass `DeferredRegister#create` with 0 counted calls, grow registrations 3 → 5, and register events (`register_commands` on HotSpot; 4 events on interpreter); HotSpot stops later at an unshimmed library return type (`ImmutablePair` / `Pair: no shim class`). |
+| `oracle/BiomesOPlenty-neoforge-26.3-26.3.0.0.7.jar` | MATCH (`refused` / `refused`) | DIVERGENT (`refused` / `refused`) | `NeoForgeRegistries$Keys#FLUID_TYPES` is modelled (family 1). Both runtimes pass `DeferredRegister#create` with 0 counted calls and reach the mod's real missing dependency (`NoClassDefFoundError: glitchcore/config/Config` on HotSpot; `glitchcore/util/Environment#getConfigPath` on interpreter). |
+| `neoforge/lithostitched-2.0.6-neoforge-26.3.jar` | DIVERGENT (`refused` / `refused`, 2 unpaired) | DIVERGENT (`refused` / `refused`, 0 unpaired) | `BlockState#CODEC` and `BlockPredicate#CODEC` are modelled (family 3). HotSpot clears both unpaired counts and advances to `DeferredRegister#makeRegistry`. |
+| `fabric/lithium-fabric-0.26.4+mc26.3.jar` | DIVERGENT (`refused` / `refused`) | HOTSPOT_WORSE (`hollow` / `refused`) | Fabric `SemanticVersion` parser (family 4) answers `ModMetadata#getVersion()` for `0.26.4+mc26.3`, letting the interpreter complete (`hollow`); HotSpot still stops earlier on `FileInputStream` in its Mixin config plugin (file I/O, owned by `hotspot-fileio`). |
+| `fabric/sodium-fabric-0.9.3+mc26.3.jar` | DIVERGENT (`refused` / `refused`) | DIVERGENT (`refused` / `refused`) | Fabric `SemanticVersion` parser (family 4) answers `ModMetadata#getVersion()` for `0.9.3+mc26.3`, advancing the interpreter past `getVersion()` to `DebugScreenEntries#ENTRIES_BY_ID`. |
+
+Note on `fabric/servux-fabric-26.3-0.12.3.jar`: `Reference.<clinit>` now gets `"0.12.3"` for `"servux"` (family 4) and
+immediately proceeds to `ModMetadata#getVersion()` for `"minecraft"`, which stays honestly counted because the parity
+harness leaves `StdHost::game_version` unseeded (`None`).
+
 ## Triage of the 7 December board
 
 Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section
