@@ -106,6 +106,45 @@ const JAVA_SPECIFICATION_VERSION: &str = "25";
 
 use crate::runtime::host_fabric_loader::{self as loader, Pointed};
 
+/// The `fabric.mod.json` text the host answers for a Fabric container it builds
+/// without a jar (the loader, MixinExtras and the Fabric API modules it models).
+fn builtin_metadata_text(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "fabricloader" => LOADER_METADATA,
+        "mixinextras" => MIXINEXTRAS_METADATA,
+        "fabric-api" => FABRIC_API_METADATA,
+        "fabric-api-base" => FABRIC_API_BASE_METADATA,
+        "fabric-command-api-v2" => FABRIC_COMMAND_API_V2_METADATA,
+        "fabric-lifecycle-events-v1" => FABRIC_LIFECYCLE_EVENTS_V1_METADATA,
+        "fabric-resource-loader-v1" => FABRIC_RESOURCE_LOADER_V1_METADATA,
+        "fabric-resource-loader-v0" => FABRIC_RESOURCE_LOADER_V0_METADATA,
+        _ => return None,
+    })
+}
+
+/// The game version a probe that was not seeded with one answers for
+/// `minecraft` when it resolves `depends` (the prepared 26.3 game data).
+pub(crate) const TARGET_GAME_VERSION: &str = "26.3";
+
+/// The version the host answers for a host-provided mod id
+/// ([`dependencies::HOST_PROVIDED_MODS`]), read from the same sources
+/// [`StdHost::fabric_version`] reads when a mod asks: `java` is
+/// [`JAVA_SPECIFICATION_VERSION`], `minecraft` the seeded `game_version`
+/// (else [`TARGET_GAME_VERSION`]), and every other id its built-in
+/// `*_METADATA` document's `version`. `None` for an id with no known version
+/// (`neoforge`, `forge`), so a caller must not guess one.
+pub(crate) fn host_provided_version(id: &str, game_version: Option<&str>) -> Option<String> {
+    match id {
+        "java" => Some(JAVA_SPECIFICATION_VERSION.to_owned()),
+        "minecraft" => Some(game_version.unwrap_or(TARGET_GAME_VERSION).to_owned()),
+        _ => serde_json::from_str::<serde_json::Value>(builtin_metadata_text(id)?)
+            .ok()?
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    }
+}
+
 fn enum_marker(owner: &str, name: &str) -> Value {
     Value::Ref(Some(format!("enum/{owner}/{name}")))
 }
@@ -302,17 +341,7 @@ impl StdHost {
         if let Some(document) = own {
             return Some(std::borrow::Cow::Owned(document));
         }
-        let loader = match id {
-            "fabricloader" => LOADER_METADATA,
-            "mixinextras" => MIXINEXTRAS_METADATA,
-            "fabric-api" => FABRIC_API_METADATA,
-            "fabric-api-base" => FABRIC_API_BASE_METADATA,
-            "fabric-command-api-v2" => FABRIC_COMMAND_API_V2_METADATA,
-            "fabric-lifecycle-events-v1" => FABRIC_LIFECYCLE_EVENTS_V1_METADATA,
-            "fabric-resource-loader-v1" => FABRIC_RESOURCE_LOADER_V1_METADATA,
-            "fabric-resource-loader-v0" => FABRIC_RESOURCE_LOADER_V0_METADATA,
-            _ => return None,
-        };
+        let loader = builtin_metadata_text(id)?;
         serde_json::from_str(loader)
             .ok()
             .map(std::borrow::Cow::Owned)

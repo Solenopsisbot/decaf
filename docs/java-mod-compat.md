@@ -899,6 +899,17 @@ check` runs the same bounded probe as an optional `native` field in its JSON rep
 executes every declaration for that selected kind (retaining the first as the compatibility `entrypoint`),
 and reports the attempted `entrypoints`, seeded mod ids, call count, recorded registrations/listeners/payloads, and all bounded-interpreter errors alongside the
 content-port result, so a client-only or server-only jar is diagnosed without an extra command.
+Before it discovers an entrypoint, the probe resolves the selected set (the jar and its `--link`s) as Fabric
+Loader does in `FabricLoaderImpl.load` (`ModResolver.resolve`): a `depends` id that no selected jar, `provides`
+alias, nested jar or host-provided id (`dependencies::HOST_PROVIDED_MODS`) answers is a `resolve` refusal, `{status:
+"error", stage: "resolve", error: "<mod id> requires <ids>"}`, even for a jar that declares the entrypoint asked for
+(the same stage and reason as HotSpot's `prepare_staged`). A `depends` range the answering mod's version misses, or a `breaks` range it matches, refuses too. The
+answerer is a selected jar, a jar it bundles, or a host-provided id at the version the host answers for it
+(`minecraft` 26.3 or `--game-version`, `fabricloader` and the Fabric API modules from their `*_METADATA`, `java` 25); an id
+with no known version (`neoforge`) refuses any range that constrains anything. A range in any relation (`depends`,
+`breaks`, `recommends`, `suggests`, `conflicts`) that the predicate parser cannot evaluate refuses with `<mod> declares a
+version range Decaf cannot evaluate: <dep> <range>`. Otherwise `recommends`, `suggests` and `conflicts` never refuse, and a
+`client`-environment jar is dropped on a server before resolution (its `depends` are not needed there). Issue #727.
 When the CLI kind argument is omitted, it makes the same ordered discovery attempt; passing `main`, `client`,
 `server`, or `neoforge` keeps selection strict for reproducible diagnostics.
 

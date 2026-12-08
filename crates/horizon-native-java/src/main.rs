@@ -882,7 +882,7 @@ fn main() -> ExitCode {
             k
         }
     });
-    let jar = match NativeJar::from_path(&PathBuf::from(path)) {
+    let jar = match NativeJar::from_path(&PathBuf::from(&path)) {
         Ok(jar) => jar,
         Err(error) => {
             if json {
@@ -915,6 +915,40 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         kind = requested_stages.join(",");
+    }
+    // Fabric Loader resolves the selected mods before it registers any
+    // entrypoint (`FabricLoaderImpl.load` -> `ModResolver.resolve`), so a
+    // `depends` nothing answers refuses the launch even when the jar declares
+    // the entrypoint asked for. The selected set is this jar and its `--link`s.
+    {
+        let resolve_client = force_client
+            || kind == "client"
+            || requested_stages.iter().any(|stage| stage == "client");
+        let linked_jars: Vec<(String, NativeJar)> = links
+            .iter()
+            .filter_map(|link| {
+                NativeJar::from_path(&PathBuf::from(link))
+                    .ok()
+                    .map(|dependency| (link.clone(), dependency))
+            })
+            .collect();
+        let mut selected: Vec<(&str, &NativeJar)> = vec![(path.as_str(), &jar)];
+        selected.extend(linked_jars.iter().map(|(name, jar)| (name.as_str(), jar)));
+        if let Some(reason) = horizon_native_java::dependencies::fabric_refusal(
+            &selected,
+            if resolve_client { "CLIENT" } else { "SERVER" },
+            game_version.as_deref(),
+        ) {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "stage": "resolve", "error": reason})
+                );
+            } else {
+                eprintln!("error resolving mods: {reason}");
+            }
+            return ExitCode::FAILURE;
+        }
     }
     // The stage each entrypoint below runs under, when several are named.
     let mut entry_stages = Vec::new();
