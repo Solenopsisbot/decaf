@@ -489,6 +489,16 @@ public class ModClassLoader extends URLClassLoader {
         if (index != null) index.releaseIdleLoaders();
     }
 
+    /**
+     * Re-verify every on-disk rewrite cache file consulted during this launch.
+     *
+     * @return {@code null} when every consulted cache file is intact, or a description of the
+     *     first mid-launch mutation so the launcher can poison the session
+     */
+    public String verifyRewriteCache() {
+        return rewriteCache.verify();
+    }
+
     @Override public void close() throws IOException {
         IOException first = null;
         rewriteCache.flush();

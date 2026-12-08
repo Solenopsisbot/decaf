@@ -44,6 +44,12 @@ public final class Driver {
         if (current != null) current.releaseStartupCaches();
     }
 
+    /** Re-verify every consulted on-disk rewrite cache file on the current loader; null if intact. */
+    public static String verifyRewriteCache() {
+        ModClassLoader current = loader;
+        return current == null ? null : current.verifyRewriteCache();
+    }
+
     /** A class of the mod set by internal name, loaded but not initialized; null if absent. */
     public static Class<?> classFor(String internal) {
         // The bridge's own lookup, not mod code: its miss is the bridge's refusal. An

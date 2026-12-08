@@ -40,7 +40,20 @@ final class Sha256 {
 
     /** The digest of {@code bytes} as 64 lowercase hex characters. */
     static String hex(byte[] bytes) {
-        byte[] digest = new Sha256().update(bytes).finish();
+        return new Sha256().update(bytes).hex();
+    }
+
+    /** The digest of {@code text} as UTF-8, as 64 lowercase hex characters. */
+    static String hex(String text) {
+        return hex(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    Sha256 update(String text) {
+        return update(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    String hex() {
+        byte[] digest = finish();
         var out = new char[digest.length * 2];
         for (int i = 0; i < digest.length; i++) {
             out[i * 2] = HEX[(digest[i] >>> 4) & 0xF];
@@ -49,12 +62,7 @@ final class Sha256 {
         return new String(out);
     }
 
-    /** The digest of {@code text} as UTF-8, as 64 lowercase hex characters. */
-    static String hex(String text) {
-        return hex(text.getBytes(StandardCharsets.UTF_8));
-    }
-
-    private Sha256 update(byte[] bytes) {
+    Sha256 update(byte[] bytes) {
         length += bytes.length;
         int at = 0;
         if (queued > 0) {

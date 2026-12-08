@@ -112,6 +112,7 @@ pub fn run(
         // A class the JVM could not load counts once per failed lookup, also when mod code
         // caught the error. Same record and same `<load>` key as the Fabric launcher.
         crate::loader::fabric::record_missing_loads(env)?;
+        bridge::verify_rewrite_cache(env)?;
 
         let failures: Vec<String> = phases
             .iter()

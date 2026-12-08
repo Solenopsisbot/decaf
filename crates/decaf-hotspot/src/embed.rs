@@ -180,6 +180,7 @@ pub fn start_prepared(
         fabric::record_missing_loads(env)?;
         env.call_static_method("decaf/rt/Driver", "releaseStartupCaches", "()V", &[])
             .map_err(|_| crate::java_error(env))?;
+        bridge::verify_rewrite_cache(env)?;
         crate::scale::trim_malloc();
         Ok((ran, failures))
     })?;

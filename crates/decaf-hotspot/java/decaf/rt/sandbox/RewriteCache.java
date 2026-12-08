@@ -2,22 +2,29 @@ package decaf.rt.sandbox;
 
 import decaf.rt.ModClassLoader;
 import java.io.BufferedOutputStream;
-import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.FilterOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -26,9 +33,10 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.jar.JarFile;
-import java.util.zip.ZipEntry;
 import java.util.zip.CRC32;
+import java.util.zip.CRC32C;
 import java.util.zip.CheckedOutputStream;
+import java.util.zip.ZipEntry;
 
 /** One persistent file per source jar and ordered resolution context. */
 public final class RewriteCache {
@@ -36,11 +44,17 @@ public final class RewriteCache {
             System.getProperty("java.runtime.version") + "\n" + System.getProperty("java.vm.version");
     private static final int MAX_CLASSES = 100_000;
     private static final int MAX_CLASS_BYTES = 16 * 1024 * 1024;
+    /** Header (FORMAT + deps + count = 12) + CRC32 trailer (8) = 20 bytes minimum. */
+    private static final long MIN_FILE_BYTES = 20L;
     private static final long MAX_FILE_BYTES = 64L * 1024 * 1024;
     private static final long MAX_CACHE_BYTES = 512L * 1024 * 1024;
     private static final long PART_LIFETIME_MS = 60 * 60 * 1000;
-    /** Entries of a jar plus everything its manifest Class-Path names, in traversal order. */
-    private static final int MAX_CLOSURE = 256;
+    /**
+     * Entries of a jar plus everything its manifest Class-Path names, in traversal order.
+     * Matches {@code JarIndex.MAX_JARS} and {@code LinkedClassTable::MAX_JARS} so 500+ jar
+     * modpacks (nested jars included) stay cached while keeping crafted Class-Path graphs finite.
+     */
+    private static final int MAX_CLOSURE = 4096;
     /** Payload layout of one cache file. A reader of another format falls back to rewriting. */
     private static final int FORMAT = 0x48433603;
     private static final byte[] UNCHANGED = new byte[0];
@@ -88,18 +102,50 @@ public final class RewriteCache {
 
     private static final class Shutdown {
         static {
-            Runtime.getRuntime().addShutdownHook(new Thread(
-                    () -> DIRTY.forEach(JarCache::flush), "decaf-rewrite-cache"));
+            Runtime.getRuntime().addShutdownHook(new Thread(Shutdown::flushAll, "decaf-rewrite-cache"));
         }
+
         static void register() {}
+
+        private static void flushAll() {
+            var dirs = new HashSet<Path>();
+            for (JarCache cache : DIRTY) {
+                if (cache.flush(false)) {
+                    Path parent = cache.file.getParent();
+                    if (parent != null) dirs.add(parent);
+                }
+            }
+            for (Path dir : dirs) {
+                try {
+                    evict(dir, Set.of());
+                } catch (IOException ignored) {
+                    // Best-effort eviction on JVM exit.
+                }
+            }
+        }
     }
 
     private final Map<Path, JarCache> jars = new LinkedHashMap<>();
+    private final List<JarCache> uniqueCaches = new ArrayList<>();
     private final ConcurrentHashMap<String, Optional<JarCache>> resolved = new ConcurrentHashMap<>();
     private final ClassInputs inputs;
+    private Path cacheDirectory;
+    /** First mid-launch cache mutation observed on any consulted file of this loader. */
+    private volatile String tampered;
 
     /** Jar metadata already collected during {@code JarIndex.of}, avoiding a second full zip scan. */
     public record PreScan(String fingerprint, String rawClassPath) {}
+
+    /** Content identity of an on-disk {@code .jarcache} file observed during this launch. */
+    private record Snapshot(long size, long crc32, long crc32c) {
+        static Snapshot ofBytes(byte[] bytes) {
+            var c1 = new CRC32();
+            c1.update(bytes);
+            var c2 = new CRC32C();
+            c2.update(bytes);
+            return new Snapshot(bytes.length, c1.getValue(), c2.getValue());
+        }
+    }
 
     /**
      * @param context what else decides a rewrite and is not in the jars, the facts or the
@@ -126,41 +172,106 @@ public final class RewriteCache {
             var closure = new ArrayList<Path>();
             var scans = new LinkedHashMap<Path, Scan>();
             var absent = new LinkedHashSet<Path>();
-            for (URL source : sources) {
-                if (!source.getProtocol().equals("file")) return;
-                Path path = Path.of(source.toURI()).toAbsolutePath().normalize();
-                if (!Files.isRegularFile(path)) return;
-                if (!closure(path, new LinkedHashSet<>(), closure, scans, absent, preScanned)) return;
-            }
-            var pack = new StringBuilder();
-            var fingerprints = new LinkedHashMap<Path, String>();
+            if (!buildClosure(sources, closure, scans, absent, preScanned)) return;
+            // Hierarchical two-level SHA-256 key: hash the ordered closure and absent entries once
+            // into packDigest, then combine with JDK, transformer, loader, facts, weave context and
+            // guard mode into versionDigest, so per-jar file names are O(N) instead of O(N^2).
+            var closureHash = new Sha256();
+            closureHash.update("closure-v1\n");
+            var fingerprints = new LinkedHashMap<Path, String>(closure.size() * 2);
             for (Path path : closure) {
                 String fingerprint = scans.get(path).fingerprint;
                 fingerprints.put(path, fingerprint);
-                pack.append('\n').append(fingerprint);
+                closureHash.update("j:");
+                closureHash.update(fingerprint);
+                closureHash.update("\n");
             }
             // H9: a Class-Path entry with no file supplies no classes, and the cache's name says
             // so: once that file exists the version, and so every file name, changes.
-            for (Path missing : absent) pack.append("\nabsent ").append(missing);
-            var version = JDK + "\n" + transformer + "\n" + loader + "\n" + loaderType.getName() + "\n" +
-                    ClassInputs.digestFile(facts) + pack +
-                    // H7: a weave changes the classes every rewrite reads, so a launch with another
-                    // side, Mixin build or config selection writes another file.
-                    (context.isEmpty() ? "" : "\nweave\n" + context) +
-                    // H2: the placeholder guard can be switched off to measure it (Rewrite.GUARDED).
-                    (Rewrite.GUARDED ? "" : "\nplaceholders unguarded");
+            for (Path missing : absent) {
+                closureHash.update("a:");
+                closureHash.update(missing.toString());
+                closureHash.update("\n");
+            }
+            closureHash.update("n:");
+            closureHash.update(Integer.toString(closure.size()));
+            closureHash.update(":");
+            closureHash.update(Integer.toString(absent.size()));
+            String packDigest = closureHash.hex();
+
+            var versionHash = new Sha256();
+            versionHash.update("rewrite-v2\n");
+            versionHash.update(JDK);
+            versionHash.update("\n");
+            versionHash.update(transformer);
+            versionHash.update("\n");
+            versionHash.update(loader);
+            versionHash.update("\n");
+            versionHash.update(loaderType.getName());
+            versionHash.update("\n");
+            versionHash.update(ClassInputs.digestFile(facts));
+            versionHash.update("\n");
+            versionHash.update(packDigest);
+            // H7: a weave changes the classes every rewrite reads, so a launch with another
+            // side, Mixin build or config selection writes another file.
+            if (!context.isEmpty()) {
+                versionHash.update("\nweave\n");
+                versionHash.update(context);
+            }
+            // H2: the placeholder guard can be switched off to measure it (Rewrite.GUARDED).
+            if (!Rewrite.GUARDED) {
+                versionHash.update("\nplaceholders unguarded");
+            }
+            String versionDigest = versionHash.hex();
+
+            this.cacheDirectory = directory;
             inputs.localJars(this);
             // Dependencies that this version string already names never need per-entry validation:
             // the cache file they belong to changes name with the JDK, the jars or the transformer.
             inputs.implied(implied(fingerprints.values()));
+            var byKey = new HashMap<String, JarCache>(fingerprints.size() * 2);
             for (var source : fingerprints.entrySet()) {
-                String key = hash(version + "\n" + source.getValue());
-                var cache = new JarCache(directory.resolve(key + ".jarcache"), inputs, source.getValue());
+                String key = hash(versionDigest + "\n" + source.getValue());
+                JarCache cache = byKey.get(key);
+                if (cache == null) {
+                    cache = new JarCache(this, directory.resolve(key + ".jarcache"), inputs, source.getValue());
+                    byKey.put(key, cache);
+                    uniqueCaches.add(cache);
+                }
                 jars.put(source.getKey(), cache);
             }
         } catch (Exception unavailable) {
             jars.clear();
+            uniqueCaches.clear();
+            cacheDirectory = null;
         }
+    }
+
+    private void noteTamper(String reason) {
+        if (tampered == null) tampered = reason;
+    }
+
+    /**
+     * Re-verify every {@code .jarcache} file read or written during this launch against its
+     * recorded content snapshot.
+     *
+     * @return {@code null} when every consulted cache file is intact, or a description of the
+     *     first mid-launch mutation so the launcher can poison the session
+     */
+    public String verify() {
+        String existing = tampered;
+        if (existing != null) return existing;
+        byte[] buf = null;
+        for (JarCache cache : uniqueCaches) {
+            if (cache.snapshot() == null) continue;
+            if (buf == null) buf = new byte[65_536];
+            String mismatch = cache.verifyOnDisk(buf);
+            if (mismatch != null) {
+                noteTamper(mismatch);
+                return tampered;
+            }
+        }
+        return tampered;
     }
 
     /** One jar pass: fingerprint and the manifest's Class-Path tokens. */
@@ -203,65 +314,81 @@ public final class RewriteCache {
     }
 
     /**
-     * Append {@code path} and the jars its Class-Path names. A jar is followed the way
-     * {@code URLClassLoader} follows it: relative to the jar's own URL, so only {@code file:} entries
-     * that exist can be fingerprinted. Anything else makes the jar uncacheable, because its classes
-     * would then be decided by bytes this cache cannot watch.
-     *
-     * <p>H9 (docs/hotspot/scale.md): an entry naming no file at all goes into {@code absent}
-     * instead. {@code URLClassPath} skips a jar it cannot open, so the entry supplies nothing.
-     * Two corpus mods (appleskin's {@code jankson-1.2.3.jar}, konkrete's {@code exp4j} and
-     * {@code asm} jars) name such jars, and treating them as unwatched bytes turned the cache
-     * off for every class of every pack that held either mod.
+     * Build the ordered closure of {@code sources} and the jars their manifest {@code Class-Path}
+     * headers name, using an iterative stack in {@code URLClassPath}'s exact depth-first order.
+     * Only existing {@code file:} regular jars can be fingerprinted; anything else disables
+     * caching, except a missing {@code Class-Path} target which {@code URLClassPath} skips and
+     * which is recorded in {@code absent} so the key changes if that file later appears.
      */
-    private static boolean closure(Path path, Set<Path> seen, List<Path> closure, Map<Path, Scan> scans,
+    private static boolean buildClosure(URL[] sources, List<Path> closure, Map<Path, Scan> scans,
             Set<Path> absent, Map<Path, PreScan> preScanned) {
-        if (!seen.add(path)) return true;
-        if (closure.size() == MAX_CLOSURE) return false;
-        closure.add(path);
-        Scan scan;
-        PreScan pre = preScanned.get(path);
-        if (pre != null) {
-            scan = new Scan(pre.fingerprint(),
-                    pre.rawClassPath().isEmpty() ? List.of() : tokens(pre.rawClassPath()));
-        } else {
+        var pending = new ArrayDeque<Path>(sources.length);
+        for (URL source : sources) {
+            if (!source.getProtocol().equals("file")) return false;
+            Path path;
             try {
-                scan = scan(path);
-            } catch (IOException unreadable) {
-                return false;
-            }
-        }
-        scans.put(path, scan);
-        List<String> classPath = scan.classPath();
-        if (classPath.isEmpty()) return true;
-        URL base;
-        try {
-            base = path.toUri().toURL();
-        } catch (MalformedURLException impossible) {
-            return false;
-        }
-        for (String entry : classPath) {
-            URL resolved;
-            try {
-                resolved = resolve(base, entry);
-            } catch (MalformedURLException malformed) {
-                return false;
-            }
-            // URLClassPath ignores an entry that names another scheme; it cannot supply classes.
-            if (resolved == null) continue;
-            Path linked;
-            try {
-                linked = Path.of(resolved.toURI()).toAbsolutePath().normalize();
+                path = Path.of(source.toURI()).toAbsolutePath().normalize();
             } catch (Exception notAFile) {
                 return false;
             }
-            if (Files.notExists(linked)) {
-                absent.add(linked);
-                continue;
+            if (!Files.isRegularFile(path)) return false;
+            pending.addLast(path);
+        }
+        var seen = new HashSet<Path>(sources.length * 2);
+        while (!pending.isEmpty()) {
+            Path path = pending.removeFirst();
+            if (!seen.add(path)) continue;
+            if (closure.size() == MAX_CLOSURE) return false;
+            closure.add(path);
+            Scan scan;
+            PreScan pre = preScanned.get(path);
+            if (pre != null) {
+                scan = new Scan(pre.fingerprint(),
+                        pre.rawClassPath().isEmpty() ? List.of() : tokens(pre.rawClassPath()));
+            } else {
+                try {
+                    scan = scan(path);
+                } catch (IOException unreadable) {
+                    return false;
+                }
             }
-            // A Class-Path entry may name a directory, whose classes this cache cannot fingerprint.
-            if (!Files.isRegularFile(linked)) return false;
-            if (!closure(linked, seen, closure, scans, absent, preScanned)) return false;
+            scans.put(path, scan);
+            List<String> classPath = scan.classPath();
+            if (classPath.isEmpty()) continue;
+            URL base;
+            try {
+                base = path.toUri().toURL();
+            } catch (MalformedURLException impossible) {
+                return false;
+            }
+            var children = new ArrayList<Path>(classPath.size());
+            for (String entry : classPath) {
+                URL resolved;
+                try {
+                    resolved = resolve(base, entry);
+                } catch (MalformedURLException malformed) {
+                    return false;
+                }
+                // URLClassPath ignores an entry that names another scheme; it cannot supply classes.
+                if (resolved == null) continue;
+                Path linked;
+                try {
+                    linked = Path.of(resolved.toURI()).toAbsolutePath().normalize();
+                } catch (Exception notAFile) {
+                    return false;
+                }
+                if (Files.notExists(linked)) {
+                    absent.add(linked);
+                    continue;
+                }
+                // A Class-Path entry may name a directory, whose classes this cache cannot fingerprint.
+                if (!Files.isRegularFile(linked)) return false;
+                children.add(linked);
+            }
+            // Prepend in reverse so the front of pending matches URLClassPath's DFS order.
+            for (int i = children.size() - 1; i >= 0; i--) {
+                pending.addFirst(children.get(i));
+            }
         }
         return true;
     }
@@ -277,7 +404,7 @@ public final class RewriteCache {
 
     /** Dependency values that the cache file name already covers. */
     private static Set<String> implied(Iterable<String> fingerprints) {
-        var implied = new java.util.HashSet<String>();
+        var implied = new HashSet<String>();
         implied.add(ClassInputs.PLATFORM);
         implied.add("local");
         for (String fingerprint : fingerprints) implied.add("mod:" + fingerprint);
@@ -357,12 +484,32 @@ public final class RewriteCache {
     }
 
     public void flush() {
-        jars.values().forEach(JarCache::flush);
+        boolean wrote = false;
+        for (JarCache cache : uniqueCaches) {
+            wrote |= cache.flush(false);
+        }
+        if (wrote) evictBatch();
     }
 
     /** Flush dirty caches to disk and release all in-memory rewritten bytecode maps. */
     public void releaseMemory() {
-        jars.values().forEach(JarCache::release);
+        boolean wrote = false;
+        for (JarCache cache : uniqueCaches) {
+            wrote |= cache.release();
+        }
+        if (wrote) evictBatch();
+    }
+
+    private void evictBatch() {
+        Path dir = cacheDirectory;
+        if (dir == null) return;
+        var keep = new HashSet<Path>(uniqueCaches.size() * 2);
+        for (JarCache cache : uniqueCaches) keep.add(cache.file);
+        try {
+            evict(dir, keep);
+        } catch (IOException ignored) {
+            // Cache eviction errors do not affect class definition.
+        }
     }
 
     static String jarSource(URL resource) {
@@ -373,12 +520,6 @@ public final class RewriteCache {
         if (!resource.getProtocol().equals("jar")) return "";
         int end = text.lastIndexOf("!/");
         return end < 0 ? "" : text.substring("jar:".length(), end);
-    }
-
-    /** A change detector, not a security control: CRC32 has a native path in a fresh JVM. */
-    private static byte[] checksum(byte[] bytes) {
-        long value = ClassInputs.crc(bytes);
-        return new byte[] {(byte) (value >>> 24), (byte) (value >>> 16), (byte) (value >>> 8), (byte) value};
     }
 
     /** Hash the shipped implementation, including nested classes and generated bridge code. */
@@ -417,6 +558,7 @@ public final class RewriteCache {
 
     private static void bytes(DataOutputStream out, String text) throws IOException {
         byte[] encoded = text.getBytes(StandardCharsets.UTF_8);
+        if (encoded.length > 0xFFFF) throw new IOException("cache string exceeds 65535 bytes");
         out.writeShort(encoded.length);
         out.write(encoded);
     }
@@ -436,12 +578,61 @@ public final class RewriteCache {
         return value;
     }
 
+    /** Read one regular file through a single open channel so size and bytes share one inode. */
+    private static byte[] readFileBytes(Path file) throws IOException {
+        try (var ch = FileChannel.open(file, StandardOpenOption.READ)) {
+            long size = ch.size();
+            if (size < MIN_FILE_BYTES || size > MAX_FILE_BYTES) return null;
+            byte[] bytes = new byte[(int) size];
+            ByteBuffer buf = ByteBuffer.wrap(bytes);
+            while (buf.hasRemaining()) {
+                int n = ch.read(buf);
+                if (n < 0) return null;
+            }
+            // Reject a file that grew after size() was sampled.
+            if (ch.read(ByteBuffer.allocate(1)) != -1) return null;
+            return bytes;
+        }
+    }
+
     /** The cache file name: SHA-256 of a version string built from change-detecting (CRC) fingerprints. */
     private static String hash(String text) {
         return Sha256.hex(text);
     }
 
+    /** Stream wrapper computing exact byte length + CRC32 + CRC32C of the full file written. */
+    private static final class SnapshotStream extends FilterOutputStream {
+        private final CRC32 crc32 = new CRC32();
+        private final CRC32C crc32c = new CRC32C();
+        private long count;
+
+        SnapshotStream(OutputStream out) {
+            super(out);
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            out.write(b);
+            crc32.update(b);
+            crc32c.update(b);
+            count++;
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            out.write(b, off, len);
+            crc32.update(b, off, len);
+            crc32c.update(b, off, len);
+            count += len;
+        }
+
+        Snapshot snapshot() {
+            return new Snapshot(count, crc32.getValue(), crc32c.getValue());
+        }
+    }
+
     public static final class JarCache {
+        private final RewriteCache owner;
         private final String fingerprint;
         private final Path file;
         private final ClassInputs inputs;
@@ -449,11 +640,17 @@ public final class RewriteCache {
         private final Map<String, String> dependencies = new HashMap<>();
         private boolean loaded;
         private boolean dirty;
+        private volatile Snapshot snapshot;
 
-        private JarCache(Path file, ClassInputs inputs, String fingerprint) {
+        private JarCache(RewriteCache owner, Path file, ClassInputs inputs, String fingerprint) {
+            this.owner = owner;
             this.file = file;
             this.fingerprint = fingerprint;
             this.inputs = inputs;
+        }
+
+        Snapshot snapshot() {
+            return snapshot;
         }
 
         /**
@@ -477,18 +674,31 @@ public final class RewriteCache {
         }
 
         private void read() {
+            Snapshot prior = this.snapshot;
             try {
-                long size = Files.size(file);
-                if (size < 12 || size > MAX_FILE_BYTES) return;
-                byte[] bytes = Files.readAllBytes(file);
+                byte[] bytes = readFileBytes(file);
+                if (bytes == null) {
+                    if (prior != null) {
+                        owner.noteTamper("rewrite cache became invalid or unreadable mid-launch: " + file);
+                    }
+                    return;
+                }
+                Snapshot observed = Snapshot.ofBytes(bytes);
+                if (prior != null && !prior.equals(observed)) {
+                    owner.noteTamper("rewrite cache changed mid-launch: " + file);
+                    return;
+                }
                 int length = bytes.length - 8;
-                if (length < 0 || bytes.length != size) return;
                 var checksum = new CRC32();
                 checksum.update(bytes, 0, length);
-                if (checksum.getValue() != trailer(bytes, length)) return;
+                if (checksum.getValue() != trailer(bytes, length)) {
+                    if (prior != null) owner.noteTamper("rewrite cache checksum failed mid-launch: " + file);
+                    return;
+                }
                 // A flat payload read in place: DataInputStream.readUTF decodes a character at a
                 // time, which costs milliseconds before the JIT has compiled it.
                 int at = 0;
+                if (at + 8 > length) return;
                 if (intAt(bytes, at) != FORMAT) return;
                 at += 4;
                 int deps = intAt(bytes, at);
@@ -496,11 +706,13 @@ public final class RewriteCache {
                 if (deps < 0 || deps > MAX_CLASSES) return;
                 var validated = new HashMap<String, String>();
                 for (int i = 0; i < deps; i++) {
+                    if (at + 2 > length) return;
                     int nameLength = shortAt(bytes, at);
                     at += 2;
                     if (nameLength < 0 || at + nameLength > length) return;
                     String name = new String(bytes, at, nameLength, StandardCharsets.UTF_8);
                     at += nameLength;
+                    if (at + 2 > length) return;
                     int valueLength = shortAt(bytes, at);
                     at += 2;
                     if (valueLength < 0 || at + valueLength > length) return;
@@ -509,6 +721,7 @@ public final class RewriteCache {
                     if (!expected.equals(inputs.hash(name))) return;
                     validated.put(name, expected);
                 }
+                if (at + 4 > length) return;
                 int count = intAt(bytes, at);
                 at += 4;
                 if (count < 0 || count > MAX_CLASSES) return;
@@ -516,11 +729,13 @@ public final class RewriteCache {
                 // final length check) must contribute nothing, not the entries read so far.
                 var decoded = new HashMap<String, byte[]>();
                 for (int i = 0; i < count; i++) {
+                    if (at + 2 > length) return;
                     int keyLength = shortAt(bytes, at);
                     at += 2;
                     if (keyLength < 0 || at + keyLength > length) return;
                     String key = new String(bytes, at, keyLength, StandardCharsets.UTF_8);
                     at += keyLength;
+                    if (at + 4 > length) return;
                     int sizeOfClass = intAt(bytes, at);
                     at += 4;
                     if (sizeOfClass < 0 || sizeOfClass > MAX_CLASS_BYTES || at + sizeOfClass > length) return;
@@ -530,9 +745,47 @@ public final class RewriteCache {
                 if (at != length) return;
                 entries.putAll(decoded);
                 dependencies.putAll(validated);
+                this.snapshot = observed;
                 touch(file);
             } catch (IOException | UncheckedIOException ignored) {
-                // Missing, damaged and unreadable entries fall back to rewriting.
+                if (prior != null) {
+                    owner.noteTamper("rewrite cache unreadable mid-launch: " + file);
+                }
+                // Missing, damaged and unreadable pre-existing entries fall back to rewriting.
+            }
+        }
+
+        private synchronized String verifyOnDisk(byte[] buf) {
+            Snapshot expected = this.snapshot;
+            if (expected == null) return null;
+            try (var ch = FileChannel.open(file, StandardOpenOption.READ)) {
+                long size = ch.size();
+                if (size != expected.size) {
+                    return "rewrite cache size changed mid-launch: " + file
+                            + " (" + expected.size + " -> " + size + ")";
+                }
+                var crc32 = new CRC32();
+                var crc32c = new CRC32C();
+                long total = 0;
+                ByteBuffer bb = ByteBuffer.wrap(buf);
+                while (true) {
+                    bb.clear();
+                    int n = ch.read(bb);
+                    if (n < 0) break;
+                    if (n > 0) {
+                        crc32.update(buf, 0, n);
+                        crc32c.update(buf, 0, n);
+                        total += n;
+                    }
+                }
+                if (total != expected.size
+                        || crc32.getValue() != expected.crc32
+                        || crc32c.getValue() != expected.crc32c) {
+                    return "rewrite cache content changed mid-launch: " + file;
+                }
+                return null;
+            } catch (IOException e) {
+                return "rewrite cache unreadable mid-launch: " + file + " (" + e.getClass().getSimpleName() + ")";
             }
         }
 
@@ -556,25 +809,41 @@ public final class RewriteCache {
             }
         }
 
-        private synchronized void release() {
-            flush();
+        private synchronized boolean release() {
+            boolean wrote = flush(false);
             if (!dirty) {
                 entries.clear();
                 dependencies.clear();
                 loaded = false;
             }
+            return wrote;
         }
 
-        private synchronized void flush() {
-            if (!dirty) return;
+        private synchronized boolean flush(boolean runEvict) {
+            if (!dirty) return false;
+            // If this file was already consulted during this launch, verify it before replacing it
+            // so a mid-launch mutation cannot be masked by a subsequent flush.
+            if (snapshot != null) {
+                String mismatch = verifyOnDisk(new byte[65_536]);
+                if (mismatch != null) {
+                    owner.noteTamper(mismatch);
+                    dirty = false;
+                    DIRTY.remove(this);
+                    return false;
+                }
+            }
+            boolean moved = false;
             try {
                 Path directory = Files.createDirectories(file.getParent());
-                evict(directory);
+                if (runEvict) evict(directory, Set.of(file));
                 Path temp = Files.createTempFile(directory, "decaf-rewrite-", ".part");
                 try {
-                    try (var stream = new BufferedOutputStream(Files.newOutputStream(temp))) {
-                        var checksum = new CRC32();
-                        var out = new DataOutputStream(new CheckedOutputStream(stream, checksum));
+                    Snapshot written;
+                    try (var ch = FileChannel.open(temp,
+                            StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                        var snap = new SnapshotStream(new BufferedOutputStream(Channels.newOutputStream(ch)));
+                        var payloadCrc = new CRC32();
+                        var out = new DataOutputStream(new CheckedOutputStream(snap, payloadCrc));
                         out.writeInt(FORMAT);
                         out.writeInt(dependencies.size());
                         for (var pair : dependencies.entrySet()) {
@@ -587,12 +856,20 @@ public final class RewriteCache {
                             out.writeInt(pair.getValue().length);
                             out.write(pair.getValue());
                         }
-                        // The CRC has a native path, so a fresh JVM checks the payload before any JIT work.
-                        out.writeLong(checksum.getValue());
+                        out.flush();
+                        // Write the 8-byte payload CRC32 trailer outside CheckedOutputStream so
+                        // payloadCrc covers 0..length while SnapshotStream covers the entire file.
+                        var trailerOut = new DataOutputStream(snap);
+                        trailerOut.writeLong(payloadCrc.getValue());
+                        trailerOut.flush();
+                        ch.force(true);
+                        written = snap.snapshot();
                     }
-                    if (Files.size(temp) <= MAX_FILE_BYTES) {
+                    if (written.size() <= MAX_FILE_BYTES) {
                         Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                        evict(directory);
+                        this.snapshot = written;
+                        moved = true;
+                        if (runEvict) evict(directory, Set.of(file));
                     }
                 } finally {
                     Files.deleteIfExists(temp);
@@ -603,6 +880,7 @@ public final class RewriteCache {
                 dirty = false;
                 DIRTY.remove(this);
             }
+            return moved;
         }
     }
 
@@ -614,7 +892,7 @@ public final class RewriteCache {
 
     private record Entry(Path file, long size, FileTime used) {}
 
-    private static synchronized void evict(Path directory) throws IOException {
+    private static synchronized void evict(Path directory, Set<Path> keep) throws IOException {
         long now = System.currentTimeMillis();
         long total = 0;
         var entries = new ArrayList<Entry>();
@@ -639,6 +917,7 @@ public final class RewriteCache {
         entries.sort(Comparator.comparing(Entry::used));
         for (Entry entry : entries) {
             if (total <= MAX_CACHE_BYTES) break;
+            if (keep.contains(entry.file())) continue;
             Files.deleteIfExists(entry.file());
             total -= entry.size();
         }

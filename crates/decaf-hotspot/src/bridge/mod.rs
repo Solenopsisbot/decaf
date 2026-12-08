@@ -75,6 +75,10 @@ pub const POISONED_BY_JAR: &str =
 /// a launch (detected by end-of-launch `fstat` + XXH64 re-verification).
 pub const POISONED_BY_FACTS: &str =
     "decaf: facts.bin changed on disk during launch; bridge session poisoned";
+/// The counted-call key recorded when a consulted on-disk rewrite cache (`.jarcache`) entry
+/// changed or disappeared on disk during a launch.
+pub const POISONED_BY_REWRITE_CACHE: &str =
+    "decaf: rewrite cache changed on disk during launch; bridge session poisoned";
 /// The counted-call key of a bridge call that panicked for any other reason.
 pub const POISONED_BY_PANIC: &str = "decaf: panic in a bridge call; bridge session poisoned";
 /// The counted-call key of every call refused because an earlier one poisoned the session.
@@ -529,6 +533,30 @@ pub fn try_with_model<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, Fail> {
     })
 }
 
+/// Re-verify every consulted on-disk `.jarcache` rewrite cache file on the JVM's current
+/// mod loader (`Driver.verifyRewriteCache`). If any consulted cache entry changed or vanished
+/// mid-launch, poisons the active bridge session under [`POISONED_BY_REWRITE_CACHE`] so the
+/// launch verdict is `refused` and never clean.
+pub fn verify_rewrite_cache(env: &mut JNIEnv) -> Result<(), String> {
+    let result = env
+        .call_static_method(
+            "decaf/rt/Driver",
+            "verifyRewriteCache",
+            "()Ljava/lang/String;",
+            &[],
+        )
+        .and_then(|v| v.l())
+        .map_err(|_| crate::java_error(env))?;
+    if !result.is_null() {
+        let why: String = env
+            .get_string((&result).into())
+            .map_err(|e| e.to_string())?
+            .into();
+        with(|state| state.poison_rewrite_cache(&why));
+    }
+    Ok(())
+}
+
 /// End the session's model side and hand its host to an embedder that keeps it
 /// after the session (`embed::start_fabric`). `read` sees the state first, under
 /// the same lock. The session is marked closing before the lock is released, so
@@ -809,8 +837,21 @@ impl State {
         Ok(())
     }
 
-    /// Why a report's read of the resolved jar or facts cache was refused ([`Self::read_jar`],
-    /// [`Self::verify_facts`]), if one was.
+    /// Record a mid-launch mutation of a consulted `.jarcache` rewrite cache file.
+    ///
+    /// Poisons the session under [`POISONED_BY_REWRITE_CACHE`] (counted once) and sets
+    /// [`Self::report_refused`] so the launch report's verdict is `refused` and never clean.
+    pub fn poison_rewrite_cache(&mut self, why: &str) {
+        self.poison_counts
+            .entry(POISONED_BY_REWRITE_CACHE.to_owned())
+            .or_insert(1);
+        let text = format!("{POISONED_BY_REWRITE_CACHE}: {why}");
+        self.poisoned.get_or_insert_with(|| text.clone());
+        self.report_refused.get_or_insert(text);
+    }
+
+    /// Why a report's read of the resolved jar, facts cache or rewrite cache was refused
+    /// ([`Self::read_jar`], [`Self::verify_facts`], [`Self::poison_rewrite_cache`]), if one was.
     pub fn report_refused(&self) -> Option<&str> {
         self.report_refused.as_deref()
     }

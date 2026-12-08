@@ -289,8 +289,135 @@ public final class CacheProbe {
             checkWovenVsUnwovenAndReleaseThenStore(root);
             checkConcurrentForSource(root);
             checkLazyShimFieldsAndWeakParent(root);
+            checkBigPackAndIntegrity(root);
         } finally {
             restore(old);
+        }
+    }
+
+    private static void checkBigPackAndIntegrity(Path root) throws Exception {
+        Path bigDir = Files.createDirectories(root.resolve("bigpack-520"));
+        Path facts = Files.writeString(bigDir.resolve("facts"), "");
+        var cf = ClassFile.of();
+        ClassDesc base = ClassDesc.of("bigprobe.Base");
+        byte[] inherited = cf.build(base, cb -> cb.withSuperclass(ClassDesc.of("java.io.File")));
+        byte[] declared = cf.build(base, cb -> cb.withSuperclass(ClassDesc.of("java.io.File"))
+                .withMethodBody("exists", MethodTypeDesc.of(CD_boolean), ClassFile.ACC_PUBLIC,
+                        code -> code.iconst_1().ireturn()));
+        byte[] caller = cf.build(ClassDesc.of("bigprobe.Caller"), cb -> cb
+                .withMethodBody("call", MethodTypeDesc.of(CD_boolean, base), ClassFile.ACC_STATIC,
+                        code -> code.aload(0).invokevirtual(base, "exists",
+                                MethodTypeDesc.of(CD_boolean)).ireturn()));
+
+        // 1) 520 jars (> 256 old MAX_CLOSURE) must cache cleanly and invalidate if jar #500 changes.
+        int nJars = 520;
+        String[] jarPaths = new String[nJars];
+        Path jar0 = bigDir.resolve("mod-0.jar");
+        makeJar(jar0, "bigprobe/Caller.class", caller);
+        jarPaths[0] = jar0.toString();
+        for (int i = 1; i < nJars; i++) {
+            Path p = bigDir.resolve("mod-" + i + ".jar");
+            if (i == 500) {
+                makeJar(p, "bigprobe/Base.class", inherited);
+            } else {
+                makeJar(p, "bigprobe/Pad" + i + ".class", new byte[] {(byte) i, (byte) (i >>> 8)});
+            }
+            jarPaths[i] = p.toString();
+        }
+        byte[] rewritten;
+        try (var cold = new ModClassLoader(jarPaths, facts.toString(), CacheProbe.class.getClassLoader())) {
+            URL u = cold.findResource("bigprobe/Caller.class");
+            rewritten = cold.transform(caller, u);
+            if (cold.cacheHits != 0) throw new AssertionError("520-jar cold expected 0 hits, got " + cold.cacheHits);
+            if (Arrays.equals(rewritten, caller)) throw new AssertionError("520-jar caller must rewrite");
+            cold.releaseStartupCaches();
+            if (cold.verifyRewriteCache() != null) {
+                throw new AssertionError("clean cold flush reported tamper: " + cold.verifyRewriteCache());
+            }
+        }
+        try (var warm = new ModClassLoader(jarPaths, facts.toString(), CacheProbe.class.getClassLoader())) {
+            URL u = warm.findResource("bigprobe/Caller.class");
+            byte[] hit = warm.transform(caller, u);
+            if (warm.cacheHits != 1) throw new AssertionError("520-jar warm expected 1 hit, got " + warm.cacheHits);
+            if (!Arrays.equals(hit, rewritten)) throw new AssertionError("520-jar warm bytes differed");
+            if (warm.verifyRewriteCache() != null) {
+                throw new AssertionError("clean warm run reported tamper: " + warm.verifyRewriteCache());
+            }
+            // Mutate the consulted .jarcache file on disk mid-launch: verifyRewriteCache() must catch it.
+            Path cacheDir = Path.of(System.getProperty("decaf.rewrite.cache"));
+            Path targetCache = null;
+            try (var files = Files.list(cacheDir)) {
+                for (Path f : files.filter(p -> p.toString().endsWith(".jarcache")).toList()) {
+                    byte[] raw = Files.readAllBytes(f);
+                    if (new String(raw, StandardCharsets.ISO_8859_1).contains("bigprobe/Caller.class")) {
+                        targetCache = f;
+                        break;
+                    }
+                }
+            }
+            if (targetCache == null) throw new AssertionError("could not find 520-jar .jarcache file");
+            byte[] originalCache = Files.readAllBytes(targetCache);
+            byte[] mutated = originalCache.clone();
+            mutated[mutated.length - 1] ^= 0x5A;
+            Files.write(targetCache, mutated);
+            String tamper = warm.verifyRewriteCache();
+            if (tamper == null) {
+                throw new AssertionError("mid-launch .jarcache mutation was not detected by verifyRewriteCache()");
+            }
+            // Restore original bytes so subsequent check sees clean cache before changing jar #500.
+            Files.write(targetCache, originalCache);
+        }
+        // Mutating jar #500 (past 256) must invalidate the hierarchical closure key.
+        makeJar(bigDir.resolve("mod-500.jar"), "bigprobe/Base.class", declared);
+        try (var afterChange = new ModClassLoader(jarPaths, facts.toString(), CacheProbe.class.getClassLoader())) {
+            URL u = afterChange.findResource("bigprobe/Caller.class");
+            byte[] pass = afterChange.transform(caller, u);
+            if (afterChange.cacheHits != 0) {
+                throw new AssertionError("changing jar #500 must miss, got hits=" + afterChange.cacheHits);
+            }
+            if (!Arrays.equals(pass, caller)) {
+                throw new AssertionError("jar #500 declared exists() must produce pass-through bytes");
+            }
+        }
+
+        // 2) Corrupt truncated .jarcache with a VALID CRC32 trailer must not throw AIOOBE.
+        Path corruptDir = Files.createDirectories(root.resolve("corrupt-crc-cache"));
+        Path modC = bigDir.resolve("corrupt-mod.jar");
+        makeJar(modC, "bigprobe/Base.class", inherited);
+        makeJar(modC, "bigprobe/Caller.class", caller);
+        makeMultiJar(modC, new String[] {"bigprobe/Base.class", "bigprobe/Caller.class"},
+                new byte[][] {inherited, caller});
+        String prevProp = System.setProperty("decaf.rewrite.cache", corruptDir.toString());
+        try {
+            try (var l = new ModClassLoader(new String[] {modC.toString()}, facts.toString(),
+                    CacheProbe.class.getClassLoader())) {
+                l.transform(caller, l.findResource("bigprobe/Caller.class"));
+            }
+            Path cacheFile;
+            try (var files = Files.list(corruptDir)) {
+                cacheFile = files.filter(p -> p.toString().endsWith(".jarcache")).findFirst().orElseThrow();
+            }
+            // Craft a payload declaring deps=5 with valid FORMAT & valid CRC32 but truncated immediately.
+            byte[] badPayload = new byte[] {
+                0x48, 0x43, 0x36, 0x03, // FORMAT
+                0x00, 0x00, 0x00, 0x05, // deps = 5
+                0x00, 0x00, 0x00, 0x00, // 4 trailing bytes (too short for 5 deps)
+            };
+            var crc = new java.util.zip.CRC32();
+            crc.update(badPayload);
+            long v = crc.getValue();
+            byte[] framed = Arrays.copyOf(badPayload, badPayload.length + 8);
+            for (int i = 0; i < 8; i++) framed[badPayload.length + i] = (byte) (v >>> (56 - i * 8));
+            Files.write(cacheFile, framed);
+            try (var l = new ModClassLoader(new String[] {modC.toString()}, facts.toString(),
+                    CacheProbe.class.getClassLoader())) {
+                byte[] res = l.transform(caller, l.findResource("bigprobe/Caller.class"));
+                if (l.cacheHits != 0 || Arrays.equals(res, caller)) {
+                    throw new AssertionError("truncated valid-CRC cache must fall back cleanly to rewriting");
+                }
+            }
+        } finally {
+            System.setProperty("decaf.rewrite.cache", prevProp);
         }
     }
 
