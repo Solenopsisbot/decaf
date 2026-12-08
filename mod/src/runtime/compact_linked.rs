@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use crate::runtime::jar_bytes::{FileSlice, JarBytes, JarSource};
@@ -51,10 +52,46 @@ pub(crate) struct CompactLinkedClasses {
     names: Box<str>,
     sources: Box<[Arc<JarSource>]>,
     entries: Box<[CompactClassEntry]>,
-    /// Slots materialized on first `get`/`slot` access (typically <0.3% of entries).
-    /// Entries are insert-only while `&self` is borrowed and never moved in memory
-    /// because each slot lives behind its own `Box<JarClass>`.
-    revived: Mutex<HashMap<usize, Box<JarClass>>>,
+    /// Slots materialized on first `get`/`slot` access (typically <0.3% of entries),
+    /// keyed by entry index.
+    ///
+    /// Each value is a `Box::into_raw` pointer this table owns. Nothing else holds it:
+    /// the only other access is the `&JarClass` that [`Self::slot_at`] hands out. A
+    /// pointer is freed exactly once, by [`Self::free_revived`], from `make_dormant`
+    /// (`&mut self`) or `Drop`. Entries are never replaced or removed while `&self` is
+    /// borrowed, so those references stay valid for as long as the borrow lasts.
+    revived: Mutex<HashMap<usize, NonNull<JarClass>>>,
+}
+
+// SAFETY: `CompactLinkedClasses` owns every `NonNull` in `revived`. Each came from
+// `Box::into_raw`, nothing else aliases it, and it is freed once, by `free_revived`.
+// Sending the table moves that ownership, which is sound because `JarClass: Send`.
+// Sharing the table hands out only `&JarClass` from `slot_at`, which is sound because
+// `JarClass: Sync` (checked at compile time below). Map mutation happens only under the
+// `Mutex` or through `&mut self`, so two threads never mutate the map at once.
+unsafe impl Send for CompactLinkedClasses {}
+// SAFETY: see the `Send` impl above.
+unsafe impl Sync for CompactLinkedClasses {}
+
+/// Fails to compile if `JarClass` stops being `Send + Sync`, which the impls above rely on.
+const _: fn() = assert_jar_class_send_sync;
+fn assert_jar_class_send_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<JarClass>();
+}
+
+/// Box `class` and return an owning pointer to it. The caller must free it with
+/// [`CompactLinkedClasses::free_revived`] (or `Box::from_raw`), exactly once.
+fn into_owned_ptr(class: JarClass) -> NonNull<JarClass> {
+    let raw = Box::into_raw(Box::new(class));
+    // SAFETY: `Box::into_raw` never returns null.
+    unsafe { NonNull::new_unchecked(raw) }
+}
+
+impl Drop for CompactLinkedClasses {
+    fn drop(&mut self) {
+        Self::free_revived(self.revived.get_mut().unwrap_or_else(|p| p.into_inner()));
+    }
 }
 
 impl fmt::Debug for CompactLinkedClasses {
@@ -73,8 +110,11 @@ impl Clone for CompactLinkedClasses {
         let revived = {
             let guard = self.revived.lock().unwrap_or_else(|p| p.into_inner());
             let mut cloned = HashMap::with_capacity(guard.len());
-            for (&idx, slot) in guard.iter() {
-                cloned.insert(idx, Box::new((**slot).clone()));
+            for (&idx, &slot) in guard.iter() {
+                // SAFETY: `slot` is a live box owned by `self.revived`. The lock we hold
+                // keeps it from being freed while we read it.
+                let copy = unsafe { slot.as_ref() }.clone();
+                cloned.insert(idx, into_owned_ptr(copy));
             }
             Mutex::new(cloned)
         };
@@ -130,7 +170,13 @@ impl CompactLinkedClasses {
 
     pub(crate) fn slot_at(&self, idx: usize) -> &JarClass {
         let mut guard = self.revived.lock().unwrap_or_else(|p| p.into_inner());
-        let boxed = guard.entry(idx).or_insert_with(|| {
+        // Look up before inserting, so an entry that already exists is returned as it is
+        // and never replaced. The lock is held through construction, so a second thread
+        // reviving this index waits here and then finds the first thread's entry. The
+        // insert below therefore never has a loser to free.
+        let ptr = if let Some(&ptr) = guard.get(&idx) {
+            ptr
+        } else {
             let entry = &self.entries[idx];
             let slice = FileSlice::from_parts(
                 Arc::clone(&self.sources[entry.source_idx as usize]),
@@ -140,13 +186,15 @@ impl CompactLinkedClasses {
                 entry.crc32,
                 (entry.flags & FLAG_DEFLATED) != 0,
             );
-            Box::new(JarClass::from_compact_slice(slice))
-        });
-        // SAFETY: `Box<JarClass>` owns a stable heap allocation that is never moved,
-        // overwritten, or removed while `&self` is borrowed; entries are dropped only
-        // in `&mut self` (`make_dormant`) or `Drop`.
-        let ptr: *const JarClass = &**boxed;
-        unsafe { &*ptr }
+            let fresh = into_owned_ptr(JarClass::from_compact_slice(slice));
+            guard.insert(idx, fresh);
+            fresh
+        };
+        // SAFETY: `ptr` is a live box that this table owns. It is freed only in
+        // `free_revived`, which needs `&mut self` (`make_dormant`) or runs in `Drop`.
+        // The returned reference borrows `&self`, so the box outlives it. The reference
+        // is shared (`&JarClass`), and `JarClass: Sync` is checked at compile time.
+        unsafe { ptr.as_ref() }
     }
 
     pub(crate) fn slot(&self, name: &str) -> Option<&JarClass> {
@@ -197,14 +245,22 @@ impl CompactLinkedClasses {
     }
 
     pub(crate) fn make_dormant(&mut self) -> usize {
-        self.revived
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        Self::free_revived(self.revived.get_mut().unwrap_or_else(|p| p.into_inner()));
         for entry in &mut self.entries {
             entry.flags |= FLAG_DORMANT;
         }
         self.entries.len()
+    }
+
+    /// Free every revived slot and empty `revived`. It takes the map by `&mut`, so no
+    /// `&JarClass` from [`Self::slot_at`] can still be alive. Each pointer is removed
+    /// from the map as it is freed, so none is freed twice.
+    fn free_revived(revived: &mut HashMap<usize, NonNull<JarClass>>) {
+        for (_, ptr) in revived.drain() {
+            // SAFETY: `ptr` came from `into_owned_ptr`, and `drain` removes it from the map,
+            // so this is its only free. The `&mut` borrow means no reference to it exists.
+            drop(unsafe { Box::from_raw(ptr.as_ptr()) });
+        }
     }
 }
 
@@ -566,5 +622,74 @@ impl CompactResourcesBuilder {
             inline_bytes: self.inline_bytes.into_boxed_slice(),
             entries: entries.into_boxed_slice(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::jar_bytes::JarSource;
+
+    /// A table of two disk-backed dormant classes, both on one real (tiny) file. Revival only
+    /// stores the slice and never reads the file, so the file's contents do not matter.
+    /// Returns the table and the file's path; the caller removes the file after the table
+    /// is dropped, since the table holds the file open.
+    fn two_class_table(tag: &str) -> (CompactLinkedClasses, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("compact-linked-{tag}-{}", std::process::id()));
+        std::fs::write(&path, b"unused").unwrap();
+        let source = Arc::new(JarSource::open(&path).unwrap());
+        let slice = FileSlice::from_parts(source, 0, 6, 6, 0, false);
+        let mut builder = CompactClassesBuilder::with_capacity(2);
+        assert!(builder.try_push("a/A", &slice, false, true));
+        assert!(builder.try_push("b/B", &slice, false, true));
+        (builder.finish().unwrap(), path)
+    }
+
+    fn addr(class: &JarClass) -> usize {
+        class as *const JarClass as usize
+    }
+
+    #[test]
+    fn concurrent_revival_of_one_index_hands_every_thread_the_same_slot() {
+        let (table, path) = two_class_table("race");
+        // Eight threads revive index 1 at once. Each gets back the address of the slot it was
+        // handed, and every thread must see the same one.
+        let addresses: Vec<usize> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| addr(table.slot_at(1))))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            addresses.iter().all(|&a| a == addresses[0]),
+            "threads got different slots for one index: {addresses:?}"
+        );
+        assert_eq!(addr(table.slot_at(1)), addresses[0]);
+        // Exactly one box was made for that index, so no loser's box was inserted and left
+        // behind.
+        assert_eq!(table.revived.lock().unwrap().len(), 1);
+        drop(table);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn make_dormant_frees_slots_and_clone_gets_its_own() {
+        let (mut table, path) = two_class_table("dormant");
+        let first = addr(table.slot_at(0));
+        let copy = table.clone();
+        // The clone holds its own box, not the original's pointer.
+        assert_eq!(copy.revived.lock().unwrap().len(), 1);
+        assert_ne!(addr(copy.slot_at(0)), first);
+
+        assert_eq!(table.make_dormant(), 2);
+        assert!(table.revived.get_mut().unwrap().is_empty());
+        // A slot read after `make_dormant` is revived again, into a fresh box.
+        let _ = table.slot_at(0);
+        assert_eq!(table.revived.get_mut().unwrap().len(), 1);
+
+        drop(copy);
+        drop(table);
+        let _ = std::fs::remove_file(&path);
     }
 }
