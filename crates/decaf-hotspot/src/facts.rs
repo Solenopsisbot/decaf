@@ -34,12 +34,147 @@ const CLASS_IS_INTERFACE: u8 = 1 << 2;
 const HEADER_FLAG_FULL_SURFACE: u32 = 1 << 0;
 const HEADER_FLAG_ROUTES_VALIDATED: u32 = 1 << 1;
 
-const MAGIC: &[u8; 8] = b"DCFB0001";
-const TRAILER: &[u8; 8] = b"DCFBEND1";
-const HEADER_SIZE: usize = 80;
+const MAGIC: &[u8; 8] = b"DCFB0002";
+const TRAILER: &[u8; 8] = b"DCFBEND2";
+const HEADER_SIZE: usize = 88;
 const MEMBER_RECORD_SIZE: usize = 16;
 const CLASS_RECORD_SIZE: usize = 16;
 const EMPTY_SLOT: u32 = u32::MAX;
+
+const XXH64_PRIME1: u64 = 0x9E37_79B1_85EB_CA87;
+const XXH64_PRIME2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const XXH64_PRIME3: u64 = 0x1656_67B1_9E37_79F9;
+const XXH64_PRIME4: u64 = 0x85EB_CA77_C2B2_AE63;
+const XXH64_PRIME5: u64 = 0x27D4_EB2F_1656_67C5;
+
+/// Streaming 64-bit XXH64 checksum (seed 0) for verifying cached `facts.bin` files
+/// on open without adding any external crate dependency.
+struct Xxh64 {
+    total_len: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    mem: [u8; 32],
+    memsize: usize,
+}
+
+impl Xxh64 {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            total_len: 0,
+            v1: XXH64_PRIME1.wrapping_add(XXH64_PRIME2),
+            v2: XXH64_PRIME2,
+            v3: 0,
+            v4: 0u64.wrapping_sub(XXH64_PRIME1),
+            mem: [0; 32],
+            memsize: 0,
+        }
+    }
+
+    #[inline]
+    fn round(acc: u64, input: u64) -> u64 {
+        acc.wrapping_add(input.wrapping_mul(XXH64_PRIME2))
+            .rotate_left(31)
+            .wrapping_mul(XXH64_PRIME1)
+    }
+
+    #[inline]
+    fn merge_round(acc: u64, val: u64) -> u64 {
+        let val = Self::round(0, val);
+        (acc ^ val)
+            .wrapping_mul(XXH64_PRIME1)
+            .wrapping_add(XXH64_PRIME4)
+    }
+
+    #[inline]
+    fn stripe(&mut self, block: &[u8]) {
+        self.v1 = Self::round(self.v1, read_u64(block, 0));
+        self.v2 = Self::round(self.v2, read_u64(block, 8));
+        self.v3 = Self::round(self.v3, read_u64(block, 16));
+        self.v4 = Self::round(self.v4, read_u64(block, 24));
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(input.len() as u64);
+        if self.memsize + input.len() < 32 {
+            self.mem[self.memsize..self.memsize + input.len()].copy_from_slice(input);
+            self.memsize += input.len();
+            return;
+        }
+        if self.memsize > 0 {
+            let need = 32 - self.memsize;
+            self.mem[self.memsize..32].copy_from_slice(&input[..need]);
+            let block = self.mem;
+            self.stripe(&block);
+            self.memsize = 0;
+            input = &input[need..];
+        }
+        let (chunks, rem) = input.as_chunks::<32>();
+        for chunk in chunks {
+            self.stripe(chunk);
+        }
+        if !rem.is_empty() {
+            self.mem[..rem.len()].copy_from_slice(rem);
+            self.memsize = rem.len();
+        }
+    }
+
+    fn finish(self) -> u64 {
+        let mut h = if self.total_len >= 32 {
+            let mut h = self
+                .v1
+                .rotate_left(1)
+                .wrapping_add(self.v2.rotate_left(7))
+                .wrapping_add(self.v3.rotate_left(12))
+                .wrapping_add(self.v4.rotate_left(18));
+            h = Self::merge_round(h, self.v1);
+            h = Self::merge_round(h, self.v2);
+            h = Self::merge_round(h, self.v3);
+            Self::merge_round(h, self.v4)
+        } else {
+            XXH64_PRIME5
+        };
+        h = h.wrapping_add(self.total_len);
+        let mut p = 0;
+        while p + 8 <= self.memsize {
+            let k1 = Self::round(0, read_u64(&self.mem, p));
+            h ^= k1;
+            h = h
+                .rotate_left(27)
+                .wrapping_mul(XXH64_PRIME1)
+                .wrapping_add(XXH64_PRIME4);
+            p += 8;
+        }
+        if p + 4 <= self.memsize {
+            h ^= u64::from(read_u32(&self.mem, p)).wrapping_mul(XXH64_PRIME1);
+            h = h
+                .rotate_left(23)
+                .wrapping_mul(XXH64_PRIME2)
+                .wrapping_add(XXH64_PRIME3);
+            p += 4;
+        }
+        while p < self.memsize {
+            h ^= u64::from(self.mem[p]).wrapping_mul(XXH64_PRIME5);
+            h = h.rotate_left(11).wrapping_mul(XXH64_PRIME1);
+            p += 1;
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(XXH64_PRIME2);
+        h ^= h >> 29;
+        h = h.wrapping_mul(XXH64_PRIME3);
+        h ^ (h >> 32)
+    }
+}
+
+/// Whole-file XXH64 checksum covering every byte except the 8-byte checksum slot at `16..24`.
+fn facts_checksum(data: &[u8]) -> u64 {
+    let mut h = Xxh64::new();
+    h.update(&data[..16]);
+    h.update(&data[24..]);
+    h.finish()
+}
 
 #[derive(Debug, Clone, Copy)]
 struct CompactMember {
@@ -101,8 +236,8 @@ impl<'a> Iterator for EnumConsts<'a> {
                 }
                 let idx = *start;
                 *start += 1;
-                let str_id = mapped.enum_const_str_id(idx);
-                Some(mapped.string(str_id))
+                let str_id = mapped.try_enum_const_str_id(idx)?;
+                mapped.try_string(str_id).ok()
             }
         }
     }
@@ -186,6 +321,20 @@ impl MmapBytes {
             &self.buf
         }
     }
+
+    /// Release clean file-backed PTEs from process RSS after whole-file checksum verification
+    /// so untouched pages of `facts.bin` stay out of RSS while remaining warm in kernel page cache.
+    fn advise_dontneed(&self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            // SAFETY: `ptr` and `len` are a valid `PROT_READ | MAP_PRIVATE` file-backed mapping.
+            // `MADV_DONTNEED` on clean file-backed pages only unmaps PTEs and faults them back
+            // from the file on future reads.
+            unsafe {
+                let _ = libc::madvise(self.ptr, self.len, libc::MADV_DONTNEED);
+            }
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -209,6 +358,7 @@ impl std::fmt::Debug for MmapBytes {
 #[derive(Debug)]
 pub struct MappedFacts {
     bytes: MmapBytes,
+    checksum_verified: bool,
     flags: u32,
     digest_str_id: u32,
     string_bytes_len: usize,
@@ -254,22 +404,29 @@ impl MappedFacts {
         if expected_len != data.len() {
             return Err("facts.bin length mismatch".into());
         }
-        let flags = read_u32(data, 16);
-        let digest_str_id = read_u32(data, 20);
-        let string_bytes_len = read_u32(data, 24) as usize;
-        let string_count = read_u32(data, 28) as usize;
-        let member_count = read_u32(data, 32) as usize;
-        let class_count = read_u32(data, 36) as usize;
-        let enum_const_count = read_u32(data, 40) as usize;
-        let mc_class_count = read_u32(data, 44) as usize;
-        let hash_cap = read_u32(data, 48) as usize;
-        let off_strings = read_u32(data, 52) as usize;
-        let off_offsets = read_u32(data, 56) as usize;
-        let off_members = read_u32(data, 60) as usize;
-        let off_classes = read_u32(data, 64) as usize;
-        let off_enum_consts = read_u32(data, 68) as usize;
-        let off_mc_classes = read_u32(data, 72) as usize;
-        let off_member_hash = read_u32(data, 76) as usize;
+        // Verify the whole-file checksum before trusting any header field or flag
+        // (including `HEADER_FLAG_ROUTES_VALIDATED`).
+        let stored_checksum = read_u64(data, 16);
+        if stored_checksum != facts_checksum(data) {
+            return Err("facts.bin checksum mismatch".into());
+        }
+        let checksum_verified = true;
+        let flags = read_u32(data, 24);
+        let digest_str_id = read_u32(data, 28);
+        let string_bytes_len = read_u32(data, 32) as usize;
+        let string_count = read_u32(data, 36) as usize;
+        let member_count = read_u32(data, 40) as usize;
+        let class_count = read_u32(data, 44) as usize;
+        let enum_const_count = read_u32(data, 48) as usize;
+        let mc_class_count = read_u32(data, 52) as usize;
+        let hash_cap = read_u32(data, 56) as usize;
+        let off_strings = read_u32(data, 60) as usize;
+        let off_offsets = read_u32(data, 64) as usize;
+        let off_members = read_u32(data, 68) as usize;
+        let off_classes = read_u32(data, 72) as usize;
+        let off_enum_consts = read_u32(data, 76) as usize;
+        let off_mc_classes = read_u32(data, 80) as usize;
+        let off_member_hash = read_u32(data, 84) as usize;
 
         let check_span = |off: usize, len: usize| -> Result<(), String> {
             let end = off
@@ -315,8 +472,9 @@ impl MappedFacts {
         if hash_cap != 0 && !hash_cap.is_power_of_two() {
             return Err("facts.bin hash_cap is not a power of two".into());
         }
-        if member_count > 0 && hash_cap < member_count {
-            return Err("facts.bin hash_cap smaller than member_count".into());
+        // Strict inequality guarantees at least one `EMPTY_SLOT` in a valid hash table.
+        if member_count > 0 && hash_cap <= member_count {
+            return Err("facts.bin hash_cap must exceed member_count".into());
         }
         check_span(
             off_member_hash,
@@ -327,7 +485,6 @@ impl MappedFacts {
         if digest_str_id != EMPTY_SLOT && (digest_str_id as usize) >= string_count {
             return Err("facts.bin digest_str_id out of bounds".into());
         }
-        // Spot-check offset sentinels (only touches 2 pages).
         if read_u32(data, off_offsets) != 0
             || read_u32(data, off_offsets + string_count * 4) as usize != string_bytes_len
         {
@@ -336,6 +493,7 @@ impl MappedFacts {
 
         let mapped = Self {
             bytes,
+            checksum_verified,
             flags,
             digest_str_id,
             string_bytes_len,
@@ -357,6 +515,9 @@ impl MappedFacts {
         if digest_str_id != EMPTY_SLOT {
             let _ = mapped.try_string(digest_str_id)?;
         }
+        // Drop the page-table entries touched during the checksum scan so untouched pages
+        // stay out of process RSS until needed.
+        mapped.bytes.advise_dontneed();
         Ok(mapped)
     }
 
@@ -377,51 +538,57 @@ impl MappedFacts {
     }
 
     #[inline]
-    fn string(&self, id: u32) -> &str {
-        self.try_string(id).expect("valid UTF-8 in facts.bin")
-    }
-
-    #[inline]
-    fn member_raw(&self, index: usize) -> CompactMember {
+    fn try_member_raw(&self, index: usize) -> Option<CompactMember> {
+        if index >= self.member_count {
+            return None;
+        }
         let data = self.bytes.as_slice();
         let base = self.off_members + index * MEMBER_RECORD_SIZE;
-        CompactMember {
+        Some(CompactMember {
             owner: read_u32(data, base),
             name: read_u32(data, base + 4),
             desc: read_u32(data, base + 8),
             flags: data[base + 12],
-        }
+        })
     }
 
     #[inline]
-    fn member(&self, index: usize) -> MemberRef<'_> {
-        let m = self.member_raw(index);
-        MemberRef {
+    fn try_member(&self, index: usize) -> Option<MemberRef<'_>> {
+        let m = self.try_member_raw(index)?;
+        Some(MemberRef {
             field: m.flags & FLAG_FIELD != 0,
             is_static: m.flags & FLAG_STATIC != 0,
-            owner: self.string(m.owner),
-            name: self.string(m.name),
-            desc: self.string(m.desc),
+            owner: self.try_string(m.owner).ok()?,
+            name: self.try_string(m.name).ok()?,
+            desc: self.try_string(m.desc).ok()?,
             desc_id: m.desc,
-        }
+        })
     }
 
     #[inline]
-    fn class_record(&self, index: usize) -> (u32, u32, u32, u8) {
+    fn try_class_record(&self, index: usize) -> Option<(u32, u32, u32, u8)> {
+        if index >= self.class_count {
+            return None;
+        }
         let data = self.bytes.as_slice();
         let base = self.off_classes + index * CLASS_RECORD_SIZE;
-        (
+        Some((
             read_u32(data, base),
             read_u32(data, base + 4),
             read_u32(data, base + 8),
             data[base + 12],
-        )
+        ))
     }
 
     #[inline]
-    fn enum_const_str_id(&self, index: usize) -> u32 {
-        debug_assert!(index < self.enum_const_count);
-        read_u32(self.bytes.as_slice(), self.off_enum_consts + index * 4)
+    fn try_enum_const_str_id(&self, index: usize) -> Option<u32> {
+        if index >= self.enum_const_count {
+            return None;
+        }
+        Some(read_u32(
+            self.bytes.as_slice(),
+            self.off_enum_consts + index * 4,
+        ))
     }
 
     fn class_index(&self, name: &str) -> Option<usize> {
@@ -429,8 +596,8 @@ impl MappedFacts {
         let mut hi = self.class_count;
         while lo < hi {
             let mid = lo + ((hi - lo) >> 1);
-            let (name_id, _, _, _) = self.class_record(mid);
-            match self.string(name_id).cmp(name) {
+            let (name_id, _, _, _) = self.try_class_record(mid)?;
+            match self.try_string(name_id).ok()?.cmp(name) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => return Some(mid),
@@ -441,9 +608,12 @@ impl MappedFacts {
 
     fn class(&self, name: &str) -> Option<ShimRef<'_>> {
         let idx = self.class_index(name)?;
-        let (_, const_start, const_len, flags) = self.class_record(idx);
+        let (_, const_start, const_len, flags) = self.try_class_record(idx)?;
         let start = const_start as usize;
-        let end = start + const_len as usize;
+        let end = start.checked_add(const_len as usize)?;
+        if end > self.enum_const_count {
+            return None;
+        }
         Some(ShimRef {
             needs_adapter: flags & CLASS_NEEDS_ADAPTER != 0,
             is_enum: flags & CLASS_IS_ENUM != 0,
@@ -461,8 +631,11 @@ impl MappedFacts {
         let mut out = Vec::with_capacity(self.mc_class_count);
         for i in 0..self.mc_class_count {
             let cls_idx = read_u32(data, self.off_mc_classes + i * 4) as usize;
-            let (name_id, _, _, _) = self.class_record(cls_idx);
-            out.push(self.string(name_id));
+            if let Some((name_id, _, _, _)) = self.try_class_record(cls_idx)
+                && let Ok(name) = self.try_string(name_id)
+            {
+                out.push(name);
+            }
         }
         out
     }
@@ -482,32 +655,35 @@ impl MappedFacts {
         let mask = self.hash_cap - 1;
         let mut slot = (member_hash(kind_bits, owner, name, desc) as usize) & mask;
         let data = self.bytes.as_slice();
-        loop {
+        // Bound the probe count to `hash_cap` as defence in depth so even a forged table
+        // lacking an `EMPTY_SLOT` can never loop forever.
+        for _ in 0..self.hash_cap {
             let id = read_u32(data, self.off_member_hash + slot * 4);
             if id == EMPTY_SLOT {
                 return None;
             }
-            let m = self.member_raw(id as usize);
-            if (m.flags & (FLAG_FIELD | FLAG_STATIC)) == kind_bits
-                && self.string(m.owner) == owner
-                && self.string(m.name) == name
-                && self.string(m.desc) == desc
+            if let Some(m) = self.try_member_raw(id as usize)
+                && (m.flags & (FLAG_FIELD | FLAG_STATIC)) == kind_bits
+                && self.try_string(m.owner).ok() == Some(owner)
+                && self.try_string(m.name).ok() == Some(name)
+                && self.try_string(m.desc).ok() == Some(desc)
             {
                 return Some(id);
             }
             slot = (slot + 1) & mask;
         }
+        None
     }
 
     fn full_surface_digest(&self) -> Option<&str> {
         if self.flags & HEADER_FLAG_FULL_SURFACE == 0 || self.digest_str_id == EMPTY_SLOT {
             return None;
         }
-        Some(self.string(self.digest_str_id))
+        self.try_string(self.digest_str_id).ok()
     }
 
     fn is_routes_validated(&self) -> bool {
-        self.flags & HEADER_FLAG_ROUTES_VALIDATED != 0
+        self.checksum_verified && (self.flags & HEADER_FLAG_ROUTES_VALIDATED != 0)
     }
 }
 
@@ -829,6 +1005,7 @@ fn write_binary_cache(
     let mut buf = Vec::with_capacity(total_len);
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&(total_len as u64).to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes()); // checksum placeholder at 16..24
     buf.extend_from_slice(&header_flags.to_le_bytes());
     buf.extend_from_slice(&digest_str_id.to_le_bytes());
     buf.extend_from_slice(&to_u32(string_bytes.len())?.to_le_bytes());
@@ -880,6 +1057,8 @@ fn write_binary_cache(
     }
     buf.extend_from_slice(TRAILER);
     debug_assert_eq!(buf.len(), total_len);
+    let checksum = facts_checksum(&buf);
+    buf[16..24].copy_from_slice(&checksum.to_le_bytes());
 
     let mut stage = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     stage.write_all(&buf).map_err(|e| e.to_string())?;
@@ -1107,30 +1286,57 @@ impl Facts {
         }
     }
 
-    #[inline]
-    pub fn member(&self, index: usize) -> MemberRef<'_> {
-        match &self.0 {
+    /// Set the full-surface digest directly (for in-memory bridge tests).
+    #[allow(dead_code, reason = "used by bridge::bench and tests")]
+    pub fn set_full_surface_digest(&mut self, digest: impl Into<String>) {
+        match &mut self.0 {
             FactsRepr::Owned(o) => {
-                let m = o.members[index];
-                let get = |id: u32| {
-                    let idx = id as usize;
-                    &o.strings[o.offsets[idx] as usize..o.offsets[idx + 1] as usize]
-                };
-                MemberRef {
-                    field: m.flags & FLAG_FIELD != 0,
-                    is_static: m.flags & FLAG_STATIC != 0,
-                    owner: get(m.owner),
-                    name: get(m.name),
-                    desc: get(m.desc),
-                    desc_id: m.desc,
-                }
+                o.full_surface_digest = Some(digest.into());
             }
-            FactsRepr::Mapped(m) => m.member(index),
+            FactsRepr::Mapped(_) => panic!("cannot mutate a memory-mapped Facts table"),
         }
     }
 
-    pub fn members(&self) -> impl ExactSizeIterator<Item = MemberRef<'_>> + '_ {
-        (0..self.member_count()).map(|i| self.member(i))
+    /// Open a binary `facts.bin` directly (for adversarial unit tests).
+    #[cfg(test)]
+    pub(crate) fn open_binary_for_test(path: &Path) -> Result<Self, String> {
+        MappedFacts::open(path).map(|m| Self(FactsRepr::Mapped(m)))
+    }
+
+    /// Re-sign a mutated `facts.bin` buffer's XXH64 checksum (for defence-in-depth tests).
+    #[cfg(test)]
+    pub(crate) fn resign_binary_for_test(buf: &mut [u8]) {
+        let checksum = facts_checksum(buf);
+        buf[16..24].copy_from_slice(&checksum.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn try_member(&self, index: usize) -> Option<MemberRef<'_>> {
+        match &self.0 {
+            FactsRepr::Owned(o) => {
+                let m = *o.members.get(index)?;
+                let get = |id: u32| -> Option<&str> {
+                    let idx = id as usize;
+                    let start = *o.offsets.get(idx)? as usize;
+                    let end = *o.offsets.get(idx + 1)? as usize;
+                    o.strings.get(start..end)
+                };
+                Some(MemberRef {
+                    field: m.flags & FLAG_FIELD != 0,
+                    is_static: m.flags & FLAG_STATIC != 0,
+                    owner: get(m.owner)?,
+                    name: get(m.name)?,
+                    desc: get(m.desc)?,
+                    desc_id: m.desc,
+                })
+            }
+            FactsRepr::Mapped(m) => m.try_member(index),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn members(&self) -> impl Iterator<Item = MemberRef<'_>> + '_ {
+        (0..self.member_count()).filter_map(|i| self.try_member(i))
     }
 
     /// Append one member row directly (for unit tests constructing small in-memory tables).
@@ -1197,11 +1403,11 @@ pub fn split_method(desc: &str) -> (Vec<String>, String) {
 }
 
 #[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn splits_descriptors() {
@@ -1231,9 +1437,13 @@ mod tests {
         assert_eq!(facts.member_count(), 3);
         // Unique strings across all 3 rows: "pkg/Foo", "bar", "()V", "baz", "I" => 5.
         assert_eq!(facts.string_count(), 5);
-        assert_eq!(facts.member(0).desc_id, facts.member(1).desc_id);
-        assert_eq!(facts.member(2).owner, "pkg/Foo");
-        assert!(facts.member(2).field && facts.member(2).is_static);
+        assert_eq!(
+            facts.try_member(0).unwrap().desc_id,
+            facts.try_member(1).unwrap().desc_id
+        );
+        assert_eq!(facts.try_member(2).unwrap().owner, "pkg/Foo");
+        let m2 = facts.try_member(2).unwrap();
+        assert!(m2.field && m2.is_static);
     }
 
     #[test]
@@ -1320,7 +1530,7 @@ mod tests {
         // Second read hits the cached facts.bin directly.
         let second = Facts::read(file.to_str().unwrap()).unwrap();
         assert!(second.has_member_hash());
-        assert_eq!(second.member(3).name, "AIR");
+        assert_eq!(second.try_member(3).unwrap().name, "AIR");
 
         // Corrupt the cached .factsbin file: Facts::read must recover transparently.
         let bin_file = fs::read_dir(cache.join("facts"))
@@ -1340,6 +1550,190 @@ mod tests {
         let bad = Facts::read(bad_file.to_str().unwrap()).unwrap();
         assert!(!bad.is_routes_validated());
         assert!(!bad.has_member_hash());
+
+        unsafe { std::env::remove_var("DECAF_CACHE_DIR") };
+    }
+
+    #[test]
+    fn xxh64_matches_reference_vectors_and_streaming_splits() {
+        let hash = |bytes: &[u8]| {
+            let mut h = Xxh64::new();
+            h.update(bytes);
+            h.finish()
+        };
+        // Official XXH64 seed-0 reference vector for empty input.
+        assert_eq!(hash(b""), 0xef46_db37_51d8_e999);
+        // Streaming splits must match single-shot hashing for all lengths across 32-byte stripes.
+        let sample: Vec<u8> = (0..137u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let whole = hash(&sample);
+        for split in [0, 1, 7, 15, 16, 24, 31, 32, 33, 64, 100, 136, 137] {
+            let mut h = Xxh64::new();
+            h.update(&sample[..split]);
+            h.update(&sample[split..]);
+            assert_eq!(h.finish(), whole, "mismatch at split {split}");
+        }
+        // Flipping any byte changes the checksum.
+        for pos in [0, 1, 15, 31, 32, 63, 136] {
+            let mut flipped = sample.clone();
+            flipped[pos] ^= 1;
+            assert_ne!(hash(&flipped), whole, "bit flip undetected at {pos}");
+        }
+    }
+
+    fn resign_facts_bin(buf: &mut [u8]) {
+        let checksum = facts_checksum(buf);
+        buf[16..24].copy_from_slice(&checksum.to_le_bytes());
+    }
+
+    /// Blocking #2: all four adversarial `facts.bin` corruption modes must fall back cleanly
+    /// to `facts.txt` via the whole-file checksum, and defence-in-depth invariants must also
+    /// prevent hangs or panics even if a crafted binary carries a matching checksum.
+    #[test]
+    fn adversarial_corrupted_facts_bin_falls_back_cleanly() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let file = dir.path().join("facts.txt");
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        fs::write(
+            &file,
+            format!(
+                "# decaf-shims 1 {digest}\n\
+                 C 0x0001 net/minecraft/world/Item java/lang/Object\n\
+                 C 0x4011 net/fabricmc/api/EnvType java/lang/Enum\n\
+                 E net/fabricmc/api/EnvType CLIENT\n\
+                 M 0x0001 net/minecraft/world/Item use ()V\n\
+                 M 0x0009 net/minecraft/world/Item of (I)Lnet/minecraft/world/Item;\n\
+                 F 0x0009 net/minecraft/world/Item AIR Lnet/minecraft/world/Item;\n"
+            ),
+        )
+        .unwrap();
+
+        unsafe {
+            std::env::remove_var("DECAF_FACTS_CACHE");
+            std::env::set_var("DECAF_CACHE_DIR", &cache);
+        }
+
+        // Seed a valid facts.bin cache file.
+        let seeded = Facts::read(file.to_str().unwrap()).unwrap();
+        assert!(seeded.has_member_hash());
+        let bin_file = fs::read_dir(cache.join("facts"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "factsbin"))
+            .expect("cached factsbin file");
+        let good_bytes = fs::read(&bin_file).unwrap();
+        let off_strings = read_u32(&good_bytes, 60) as usize;
+        let string_bytes_len = read_u32(&good_bytes, 32) as usize;
+        let hash_cap = read_u32(&good_bytes, 56) as usize;
+        let off_member_hash = read_u32(&good_bytes, 84) as usize;
+
+        let verify_clean_fallback = |mutated: &[u8], label: &str| {
+            fs::write(&bin_file, mutated).unwrap();
+            // Direct MappedFacts::open must reject the corrupted checksum.
+            assert!(
+                MappedFacts::open(&bin_file).is_err(),
+                "{label}: corrupted checksum must fail open"
+            );
+            // Facts::read must fall back to facts.txt and rebuild a valid table.
+            let rebuilt = Facts::read(file.to_str().unwrap()).unwrap();
+            assert!(rebuilt.has_member_hash(), "{label}: rebuilt mapped facts");
+            assert!(rebuilt.is_routes_validated(), "{label}: rebuilt validated");
+            assert_eq!(rebuilt.member_count(), 3, "{label}");
+            assert_eq!(
+                rebuilt.lookup_member(false, false, "net/minecraft/world/Item", "use", "()V"),
+                Some(0),
+                "{label}"
+            );
+            assert_eq!(
+                rebuilt.lookup_member(false, false, "net/minecraft/world/Item", "absent", "()V"),
+                None,
+                "{label}"
+            );
+            assert_eq!(rebuilt.try_member(0).unwrap().desc, "()V", "{label}");
+        };
+
+        // Case 1: every member_hash slot filled (no EMPTY_SLOT).
+        let mut all_full = good_bytes.clone();
+        for slot in 0..hash_cap {
+            let at = off_member_hash + slot * 4;
+            all_full[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        verify_clean_fallback(&all_full, "all member_hash slots full");
+
+        // Defence in depth for Case 1 (forged valid checksum):
+        // (a) hash_cap == member_count is rejected on open even with a valid checksum.
+        let mut tight_cap = good_bytes.clone();
+        // Set member_count = 16 (hash_cap = 16) — actually set hash_cap = 2? Not power of two >= 3;
+        // set hash_cap = 4 and member_count = 4? Members section only has 3 records, so shrink hash_cap
+        // to 2 (member_count = 3 -> hash_cap <= member_count).
+        tight_cap[56..60].copy_from_slice(&2u32.to_le_bytes());
+        resign_facts_bin(&mut tight_cap);
+        let forged_path = dir.path().join("forged.factsbin");
+        fs::write(&forged_path, &tight_cap).unwrap();
+        assert!(
+            MappedFacts::open(&forged_path).is_err(),
+            "hash_cap <= member_count must be rejected even with valid checksum"
+        );
+        // (b) hash_cap > member_count with all slots filled + valid checksum terminates cleanly.
+        resign_facts_bin(&mut all_full);
+        fs::write(&forged_path, &all_full).unwrap();
+        let mapped_full = MappedFacts::open(&forged_path).unwrap();
+        assert_eq!(
+            mapped_full.lookup_member(false, false, "net/minecraft/world/Item", "absent", "()V"),
+            None
+        );
+
+        // Case 2: member ID >= member_count in member_hash.
+        let mut oob_id = good_bytes.clone();
+        for slot in 0..hash_cap {
+            let at = off_member_hash + slot * 4;
+            oob_id[at..at + 4].copy_from_slice(&999_999u32.to_le_bytes());
+        }
+        verify_clean_fallback(&oob_id, "member id >= member_count");
+        // Defence in depth with forged checksum: must not panic.
+        resign_facts_bin(&mut oob_id);
+        fs::write(&forged_path, &oob_id).unwrap();
+        let mapped_oob = MappedFacts::open(&forged_path).unwrap();
+        assert_eq!(
+            mapped_oob.lookup_member(false, false, "net/minecraft/world/Item", "use", "()V"),
+            None
+        );
+        assert!(mapped_oob.try_member(999_999).is_none());
+
+        // Case 3: flipped byte in string table creating invalid UTF-8.
+        let mut bad_utf8 = good_bytes.clone();
+        assert!(string_bytes_len > 0);
+        // Corrupt the bytes of "()V" (guaranteed present inside the string table).
+        let needle = b"()V";
+        let rel = bad_utf8[off_strings..off_strings + string_bytes_len]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("descriptor in string table");
+        bad_utf8[off_strings + rel] = 0xFF;
+        verify_clean_fallback(&bad_utf8, "invalid UTF-8 in string table");
+        // Defence in depth with forged checksum: fallible decoding returns None, never panics.
+        resign_facts_bin(&mut bad_utf8);
+        fs::write(&forged_path, &bad_utf8).unwrap();
+        let mapped_utf8 = MappedFacts::open(&forged_path).unwrap();
+        assert!(mapped_utf8.try_member(0).is_none());
+        assert_eq!(
+            mapped_utf8.lookup_member(false, false, "net/minecraft/world/Item", "use", "()V"),
+            None
+        );
+
+        // Case 4: HEADER_FLAG_ROUTES_VALIDATED set with corrupt descriptor ("()V" -> "XXX").
+        let mut bad_desc = good_bytes.clone();
+        bad_desc[off_strings + rel..off_strings + rel + 3].copy_from_slice(b"XXX");
+        assert_ne!(
+            read_u32(&bad_desc, 24) & HEADER_FLAG_ROUTES_VALIDATED,
+            0,
+            "HEADER_FLAG_ROUTES_VALIDATED must be set"
+        );
+        verify_clean_fallback(&bad_desc, "ROUTES_VALIDATED with corrupt descriptor");
 
         unsafe { std::env::remove_var("DECAF_CACHE_DIR") };
     }

@@ -222,6 +222,10 @@ impl<T> Locked<T> {
         !self.held.swap(true, Ordering::Acquire)
     }
 
+    fn try_lock(&self) -> Option<Guard<'_, T>> {
+        self.try_take().then_some(Guard(self))
+    }
+
     fn lock(&self) -> Guard<'_, T> {
         if self.try_take() {
             return Guard(self);
@@ -3334,29 +3338,40 @@ pub fn scope<'l, T>(
 
 /// `Bridge.isShim`: check whether `internal_name` is a shim class of surface `digest`
 /// directly from Rust's mmap'd `Facts` table, returning `1` (shim), `0` (not a shim),
-/// or `-1` when no bridge session with matching `digest` is installed.
+/// or `-1` when no bridge session with matching `digest` is installed or the session
+/// lock cannot be taken without re-entering.
 extern "system" fn is_shim(
     mut env: JNIEnv,
     _class: JClass,
     digest: JString,
     internal_name: JString,
 ) -> jint {
-    let Ok(digest): Result<String, _> = env.get_string(&digest).map(Into::into) else {
-        let _ = env.exception_clear();
-        return -1;
-    };
-    let Ok(name): Result<String, _> = env.get_string(&internal_name).map(Into::into) else {
-        let _ = env.exception_clear();
-        return -1;
-    };
-    let guard = STATE.lock();
-    let Some(state) = guard.as_ref() else {
-        return -1;
-    };
-    if state.facts.full_surface_digest() != Some(digest.as_str()) {
-        return -1;
-    }
-    i32::from(state.facts.contains_class(&name))
+    decaf_hotspot::native::boundary(&mut env, -1, |env| {
+        if THREAD_CONTEXT.get() == ThreadContext::InCall
+            || digest.is_null()
+            || internal_name.is_null()
+        {
+            return -1;
+        }
+        let Ok(digest): Result<String, _> = env.get_string(&digest).map(Into::into) else {
+            let _ = env.exception_clear();
+            return -1;
+        };
+        let Ok(name): Result<String, _> = env.get_string(&internal_name).map(Into::into) else {
+            let _ = env.exception_clear();
+            return -1;
+        };
+        let Some(guard) = STATE.try_lock() else {
+            return -1;
+        };
+        let Some(state) = guard.as_ref() else {
+            return -1;
+        };
+        if state.facts.full_surface_digest() != Some(digest.as_str()) {
+            return -1;
+        }
+        i32::from(state.facts.contains_class(&name))
+    })
 }
 
 fn native(name: &str, sig: &str, fn_ptr: *mut std::ffi::c_void) -> jni::NativeMethod {
@@ -3440,6 +3455,18 @@ mod lock_tests {
         let text = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
         let ns: u64 = text.split_whitespace().next().unwrap().parse().unwrap();
         Duration::from_nanos(ns)
+    }
+
+    #[test]
+    fn try_lock_fails_while_held_and_succeeds_after_release() {
+        static LOCK: Locked<u64> = Locked::new(Some(42));
+        {
+            let guard = LOCK.lock();
+            assert!(LOCK.try_lock().is_none());
+            assert_eq!(*guard.as_ref(), Some(42));
+        }
+        let guard = LOCK.try_lock().expect("lock released");
+        assert_eq!(*guard.as_ref(), Some(42));
     }
 
     #[test]

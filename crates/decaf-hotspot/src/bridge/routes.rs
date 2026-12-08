@@ -494,12 +494,12 @@ fn kind_flags(kind: RouteKind) -> (bool, bool) {
     }
 }
 
-type RouteChunk = OnceLock<Box<[OnceLock<Arc<Route>>]>>;
+type RouteChunk = OnceLock<Box<[OnceLock<Option<Arc<Route>>>]>>;
 
 #[derive(Default)]
 pub(super) struct Routes {
     facts: Arc<Facts>,
-    /// Number of rows backed directly by `facts.member(0..fact_len)`.
+    /// Number of rows backed directly by `facts.try_member(0..fact_len)`.
     fact_len: usize,
     /// Two-level sparse cache of lazily-built [`Route`]s for `0..fact_len`.
     fact_chunks: Vec<RouteChunk>,
@@ -513,9 +513,10 @@ pub(super) struct Routes {
 }
 
 impl Routes {
-    /// The table of a session's facts: row `i` is `facts.member(i)`, as the shim generator
+    /// The table of a session's facts: row `i` is `facts.try_member(i)`, as the shim generator
     /// numbered them. Every row is validated here (or pre-validated when written to the
-    /// mmap'd `facts.bin` cache); only the route each row builds waits for its first call.
+    /// checksum-verified mmap'd `facts.bin` cache); only the route each row builds waits for its
+    /// first call.
     pub(super) fn from_facts(facts: Arc<Facts>) -> Result<Self, String> {
         let count = facts.member_count();
         if count > 0 {
@@ -526,14 +527,19 @@ impl Routes {
             // checked once per kind (bit 1 = method, bit 2 = field). The first failing row is still
             // the one reported: a failure is never remembered.
             let mut checked = vec![0u8; facts.string_count()];
-            for m in facts.members() {
+            for i in 0..count {
+                let m = facts
+                    .try_member(i)
+                    .ok_or_else(|| format!("corrupted facts member row {i}"))?;
                 let kind = kind_of(m.field, m.is_static);
                 let bit = if matches!(kind, RouteKind::Static | RouteKind::Virtual) {
                     1u8
                 } else {
                     2u8
                 };
-                let slot = &mut checked[m.desc_id as usize];
+                let slot = checked
+                    .get_mut(m.desc_id as usize)
+                    .ok_or_else(|| format!("corrupted facts descriptor id {}", m.desc_id))?;
                 if *slot & bit == 0 {
                     shape(kind, m.desc)?;
                     *slot |= bit;
@@ -578,22 +584,20 @@ impl Routes {
                     .into_boxed_slice()
             });
             let slot = &chunk[idx & (CHUNK_SIZE - 1)];
-            return Some(slot.get_or_init(|| {
-                let m = self.facts.member(idx);
-                let spec = RouteSpec {
-                    kind: kind_of(m.field, m.is_static),
-                    member: MethodRef {
-                        owner: m.owner.into(),
-                        name: m.name.into(),
-                        descriptor: m.desc.into(),
-                    },
-                };
-                // `shape` accepted this kind and descriptor when the row entered the table, and it
-                // is the only fallible step of `Route::new`.
-                Arc::new(
-                    Route::new(spec).expect("a row's descriptor is validated when it is added"),
-                )
-            }));
+            return slot
+                .get_or_init(|| {
+                    let m = self.facts.try_member(idx)?;
+                    let spec = RouteSpec {
+                        kind: kind_of(m.field, m.is_static),
+                        member: MethodRef {
+                            owner: m.owner.into(),
+                            name: m.name.into(),
+                            descriptor: m.desc.into(),
+                        },
+                    };
+                    Route::new(spec).ok().map(Arc::new)
+                })
+                .as_ref();
         }
         let extra = self.extra_rows.get(idx - self.fact_len)?;
         Some(extra.route.get_or_init(|| {
@@ -622,7 +626,9 @@ impl Routes {
                 idx.collide = self.collide_facts;
             }
             for i in 0..self.fact_len {
-                let m = self.facts.member(i);
+                let Some(m) = self.facts.try_member(i) else {
+                    continue;
+                };
                 let kind = kind_of(m.field, m.is_static);
                 let hash = idx.hash(kind, m.owner, m.name, m.desc);
                 if self
@@ -655,7 +661,9 @@ impl Routes {
         desc: &str,
     ) -> Option<i32> {
         let matches = |id: i32| {
-            let m = self.facts.member(id as usize);
+            let Some(m) = self.facts.try_member(id as usize) else {
+                return false;
+            };
             kind_of(m.field, m.is_static) == kind
                 && (m.owner, m.name, m.desc) == (owner, name, desc)
         };
@@ -1382,5 +1390,60 @@ mod tests {
         assert_eq!(routes.link(virtual_route("external", "()I")).unwrap(), 3);
         assert_eq!(routes.link(virtual_route("external", "()I")).unwrap(), 3);
         assert!(routes.link(virtual_route("bad", "I")).is_err());
+    }
+
+    /// Blocking #2 defence in depth: even if a crafted `facts.bin` has a valid checksum and
+    /// `HEADER_FLAG_ROUTES_VALIDATED` set alongside a corrupt descriptor, lazy `Routes::get`
+    /// returns `None` cleanly instead of panicking.
+    #[test]
+    fn lazy_route_get_handles_corrupt_forged_facts_bin_without_panicking() {
+        let _env_guard = crate::facts::ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let txt = dir.path().join("facts.txt");
+        let cache = dir.path().join("cache");
+        std::fs::write(&txt, "M 0x0001 probe/Owner ok ()V\n").unwrap();
+        let prev_cache = std::env::var_os("DECAF_CACHE_DIR");
+        let prev_off = std::env::var_os("DECAF_FACTS_CACHE");
+        unsafe {
+            std::env::remove_var("DECAF_FACTS_CACHE");
+            std::env::set_var("DECAF_CACHE_DIR", &cache);
+        }
+        let seeded = Facts::read(txt.to_str().unwrap()).unwrap();
+        assert!(seeded.is_routes_validated());
+        let bin_file = std::fs::read_dir(cache.join("facts"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "factsbin"))
+            .expect("cached factsbin");
+        let mut raw = std::fs::read(&bin_file).unwrap();
+        // Restore env before assertions.
+        unsafe {
+            match prev_cache {
+                Some(v) => std::env::set_var("DECAF_CACHE_DIR", v),
+                None => std::env::remove_var("DECAF_CACHE_DIR"),
+            }
+            if let Some(v) = prev_off {
+                std::env::set_var("DECAF_FACTS_CACHE", v);
+            }
+        }
+        let off_strings = u32::from_le_bytes(raw[60..64].try_into().unwrap()) as usize;
+        let str_len = u32::from_le_bytes(raw[32..36].try_into().unwrap()) as usize;
+        let rel = raw[off_strings..off_strings + str_len]
+            .windows(3)
+            .position(|w| w == b"()V")
+            .expect("()V in string table");
+        raw[off_strings + rel..off_strings + rel + 3].copy_from_slice(b"XXX");
+        // Re-sign checksum so MappedFacts::open accepts it and exercises Routes::get defence in depth.
+        let forged = dir.path().join("forged.factsbin");
+        Facts::resign_binary_for_test(&mut raw);
+        std::fs::write(&forged, &raw).unwrap();
+        let forged_facts = Arc::new(Facts::open_binary_for_test(&forged).unwrap());
+        assert!(forged_facts.is_routes_validated());
+        let routes = Routes::from_facts(forged_facts).unwrap();
+        assert!(
+            routes.get(0).is_none(),
+            "corrupt descriptor must return None, not panic"
+        );
     }
 }

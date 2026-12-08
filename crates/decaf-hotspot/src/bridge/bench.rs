@@ -131,6 +131,9 @@ fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<(Installation, JLongArray<'
         ),
     ];
     let mut facts = Facts::default();
+    facts.set_full_surface_digest(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
     // Return the Identifier through a Java stub the fixture can instantiate.
     facts.insert_class("net/minecraft/resources/Identifier", Shim::default());
     facts.insert_class(
@@ -1075,6 +1078,69 @@ mod tests {
                     assert!(s.pinned_object(first).is_some());
                     assert_eq!(s.model_pin_count(), 1);
                 });
+                // Blocking #1: Bridge.isShim answers from Rust's facts table normally and returns
+                // -1 cleanly (without deadlocking or unwinding) when called re-entrantly while
+                // STATE is locked or THREAD_CONTEXT is InCall.
+                {
+                    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+                    fn call_is_shim(
+                        env: &mut JNIEnv<'_>,
+                        d: Option<&str>,
+                        name: Option<&str>,
+                    ) -> i32 {
+                        let d_obj = match d {
+                            Some(s) => jni::objects::JObject::from(env.new_string(s).unwrap()),
+                            None => jni::objects::JObject::null(),
+                        };
+                        let n_obj = match name {
+                            Some(s) => jni::objects::JObject::from(env.new_string(s).unwrap()),
+                            None => jni::objects::JObject::null(),
+                        };
+                        let ans = env
+                            .call_static_method(
+                                "decaf/rt/Bridge",
+                                "isShim",
+                                "(Ljava/lang/String;Ljava/lang/String;)I",
+                                &[JValue::Object(&d_obj), JValue::Object(&n_obj)],
+                            )
+                            .and_then(|v| v.i())
+                            .unwrap_or_else(|_| panic!("{}", crate::java_error(env)));
+                        assert!(!env.exception_check().unwrap());
+                        ans
+                    }
+                    assert_eq!(
+                        call_is_shim(env, Some(digest), Some("net/minecraft/core/Vec3i")),
+                        1
+                    );
+                    assert_eq!(call_is_shim(env, Some(digest), Some("not/A/Shim")), 0);
+                    assert_eq!(
+                        call_is_shim(env, Some("wrong"), Some("net/minecraft/core/Vec3i")),
+                        -1
+                    );
+                    assert_eq!(
+                        call_is_shim(env, None, Some("net/minecraft/core/Vec3i")),
+                        -1
+                    );
+                    assert_eq!(call_is_shim(env, Some(digest), None), -1);
+                    // Re-entrancy case 1: JNI upcall while STATE.lock() is held on the same thread.
+                    let reentrant_under_lock =
+                        with(|_| call_is_shim(env, Some(digest), Some("net/minecraft/core/Vec3i")));
+                    assert_eq!(
+                        reentrant_under_lock, -1,
+                        "Bridge.isShim must return -1 instead of deadlocking while STATE is held"
+                    );
+                    // Re-entrancy case 2: THREAD_CONTEXT is InCall even without holding STATE.
+                    let prev_ctx =
+                        super::super::THREAD_CONTEXT.replace(super::super::ThreadContext::InCall);
+                    let reentrant_in_call =
+                        call_is_shim(env, Some(digest), Some("net/minecraft/core/Vec3i"));
+                    super::super::THREAD_CONTEXT.set(prev_ctx);
+                    assert_eq!(
+                        reentrant_in_call, -1,
+                        "Bridge.isShim must return -1 while THREAD_CONTEXT is InCall"
+                    );
+                }
+
                 // Plan #9: non-capturing ConstantCallSite fast path + capturing slow path + altMetafactory.
                 call(env, "checkLambdaFastAndSlowPaths", "()V", &[]);
                 // Lambdas a mod crosses are given back when the JVM collects them:
