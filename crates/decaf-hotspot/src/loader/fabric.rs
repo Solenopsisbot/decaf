@@ -344,6 +344,42 @@ pub(crate) fn refuse_changed_jar<T>(
     }
 }
 
+/// The mod ids Fabric Loader 0.20.1 itself supplies through a nested jar:
+/// `fabric-loader-0.20.1.jar` lists `META-INF/jars/mixinextras-fabric-0.5.5.jar` in its own
+/// `fabric.mod.json` `jars`, and that jar is `"id": "mixinextras"`,
+/// `"provides": ["com_github_llamalad7_mixinextras"]`. Its version is
+/// [`crate::mixin::MIXINEXTRAS_VERSION`], the jar `scripts/fetch_mixin.sh` pins (the same
+/// SHA-256), so the library a mod's mixins weave with is the one a real launch runs. The host
+/// already lists this container (`fabric_mods.rs`, `BUILTIN_MODS` and `MIXINEXTRAS_METADATA`),
+/// so `isModLoaded("mixinextras")` answers yes; before this, the resolver still refused a jar
+/// that *declared* the dependency (Lithium, `"mixinextras": ">=0.5.5"`).
+///
+/// `java`, `minecraft` and `fabricloader` are not here: the shared metadata reader drops them
+/// from `required_mods` already (`parse_metadata`).
+const LOADER_NESTED_MODS: &[&str] = &["mixinextras", "com_github_llamalad7_mixinextras"];
+
+/// Whether Fabric Loader's own nested MixinExtras answers the `depends` entry `id` of the jar
+/// whose `fabric.mod.json` is `metadata` (read by `mixin::fabric_metadata`): `id` is one of
+/// [`LOADER_NESTED_MODS`], spelled exactly, and the range the jar declares for it admits the
+/// builtin version, read by H7's `mixin::compat::admits` (Fabric's `VersionPredicate`, checked
+/// against the real 0.20.1 loader in `compat`'s tests). This is the rule `mixin::config_rows`
+/// applies to the same range, so the resolver and the weave agree on which MixinExtras runs.
+///
+/// Anything Decaf cannot read the way Fabric does answers `false`, and the dependency stays
+/// missing, naming it rather than guessing that it resolves: a range `admits` cannot read
+/// (`None`). A document `serde_json` rejects never gets here (the caller answers nothing).
+fn loader_builtin_answers(id: &str, metadata: &Value) -> bool {
+    if !LOADER_NESTED_MODS.contains(&id) {
+        return false;
+    }
+    metadata
+        .get("depends")
+        .and_then(|depends| depends.get(id))
+        .is_some_and(|range| {
+            crate::mixin::compat::admits(range, crate::mixin::MIXINEXTRAS_VERSION) == Some(true)
+        })
+}
+
 fn resolve(
     paths: &[String],
     kind: &str,
@@ -412,7 +448,24 @@ fn resolve(
     if !graph.resolution_errors.is_empty() {
         return Err(Refusal::at("resolve", graph.resolution_errors.join("; ")));
     }
-    if let Some((&index, missing)) = graph.missing.first_key_value() {
+    // A dependency only Fabric Loader's own nested MixinExtras answers is not missing, when the
+    // range the jar declares is one `loader_builtin_answers` can check exactly and it holds.
+    let missing = graph.missing.iter().find_map(|(&index, ids)| {
+        // The same reader `mixin::config_rows` gives this jar's configs to; a document it
+        // cannot read answers nothing, and the ids stay missing.
+        let metadata = crate::mixin::fabric_metadata(&urls[nodes[index].0]).ok();
+        let left: Vec<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| {
+                !metadata
+                    .as_ref()
+                    .is_some_and(|m| loader_builtin_answers(id, m))
+            })
+            .collect();
+        (!left.is_empty()).then(|| (index, left))
+    });
+    if let Some((index, missing)) = missing {
         return Err(Refusal::at(
             "resolve",
             format!(
@@ -993,6 +1046,87 @@ mod tests {
             refusal(&[module], "server"),
             ("resolve", "c requires fabric-resource-loader-v0".to_owned())
         );
+    }
+
+    /// Fabric Loader 0.20.1 nests MixinExtras 0.5.5, so a jar that depends on it resolves
+    /// when its range admits 0.5.5 (Lithium: `"mixinextras": ">=0.5.5"`), and is refused, as
+    /// the real resolver refuses it, when the range does not. A range Decaf cannot read
+    /// exactly is refused too, naming the dependency. Only the loader's own ids are answered.
+    #[test]
+    fn the_loaders_nested_mixinextras_answers_a_dependency_it_satisfies() {
+        let dir = Archives::new().unwrap();
+        let resolves = |name: &str, depends: Value| {
+            let path = root(
+                &dir,
+                name,
+                json!({"id":name,"version":"1","depends":depends,
+                "entrypoints":{"main":["x.Main"]}}),
+            );
+            prepare_staged(&[path], "main", &[])
+                .map(|_| ())
+                .map_err(|r| (r.stage, r.reason))
+        };
+        assert_eq!(
+            resolves("lithiumlike", json!({"mixinextras":">=0.5.5"})),
+            Ok(())
+        );
+        assert_eq!(
+            resolves(
+                "alias",
+                json!({"com_github_llamalad7_mixinextras":"^0.5.0"})
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            resolves("anyof", json!({"mixinextras":[">=0.6.0", "~0.5.0"]})),
+            Ok(())
+        );
+        assert_eq!(
+            resolves("newer", json!({"mixinextras":">=0.6.0"})),
+            Err(("resolve", "newer requires mixinextras".to_owned()))
+        );
+        // Fabric's wildcard, pre-release and build forms are read as Fabric reads them.
+        assert_eq!(resolves("wildcard", json!({"mixinextras":"0.5.x"})), Ok(()));
+        assert_eq!(
+            resolves("prerelease", json!({"mixinextras":">=0.5.5-beta.1"})),
+            Ok(())
+        );
+        assert_eq!(
+            resolves("build", json!({"mixinextras":"0.5.5+build.3"})),
+            Ok(())
+        );
+        // An element Decaf cannot read refuses the whole list, even beside one that holds.
+        assert_eq!(
+            resolves("unread", json!({"mixinextras":["x", ">=0.5.0"]})),
+            Err(("resolve", "unread requires mixinextras".to_owned()))
+        );
+        assert_eq!(
+            resolves("banana", json!({"mixinextras":">=banana"})),
+            Err(("resolve", "banana requires mixinextras".to_owned()))
+        );
+        assert_eq!(
+            resolves("empty", json!({"mixinextras":[]})),
+            Err(("resolve", "empty requires mixinextras".to_owned()))
+        );
+        assert_eq!(
+            resolves("number", json!({"mixinextras":5})),
+            Err(("resolve", "number requires mixinextras".to_owned()))
+        );
+        // Another missing id is still named, beside one the loader answers.
+        assert_eq!(
+            resolves("both", json!({"mixinextras":"*", "cloth-config":"*"})),
+            Err(("resolve", "both requires cloth-config".to_owned()))
+        );
+        // Not a loader id: a case variant, and MixinExtras' other artifacts' ids.
+        for id in ["MixinExtras", "mixinextras-neoforge", "mixinextras-common"] {
+            assert_eq!(
+                resolves(
+                    "other",
+                    Value::Object([(id.to_owned(), json!("*"))].into_iter().collect())
+                ),
+                Err(("resolve", format!("other requires {id}")))
+            );
+        }
     }
 
     #[test]

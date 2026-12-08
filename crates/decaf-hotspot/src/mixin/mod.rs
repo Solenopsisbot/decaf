@@ -2,7 +2,7 @@
 //!
 //! The JVM runs the real SpongePowered Mixin (`java/decaf/rt/mixin/`) over the classes the
 //! Fabric mod loader defines. This side tells it which configs to load, decorated exactly as
-//! Fabric Loader 0.19.3 decorates them, and turns what the weave could not answer into
+//! Fabric Loader 0.20.1 decorates them, and turns what the weave could not answer into
 //! counted calls:
 //!
 //! - [`config_rows`]: every selected mod's configs for this side, in Fabric's order, with
@@ -28,9 +28,10 @@ use serde_json::Value;
 use std::ffi::c_void;
 use std::io::Read;
 
-/// The MixinExtras the host runs: the copy Fabric Loader 0.19.3 bundles as the builtin mod
-/// `mixinextras` (`scripts/fetch_mixin.sh` pins its jar).
-pub const MIXINEXTRAS_VERSION: &str = "0.5.4";
+/// The MixinExtras the host runs: the copy Fabric Loader 0.20.1 bundles as the builtin mod
+/// `mixinextras` (`META-INF/jars/mixinextras-fabric-0.5.5.jar`; `scripts/fetch_mixin.sh` pins
+/// the same jar). Fabric Loader 0.19.3's 0.5.4 until 2026-12-08.
+pub const MIXINEXTRAS_VERSION: &str = "0.5.5";
 
 /// Register `decaf.rt.mixin.Counted`'s native. The weaver calls it once while opening and
 /// fails closed (a recorded launch failure) when it is missing.
@@ -124,7 +125,7 @@ pub fn config_rows(
 /// builtin one, and a mod whose `depends` range leaves the builtin version out, or whose
 /// `breaks` range takes it in, selects another copy or fails. The host's MixinExtras is fixed on the parent class path
 /// when the JVM starts, and H10's embedded launch shares that JVM, so Decaf cannot swap the
-/// copy per mod set; it refuses the launch instead of running 0.5.4 silently.
+/// copy per mod set; it refuses the launch instead of running the builtin copy silently.
 fn mixinextras_matches(path: &str, id: &str, metadata: &Value) -> Result<(), String> {
     if id == "mixinextras" {
         let version = metadata
@@ -176,7 +177,7 @@ fn side_configs(metadata: &Value, client: bool) -> Vec<String> {
         .collect()
 }
 
-fn fabric_metadata(path: &str) -> Result<Value, String> {
+pub(crate) fn fabric_metadata(path: &str) -> Result<Value, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let mut zip =
         zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| format!("{path}: {e}"))?;

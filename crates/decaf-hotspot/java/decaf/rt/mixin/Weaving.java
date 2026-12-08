@@ -10,7 +10,8 @@ import java.util.Map;
  * <p>This interface is the only part of {@code decaf.rt.mixin} the loaders compile against.
  * It references no Mixin type, so a runtime built without the Mixin libraries still
  * compiles and links. The implementation, {@code decaf.rt.mixin.impl.MixinWeaver}, runs the
- * real SpongePowered Mixin (the build Fabric Loader 0.19.3 ships) inside the JVM.
+ * real SpongePowered Mixin (sponge-mixin 0.17.5, the build a Fabric Loader 0.20.1 server runs)
+ * inside the JVM.
  * {@link #open} finds it reflectively. When the libraries are not on the parent class path
  * it answers {@code null}, and the loader keeps H5a's guards: every class a selected weave
  * would change is counted or refused on load, never run unwoven silently.
