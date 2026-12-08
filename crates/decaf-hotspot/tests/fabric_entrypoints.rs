@@ -1021,3 +1021,167 @@ public class Main {
         "{report}"
     );
 }
+
+/// hotspot-compat: the charset members `Policy` passes (JEI's config library asks
+/// `StandardCharsets.UTF_8.newEncoder().canEncode(s)`, NoChatReports logs
+/// `Charset.defaultCharset().displayName()`) answer what JDK 25 answers, with nothing counted.
+/// The expected answers come from running the same class on the plain JDK first, which also
+/// checks that every JDK charset's `displayName` is its `name()` in every locale (so the
+/// answer does not depend on the host's locale). The members that stay counted are counted,
+/// and a counted call that would hand a mod a `Charset` or an encoder refuses at return.
+#[test]
+fn charset_transcoding_answers_the_jdk_and_provider_reads_still_count() {
+    let work = work("charset-fixture");
+    let rt = runtime(&work);
+    let answers = write(
+        &work.0.join("n/Charsets.java"),
+        r#"package n;
+import java.nio.charset.*;
+public class Charsets {
+    public static String answers() {
+        Charset utf8 = StandardCharsets.UTF_8, ascii = StandardCharsets.US_ASCII;
+        CharsetEncoder encoder = utf8.newEncoder(), narrow = ascii.newEncoder();
+        CharsetDecoder decoder = StandardCharsets.UTF_16.newDecoder();
+        return Charset.defaultCharset().displayName() + "|" + utf8.displayName()
+                + "|" + StandardCharsets.ISO_8859_1.displayName(java.util.Locale.GERMAN)
+                + "|" + encoder.canEncode("héllo ☃") + "|" + encoder.canEncode('\ud800')
+                + "|" + narrow.canEncode("héllo") + "|" + narrow.canEncode('a')
+                + "|" + encoder.isLegalReplacement(new byte[] {63})
+                + "|" + narrow.isLegalReplacement(new byte[] {(byte) 0xff})
+                + "|" + (encoder.malformedInputAction() == CodingErrorAction.REPORT)
+                + "|" + (decoder.unmappableCharacterAction() == CodingErrorAction.REPORT)
+                + "|" + decoder.isAutoDetecting() + "|" + utf8.contains(ascii) + "|" + ascii.contains(utf8)
+                + "|" + utf8.canEncode() + "|" + utf8.name() + "|" + ascii.isRegistered()
+                + "|" + utf8.aliases().contains("UTF8");
+    }
+    public static void main(String[] args) {
+        int checked = 0;
+        for (Charset charset : Charset.availableCharsets().values()) {
+            if (!charset.displayName().equals(charset.name())) throw new AssertionError(charset.name());
+            for (java.util.Locale locale : java.util.Locale.getAvailableLocales()) {
+                if (!charset.displayName(locale).equals(charset.name())) {
+                    throw new AssertionError(charset.name() + " in " + locale);
+                }
+                checked++;
+            }
+        }
+        System.out.println(checked);
+        System.out.println(answers());
+    }
+}"#,
+    );
+    javac(&["--release", "25"], &[answers], &rt.fixture);
+    let oracle = Command::new("java")
+        .arg("-cp")
+        .arg(&rt.fixture)
+        .arg("n.Charsets")
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let oracle = String::from_utf8(oracle.stdout).unwrap();
+    let mut lines = oracle.lines();
+    let checked: usize = lines.next().unwrap().parse().unwrap();
+    assert!(checked > 10_000, "displayName checked in only {checked} pairs");
+    let expected = lines.next().unwrap().to_string();
+    // The JDK's own answers, not this test's guesses: pin a few so a wrong oracle shows.
+    assert!(
+        expected.starts_with("UTF-8|UTF-8|ISO-8859-1|true|false|false|true|true|false|true|"),
+        "{expected}"
+    );
+    let main = write(
+        &work.0.join("n/Main.java"),
+        &format!(
+            r#"package n;
+import java.nio.charset.*;
+public class Main {{
+    public static Object kept;
+    public static boolean supported;
+    public static void run() {{
+        String answers = Charsets.answers();
+        if (!answers.equals({expected:?})) throw new AssertionError(answers);
+    }}
+    public static void counted() {{
+        supported = Charset.isSupported("UTF-8");
+        kept = Charset.availableCharsets();
+        kept = StandardCharsets.UTF_8.compareTo(StandardCharsets.US_ASCII) + "|"
+                + StandardCharsets.UTF_8.newEncoder().maxBytesPerChar();
+    }}
+    public static void forName() {{ kept = Charset.forName("UTF-8"); }}
+    public static void reset() {{ kept = StandardCharsets.UTF_8.newEncoder().reset(); }}
+}}"#
+        ),
+    );
+    javac(&["-cp", rt.fixture.to_str().unwrap()], &[main], &rt.fixture);
+    let classes = || {
+        vec![
+            ("n/Main.class", class(&rt.fixture, "n/Main.class")),
+            ("n/Charsets.class", class(&rt.fixture, "n/Charsets.class")),
+        ]
+    };
+    let mod_jar = |file: &str, entry: &str| {
+        let path = work.0.join(file);
+        fs::write(
+            &path,
+            jar(
+                json!({"id":"charsets","version":"1","entrypoints":{"main":[entry]}}),
+                classes(),
+            ),
+        )
+        .unwrap();
+        path
+    };
+
+    let exact = mod_jar("exact.jar", "n.Main::run");
+    let census = launch(&rt, &[&exact], "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    // Provider reads and the members outside the allow-list stay counted.
+    let counted = mod_jar("counted.jar", "n.Main::counted");
+    let census = launch(&rt, &[&counted], "main", true);
+    assert_eq!(census["verdict"], "hollow", "{census}");
+    assert_eq!(
+        census["counted_calls"],
+        json!({
+            "java/nio/charset/Charset#isSupported(Ljava/lang/String;)Z": 1,
+            "java/nio/charset/Charset#availableCharsets()Ljava/util/SortedMap;": 1,
+            "java/nio/charset/Charset#compareTo(Ljava/nio/charset/Charset;)I": 1,
+            "java/nio/charset/CharsetEncoder#maxBytesPerChar()F": 1,
+        }),
+        "{census}"
+    );
+
+    // A counted call declared to return a Charset or an encoder has no placeholder (both
+    // types have instance fields and final methods), so it refuses at return: the passed
+    // members never see anything but a real JDK object.
+    for (file, entry, call) in [
+        (
+            "forname.jar",
+            "n.Main::forName",
+            "java/nio/charset/Charset#forName(Ljava/lang/String;)Ljava/nio/charset/Charset;",
+        ),
+        (
+            "reset.jar",
+            "n.Main::reset",
+            "java/nio/charset/CharsetEncoder#reset()Ljava/nio/charset/CharsetEncoder;",
+        ),
+    ] {
+        let refused = mod_jar(file, entry);
+        let census = launch(&rt, &[&refused], "main", true);
+        assert_eq!(census["verdict"], "refused", "{census}");
+        let mut only = serde_json::Map::new();
+        only.insert(call.to_string(), json!(1));
+        assert_eq!(census["counted_calls"], Value::Object(only), "{census}");
+        assert!(
+            census["reason"]
+                .as_str()
+                .is_some_and(|why| why
+                    .contains(&format!("unknown value from counted host call {call} was used"))),
+            "{census}"
+        );
+    }
+}

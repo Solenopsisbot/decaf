@@ -209,6 +209,26 @@ final class Policy {
             case "java/nio/charset/Charset" -> switch (name) {
                 case "defaultCharset" -> Action.MODEL;
                 case "name", "toString", "aliases", "isRegistered" -> Action.PASS;
+                // hotspot-compat (docs/hotspot/parity.md, "Charset transcoding"): pure answers
+                // of the charset itself. The receiver is always a real JDK object: a counted call
+                // declared to return Charset, CharsetEncoder or CharsetDecoder refuses at return,
+                // since a type with instance fields and final methods has no placeholder
+                // (Placeholders.overridable). JDK 25's charsets answer displayName with name()
+                // in every locale (tests/fabric_entrypoints.rs, charset_transcoding_answers_*).
+                // forName, isSupported and availableCharsets read the installed providers and
+                // stay counted, and so does every member not named here.
+                case "displayName", "newEncoder", "newDecoder", "canEncode", "contains" -> Action.PASS;
+                default -> other(owner, name, type);
+            };
+            // hotspot-compat: an encoder's or decoder's own answers. Every other member counts.
+            case "java/nio/charset/CharsetEncoder" -> switch (name) {
+                case "canEncode", "isLegalReplacement", "malformedInputAction",
+                        "unmappableCharacterAction" -> Action.PASS;
+                default -> other(owner, name, type);
+            };
+            case "java/nio/charset/CharsetDecoder" -> switch (name) {
+                case "malformedInputAction", "unmappableCharacterAction", "isAutoDetecting",
+                        "isCharsetDetected", "detectedCharset" -> Action.PASS;
                 default -> other(owner, name, type);
             };
             case "java/lang/reflect/Proxy" ->

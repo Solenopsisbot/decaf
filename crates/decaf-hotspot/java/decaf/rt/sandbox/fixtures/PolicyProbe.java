@@ -11,6 +11,7 @@ public final class PolicyProbe {
         counted("java/util/ResourceBundle", "getBundle", "(Ljava/lang/String;)Ljava/util/ResourceBundle;");
         counted("java/util/stream/Gatherers", "mapConcurrent",
                 "(ILjava/util/function/Function;)Ljava/util/stream/Gatherer;");
+        charsets();
         sha256();
         members();
     }
@@ -90,6 +91,47 @@ public final class PolicyProbe {
                 "java/io/PrintWriter", "java/nio/Buffer", "java/nio/ByteBuffer", "java/nio/CharBuffer",
                 "java/nio/ByteOrder"}) {
             if (!Audited.passes(control, "read", "()I")) throw new AssertionError("passes " + control);
+        }
+    }
+
+    /**
+     * hotspot-compat: the charset allow-list passes exactly the members it names; the provider
+     * reads and every other member still count, and defaultCharset is still modelled.
+     */
+    private static void charsets() {
+        String cs = "java/nio/charset/Charset", enc = "java/nio/charset/CharsetEncoder",
+                dec = "java/nio/charset/CharsetDecoder";
+        String[][] passes = {{cs, "name"}, {cs, "toString"}, {cs, "aliases"}, {cs, "isRegistered"},
+                {cs, "displayName"}, {cs, "newEncoder"}, {cs, "newDecoder"}, {cs, "canEncode"},
+                {cs, "contains"}, {enc, "canEncode"}, {enc, "isLegalReplacement"},
+                {enc, "malformedInputAction"}, {enc, "unmappableCharacterAction"},
+                {dec, "malformedInputAction"}, {dec, "unmappableCharacterAction"},
+                {dec, "isAutoDetecting"}, {dec, "isCharsetDetected"}, {dec, "detectedCharset"}};
+        for (String[] member : passes) {
+            if (Policy.direct(member[0], member[1], "()V") != Policy.Action.PASS) {
+                throw new AssertionError(member[0] + "#" + member[1]);
+            }
+        }
+        counted(cs, "forName", "(Ljava/lang/String;)Ljava/nio/charset/Charset;");
+        counted(cs, "forName", "(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;");
+        counted(cs, "isSupported", "(Ljava/lang/String;)Z");
+        counted(cs, "availableCharsets", "()Ljava/util/SortedMap;");
+        counted(cs, "encode", "(Ljava/lang/String;)Ljava/nio/ByteBuffer;");
+        counted(cs, "decode", "(Ljava/nio/ByteBuffer;)Ljava/nio/CharBuffer;");
+        counted(cs, "compareTo", "(Ljava/nio/charset/Charset;)I");
+        for (String name : new String[] {"charset", "replacement", "replaceWith", "onMalformedInput",
+                "onUnmappableCharacter", "averageBytesPerChar", "maxBytesPerChar", "encode", "flush",
+                "reset"}) {
+            counted(enc, name, "()V");
+        }
+        for (String name : new String[] {"charset", "replacement", "replaceWith", "onMalformedInput",
+                "onUnmappableCharacter", "averageCharsPerByte", "maxCharsPerByte", "decode", "flush",
+                "reset"}) {
+            counted(dec, name, "()V");
+        }
+        counted("java/nio/charset/CoderResult", "throwException", "()V");
+        if (Policy.direct(cs, "defaultCharset", "()Ljava/nio/charset/Charset;") != Policy.Action.MODEL) {
+            throw new AssertionError(cs + "#defaultCharset");
         }
     }
 
