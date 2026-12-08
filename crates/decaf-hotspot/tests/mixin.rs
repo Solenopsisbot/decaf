@@ -21,8 +21,8 @@ const MIXIN_JARS: [&str; 7] = [
     "asm-commons-9.10.1.jar",
     "asm-tree-9.10.1.jar",
     "asm-util-9.10.1.jar",
-    "sponge-mixin-0.17.3+mixin.0.8.7.jar",
-    "mixinextras-fabric-0.5.4.jar",
+    "sponge-mixin-0.17.5+mixin.0.8.7.jar",
+    "mixinextras-fabric-0.5.5.jar",
 ];
 
 struct Work(PathBuf);
@@ -1309,7 +1309,7 @@ public class ApiMixin {
 }
 
 /// A mod nests a newer MixinExtras. Fabric resolves `mixinextras` like any mod id, so the
-/// newest copy would run; the host runs only 0.5.4, so the launch is refused.
+/// newest copy would run; the host runs only 0.5.5 (Fabric Loader 0.20.1's), so the launch is refused.
 #[test]
 fn bundled_newer_mixinextras_refuses() {
     let work = work("mixinextras");
@@ -1358,7 +1358,7 @@ fn bundled_newer_mixinextras_refuses() {
         );
         let report = rt.launch(&[&modjar], "main", true, "");
         assert_eq!(report["verdict"], "refused", "{report}");
-        assert!(report.to_string().contains("MixinExtras 0.5.4"), "{report}");
+        assert!(report.to_string().contains("MixinExtras 0.5.5"), "{report}");
         assert_eq!(observed(&report), "", "{report}");
     }
 }
