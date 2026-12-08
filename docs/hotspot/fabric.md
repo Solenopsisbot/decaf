@@ -40,24 +40,47 @@ Fabric Loader's own nested mod answers a dependency too. `fabric-loader-0.20.1.j
 
 ### Real-pack resolver rules
 
-Three more resolver answers come from the real-pack loader round (2026-12-09). Each was checked against `fabric-loader-0.20.1.jar` with `tests/oracle/RealpackOracle.java resolve` on real-pack jars, under `unshare -rn`:
+The real-pack loader round (2026-12-09) and its review round added these resolver answers. Each was checked against `fabric-loader-0.20.1.jar` with `tests/oracle/RealpackOracle.java resolve`, under `unshare -rn`. The review round's shapes are fixtures in `loader::fabric::tests::resolve_cases`, which records the real loader's answer for each. The ignored test `resolve_cases_are_fabric_loaders_answer` asks the oracle again (it needs `DECAF_FABRIC_LOADER_JAR` and `DECAF_FABRIC_ASM_CP`).
 
-- **A nested mod whose `depends` names an id no candidate has is left out.** Nested mods are optional to Fabric's solver, so the real loader drops one it cannot satisfy and loads the rest. Example: Cardinal Components API alone selects only its root and leaves out the modules that need `fabric-api-lookup-api-v1`. Decaf drops such a candidate, and then any nested candidate that needs it, until nothing changes (`nested_jars::prune_unsatisfiable_nested`). It decides only the case with no provider at all. It keeps the candidate, and the resolver decides as before, when the provider's version does not match, when the loader or host answers the id, or when a candidate that does not load on this side has it.
-- **A `depends` only a mod for the other side has is ignored.** `ModResolver.findCompatibleSet` (offsets 24–262) turns a dependency into a suggestion when no candidate that loads on this side has the id and one in `envDisabledMods` has a version the range matches. Example: Emotecraft with Fabric API on a server depends on three client-only Fabric API modules. Decaf applies the same rule (`loader::fabric::env_disabled_answers`) to the root and nested candidates that do not load on this side. It is a strict allow-list: schema version 1, the exact id, and a range `mixin::compat::admits` reads as matching.
-- **A host-provided nested module still counts as a candidate.** Whole-pack discovery drops a nested `fabric-api-base` (the host answers it), but the real resolver saw it. A dependency it satisfies is proven. Example: Simple Voice Chat, WorldEdit and Trade Cycling nest an older Fabric API networking module beside Fabric API's newer one, which needs `"fabric-api-base": "*"`. Before, the newest-copy proof refused these with "cannot prove dependency fabric-api-base".
+- **A nested mod whose `depends` names an id no candidate has is left out.** Nested mods are optional to Fabric's solver, so the real loader drops one it cannot satisfy and loads the rest. Example: Cardinal Components API alone selects only its root. Decaf drops such a candidate, and then any nested candidate that needs it, until nothing changes (`nested_jars::prune_unsatisfiable_nested`). Only the loader's true builtins answer without a candidate: `java`, `minecraft`, `fabricloader`, and MixinExtras by id and alias. The ids the host serves itself (Fabric API's modules) count only through a candidate. Until the review round they counted always, which kept 4 of Cardinal Components' nested modules the real loader leaves out. The pruning decides only the case with no provider at all. A provider with the wrong version, or an id only a mod for the other side has, keeps the candidate, and the final-set check below refuses if Fabric would not take it.
+- **A nested mod is selected only with a parent.** Fabric selects a nested candidate only while one of its parents is (`isAnyParentSelected`). Discovery records every parent of each candidate (`NestedCandidate::parents`, merged when the same bytes are nested twice), and the pruning drops a candidate whose parents are all gone. A second root nesting the same bytes keeps it.
+- **A `depends` only a mod for the other side has is ignored.** `ModResolver.findCompatibleSet` (offsets 24–262) turns a dependency into a suggestion when no candidate that loads on this side has the id and one in `envDisabledMods` has a version the range matches. Example: Emotecraft with Fabric API on a server depends on three client-only Fabric API modules. Decaf applies the same rule (`loader::fabric::env_disabled_answers`) to the root and nested candidates that do not load on this side. It is a strict allow-list: schema version 1, the exact id, and a range `mixin::compat::admits` reads as matching. The client-only roots go into the pruning too, so a nested mod that depends on one is kept, as Fabric keeps it.
+- **A host-provided nested module counts only when Decaf proves Fabric selects it.** Whole-pack discovery drops a nested `fabric-api-base` (the host answers it), but the real resolver saw it. It answers a `depends` only when it is proven: its parent is selected, each of its own dependencies has a provider whose version its range provably matches, and none of its `breaks` or `conflicts` can match (`nested_jars::proven_host_dropped`). Example: Simple Voice Chat, WorldEdit and Trade Cycling nest an older Fabric API networking module beside Fabric API's newer one, which needs `"fabric-api-base": "*"`. An unproven one answers nothing. One that names the id being forced to its newest copy refuses, because Decaf cannot say whether Fabric takes it. Before the review round, any such candidate answered: a base Fabric could not select made Decaf pick `aaa_lib` 2.0.0 where the real loader picks 1.0.0.
 
-A Fabric API module's own entrypoints (`NetworkingImpl::init`, `CommonPacketsImpl::init` and so on) name classes the host serves as generated shims, since `net.fabricmc.fabric.` loads parent-first. Such an entrypoint is counted, as `<class>#<method>()V`: neither the module's code nor the shim runs, and the run says what it skipped (`Entrypoints.hostShim`). The allow-list has three conditions: the name is in `net.fabricmc.fabric.`, the parent defined the class, and the class has ShimGen's `(decaf.rt.Marker)` constructor. Any other entrypoint class outside the mod set still fails "outside the selected mod set". Before, all 18 Fabric API entrypoints of the real pack failed that way.
+**The final set is checked as Fabric's solver checks it** (`loader::fabric::final_set_problem`). After selection, every root and selected nested mod must have:
+- each `depends` satisfied, within its range, by a selected mod (id or `provides`), a builtin (`fabricloader` 0.20.1, `java` 25, `minecraft` 26.3, MixinExtras 0.5.5), a proven host-provided candidate, or a mod for the other side (`env_disabled_answers`);
+- no `breaks` that matches any of those, or any host-provided candidate;
+- a selected parent, if it is nested;
+- no declared schema version other than 1.
+
+Otherwise the launch refuses at `resolve`, naming the mod, the id and the range. Ranges are read by both of Decaf's readers (`nested_jars::fabric_range_matches` and `mixin::compat::admits`); where both answer they must agree, and a range neither reads refuses. Before the review round, ranges and `breaks` were never checked on the final set, so a pack Fabric refuses could run clean. The check may refuse sets Fabric runs (it does not model Fabric leaving out a nested mod because it breaks something), but it never passes one Fabric refuses, with one exception. A dependency on an id the host serves (`HOST_PROVIDED_MODS`, Fabric API's modules) that no candidate in the pack has at all is answered by the host's own Fabric API surface. Real Fabric refuses "requires fabric-api, which is missing". Decaf stands in for an installed Fabric API, which the single-mod board corpus relies on. Once the pack has a candidate for the id, only that candidate's version answers.
+
+A document with no `schemaVersion` is Fabric's V0 format, which reads `requires` and `initializers` rather than `depends` and `entrypoints`. Decaf still reads it as V1 everywhere. That is a known gap, left for a later round: the fixtures of every Decaf test suite are written that way.
+
+A Fabric API module's own entrypoints (`NetworkingImpl::init`, `CommonPacketsImpl::init` and so on) name classes the host serves as generated shims, since `net.fabricmc.fabric.` loads parent-first. Such an entrypoint is counted, as `<class>#<method>()V`: neither the module's code nor the shim runs, and the run says what it skipped (`Entrypoints.hostShim`). The allow-list has three conditions: the name is in `net.fabricmc.fabric.`, the parent defined the class, and the class has ShimGen's `(decaf.rt.Marker)` constructor. It is counted only when Fabric's `DefaultLanguageAdapter.create` would build it (`Entrypoints.shimEntrypointProblem`):
+- the default adapter and a public class;
+- for a class-only entry, a concrete class the stage interface is assignable from, with a public no-argument constructor;
+- for `::name`, exactly one public `()V` method of that name and no field of that name, and for an instance method the same constructor rule.
+
+Anything else fails with Fabric's reason, instead of a hollow run (an abstract shim class ran hollow before the review round). Any other entrypoint class outside the mod set still fails "outside the selected mod set". Before, all 18 Fabric API entrypoints of the real pack failed that way.
 
 ### `fabric.mod.json`
 
 Every reader of `fabric.mod.json` goes through one function, `horizon_native_java::fabric_mod_json` (`fabric_json.rs`). It accepts exactly the leniencies of Fabric 0.20.1's reader that its module docs list, each checked against the real loader:
 - raw control characters in strings;
-- a BOM;
+- a BOM, only when Fabric reads the document once (its first key other than `$schema` is `schemaVersion`; otherwise `readModMetadata` rewinds and Gson fails on the BOM);
 - `\'`;
 - a backslash before a line feed;
 - content after the root object.
 
-It refuses a key named twice outside `custom` (inside it, Fabric's last-wins map is modelled), invalid UTF-8 and a non-object root. Five real-pack documents (BCLib, BetterEnd, BetterNether and two of WorldWeaver's nested mods) have raw newlines in `description`. Decaf refused those mods at load, and other sites read the documents strictly and silently got nothing (BCLib's nested jars, `provides`).
+It refuses:
+- a key named twice outside `custom` (inside it, Fabric's last-wins map is modelled);
+- invalid UTF-8;
+- a non-object root;
+- a `schemaVersion` that is not an integer;
+- a schema-1 `custom` that is not an object ("Custom values must be in an object").
+
+Five real-pack documents (BCLib, BetterEnd, BetterNether and two of WorldWeaver's nested mods) have raw newlines in `description`. Decaf refused those mods at load, and other sites read the documents strictly and silently got nothing (BCLib's nested jars, `provides`).
 
 ### Mixins and load counts
 

@@ -537,6 +537,14 @@ is a library's. Five kinds:
   JOML, slf4j, the log4j API, netty buffers, commons-lang3, brigadier, DataFixerUpper, Mojang serialization and
   night-config. `LibraryMembers` lists the members that count or refuse, and everything else in an analysed
   package passes. A TAINT package the generator never saw counts.
+  One stopgap sits on top, from the real-pack review round: a mod's own call to any member of slf4j's
+  `LoggerFactory`, `MarkerFactory` or `MDC` (and their nested classes) counts (`LibraryPolicy.slf4jBinding`).
+  Their answers come from the bound provider. The real game binds Log4j; the parent's slf4j has none, so
+  `getLogger` handed out `NOPLogger` (wrong `getName`, `isXEnabled` and `getClass`), `MarkerFactory` a
+  `BasicMarker`, and `MDC` an adapter that forgets every value. Before, such a run was clean with no counts. The
+  rest of slf4j hands out nothing provider-bound. The gate is on the mod's call, not the family, so `LibraryGen`'s
+  analysis is unchanged, and library code that reaches these factories still passes: that is the gap the stopgap
+  leaves until the parent has the game's Log4j binding.
 - **PASS**: annotations (errorprone, j2objc, jcip, checkerframework, jspecify).
 
 Blanket PASS was wrong for some of the families the brief named pure, so they are TAINT, member by member.

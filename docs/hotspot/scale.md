@@ -1600,8 +1600,9 @@ the real `fabric-loader-0.20.1.jar` with `crates/decaf-hotspot/tests/oracle/Real
   ([fabric.md](fabric.md), "`fabric.mod.json`"). BCLib, BetterEnd, BetterNether and WorldWeaver now resolve and
   are refused at their next stop. WorldWeaver's nested `wover` module has a mixin into `CherryFoliagePlacer.<clinit>`, which uses a counted `IntProviders#codec` answer (a game member, row 3's kind).
 
-Verdicts, before → after: clean 26 → 27, hollow 12 → 16, partial 97 → 93, refused 52 → 51 (the census counts
-"no fabric entrypoint" as refused, as before). The changes:
+Verdicts, before → after: clean 26 → 27, hollow 12 → 16, partial 97 → 93, refused 52 → 51. The 13 launches whose
+set declares no entrypoint for the side are their own category, `no-entrypoint`, in both runs (an earlier version of
+this section folded them into refused). The changes:
 - 4 partial → hollow: Architectury, Better Combat, Immersive Melodies, Trade Cycling.
 - 1 partial → clean: NetherPortalFix.
 - 1 refused → partial: Cardinal Components.
@@ -1609,9 +1610,46 @@ Verdicts, before → after: clean 26 → 27, hollow 12 → 16, partial 97 → 93
 Across all 200 launches, entrypoints went 182 → 186, failed 131 → 110, and counted 296 → 353 (counted calls now
 reached past the old stops).
 
-The bootable pack is now **162** mods, not 168. Emotecraft, Simple Voice Chat and WorldEdit join it. The 9 later mods
-it loses all stop at row 10's `linked class table cannot hold more than 256 jars`: the three new mods bring their
-nested jars, and the pack reaches 256 jars earlier. That limit is now what caps the real pack.
+The bootable pack is now **162** mods, not 168. Emotecraft, Simple Voice Chat and WorldEdit join it. The 15 later mods
+it loses all stop at row 10's `linked class table cannot hold more than 256 jars` (an earlier version of this section
+said 9): the three new mods bring their nested jars, and the pack reaches 256 jars earlier. On that base, that limit
+was what capped the real pack.
+
+On the merged base (`hotspot` at `d9efe1f1a`, where the linked class table holds 4096 jars), the same tree
+(`0a91e0222`) boots **175** of 200. Verdicts there: clean 27, hollow 16, partial 93, refused 51, no-entrypoint 13;
+entrypoints 186, failed 110, counted 353. Raw: [`verdicts-loader-round-merged.json`](realpack-results/verdicts-loader-round-merged.json),
+[`greedy-loader-round-merged.json`](realpack-results/greedy-loader-round-merged.json).
+
+#### After the review round
+
+*Re-run 2026-12-09 on `hotspot-realpack-loader` after the review round, on the merged base, same harness, surface and
+settings. Raw: [`verdicts-review-round.json`](realpack-results/verdicts-review-round.json),
+[`greedy-review-round.json`](realpack-results/greedy-review-round.json).* The round made the resolver select nested
+mods as Fabric does, and check the final set as Fabric's solver does ([fabric.md](fabric.md), "Real-pack resolver
+rules"). It also made a mod's own calls to slf4j's provider-bound factories count ([sandbox.md](sandbox.md), "Game
+libraries").
+
+The bootable pack is unchanged: the same **175** mods, and the same 25 dropped for the same reasons. The final-set
+check refuses nothing in it.
+
+Verdicts, before → after: clean 27 → 19, hollow 16 → 16, partial 93 → 100, refused 51 → 52, no-entrypoint 13 → 13.
+Entrypoints 186 → 182, failed 110 → 115, counted 353 → 384. The changes:
+- 11 verdicts move because of the slf4j gate. `LoggerFactory.getLogger` now counts, so the next use of the
+  placeholder stops the run, where before it ran clean on slf4j's NOP logger. Five are clean → partial (Fzzy Config,
+  Veinminer Enchantment, JourneyMap, Spawn Animations, TCDCommons), three hollow → partial (Let Me Despawn,
+  Terralith, Almanac), and three clean → hollow (Nanite Library on the counted `getLogger`; SuperMartijn642's Config
+  Lib and NetherPortalFix each gain one counted call, which the verdict file records only as a count). Another 11
+  keep their verdict with a new first stop on the counted logger (Collective, Balm, Bookshelf, C2ME and others).
+- Cardinal Components API, alone (the verdict phase launches it without Fabric API), goes partial → refused "no
+  fabric entrypoint". The real loader selects only its root, which declares no entrypoint for the side. Before, Decaf
+  also ran 4 nested modules that need Fabric API and that the real loader leaves out (review finding B1).
+- Spark, LibJF and Respackopts stay refused, now at `resolve` instead of at Mixin selection. Alone, each needs a
+  Fabric API module no candidate can supply, and the real loader refuses each with "requires … fabric-api-base,
+  which is missing" (checked with `RealpackOracle resolve` on the real jars). LibJF's refusal is the final-set
+  check's ("Decaf cannot prove Fabric selects a fabric-resource-loader-v1 that matches").
+
+The slf4j gate is a stopgap. It trades clean runs on a wrong logger for honest stops. Binding the game's
+`log4j-slf4j2-impl` on the parent would give mods the logger the real server gives them.
 
 Smaller groups: Mixin selection refused on a JDK/loader member (`System#getLogger`, `FabricLoader#INSTANCE`,
 `MethodHandles#privateLookupIn`, `Charset#encode`; 2 each), the equal-version library tie-break (c2me: two jars
