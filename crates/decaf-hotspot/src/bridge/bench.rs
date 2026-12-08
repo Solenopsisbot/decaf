@@ -1141,8 +1141,16 @@ mod tests {
                     );
                 }
 
-                // Plan #9: non-capturing ConstantCallSite fast path + capturing slow path + altMetafactory.
+                // Plan #9: non-capturing ConstantCallSite fast path + capturing slow path + altMetafactory,
+                // plus SITES GC-shrink after ModClassLoader unload and concurrent keyOf stress.
                 call(env, "checkLambdaFastAndSlowPaths", "()V", &[]);
+                let scratch_str = env.new_string(out.to_str().unwrap()).unwrap();
+                call(
+                    env,
+                    "checkLambdaSiteGcAndConcurrency",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&scratch_str)],
+                );
                 // Lambdas a mod crosses are given back when the JVM collects them:
                 // neither side's table grows with the number crossed.
                 let crossed = with(|s| s.lambdas_crossed());

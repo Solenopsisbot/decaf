@@ -177,6 +177,13 @@ public final class Lambdas {
         }
     }
 
+    /** How many generated lambda classes are currently tracked in {@link #SITES}, for GC tests. */
+    static int siteCount() {
+        synchronized (SITES) {
+            return SITES.size();
+        }
+    }
+
     /** The interpreter-compatible key of a lambda object, or null. */
     static String keyOf(Object o) {
         Class<?> cls = o.getClass();

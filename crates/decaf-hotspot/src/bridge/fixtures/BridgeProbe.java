@@ -271,6 +271,216 @@ public final class BridgeProbe {
         check(Lambdas.keyOf(anon) == null, "anonymous class must have null lambda key");
     }
 
+    /**
+     * Plan #9: verify (1) {@link Lambdas#SITES} shrinks once a {@link ModClassLoader} defining
+     * both non-capturing and capturing lambdas is closed, unloaded, and GC'd, and (2) concurrent
+     * {@link Lambdas#keyOf} and {@link Lambdas#metafactory} calls are thread-safe.
+     */
+    static void checkLambdaSiteGcAndConcurrency(String scratchDir) throws Throwable {
+        // 1) SITES shrinks after ModClassLoader unload + GC.
+        java.nio.file.Path dir = java.nio.file.Files.createDirectories(
+                java.nio.file.Path.of(scratchDir).resolve("lambda-gc"));
+        java.nio.file.Path jar = dir.resolve("mod.jar");
+        java.nio.file.Path facts = java.nio.file.Files.writeString(dir.resolve("facts"), "");
+        writeLambdaMakerJar(jar);
+        try {
+            // Establish clean baseline after prior GC.
+            System.gc();
+            int before = Lambdas.siteCount();
+            WeakReference<ClassLoader> loaderRef = loadAndLinkModLambdas(jar, facts, before);
+            for (int i = 0; i < 500 && (loaderRef.get() != null || Lambdas.siteCount() > before); i++) {
+                System.gc();
+                Thread.sleep(10);
+            }
+            check(loaderRef.get() == null, "ModClassLoader was retained after close");
+            check(Lambdas.siteCount() <= before,
+                    "Lambdas.SITES did not shrink after ModClassLoader GC: before="
+                            + before + ", after=" + Lambdas.siteCount());
+        } finally {
+            java.nio.file.Files.deleteIfExists(jar);
+            java.nio.file.Files.deleteIfExists(facts);
+            java.nio.file.Files.deleteIfExists(dir);
+        }
+
+        // 2) Concurrent Lambdas.keyOf + Lambdas.metafactory stress test.
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodType sam = MethodType.methodType(void.class);
+        MethodHandle noopTarget = lookup.findStatic(BridgeProbe.class, "noop", sam);
+        MethodHandle capTarget = lookup.findStatic(BridgeProbe.class, "touch",
+                MethodType.methodType(void.class, int[].class));
+        CallSite ncSite = Lambdas.metafactory(lookup, "run", MethodType.methodType(Runnable.class),
+                sam, noopTarget, sam, "", "decaf/rt/BridgeProbe#conc", 1, "meta");
+        CallSite capSite = Lambdas.metafactory(lookup, "run",
+                MethodType.methodType(Runnable.class, int[].class),
+                sam, capTarget, sam, "", "decaf/rt/BridgeProbe#conc", 2, "meta");
+        Runnable sharedNc = (Runnable) ncSite.dynamicInvoker().invokeExact();
+        Runnable sharedCap = (Runnable) capSite.dynamicInvoker().invokeExact(new int[] {7});
+        String wantNc = "decaf/rt/BridgeProbe#conc:1:java/lang/Runnable:decaf/rt/BridgeProbe#noop()V:";
+        String capPrefix = "decaf/rt/BridgeProbe#conc:2~";
+        String capSuffix = ":java/lang/Runnable:decaf/rt/BridgeProbe#touch([I)V:";
+
+        int readers = 6;
+        int linkers = 2;
+        CountDownLatch start = new CountDownLatch(1);
+        var firstError = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        var sharedCapKey = new java.util.concurrent.atomic.AtomicReference<String>();
+        Thread[] threads = new Thread[readers + linkers];
+        for (int t = 0; t < readers; t++) {
+            threads[t] = new Thread(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < 1_000; i++) {
+                        String kNc = Lambdas.keyOf(sharedNc);
+                        if (!wantNc.equals(kNc)) {
+                            throw new AssertionError("concurrent non-cap key mismatch: " + kNc);
+                        }
+                        String kShared = Lambdas.keyOf(sharedCap);
+                        if (kShared == null || !kShared.startsWith(capPrefix) || !kShared.endsWith(capSuffix)) {
+                            throw new AssertionError("concurrent shared cap key mismatch: " + kShared);
+                        }
+                        String prev = sharedCapKey.compareAndExchange(null, kShared);
+                        if (prev != null && !prev.equals(kShared)) {
+                            throw new AssertionError("shared cap key diverged: " + prev + " vs " + kShared);
+                        }
+                        Runnable fresh = (Runnable) capSite.dynamicInvoker().invokeExact(new int[] {i});
+                        String kFresh = Lambdas.keyOf(fresh);
+                        if (kFresh == null || !kFresh.startsWith(capPrefix) || !kFresh.endsWith(capSuffix)
+                                || !kFresh.equals(Lambdas.keyOf(fresh))) {
+                            throw new AssertionError("concurrent fresh cap key mismatch: " + kFresh);
+                        }
+                        if (Lambdas.keyOf("not-a-lambda") != null) {
+                            throw new AssertionError("non-lambda returned non-null key");
+                        }
+                    }
+                } catch (Throwable err) {
+                    firstError.compareAndSet(null, err);
+                }
+            }, "lambda-keyof-reader-" + t);
+        }
+        for (int t = 0; t < linkers; t++) {
+            final int workerId = t;
+            threads[readers + t] = new Thread(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < 100; i++) {
+                        int idx = 100 + workerId * 100 + i;
+                        CallSite cs = Lambdas.metafactory(lookup, "run", MethodType.methodType(Runnable.class),
+                                sam, noopTarget, sam, "", "decaf/rt/BridgeProbe#concLink", idx, "meta");
+                        Runnable r = (Runnable) cs.dynamicInvoker().invokeExact();
+                        String want = "decaf/rt/BridgeProbe#concLink:" + idx
+                                + ":java/lang/Runnable:decaf/rt/BridgeProbe#noop()V:";
+                        String got = Lambdas.keyOf(r);
+                        if (!want.equals(got)) {
+                            throw new AssertionError("concurrent linked key mismatch: " + got);
+                        }
+                    }
+                } catch (Throwable err) {
+                    firstError.compareAndSet(null, err);
+                }
+            }, "lambda-keyof-linker-" + t);
+        }
+        for (Thread thread : threads) thread.start();
+        start.countDown();
+        for (Thread thread : threads) thread.join();
+        if (firstError.get() != null) throw firstError.get();
+    }
+
+    /**
+     * Separate frame so no local slot retains the {@link ModClassLoader}, its defined class,
+     * or its generated lambda objects after returning the weak reference.
+     */
+    private static WeakReference<ClassLoader> loadAndLinkModLambdas(
+            java.nio.file.Path jar, java.nio.file.Path facts, int before) throws Exception {
+        String oldCache = System.setProperty("decaf.rewrite.cache", "off");
+        try {
+            var loader = new ModClassLoader(
+                    new String[] {jar.toString()}, facts.toString(), BridgeProbe.class.getClassLoader());
+            try {
+                Class<?> maker = loader.loadClass("gcprobe.LambdaMaker");
+                Object[] made = (Object[]) maker.getMethod("make").invoke(null);
+                String k0 = Lambdas.keyOf(made[0]);
+                String k1 = Lambdas.keyOf(made[1]);
+                check(k0 != null && k0.startsWith("gcprobe/LambdaMaker#make:"), "unexpected mod non-cap key: " + k0);
+                check(k1 != null && k1.startsWith("gcprobe/LambdaMaker#make:") && k1.contains("~"),
+                        "unexpected mod cap key: " + k1);
+                check(Lambdas.siteCount() >= before + 2,
+                        "expected Lambdas.SITES to grow by >= 2: before=" + before + ", now=" + Lambdas.siteCount());
+                return new WeakReference<>(loader);
+            } finally {
+                loader.close();
+                decaf.rt.sandbox.Rewrite.localClasses(name -> false);
+            }
+        } finally {
+            if (oldCache == null) System.clearProperty("decaf.rewrite.cache");
+            else System.setProperty("decaf.rewrite.cache", oldCache);
+        }
+    }
+
+    private static void writeLambdaMakerJar(java.nio.file.Path jar) throws Exception {
+        var cf = java.lang.classfile.ClassFile.of();
+        var owner = java.lang.constant.ClassDesc.of("gcprobe.LambdaMaker");
+        var runnable = java.lang.constant.ClassDesc.of("java.lang.Runnable");
+        var bsm = java.lang.constant.MethodHandleDesc.ofMethod(
+                java.lang.constant.DirectMethodHandleDesc.Kind.STATIC,
+                java.lang.constant.ClassDesc.of("java.lang.invoke.LambdaMetafactory"),
+                "metafactory",
+                java.lang.constant.MethodTypeDesc.of(
+                        java.lang.constant.ConstantDescs.CD_CallSite,
+                        java.lang.constant.ConstantDescs.CD_MethodHandles_Lookup,
+                        java.lang.constant.ConstantDescs.CD_String,
+                        java.lang.constant.ConstantDescs.CD_MethodType,
+                        java.lang.constant.ConstantDescs.CD_MethodType,
+                        java.lang.constant.ConstantDescs.CD_MethodHandle,
+                        java.lang.constant.ConstantDescs.CD_MethodType));
+        var samType = java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void);
+        var t0 = java.lang.constant.MethodHandleDesc.ofMethod(
+                java.lang.constant.DirectMethodHandleDesc.Kind.STATIC, owner, "target0", samType);
+        var t1 = java.lang.constant.MethodHandleDesc.ofMethod(
+                java.lang.constant.DirectMethodHandleDesc.Kind.STATIC, owner, "target1",
+                java.lang.constant.MethodTypeDesc.of(
+                        java.lang.constant.ConstantDescs.CD_void,
+                        java.lang.constant.ConstantDescs.CD_int));
+        var d0 = java.lang.constant.DynamicCallSiteDesc.of(
+                bsm, "run", java.lang.constant.MethodTypeDesc.of(runnable), samType, t0, samType);
+        var d1 = java.lang.constant.DynamicCallSiteDesc.of(
+                bsm, "run",
+                java.lang.constant.MethodTypeDesc.of(runnable, java.lang.constant.ConstantDescs.CD_int),
+                samType, t1, samType);
+        byte[] bytes = cf.build(owner, cb -> cb
+                .withFlags(java.lang.classfile.ClassFile.ACC_PUBLIC)
+                .withMethodBody("target0", samType,
+                        java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_STATIC,
+                        code -> code.return_())
+                .withMethodBody("target1",
+                        java.lang.constant.MethodTypeDesc.of(
+                                java.lang.constant.ConstantDescs.CD_void,
+                                java.lang.constant.ConstantDescs.CD_int),
+                        java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_STATIC,
+                        code -> code.return_())
+                .withMethodBody("make",
+                        java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_Object.arrayType()),
+                        java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_STATIC,
+                        code -> code
+                                .iconst_2()
+                                .anewarray(java.lang.constant.ConstantDescs.CD_Object)
+                                .dup()
+                                .iconst_0()
+                                .invokedynamic(d0)
+                                .aastore()
+                                .dup()
+                                .iconst_1()
+                                .bipush(42)
+                                .invokedynamic(d1)
+                                .aastore()
+                                .areturn()));
+        try (var out = java.nio.file.Files.newOutputStream(jar);
+             var jos = new java.util.jar.JarOutputStream(out)) {
+            jos.putNextEntry(new java.util.jar.JarEntry("gcprobe/LambdaMaker.class"));
+            jos.write(bytes);
+            jos.closeEntry();
+        }
+    }
+
     static void touch(int[] box) {
         box[0]++;
     }
