@@ -1374,7 +1374,10 @@ fn fabric_predicate_matches(range: &str, version: Option<&str>) -> Option<bool> 
     }))
 }
 
-fn fabric_range_matches_value(value: &serde_json::Value, version: Option<&str>) -> Option<bool> {
+pub(crate) fn fabric_range_matches_value(
+    value: &serde_json::Value,
+    version: Option<&str>,
+) -> Option<bool> {
     match value {
         serde_json::Value::String(range) => fabric_predicate_matches(range, version),
         serde_json::Value::Array(ranges) => {

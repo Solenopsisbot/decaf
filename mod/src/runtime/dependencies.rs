@@ -427,6 +427,136 @@ pub fn plan(jars: &[(&str, &NativeJar)]) -> LoadPlan {
     }
 }
 
+/// Why Fabric Loader's `ModResolver.resolve` would refuse the mods `jars` name,
+/// or `None` when the set resolves as far as this module can prove.
+///
+/// This is the single-jar probe's resolve stage, and it is the same rule
+/// HotSpot's `loader::fabric::prepare_staged` applies (`resolve` stage, reason
+/// `"<mod id> requires <missing ids>"`). Real Fabric throws
+/// `ModResolutionException` ("Some of your mods are incompatible with the game
+/// or each other!") from `FabricLoaderImpl.load`, before any entrypoint is
+/// registered, so a mod whose `depends` nothing answers never runs.
+///
+/// Fabric Loader 0.20.1 semantics, as far as they are modelled:
+///
+/// - **Missing ids.** A `depends` id that no selected jar, `provides` alias,
+///   nested jar or host-provided id ([`HOST_PROVIDED_MODS`]) answers refuses.
+///   Only Fabric metadata counts: a NeoForge jar's requirements are the
+///   NeoForge loader's, and a universal jar's NeoForge-only ids are ignored.
+/// - **Environment.** `environment: client` mods are dropped on a dedicated
+///   server (`ModEnvironment.matches`, `envDisabledMods`) *before*
+///   resolution. They neither need their dependencies there nor answer
+///   anybody else's; `environment` is `"SERVER"` or `"CLIENT"`.
+/// - **Versions.** A `depends` range the provider's version provably misses
+///   refuses, and a `breaks` range it provably matches refuses. Only
+///   providers that are selected top-level jars are checked (the host's own
+///   ids have no version here), and a range the predicate parser cannot
+///   evaluate is not refused (the same answer as before this check existed).
+/// - **`recommends`, `suggests`, `conflicts`** never refuse: Fabric only logs
+///   them.
+pub fn fabric_refusal(jars: &[(&str, &NativeJar)], environment: &str) -> Option<String> {
+    let server = environment.eq_ignore_ascii_case("SERVER");
+    let active: Vec<(&str, &NativeJar)> = jars
+        .iter()
+        .copied()
+        .filter(|(_, jar)| !(server && jar.client_side_only))
+        .collect();
+    let graph = plan(&active);
+    for (index, (_, jar)) in active.iter().enumerate() {
+        if jar.fabric_id.is_none() {
+            continue;
+        }
+        let declared = fabric_relation(jar, "depends");
+        let missing: Vec<&String> = graph
+            .missing
+            .get(&index)
+            .into_iter()
+            .flatten()
+            .filter(|id| declared.iter().any(|(declared, _)| declared == *id))
+            .collect();
+        if !missing.is_empty() {
+            return Some(format!(
+                "{} requires {}",
+                jar.fabric_id.as_deref().unwrap_or("jar"),
+                missing
+                    .iter()
+                    .map(|id| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    for (index, (_, jar)) in active.iter().enumerate() {
+        let Some(own) = jar.fabric_id.as_deref() else {
+            continue;
+        };
+        for (kind, refuses_when) in [("depends", false), ("breaks", true)] {
+            for (id, range) in fabric_relation(jar, kind) {
+                let key = id.to_ascii_lowercase();
+                let provider = active.iter().enumerate().find(|(other, (_, candidate))| {
+                    *other != index
+                        && candidate.fabric_id.as_deref().is_some_and(|fabric_id| {
+                            fabric_id.eq_ignore_ascii_case(&key)
+                                || candidate
+                                    .fabric_provides
+                                    .iter()
+                                    .any(|alias| alias.eq_ignore_ascii_case(&key))
+                        })
+                });
+                let Some((_, (_, provider))) = provider else {
+                    continue;
+                };
+                let matches = crate::runtime::nested_jars::fabric_range_matches_value(
+                    &range,
+                    provider.fabric_version.as_deref(),
+                );
+                if matches == Some(refuses_when) {
+                    let verb = if refuses_when { "breaks" } else { "requires" };
+                    return Some(format!(
+                        "{own} {verb} {id} {} but {} is {}",
+                        range_text(&range),
+                        provider.fabric_id.as_deref().unwrap_or(&id),
+                        provider.fabric_version.as_deref().unwrap_or("unversioned")
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The `(id, range)` pairs of one relation (`depends`, `breaks`) in a jar's
+/// `fabric.mod.json`.
+fn fabric_relation(jar: &NativeJar, kind: &str) -> Vec<(String, serde_json::Value)> {
+    jar.resource_bytes
+        .get("fabric.mod.json")
+        .and_then(|bytes| {
+            // `parse_metadata` tolerates raw control characters in strings (as
+            // Fabric's reader does), so a `depends` that parsed there must
+            // parse here too (entity_model_features' description has one).
+            serde_json::from_str::<serde_json::Value>(&crate::runtime::lenient_json_text(
+                &String::from_utf8_lossy(bytes),
+            ))
+            .ok()
+        })
+        .and_then(|document| {
+            document
+                .get(kind)
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+        })
+        .map(|entries| entries.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// A range for a refusal message.
+fn range_text(range: &serde_json::Value) -> String {
+    match range {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// Depth-first post-order: a jar joins the run order after every dependency it
 /// can reach. A back edge is a cycle and is skipped, so the walk terminates.
 fn visit(
@@ -805,5 +935,116 @@ mod tests {
         let plan = plan(&jars);
         assert_eq!(plan.links_for(0), [1]);
         assert!(plan.missing.is_empty());
+    }
+
+    /// A jar parsed from real `fabric.mod.json` text, so `depends` carries
+    /// its version ranges and the environment gate is the loader's own parse.
+    fn parsed(metadata: &str) -> NativeJar {
+        NativeJar::from_bytes(&fabric_jar(metadata, &[])).unwrap()
+    }
+
+    #[test]
+    fn refusal_names_a_depends_id_nothing_answers() {
+        let mod_a = parsed(
+            r#"{"schemaVersion":1,"id":"a","version":"1","depends":{"cloth-config":"*","konkrete":">=1","minecraft":"*","fabricloader":"*"}}"#,
+        );
+        let refusal = fabric_refusal(&[("a.jar", &mod_a)], "SERVER");
+        assert_eq!(
+            refusal.as_deref(),
+            Some("a requires cloth-config, konkrete")
+        );
+    }
+
+    #[test]
+    fn refusal_accepts_a_selected_sibling_a_provides_alias_and_the_host() {
+        let sibling =
+            parsed(r#"{"schemaVersion":1,"id":"lib-v2","version":"2","provides":["lib"]}"#);
+        let mod_a = parsed(
+            r#"{"schemaVersion":1,"id":"a","version":"1","depends":{"lib":"*","fabric-api":"*","fabric-resource-loader-v0":"*","fabric-lifecycle-events-v1":"*"}}"#,
+        );
+        assert_eq!(
+            fabric_refusal(&[("a.jar", &mod_a), ("lib.jar", &sibling)], "SERVER"),
+            None
+        );
+        // Without the sibling only the alias is unanswered; the host's own ids are not.
+        assert_eq!(
+            fabric_refusal(&[("a.jar", &mod_a)], "SERVER").as_deref(),
+            Some("a requires lib")
+        );
+    }
+
+    #[test]
+    fn refusal_accepts_a_nested_jar_and_its_alias() {
+        let nested = fabric_jar(
+            r#"{"schemaVersion":1,"id":"inner","version":"1","provides":["inner-alias"]}"#,
+            &[],
+        );
+        let outer = NativeJar::from_bytes(&fabric_jar(
+            r#"{"schemaVersion":1,"id":"outer","version":"1","depends":{"inner":"*","inner-alias":"*"},"jars":[{"file":"META-INF/jars/inner.jar"}]}"#,
+            &[("META-INF/jars/inner.jar", nested)],
+        ))
+        .unwrap();
+        assert_eq!(fabric_refusal(&[("outer.jar", &outer)], "SERVER"), None);
+    }
+
+    #[test]
+    fn a_client_only_mod_and_its_depends_are_dropped_on_the_server() {
+        let client_only = parsed(
+            r#"{"schemaVersion":1,"id":"c","version":"1","environment":"client","depends":{"sodium":"*"}}"#,
+        );
+        assert_eq!(fabric_refusal(&[("c.jar", &client_only)], "SERVER"), None);
+        assert_eq!(
+            fabric_refusal(&[("c.jar", &client_only)], "CLIENT").as_deref(),
+            Some("c requires sodium")
+        );
+        // A client-only mod answers nobody on the server, either.
+        let user = parsed(r#"{"schemaVersion":1,"id":"u","version":"1","depends":{"c":"*"}}"#);
+        assert_eq!(
+            fabric_refusal(&[("u.jar", &user), ("c.jar", &client_only)], "SERVER").as_deref(),
+            Some("u requires c")
+        );
+        // On the client `c` loads and answers `u`, and is itself refused for `sodium`.
+        assert_eq!(
+            fabric_refusal(&[("u.jar", &user), ("c.jar", &client_only)], "CLIENT").as_deref(),
+            Some("c requires sodium")
+        );
+    }
+
+    #[test]
+    fn recommends_suggests_and_conflicts_never_refuse() {
+        let mod_a = parsed(
+            r#"{"schemaVersion":1,"id":"a","version":"1","recommends":{"x":"*"},"suggests":{"y":"*"},"conflicts":{"z":"*"}}"#,
+        );
+        let z = parsed(r#"{"schemaVersion":1,"id":"z","version":"1"}"#);
+        assert_eq!(
+            fabric_refusal(&[("a.jar", &mod_a), ("z.jar", &z)], "SERVER"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_provable_version_mismatch_and_a_breaks_match_refuse() {
+        let lib = parsed(r#"{"schemaVersion":1,"id":"lib","version":"1.0.0"}"#);
+        let needs_two =
+            parsed(r#"{"schemaVersion":1,"id":"n","version":"1","depends":{"lib":">=2.0.0"}}"#);
+        let needs_one =
+            parsed(r#"{"schemaVersion":1,"id":"n","version":"1","depends":{"lib":">=1.0.0"}}"#);
+        let breaks =
+            parsed(r#"{"schemaVersion":1,"id":"n","version":"1","breaks":{"lib":"<2.0.0"}}"#);
+        assert!(
+            fabric_refusal(&[("n.jar", &needs_two), ("lib.jar", &lib)], "SERVER")
+                .unwrap()
+                .starts_with("n requires lib >=2.0.0 but lib is 1.0.0")
+        );
+        assert_eq!(
+            fabric_refusal(&[("n.jar", &needs_one), ("lib.jar", &lib)], "SERVER"),
+            None
+        );
+        assert!(
+            fabric_refusal(&[("n.jar", &breaks), ("lib.jar", &lib)], "SERVER")
+                .unwrap()
+                .starts_with("n breaks lib <2.0.0")
+        );
+        assert_eq!(fabric_refusal(&[("n.jar", &breaks)], "SERVER"), None);
     }
 }
