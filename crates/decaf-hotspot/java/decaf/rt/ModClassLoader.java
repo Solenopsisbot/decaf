@@ -7,7 +7,6 @@ import decaf.rt.sandbox.Boundary;
 import decaf.rt.sandbox.Rewrite;
 import decaf.rt.sandbox.RewriteCache;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.classfile.ClassBuilder;
@@ -33,10 +32,8 @@ import java.lang.constant.DirectMethodHandleDesc;
 import java.lang.constant.DynamicCallSiteDesc;
 import java.lang.constant.MethodHandleDesc;
 import java.lang.constant.MethodTypeDesc;
-import java.net.JarURLConnection;
 import java.net.URL;
 import java.net.URLClassLoader;
-import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -78,7 +75,8 @@ public class ModClassLoader extends URLClassLoader {
     private final ClassFile plainClassFile = ClassFile.of();
     private final java.util.concurrent.ConcurrentHashMap<ClassDesc, ClassHierarchyResolver.ClassHierarchyInfo> hierarchyCache =
             new java.util.concurrent.ConcurrentHashMap<>();
-    private final ClassHierarchyResolver hierarchyBase = ClassHierarchyResolver.ofResourceParsing(this)
+    private final ClassHierarchyResolver hierarchyBase = ClassHierarchyResolver
+            .ofResourceParsing(this::openHierarchyResource)
             .orElse(ClassHierarchyResolver.defaultResolver())
             .orElse(desc -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object));
     private final ClassFile rewriteClassFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(type -> {
@@ -106,8 +104,6 @@ public class ModClassLoader extends URLClassLoader {
     };
     /** Scale-2: package to jars, so a lookup asks only the jars that can answer (null: off). */
     private final JarIndex index;
-    /** Weak set of jar/file streams handed out by {@link #getResourceAsStream}, closed on {@link #close()}. */
-    private final java.util.WeakHashMap<Closeable, Void> openStreams = new java.util.WeakHashMap<>();
     public int cacheHits;
     public int transformed;
     public long transformNanos;
@@ -318,6 +314,24 @@ public class ModClassLoader extends URLClassLoader {
         return ClassInputs.open(url);
     }
 
+    /**
+     * Internal hierarchy stream provider for {@link #rewriteClass}: uses {@link #openResource}
+     * rather than {@link #getResourceAsStream} so Decaf's own bytecode rewriter does not pin
+     * {@code URLJarFile} entries in the JDK's global {@code JarFileFactory} cache. Mods never
+     * observe this stream.
+     */
+    private InputStream openHierarchyResource(ClassDesc desc) {
+        if (!desc.isClassOrInterface()) return null;
+        String descriptor = desc.descriptorString();
+        URL url = getResource(descriptor.substring(1, descriptor.length() - 1) + ".class");
+        if (url == null) return null;
+        try {
+            return openResource(url);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     private Class<?> find(String name) throws ClassNotFoundException {
         String path = name.replace('.', '/') + ".class";
         URL url = findResource(path);
@@ -476,26 +490,12 @@ public class ModClassLoader extends URLClassLoader {
 
     @Override public void close() throws IOException {
         IOException first = null;
-        List<Closeable> toClose;
-        synchronized (openStreams) {
-            toClose = new ArrayList<>(openStreams.keySet());
-            openStreams.clear();
-        }
-        for (Closeable stream : toClose) {
-            try {
-                stream.close();
-            } catch (IOException e) {
-                if (first == null) first = e;
-                else first.addSuppressed(e);
-            }
-        }
         rewriteCache.flush();
         if (index != null) {
             try {
                 index.close();
             } catch (IOException e) {
-                if (first == null) first = e;
-                else first.addSuppressed(e);
+                first = e;
             }
         }
         try {
@@ -521,38 +521,21 @@ public class ModClassLoader extends URLClassLoader {
         return url == JarIndex.UNKNOWN ? super.findResource(name) : url;
     }
 
-    /** Route {@code findResources} through {@link JarIndex} too so {@code super.ucp} stays closed. */
+    /**
+     * Route {@code findResources} through {@link JarIndex} too so {@code super.ucp} stays closed.
+     *
+     * <p>{@code getResourceAsStream} is intentionally inherited from {@link URLClassLoader}
+     * (default {@code useCaches = true}), matching both Fabric Knot's {@code DynamicURLClassLoader}
+     * and NeoForge FML's {@code ModuleClassLoader} ({@code ClassLoader.getResourceAsStream} on
+     * {@code jar:file:...!/entry} URLs). Decaf's own internal class reads ({@link ShimFields},
+     * {@link ClassInputs}, {@link #openHierarchyResource}) use {@link #openResource}.
+     */
     @Override
     public Enumeration<URL> findResources(String name) throws IOException {
         JarIndex idx = this.index;
         if (idx == null || JarIndex.checking()) return super.findResources(name);
         Enumeration<URL> found = idx.findAll(name);
         return found == null ? super.findResources(name) : found;
-    }
-
-    /**
-     * Open the JDK's own resource stream without polluting HotSpot's process-global
-     * {@code JarFileFactory} cache ({@code setUseCaches(false)}), and track handed-out jar/file
-     * streams weakly so {@link #close()} closes them exactly as {@code URLClassLoader} does.
-     */
-    @Override
-    public InputStream getResourceAsStream(String name) {
-        java.util.Objects.requireNonNull(name);
-        URL url = getResource(name);
-        if (url == null) return null;
-        try {
-            URLConnection conn = url.openConnection();
-            conn.setUseCaches(false);
-            InputStream in = conn.getInputStream();
-            if (conn instanceof JarURLConnection || "file".equals(url.getProtocol())) {
-                synchronized (openStreams) {
-                    openStreams.put(in, null);
-                }
-            }
-            return in;
-        } catch (IOException e) {
-            return null;
-        }
     }
 
     /** Number of JarFile handles currently cached in {@link #index}'s LRU (0 when none/released). */

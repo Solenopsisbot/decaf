@@ -7,6 +7,7 @@ import java.io.OutputStream;
 import java.lang.classfile.ClassFile;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
+import java.net.JarURLConnection;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Objects;
 import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -27,6 +29,8 @@ import java.util.jar.JarFile;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
 import java.util.stream.Stream;
+import java.util.zip.CRC32;
+import java.util.zip.ZipEntry;
 
 import static java.lang.constant.ConstantDescs.CD_int;
 
@@ -307,61 +311,166 @@ public final class IndexProbe {
     }
 
     /**
-     * ModClassLoader.getResourceAsStream must stay JDK-exact: same stream implementation class
-     * (e.g. JarURLConnection$JarURLInputStream), same markSupported(), same available(), same
-     * bytes, and read-after-loader.close() throwing IOException: Stream closed just like a plain
-     * URLClassLoader over the same jars.
+     * Faithful copy of Fabric Loader's {@code KnotClassLoader.getResourceAsStream} delegation:
+     * a {@code DynamicURLClassLoader extends URLClassLoader} (default {@code useCaches = true})
+     * over the mod jars, falling back to {@code originalLoader} (and no {@code close()}).
+     * NeoForge 26.3's {@code ModuleClassLoader} inherits {@code ClassLoader.getResourceAsStream}
+     * over {@code jar:file:...!/entry} URLs, which likewise opens {@code JarURLConnection} with
+     * default {@code useCaches = true} and returns the same {@code JarURLInputStream}.
+     */
+    private static final class KnotStyleLoader extends ClassLoader {
+        private final URLClassLoader urlLoader;
+        private final ClassLoader originalLoader;
+
+        KnotStyleLoader(URL[] urls, ClassLoader originalLoader) {
+            super(null);
+            this.urlLoader = new URLClassLoader(urls, new ClassLoader(null) {});
+            this.originalLoader = originalLoader;
+        }
+
+        @Override
+        public InputStream getResourceAsStream(String name) {
+            Objects.requireNonNull(name);
+            InputStream inputStream = urlLoader.getResourceAsStream(name);
+            if (inputStream == null) {
+                inputStream = originalLoader.getResourceAsStream(name);
+            }
+            return inputStream;
+        }
+    }
+
+    private static Path storedAndDeflatedJar(Path path) throws IOException {
+        byte[] storedPayload = "stored-entry-payload-for-close-semantics".getBytes(StandardCharsets.UTF_8);
+        byte[] deflatedPayload = "deflated-entry-payload-for-close-semantics".getBytes(StandardCharsets.UTF_8);
+        var crc = new CRC32();
+        crc.update(storedPayload);
+        try (OutputStream file = Files.newOutputStream(path);
+             var out = new JarOutputStream(file)) {
+            var stored = new JarEntry("stored/data.bin");
+            stored.setMethod(ZipEntry.STORED);
+            stored.setSize(storedPayload.length);
+            stored.setCompressedSize(storedPayload.length);
+            stored.setCrc(crc.getValue());
+            out.putNextEntry(stored);
+            out.write(storedPayload);
+            out.closeEntry();
+
+            var deflated = new JarEntry("deflated/data.txt");
+            deflated.setMethod(ZipEntry.DEFLATED);
+            out.putNextEntry(deflated);
+            out.write(deflatedPayload);
+            out.closeEntry();
+        }
+        return path;
+    }
+
+    /**
+     * {@link ModClassLoader#getResourceAsStream} inherits {@link URLClassLoader#getResourceAsStream}
+     * directly (default {@code useCaches = true}), matching both Fabric Knot's
+     * {@code DynamicURLClassLoader} and NeoForge FML's {@code ModuleClassLoader}: same stream
+     * implementation class, {@code markSupported()}, {@code available()}, bytes, STORED entry
+     * read-after-{@code in.close()} returning {@code -1} (not {@code ZipException: ZipFile closed}),
+     * DEFLATED entry read-after-{@code in.close()}, and post-{@code loader.close()} behaviour on
+     * {@code getResourceAsStream}, {@code getResource().openStream()}, and
+     * {@code openConnection().getJarFile()}.
      */
     private static void checkResourceStream(
             Path dir, Path a, Path b, Path c, Path d, Path mr, Path dirs) throws Exception {
         Path parDir = Files.createDirectories(dir.resolve("stream"));
-        var pack = List.of(mr, dirs, a, b, c, d);
+        Path modStored = storedAndDeflatedJar(parDir.resolve("mod-stored.jar"));
+        Path knotStored = storedAndDeflatedJar(parDir.resolve("knot-stored.jar"));
+        var modPack = List.of(modStored, mr, dirs, a, b, c, d);
+        var knotPack = List.of(knotStored, mr, dirs, a, b, c, d);
         Path facts = Files.writeString(parDir.resolve("facts"), "");
-        String[] jarStrings = pack.stream().map(Path::toString).toArray(String[]::new);
-        URL[] jarUrls = new URL[pack.size()];
-        for (int i = 0; i < pack.size(); i++) jarUrls[i] = pack.get(i).toUri().toURL();
+        String[] jarStrings = modPack.stream().map(Path::toString).toArray(String[]::new);
+        URL[] knotUrls = new URL[knotPack.size()];
+        for (int i = 0; i < knotPack.size(); i++) knotUrls[i] = knotPack.get(i).toUri().toURL();
         ClassLoader parent = IndexProbe.class.getClassLoader();
         String oldCache = System.setProperty("decaf.rewrite.cache", "off");
         try {
-            try (var loader = new ModClassLoader(jarStrings, facts.toString(), parent);
-                 var stock = new URLClassLoader(jarUrls, parent)) {
+            var knot = new KnotStyleLoader(knotUrls, parent);
+            try (var loader = new ModClassLoader(jarStrings, facts.toString(), parent)) {
                 boolean modNpe = false;
                 try {
                     loader.getResourceAsStream(null);
                 } catch (NullPointerException expected) {
                     modNpe = true;
                 }
-                boolean stockNpe = false;
+                boolean knotNpe = false;
                 try {
-                    stock.getResourceAsStream(null);
+                    knot.getResourceAsStream(null);
                 } catch (NullPointerException expected) {
-                    stockNpe = true;
+                    knotNpe = true;
                 }
-                if (!modNpe || !stockNpe) throw new AssertionError("getResourceAsStream(null) must throw NPE");
+                if (!modNpe || !knotNpe) throw new AssertionError("getResourceAsStream(null) must throw NPE");
                 if (loader.getResourceAsStream("no/such/resource.txt") != null
-                        || stock.getResourceAsStream("no/such/resource.txt") != null) {
+                        || knot.getResourceAsStream("no/such/resource.txt") != null) {
                     throw new AssertionError("missing resource must return null");
                 }
-                // Compare stream class, markSupported(), available(), and bytes against plain URLClassLoader.
-                assertStreamMatchesJdk(loader, stock, "a/A.class", "a/A.class");
-                assertStreamMatchesJdk(loader, stock, "mr/Both.class", "META-INF/versions/11/mr/Both.class");
-                assertStreamMatchesJdk(loader, stock, "space name/x.txt", "space name/x.txt");
-                assertStreamMatchesJdk(loader, stock, "unicode/café.txt", "unicode/café.txt");
-                assertStreamMatchesJdk(loader, stock, "dir/", "");
-                // Parent resource stream (jrt:) also matches JDK class, markSupported, available, bytes.
+                // Compare stream class, markSupported(), available(), and bytes against Knot-style loader.
+                assertStreamMatchesLoader(loader, knot, "a/A.class", "a/A.class");
+                assertStreamMatchesLoader(loader, knot, "mr/Both.class", "META-INF/versions/11/mr/Both.class");
+                assertStreamMatchesLoader(loader, knot, "space name/x.txt", "space name/x.txt");
+                assertStreamMatchesLoader(loader, knot, "unicode/café.txt", "unicode/café.txt");
+                assertStreamMatchesLoader(loader, knot, "dir/", "");
+                assertStreamMatchesLoader(loader, knot, "stored/data.bin", "stored-entry-payload-for-close-semantics");
+                assertStreamMatchesLoader(loader, knot, "deflated/data.txt", "deflated-entry-payload-for-close-semantics");
+
+                // STORED entry read-after-in.close(): with useCaches=true (real Knot & NeoForge),
+                // closing the entry stream does NOT close the cached JarFile, so reading again
+                // returns -1 (whereas setUseCaches(false) closed the private JarFile and threw
+                // ZipException: ZipFile closed).
+                InputStream modStoredIn = loader.getResourceAsStream("stored/data.bin");
+                InputStream knotStoredIn = knot.getResourceAsStream("stored/data.bin");
+                if (modStoredIn == null || knotStoredIn == null) {
+                    throw new AssertionError("expected non-null STORED streams");
+                }
+                int modFirst = modStoredIn.read();
+                int knotFirst = knotStoredIn.read();
+                if (modFirst != knotFirst || modFirst != 's') {
+                    throw new AssertionError("STORED first byte mismatch: " + modFirst + " vs " + knotFirst);
+                }
+                modStoredIn.close();
+                knotStoredIn.close();
+                int modAfterClose = modStoredIn.read();
+                int knotAfterClose = knotStoredIn.read();
+                if (modAfterClose != -1 || knotAfterClose != -1) {
+                    throw new AssertionError("STORED read after in.close() must return -1: mod="
+                            + modAfterClose + " knot=" + knotAfterClose);
+                }
+
+                // DEFLATED entry read-after-in.close(): both throw the same IOException.
+                InputStream modDefIn = loader.getResourceAsStream("deflated/data.txt");
+                InputStream knotDefIn = knot.getResourceAsStream("deflated/data.txt");
+                if (modDefIn == null || knotDefIn == null) {
+                    throw new AssertionError("expected non-null DEFLATED streams");
+                }
+                modDefIn.read();
+                knotDefIn.read();
+                modDefIn.close();
+                knotDefIn.close();
+                IOException modDefErr = expectIoException(modDefIn, "DEFLATED in.close()");
+                IOException knotDefErr = expectIoException(knotDefIn, "DEFLATED in.close()");
+                if (modDefErr.getClass() != knotDefErr.getClass()
+                        || !Objects.equals(modDefErr.getMessage(), knotDefErr.getMessage())) {
+                    throw new AssertionError("DEFLATED read-after-in.close() mismatch: mod=" + modDefErr
+                            + " knot=" + knotDefErr);
+                }
+
+                // Parent resource stream (jrt:) also matches Knot/JDK class, markSupported, available, bytes.
                 try (InputStream modIn = loader.getResourceAsStream("java/lang/Object.class");
-                     InputStream stockIn = stock.getResourceAsStream("java/lang/Object.class")) {
-                    if (modIn == null || stockIn == null) throw new AssertionError("parent resource stream null");
-                    if (modIn.getClass() != stockIn.getClass()) {
-                        throw new AssertionError("parent stream class mismatch: " + modIn.getClass() + " vs " + stockIn.getClass());
+                     InputStream knotIn = knot.getResourceAsStream("java/lang/Object.class")) {
+                    if (modIn == null || knotIn == null) throw new AssertionError("parent resource stream null");
+                    if (modIn.getClass() != knotIn.getClass()) {
+                        throw new AssertionError("parent stream class mismatch: " + modIn.getClass() + " vs " + knotIn.getClass());
                     }
-                    if (modIn.markSupported() != stockIn.markSupported()) {
+                    if (modIn.markSupported() != knotIn.markSupported()) {
                         throw new AssertionError("parent markSupported mismatch");
                     }
-                    if (modIn.available() != stockIn.available()) {
-                        throw new AssertionError("parent available mismatch: " + modIn.available() + " vs " + stockIn.available());
+                    if (modIn.available() != knotIn.available()) {
+                        throw new AssertionError("parent available mismatch: " + modIn.available() + " vs " + knotIn.available());
                     }
-                    if (!Arrays.equals(modIn.readAllBytes(), stockIn.readAllBytes())) {
+                    if (!Arrays.equals(modIn.readAllBytes(), knotIn.readAllBytes())) {
                         throw new AssertionError("parent resource bytes mismatch");
                     }
                 }
@@ -369,17 +478,22 @@ public final class IndexProbe {
                 if (loader.openJarCount() != 0) {
                     throw new AssertionError("openJarCount after release: " + loader.openJarCount());
                 }
-                assertStreamMatchesJdk(loader, stock, "d/D.class", "d/D.class");
+                assertStreamMatchesLoader(loader, knot, "d/D.class", "d/D.class");
             }
 
-            // Read-after-loader.close(): open streams on both loaders, read 1 byte, close both
-            // loaders, and assert subsequent reads fail identically with IOException (Stream closed).
-            var modLoader = new ModClassLoader(jarStrings, facts.toString(), parent);
-            var stockLoader = new URLClassLoader(jarUrls, parent);
-            InputStream modHeld = modLoader.getResourceAsStream("a/A.class");
-            InputStream stockHeld = stockLoader.getResourceAsStream("a/A.class");
-            if (modHeld == null || stockHeld == null) {
-                throw new AssertionError("expected non-null streams before close");
+            // Close-time parity against stock URLClassLoader using two independent copies of the
+            // same jar so closing one loader does not perturb the other's JarFileFactory entry.
+            Path modCloseJar = storedAndDeflatedJar(parDir.resolve("close-mod.jar"));
+            Path stockCloseJar = storedAndDeflatedJar(parDir.resolve("close-stock.jar"));
+            var modLoader = new ModClassLoader(new String[] {modCloseJar.toString()}, facts.toString(), parent);
+            var stockLoader = new URLClassLoader(new URL[] {stockCloseJar.toUri().toURL()}, parent);
+
+            InputStream modHeld = modLoader.getResourceAsStream("deflated/data.txt");
+            InputStream stockHeld = stockLoader.getResourceAsStream("deflated/data.txt");
+            URL modUrl = modLoader.getResource("stored/data.bin");
+            URL stockUrl = stockLoader.getResource("stored/data.bin");
+            if (modHeld == null || stockHeld == null || modUrl == null || stockUrl == null) {
+                throw new AssertionError("expected non-null stream/url before loader.close()");
             }
             if (modHeld.getClass() != stockHeld.getClass()) {
                 throw new AssertionError("held stream class mismatch: " + modHeld.getClass() + " vs " + stockHeld.getClass());
@@ -387,22 +501,45 @@ public final class IndexProbe {
             if (modHeld.markSupported() || stockHeld.markSupported()) {
                 throw new AssertionError("jar resource stream must report markSupported() == false");
             }
+            // Before loader.close(): getResource().openStream() and openConnection().getJarFile() work on both.
+            try (InputStream u1 = modUrl.openStream(); InputStream u2 = stockUrl.openStream()) {
+                if (!Arrays.equals(u1.readAllBytes(), u2.readAllBytes())) {
+                    throw new AssertionError("getResource().openStream() bytes mismatch before close");
+                }
+            }
+            JarFile modJf = ((JarURLConnection) modUrl.openConnection()).getJarFile();
+            JarFile stockJf = ((JarURLConnection) stockUrl.openConnection()).getJarFile();
+            if (modJf.getEntry("stored/data.bin") == null || stockJf.getEntry("stored/data.bin") == null) {
+                throw new AssertionError("openConnection().getJarFile() missing entry before close");
+            }
             int b1 = modHeld.read();
             int b2 = stockHeld.read();
             if (b1 != b2 || b1 < 0) {
                 throw new AssertionError("first byte mismatch before close: " + b1 + " vs " + b2);
             }
+
             modLoader.close();
             stockLoader.close();
-            IOException modErr = expectIoException(modHeld);
-            IOException stockErr = expectIoException(stockHeld);
-            if (modErr.getClass() != stockErr.getClass()) {
-                throw new AssertionError("read-after-close exception class mismatch: "
-                        + modErr.getClass() + " vs " + stockErr.getClass());
+
+            IOException modErr = expectIoException(modHeld, "loader.close()");
+            IOException stockErr = expectIoException(stockHeld, "loader.close()");
+            if (modErr.getClass() != stockErr.getClass()
+                    || !Objects.equals(modErr.getMessage(), stockErr.getMessage())) {
+                throw new AssertionError("read-after-loader.close() mismatch: mod=" + modErr + " stock=" + stockErr);
             }
-            if (!"Stream closed".equals(modErr.getMessage()) || !"Stream closed".equals(stockErr.getMessage())) {
-                throw new AssertionError("read-after-close message mismatch: mod=" + modErr.getMessage()
-                        + " stock=" + stockErr.getMessage());
+            // After loader.close(): getResource().openStream() and openConnection().getJarFile()
+            // must also match URLClassLoader identically.
+            String modOpenOutcome = openUrlOutcome(modUrl);
+            String stockOpenOutcome = openUrlOutcome(stockUrl);
+            if (!modOpenOutcome.equals(stockOpenOutcome)) {
+                throw new AssertionError("post-close getResource().openStream() mismatch: mod="
+                        + modOpenOutcome + " stock=" + stockOpenOutcome);
+            }
+            String modJfOutcome = openJarFileOutcome(modUrl);
+            String stockJfOutcome = openJarFileOutcome(stockUrl);
+            if (!modJfOutcome.equals(stockJfOutcome)) {
+                throw new AssertionError("post-close openConnection().getJarFile() mismatch: mod="
+                        + modJfOutcome + " stock=" + stockJfOutcome);
             }
         } finally {
             if (oldCache == null) System.clearProperty("decaf.rewrite.cache");
@@ -410,42 +547,59 @@ public final class IndexProbe {
         }
     }
 
-    private static IOException expectIoException(InputStream in) {
+    private static String openUrlOutcome(URL url) {
+        try (InputStream in = url.openStream()) {
+            return "ok:" + in.readAllBytes().length;
+        } catch (Throwable t) {
+            return t.getClass().getName() + ":" + t.getMessage();
+        }
+    }
+
+    private static String openJarFileOutcome(URL url) {
+        try {
+            JarFile jf = ((JarURLConnection) url.openConnection()).getJarFile();
+            return "ok:" + (jf.getEntry("stored/data.bin") != null);
+        } catch (Throwable t) {
+            return t.getClass().getName() + ":" + t.getMessage();
+        }
+    }
+
+    private static IOException expectIoException(InputStream in, String context) {
         try {
             int next = in.read();
-            throw new AssertionError("expected IOException after loader.close(), read returned " + next);
+            throw new AssertionError("expected IOException after " + context + ", read returned " + next);
         } catch (IOException expected) {
             return expected;
         }
     }
 
-    private static void assertStreamMatchesJdk(
-            ModClassLoader loader, URLClassLoader stock, String name, String expected) throws IOException {
+    private static void assertStreamMatchesLoader(
+            ModClassLoader loader, ClassLoader reference, String name, String expected) throws IOException {
         try (InputStream modIn = loader.getResourceAsStream(name);
-             InputStream stockIn = stock.getResourceAsStream(name)) {
-            if (modIn == null || stockIn == null) {
-                throw new AssertionError("null stream for " + name + ": mod=" + modIn + " stock=" + stockIn);
+             InputStream refIn = reference.getResourceAsStream(name)) {
+            if (modIn == null || refIn == null) {
+                throw new AssertionError("null stream for " + name + ": mod=" + modIn + " ref=" + refIn);
             }
-            if (modIn.getClass() != stockIn.getClass()) {
+            if (modIn.getClass() != refIn.getClass()) {
                 throw new AssertionError("stream class mismatch for " + name + ": mod="
-                        + modIn.getClass().getName() + " stock=" + stockIn.getClass().getName());
+                        + modIn.getClass().getName() + " ref=" + refIn.getClass().getName());
             }
-            if (modIn.markSupported() != stockIn.markSupported()) {
+            if (modIn.markSupported() != refIn.markSupported()) {
                 throw new AssertionError("markSupported mismatch for " + name + ": mod="
-                        + modIn.markSupported() + " stock=" + stockIn.markSupported());
+                        + modIn.markSupported() + " ref=" + refIn.markSupported());
             }
-            if (modIn.available() != stockIn.available()) {
+            if (modIn.available() != refIn.available()) {
                 throw new AssertionError("available mismatch before read for " + name + ": mod="
-                        + modIn.available() + " stock=" + stockIn.available());
+                        + modIn.available() + " ref=" + refIn.available());
             }
             byte[] modBytes = modIn.readAllBytes();
-            byte[] stockBytes = stockIn.readAllBytes();
-            if (!Arrays.equals(modBytes, stockBytes)) {
+            byte[] refBytes = refIn.readAllBytes();
+            if (!Arrays.equals(modBytes, refBytes)) {
                 throw new AssertionError("bytes mismatch for " + name);
             }
-            if (modIn.available() != stockIn.available()) {
+            if (modIn.available() != refIn.available()) {
                 throw new AssertionError("available mismatch after read for " + name + ": mod="
-                        + modIn.available() + " stock=" + stockIn.available());
+                        + modIn.available() + " ref=" + refIn.available());
             }
             String actual = new String(modBytes, StandardCharsets.UTF_8);
             if (!actual.equals(expected)) {
