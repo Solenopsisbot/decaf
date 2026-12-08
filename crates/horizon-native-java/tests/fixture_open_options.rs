@@ -77,7 +77,10 @@ public final class Probe {
         PrintWriter writer = new PrintWriter(stream);
         writer.print("one");
         writer.flush();
-        stream.close();
+        // Review round 5 (R4-H5): a chain is answered only when it is closed from its outermost
+        // wrapper; `stream.close()` under the open `PrintWriter` is counted (and poisons the
+        // file). JDK 25 prints the same through either close.
+        writer.close();
         out.append(Files.readString(path));
         try (PrintWriter again = new PrintWriter(Files.newOutputStream(path, TRUNCATE_EXISTING,
                 CREATE, WRITE))) {

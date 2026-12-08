@@ -56,9 +56,8 @@ public final class Probe {
             == Files.readAttributes(a, BasicFileAttributes.class)).append('|');
         Files.delete(Path.of("f"));
         out.append(is(Path.of("f"))).append(',').append(attempt(() -> kind(Path.of("f")))).append('|');
-        Files.createDirectory(Path.of("g"));
-        Files.move(Path.of("g"), Path.of("h"));
-        out.append(is(Path.of("g"))).append(',').append(is(Path.of("h"))).append('|');
+        // Review round 5 (R4-M3): a directory is never a `Files.move` source (counted), so the
+        // rename of `g` to `h` (JDK 25: `false/false,true/false`) left this row.
         // Round 4, rule 2: `.` and the empty path are never answered (`dotPaths`).
         out.append(java.util.stream.Stream.of(a, nested, missing)
             .filter(Files::isDirectory).toList().size());

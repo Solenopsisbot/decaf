@@ -1414,66 +1414,6 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
             .then_some(owner)
     }
 
-    /// `Files.walk(path)` / `Files.list(path)` over the invocation's virtual
-    /// file table.
-    ///
-    /// A path exists when the jar wrote it, created it as a directory, or
-    /// wrote something beneath it; anything else raises the JVM's
-    /// `NoSuchFileException`, which is what a fresh game directory answers for
-    /// a folder the mod never made (emotecraft walks `emotes/`). `walk` yields
-    /// the start path, then every descendant (intermediate directories
-    /// included) in sorted order; `list` yields the direct children. Both are
-    /// bounded by [`MAX_SPLITERATOR_ELEMENTS`]. The host filesystem is never
-    /// read.
-    pub(crate) fn files_tree(
-        &mut self,
-        r: &MethodRef,
-        path: &str,
-        class: &str,
-        method: &str,
-    ) -> Result<Value, NativeError> {
-        let root = path.trim_end_matches('/');
-        let prefix = format!("{root}/");
-        let mut found = std::collections::BTreeSet::new();
-        for key in self.io_files.keys() {
-            let Some(rest) = key.strip_prefix(&prefix) else {
-                continue;
-            };
-            let parts = rest
-                .split('/')
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>();
-            let depth = if r.name == "list" { 1 } else { parts.len() };
-            for end in 1..=depth.min(parts.len()) {
-                found.insert(format!("{prefix}{}", parts[..end].join("/")));
-            }
-        }
-        if found.is_empty()
-            && !self.io_files.contains_key(root)
-            && !self.io_files.contains_key(path)
-        {
-            return Err(NativeError::UncaughtException {
-                class: "java/nio/file/NoSuchFileException".into(),
-                message: Some(path.to_owned()),
-                frame: None,
-            });
-        }
-        if found.len() >= MAX_SPLITERATOR_ELEMENTS {
-            return Err(NativeError::Metadata(format!(
-                "Files.{} under {path} holds more than {MAX_SPLITERATOR_ELEMENTS} entries",
-                r.name
-            )));
-        }
-        let mut values = Vec::with_capacity(found.len() + 1);
-        if r.name == "walk" {
-            values.push(crate::path_value(path));
-        }
-        values.extend(found.into_iter().map(|entry| crate::path_value(&entry)));
-        // `spliteratorUnknownSize` over the directory iterator: not `SIZED`.
-        let stream = self.new_stream(class, method, values);
-        Ok(stream)
-    }
-
     /// `stream.collect(Collectors.toMap(key, value[, merge]))` over a value
     /// list: [`Self::accept_to_map`] for each element in order, then
     /// [`ToMap::finish`].

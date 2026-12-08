@@ -354,6 +354,11 @@ def measure(stdout, timeout, cmd):
 def parity_env(runtime, work):
     env = {k: os.environ[k] for k in ("JAVA_HOME", "PATH", "LD_LIBRARY_PATH") if k in os.environ}
     env.update(TMPDIR=work, HOME=work, LANG="C.UTF-8", TZ="UTC")
+    # Review round 5 (crates/horizon-native-java/src/io_epoch.rs): with DECAF_EPOCH_TRACE set
+    # for the board, each sample writes the first counted call that set the file model's epoch
+    # to its own work dir, and `sample` reports it as `epoch_first`.
+    if os.environ.get("DECAF_EPOCH_TRACE"):
+        env["DECAF_EPOCH_TRACE"] = str(Path(work) / "epoch-trace")
     if runtime == "hotspot":
         # HotSpot uses the last -D for a property. Keep tuning flags from the caller.
         opts = os.environ.get("DECAF_JVM_OPTS", "")
@@ -404,6 +409,9 @@ def sample(cmd, runtime, kind, timeout, tmp):
             facts = process_outcome(code, detail, kind, timed_out)
         facts["timings_ms"] = {"wall": round(1000 * usage["wall_s"], 2)}
         facts["peak_rss_kib"] = usage["peak_rss_kib"]
+        trace = Path(work) / "epoch-trace"
+        if trace.exists():
+            facts["epoch_first"] = trace.read_text(errors="replace").splitlines()[:1] or None
         return facts
 
 

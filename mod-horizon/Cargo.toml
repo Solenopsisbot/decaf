@@ -34,6 +34,11 @@ horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api", features =
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.190"
 
+# `test-hooks` is the runtime's test-only feature (crates/horizon-native-java/Cargo.toml); the
+# vendored copy names it in a `cfg` and never enables it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("test-hooks"))'] }
+
 # The workspace's `[workspace.lints.clippy]` allowances, repeated because `mod-horizon/` is excluded from
 # the workspace: the vendored runtime is the same code the workspace lints, so it gets the same
 # lint set (keep the two in step).

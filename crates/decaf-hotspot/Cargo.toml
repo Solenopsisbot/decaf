@@ -32,6 +32,11 @@ tempfile = "3"
 thiserror = "1"
 zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }
 
+# Review round 5: the probe tables reset the file model's marks between probes
+# (`reset_file_marks_for_test`), which only test builds have.
+[dev-dependencies]
+horizon-native-java = { path = "../horizon-native-java", features = ["test-hooks"] }
+
 [profile.release]
 debug = false
 codegen-units = 16

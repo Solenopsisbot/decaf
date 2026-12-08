@@ -16,3 +16,11 @@ rm -rf hon hon2 demo/*.class
 "$J/java" -cp . demo.Probe
 "$J/java" -cp . demo.Round2 | head -1
 ```
+
+`Round5.java` is review round 5: `exact()` and `fresh()` are the two lines of
+`java25-round5.txt`, printed from a folder that holds an empty `config/` (every game folder has
+one):
+```sh
+rm -rf hon5 && mkdir -p config
+"$J/javac" --release 21 demo/Round5.java && "$J/java" -cp . demo.Round5
+```
