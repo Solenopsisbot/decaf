@@ -160,6 +160,50 @@ pub(crate) fn mixinextras_provider<'a>(
         })
 }
 
+/// Whether Fabric Loader 0.20.1 provably drops this *nested* jar in favour of its own
+/// MixinExtras 0.5.5, given its `fabric.mod.json` (`metadata`), so Decaf may drop it too.
+///
+/// hotspot-mixinextras-jij: checked against the real resolver (`tests/oracle/JijOracle.java`,
+/// `loader::fabric` tests `nested_mixinextras_*`). Fabric keeps the newest copy of an id, so
+/// a nested older `mixinextras` loses to the loader's 0.5.5, unless selecting it would load
+/// more: its own nested jars, or an extra `provides` some mod needs, make Fabric take the
+/// older copy instead. So the allow-list is: `id` exactly `mixinextras`; a `version` the
+/// strict grammar reads, strictly before 0.5.5; `provides` at most the alias; no `jars`; and
+/// no `depends`/`breaks` of its own on either MixinExtras id. The caller only asks this of
+/// a nested jar (a top-level copy beats the builtin one in Fabric whatever its version) and
+/// still checks every remaining range on either id against 0.5.5 ([`config_rows`]).
+pub(crate) fn dropped_for_builtin(metadata: &Value) -> bool {
+    let names_ours = |key: &str| {
+        metadata.get(key).is_some_and(|entries| {
+            entries.as_object().is_none_or(|entries| {
+                entries.keys().any(|id| {
+                    MIXINEXTRAS_IDS
+                        .iter()
+                        .any(|ours| id.eq_ignore_ascii_case(ours))
+                })
+            })
+        })
+    };
+    metadata.get("id").and_then(Value::as_str) == Some(MIXINEXTRAS_IDS[0])
+        && metadata
+            .get("version")
+            .and_then(Value::as_str)
+            .and_then(|version| compat::before(version, MIXINEXTRAS_VERSION))
+            == Some(true)
+        && metadata.get("provides").is_none_or(|provides| {
+            provides.as_array().is_some_and(|names| {
+                names
+                    .iter()
+                    .all(|name| name.as_str() == Some(MIXINEXTRAS_IDS[1]))
+            })
+        })
+        && metadata
+            .get("jars")
+            .is_none_or(|jars| jars.as_array().is_some_and(Vec::is_empty))
+        && !names_ours("depends")
+        && !names_ours("breaks")
+}
+
 /// Refuse a mod set in which Fabric would run another MixinExtras than the host's.
 ///
 /// Fabric resolves `mixinextras` and its alias like any mod id: another provider of either

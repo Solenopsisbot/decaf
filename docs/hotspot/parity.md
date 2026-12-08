@@ -174,6 +174,20 @@ effect sits behind abstract dispatch onto a host-built allocator, a gap the sink
 No row changed: all 70 jars have the same grade, verdict, stops and counted calls, so no corpus jar's run reaches a
 member that moved.
 
+### Nested MixinExtras (hotspot-mixinextras-jij)
+
+An older nested `mixinextras` that Fabric Loader 0.20.1 provably drops for its own 0.5.5 is now dropped by Decaf too,
+instead of refused ([mixin.md](mixin.md), "Nested older copies"; checked against the real resolver first). Board
+rerun against the review board (`parity-hotspot-mixinextras-jij-2026-12-08.json`). One row changed, back to where it
+was before the review:
+
+| Jar | Review board | Now |
+|---|---|---|
+| `fabric/konkrete` | DIVERGENT, refused at `resolve` (nested `mixinextras-fabric-0.5.4`) | HOTSPOT_UNVERIFIED, ran-clean: identical to the `6700aa8c4` row in verdict, stops and counts (timings only differ) |
+
+Grades: MATCH 26, HOTSPOT_UNVERIFIED 10, HOTSPOT_WORSE 10, NOT_REACHED 4, DIVERGENT 19, INTERPRETER_CENSUS_BUG 1.
+The new guard in the shared nested selection (an older copy that nests jars of its own refuses) moved no corpus row.
+
 ## Triage of the 7 December board
 
 Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section

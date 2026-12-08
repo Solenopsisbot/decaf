@@ -492,6 +492,18 @@ fn resolve(
     {
         let file = archives_dir.join(format!("{}.jar", urls.len()));
         fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+        // hotspot-mixinextras-jij: a nested older MixinExtras that Fabric provably drops for
+        // its own 0.5.5 (`mixin::dropped_for_builtin`) is dropped here too, before the graph,
+        // so it is neither a provider nor a mixin config. Any other provider of either id
+        // stays and refuses below. Read only for a jar that names a MixinExtras id.
+        if crate::mixin::mixinextras_provider(jar.fabric_id.as_deref(), &jar.fabric_provides)
+            .is_some()
+            && crate::mixin::fabric_metadata(&file.to_string_lossy())
+                .is_ok_and(|metadata| crate::mixin::dropped_for_builtin(&metadata))
+        {
+            fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            continue;
+        }
         // lazyjars: the same jar, read again from the private copy just written so its entries
         // stay on disk there. It is identified by its bytes exactly as discovery's copy is, and
         // the copy lives in `archives`, which the plan keeps through the last callback and the
@@ -1316,6 +1328,593 @@ mod tests {
             "entrypoints":{"main":["x.Main"]}}),
         );
         assert_eq!(staged(&[plain]), Ok(()));
+    }
+
+    /// One `nested_mixinextras_*` scenario: a mods folder, the id whose selection matters, the
+    /// line Fabric Loader 0.20.1's resolver gives for it (`<version> root|nested`, `none`, or
+    /// `error`; `tests/oracle/JijOracle.java`), and whether Decaf launches it (the builtin
+    /// 0.5.5 runs, the nested copies are dropped) or refuses at resolve.
+    struct JijCase {
+        name: &'static str,
+        watch: &'static str,
+        fabric: &'static str,
+        decaf_runs: bool,
+        jars: Vec<(&'static str, Vec<u8>)>,
+    }
+
+    /// hotspot-mixinextras-jij: the shapes checked against the real resolver. Decaf runs only
+    /// where Fabric provably keeps its own 0.5.5; every other row refuses (some, marked, where
+    /// Fabric would also keep 0.5.5 but the shape is outside the allow-list).
+    fn jij_cases() -> Vec<JijCase> {
+        const ALIAS: &str = "com_github_llamalad7_mixinextras";
+        let leaf = |metadata: Value| archive(metadata, &[]);
+        let nest = |mut metadata: Value, children: &[(&str, &[u8])]| {
+            let jars: Vec<Value> = children
+                .iter()
+                .map(|(name, _)| json!({"file": format!("META-INF/jars/{name}.jar")}))
+                .collect();
+            metadata["jars"] = Value::Array(jars);
+            let paths: Vec<String> = children
+                .iter()
+                .map(|(name, _)| format!("META-INF/jars/{name}.jar"))
+                .collect();
+            let files: Vec<(&str, &[u8])> = paths
+                .iter()
+                .zip(children)
+                .map(|(path, (_, bytes))| (path.as_str(), *bytes))
+                .collect();
+            archive(metadata, &files)
+        };
+        let mx = |version: &str| {
+            leaf(json!({"schemaVersion":1,"id":"mixinextras","version":version,"provides":[ALIAS]}))
+        };
+        let mx_bare =
+            |version: &str| leaf(json!({"schemaVersion":1,"id":"mixinextras","version":version}));
+        let user = |id: &str, extra: Value, children: &[(&str, &[u8])]| {
+            let mut metadata = json!({"schemaVersion":1,"id":id,"version":"1.0.0"});
+            for (key, value) in extra.as_object().unwrap() {
+                metadata[key] = value.clone();
+            }
+            nest(metadata, children)
+        };
+        // Every folder also holds a plain mod with the launch's entrypoint.
+        let host = leaf(
+            json!({"schemaVersion":1,"id":"host_mod","version":"1.0.0","entrypoints":{"main":["x.Main"]}}),
+        );
+        let case = |name, watch, fabric, decaf_runs, mut jars: Vec<(&'static str, Vec<u8>)>| {
+            jars.push(("host_mod", host.clone()));
+            JijCase {
+                name,
+                watch,
+                fabric,
+                decaf_runs,
+                jars,
+            }
+        };
+        let none = json!({});
+        let real_054 = leaf(
+            json!({"schemaVersion":1,"id":"mixinextras","provides":[ALIAS],"version":"0.5.4",
+            "environment":"*","mixins":["mixinextras.init.mixins.json"],"depends":{"fabricloader":">=0.14.25"}}),
+        );
+        let inner = leaf(json!({"schemaVersion":1,"id":"inner","version":"1.0.0"}));
+        vec![
+            // (a), (b): older nested copies give way to the loader's own 0.5.5.
+            case(
+                "a_054_alias",
+                "mixinextras",
+                "0.5.5 nested",
+                true,
+                vec![(
+                    "mod_a",
+                    user("mod_a", none.clone(), &[("mx", &mx("0.5.4"))]),
+                )],
+            ),
+            case(
+                "a_054_noalias",
+                "mixinextras",
+                "0.5.5 nested",
+                true,
+                vec![(
+                    "mod_a",
+                    user("mod_a", none.clone(), &[("mx", &mx_bare("0.5.4"))]),
+                )],
+            ),
+            case(
+                "a_041_alias",
+                "mixinextras",
+                "0.5.5 nested",
+                true,
+                vec![(
+                    "mod_a",
+                    user("mod_a", none.clone(), &[("mx", &mx("0.4.1"))]),
+                )],
+            ),
+            case(
+                "a_041_noalias",
+                "mixinextras",
+                "0.5.5 nested",
+                true,
+                vec![(
+                    "mod_a",
+                    user("mod_a", none.clone(), &[("mx", &mx_bare("0.4.1"))]),
+                )],
+            ),
+            case(
+                "a_054_deep",
+                "mixinextras",
+                "0.5.5 nested",
+                true,
+                vec![(
+                    "mod_a",
+                    user(
+                        "mod_a",
+                        none.clone(),
+                        &[("mid", &user("mid", none.clone(), &[("mx", &mx("0.5.4"))]))],
+                    ),
+                )],
+            ),
+            case(
+                "a_konkrete_054",
+                "mixinextras",
+                "0.5.5 nested",
+                true,
+                vec![("mod_a", user("mod_a", none.clone(), &[("mx", &real_054)]))],
+            ),
+            case(
+                "a_prerelease_055",
+                "mixinextras",
+                "0.5.5 nested",
+                true,
+                vec![(
+                    "mod_a",
+                    user("mod_a", none.clone(), &[("mx", &mx("0.5.5-beta.1"))]),
+                )],
+            ),
+            case(
+                "a_old_needs_more",
+                "mixinextras",
+                "0.5.5 nested",
+                true,
+                vec![(
+                    "mod_a",
+                    user(
+                        "mod_a",
+                        none.clone(),
+                        &[(
+                            "mx",
+                            &leaf(
+                                json!({"schemaVersion":1,"id":"mixinextras","version":"0.5.4","provides":[ALIAS],"depends":{"fabricloader":">=99"}}),
+                            ),
+                        )],
+                    ),
+                )],
+            ),
+            case(
+                "b_two_old",
+                "mixinextras",
+                "0.5.5 nested",
+                true,
+                vec![
+                    (
+                        "mod_a",
+                        user("mod_a", none.clone(), &[("mx", &mx("0.5.4"))]),
+                    ),
+                    (
+                        "mod_b",
+                        user("mod_b", none.clone(), &[("mx", &mx("0.4.1"))]),
+                    ),
+                ],
+            ),
+            case(
+                "b_two_same",
+                "mixinextras",
+                "0.5.5 nested",
+                true,
+                vec![
+                    (
+                        "mod_a",
+                        user("mod_a", none.clone(), &[("mx", &mx("0.5.4"))]),
+                    ),
+                    (
+                        "mod_b",
+                        user("mod_b", none.clone(), &[("mx", &mx("0.5.4"))]),
+                    ),
+                ],
+            ),
+            case(
+                "c_ge054",
+                "mixinextras",
+                "0.5.5 nested",
+                true,
+                vec![
+                    (
+                        "mod_a",
+                        user("mod_a", none.clone(), &[("mx", &mx("0.5.4"))]),
+                    ),
+                    (
+                        "mod_c",
+                        user("mod_c", json!({"depends":{"mixinextras":">=0.5.4"}}), &[]),
+                    ),
+                ],
+            ),
+            // (c): a range only the older copy satisfies selects it, or fails.
+            case(
+                "c_lt055",
+                "mixinextras",
+                "0.5.4 nested",
+                false,
+                vec![
+                    (
+                        "mod_a",
+                        user("mod_a", none.clone(), &[("mx", &mx("0.5.4"))]),
+                    ),
+                    (
+                        "mod_c",
+                        user("mod_c", json!({"depends":{"mixinextras":"<0.5.5"}}), &[]),
+                    ),
+                ],
+            ),
+            case(
+                "c_eq054",
+                "mixinextras",
+                "0.5.4 nested",
+                false,
+                vec![
+                    (
+                        "mod_a",
+                        user("mod_a", none.clone(), &[("mx", &mx("0.5.4"))]),
+                    ),
+                    (
+                        "mod_c",
+                        user("mod_c", json!({"depends":{"mixinextras":"0.5.4"}}), &[]),
+                    ),
+                ],
+            ),
+            case(
+                "c_alias_lt055",
+                "mixinextras",
+                "0.5.4 nested",
+                false,
+                vec![
+                    (
+                        "mod_a",
+                        user("mod_a", none.clone(), &[("mx", &mx("0.5.4"))]),
+                    ),
+                    (
+                        "mod_c",
+                        user("mod_c", json!({"depends":{ALIAS:"<0.5.5"}}), &[]),
+                    ),
+                ],
+            ),
+            case(
+                "c_self_lt055",
+                "mixinextras",
+                "0.5.4 nested",
+                false,
+                vec![(
+                    "mod_a",
+                    user(
+                        "mod_a",
+                        json!({"depends":{"mixinextras":"<0.5.5"}}),
+                        &[("mx", &mx("0.5.4"))],
+                    ),
+                )],
+            ),
+            case(
+                "c_lt055_alone",
+                "mixinextras",
+                "error",
+                false,
+                vec![(
+                    "mod_c",
+                    user("mod_c", json!({"depends":{"mixinextras":"<0.5.5"}}), &[]),
+                )],
+            ),
+            // (d): a copy at or above 0.5.5.
+            case(
+                "d_090",
+                "mixinextras",
+                "0.9.0 nested",
+                false,
+                vec![(
+                    "mod_a",
+                    user("mod_a", none.clone(), &[("mx", &mx("0.9.0"))]),
+                )],
+            ),
+            case(
+                "d_055",
+                "mixinextras",
+                "0.5.5 nested",
+                false,
+                vec![(
+                    "mod_a",
+                    user("mod_a", none.clone(), &[("mx", &mx("0.5.5"))]),
+                )],
+            ),
+            // (e): breaks.
+            case(
+                "e_breaks_055",
+                "mixinextras",
+                "0.5.4 nested",
+                false,
+                vec![
+                    (
+                        "mod_a",
+                        user("mod_a", none.clone(), &[("mx", &mx("0.5.4"))]),
+                    ),
+                    (
+                        "mod_e",
+                        user("mod_e", json!({"breaks":{"mixinextras":"0.5.5"}}), &[]),
+                    ),
+                ],
+            ),
+            case(
+                "e_breaks_055_alone",
+                "mixinextras",
+                "none",
+                false,
+                vec![(
+                    "mod_e",
+                    user("mod_e", json!({"breaks":{"mixinextras":"0.5.5"}}), &[]),
+                )],
+            ),
+            case(
+                "e_breaks_alias",
+                "mixinextras",
+                "none",
+                false,
+                vec![
+                    (
+                        "mod_a",
+                        user("mod_a", none.clone(), &[("mx", &mx("0.5.4"))]),
+                    ),
+                    (
+                        "mod_e",
+                        user("mod_e", json!({"breaks":{ALIAS:">=0.5.0"}}), &[]),
+                    ),
+                ],
+            ),
+            // A top-level copy beats the builtin one whatever its version.
+            case(
+                "f_root_054",
+                "mixinextras",
+                "0.5.4 root",
+                false,
+                vec![("mx", mx("0.5.4"))],
+            ),
+            // Another id providing MixinExtras.
+            case(
+                "g_fake_root",
+                "mixinextras",
+                "none",
+                false,
+                vec![(
+                    "fake_mx",
+                    user("fake_mx", json!({"provides":["mixinextras"]}), &[]),
+                )],
+            ),
+            // Fabric keeps 0.5.5 here, but the shape is outside the allow-list: refused.
+            case(
+                "g_fake_nested",
+                "mixinextras",
+                "0.5.5 nested",
+                false,
+                vec![(
+                    "mod_a",
+                    user(
+                        "mod_a",
+                        none.clone(),
+                        &[(
+                            "fk",
+                            &leaf(
+                                json!({"schemaVersion":1,"id":"fake_mx","version":"0.1.0","provides":["mixinextras"]}),
+                            ),
+                        )],
+                    ),
+                )],
+            ),
+            case(
+                "g_extra_provides_unused",
+                "mixinextras",
+                "0.5.5 nested",
+                false,
+                vec![(
+                    "mod_a",
+                    user(
+                        "mod_a",
+                        none.clone(),
+                        &[(
+                            "mx",
+                            &leaf(
+                                json!({"schemaVersion":1,"id":"mixinextras","version":"0.5.4","provides":[ALIAS,"extra_api"]}),
+                            ),
+                        )],
+                    ),
+                )],
+            ),
+            // An older copy that would load more wins: its own nested jars, or a needed alias.
+            case(
+                "h_old_nests",
+                "mixinextras",
+                "0.5.4 nested",
+                false,
+                vec![(
+                    "mod_a",
+                    user(
+                        "mod_a",
+                        none.clone(),
+                        &[(
+                            "mx",
+                            &nest(
+                                json!({"schemaVersion":1,"id":"mixinextras","version":"0.5.4","provides":[ALIAS]}),
+                                &[("inner", &inner)],
+                            ),
+                        )],
+                    ),
+                )],
+            ),
+            case(
+                "h_old_extra_provides",
+                "mixinextras",
+                "0.5.4 nested",
+                false,
+                vec![
+                    (
+                        "mod_a",
+                        user(
+                            "mod_a",
+                            none.clone(),
+                            &[(
+                                "mx",
+                                &leaf(
+                                    json!({"schemaVersion":1,"id":"mixinextras","version":"0.5.4","provides":[ALIAS,"extra_api"]}),
+                                ),
+                            )],
+                        ),
+                    ),
+                    (
+                        "mod_z",
+                        user("mod_z", json!({"depends":{"extra_api":"*"}}), &[]),
+                    ),
+                ],
+            ),
+            // The same holds for any library: Decaf's nested selection refuses it.
+            case(
+                "x_lib_old_nests",
+                "libx",
+                "1.0.0 nested",
+                false,
+                vec![
+                    (
+                        "mod_a",
+                        user(
+                            "mod_a",
+                            none.clone(),
+                            &[(
+                                "lib",
+                                &leaf(json!({"schemaVersion":1,"id":"libx","version":"2.0.0"})),
+                            )],
+                        ),
+                    ),
+                    (
+                        "mod_b",
+                        user(
+                            "mod_b",
+                            none.clone(),
+                            &[(
+                                "lib",
+                                &nest(
+                                    json!({"schemaVersion":1,"id":"libx","version":"1.0.0"}),
+                                    &[("inner", &inner)],
+                                ),
+                            )],
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    }
+
+    /// Write a case's jars to `<dir>/<name>/mods` and return their paths, sorted.
+    fn jij_folder(dir: &Archives, case: &JijCase) -> Vec<String> {
+        let mods = dir.0.join(case.name).join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let mut paths: Vec<String> = case
+            .jars
+            .iter()
+            .map(|(name, bytes)| {
+                let path = mods.join(format!("{name}.jar"));
+                fs::write(&path, bytes).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// hotspot-mixinextras-jij: Decaf launches exactly the cases where Fabric Loader 0.20.1
+    /// keeps its own MixinExtras 0.5.5, with every nested copy dropped (no selected jar is a
+    /// `mixinextras`), and refuses the rest at resolve.
+    #[test]
+    fn nested_mixinextras_gives_way_to_the_builtin_only_where_fabric_proves_it() {
+        let dir = Archives::new().unwrap();
+        for case in jij_cases() {
+            if case.decaf_runs {
+                assert_eq!(
+                    case.fabric, "0.5.5 nested",
+                    "{}: Decaf may run only Fabric's 0.5.5",
+                    case.name
+                );
+            }
+            let paths = jij_folder(&dir, &case);
+            match prepare_staged(&paths, "main", &[]) {
+                Ok((_, _, plan)) => {
+                    assert!(case.decaf_runs, "{}: launched, must refuse", case.name);
+                    for path in &plan.paths {
+                        let metadata = crate::mixin::fabric_metadata(path).unwrap();
+                        assert_ne!(
+                            metadata["id"], "mixinextras",
+                            "{}: {path} selected",
+                            case.name
+                        );
+                    }
+                }
+                Err(refusal) => {
+                    assert!(
+                        !case.decaf_runs,
+                        "{}: refused, must run: {} {}",
+                        case.name, refusal.stage, refusal.reason
+                    );
+                    assert_eq!(
+                        refusal.stage, "resolve",
+                        "{}: {}",
+                        case.name, refusal.reason
+                    );
+                }
+            }
+        }
+    }
+
+    /// The `fabric` column above against the real Fabric Loader 0.20.1 resolver
+    /// (`tests/oracle/JijOracle.java`: its discovery, the loader's own nested MixinExtras
+    /// 0.5.5 included, then `ModResolver.resolve`). Needs `DECAF_FABRIC_LOADER_JAR` and
+    /// `DECAF_FABRIC_ASM_CP` (ASM 9, which the loader links against) and `java`. Pure loader
+    /// code: no game classes, no network.
+    #[test]
+    #[ignore = "needs DECAF_FABRIC_LOADER_JAR, DECAF_FABRIC_ASM_CP and java"]
+    fn nested_mixinextras_table_is_fabric_loaders_answer() {
+        let loader = std::env::var("DECAF_FABRIC_LOADER_JAR").expect("DECAF_FABRIC_LOADER_JAR");
+        let asm = std::env::var("DECAF_FABRIC_ASM_CP").expect("DECAF_FABRIC_ASM_CP");
+        let source =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/JijOracle.java");
+        let dir = Archives::new().unwrap();
+        for case in jij_cases() {
+            jij_folder(&dir, &case);
+            let output = std::process::Command::new("java")
+                .arg("-cp")
+                .arg(format!("{loader}:{asm}"))
+                .arg(&source)
+                .arg(dir.0.join(case.name).join("mods"))
+                .output()
+                .expect("run java");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{}: {stdout}{}",
+                case.name,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let answer = if stdout.starts_with("error") {
+                "error".to_owned()
+            } else {
+                stdout
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&format!("{} ", case.watch)))
+                    .unwrap_or("none")
+                    .to_owned()
+            };
+            assert_eq!(answer, case.fabric, "{}: {stdout}", case.name);
+        }
     }
 
     #[test]
