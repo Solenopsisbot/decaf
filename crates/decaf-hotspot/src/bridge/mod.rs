@@ -3806,6 +3806,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::DfuEither
             | HostKind::NeoForgeModInfo
             | HostKind::RegistryHolder
+            | HostKind::ArtifactVersion
     )
 }
 
@@ -5456,6 +5457,7 @@ mod lock_tests {
             HostKind::FabricVersion,
             HostKind::NeoForgeModInfo,
             HostKind::RegistryHolder,
+            HostKind::ArtifactVersion,
         ] {
             assert!(
                 super::requires_exact_shim(kind),

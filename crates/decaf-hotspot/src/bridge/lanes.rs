@@ -193,7 +193,11 @@ macro_rules! lane {
                         let consumer = if consumer_id == 0 {
                             jni::objects::JObject::null()
                         } else {
-                            object_for_id(env, consumer_id)?
+                            let obj = object_for_id(env, consumer_id)?;
+                            if obj.is_null() {
+                                return Err(Fail::Refuse("stale consumer handle".into()));
+                            }
+                            obj
                         };
                         return Ok(Produced::ConfigureSpec(super::ConfigureSpec::new(
                             builder, consumer,

@@ -3662,18 +3662,27 @@ public final class Identifier implements Comparable<Identifier> {
             .into(),
         ),
         (
-            "net/minecraft/core/BlockPos.java".into(),
+            "net/minecraft/core/Vec3i.java".into(),
             r#"package net.minecraft.core;
-import com.mojang.serialization.Codec;
-public class BlockPos {
-    public static final Codec<BlockPos> CODEC = null;
-    public BlockPos(int x, int y, int z) { throw new AssertionError(); }
+public class Vec3i implements Comparable<Vec3i> {
+    public Vec3i(int x, int y, int z) { throw new AssertionError(); }
     public int getX() { throw new AssertionError(); }
     public int getY() { throw new AssertionError(); }
     public int getZ() { throw new AssertionError(); }
+    @Override public int compareTo(Vec3i o) { throw new AssertionError(); }
     @Override public String toString() { throw new AssertionError(); }
     @Override public boolean equals(Object o) { throw new AssertionError(); }
     @Override public int hashCode() { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/core/BlockPos.java".into(),
+            r#"package net.minecraft.core;
+import com.mojang.serialization.Codec;
+public class BlockPos extends Vec3i {
+    public static final Codec<BlockPos> CODEC = null;
+    public BlockPos(int x, int y, int z) { super(x, y, z); throw new AssertionError(); }
 }"#
             .into(),
         ),
@@ -3738,7 +3747,12 @@ public class T1Exact {
         check("String[comapFlatMapped]".equals(idCodec.toString()),
             "Identifier.CODEC toString=" + idCodec.toString());
         check(idCodec.equals(Identifier.CODEC), "Identifier.CODEC reflexive");
-        check(idCodec.fieldOf("id") != null && idCodec.listOf() != null, "Identifier.CODEC combinators");
+        check(idCodec.fieldOf("id") != null && idCodec.optionalFieldOf("id") != null
+            && idCodec.listOf() != null, "Identifier.CODEC fieldOf/optionalFieldOf/listOf");
+        Codec<String> idXmap = idCodec.xmap(Identifier::toString, Identifier::parse);
+        check("minecraft:stone".equals(idXmap.parse(JsonOps.INSTANCE, new JsonPrimitive("stone")).getOrThrow()),
+            "Identifier.CODEC xmap");
+        check(idCodec.dispatch(id -> id, id -> Identifier.CODEC.fieldOf("v")) != null, "Identifier.CODEC dispatch");
 
         DataResult<Identifier> parsedId = idCodec.parse(JsonOps.INSTANCE, new JsonPrimitive("minecraft:stone"));
         check(parsedId.lifecycle() == Lifecycle.stable(), "Identifier.CODEC lifecycle=" + parsedId.lifecycle());
@@ -3748,19 +3762,84 @@ public class T1Exact {
         DataResult<JsonElement> encId = idCodec.encodeStart(JsonOps.INSTANCE, stone);
         check("minecraft:stone".equals(encId.getOrThrow().getAsString()), "encoded Identifier=" + encId);
 
-        DataResult<Identifier> badPath = idCodec.parse(JsonOps.INSTANCE, new JsonPrimitive("minecraft:Bad"));
-        check(badPath.isError(), "bad path must error");
-        check(
-            "Not a valid resource location: minecraft:Bad Non [a-z0-9/._-] character in path of location: minecraft:Bad"
-                .equals(badPath.error().orElseThrow().message()),
-            "bad path msg=" + badPath.error().orElseThrow().message()
-        );
-        DataResult<Identifier> badNs = idCodec.parse(JsonOps.INSTANCE, new JsonPrimitive("Bad:stone"));
-        check(
-            "Not a valid resource location: Bad:stone Non [a-z0-9_.-] character in namespace of identifier: Bad:stone"
-                .equals(badNs.error().orElseThrow().message()),
-            "bad ns msg=" + badNs.error().orElseThrow().message()
-        );
+        // Oracle-verified MC 26.3 (server-26.3.jar) accepted Identifier.CODEC edge inputs.
+        String[][] acceptedIdCases = {
+            { "", "minecraft:" },
+            { ":", "minecraft:" },
+            { ":foo", "minecraft:foo" },
+            { "foo:", "foo:" },
+            { "a:..", "a:.." },
+        };
+        for (String[] pair : acceptedIdCases) {
+            Identifier parsed = idCodec.parse(JsonOps.INSTANCE, new JsonPrimitive(pair[0])).getOrThrow();
+            check(pair[1].equals(parsed.toString()),
+                "accepted edge input " + pair[0] + " -> " + parsed);
+        }
+
+        // Oracle-verified MC 26.3 (server-26.3.jar + commons-lang3 StringEscapeUtils.escapeJava)
+        // rejected Identifier.CODEC inputs and exact error strings.
+        String[][] rejectedIdCases = {
+            {
+                "minecraft:Bad",
+                "Not a valid resource location: minecraft:Bad Non [a-z0-9/._-] character in path of location: minecraft:Bad"
+            },
+            {
+                "Bad:stone",
+                "Not a valid resource location: Bad:stone Non [a-z0-9_.-] character in namespace of identifier: Bad:stone"
+            },
+            {
+                "..:foo",
+                "Not a valid resource location: ..:foo Non [a-z0-9_.-] character in namespace of identifier: ..:foo"
+            },
+            {
+                ":Bad",
+                "Not a valid resource location: :Bad Non [a-z0-9/._-] character in path of location: minecraft:Bad"
+            },
+            {
+                "a:b:c",
+                "Not a valid resource location: a:b:c Non [a-z0-9/._-] character in path of location: a:b:c"
+            },
+            {
+                "a:\u0000",
+                "Not a valid resource location: a:\u0000 Non [a-z0-9/._-] character in path of location: a:\\u0000"
+            },
+            {
+                "a:\u007f",
+                "Not a valid resource location: a:\u007f Non [a-z0-9/._-] character in path of location: a:\u007f"
+            },
+            {
+                "a:\u0080",
+                "Not a valid resource location: a:\u0080 Non [a-z0-9/._-] character in path of location: a:\\u0080"
+            },
+            {
+                "a:\"",
+                "Not a valid resource location: a:\" Non [a-z0-9/._-] character in path of location: a:\\\""
+            },
+            {
+                "a:\\",
+                "Not a valid resource location: a:\\ Non [a-z0-9/._-] character in path of location: a:\\\\"
+            },
+            {
+                "a:\uD83D\uDE00",
+                "Not a valid resource location: a:\uD83D\uDE00 Non [a-z0-9/._-] character in path of location: a:\\uD83D\\uDE00"
+            },
+        };
+        for (String[] pair : rejectedIdCases) {
+            DataResult<Identifier> res = idCodec.parse(JsonOps.INSTANCE, new JsonPrimitive(pair[0]));
+            check(res.isError(), "must reject " + pair[0]);
+            String got = res.error().orElseThrow().message();
+            check(pair[1].equals(got), "error mismatch for " + pair[0] + ": expected=" + pair[1] + " got=" + got);
+        }
+
+        // Oracle-verified MC 26.3: Identifier.CODEC.encodeStart(ops, null) throws NPE with null message
+        // (matching `Identifier::toString` method reference).
+        boolean idNullNpe = false;
+        try {
+            idCodec.encodeStart(JsonOps.INSTANCE, null);
+        } catch (NullPointerException expected) {
+            idNullNpe = expected.getMessage() == null;
+        }
+        check(idNullNpe, "Identifier.CODEC.encodeStart(ops, null) must throw NPE with null message");
 
         // 2. BlockPos.CODEC: real DFU Codec$1, exact toString, valid + short + long partial parse, encode.
         Codec<BlockPos> posCodec = BlockPos.CODEC;
@@ -3778,6 +3857,18 @@ public class T1Exact {
         check(encodedPos.size() == 3 && encodedPos.get(0).getAsInt() == 1
             && encodedPos.get(1).getAsInt() == -2 && encodedPos.get(2).getAsInt() == 3,
             "encoded BlockPos=" + encodedPos);
+
+        // Oracle-verified MC 26.3 / JDK 25: BlockPos.CODEC.encodeStart(ops, null) throws helpful NPE.
+        String posNullMsg = null;
+        try {
+            posCodec.encodeStart(JsonOps.INSTANCE, null);
+        } catch (NullPointerException expected) {
+            posNullMsg = expected.getMessage();
+        }
+        check(
+            "Cannot invoke \"net.minecraft.core.BlockPos.getX()\" because \"pos\" is null".equals(posNullMsg),
+            "BlockPos.CODEC.encodeStart(ops, null) NPE msg=" + posNullMsg
+        );
 
         JsonArray arr2 = new JsonArray();
         arr2.add(1); arr2.add(2);
@@ -3809,7 +3900,12 @@ public class T1Exact {
             "posInt(0) msg");
 
         // 4. Static DFU Codec.* fields match real parent static singletons by identity.
-        check(Codec.STRING == Codec.STRING && "String".equals(Codec.STRING.toString()), "Codec.STRING");
+        check(Codec.BOOL != null && "Bool".equals(Codec.BOOL.toString()), "Codec.BOOL");
+        check(Codec.INT != null && "Int".equals(Codec.INT.toString()), "Codec.INT");
+        check(Codec.STRING != null && "String".equals(Codec.STRING.toString()), "Codec.STRING");
+        check(Codec.PASSTHROUGH != null && "passthrough".equals(Codec.PASSTHROUGH.toString()), "Codec.PASSTHROUGH");
+        check(Codec.EMPTY != null && "com.mojang.serialization.MapCodec$10".equals(Codec.EMPTY.getClass().getName()),
+            "Codec.EMPTY class=" + Codec.EMPTY.getClass().getName());
 
         // 5. Session GC pinning under -Xmx64m without System.gc().
         int idHash = System.identityHashCode(idCodec);
@@ -4060,6 +4156,110 @@ public class T2Mod {
         hs["bridge_refusals"].as_array().unwrap().is_empty(),
         "T2 ModInfo expected zero bridge refusals: {hs}"
     );
+
+    // R11 NB3 guard: even when `org.apache.maven.artifact.versioning.ArtifactVersion` IS present
+    // on the parent classpath (simulating shipping maven-artifact-3.10.0.jar), `HostKind::ArtifactVersion`
+    // is gated by `requires_exact_shim`, so `IModInfo#getVersion()` MUST return a counted `#705`
+    // placeholder and NEVER synthesize an inexact `ArtifactVersion$$Carrier`.
+    let maven_dir = s.dir.join("r11-nb3-maven-lib");
+    let _ = fs::remove_dir_all(&maven_dir);
+    let maven_src = maven_dir.join("src");
+    let maven_classes = maven_dir.join("classes");
+    fs::create_dir_all(&maven_classes).unwrap();
+    let av_java = write_file(
+        &maven_src.join("org/apache/maven/artifact/versioning/ArtifactVersion.java"),
+        "package org.apache.maven.artifact.versioning; public interface ArtifactVersion extends Comparable<ArtifactVersion> { int getMajorVersion(); }",
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-d"])
+        .arg(&maven_classes)
+        .arg(&av_java));
+    let maven_jar = maven_dir.join("maven-artifact-stub.jar");
+    run(Command::new("jar")
+        .arg("cf")
+        .arg(&maven_jar)
+        .arg("-C")
+        .arg(&maven_classes)
+        .arg("."));
+
+    let mut api_with_ver = api_files;
+    api_with_ver[2] = (
+        "net/neoforged/neoforgespi/language/IModInfo.java".into(),
+        r#"package net.neoforged.neoforgespi.language;
+import org.apache.maven.artifact.versioning.ArtifactVersion;
+public interface IModInfo extends IConfigurable {
+    String getModId();
+    String getDisplayName();
+    ArtifactVersion getVersion();
+}"#
+        .into(),
+    );
+    api_with_ver[3] = (
+        "net/neoforged/fml/loading/moddiscovery/ModInfo.java".into(),
+        r#"package net.neoforged.fml.loading.moddiscovery;
+import net.neoforged.neoforgespi.language.IConfigurable;
+import net.neoforged.neoforgespi.language.IModInfo;
+import org.apache.maven.artifact.versioning.ArtifactVersion;
+public class ModInfo implements IModInfo, IConfigurable {
+    public String getModId() { throw new AssertionError(); }
+    public String getDisplayName() { throw new AssertionError(); }
+    public ArtifactVersion getVersion() { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+}"#
+        .into(),
+    );
+    let (ver_api, ver_shims, ver_facts) = build_full_shim_surface(
+        s,
+        "r11-nb3-modinfo-ver",
+        std::slice::from_ref(&maven_jar),
+        &api_with_ver,
+    );
+    let ver_mod = build_mod_jar_with_cp(
+        &s.dir.join("r11-nb3-modinfo-ver"),
+        "r11_nb3_mod",
+        &[ver_api, maven_jar.clone()],
+        "neoforge",
+        "probe/Nb3Mod.java",
+        r#"package probe;
+import net.neoforged.fml.ModList;
+import net.neoforged.fml.common.Mod;
+import org.apache.maven.artifact.versioning.ArtifactVersion;
+
+@Mod("r11_nb3_mod")
+public class Nb3Mod {
+    public Nb3Mod() {
+        ArtifactVersion v = ModList.get().getModContainerById("r11_nb3_mod").orElseThrow().getModInfo().getVersion();
+        throw new IllegalStateException("ArtifactVersion must refuse as #705 placeholder, got " + v.getClass().getName() + " / " + v);
+    }
+}"#,
+    );
+    let hs_nb3 = run_hotspot_full(
+        s,
+        "neoforge",
+        &ver_facts,
+        &[s.dir.join("runtime"), ver_shims, maven_jar],
+        "-Ddecaf.rewrite.cache=off",
+        &ver_mod,
+    );
+    let nb3_failed = hs_nb3["failed"].as_array().unwrap();
+    assert!(
+        !nb3_failed.is_empty(),
+        "R11 NB3: ArtifactVersion must refuse as counted placeholder: {hs_nb3}"
+    );
+    assert!(
+        !nb3_failed[0]
+            .as_str()
+            .unwrap_or("")
+            .contains("must refuse as #705 placeholder"),
+        "R11 NB3: ArtifactVersion leaked as carrier instead of refusing as #705 placeholder: {hs_nb3}"
+    );
+    assert!(
+        hotspot_counts(&hs_nb3)
+            .iter()
+            .any(|c| c.0.contains("ModInfo#getVersion(")),
+        "R11 NB3: ModInfo#getVersion must be counted: {:?}\nhs={hs_nb3}",
+        hotspot_counts(&hs_nb3)
+    );
 }
 
 /// R10 Target 3: `Holder$Reference` (under `sealed interface Holder permits Holder.Direct, Holder.Reference`)
@@ -4141,6 +4341,9 @@ public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
     }
     non-sealed class Reference<T> implements Holder<T> {
         public static <T> Reference<T> createStandAlone(HolderOwner<T> owner, ResourceKey<T> key) {
+            throw new AssertionError();
+        }
+        public static <T> Reference<T> createIntrusive(HolderOwner<T> owner, T value) {
             throw new AssertionError();
         }
         @Override public T value() { throw new AssertionError(); }
@@ -4234,27 +4437,50 @@ public class T3Mod {
         ResourceKey<SoundEvent> standKey = ResourceKey.create(
             Registries.SOUND_EVENT, Identifier.fromNamespaceAndPath("demo", "standalone"));
         Holder.Reference<SoundEvent> standalone = Holder.Reference.createStandAlone(null, standKey);
+        Holder.Reference<SoundEvent> standalone2 = Holder.Reference.createStandAlone(null, standKey);
         check(standalone.getClass() == Holder.Reference.class,
             "standalone Holder$Reference exact class=" + standalone.getClass().getName());
         check(!standalone.isBound(), "!standalone.isBound()");
         check(standalone.key().equals(standKey), "standalone.key()");
+        // R11 B1 (Fabric): two createStandAlone calls with the same arguments must produce
+        // distinct JVM objects (`!=`) and `Object.equals` returns `false`.
+        check(standalone != standalone2, "R11 B1: createStandAlone must allocate distinct objects");
+        check(!standalone.equals(standalone2), "R11 B1 (Fabric): distinct standalone holders !equals");
+        check(standalone.equals(standalone), "standalone reflexive equals");
+
+        // R11 B1 (Fabric): two createIntrusive calls with the same arguments must produce
+        // distinct JVM objects (`!=`) and `!equals` (both loaders return false).
+        Holder.Reference<String> intr1 = Holder.Reference.createIntrusive(null, "same-val");
+        Holder.Reference<String> intr2 = Holder.Reference.createIntrusive(null, "same-val");
+        check(intr1.getClass() == Holder.Reference.class, "intrusive exact class");
+        check(intr1 != intr2, "R11 B1: createIntrusive must allocate distinct objects");
+        check(!intr1.equals(intr2), "R11 B1 (Fabric): distinct intrusive holders !equals");
+        check(!intr1.equals(standalone), "R11 B1 (Fabric): intrusive != standalone");
+        check(intr1.equals(intr1), "intrusive reflexive equals");
 
         // 3. GC pinning: static SoundEvent and bound Holder$Reference survive GC; dynamic SoundEvent
-        //    and standalone Holder$Reference remain collectable.
+        //    and standalone/intrusive Holder$Reference remain collectable.
         int staticSoundHash = System.identityHashCode(staticSound);
         WeakReference<Object> staticSoundRef = new WeakReference<>(staticSound);
         WeakReference<Object> dynSoundRef = new WeakReference<>(dynSound);
         WeakReference<Object> boundRef = new WeakReference<>(bound);
         WeakReference<Object> standaloneRef = new WeakReference<>(standalone);
+        WeakReference<Object> intrusiveRef = new WeakReference<>(intr1);
         staticSound = null;
         dynSound = null;
         bound = null;
         standalone = null;
+        standalone2 = null;
+        intr1 = null;
+        intr2 = null;
 
         WeakReference<Object> control = new WeakReference<>(new byte[1024 * 1024]);
         List<byte[]> junk = new ArrayList<>();
         for (int round = 0; round < 12
-                && (control.get() != null || dynSoundRef.get() != null || standaloneRef.get() != null);
+                && (control.get() != null
+                    || dynSoundRef.get() != null
+                    || standaloneRef.get() != null
+                    || intrusiveRef.get() != null);
                 round++) {
             junk.clear();
             try {
@@ -4269,6 +4495,7 @@ public class T3Mod {
         check(control.get() == null, "allocation pressure must trigger real GC");
         check(dynSoundRef.get() == null, "dynamic SoundEvent must remain collectable");
         check(standaloneRef.get() == null, "standalone Holder$Reference must remain collectable");
+        check(intrusiveRef.get() == null, "intrusive Holder$Reference must remain collectable");
         check(System.identityHashCode(SoundEvents.STONE_BREAK) == staticSoundHash
                 && staticSoundRef.get() == SoundEvents.STONE_BREAK,
             "SoundEvents.STONE_BREAK identity survived GC");
@@ -4300,6 +4527,155 @@ public class T3Mod {
     assert!(
         hs["bridge_refusals"].as_array().unwrap().is_empty(),
         "T3 Holder/SoundEvent expected zero bridge refusals: {hs}"
+    );
+
+    // R11 B1 (NeoForge): NeoForge 26.3.0.101 patches `Holder$Reference` to override `equals(Object)`
+    // (bridge stub in 70d9b323f/neoforge). Two `createStandAlone` calls must be `!=`, two
+    // `createIntrusive` calls must be `!=` AND `!equals` (0 counts), and calling `s1.equals(s2)` on
+    // two distinct standalone holders sharing `(registry_key, id)` must be COUNTED (never wrong).
+    let mut nf_api = api_files;
+    nf_api.push((
+        "net/neoforged/fml/common/Mod.java".into(),
+        "package net.neoforged.fml.common; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Mod { String value(); }".into(),
+    ));
+    let holder_idx = nf_api
+        .iter()
+        .position(|(p, _)| p == "net/minecraft/core/Holder.java")
+        .unwrap();
+    nf_api[holder_idx] = (
+        "net/minecraft/core/Holder.java".into(),
+        r#"package net.minecraft.core;
+import java.util.Optional;
+import net.minecraft.resources.ResourceKey;
+public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
+    T value();
+    boolean isBound();
+    Optional<ResourceKey<T>> unwrapKey();
+    record Direct<T>(T value) implements Holder<T> {
+        @Override public boolean isBound() { throw new AssertionError(); }
+        @Override public Optional<ResourceKey<T>> unwrapKey() { throw new AssertionError(); }
+    }
+    non-sealed class Reference<T> implements Holder<T> {
+        public static <T> Reference<T> createStandAlone(HolderOwner<T> owner, ResourceKey<T> key) {
+            throw new AssertionError();
+        }
+        public static <T> Reference<T> createIntrusive(HolderOwner<T> owner, T value) {
+            throw new AssertionError();
+        }
+        @Override public T value() { throw new AssertionError(); }
+        @Override public boolean isBound() { throw new AssertionError(); }
+        @Override public Optional<ResourceKey<T>> unwrapKey() { throw new AssertionError(); }
+        public ResourceKey<T> key() { throw new AssertionError(); }
+        @Override public String toString() { throw new AssertionError(); }
+        @Override public boolean equals(Object o) { throw new AssertionError(); }
+        @Override public int hashCode() { throw new AssertionError(); }
+    }
+}"#
+        .into(),
+    );
+    let (nf_api_classes, nf_shims_jar, nf_facts) =
+        build_full_shim_surface(s, "r11-b1-nf-holder", &[], &nf_api);
+    let nf_clean_jar = build_mod_jar_with_cp(
+        &s.dir.join("r11-b1-nf-holder"),
+        "r11_b1_nf_clean",
+        std::slice::from_ref(&nf_api_classes),
+        "neoforge",
+        "probe/NfHolderClean.java",
+        r#"package probe;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.sounds.SoundEvent;
+import net.neoforged.fml.common.Mod;
+
+@Mod("r11_b1_nf_clean")
+public class NfHolderClean {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+
+    public NfHolderClean() {
+        ResourceKey<SoundEvent> k1 = ResourceKey.create(
+            Registries.SOUND_EVENT, Identifier.fromNamespaceAndPath("demo", "one"));
+        ResourceKey<SoundEvent> k2 = ResourceKey.create(
+            Registries.SOUND_EVENT, Identifier.fromNamespaceAndPath("demo", "two"));
+        Holder.Reference<SoundEvent> s1 = Holder.Reference.createStandAlone(null, k1);
+        Holder.Reference<SoundEvent> s2 = Holder.Reference.createStandAlone(null, k1);
+        Holder.Reference<SoundEvent> s3 = Holder.Reference.createStandAlone(null, k2);
+        check(s1 != s2, "R11 B1 (NeoForge): distinct createStandAlone must be !=");
+        check(!s1.equals(s3), "R11 B1 (NeoForge): distinct keys !equals");
+        check(s1.equals(s1), "R11 B1 (NeoForge): self equals");
+
+        Holder.Reference<String> i1 = Holder.Reference.createIntrusive(null, "v");
+        Holder.Reference<String> i2 = Holder.Reference.createIntrusive(null, "v");
+        check(i1 != i2, "R11 B1 (NeoForge): distinct createIntrusive must be !=");
+        check(!i1.equals(i2), "R11 B1 (NeoForge): distinct intrusive !equals");
+        check(!i1.equals(s1) && !s1.equals(i1), "R11 B1 (NeoForge): intrusive vs standalone !equals");
+        check(i1.equals(i1), "R11 B1 (NeoForge): intrusive self equals");
+    }
+}"#,
+    );
+    let hs_nf_clean = run_hotspot_full(
+        s,
+        "neoforge",
+        &nf_facts,
+        &[s.dir.join("runtime"), nf_shims_jar.clone()],
+        "-Ddecaf.rewrite.cache=off",
+        &nf_clean_jar,
+    );
+    assert_eq!(
+        hs_nf_clean["failed"],
+        serde_json::json!([]),
+        "R11 B1 NeoForge clean probe failed: {hs_nf_clean}"
+    );
+    assert!(
+        hotspot_counts(&hs_nf_clean).is_empty(),
+        "R11 B1 NeoForge clean probe counted unexpectedly: {:?}\nhs={hs_nf_clean}",
+        hotspot_counts(&hs_nf_clean)
+    );
+
+    // NeoForge same-key distinct standalone `s1.equals(s2)` must be counted (never silent wrong).
+    let nf_counted_jar = build_mod_jar_with_cp(
+        &s.dir.join("r11-b1-nf-holder"),
+        "r11_b1_nf_counted",
+        &[nf_api_classes],
+        "neoforge",
+        "probe/NfHolderCounted.java",
+        r#"package probe;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.sounds.SoundEvent;
+import net.neoforged.fml.common.Mod;
+
+@Mod("r11_b1_nf_counted")
+public class NfHolderCounted {
+    public static boolean SINK;
+    public NfHolderCounted() {
+        ResourceKey<SoundEvent> k = ResourceKey.create(
+            Registries.SOUND_EVENT, Identifier.fromNamespaceAndPath("demo", "same"));
+        Holder.Reference<SoundEvent> s1 = Holder.Reference.createStandAlone(null, k);
+        Holder.Reference<SoundEvent> s2 = Holder.Reference.createStandAlone(null, k);
+        SINK = s1.equals(s2);
+    }
+}"#,
+    );
+    let hs_nf_counted = run_hotspot_full(
+        s,
+        "neoforge",
+        &nf_facts,
+        &[s.dir.join("runtime"), nf_shims_jar],
+        "-Ddecaf.rewrite.cache=off",
+        &nf_counted_jar,
+    );
+    assert!(
+        hotspot_counts(&hs_nf_counted)
+            .iter()
+            .any(|c| c.0.contains("Holder$Reference#equals")),
+        "R11 B1 NeoForge same-key standalone equals must be counted: {:?}\nhs={hs_nf_counted}",
+        hotspot_counts(&hs_nf_counted)
     );
 }
 

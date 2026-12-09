@@ -13,38 +13,69 @@ use crate::dfu_either;
 use crate::host_ids;
 use crate::host_ref::{ClassHierarchy, HostKind, HostRef, Methods, Nested, exact_class_rules_out};
 use crate::{Host, MethodRef, NativeError, StdHost, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const OWNER: &str = "net/minecraft/core/Holder$Reference";
 const HOLDER: &str = "net/minecraft/core/Holder";
 const KIND: &str = "net/minecraft/core/Holder$Kind";
 const HOLDER_TYPES: &[&str] = &[OWNER, HOLDER, "java/lang/Object"];
 
+/// Per-allocation serial for unbound `Holder.Reference.createStandAlone` and
+/// `createIntrusive` calls: each call allocates a fresh `new Holder$Reference(...)`
+/// in MC 26.3 and NeoForge 26.3.0.101, so two calls with identical arguments must
+/// never alias to the same `HostRef` or JVM object.
+static NEXT_UNBOUND_HOLDER: AtomicU64 = AtomicU64::new(0);
+
 /// A holder reference is a concrete game object. Its object hash is the
-/// identity hash and therefore remains counted; the identity itself is exact
-/// because each observed registration carries one registry key and value.
-fn holder_with_owner(
+/// identity hash and therefore remains counted; bound/game-owned holders carry
+/// a canonical 6-element key per registration, while unbound `createStandAlone`
+/// and `createIntrusive` allocations append a unique per-allocation serial.
+fn holder_with_owner_serial(
     registry_key: Value,
     id: Value,
     value: Value,
     bound: bool,
     game_owned: bool,
     owner: Value,
+    serial: Option<u64>,
 ) -> Value {
-    Value::Host(HostRef::of_values(
-        HostKind::RegistryHolder,
-        &[
-            registry_key,
-            id,
-            value,
-            Value::Int(i32::from(bound)),
-            Value::Int(i32::from(game_owned)),
-            owner,
-        ],
-    ))
+    match serial {
+        Some(n) => Value::Host(HostRef::of_values(
+            HostKind::RegistryHolder,
+            &[
+                registry_key,
+                id,
+                value,
+                Value::Int(i32::from(bound)),
+                Value::Int(i32::from(game_owned)),
+                owner,
+                Value::Long(n as i64),
+            ],
+        )),
+        None => Value::Host(HostRef::of_values(
+            HostKind::RegistryHolder,
+            &[
+                registry_key,
+                id,
+                value,
+                Value::Int(i32::from(bound)),
+                Value::Int(i32::from(game_owned)),
+                owner,
+            ],
+        )),
+    }
 }
 
 fn holder(registry_key: Value, id: Value, value: Value, bound: bool, game_owned: bool) -> Value {
-    holder_with_owner(registry_key, id, value, bound, game_owned, Value::Ref(None))
+    holder_with_owner_serial(
+        registry_key,
+        id,
+        value,
+        bound,
+        game_owned,
+        Value::Ref(None),
+        None,
+    )
 }
 
 struct Parts {
@@ -63,8 +94,14 @@ fn parts(value: &Value) -> Option<Parts> {
     if handle.kind() != HostKind::RegistryHolder {
         return None;
     }
-    let [registry_key, id, value, bound, game_owned, owner] =
-        <[Value; 6]>::try_from(handle.values()?).ok()?;
+    let values = handle.values()?;
+    let [registry_key, id, value, bound, game_owned, owner] = match values.len() {
+        6 => <[Value; 6]>::try_from(values).ok()?,
+        7 if matches!(values[6], Value::Long(_)) => {
+            <[Value; 6]>::try_from(values[..6].to_vec()).ok()?
+        }
+        _ => return None,
+    };
     let id = host_ids::identifier_key(&id)?.to_owned();
     host_ids::resource_key_parts(&registry_key)?;
     let bound = match bound {
@@ -184,13 +221,15 @@ pub(crate) fn registered_id(value: &Value) -> Option<String> {
 
 fn reference_from_key(key: &Value, value: Value, bound: bool, owner: Value) -> Option<Value> {
     let (registry_key, id, _id_text) = key_parts(key)?;
-    Some(holder_with_owner(
+    let serial = (!bound).then(|| NEXT_UNBOUND_HOLDER.fetch_add(1, Ordering::Relaxed));
+    Some(holder_with_owner_serial(
         registry_key,
         id,
         value,
         bound,
         false,
         owner,
+        serial,
     ))
 }
 
@@ -208,13 +247,15 @@ fn owner_supported(owner: &Value) -> bool {
 }
 
 fn intrusive_holder(owner: Value, value: Value) -> Value {
-    holder_with_owner(
+    let serial = NEXT_UNBOUND_HOLDER.fetch_add(1, Ordering::Relaxed);
+    holder_with_owner_serial(
         Value::Ref(None),
         Value::Ref(None),
         value,
         false,
         false,
         owner,
+        Some(serial),
     )
 }
 
@@ -225,6 +266,14 @@ fn intrusive_value(value: &Value) -> Option<(Value, Value)> {
     if handle.kind() != HostKind::RegistryHolder {
         return None;
     }
+    let values = handle.values()?;
+    let arr = match values.len() {
+        6 => <[Value; 6]>::try_from(values).ok()?,
+        7 if matches!(values[6], Value::Long(_)) => {
+            <[Value; 6]>::try_from(values[..6].to_vec()).ok()?
+        }
+        _ => return None,
+    };
     let [
         Value::Ref(None),
         Value::Ref(None),
@@ -232,7 +281,7 @@ fn intrusive_value(value: &Value) -> Option<(Value, Value)> {
         Value::Int(0),
         Value::Int(0),
         owner,
-    ] = <[Value; 6]>::try_from(handle.values()?).ok()?
+    ] = arr
     else {
         return None;
     };
@@ -808,13 +857,20 @@ fn identity_equals(
             if handle.same_object(other) == Some(true) {
                 return Ok(Some(true));
             }
+            let lhs = Value::Host(handle.clone());
+            let rhs = Value::Host(other.clone());
+            // Two distinct intrusive holders (or an intrusive holder vs any distinct
+            // Holder$Reference) have `keyOrNull() == null`, so BOTH Vanilla/Fabric (`Object.equals`)
+            // and NeoForge (`if (ref.keyOrNull() == null || this.keyOrNull() == null) return false;`)
+            // return `false`.
+            if intrusive_value(&lhs).is_some() || intrusive_value(&rhs).is_some() {
+                return Ok(Some(false));
+            }
             // NeoForge 26.3.0.101 patches `Holder$Reference.equals` to compare `key()` across
             // `Holder$Reference` instances while Vanilla/Fabric inherits `Object.equals`. Count
-            // whenever two distinct `RegistryHolder`s share the same `(registry_key, id)`.
-            if let (Some(a), Some(b)) = (
-                parts(&Value::Host(handle.clone())),
-                parts(&Value::Host(other.clone())),
-            ) && a.registry_key == b.registry_key
+            // whenever two distinct keyed `RegistryHolder`s share the same `(registry_key, id)`.
+            if let (Some(a), Some(b)) = (parts(&lhs), parts(&rhs))
+                && a.registry_key == b.registry_key
                 && a.id == b.id
             {
                 return Ok(None);
@@ -1238,5 +1294,87 @@ mod tests {
             .unwrap(),
             Value::Int(1)
         );
+    }
+
+    #[test]
+    fn r11_b1_unbound_holders_carry_unique_serials_and_exact_intrusive_equals() {
+        let mut host = StdHost::new();
+        let key = crate::host_ids::resource_key_named("minecraft:item", "demo:foo");
+        let other_key = crate::host_ids::resource_key_named("minecraft:item", "demo:bar");
+        let standalone_m = MethodRef {
+            owner: OWNER.into(),
+            name: "createStandAlone".into(),
+            descriptor: "(Lnet/minecraft/core/HolderOwner;Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Holder$Reference;".into(),
+        };
+        let intrusive_m = MethodRef {
+            owner: OWNER.into(),
+            name: "createIntrusive".into(),
+            descriptor: "(Lnet/minecraft/core/HolderOwner;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;".into(),
+        };
+
+        let s1 = host
+            .invoke(&standalone_m, &[Value::Ref(None), key.clone()])
+            .unwrap();
+        let s2 = host
+            .invoke(&standalone_m, &[Value::Ref(None), key])
+            .unwrap();
+        let s3 = host
+            .invoke(&standalone_m, &[Value::Ref(None), other_key])
+            .unwrap();
+        let i1 = host
+            .invoke(
+                &intrusive_m,
+                &[Value::Ref(None), Value::Ref(Some("v".into()))],
+            )
+            .unwrap();
+        let i2 = host
+            .invoke(
+                &intrusive_m,
+                &[Value::Ref(None), Value::Ref(Some("v".into()))],
+            )
+            .unwrap();
+
+        let (
+            Value::Host(hs1),
+            Value::Host(hs2),
+            Value::Host(_hs3),
+            Value::Host(hi1),
+            Value::Host(hi2),
+        ) = (&s1, &s2, &s3, &i1, &i2)
+        else {
+            panic!("expected RegistryHolder handles");
+        };
+        // Every createStandAlone / createIntrusive call allocates a fresh distinct object.
+        assert_eq!(hs1.same_object(hs2), Some(false));
+        assert_eq!(hi1.same_object(hi2), Some(false));
+        assert!(!is_strongly_reachable(hs1));
+        assert!(!is_strongly_reachable(hi1));
+
+        struct DummyNested;
+        impl Nested for DummyNested {
+            fn hash(&mut self, _: &Value) -> Result<Option<i32>, NativeError> {
+                Ok(None)
+            }
+            fn equals(&mut self, _: &Value, _: &Value) -> Result<Option<bool>, NativeError> {
+                Ok(None)
+            }
+            fn text(&mut self, _: &Value) -> Result<Option<String>, NativeError> {
+                Ok(None)
+            }
+        }
+        let mut nested = DummyNested;
+        // Self-equality is true.
+        assert_eq!(identity_equals(hs1, &s1, &mut nested).unwrap(), Some(true));
+        assert_eq!(identity_equals(hi1, &i1, &mut nested).unwrap(), Some(true));
+        // Distinct intrusive holders return Some(false) on BOTH Fabric and NeoForge.
+        assert_eq!(identity_equals(hi1, &i2, &mut nested).unwrap(), Some(false));
+        assert_eq!(identity_equals(hi1, &s1, &mut nested).unwrap(), Some(false));
+        assert_eq!(identity_equals(hs1, &i1, &mut nested).unwrap(), Some(false));
+        // Distinct standalone holders with the SAME (registry_key, id) stay counted (None)
+        // because NeoForge patches equals to compare keys while Fabric inherits Object.equals.
+        assert_eq!(identity_equals(hs1, &s2, &mut nested).unwrap(), None);
+        // Distinct standalone holders with DIFFERENT keys return Some(false).
+        assert_eq!(identity_equals(hs1, &s3, &mut nested).unwrap(), Some(false));
+        assert!(host.unknown_host_calls().is_empty());
     }
 }

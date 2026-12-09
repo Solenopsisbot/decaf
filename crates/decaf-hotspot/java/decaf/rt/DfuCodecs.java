@@ -103,9 +103,9 @@ public final class DfuCodecs {
             Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
             if ("net/minecraft/util/ExtraCodecs".equals(owner)) {
                 return switch (name) {
-                    case "NON_NEGATIVE_INT" -> intRangeWithMessage(
+                    case "NON_NEGATIVE_INT" -> boundedIntCodec(
                             codecCls, dataResultCls, 0, Integer.MAX_VALUE, "Value must be non-negative: ");
-                    case "POSITIVE_INT" -> intRangeWithMessage(
+                    case "POSITIVE_INT" -> boundedIntCodec(
                             codecCls, dataResultCls, 1, Integer.MAX_VALUE, "Value must be positive: ");
                     default -> null;
                 };
@@ -123,10 +123,10 @@ public final class DfuCodecs {
     }
 
     /**
-     * Exact reproduction of MC 26.3 {@code ExtraCodecs.intRangeWithMessage(min, max, ...)}:
-     * {@code Codec.INT.validate(v -> v.compareTo(min) >= 0 && v.compareTo(max) <= 0 ? ... : ...)}.
+     * Bounded integer codec matching MC 26.3's {@code ExtraCodecs.NON_NEGATIVE_INT} and
+     * {@code ExtraCodecs.POSITIVE_INT}: {@code Codec.INT.validate(...)}.
      */
-    private static Object intRangeWithMessage(
+    private static Object boundedIntCodec(
             Class<?> codecCls,
             Class<?> dataResultCls,
             int min,
@@ -222,7 +222,8 @@ public final class DfuCodecs {
         Function<Object, Object> from = raw -> {
             Object pos = posCls.cast(raw);
             if (pos == null) {
-                throw new NullPointerException();
+                throw new NullPointerException(
+                        "Cannot invoke \"net.minecraft.core.BlockPos.getX()\" because \"pos\" is null");
             }
             int x = (Integer) invokeUnwrapped(getX, pos);
             int y = (Integer) invokeUnwrapped(getY, pos);
