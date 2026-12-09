@@ -830,7 +830,7 @@ public class Spy {
         }
         System.out.print(o);
     }
-}
+} // Spy: never a bare `}` at column 0 here, where tools/vendor_hotspot.py ends a test module
 "#,
         )
         .unwrap();
