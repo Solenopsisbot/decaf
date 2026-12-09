@@ -2328,7 +2328,7 @@ mod tests {
     /// `java`. Pure loader code: no game classes, no network.
     #[test]
     fn nested_mixinextras_table_is_fabric_loaders_answer() {
-        let cp = crate::loader::real::class_path().expect("the pinned Fabric resolver");
+        let cp = crate::loader::real::tests::class_path().expect("the pinned Fabric resolver");
         let source =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/JijOracle.java");
         let dir = Archives::new().unwrap();

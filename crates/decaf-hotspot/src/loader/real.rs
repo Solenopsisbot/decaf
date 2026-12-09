@@ -115,11 +115,6 @@ pub struct Selection {
     _folder: tempfile::TempDir,
 }
 
-/// The pinned class path from [`CLASS_PATH`], each entry checked against [`PINNED`].
-pub fn class_path() -> Result<String, String> {
-    checked(&class_path_value()?)
-}
-
 /// [`CLASS_PATH`]'s value, unchecked: for a caller that hands it to [`select_in_vm`], which
 /// checks each jar once as it makes its private copy (review round 4, NB4: no second read).
 pub fn class_path_value() -> Result<String, String> {
@@ -165,14 +160,6 @@ fn verified(value: &str) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
         jars.push((entry, bytes));
     }
     Ok(jars)
-}
-
-/// `value` as a resolver class path, if every entry is pinned and the loader is first.
-pub fn checked(value: &str) -> Result<String, String> {
-    let entries = verified(value)?;
-    let joined = std::env::join_paths(entries.iter().map(|(path, _)| path))
-        .map_err(|e| format!("{CLASS_PATH}: {e}"))?;
-    Ok(joined.to_string_lossy().into_owned())
 }
 
 /// The pinned jars of `value`, as private copies under `folder`: the bytes [`verified`] hashed,
@@ -562,6 +549,20 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
 pub(crate) mod tests {
     use super::*;
 
+    /// The pinned class path from [`CLASS_PATH`](super::CLASS_PATH), each entry checked against [`PINNED`](super::PINNED). The tests'
+    /// way in; a launch hands [`class_path_value`](super::class_path_value) to [`select_in_vm`](super::select_in_vm), which checks it once.
+    pub(crate) fn class_path() -> Result<String, String> {
+        checked(&class_path_value()?)
+    }
+
+    /// `value` as a resolver class path, if every entry is pinned and the loader is first.
+    pub(crate) fn checked(value: &str) -> Result<String, String> {
+        let entries = verified(value)?;
+        let joined = std::env::join_paths(entries.iter().map(|(path, _)| path))
+            .map_err(|e| format!("{CLASS_PATH}: {e}"))?;
+        Ok(joined.to_string_lossy().into_owned())
+    }
+
     /// The unit tests' transport: the resolver's source, run by `java` in its own process.
     pub(crate) fn select(jars: &[String], side: &str) -> Result<Selection, Refusal> {
         let source =
@@ -814,6 +815,7 @@ pub(crate) mod tests {
 import java.nio.file.attribute.PosixFilePermissions;
 public class Spy {
     static String mode(Path p) throws Exception {
+        if (!Files.exists(p, LinkOption.NOFOLLOW_LINKS)) return "missing";
         return PosixFilePermissions.toString(Files.getPosixFilePermissions(p, LinkOption.NOFOLLOW_LINKS));
     }
     public static void main(String[] a) throws Exception {
@@ -857,6 +859,14 @@ public class Spy {
         let originals: Vec<PathBuf> = std::env::split_paths(&pinned).collect();
         let copies: Vec<_> = rows.iter().filter(|r| r.0 == "copy").collect();
         assert_eq!(copies.len(), originals.len(), "{reason}");
+        // Where the program was pointed first (NB1), then the modes.
+        for (_, _, path) in &copies {
+            assert!(
+                !originals.iter().any(|o| o == Path::new(path)),
+                "{path} is the caller's own jar: {reason}"
+            );
+            assert!(Path::new(path).starts_with(folder), "{path}: {reason}");
+        }
         for (kind, mode, path) in &rows {
             let expected = if *kind == "copy" {
                 "rw-------"
@@ -864,11 +874,6 @@ public class Spy {
                 "rwx------"
             };
             assert_eq!(*mode, expected, "{kind} {path}: {reason}");
-            assert!(Path::new(path).starts_with(folder), "{path}: {reason}");
-            assert!(
-                !originals.iter().any(|o| o == Path::new(path)),
-                "{path} is the caller's own jar: {reason}"
-            );
         }
     }
 
