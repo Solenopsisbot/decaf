@@ -1,6 +1,7 @@
 package decaf.rt.sandbox;
 
 import decaf.rt.sandbox.Policy.Action;
+import java.util.Set;
 import java.util.function.Predicate;
 
 /**
@@ -166,31 +167,83 @@ final class LibraryPolicy {
      *     game's shared objects ({@code putObject}), and closing the adapter drops the loggers the
      *     game holds.
      * <li>{@code MarkerManager.clear}: it empties the registry the game's markers live in.
+     * <li>Every member of the interfaces the game's {@code core.LoggerContext} answers through
+     *     ({@code spi.Terminable}, {@code spi.LoggerContextShutdownEnabled}) and of
+     *     {@code spi.LoggerContextShutdownAware}, and {@code spi.LoggerAdapter#close}: a context a
+     *     mod held would otherwise stop the game's logging through them ({@code terminate()}
+     *     turned every existing logger off) or list the game's shutdown listeners.
+     * <li>Every member of {@code StatusLogger} and {@code StatusConsoleListener}: Log4j's status
+     *     channel is one per JVM. Registering a {@code StatusConsoleListener} printed to Decaf's
+     *     real stdout, ahead of its report, and {@code setLevel}, {@code reset}, {@code clear} and
+     *     the fallback listener's {@code setStream} change it for the game.
+     * <li>Every member of slf4j's {@code LoggerFactoryFriend}: {@code reset()} unbinds the
+     *     provider the game bound (the next {@code getLogger} binds a new factory, out of step with
+     *     {@code MarkerFactory}), and {@code setDetectLoggerNameMismatch} turns on a check that
+     *     prints to the host's stderr.
+     * <li>{@code PropertiesUtil}'s {@code addPropertySource}, {@code removePropertySource} and
+     *     {@code reload}: {@code PropertiesUtil.getProperties()} is Log4j's one property registry,
+     *     and a source a mod added would answer Log4j's reads for the game too.
      * </ul>
+     * {@link #GAME_LOGGING_HANDLES} lists the owners gated whole. {@code LibraryGen} also refuses
+     * the constructors of any class a mod could extend whose override would be handed one (as
+     * {@code Log4jLoggerFactory#newLogger} is handed the game's context), see {@link #guarded}.
      * Matched on the declaring owner: a call through a mod's subclass or implementation resolves
      * to the library class that declares the member ({@code Rewrite#resolve}, a gated parent), so
      * {@code class L extends LogManager} reaches the same rule; a mod's own override is the mod's
      * code and runs as such.
      */
     static boolean gameLoggingState(String owner, String name) {
+        if (GAME_LOGGING_HANDLES.contains(owner)) return true;
         return switch (owner) {
             case "org/apache/logging/log4j/LogManager" -> switch (name) {
                 case "getContext", "getFactory", "setFactory", "shutdown", "exists" -> true;
                 default -> false;
             };
-            case "org/apache/logging/log4j/spi/LoggerContextFactory" -> true;
             case "org/apache/logging/log4j/MarkerManager" -> name.equals("exists") || name.equals("clear");
-            case "org/apache/logging/log4j/spi/LoggerContext" -> true;
             case "org/apache/logging/log4j/spi/AbstractLoggerAdapter", "org/apache/logging/slf4j/Log4jLoggerFactory" ->
                     switch (name) {
                         case "getContext", "getLoggerContexts", "getLoggersInContext", "contextShutdown", "close" -> true;
                         default -> false;
                     };
+            case "org/apache/logging/log4j/spi/LoggerAdapter" -> name.equals("close");
             case "org/slf4j/IMarkerFactory", "org/apache/logging/slf4j/Log4jMarkerFactory" ->
                     name.equals("exists") || name.equals("detachMarker");
-            case "org/apache/logging/log4j/status/StatusLogger" -> name.equals("getStatusData");
+            case "org/apache/logging/log4j/util/PropertiesUtil" -> switch (name) {
+                case "addPropertySource", "removePropertySource", "reload" -> true;
+                default -> false;
+            };
             default -> false;
         };
+    }
+
+    /**
+     * Logging owners gated whole ({@link #gameLoggingState}): handles on the game's logging
+     * state, every member of which reads or changes it.
+     */
+    static final Set<String> GAME_LOGGING_HANDLES = Set.of(
+            "org/apache/logging/log4j/spi/LoggerContextFactory",
+            "org/apache/logging/log4j/spi/LoggerContext",
+            "org/apache/logging/log4j/spi/Terminable",
+            "org/apache/logging/log4j/spi/LoggerContextShutdownEnabled",
+            "org/apache/logging/log4j/spi/LoggerContextShutdownAware",
+            "org/apache/logging/log4j/status/StatusLogger",
+            "org/apache/logging/log4j/status/StatusConsoleListener",
+            "org/slf4j/LoggerFactoryFriend");
+
+    /**
+     * Whether a library object of this type is the game's logging state: a
+     * {@link #GAME_LOGGING_HANDLES} owner, or a log4j-core class (the game's contexts,
+     * configurations, appenders and loggers' configs). A mod handed one could reach that state
+     * through a supertype no call gates (the game's {@code core.LoggerContext} through
+     * {@code spi.Terminable}, before this round), so {@code LibraryGen} refuses a mod's call to the
+     * constructors of every class a mod could extend whose overridable method is handed one, or
+     * whose subclass-visible field holds one: subclass-and-override is how a mod is handed an
+     * object no gated call built. Other COUNT families are not state of this kind: an object of
+     * theirs an override is handed (netty's {@code ByteProcessor} constants, which
+     * {@code ByteBuf#forEachByte} hands a subclass) counts on every member wherever it is called.
+     */
+    static boolean guarded(String owner) {
+        return GAME_LOGGING_HANDLES.contains(owner) || owner.startsWith("org/apache/logging/log4j/core/");
     }
 
     /** A counted member; a constructor has no value to count, so it refuses. */

@@ -11,7 +11,8 @@ use jni::objects::JValue;
 /// Bind slf4j to the game's Log4j with the launcher's configuration before the first mod
 /// loader opens (docs/hotspot/sandbox.md, "Game logging"). `config` names a
 /// `decaf.rt.logging.GameLogging.Config`: `SERVER` (vanilla and Fabric dedicated servers),
-/// `FML_SERVER` (NeoForge's dedicated server) or `CLIENT` (either loader's client). A loader
+/// `FML_SERVER` (NeoForge's dedicated server), `CLIENT` (vanilla and Fabric clients) or
+/// `FML_CLIENT` (NeoForge's client: the launcher's configuration plus FML's markers). A loader
 /// opened without this gets the dedicated server's (`GameLogging.ensure`).
 pub fn install_game_logging(env: &mut JNIEnv, config: &str) -> Result<(), String> {
     let name = env.new_string(config).map_err(|e| e.to_string())?;

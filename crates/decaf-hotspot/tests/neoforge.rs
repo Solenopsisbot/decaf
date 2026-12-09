@@ -468,14 +468,6 @@ fn neoforge_mods_log_through_fmls_configuration() {
         .unwrap();
     assert!(jarred.success());
 
-    let report = report(
-        Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
-            .current_dir(work)
-            .args(["run", "--kind", "neoforge", "--facts"])
-            .arg(root.join("tests/neoforge/facts.txt"))
-            .args(["--cp", &format!("runtime:logging-impl:shims:{jars_cp}")])
-            .arg("logprobe.jar"),
-    );
     const COUNTED: [&str; 10] = [
         "link.NETWORK_PACKETS",
         "link.PACKET_RECEIVED",
@@ -488,22 +480,41 @@ fn neoforge_mods_log_through_fmls_configuration() {
         "log4j.message.NETWORK_PACKETS",
         "marker.exists",
     ];
-    let expected: String = fs::read_to_string(root.join("tests/logging/neoforge-server.txt"))
-        .unwrap()
-        .lines()
-        .filter(|line| !COUNTED.contains(&line.split('=').next().unwrap()))
-        .map(|line| format!("{line};"))
-        .collect();
-    let failures = failed(&report);
-    assert_eq!(failures.len(), 1, "{report}");
-    let seen = failures[0]
-        .split("OBSERVED ")
-        .nth(1)
-        .unwrap_or_else(|| panic!("{report}"));
-    assert_eq!(seen, expected, "{report}");
-    assert_eq!(
-        report["unknown_host_calls"],
-        Value::Array(vec![]),
-        "{report}"
-    );
+    // The server reads FML's configuration; the client keeps the launcher's, with FML's marker
+    // link (FML_CLIENT, tests/game_logging.rs).
+    for (kind, file) in [
+        ("neoforge", "neoforge-server.txt"),
+        ("neoforge-client", "client.txt"),
+    ] {
+        let report = report(
+            Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+                .current_dir(work)
+                .args(["run", "--kind", kind, "--facts"])
+                .arg(root.join("tests/neoforge/facts.txt"))
+                .args(["--cp", &format!("runtime:logging-impl:shims:{jars_cp}")])
+                .arg("logprobe.jar"),
+        );
+        let expected: String = fs::read_to_string(root.join("tests/logging").join(file))
+            .unwrap()
+            .replace(
+                "link.log4j.FORGEMOD=FORGEMOD\n",
+                "link.log4j.FORGEMOD=FORGEMOD[ LOADING ]\n",
+            )
+            .lines()
+            .filter(|line| !COUNTED.contains(&line.split('=').next().unwrap()))
+            .map(|line| format!("{line};"))
+            .collect();
+        let failures = failed(&report);
+        assert_eq!(failures.len(), 1, "{kind}: {report}");
+        let seen = failures[0]
+            .split("OBSERVED ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{kind}: {report}"));
+        assert_eq!(seen, expected, "{kind}: {report}");
+        assert_eq!(
+            report["unknown_host_calls"],
+            Value::Array(vec![]),
+            "{kind}: {report}"
+        );
+    }
 }

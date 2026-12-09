@@ -28,11 +28,16 @@ package decaf.rt.logging;
  *     {@code com.mojang} and {@code net.minecraft}; appenders Console, ServerGuiConsole, File (each
  *     at INFO) and DebugFile (at DEBUG). The {@code ${sys:forge.logging.*}} lookups take their
  *     defaults, as on a launch without those flags.
- * <li>{@link Config#CLIENT}: either loader's client. The launcher passes
+ * <li>{@link Config#CLIENT}: a vanilla or Fabric client. The launcher passes
  *     {@code -Dlog4j.configurationFile=client-1.21.2.xml} (the 26.3 version JSON's
- *     {@code logging.client}, SHA-1 {@code 39384bd1…}), and FML keeps a configuration the launcher
- *     set. Root INFO with the same marker filter; appenders SysOut ({@code LegacyXMLLayout}), File
- *     and Tracy.
+ *     {@code logging.client}, SHA-1 {@code 39384bd1…}). Root INFO with the same marker filter;
+ *     appenders SysOut ({@code LegacyXMLLayout}), File and Tracy.
+ * <li>{@link Config#FML_CLIENT}: a NeoForge client. FML's {@code Entrypoint.startup} calls
+ *     {@code overwriteLoggingConfiguration} only when no {@code log4j2.configurationFile},
+ *     {@code log4j.configurationFile} or {@code LOG4J_CONFIGURATION_FILE} is set
+ *     ({@code hasCustomLoggingConfiguration}), so the launcher's client configuration stays, and
+ *     neither its JMX property nor its XML applies. FML's markers are made and linked before
+ *     mods as on the server ({@code impl.Log4jBinding#fmlMarkers}).
  * </ul>
  * The levels, filters and loggers are built here with Log4j's own builders, so Log4j itself
  * answers {@code isEnabled}, {@code getLevel} and every filter decision, as it does in the game.
@@ -73,7 +78,7 @@ public final class GameLogging {
     private GameLogging() {}
 
     /** The launcher configuration Decaf reproduces; see the class comment. */
-    public enum Config { SERVER, FML_SERVER, CLIENT }
+    public enum Config { SERVER, FML_SERVER, CLIENT, FML_CLIENT }
 
     private static volatile Config installed;
 

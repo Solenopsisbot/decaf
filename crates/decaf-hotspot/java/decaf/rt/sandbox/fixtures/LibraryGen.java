@@ -5,12 +5,15 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
+import java.lang.classfile.FieldModel;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.instruction.ConstantInstruction;
+import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.DirectMethodHandleDesc;
@@ -27,6 +30,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -51,6 +56,17 @@ import java.util.zip.ZipInputStream;
  *     pool a mod built: {@code new ThreadPoolExecutor} passes).
  *     {@link #harmless} lists the gated JDK members that library code uses without an effect;
  *     each exclusion says why, and the ones that leave a residual are in the docs.
+ * <li>A read of {@code System.out}, {@code System.err} or {@code System.in} is a sink: library
+ *     code is not rewritten, so it reaches the host's own console (a mod's read is given
+ *     Decaf's console instead). So is {@code Throwable#printStackTrace()}, which prints to
+ *     {@code System.err}.
+ * <li>A class a mod can extend whose overridable method is handed, or whose subclass-visible
+ *     field holds, a {@link LibraryPolicy#guarded} type refuses a mod's call to its constructors:
+ *     an override would be handed an object no gated call built
+ *     ({@code Log4jLoggerFactory#newLogger} is handed the game's {@code LoggerContext}). That is
+ *     no sink: library code constructing the exact class runs no override.
+ * <li>A few edges are dead in the state the game's logging is in before any mod runs
+ *     ({@link #BOUND}); they are not walked.
  * <li>Symbolic dispatch misses an override a caller cannot see, so a class is dangerous when
  *     one of its tainted instance methods overrides a declaration that is abstract, an
  *     untainted library method, or a JDK member Policy passes: its constructors are tainted, to
@@ -82,6 +98,12 @@ public final class LibraryGen {
     /** Why each tainted member is tainted: a chain ending in its sink. */
     private final Map<M, String> why = new HashMap<>();
     private final Set<M> refused = new HashSet<>();
+    /**
+     * Constructors a mod's call refuses because a subclass would be handed a guarded object
+     * ({@link #exposedHandles}). Not a sink: library code that constructs the exact class runs
+     * no mod override, so its callers stay as they are.
+     */
+    private final Map<M, String> exposed = new HashMap<>();
 
     public static void main(String[] args) throws IOException {
         String mode = args.length > 0 && args[0].startsWith("--") ? args[0] : "write";
@@ -116,7 +138,8 @@ public final class LibraryGen {
                 gen.why.forEach((m, w) -> chains.put(m.key(), " <- " + w));
                 gen.actions().forEach((key, action) -> {
                     if (action == Policy.Action.PASS) return;
-                    String chain = chains.get(key);
+                    String chain = chains.getOrDefault(key, " <- REFUSE " + gen.exposed.get(new M(key.substring(0, key.indexOf('#')),
+                            key.substring(key.indexOf('#') + 1, key.indexOf('(')), key.substring(key.indexOf('(')))));
                     System.out.println(action + " " + key + " | " + chain.substring(chain.lastIndexOf(" <- ") + 1));
                 });
             }
@@ -124,6 +147,10 @@ public final class LibraryGen {
                 for (M m : gen.why.keySet()) {
                     if (m.key().equals(member)) System.out.println(m.key() + " <- " + gen.why.get(m));
                 }
+                String wanted = member;
+                gen.exposed.forEach((m, w) -> {
+                    if (m.key().equals(wanted)) System.out.println(m.key() + " <- REFUSE " + w);
+                });
             }
             default -> throw new IllegalArgumentException(mode);
         }
@@ -178,6 +205,7 @@ public final class LibraryGen {
     private void analyse() {
         checkInert();
         for (ClassModel model : classes.values()) edges(model);
+        for (ClassModel model : classes.values()) exposedHandles(model);
         Map<M, Set<M>> callers = new HashMap<>();
         edges.forEach((from, tos) -> tos.forEach(to -> callers.computeIfAbsent(to, k -> new HashSet<>()).add(from)));
         why.putAll(sinks);
@@ -252,6 +280,71 @@ public final class LibraryGen {
     }
 
     /**
+     * The subclass-and-override rule. A mod can extend a public, non-final library class with an
+     * accessible constructor; library code then calls the mod's overrides, and the mod's
+     * subclass reads the inherited protected fields. When one of those overridable methods takes
+     * a {@link LibraryPolicy#guarded} type, or one of those fields holds one (by its descriptor
+     * or its generic signature, so a {@code Map<LoggerContext, ...>} counts), the subclass would be
+     * handed an object no gated call built, and could reach the host through a supertype of it
+     * nobody gates. Its constructors refuse, which a subclass's constructor must call.
+     */
+    private void exposedHandles(ClassModel model) {
+        String self = model.thisClass().asInternalName();
+        if (LibraryPolicy.family(self) != LibraryPolicy.Family.TAINT || !model.flags().has(AccessFlag.PUBLIC)
+                || model.flags().has(AccessFlag.FINAL) || model.flags().has(AccessFlag.INTERFACE)) return;
+        boolean extendable = model.methods().stream().anyMatch(m -> m.methodName().equalsString("<init>")
+                && (m.flags().has(AccessFlag.PUBLIC) || m.flags().has(AccessFlag.PROTECTED)));
+        if (!extendable) return;
+        String exposed = exposedHandle(model);
+        if (exposed == null) return;
+        for (MethodModel method : model.methods()) {
+            if (method.methodName().equalsString("<init>")) {
+                this.exposed.put(new M(self, "<init>", method.methodType().stringValue()), "a subclass is handed " + exposed);
+            }
+        }
+    }
+
+    /** The first overridable method or subclass-visible field of {@code model} that exposes a guarded type. */
+    private String exposedHandle(ClassModel model) {
+        Set<String> seen = new HashSet<>();
+        for (ClassModel c = model; c != null; c = c.superclass().map(x -> classes.get(x.asInternalName())).orElse(null)) {
+            String owner = c.thisClass().asInternalName();
+            for (MethodModel m : c.methods()) {
+                String name = m.methodName().stringValue(), desc = m.methodType().stringValue();
+                // The most derived declaration decides: a final override closes the slot.
+                if (name.startsWith("<") || m.flags().has(AccessFlag.STATIC) || !seen.add(name + desc)) continue;
+                if (m.flags().has(AccessFlag.FINAL) || m.flags().has(AccessFlag.PRIVATE)
+                        || !(m.flags().has(AccessFlag.PUBLIC) || m.flags().has(AccessFlag.PROTECTED))) continue;
+                String params = desc.substring(1, desc.indexOf(')'));
+                String signature = m.findAttribute(Attributes.signature()).map(a -> a.signature().stringValue()).orElse("");
+                if (!signature.isEmpty()) params += signature.substring(signature.indexOf('(') + 1, signature.lastIndexOf(')'));
+                String type = guardedType(params);
+                if (type != null) return owner + "#" + name + desc + " (" + type + ")";
+            }
+            for (FieldModel f : c.fields()) {
+                if (f.flags().has(AccessFlag.STATIC) || f.flags().has(AccessFlag.PRIVATE)
+                        || !(f.flags().has(AccessFlag.PUBLIC) || f.flags().has(AccessFlag.PROTECTED))) continue;
+                String types = f.fieldType().stringValue()
+                        + f.findAttribute(Attributes.signature()).map(a -> a.signature().stringValue()).orElse("");
+                String type = guardedType(types);
+                if (type != null) return owner + "." + f.fieldName().stringValue() + " (" + type + ")";
+            }
+        }
+        return null;
+    }
+
+    private static final Pattern CLASS_NAME = Pattern.compile("L([\\w/$]+)[;<]");
+
+    /** The first {@link LibraryPolicy#guarded} class a descriptor or signature names, or null. */
+    private static String guardedType(String types) {
+        Matcher m = CLASS_NAME.matcher(types);
+        while (m.find()) {
+            if (LibraryPolicy.guarded(m.group(1))) return m.group(1);
+        }
+        return null;
+    }
+
+    /**
      * Whether a call can reach this override without its caller naming it: it overrides a
      * supertype declaration that is abstract, an untainted library method, or a JDK member
      * Policy passes. A JDK member Policy gates is gated at every call site already.
@@ -315,6 +408,48 @@ public final class LibraryGen {
         return found;
     }
 
+    /**
+     * The host's console streams. A library that reads one prints to, or reads from, the
+     * process Decaf reports on, so the member counts: the output is an effect a count describes,
+     * and an input's answer is the host's. ({@code Policy} refuses a mod's own read, which
+     * {@code Rewrite} gives Decaf's console instead.)
+     */
+    private static final Set<String> CONSOLE = Set.of("out", "err", "in");
+
+    /**
+     * Whether the console stream read at {@code at} is only compared by reference
+     * ({@code is == System.in}, fastutil's buffered streams): the next instruction, or the one
+     * after a load, is an {@code if_acmp}.
+     */
+    private static boolean compared(List<Instruction> instructions, int at) {
+        for (int i = at + 1; i < Math.min(at + 3, instructions.size()); i++) {
+            Opcode op = instructions.get(i).opcode();
+            if (op == Opcode.IF_ACMPEQ || op == Opcode.IF_ACMPNE) return true;
+            if (!(instructions.get(i) instanceof java.lang.classfile.instruction.LoadInstruction)
+                    && !(instructions.get(i) instanceof FieldInstruction f && f.opcode() == Opcode.GETFIELD)) return false;
+        }
+        return false;
+    }
+
+    /**
+     * Edges dead in the state Decaf's game logging is in before any mod runs
+     * ({@code decaf.rt.logging.impl.Log4jBinding#bind}, on the parent): each leads only into
+     * slf4j's own console reporting. A mod cannot undo that state: {@code LoggerFactoryFriend}
+     * counts ({@code LibraryPolicy#gameLoggingState}).
+     */
+    private static final Map<String, String> BOUND = Map.of(
+            "org/slf4j/LoggerFactory#getProvider()Lorg/slf4j/spi/SLF4JServiceProvider; -> "
+                    + "org/slf4j/LoggerFactory#performInitialization()V",
+            "runs only while INITIALIZATION_STATE is UNINITIALIZED; the binding's getILoggerFactory bound it",
+            "org/slf4j/MDC#getMDCAdapter()Lorg/slf4j/spi/MDCAdapter; -> "
+                    + "org/slf4j/MDC#getMDCAdapterGivenByProvider()Lorg/slf4j/spi/MDCAdapter;",
+            "runs only while MDC_ADAPTER is null; the binding's MDC.getMDCAdapter set it",
+            "org/slf4j/LoggerFactory#getLogger(Ljava/lang/Class;)Lorg/slf4j/Logger; -> "
+                    + "org/slf4j/helpers/Reporter#warn(Ljava/lang/String;)V",
+            "runs only with DETECT_LOGGER_NAME_MISMATCH, read from the host property "
+                    + "slf4j.detectLoggerNameMismatch at LoggerFactory's initialization (a residual); "
+                    + "the setter, LoggerFactoryFriend's, counts");
+
     private static final Set<String> EXECUTORS = Set.of("java/util/concurrent/Executor",
             "java/util/concurrent/ExecutorService", "java/util/concurrent/AbstractExecutorService",
             "java/util/concurrent/ScheduledExecutorService", "java/util/concurrent/ThreadFactory");
@@ -342,13 +477,23 @@ public final class LibraryGen {
             }
             method.code().ifPresent(code -> {
                 CodeElement previous = null;
+                List<Instruction> instructions = code.elementStream().filter(e -> e instanceof Instruction)
+                        .map(e -> (Instruction) e).toList();
+                int index = -1;
                 for (CodeElement element : code) {
+                    if (element instanceof Instruction) index++;
                     if (!(element instanceof Instruction)) continue;
                     afterFalse = previous instanceof ConstantInstruction c && c.opcode() == Opcode.ICONST_0;
                     afterCurrentThread = previous instanceof InvokeInstruction p && p.name().equalsString("currentThread")
                             && p.owner().asInternalName().equals("java/lang/Thread");
                     previous = element;
-                    if (element instanceof InvokeInstruction call) {
+                    if (element instanceof FieldInstruction field && field.opcode() == Opcode.GETSTATIC
+                            && field.owner().asInternalName().equals("java/lang/System")
+                            && CONSOLE.contains(field.name().stringValue())) {
+                        if (!compared(instructions, index)) {
+                            sink(from, Policy.Action.COUNT, "java/lang/System." + field.name().stringValue() + " (the host's console)");
+                        }
+                    } else if (element instanceof InvokeInstruction call) {
                         call(from, out, call.owner().asInternalName(), call.name().stringValue(), call.type().stringValue());
                     } else if (element instanceof InvokeDynamicInstruction indy) {
                         for (var arg : indy.bootstrapArgs()) {
@@ -367,6 +512,7 @@ public final class LibraryGen {
         if (owner.startsWith("[")) return;
         String declared = Policy.jdk(owner) ? owner : declaration(owner, name, desc, new HashSet<>());
         if (declared == null) return;
+        if (BOUND.containsKey(from.key() + " -> " + declared + "#" + name + desc)) return;
         if (Policy.jdk(declared)) {
             if (harmless(declared, name, desc)) return;
             Policy.Action action = Policy.direct(declared, name, desc);
@@ -597,12 +743,15 @@ public final class LibraryGen {
                     "java/util/Date#toInstant", "java/nio/charset/Charset#equals", "java/nio/charset/Charset#hashCode",
                     // The caller's own action, analysed as its own lambda or class.
                     "java/security/PrivilegedAction#run", "java/security/PrivilegedExceptionAction#run",
-                    // Console output and the current thread's own interrupt flag (a residual).
-                    "java/lang/Throwable#printStackTrace", "java/lang/Thread#interrupted" -> {
+                    // The current thread's own interrupt flag (a residual).
+                    "java/lang/Thread#interrupted" -> {
                 return true;
             }
             default -> {}
         }
+        // printStackTrace onto a stream or writer the caller supplied (the no-argument form prints
+        // to the host's System.err, a console sink like a read of System.err).
+        if (owner.equals("java/lang/Throwable") && name.equals("printStackTrace") && !desc.equals("()V")) return true;
         // A seeded or caller-supplied generator: its sequence is the library's answer.
         if (owner.equals("java/util/Random")) return true;
         // Pure transcoding Policy counts only because it never audited it.
@@ -661,7 +810,8 @@ public final class LibraryGen {
                 String name = method.methodName().stringValue();
                 if (method.flags().has(AccessFlag.PRIVATE) || name.equals("<clinit>")) continue;
                 M m = new M(self, name, method.methodType().stringValue());
-                Policy.Action action = !why.containsKey(m) ? Policy.Action.PASS
+                Policy.Action action = exposed.containsKey(m) ? Policy.Action.REFUSE
+                        : !why.containsKey(m) ? Policy.Action.PASS
                         : refused.contains(m) || name.equals("<init>") ? Policy.Action.REFUSE : Policy.Action.COUNT;
                 result.put(m.key(), action);
             }

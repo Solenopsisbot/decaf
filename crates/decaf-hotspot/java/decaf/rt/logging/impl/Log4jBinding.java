@@ -44,7 +44,7 @@ public final class Log4jBinding {
     private Log4jBinding() {}
 
     /** The configuration names {@code GameLogging.Config} uses. */
-    enum Config { SERVER, FML_SERVER, CLIENT }
+    enum Config { SERVER, FML_SERVER, CLIENT, FML_CLIENT }
 
     private static final PrintStream DISCARD = new PrintStream(OutputStream.nullOutputStream());
 
@@ -65,7 +65,7 @@ public final class Log4jBinding {
                 System.setProperty("log4j2.disable.jmx", "true");
             }
             StatusLogger.getLogger().getFallbackListener().setStream(DISCARD);
-            if (config == Config.FML_SERVER) fmlMarkers();
+            if (config == Config.FML_SERVER || config == Config.FML_CLIENT) fmlMarkers();
             ConfigurationFactory.setConfigurationFactory(new Factory(config));
             // Creates and starts the context through Factory: the one every mod call reaches.
             LogManager.getContext(false);
@@ -80,9 +80,13 @@ public final class Log4jBinding {
     }
 
     /**
-     * FML's {@code net.neoforged.fml.Logging} static initializer (fancymodloader loader 12.0.12),
-     * which runs during FML's startup, before any mod class loads: it makes its markers and
-     * gives {@code FORGEMOD} the parent {@code LOADING}. A NeoForge mod reads
+     * FML's {@code net.neoforged.fml.Logging} static initializer (fancymodloader loader 12.0.12):
+     * it makes its markers and gives {@code FORGEMOD} the parent {@code LOADING}. It runs before
+     * any other mod is constructed, on either side: {@code FMLModContainer.constructMod} calls
+     * {@code AutomaticEventSubscriber.inject} right after constructing a mod, and {@code inject}
+     * reads {@code Logging.LOADING} first thing; the neoforge mod is constructed first, since
+     * every mod depends on it. Both classes are FML's, not a side's ({@code ServerModLoader} and
+     * {@code ClientModLoader} read {@code Logging} only after loading, or on an error). A NeoForge mod reads
      * {@code FORGEMOD[ LOADING ]} (the real server's answer at mod construction), and Log4j's
      * marker filters see the link. Minecraft's own links ({@code Connection}) are made later
      * and at a time Decaf cannot know: a mod's lookup of those names counts
@@ -149,7 +153,8 @@ public final class Log4jBinding {
             switch (config) {
                 case SERVER -> server();
                 case FML_SERVER -> fmlServer();
-                case CLIENT -> client();
+                // A NeoForge client keeps the launcher's configuration (below, fmlMarkers).
+                case CLIENT, FML_CLIENT -> client();
             }
         }
 

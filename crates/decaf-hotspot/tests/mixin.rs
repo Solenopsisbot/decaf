@@ -3735,10 +3735,12 @@ fn logging_probe(
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logging");
     let rows = fs::read_to_string(dir.join("LogRows.java")).unwrap();
     let probe = fs::read_to_string(dir.join("DecafProbe.java")).unwrap();
+    let holes = fs::read_to_string(dir.join("Holes.java")).unwrap();
     rt.compile_with(
         &[
             ("probe/LogRows.java", &rows),
             ("probe/DecafProbe.java", &probe),
+            ("probe/Holes.java", &holes),
         ],
         libs,
     );
@@ -3749,7 +3751,12 @@ fn logging_probe(
         "probe/LogRows$Msg",
         "probe/LogRows$MultiMsg",
         "probe/DecafProbe",
+        "probe/Holes",
+        "probe/Holes$StealFactory",
+        "probe/Holes$ModSource",
     ];
+    // Each attack of Holes.java runs, then Holes::live reports what the game's logging answers.
+    let attack = |name: &str| json!([format!("probe.Holes::{name}"), "probe.Holes::live"]);
     rt.jar(
         file,
         json!({"id":"logprobe","version":"1","entrypoints":{
@@ -3757,9 +3764,22 @@ fn logging_probe(
             "client":["probe.DecafProbe::rows"],
             "loud":["probe.DecafProbe::loud"],
             "counted":["probe.DecafProbe::counted"],
+            "steal": attack("steal"),
+            "status": attack("status"),
+            "listener": attack("listener"),
+            "detached": attack("detached"),
+            "friend": attack("friend"),
+            "report": attack("report"),
+            "props": attack("props"),
+            "stream": attack("stream"),
         }}),
         &classes,
-        extra,
+        // Each test's jar differs (its own name inside), so parallel tests never share a
+        // rewrite-cache entry: one launch writing it while another reads it poisons the session.
+        extra
+            .into_iter()
+            .chain([("decaf-test-jar.txt", file.as_bytes().to_vec())])
+            .collect(),
     )
 }
 
@@ -3927,7 +3947,6 @@ fn game_logging_state_counts() {
         "org/slf4j/IMarkerFactory#exists(Ljava/lang/String;)Z",
         "org/apache/logging/log4j/LogManager#getContext(Z)",
         "org/apache/logging/log4j/MarkerManager#clear()V",
-        "org/apache/logging/log4j/status/StatusLogger#getStatusData()",
         "org/apache/logging/slf4j/Log4jLoggerFactory#getLoggerContexts()",
         "org/apache/logging/log4j/core/config/Configurator#setRootLevel(",
     ] {
@@ -3935,6 +3954,185 @@ fn game_logging_state_counts() {
     }
     // The two lookups of a mod's own marker ran: only the linked names counted.
     assert_eq!(calls.matches("#getMarker(").count(), 2, "{report}");
+}
+
+/// The second review's attacks on the game's logging (`tests/logging/Holes.java`), each as a
+/// mod. Before the fix every one ran with nothing counted: a subclass of the binding's factory
+/// was handed the game's `LoggerContext` and terminated it (every logger went off), a status
+/// listener printed to Decaf's stdout ahead of its report, a detached marker was the global
+/// one by a name the game links, slf4j's `LoggerFactoryFriend` unbound the game's provider and
+/// printed to stderr, slf4j's `Reporter` and `Util.report` printed to stderr, a property source
+/// answered Log4j's reads for the JVM, and log4j's simple-logger stream (`System.err`) printed.
+/// Now each is refused or counted, the game's loggers still answer, and nothing reaches Decaf's
+/// stdout (the report parses) or stderr.
+#[test]
+fn a_mod_cannot_reach_the_games_logging_state() {
+    let work = work("logging-holes");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let jar = logging_probe(&rt, &extra, "holes.jar", vec![]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let live = "live=true/org.apache.logging.slf4j.Log4jLogger";
+    // (stage, what the stage's entrypoints observe, refused members, counted members)
+    let cases: [(&str, &str, &[&str], &[&str]); 8] = [
+        (
+            "steal",
+            live,
+            &["org/apache/logging/slf4j/Log4jLoggerFactory#<init>"],
+            &[],
+        ),
+        (
+            "status",
+            live,
+            &["org/apache/logging/log4j/status/StatusLogger#getLogger()"],
+            &["org/apache/logging/log4j/status/StatusLogger#getLogger()"],
+        ),
+        (
+            "listener",
+            live,
+            &["org/apache/logging/log4j/status/StatusConsoleListener#<init>"],
+            &[],
+        ),
+        (
+            "detached",
+            "own=probe.detached",
+            &[],
+            &[
+                "org/slf4j/MarkerFactory#getDetachedMarker(Ljava/lang/String;)",
+                "org/slf4j/IMarkerFactory#getDetachedMarker(Ljava/lang/String;)",
+            ],
+        ),
+        (
+            "friend",
+            "same=true",
+            &[],
+            &[
+                "org/slf4j/LoggerFactoryFriend#setDetectLoggerNameMismatch(Z)V",
+                "org/slf4j/LoggerFactoryFriend#reset()V",
+            ],
+        ),
+        (
+            "report",
+            "reported",
+            &[],
+            &[
+                "org/slf4j/helpers/Reporter#error(Ljava/lang/String;)V",
+                "org/slf4j/helpers/Util#report(Ljava/lang/String;)V",
+            ],
+        ),
+        (
+            "props",
+            "injected=null",
+            &[],
+            &[
+                "org/apache/logging/log4j/util/PropertiesUtil#addPropertySource(",
+                "org/apache/logging/log4j/util/PropertiesUtil#reload()V",
+            ],
+        ),
+        (
+            "stream",
+            live,
+            &["org/apache/logging/log4j/simple/internal/SimpleProvider$Config#stream"],
+            &[],
+        ),
+    ];
+    for (stage, seen, refused, counted) in cases {
+        let (report, stdout, stderr) = rt.launch_output(&cwd, &[&jar], stage, &extra);
+        assert!(!stdout.contains("decaf-hole-token"), "{stage}: {stdout}");
+        assert!(!stderr.contains("decaf-hole-token"), "{stage}: {stderr}");
+        assert!(!stderr.contains("SLF4J"), "{stage}: {stderr}");
+        assert_eq!(observed(&report), seen, "{stage}: {report}");
+        let failed = report["failed"].to_string();
+        for member in refused {
+            assert!(
+                failed.contains(&format!("{stage} probe.Holes: {member}")),
+                "{stage} {member}: {report}"
+            );
+        }
+        let calls = report["unknown_host_calls"].to_string();
+        for member in counted {
+            assert!(calls.contains(member), "{stage} {member}: {report}");
+        }
+        if stage == "detached" {
+            // The lookup by the mod's own name ran.
+            assert_eq!(calls.matches("#getDetachedMarker(").count(), 2, "{report}");
+        }
+    }
+}
+
+/// The planned action of each logging member the second review found ungated
+/// (`tests/logging/PolicyTable.java`, run against Decaf's policy classes), with the members
+/// that must still pass beside them.
+#[test]
+fn logging_state_members_are_gated() {
+    let work = work("logging-policy");
+    let Some(libs) = mixin_libs() else {
+        return;
+    };
+    if game_libs(&libs).is_none() {
+        return;
+    }
+    let out = generator_classes(&work, &libs, "LibraryGen");
+    let table = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logging/PolicyTable.java");
+    javac(&["-cp", out.to_str().unwrap()], &[table], &out);
+    let rows = [
+        // Finding 1: the game's LoggerContext's interfaces, and the factory a subclass of which
+        // was handed one.
+        "COUNT org/apache/logging/log4j/spi/Terminable#terminate()V",
+        "COUNT org/apache/logging/log4j/spi/LoggerContextShutdownEnabled#getListeners()Ljava/util/List;",
+        "COUNT org/apache/logging/log4j/spi/LoggerContextShutdownEnabled#addShutdownListener(Lorg/apache/logging/log4j/spi/LoggerContextShutdownAware;)V",
+        "COUNT org/apache/logging/log4j/spi/LoggerContextShutdownAware#contextShutdown(Lorg/apache/logging/log4j/spi/LoggerContext;)V",
+        "COUNT org/apache/logging/log4j/spi/LoggerAdapter#close()V",
+        "REFUSE org/apache/logging/slf4j/Log4jLoggerFactory#<init>(Lorg/apache/logging/slf4j/Log4jMarkerFactory;)V",
+        "REFUSE org/apache/logging/log4j/spi/AbstractLoggerAdapter#<init>()V",
+        // Finding 2: the status channel.
+        "COUNT org/apache/logging/log4j/status/StatusLogger#getLogger()Lorg/apache/logging/log4j/status/StatusLogger;",
+        "COUNT org/apache/logging/log4j/status/StatusLogger#registerListener(Lorg/apache/logging/log4j/status/StatusListener;)V",
+        "COUNT org/apache/logging/log4j/status/StatusLogger#reset()V",
+        "COUNT org/apache/logging/log4j/status/StatusLogger#clear()V",
+        "COUNT org/apache/logging/log4j/status/StatusLogger#getFallbackListener()Lorg/apache/logging/log4j/status/StatusConsoleListener;",
+        "COUNT org/apache/logging/log4j/status/StatusConsoleListener#setStream(Ljava/io/PrintStream;)V",
+        "REFUSE org/apache/logging/log4j/status/StatusConsoleListener#<init>(Lorg/apache/logging/log4j/Level;)V",
+        // Finding 3: detached markers are looked up as getMarker is (GameMarkers).
+        "MODEL org/slf4j/MarkerFactory#getDetachedMarker(Ljava/lang/String;)Lorg/slf4j/Marker;",
+        "MODEL org/slf4j/IMarkerFactory#getDetachedMarker(Ljava/lang/String;)Lorg/slf4j/Marker;",
+        "MODEL org/apache/logging/slf4j/Log4jMarkerFactory#getDetachedMarker(Ljava/lang/String;)Lorg/slf4j/Marker;",
+        // Finding 4.
+        "COUNT org/slf4j/LoggerFactoryFriend#reset()V",
+        "COUNT org/slf4j/LoggerFactoryFriend#setDetectLoggerNameMismatch(Z)V",
+        // Finding 5: library console output (LibraryGen's System.out/err/in sink), and the
+        // property registry.
+        "COUNT org/slf4j/helpers/Reporter#error(Ljava/lang/String;)V",
+        "COUNT org/slf4j/helpers/Reporter#warn(Ljava/lang/String;)V",
+        "COUNT org/slf4j/helpers/Util#report(Ljava/lang/String;)V",
+        "COUNT org/apache/logging/log4j/util/PropertiesUtil#addPropertySource(Lorg/apache/logging/log4j/util/PropertySource;)V",
+        "COUNT org/apache/logging/log4j/util/PropertiesUtil#removePropertySource(Lorg/apache/logging/log4j/util/PropertySource;)V",
+        "COUNT org/apache/logging/log4j/util/PropertiesUtil#reload()V",
+        // What mods use stays the game's answer.
+        "PASS org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger;",
+        "PASS org/slf4j/LoggerFactory#getLogger(Ljava/lang/Class;)Lorg/slf4j/Logger;",
+        "PASS org/slf4j/Logger#info(Ljava/lang/String;)V",
+        "PASS org/apache/logging/log4j/LogManager#getLogger(Ljava/lang/String;)Lorg/apache/logging/log4j/Logger;",
+        "MODEL org/slf4j/MarkerFactory#getMarker(Ljava/lang/String;)Lorg/slf4j/Marker;",
+    ];
+    let output = Command::new("java")
+        .arg("-cp")
+        .arg(&out)
+        .arg("decaf.rt.sandbox.PolicyTable")
+        .args(rows)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 const SELECTION_SOURCES: &[(&str, &str)] = &[

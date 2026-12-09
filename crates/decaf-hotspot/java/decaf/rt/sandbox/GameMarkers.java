@@ -20,7 +20,9 @@ import java.util.Set;
  * <p>The members are the public ways to reach the registry by name ({@link LibraryPolicy}
  * plans them MODEL): slf4j's {@code MarkerFactory.getMarker(String)} and
  * {@code IMarkerFactory.getMarker(String)}, the binding's {@code Log4jMarkerFactory.getMarker} and
- * {@code getLog4jMarker}, and Log4j's {@code MarkerManager.getMarker} overloads. An slf4j
+ * {@code getLog4jMarker}, Log4j's {@code MarkerManager.getMarker} overloads, and
+ * {@code getDetachedMarker} on the three slf4j owners: Log4j has no detached markers, so the
+ * binding's {@code getDetachedMarker} returns the global marker {@code getMarker} would. An slf4j
  * {@code Marker} argument that is not the binding's own {@code Log4jMarker} is converted through
  * the registry by its name and references' names, which this does not follow, so it counts.
  */
@@ -33,9 +35,11 @@ final class GameMarkers {
     /** Whether {@code owner#name} is one of the lookups the class comment lists. */
     static boolean lookup(String owner, String name) {
         return switch (owner) {
-            case "org/slf4j/MarkerFactory", "org/slf4j/IMarkerFactory", "org/apache/logging/log4j/MarkerManager" ->
-                    name.equals("getMarker");
-            case "org/apache/logging/slf4j/Log4jMarkerFactory" -> name.equals("getMarker") || name.equals("getLog4jMarker");
+            case "org/apache/logging/log4j/MarkerManager" -> name.equals("getMarker");
+            case "org/slf4j/MarkerFactory", "org/slf4j/IMarkerFactory" ->
+                    name.equals("getMarker") || name.equals("getDetachedMarker");
+            case "org/apache/logging/slf4j/Log4jMarkerFactory" ->
+                    name.equals("getMarker") || name.equals("getDetachedMarker") || name.equals("getLog4jMarker");
             default -> false;
         };
     }

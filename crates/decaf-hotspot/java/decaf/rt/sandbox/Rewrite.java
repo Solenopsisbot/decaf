@@ -791,8 +791,17 @@ public final class Rewrite {
                 && (f.name().equalsString("out") || f.name().equalsString("err"));
     }
 
+    /**
+     * A field the mod may not touch. Besides the JDK internals, Decaf's own classes and the
+     * refused {@code System} fields: a parent library's {@code PrintStream} field. The library
+     * filled it with a host stream ({@code System.err} for log4j's
+     * {@code SimpleProvider.Config.INSTANCE.stream} and LWJGL's {@code APIUtil.DEBUG_STREAM},
+     * the only such public fields in the game's libraries), and {@code PrintStream} passes as
+     * in-memory IO ({@code Audited}), so a mod holding one would print to Decaf's console.
+     */
     private static boolean deniedField(FieldInstruction f) {
         String owner = f.owner().asInternalName();
+        if (f.type().equalsString("Ljava/io/PrintStream;") && LibraryPolicy.library(owner)) return true;
         return owner.startsWith("jdk/internal/") || owner.startsWith("sun/misc/") ||
                 owner.startsWith("decaf/rt/") ||
                 owner.equals("java/lang/System") && Policy.direct(owner, f.name().stringValue(),

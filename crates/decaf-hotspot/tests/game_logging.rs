@@ -1,9 +1,10 @@
 //! The game's logging, bound as the real launchers bind it (docs/hotspot/sandbox.md, "Game
-//! logging"). `decaf.rt.logging.GameLogging` installs one of three configurations; here each runs
+//! logging"). `decaf.rt.logging.GameLogging` installs one of four configurations; here each runs
 //! in a plain JVM and answers every row of `tests/logging/LogRows.java` exactly as the real
 //! game did. The expected rows are the real game's, captured by `tests/logging/oracle/oracle.sh`:
 //! a mod on the real Fabric 26.3 server (`SERVER`), a mod on the real NeoForge 26.3.0.101 server
-//! (`FML_SERVER`), and the launcher's client configuration (`CLIENT`). The same probe runs as a
+//! (`FML_SERVER`), and the launcher's client configuration (`CLIENT`; `FML_CLIENT` adds FML's
+//! marker link to it). The same probe runs as a
 //! Decaf mod in `tests/mixin.rs` (Fabric) and `tests/neoforge.rs`.
 //!
 //! Needs the logging jars `scripts/fetch_logging.sh` puts in `scratch/libs` (`DECAF_MIXIN_LIBS`
@@ -101,8 +102,19 @@ fn game_logging_answers_as_the_real_launchers() {
         ("SERVER", "fabric-server.txt"),
         ("FML_SERVER", "neoforge-server.txt"),
         ("CLIENT", "client.txt"),
+        ("FML_CLIENT", "client.txt"),
     ] {
-        let expected = fs::read_to_string(oracle.join(file)).unwrap();
+        let mut expected = fs::read_to_string(oracle.join(file)).unwrap();
+        if config == "FML_CLIENT" {
+            // A NeoForge client is the launcher's client configuration (FML keeps a configuration
+            // the launcher set) with FML's marker link, which FML's own classes make before any
+            // mod on either side (Log4jBinding#fmlMarkers has the bytecode evidence). No client
+            // oracle boots NeoForge, so the expected rows are client.txt's with the one row the
+            // link changes; the client configuration has no FORGEMOD filter, so no other row moves.
+            let unlinked = "link.log4j.FORGEMOD=FORGEMOD\n";
+            assert!(expected.contains(unlinked));
+            expected = expected.replace(unlinked, "link.log4j.FORGEMOD=FORGEMOD[ LOADING ]\n");
+        }
         let (rows, stderr) = harness(&cp, &[config]);
         assert_eq!(stderr, "", "{config}");
         assert_eq!(rows, expected, "{config}: rows differ from {file}");
@@ -117,7 +129,7 @@ fn game_logging_prints_nothing() {
         return;
     };
     let (_work, cp) = compile("quiet", &jars);
-    for config in ["SERVER", "FML_SERVER", "CLIENT"] {
+    for config in ["SERVER", "FML_SERVER", "CLIENT", "FML_CLIENT"] {
         let (stdout, stderr) = harness(&cp, &[config, "loud"]);
         assert_eq!(stdout, "", "{config}");
         assert_eq!(stderr, "", "{config}");

@@ -607,12 +607,36 @@ analysis over the libraries' bytecode:
 - a member reaching a REFUSE sink refuses, otherwise it counts; a tainted constructor always refuses.
 
 Some sinks are harmless or out of a mod's reach, and the generator excludes them with a reason in the code:
-environment and clock reads, `Random`, `Charset` identity and the coders, `printStackTrace`, the self-interrupt
+environment and clock reads, `Random`, `Charset` identity and the coders, `printStackTrace` to a given stream, the self-interrupt
 idiom, `PrivilegedAction#run`, Guava's internal executor and proxy use, the slf4j and log4j provider bootstrap,
 fixed-target reflection (log4j `StackLocator`, slf4j `SubstituteLogger` and the like), IO through a caller-supplied
 stream or channel, Gson's reflective binding, and `Unsafe` on an object with an offset. Static initializers are not
 analysed (they run once, at the library's first use, for the host as well); `LibraryGen --list` prints them as
 `CLINIT` lines.
+
+**Console, exposed constructors and dead edges (hotspot-slf4j-binding round 2, 2026-12-09).** Three rules came
+from the review of the game-logging binding:
+- A library's `getstatic` of `System.out`, `System.err` or `System.in` is a COUNT sink ("the host's console"), and
+  so is the no-argument `Throwable#printStackTrace()`. Before, slf4j's `Reporter` and `Util.report`, log4j's
+  `StatusConsoleListener` and similar members printed to the host's console and passed. A read that is only
+  compared by identity (`is == System.in` in fastutil's `BinIO`, the next instruction an `if_acmp`) is exempt.
+- A public, non-final TAINT class with a public or protected constructor whose overridable methods or visible
+  fields name a game-logging handle (`LibraryPolicy.GAME_LOGGING_HANDLES` or anything in log4j-core) has its
+  constructors refused (`--why` prints the reason). A mod subclass would otherwise be handed that handle: a
+  subclass of `Log4jLoggerFactory` overriding `newLogger(String, LoggerContext)` receives the game's context. The
+  refusal does not propagate, since library code that builds the same class (the binding's own provider) is not
+  a mod subclass. The rule is per class shape, so any future library class of that shape is caught too.
+- `LibraryGen.BOUND` lists edges a fixed bytecode fact makes dead after the parent has initialized logging, each
+  with its reason: `LoggerFactory#getProvider` only initializes while `INITIALIZATION_STATE` is 0, `MDC#getMDCAdapter`
+  only binds while the adapter is null, and `getLogger(Class)` warns only under the host property
+  `slf4j.detectLoggerNameMismatch` (a residual, see "Game logging").
+
+38 members change: fastutil `BigArrays#main` and commons-lang3 `ExceptionUtils#printRootCauseStackTrace(Throwable)`
+PASS → COUNT; slf4j `Reporter`, `Util#report`, `MessageFormatter`'s `format`/`arrayFormat`/`basicArrayFormat` (a
+throwing argument `toString` reaches `Reporter#error`) and `LoggerFactory`'s provider search → COUNT; log4j
+`StatusLogger` and `StatusConsoleListener` members → COUNT and their constructors, `AbstractLoggerAdapter#<init>`,
+`Log4jLoggerFactory#<init>` and `SimpleLoggerContextFactory#<init>` → REFUSE. Netty, Guava, gson and fastutil's
+buffered streams are unchanged, and `LoggerFactory.getLogger`, `Logger#info` and `MDC` still pass.
 
 **COUNT families the jars hold (hotspot-librarygen, 2026-12-08).** Before this round a call into a COUNT or REFUSE
 class the jars contained was walked like library code: netty-common (`io/netty/util/`, COUNT) beside the TAINT
@@ -638,7 +662,7 @@ constructor refuses and the factories count (`Unpooled#wrappedBuffer([B)`, `copi
 Reads and writes on an existing buffer (`getByte`, `readInt`, `writeBytes`) still pass. The
 `AdvancedLeakAware*` buffers (363 members) count throughout; their methods record into the global leak detector.
 
-From the harness's pinned jars it gates a little under 2,900 members (2,032 counted, 831 refused). The corpus's mods use three of them, all real
+From the harness's pinned jars it gates a little under 2,900 members (2,056 counted, 839 refused). The corpus's mods use three of them, all real
 effects: night-config's `GenericBuilder#build` (BetterF3, NeoForge's configs), netty's
 `Unpooled#wrappedBuffer(ByteBuffer)` (refused, e4mc) and fastutil's `IntArrays#stabilize` (sodium). `new Gson()`,
 `GsonBuilder#create`, `ImmutableList.of`, `CacheBuilder#build`, `IntArrayList`, `RecordCodecBuilder`,
@@ -671,7 +695,10 @@ Remaining gaps:
   since the `AdvancedLeakAware*` overrides record on every call.
 - Static initializers run unchecked, once. Gson's built-in `InetAddress` adapter resolves a name in
   `fromJson(…, InetAddress.class)`; netty's and log4j's bootstrap read properties and files.
-- Library reads of the environment and clock, and library console output, are not counted.
+- Library reads of the environment and clock are not counted. Library console output is counted where the library
+  names `System.out`/`err` itself; a `PrintStream` the host built earlier and stored (log4j's `SimpleLogger`) is
+  not seen. `Rewrite.deniedField` refuses a mod's read of a library's `PrintStream` field
+  (`SimpleProvider.Config.INSTANCE.stream`, LWJGL's `APIUtil.DEBUG_STREAM`, the only public ones).
 - Gson can construct any class with a no-argument constructor, mod or JDK. Constructing a gated JDK class that way
   runs its constructor unchecked.
 
@@ -700,7 +727,8 @@ differs by loader and side:
 |---|---|---|
 | `SERVER` | A vanilla or Fabric dedicated server (`fabric::Plan::open`, side `SERVER`) | `log4j2.xml` in Mojang's `com.mojang:logging:1.7.12`, which Log4j finds on the class path (nothing sets `log4j.configurationFile`). Root INFO with a `NETWORK_PACKETS` DENY marker filter. Appenders: SysOut, File, ServerGuiConsole, Tracy |
 | `FML_SERVER` | A NeoForge dedicated server (`loader::neoforge`) | FML's `net/neoforged/fml/startup/log4j2.xml` (fancymodloader loader 12.0.12), installed by `Entrypoint.overwriteLoggingConfiguration`, which also sets `log4j2.disable.jmx`. Root ALL; configuration filters: WARN and above ACCEPT, twelve markers DENY, `FORGEMOD`/`LOADING`/`CORE` ACCEPT. INFO for `com.mojang`, `net.minecraft` and FML's `ClassTransformer`; netty's two regex filters. Console, ServerGuiConsole and File at INFO, DebugFile at DEBUG. The `${sys:forge.logging.*}` lookups take their defaults |
-| `CLIENT` | Either loader's client (`--kind client`, `fabric-client`) | The launcher's `-Dlog4j.configurationFile=client-1.21.2.xml` (the 26.3 version JSON's `logging.client`), which FML keeps. Root INFO with the same marker filter. Appenders: SysOut (`LegacyXMLLayout`), File, Tracy |
+| `CLIENT` | A vanilla or Fabric client (`fabric-client`) | The launcher's `-Dlog4j.configurationFile=client-1.21.2.xml` (the 26.3 version JSON's `logging.client`). Root INFO with the same marker filter. Appenders: SysOut (`LegacyXMLLayout`), File, Tracy |
+| `FML_CLIENT` | A NeoForge client (`--kind client`) | `CLIENT`'s XML: FML's `Entrypoint.startup` calls `overwriteLoggingConfiguration` only when `hasCustomLoggingConfiguration()` is false, and that checks `log4j2.configurationFile`, `log4j.configurationFile` and `LOG4J_CONFIGURATION_FILE`, one of which the launcher sets. So no JMX property and no FML XML, but FML's `Logging` markers (below) |
 
 A launcher installs its configuration before the first mod loader opens. `Boundary.initializeLogging`, which every
 `ModClassLoader` runs, falls back to the dedicated server's configuration for whichever loader's shims the parent
@@ -750,14 +778,26 @@ appender or a `LoggerConfig` except through a counted call.
 
 **Counted state.** Some answers come from the game's logging state at that moment, not from the configuration, so
 they count (`LibraryPolicy.gameLoggingState`):
-- `LogManager.getContext`, `getFactory`, `setFactory` and `shutdown`, every `LoggerContextFactory` and
-  `spi.LoggerContext` member, and the adapter's routes to a context (`AbstractLoggerAdapter`'s and
+- `LogManager.getContext`, `getFactory`, `setFactory` and `shutdown`, and the adapter's routes to a context (`AbstractLoggerAdapter`'s and
   `Log4jLoggerFactory`'s `getContext`, `getLoggerContexts`, `getLoggersInContext`, `contextShutdown` and `close`).
   Which context a caller gets is the context selector's choice (FML's `MLClassLoaderContextSelector`), and a context
   answers `hasLogger` for the game's loggers;
 - `LogManager.exists`, `MarkerManager.exists` and `clear`, and `IMarkerFactory.exists` and `detachMarker`: which
   loggers and markers the game has made so far;
-- `StatusLogger.getStatusData`: the launch's buffered status messages.
+- the logging system's own handles, whole (`LibraryPolicy.GAME_LOGGING_HANDLES`): `LoggerContextFactory`,
+  `spi.LoggerContext`, `Terminable`, `LoggerContextShutdownEnabled` and `LoggerContextShutdownAware`
+  (`terminate()` on the game's context turns every logger off), `LoggerAdapter#close`, `StatusLogger` and
+  `StatusConsoleListener` (the launch's buffered status data, the listeners, and a stream to the host's stderr;
+  their constructors refuse) and slf4j's `LoggerFactoryFriend` (`reset` reruns provider discovery);
+- log4j `PropertiesUtil`'s `addPropertySource`, `removePropertySource` and `reload`, which change what every later
+  property read in the JVM answers.
+
+A mod cannot subclass its way to these either. `Log4jLoggerFactory#newLogger(String, LoggerContext)` is protected
+and overridable, so a subclass would be handed the game's context; its constructor and `AbstractLoggerAdapter`'s
+refuse, by the generator's exposed-constructor rule ("Game libraries"), which applies to every class of that
+shape. `a_mod_cannot_reach_the_games_logging_state` (tests/mixin.rs) runs one attack per hole from a mod
+(`tests/logging/Holes.java`): each is refused or counted, the game's logger is still on afterwards, and nothing
+reaches stdout or stderr. `logging_state_members_are_gated` checks `Policy.direct` for every member above.
 
 **Markers the game links.** Named markers live in one global registry, and the game links some of them.
 `net.minecraft.network.Connection`'s static initializer makes `NETWORK_PACKETS` a child of `NETWORK`, and
@@ -766,9 +806,13 @@ yet when mods initialize (the oracle's `link.*` rows). They appear once anything
 mod's code may do, and they change `contains`, `hasReferences` and the `NETWORK_PACKETS` filter's decision for a
 child. Decaf runs no game class initializers. A mod's lookup by one of those three names therefore counts
 (`GameMarkers`, a MODEL on `MarkerFactory.getMarker`, `IMarkerFactory.getMarker`, `Log4jMarkerFactory.getMarker`
-and `getLog4jMarker`, and the `MarkerManager.getMarker` overloads), and every other lookup runs as is. On
-NeoForge, FML's `Logging` class gives `FORGEMOD` the parent `LOADING` before any mod loads, so the `FML_SERVER`
-install does the same (the real server answers `FORGEMOD[ LOADING ]`).
+and `getLog4jMarker`, and the `MarkerManager.getMarker` overloads), and every other lookup runs as is. `getDetachedMarker` on `MarkerFactory`, `IMarkerFactory` and
+`Log4jMarkerFactory` is in the same model: the binding answers it with the global marker, not a detached one.
+On NeoForge, FML's `Logging` class gives `FORGEMOD` the parent `LOADING` before any mod loads, so the
+`FML_SERVER` and `FML_CLIENT` installs do the same (the real server answers `FORGEMOD[ LOADING ]`). The client
+evidence is FML's own bytecode: `AutomaticEventSubscriber.inject` reads `Logging.LOADING` unconditionally, and
+`FMLModContainer.constructMod` calls it for every mod after construction, so `Logging`'s initializer has run
+once the first mod (NeoForge's own) is built, on either side.
 
 Remaining gaps:
 - A mod's own `org.slf4j.Marker` implementation (not the binding's `Log4jMarker`) passed to a logger is converted
@@ -777,7 +821,14 @@ Remaining gaps:
 - Cross-mod state: one mod's markers, `ThreadContext` entries and logger levels are visible to the next mod in the
   same JVM, as in the game. Decaf's per-jar verdicts run each mod alone.
 - Log4j's `PropertiesUtil` reads the host's system properties, as the other libraries' reads of the environment do
-  ("Game libraries").
+  ("Game libraries"). One such property, `slf4j.detectLoggerNameMismatch`, makes `LoggerFactory.getLogger(Class)`
+  print a warning; the generator assumes it unset (`LibraryGen.BOUND`).
+- `MessageFormatter.format` and `arrayFormat` count when a mod calls them directly, since an argument whose
+  `toString` throws makes slf4j print to stderr. Logging through a logger still passes.
+- `StackLocatorUtil` can return `Class` objects of `decaf.rt` frames to a mod (it walks the real stack).
+- Dispatch through an ungated supertype onto a handle the game built is not seen, as for netty's buffers
+  ("Game libraries"). `core.Logger` is also a `util.Supplier`, and `Supplier#get` returns its `LoggerConfig`;
+  a mod reaches a `core.Logger` only through a counted call.
 
 ## Scope and remaining gaps
 
