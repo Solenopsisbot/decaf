@@ -1405,7 +1405,7 @@ mod tests {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    if path.ends_with("mixin/impl") {
+                    if path.ends_with("mixin/impl") || path.ends_with("logging/impl") {
                         continue;
                     }
                     java_sources(&path, out);
