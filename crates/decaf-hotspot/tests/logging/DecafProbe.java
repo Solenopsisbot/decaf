@@ -33,6 +33,28 @@ public class DecafProbe {
     }
 
     /**
+     * realpack-r5b: a record whose throwable's {@code toString} throws makes the root handler's
+     * formatter fail. The handler reports that to its {@code ErrorManager}, whose JDK default
+     * prints to the process's real stderr; Decaf's prints to the contained one.
+     */
+    public static void badThrowable() {
+        var bad = new BadThrowable();
+        System.getLogger("probe.bad").log(System.Logger.Level.ERROR, "decaf-probe-token bad", bad);
+        out("badThrowable");
+    }
+
+    /** A throwable whose {@code toString} throws (packed as {@code probe/DecafProbe$BadThrowable}). */
+    static final class BadThrowable extends IllegalStateException {
+        BadThrowable() {
+            super("decaf-probe-token cause");
+        }
+
+        @Override public String toString() {
+            throw new RuntimeException("decaf-probe-token boom");
+        }
+    }
+
+    /**
      * The game-state members count, and none of them runs: the registry keeps its markers and
      * the configuration its levels.
      */

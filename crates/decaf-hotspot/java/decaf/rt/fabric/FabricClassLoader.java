@@ -306,21 +306,60 @@ final class FabricClassLoader extends ModClassLoader {
                 && call.type().equalsString("(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
     }
 
+    private static final ClassDesc MOD_CONTAINER = ClassDesc.of("net.fabricmc.loader.api.ModContainer");
+
+    /**
+     * realpack-r5b: the {@code Entrypoints} method a call to one of an entrypoint container's
+     * three methods is rewritten to, or null. Both spellings a mod can compile count: the
+     * interface's ({@code INVOKEINTERFACE EntrypointContainer}) and the implementation's
+     * ({@code INVOKEVIRTUAL EntrypointContainerImpl}, a {@code public final} class mod code can
+     * name). {@code Entrypoints} answers the containers it built and dispatches any other receiver
+     * to its own method.
+     */
+    private static String containerCall(CodeElement element) {
+        if (!(element instanceof InvokeInstruction call)) return null;
+        String owner = call.owner().asInternalName();
+        boolean shape = call.opcode() == Opcode.INVOKEINTERFACE
+                ? owner.equals("net/fabricmc/loader/api/entrypoint/EntrypointContainer")
+                : call.opcode() == Opcode.INVOKEVIRTUAL
+                        && owner.equals("net/fabricmc/loader/impl/entrypoint/EntrypointContainerImpl");
+        if (!shape) return null;
+        String name = call.name().stringValue();
+        String type = call.type().stringValue();
+        return switch (name) {
+            case "getEntrypoint" -> type.equals("()Ljava/lang/Object;") ? "containerGetEntrypoint" : null;
+            case "getProvider" -> type.equals("()Lnet/fabricmc/loader/api/ModContainer;") ? "containerGetProvider" : null;
+            case "getDefinition" -> type.equals("()Ljava/lang/String;") ? "containerGetDefinition" : null;
+            default -> null;
+        };
+    }
+
     // Decaf's own entrypoint query joins the methods a weave rewrites: the JDK dispatches a
     // proxy itself, so the query reaches the host's declarations instead. Hooked directly into
     // ModClassLoader's single-pass scan to avoid scanning every method's bytecode twice.
     @Override
     protected boolean needsCustomRewrite(CodeElement element) {
-        return entrypointQuery(element) || containerQuery(element);
+        return entrypointQuery(element) || containerQuery(element) || containerCall(element) != null;
     }
 
     @Override
     protected void rewrite(CodeBuilder code, CodeElement element, String source, int siteOffset,
             Rewrite.Pass sandboxPass) {
+        String container;
         if (entrypointQuery(element)) {
             code.invokestatic(ENTRYPOINTS, "getEntrypoints", GET_ENTRYPOINTS_DESC);
         } else if (containerQuery(element)) {
             code.invokestatic(ENTRYPOINTS, "getEntrypointContainers", GET_ENTRYPOINTS_DESC);
+        } else if ((container = containerCall(element)) != null) {
+            switch (container) {
+                case "containerGetDefinition" -> code.invokestatic(ENTRYPOINTS, container,
+                        MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/String;"));
+                default -> {
+                    code.invokestatic(ENTRYPOINTS, container,
+                            MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/Object;"));
+                    if (container.equals("containerGetProvider")) code.checkcast(MOD_CONTAINER);
+                }
+            }
         } else {
             super.rewrite(code, element, source, siteOffset, sandboxPass);
         }

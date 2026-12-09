@@ -460,7 +460,7 @@ public class Probe implements ModInitializer {{
     /// Roll): Fabric Loader 0.20.1's `EntrypointStorage`, a new list and new containers per
     /// call, one instance per declaration and requested type (`NewEntry.getOrCreate`), built
     /// by `DefaultLanguageAdapter.create` on first `getEntrypoint()`.
-    static void containers() {{
+    static void containers(Probe self) {{
         var loader = FabricLoader.getInstance();
         var cs = loader.getEntrypointContainers("modmeta_custom", java.util.function.Supplier.class);
         if (cs.size() != 2 || Custom.made != 0) throw new AssertionError("containers " + cs.size() + " " + Custom.made);
@@ -480,6 +480,30 @@ public class Probe implements ModInitializer {{
             throw new AssertionError("another type is another instance");
         if (!loader.getEntrypointContainers("modmeta_none", Runnable.class).isEmpty())
             throw new AssertionError("a key no mod declares");
+        // realpack-r5b: `EntrypointStorage` answers `Collections.emptyList()` itself for a key no
+        // mod declares, a null key included (`entryMap` is a `HashMap`), for both queries.
+        if ((Object) loader.getEntrypointContainers("modmeta_none", Runnable.class) != java.util.Collections.emptyList()
+                || (Object) loader.getEntrypointContainers(null, Runnable.class) != java.util.Collections.emptyList()
+                || (Object) loader.getEntrypoints("modmeta_none", Runnable.class) != java.util.Collections.emptyList()
+                || (Object) loader.getEntrypoints(null, Runnable.class) != java.util.Collections.emptyList())
+            throw new AssertionError("the shared empty list");
+        // A container is an `EntrypointContainerImpl`, the class 0.20.1 builds: `getClass()`,
+        // `instanceof`, a cast and the call through it, and `Object.toString` of that class.
+        Object o = c;
+        if (o.getClass() != net.fabricmc.loader.impl.entrypoint.EntrypointContainerImpl.class
+                || !(o instanceof net.fabricmc.loader.impl.entrypoint.EntrypointContainerImpl<?> impl)
+                || impl.getEntrypoint() != e
+                || impl.getProvider() != c.getProvider()
+                || !c.toString().equals("net.fabricmc.loader.impl.entrypoint.EntrypointContainerImpl@"
+                        + Integer.toHexString(c.hashCode())))
+            throw new AssertionError("container class " + o.getClass().getName());
+        // A null type on a declared key is a list of containers (Fabric fails only in `getEntrypoint()`).
+        if (loader.getEntrypointContainers("modmeta_custom", null).size() != 2)
+            throw new AssertionError("a null type");
+        // A lifecycle key's container answers the instance the lifecycle runs.
+        var mains = loader.getEntrypointContainers("main", ModInitializer.class);
+        if (mains.size() != 1 || mains.get(0).getEntrypoint() != self)
+            throw new AssertionError("the lifecycle instance");
     }}
     @Override public void onInitialize() {{
         identity();
@@ -510,7 +534,7 @@ public class Probe implements ModInitializer {{
             if (c[1].endsWith("BuiltinMetadataWrapper") && meta.getId() != c[0])
                 throw new AssertionError(c[0] + ": getId() is not the interned literal");
         }}
-        containers();
+        containers(this);
         // realpack-r5: the legacy `net.fabricmc.loader.FabricLoader.INSTANCE` is the loader
         // `getInstance()` returns (its `<clinit>` stores `FabricLoaderImpl.InitHelper.get()`),
         // and answers through it. (`FabricLoaderImpl.INSTANCE` stays counted: a final class no
@@ -531,6 +555,16 @@ public class Probe implements ModInitializer {{
                 || javaMeta.getCustomValues().get("modmenu") != null
                 || javaMeta.getCustomValues() == FabricLoader.getInstance().getModContainer("modmeta_full").get().getMetadata().getCustomValues())
             throw new AssertionError("built-in custom values");
+        // realpack-r5b: that object is the JDK's `Collections.emptyMap()` itself, so `==`, its class
+        // and its methods are the JDK's (a `put` throws `UnsupportedOperationException`).
+        if ((Object) javaMeta.getCustomValues() != java.util.Collections.emptyMap()
+                || (Object) javaMeta.getCustomValues().getClass() != java.util.Collections.emptyMap().getClass())
+            throw new AssertionError("built-in custom values are not Collections.emptyMap()");
+        try {{
+            javaMeta.getCustomValues().put("k", null);
+            throw new AssertionError("an empty map took a value");
+        }} catch (UnsupportedOperationException expected) {{
+        }}
         // `V1ModMetadata.getType()` is `ldc "fabric"` in 0.20.1: the interned literal.
         if (FabricLoader.getInstance().getModContainer("modmeta_full").get().getMetadata().getType() != "fabric")
             throw new AssertionError("getType() is not the interned literal");
@@ -568,6 +602,8 @@ public class Counted implements DedicatedServerModInitializer {
         // realpack-r5: a value the document has is a `CustomValueImpl` HotSpot does not build.
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getCustomValue("modmenu");
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getCustomValues().get("modmenu");
+        // realpack-r5b: a mod's map is not modelled past its reads: a `put` is counted.
+        kept = loader.getModContainer("modmeta_full").get().getMetadata().getCustomValues().put("k", null);
         // A counted `String` cannot be a placeholder: the call throws once counted.
         try {
             kept = loader.getModContainer("modmeta_zeros").get().toString();
@@ -666,6 +702,11 @@ public class Counted implements DedicatedServerModInitializer {
             ),
             (
                 "java/util/Map#get(Ljava/lang/Object;)Ljava/lang/Object;".to_owned(),
+                1
+            ),
+            (
+                "java/util/Map#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+                    .to_owned(),
                 1
             ),
         ]),
@@ -809,6 +850,149 @@ public class Race implements ModInitializer {
 /// Each class of the exact-shim allow-list has the same shape in the real loader and in the
 /// production shim jar: `tests/modmeta/shapes.txt`, which `loader/exact.rs` also pins the list's
 /// `final` and overrides to.
+/// realpack-r5b: `EntrypointContainer.getEntrypoint()` answers only what Fabric Loader 0.20.1's
+/// `DefaultLanguageAdapter.create` builds, and refuses every case where Fabric throws its
+/// `EntrypointException` (which HotSpot does not build) or uses another adapter:
+/// * a lifecycle key's stage type (`server` asked as `DedicatedServerModInitializer`) is built
+///   by the same `getDeclaredConstructor().newInstance()`, so a class or constructor that is not
+///   public fails its access check, and a constructor that throws fails too;
+/// * a `"kotlin"` adapter (`fabric-language-kotlin` builds those) refuses;
+/// * a null requested type is a list of containers, and `getEntrypoint()` refuses;
+/// * a call that does not go through a rewritten call site (a method reference) reaches the
+///   shim's own method, which the host counts.
+#[test]
+fn an_entrypoint_fabric_cannot_build_refuses() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("entrypoints");
+    let loader = inputs.loader.to_str().unwrap();
+    let src = work.0.join("src/probe");
+    fs::create_dir_all(&src).unwrap();
+    let sources = [
+        (
+            "Cases.java",
+            r#"package probe;
+import net.fabricmc.api.DedicatedServerModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.entrypoint.EntrypointContainer;
+public class Cases {
+    public static Object kept;
+    static EntrypointContainer<?> server(int i) {
+        return FabricLoader.getInstance()
+                .getEntrypointContainers("server", DedicatedServerModInitializer.class).get(i);
+    }
+    public static void hiddenClass() { kept = server(0).getEntrypoint(); }
+    public static void privateConstructor() { kept = server(1).getEntrypoint(); }
+    public static void throwingConstructor() {
+        try {
+            kept = server(2).getEntrypoint();
+        } catch (RuntimeException e) {
+            kept = e;
+        }
+    }
+    public static void hiddenByQuery() {
+        kept = FabricLoader.getInstance().getEntrypoints("server", DedicatedServerModInitializer.class);
+    }
+    public static void kotlin() {
+        kept = FabricLoader.getInstance().getEntrypointContainers("ep_kotlin", Runnable.class).get(0).getEntrypoint();
+    }
+    public static void nullType() {
+        kept = FabricLoader.getInstance().getEntrypointContainers("ep_ok", null).get(0).getEntrypoint();
+    }
+    public static void methodReference() {
+        java.util.function.Function<EntrypointContainer<Runnable>, Runnable> get = EntrypointContainer::getEntrypoint;
+        kept = get.apply(FabricLoader.getInstance().getEntrypointContainers("ep_ok", Runnable.class).get(0));
+    }
+    public static void control() {
+        var c = FabricLoader.getInstance().getEntrypointContainers("ep_ok", Runnable.class).get(0);
+        if (!(c.getEntrypoint() instanceof Ok) || c.getEntrypoint() != c.getEntrypoint()) throw new AssertionError("control");
+    }
+}
+"#,
+        ),
+        (
+            "Hidden.java",
+            "package probe;\nclass Hidden implements net.fabricmc.api.DedicatedServerModInitializer {\n    \
+             public Hidden() {}\n    @Override public void onInitializeServer() {}\n}\n",
+        ),
+        (
+            "PrivateConstructor.java",
+            "package probe;\npublic class PrivateConstructor implements net.fabricmc.api.DedicatedServerModInitializer {\n    \
+             private PrivateConstructor() {}\n    @Override public void onInitializeServer() {}\n}\n",
+        ),
+        (
+            "Throwing.java",
+            "package probe;\npublic class Throwing implements net.fabricmc.api.DedicatedServerModInitializer {\n    \
+             public Throwing() { throw new IllegalStateException(\"decaf-probe-throwing\"); }\n    \
+             @Override public void onInitializeServer() {}\n}\n",
+        ),
+        (
+            "Ok.java",
+            "package probe;\npublic class Ok implements Runnable {\n    @Override public void run() {}\n}\n",
+        ),
+    ];
+    let mut paths = Vec::new();
+    for (name, text) in sources {
+        fs::write(src.join(name), text).unwrap();
+        paths.push(src.join(name));
+    }
+    let classes = work.0.join("classes");
+    javac(&["-cp", loader], &paths, &classes);
+    let cases = [
+        ("hiddenClass", "IllegalAccessException"),
+        ("privateConstructor", "IllegalAccessException"),
+        ("throwingConstructor", "decaf-probe-throwing"),
+        ("hiddenByQuery", "IllegalAccessException"),
+        ("kotlin", "language adapter kotlin"),
+        ("nullType", "no requested type"),
+    ];
+    let mut entrypoints = serde_json::json!({
+        "server": ["probe.Hidden", "probe.PrivateConstructor", "probe.Throwing"],
+        "ep_kotlin": [{"adapter": "kotlin", "value": "probe.Ok"}],
+        "ep_ok": ["probe.Ok"],
+        "case_methodReference": ["probe.Cases::methodReference"],
+        "case_control": ["probe.Cases::control"],
+    });
+    for (case, _) in cases {
+        entrypoints[format!("case_{case}")] = serde_json::json!([format!("probe.Cases::{case}")]);
+    }
+    let meta = serde_json::json!({
+        "schemaVersion": 1, "id": "modmeta_entrypoints", "version": "1", "entrypoints": entrypoints,
+    });
+    let mut entries = vec![("fabric.mod.json".to_owned(), meta.to_string().into_bytes())];
+    for class in ["Cases", "Hidden", "PrivateConstructor", "Throwing", "Ok"] {
+        entries.push((
+            format!("probe/{class}.class"),
+            fs::read(classes.join(format!("probe/{class}.class"))).unwrap(),
+        ));
+    }
+    let entries: Vec<(&str, Vec<u8>)> = entries
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.clone()))
+        .collect();
+    let jar_path = work.0.join("entrypoints.jar");
+    fs::write(&jar_path, jar(&entries)).unwrap();
+    let jars = [jar_path];
+
+    let report = launch(&inputs, "case_control", &jars);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+    for (case, why) in cases {
+        let report = launch(&inputs, &format!("case_{case}"), &jars);
+        assert_eq!(report["verdict"], "refused", "{case}: {report}");
+        assert!(report.to_string().contains(why), "{case}: {report}");
+    }
+    let report = launch(&inputs, "case_methodReference", &jars);
+    assert_ne!(report["verdict"], "ran-clean", "{report}");
+    assert!(
+        report
+            .to_string()
+            .contains("getEntrypoint()Ljava/lang/Object;"),
+        "{report}"
+    );
+}
+
 #[test]
 fn every_loader_exact_shim_matches_the_real_loader() {
     let Some(inputs) = inputs() else {

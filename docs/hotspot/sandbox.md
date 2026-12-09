@@ -90,7 +90,12 @@ placeholder appear in `unknown_host_calls` under the interpreter's owner, name, 
 the first mod class loads, trusted loader code resets the `LogManager` with an empty configuration
 and installs one root handler. Its output is `Boundary.console(true)`, the host console sink, and
 never the process's own stderr. The JVM options reject inherited `java.util.logging.*` system
-properties, so no mod or environment can select another configuration file or class.
+properties, so no mod or environment can select another configuration file or class. The handler's
+`ErrorManager` is Decaf's too (realpack-r5b). A failing record, such as a throwable whose
+`toString` throws inside the formatter, is reported to it, and the JDK's default one would print
+`java.util.logging.ErrorManager: 5` and the stack trace to the process's real stderr. Decaf's prints
+the same report once to `Boundary.console(true)` and drops anything that fails while reporting
+(`tests/mixin.rs`, `a_failing_log_record_prints_nothing`).
 
 `System.getLogger(String)` passes too (realpack-r5). The JDK answers it in the mod's own frame, so
 the caller's module picks the logger, as it does for a mod on the real server. No library of

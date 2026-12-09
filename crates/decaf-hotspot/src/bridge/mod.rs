@@ -1034,12 +1034,7 @@ impl State {
         let Value::Host(handle) = value else {
             return false;
         };
-        if self.loader_exact && crate::loader::exact::is_loader_singleton_kind(handle.kind()) {
-            return true;
-        }
-        // A metadata's `getCustomValues()` map lives in a final field of the metadata, which is
-        // kept for the session: so is the map (realpack-r5). It crosses as a carrier of `Map`.
-        if self.loader_exact && handle.kind() == HostKind::FabricExactCustomValues {
+        if session_pinned_kind(self.loader_exact, handle.kind()) {
             return true;
         }
         if let Some(exact) = handle.class()
@@ -2393,6 +2388,16 @@ impl State {
                     Answer::Long(_) => return Err(Fail::Jni),
                 }
             }
+            // `BuiltinModMetadata.getCustomValues()` is `Collections.emptyMap()` (Fabric Loader
+            // 0.20.1 bytecode): the JDK's own singleton, so a mod's `==` against its own
+            // `Collections.emptyMap()`, the class and every method are exact (realpack-r5b).
+            // A mod's map (one id) stays a carrier of `Map`.
+            HostKind::FabricExactCustomValues if handle.key().is_empty() => {
+                match self.upcall(env, Upcall::EmptyMap, &[])? {
+                    Answer::Object(o) => o,
+                    Answer::Long(_) => return Err(Fail::Jni),
+                }
+            }
             HostKind::Optional => {
                 if handle.key().is_empty() {
                     match self.upcall(env, Upcall::OptionalEmpty, &[])? {
@@ -2695,6 +2700,7 @@ enum Upcall {
     OptionalEmpty,
     OptionalOf,
     MakeCarrier,
+    EmptyMap,
 }
 
 impl Upcall {
@@ -2741,6 +2747,7 @@ impl Upcall {
                 "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
             ),
             Self::OptionalEmpty => ("java/util/Optional", "empty", "()Ljava/util/Optional;"),
+            Self::EmptyMap => ("java/util/Collections", "emptyMap", "()Ljava/util/Map;"),
             Self::OptionalOf => (
                 "java/util/Optional",
                 "of",
@@ -3653,6 +3660,21 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
         why: "final record, 0 interfaces; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
     },
 ];
+
+/// Whether every handle of `kind` is kept for the session: the loader's own per-run objects,
+/// which real Fabric keeps for the JVM's lifetime, so that a dropped Java object is never
+/// re-minted with another identity.
+/// * With the exact loader surface on: a container, a metadata, an origin
+///   (`loader::exact::is_loader_singleton_kind`), and a metadata's `getCustomValues()` map,
+///   which lives in a final field of the metadata (realpack-r5).
+/// * Always: `FabricLoader.getInstance()` (`FabricLoaderImpl.INSTANCE`, a static final), which
+///   the legacy `net.fabricmc.loader.FabricLoader.INSTANCE` also answers (realpack-r5b).
+fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
+    kind == HostKind::FabricLoaderInstance
+        || (loader_exact
+            && (crate::loader::exact::is_loader_singleton_kind(kind)
+                || kind == HostKind::FabricExactCustomValues))
+}
 
 /// Audited identity-`Object` exact shims whose real 26.3 / NeoForge 26.3.0.101 classes genuinely
 /// inherit `Object`'s identity `equals`/`hashCode` (and for `FMLLoader`, `AttachmentType`, and
@@ -5321,5 +5343,33 @@ mod door_host_epoch_tests {
             "the host counted the static field"
         );
         assert_eq!(open_counts(&mut state), 1, "the epoch counts the open");
+    }
+}
+
+#[cfg(test)]
+mod session_pin_tests {
+    use super::*;
+
+    /// realpack-r5b: the loader object is pinned whatever the exact surface's gate, so its
+    /// identity (`getInstance()`, the legacy `FabricLoader.INSTANCE`) never changes in a
+    /// session; the exact surface's kinds are pinned only with the gate on.
+    #[test]
+    fn the_loader_instance_is_pinned_for_the_session() {
+        for gate in [false, true] {
+            assert!(session_pinned_kind(gate, HostKind::FabricLoaderInstance));
+        }
+        for kind in [
+            HostKind::FabricModContainer,
+            HostKind::FabricExactMetadata,
+            HostKind::FabricExactOrigin,
+            HostKind::FabricExactCustomValues,
+        ] {
+            assert!(session_pinned_kind(true, kind), "{kind:?}");
+            assert!(!session_pinned_kind(false, kind), "{kind:?}");
+        }
+        assert!(!session_pinned_kind(
+            true,
+            HostKind::FabricEntrypointContainer
+        ));
     }
 }

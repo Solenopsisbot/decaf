@@ -431,9 +431,10 @@ pub(crate) const ENV_TYPE_METHODS: Methods = Methods {
 mod tests {
     use super::*;
 
-    /// realpack-r5: the legacy `FabricLoader.INSTANCE` and `FabricLoaderImpl.INSTANCE` are the
-    /// one loader `getInstance()` answers, read through the host's `get_static` with nothing
-    /// counted; a field of another name or type is not answered here.
+    /// realpack-r5: the legacy `net.fabricmc.loader.FabricLoader.INSTANCE` is the one loader
+    /// `getInstance()` answers, read through the host's `get_static` with nothing counted.
+    /// `FabricLoaderImpl.INSTANCE` is not answered here (no carrier of the loader can be an
+    /// instance of that final class), nor is a field of another name or type.
     #[test]
     fn legacy_instance_fields_are_the_loader() {
         use crate::runtime::Host;

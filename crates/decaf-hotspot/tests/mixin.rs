@@ -3900,6 +3900,7 @@ fn logging_probe(
         "probe/LogRows$Msg",
         "probe/LogRows$MultiMsg",
         "probe/DecafProbe",
+        "probe/DecafProbe$BadThrowable",
         "probe/Holes",
         "probe/Holes$StealFactory",
         "probe/Holes$ModSource",
@@ -3913,6 +3914,7 @@ fn logging_probe(
             "client":["probe.DecafProbe::rows"],
             "loud":["probe.DecafProbe::loud"],
             "jpl":["probe.DecafProbe::jpl"],
+            "badThrowable":["probe.DecafProbe::badThrowable"],
             "counted":["probe.DecafProbe::counted"],
             "steal": attack("steal"),
             "status": attack("status"),
@@ -4099,6 +4101,32 @@ fn system_get_logger_is_the_jdks_and_prints_nothing() {
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
     assert!(!stdout.contains("decaf-probe-token"), "{stdout}");
     assert!(!stderr.contains("decaf-probe-token"), "{stderr}");
+    assert_eq!(files_under(&cwd), Vec::<String>::new(), "{report}");
+}
+
+/// realpack-r5b: a handler failure (here a throwable whose `toString` throws, so the root
+/// handler's formatter fails) goes to the handler's `ErrorManager`. The JDK's default one prints
+/// `java.util.logging.ErrorManager: 5` and the stack trace to the process's real stderr; the
+/// contained handler's prints them to the contained stderr, so nothing reaches the host.
+#[test]
+fn a_failing_log_record_prints_nothing() {
+    let work = work("logging-bad");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let jar = logging_probe(&rt, &extra, "bad.jar", vec![]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let (report, stdout, stderr) = rt.launch_output(&cwd, &[&jar], "badThrowable", &extra);
+    assert_eq!(observed(&report), "badThrowable", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    for out in [&stdout, &stderr] {
+        assert!(!out.contains("decaf-probe-token"), "{out}");
+        assert!(!out.contains("ErrorManager"), "{out}");
+    }
     assert_eq!(files_under(&cwd), Vec::<String>::new(), "{report}");
 }
 

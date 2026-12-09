@@ -780,7 +780,7 @@ fn resolve(
     // FabricLoader.getEntrypoints exposes providers in mod-id order.
     for (i, _) in &nodes {
         let provider = &providers[*i];
-        for kind in provider.fabric_entrypoints.keys() {
+        for (kind, declared) in &provider.fabric_entrypoints {
             for (ordinal, entry) in provider
                 .discover_entrypoints_on(kind, side)
                 .into_iter()
@@ -792,11 +792,14 @@ fn resolve(
                 );
                 // `Entrypoints.open`'s rows: key, class, member, adapter and the declaring
                 // mod's id (which pairs a host container with its row, realpack-r5).
+                // The adapter is the one the declaration names (realpack-r5b): the discovered
+                // copy clears `kotlin` too, which the lifecycle enters like a class, but
+                // `Entrypoints` answers only Fabric's own adapter and refuses every other.
                 query_entries.extend([
                     kind.clone(),
                     entry.class,
                     entry.method.unwrap_or_default(),
-                    entry.adapter.unwrap_or_default(),
+                    entry_adapter(declared, ordinal),
                     provider.fabric_id.clone().unwrap_or_default(),
                 ]);
             }
@@ -1067,6 +1070,15 @@ pub fn invoke<'l>(
         ],
     )
     .map_err(|_| crate::java_error(env))
+}
+
+/// The adapter the declaration at `ordinal` of one key names, as `fabric.mod.json` spells it
+/// (`""` when it names none). `Entrypoints` refuses all but Fabric's own (`""`, `"default"`).
+fn entry_adapter(declared: &[horizon_native_java::Entrypoint], ordinal: usize) -> String {
+    declared
+        .get(ordinal)
+        .and_then(|entry| entry.adapter.clone())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

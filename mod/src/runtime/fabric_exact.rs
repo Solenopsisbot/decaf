@@ -370,9 +370,20 @@ fn custom_values(id: &str) -> Value {
 }
 
 /// `Collections.emptyMap()`, which every `BuiltinModMetadata.getCustomValues()` returns: one
-/// shared object (`Collections.EMPTY_MAP`), so it has no values.
+/// shared object (`Collections.EMPTY_MAP`), so it has no values. HotSpot's bridge hands a mod
+/// the JDK's own `Collections.emptyMap()` for it (realpack-r5b), so `==`, the class and every
+/// method are the JDK's.
 fn empty_custom_values() -> Value {
     Value::Host(HostRef::of_values(HostKind::FabricExactCustomValues, &[]))
+}
+
+/// Whether `value` is `null` or a `java.lang.String` (not a marker of another host object).
+fn plain_string_or_null(value: &Value) -> bool {
+    match value {
+        Value::Ref(None) => true,
+        Value::Ref(Some(text)) => crate::runtime::value_class::is_plain_string(text),
+        _ => false,
+    }
 }
 
 /// A custom-values map handle's mod id, `Some(None)` for the shared empty map, `None` for any
@@ -750,14 +761,16 @@ impl StdHost {
                 Some(Value::Int(i32::from(keys.is_empty())))
             }
             // A `String` key (or `null`, which no `HashMap` of these holds): `HashMap` compares it
-            // with `String.equals`. A key of another class would run that class's own `equals`.
+            // with `String.equals`. A key of another class would run that class's own `equals`;
+            // that includes every host singleton a `Value::Ref` marker stands for (an enum
+            // constant, a charset), which is not a `String` whatever its marker text.
             (
                 Some(keys),
                 "java/util/Map",
                 name @ ("get" | "containsKey"),
                 "(Ljava/lang/Object;)Ljava/lang/Object;" | "(Ljava/lang/Object;)Z",
                 [key @ Value::Ref(_)],
-            ) if crate::runtime::jar_object::object_class(key).is_none() => {
+            ) if plain_string_or_null(key) => {
                 let present = match key {
                     Value::Ref(Some(key)) => keys.iter().any(|k| k == key),
                     _ => false,
@@ -1577,6 +1590,63 @@ mod tests {
             &metadata("fabric-api-base", false),
             call(V1_MOD_METADATA, "getCustomValues", "()Ljava/util/Map;"),
             &[],
+        );
+    }
+
+    /// realpack-r5b: the custom-values map answers `get`/`containsKey` only for a `String` (or
+    /// `null`) key. A host singleton crosses as a `Value::Ref` marker too, and a document can have
+    /// a `custom` key spelled exactly like one; `HashMap.containsKey(EnvType.SERVER)` is still
+    /// `false` in 0.20.1, so such a key is counted, never matched as text.
+    #[test]
+    fn a_marker_key_is_not_a_string_key() {
+        const ENUM: &str = "enum/net/fabricmc/api/EnvType/SERVER";
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::from([(
+            "marker".to_owned(),
+            exact(
+                &format!(
+                    r#"{{"schemaVersion":1,"id":"marker","version":"1","custom":{{"{ENUM}":1,"charset/UTF-8":2}}}}"#
+                ),
+                FabricExactOrigin::Path("/srv/mods/marker.jar".into()),
+            ),
+        )]));
+        let values = host
+            .fabric_exact_instance(
+                &call(V1_MOD_METADATA, "getCustomValues", "()Ljava/util/Map;"),
+                &metadata("marker", false),
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        for marker in [ENUM, "charset/UTF-8"] {
+            let key = Value::Ref(Some(marker.to_owned()));
+            counted_once(
+                &mut host,
+                &values,
+                call("java/util/Map", "containsKey", "(Ljava/lang/Object;)Z"),
+                std::slice::from_ref(&key),
+            );
+            counted_once(
+                &mut host,
+                &values,
+                call(
+                    "java/util/Map",
+                    "get",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                ),
+                &[key],
+            );
+        }
+        // A plain `String` key is still answered.
+        assert_eq!(
+            host.fabric_exact_instance(
+                &call("java/util/Map", "containsKey", "(Ljava/lang/Object;)Z"),
+                &values,
+                &[Value::Ref(Some("missing".to_owned()))],
+            )
+            .unwrap()
+            .unwrap(),
+            Value::Int(0)
         );
     }
 

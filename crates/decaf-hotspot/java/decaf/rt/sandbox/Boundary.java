@@ -264,6 +264,25 @@ public final class Boundary {
                 return text.toString();
             }
         });
+        // realpack-r5b: a handler that fails (a record whose throwable's `toString` throws, a
+        // formatter error) reports to its ErrorManager, and the JDK's default one prints to the
+        // host's real `System.err`. This one prints what the JDK's would, once, to the contained
+        // stderr, and never lets a second failure out.
+        handler.setErrorManager(new java.util.logging.ErrorManager() {
+            private boolean reported;
+            @Override public synchronized void error(String msg, Exception ex, int code) {
+                if (reported) return;
+                reported = true;
+                try {
+                    PrintStream err = console(true);
+                    String text = "java.util.logging.ErrorManager: " + code;
+                    err.println(msg == null ? text : text + ": " + msg);
+                    if (ex != null) ex.printStackTrace(err);
+                } catch (Throwable ignored) {
+                    // Nothing about a failed report may reach the host.
+                }
+            }
+        });
         root.addHandler(handler);
         loggingReady = true;
     }
