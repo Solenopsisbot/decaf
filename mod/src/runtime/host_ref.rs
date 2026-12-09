@@ -2365,9 +2365,7 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::FabricStaticIdentifier,
         tag: "fsi",
-        class: ClassRule::Unknown {
-            declared: crate::runtime::host_ids::identifier_types,
-        },
+        class: ClassRule::FromKey(crate::runtime::host_ids::identifier_class),
         canonical: always_canonical,
         methods: &crate::runtime::host_ids::IDENTIFIER_METHODS,
     },

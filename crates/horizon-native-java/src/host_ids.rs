@@ -43,12 +43,12 @@ use crate::Value;
 use crate::host_ref::{HostKind, HostRef, Methods};
 
 pub(crate) const IDENTIFIER: &str = "net/minecraft/resources/Identifier";
-pub(crate) fn identifier_types(_: &str) -> &'static [&'static str] {
-    &[
-        IDENTIFIER,
-        "net/minecraft/resources/ResourceLocation",
-        "java/lang/Comparable",
-    ]
+
+/// `ClassRule::FromKey` for `HostKind::FabricStaticIdentifier`, which shares runtime class
+/// `net/minecraft/resources/Identifier` with `HostKind::Identifier` (whose row owns the unique
+/// `ClassRule::Fixed` slot in `host_ref.rs`).
+pub(crate) fn identifier_class(_: &str) -> &str {
+    IDENTIFIER
 }
 
 /// `Identifier`'s name before the 1.21 rename; an older jar's
@@ -330,7 +330,10 @@ pub(crate) fn pure_equality(value: &Value) -> bool {
         value,
         Value::Host(handle) if matches!(
             handle.kind(),
-            HostKind::Identifier | HostKind::ResourceKey | HostKind::TagKey
+            HostKind::Identifier
+                | HostKind::FabricStaticIdentifier
+                | HostKind::ResourceKey
+                | HostKind::TagKey
         )
     )
 }
@@ -396,7 +399,12 @@ pub(crate) const IDENTIFIER_METHODS: Methods = Methods {
             other if crate::jar_object::is_object(other) => crate::jar_object::object_class(other)
                 .is_none_or(|class| class != RESOURCE_LOCATION && class != IDENTIFIER)
                 .then_some(false),
-            Value::Host(other) => Some(other == handle),
+            Value::Host(other) => Some(
+                matches!(
+                    other.kind(),
+                    HostKind::Identifier | HostKind::FabricStaticIdentifier
+                ) && other.key() == handle.key(),
+            ),
             _ => Some(false),
         })
     },
@@ -594,5 +602,57 @@ mod tests {
                 assert_eq!(other, parts);
             }
         }
+    }
+
+    #[test]
+    fn fabric_static_identifier_exact_class_instance_of_and_pure_equality() {
+        struct EmptyHierarchy;
+        impl crate::host_ref::ClassHierarchy for EmptyHierarchy {
+            fn is_instance(&self, _: &str, _: &str) -> Option<bool> {
+                None
+            }
+        }
+        impl crate::host_ref::Nested for EmptyHierarchy {
+            fn hash(&mut self, _: &Value) -> Result<Option<i32>, crate::NativeError> {
+                Ok(None)
+            }
+            fn equals(&mut self, _: &Value, _: &Value) -> Result<Option<bool>, crate::NativeError> {
+                Ok(None)
+            }
+            fn text(&mut self, _: &Value) -> Result<Option<String>, crate::NativeError> {
+                Ok(None)
+            }
+        }
+        let static_val = static_identifier("fabric:default");
+        let dyn_val = identifier("fabric", "default");
+        let other_val = identifier("fabric", "other");
+        let Value::Host(static_h) = &static_val else {
+            panic!()
+        };
+        let Value::Host(dyn_h) = &dyn_val else {
+            panic!()
+        };
+        assert_eq!(static_h.class(), Some(IDENTIFIER));
+        assert!(pure_equality(&static_val));
+        assert_eq!(
+            static_h.instance_of(IDENTIFIER, &EmptyHierarchy),
+            Some(true)
+        );
+        assert_eq!(
+            static_h.instance_of("java/lang/Comparable", &EmptyHierarchy),
+            Some(true)
+        );
+        assert_eq!(
+            static_h.instance_of(RESOURCE_KEY, &EmptyHierarchy),
+            Some(false)
+        );
+        // Value equality holds symmetrically between FabricStaticIdentifier and Identifier.
+        let mut nested = EmptyHierarchy;
+        assert_eq!(static_h.equals(&dyn_val, &mut nested).unwrap(), Some(true));
+        assert_eq!(dyn_h.equals(&static_val, &mut nested).unwrap(), Some(true));
+        assert_eq!(
+            static_h.equals(&other_val, &mut nested).unwrap(),
+            Some(false)
+        );
     }
 }

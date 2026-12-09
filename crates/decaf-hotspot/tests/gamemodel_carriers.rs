@@ -181,10 +181,15 @@ M 0x0001 net/minecraft/network/SafeFinalShim tag ()Ljava/lang/String; known
 C 0x0011 net/minecraft/network/UnsafeFinalStatefulShim com/mojang/datafixers/StatefulExternalBase - known
 C 0x0011 net/minecraft/network/UnsafeFinalDefaultShim java/lang/Object java/util/function/Predicate known
 M 0x0001 net/minecraft/network/UnsafeFinalDefaultShim test (Ljava/lang/Object;)Z known
-C 0x0001 net/minecraft/resources/Identifier java/lang/Object - known
+C 0x0031 net/minecraft/resources/Identifier java/lang/Object java/lang/Comparable known
 F 0x0019 net/minecraft/resources/Identifier CODEC Lcom/mojang/serialization/Codec; known
 M 0x0009 net/minecraft/resources/Identifier fromNamespaceAndPath (Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier; known
 M 0x0009 net/minecraft/resources/Identifier withDefaultNamespace (Ljava/lang/String;)Lnet/minecraft/resources/Identifier; known
+M 0x0001 net/minecraft/resources/Identifier toString ()Ljava/lang/String; known
+M 0x0001 net/minecraft/resources/Identifier equals (Ljava/lang/Object;)Z known
+M 0x0001 net/minecraft/resources/Identifier hashCode ()I known
+M 0x0001 net/minecraft/resources/Identifier compareTo (Lnet/minecraft/resources/Identifier;)I known
+M 0x0001 net/minecraft/resources/Identifier compareTo (Ljava/lang/Object;)I known
 C 0x0001 net/minecraft/resources/ResourceKey java/lang/Object - known
 M 0x0009 net/minecraft/resources/ResourceKey create (Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey; known
 M 0x0009 net/minecraft/resources/ResourceKey createRegistryKey (Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey; known
@@ -421,10 +426,14 @@ public interface ByteBufCodecs {
             &api_src.join("net/minecraft/resources/Identifier.java"),
             r#"package net.minecraft.resources;
 import com.mojang.serialization.Codec;
-public class Identifier {
+public final class Identifier implements Comparable<Identifier> {
     public static final Codec<Identifier> CODEC = null;
     public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
     public static Identifier withDefaultNamespace(String path) { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+    @Override public boolean equals(Object o) { throw new AssertionError(); }
+    @Override public int hashCode() { throw new AssertionError(); }
+    @Override public int compareTo(Identifier o) { throw new AssertionError(); }
 }"#,
         ),
         write_file(
@@ -2667,6 +2676,13 @@ fn r7_b1_exact_static_resource_keys_and_fabric_collectability() {
         );
         check(arrowsTag == arrowsDyn, "R8 NB1: TagKey.create(ENTITY_TYPE, arrows) must == EntityTypeTags.ARROWS");
         Object defaultPhase = net.fabricmc.fabric.api.event.Event.DEFAULT_PHASE;
+        check(defaultPhase.getClass() == net.minecraft.resources.Identifier.class,
+            "R9 B1: Event.DEFAULT_PHASE exact class must be Identifier, got " + defaultPhase.getClass().getName());
+        Object dynDefaultPhase = net.minecraft.resources.Identifier.fromNamespaceAndPath("fabric", "default");
+        check(defaultPhase != dynDefaultPhase, "R9 B1: static DEFAULT_PHASE != fresh Identifier");
+        check(defaultPhase.equals(dynDefaultPhase) && dynDefaultPhase.equals(defaultPhase),
+            "R9 B1: symmetric value equality between FabricStaticIdentifier and Identifier");
+        dynDefaultPhase = null;
 
         // Dynamic ResourceKey.create for a static field's id MUST intern to the exact same object.
         Object dynKb = net.minecraft.resources.ResourceKey.create(
@@ -3273,6 +3289,118 @@ fn r8_b3_current_shimgen_init_lanes_construct_exact_shims() {
     assert!(
         hs["bridge_refusals"].as_array().unwrap().is_empty(),
         "R8 B3: expected zero bridge refusals: {hs}"
+    );
+}
+
+/// R9 B1: `HostKind::FabricStaticIdentifier` (`Event.DEFAULT_PHASE`, etc.) MUST materialize as
+/// the exact `final class net/minecraft/resources/Identifier` shim (NOT a dynamic carrier, which
+/// `Carriers.make` refuses on real `final` 70d9b323f shims). Uses `decaf.rt.ShimGen --full`
+/// (which preserves `ACC_FINAL`, unlike `SpikeShimGen`) and explicitly asserts
+/// `Modifier.isFinal(Identifier.class.getModifiers())` and `defaultPhase.getClass() == Identifier.class`
+/// plus session pinning under `-Xmx64m` allocation pressure (0 counts on both HotSpot and interpreter).
+#[test]
+fn r9_b1_final_identifier_fabric_static_identifier_exact_shim() {
+    let s = surface();
+
+    let full_out = s.dir.join("r9-b1-full-shims");
+    let _ = fs::remove_dir_all(&full_out);
+    fs::create_dir_all(&full_out).unwrap();
+    let api_jar = full_out.join("api.jar");
+    run(Command::new("jar")
+        .arg("cf")
+        .arg(&api_jar)
+        .arg("-C")
+        .arg(s.dir.join("api"))
+        .arg("."));
+    let gen_cp = format!(
+        "{}:{}",
+        s.dir.join("runtime").display(),
+        s.dir.join("libs").display()
+    );
+    run(Command::new("java")
+        .args(["-cp", &gen_cp, "decaf.rt.ShimGen", "--full"])
+        .arg(&full_out)
+        .arg(&api_jar));
+    let full_shims_jar = full_out.join("shims.jar");
+    let full_facts = full_out.join("facts.txt");
+
+    let jar = mod_jar(
+        s,
+        "r9_b1_final_identifier",
+        "1.0.0",
+        r#"
+        check(
+            java.lang.reflect.Modifier.isFinal(net.minecraft.resources.Identifier.class.getModifiers()),
+            "R9 B1: test shim Identifier MUST be final (ShimGen --full)"
+        );
+        Object phase = net.fabricmc.fabric.api.event.Event.DEFAULT_PHASE;
+        check(
+            phase.getClass() == net.minecraft.resources.Identifier.class,
+            "R9 B1: Event.DEFAULT_PHASE must materialize as exact Identifier.class, got " + phase.getClass().getName()
+        );
+        check(phase instanceof net.minecraft.resources.Identifier, "R9 B1: instanceof Identifier");
+        check(phase instanceof Comparable, "R9 B1: instanceof Comparable");
+        Object dyn = net.minecraft.resources.Identifier.fromNamespaceAndPath("fabric", "default");
+        check(phase != dyn, "R9 B1: static DEFAULT_PHASE != dynamic Identifier");
+        check(phase.equals(dyn) && dyn.equals(phase), "R9 B1: symmetric equals");
+        check(phase.hashCode() == dyn.hashCode(), "R9 B1: matching hashCode");
+        check("fabric:default".equals(phase.toString()), "R9 B1: toString");
+        int phaseHash = System.identityHashCode(phase);
+        var phaseRef = new java.lang.ref.WeakReference<Object>(phase);
+        var dynRef = new java.lang.ref.WeakReference<Object>(dyn);
+        phase = null;
+        dyn = null;
+
+        var control = new java.lang.ref.WeakReference<Object>(new byte[1024 * 1024]);
+        java.util.List<byte[]> junk = new java.util.ArrayList<>();
+        for (int round = 0; round < 12 && (control.get() != null || dynRef.get() != null); round++) {
+            junk.clear();
+            try {
+                for (int i = 0; i < 220 && control.get() != null; i++) {
+                    junk.add(new byte[256 * 1024]);
+                }
+            } catch (OutOfMemoryError ignored) {
+                junk.clear();
+            }
+        }
+        junk.clear();
+        check(control.get() == null, "allocation pressure must trigger real GC without System.gc()");
+        check(dynRef.get() == null, "dynamic Identifier must remain collectable");
+        check(
+            System.identityHashCode(net.fabricmc.fabric.api.event.Event.DEFAULT_PHASE) == phaseHash,
+            "R9 B1: Event.DEFAULT_PHASE identity survived GC on final Identifier shim"
+        );
+        check(
+            phaseRef.get() == net.fabricmc.fabric.api.event.Event.DEFAULT_PHASE,
+            "R9 B1: Event.DEFAULT_PHASE WeakReference survived GC on final Identifier shim"
+        );
+        "#,
+    );
+    let full_cp = format!("runtime:{}:libs", full_shims_jar.display());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    cmd.current_dir(&s.dir)
+        .args(["run", "--kind", "main", "--facts"])
+        .arg(&full_facts)
+        .args(["--cp", &full_cp])
+        .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off -Xmx64m")
+        .arg(&jar);
+    let output = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let hs: Value = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr)));
+    assert!(output.status.success(), "{hs}");
+    assert_eq!(hs["failed"], serde_json::json!([]), "{hs}");
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "R9 B1 final Identifier test counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+    assert!(
+        hs["bridge_refusals"].as_array().unwrap().is_empty(),
+        "R9 B1 expected zero bridge refusals: {hs}"
     );
 }
 
