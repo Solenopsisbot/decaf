@@ -1390,6 +1390,52 @@ NOT_REACHED 8, DIVERGENT 37, INTERPRETER_CENSUS_BUG 1, UNSTABLE 0.
 - NB2's clearing of per-launch state in `Entrypoints.open` has no test. `decaf-hotspot` runs one launch per process
   (`main.rs`), and no harness runs two Fabric launches in one JVM.
 
+#### On `a5b0ca0c4` (realpack-r6)
+
+*Branch `hotspot-realpack-r6`, code commit `cac81f67c`, rebased onto `hotspot` at `a5b0ca0c4` (fileio round 11c merged).
+Same agentbox host class, same pinned jars and shims, 2026-12-10, untimed. fileio round 11 moved verdicts of its own, so
+the "before" is `a5b0ca0c4` itself, measured in the same session: `verdicts-r11c.json`,
+`vanilla/verdicts-settled-r11c.json`. Raw results: `verdicts-r6.json`, `greedy-r6.json`, `vanilla/verdicts-settled-r6.json`,
+`vanilla/greedy-settled-r6.json`, `vanilla/report-settled-r6.json`.*
+
+**What changed** ([fabric.md](fabric.md), "`getEntrypointContainers`" and "Adapters at setup"; [sandbox.md](sandbox.md),
+"Logging"):
+- A mod's JUL `Handler` or `StreamHandler` reports to a contained `ErrorManager` from the moment its JDK constructor
+  returns. Members that could reach the JDK's manager inside a subclass's constructor window are refused there.
+- An entrypoint adapter name no selected mod declares, including an explicit `""`, refuses at the new `setup` stage
+  with 0.20.1's `Could not find adapter '<name>' (mod <id>!)`.
+- `getEntrypoints`/`getEntrypointContainers` are rewritten on the deprecated `net.fabricmc.loader.FabricLoader` too.
+  They answer only this launch's loader; any other receiver runs its own method, and a placeholder is refused.
+- `getCustomValue(null)`/`containsCustomValue(null)` are answered, and `getProvides()` is exact: the JDK's
+  `Collections.unmodifiableCollection` per metadata, `Collections.emptyList()` for a built-in.
+- `DECAF_RESOLVE_ONLY` writes `--report-file`.
+
+| | `a5b0ca0c4` | realpack-r6 |
+|---|---:|---:|
+| settled 198: clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 99 / 28 / 22 | 24 / 25 / 99 / 28 / 22 |
+| settled 198: largest greedy-bootable subset | 183 | **183** (same set) |
+| 200-pack: verdicts clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 101 / 28 / 22 | 24 / 25 / 101 / 28 / 22 |
+| 200-pack: entrypoints / failed / counted (sum over per-mod runs) | 228 / 116 / 797 | 228 / 116 / **824** |
+| 200-pack: greedy subset | 185 | **185** (same set) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | not run | 194 / 114 / 791 / 41 |
+
+**No verdict moved; one mod gets further.** libjf gets past `V1ModMetadata#getProvides()`, which used to be counted. It
+then makes 27 more counted calls and stops on a counted `ModContainer#findPath` (Decaf's file systems are not the
+loader's). That accounts for the whole counted difference, in both packs. No mod in either pack declares an adapter its
+set lacks, so the setup check stops nothing.
+
+The single launch of all 198 is unchanged (refused at selection, 229 entrypoints declared, 56 counted). Its
+resolve-only step now parses: on `a5b0ca0c4` it still printed `unparsable`, because the report went to stdout past an
+empty `--report-file`.
+
+**The parity board** on `cac81f67c` is identical to realpack-r5b's: MATCH 11, HOTSPOT_UNVERIFIED 8, HOTSPOT_WORSE 5,
+NOT_REACHED 8, DIVERGENT 37, INTERPRETER_CENSUS_BUG 1, UNSTABLE 0.
+
+**Not done.** Resetting `containerClass` in `Entrypoints.open` has no test, for the reason NB2's clearing has none
+above. Decaf still never instantiates `languageAdapters` classes, so an adapter that would fail to load is not caught at
+setup. The lifecycle (`Entrypoints.run`) still builds non-public entrypoint classes that Fabric's
+`DefaultLanguageAdapter` would refuse. That ran-clean divergence predates this round.
+
 ### Reproduce
 
 ```
