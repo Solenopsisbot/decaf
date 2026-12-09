@@ -989,10 +989,7 @@ const CLASS_SIDES: &[(HostKind, &ClassSide)] = &[
         HostKind::GsonTypeToken,
         &crate::runtime::host_gson_type::TOKEN_CLASS_SIDE,
     ),
-    (
-        HostKind::DfuPair,
-        &crate::runtime::host_codec::PAIR_CLASS_SIDE,
-    ),
+    (HostKind::DfuPair, &crate::runtime::host_codec::PAIR_CLASS_SIDE),
     (
         HostKind::PayloadTypeAndCodec,
         &crate::runtime::host_fabric_runtime::PAYLOAD_TYPE_AND_CODEC_CLASS_SIDE,
@@ -1046,10 +1043,7 @@ const CLASS_SIDES: &[(HostKind, &ClassSide)] = &[
         HostKind::LoaderSingleton,
         &crate::runtime::host_service::LOADER_SINGLETON_CLASS_SIDE,
     ),
-    (
-        HostKind::RandomSource,
-        &crate::runtime::random_source::CLASS_SIDE,
-    ),
+    (HostKind::RandomSource, &crate::runtime::random_source::CLASS_SIDE),
     (
         HostKind::TooltipFlagDefault,
         &crate::runtime::client_surface::TOOLTIP_FLAG_DEFAULT_CLASS_SIDE,
@@ -2380,9 +2374,7 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::PayloadTypeAndCodec,
         tag: "ptac",
-        class: ClassRule::FromKey(
-            crate::runtime::host_fabric_runtime::payload_type_and_codec_class,
-        ),
+        class: ClassRule::FromKey(crate::runtime::host_fabric_runtime::payload_type_and_codec_class),
         // Every register/registerLarge call allocates a fresh serial: one serial, one object.
         canonical: always_canonical,
         methods: &crate::runtime::host_fabric_runtime::PAYLOAD_TYPE_AND_CODEC_METHODS,
@@ -3394,11 +3386,7 @@ impl HostRef {
     }
 
     /// A callback handle keyed `key` that carries `row` (`callback_marker.rs`).
-    pub(crate) fn with_row(
-        kind: HostKind,
-        key: String,
-        row: crate::runtime::callback_marker::Row,
-    ) -> Self {
+    pub(crate) fn with_row(kind: HostKind, key: String, row: crate::runtime::callback_marker::Row) -> Self {
         let mut handle = Self::new(kind, key);
         handle.row = Some(Arc::new(row));
         handle
@@ -3854,10 +3842,7 @@ mod tests {
             );
             // A collection element.
             assert_eq!(
-                crate::runtime::parse_value_marker(&crate::runtime::collection_item_marker(
-                    &handle
-                ))
-                .ok(),
+                crate::runtime::parse_value_marker(&crate::runtime::collection_item_marker(&handle)).ok(),
                 Some(handle.clone()),
                 "{held:?}"
             );

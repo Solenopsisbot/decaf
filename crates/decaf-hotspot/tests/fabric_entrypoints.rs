@@ -250,7 +250,9 @@ public class TargetMixin {
     );
     javac(&["-cp", fixture.to_str().unwrap()], &[cross], fixture);
     let lib = jar(
-        json!({"schemaVersion":1,"id":"lib","version":"1","entrypoints":{"main":[{"value":"Stages$Library::start","adapter":"kotlin"}]}}),
+        // realpack-r6: the mod declares the adapter its entrypoint names, as 0.20.1's setup needs.
+        json!({"schemaVersion":1,"id":"lib","version":"1","languageAdapters":{"kotlin":"lib.KotlinAdapter"},
+               "entrypoints":{"main":[{"value":"Stages$Library::start","adapter":"kotlin"}]}}),
         vec![(
             "Stages$Library.class",
             class(fixture, "Stages$Library.class"),

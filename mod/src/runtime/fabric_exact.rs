@@ -307,8 +307,7 @@ impl NativeJar {
 pub(crate) fn metadata_class(key: &str) -> &'static str {
     let builtin = crate::runtime::split_capture_markers(key).is_ok_and(|markers| {
         markers.len() == 2
-            && crate::runtime::parse_value_marker(&markers[1])
-                .is_ok_and(|tag| tag == text(BUILTIN_TAG))
+            && crate::runtime::parse_value_marker(&markers[1]).is_ok_and(|tag| tag == text(BUILTIN_TAG))
     });
     if builtin {
         BUILTIN_METADATA_WRAPPER
@@ -1189,10 +1188,7 @@ mod tests {
         let Value::Host(handle) = &origin else {
             panic!("{origin:?}")
         };
-        assert_eq!(
-            origin_text(handle, &mut crate::runtime::MarkerText).unwrap(),
-            None
-        );
+        assert_eq!(origin_text(handle, &mut crate::runtime::MarkerText).unwrap(), None);
         assert_eq!(
             string(answer(
                 &mut host,

@@ -7014,8 +7014,7 @@ impl StdHost {
     }
 
     fn direction_name(value: &Value) -> Option<&str> {
-        let name = crate::runtime::expect_ref(value)?
-            .strip_prefix("enum/net/minecraft/core/Direction/")?;
+        let name = crate::runtime::expect_ref(value)?.strip_prefix("enum/net/minecraft/core/Direction/")?;
         matches!(name, "DOWN" | "UP" | "NORTH" | "SOUTH" | "WEST" | "EAST").then_some(name)
     }
 
@@ -7170,12 +7169,10 @@ impl StdHost {
         let result = match accessor {
             PlacementAccessor::ClickedPos => pos(),
             PlacementAccessor::ClickedFace => Ok(context.clicked_face),
-            PlacementAccessor::ClickLocation => {
-                Ok(crate::runtime::game_object::client_value(format!(
-                    "client/vec3/{},{},{}",
-                    context.click_location[0], context.click_location[1], context.click_location[2]
-                )))
-            }
+            PlacementAccessor::ClickLocation => Ok(crate::runtime::game_object::client_value(format!(
+                "client/vec3/{},{},{}",
+                context.click_location[0], context.click_location[1], context.click_location[2]
+            ))),
             PlacementAccessor::Inside => Ok(Value::Int(i32::from(context.inside))),
             PlacementAccessor::ItemInHand => Ok(context.item_in_hand),
             PlacementAccessor::Level => Ok(context.level),
@@ -9935,9 +9932,7 @@ impl Host for StdHost {
             && r.descriptor == "Lnet/minecraft/world/entity/player/Player;"
             && self.client_has_player()
         {
-            return Ok(crate::runtime::game_object::client_value(
-                "client/player".into(),
-            ));
+            return Ok(crate::runtime::game_object::client_value("client/player".into()));
         }
         if let Some(value) = vec2::get_field(&self.vec2, receiver, r) {
             return value;
@@ -11249,9 +11244,7 @@ impl Host for StdHost {
             && r.descriptor == "Lnet/minecraft/world/level/block/Block;"
         {
             return match crate::runtime::vanilla_blocks::field_id(&r.name) {
-                Some(id) => Ok(crate::runtime::game_object::server_value(format!(
-                    "game/block/{id}"
-                ))),
+                Some(id) => Ok(crate::runtime::game_object::server_value(format!("game/block/{id}"))),
                 None => self.unknown_host_call(r),
             };
         }
@@ -11259,9 +11252,7 @@ impl Host for StdHost {
             && r.descriptor == "Lnet/minecraft/world/item/Item;"
         {
             return match crate::runtime::vanilla_items::field_id(&r.name) {
-                Some(id) => Ok(crate::runtime::game_object::server_value(format!(
-                    "game/item/{id}"
-                ))),
+                Some(id) => Ok(crate::runtime::game_object::server_value(format!("game/item/{id}"))),
                 None => self.unknown_host_call(r),
             };
         }
@@ -11765,9 +11756,7 @@ impl Host for StdHost {
         if let Some(class) = pure_helpers::empty_factory_class(r) {
             return Ok(self.empty_collection_class(class));
         }
-        if let Some(value) =
-            crate::runtime::host_log4j_level::static_call(r, args, &mut self.log4j_levels)
-        {
+        if let Some(value) = crate::runtime::host_log4j_level::static_call(r, args, &mut self.log4j_levels) {
             return value;
         }
         if let Some(value) = client_reload::static_call(self, r, args) {
@@ -12608,9 +12597,8 @@ impl Host for StdHost {
             ("java/util/Objects", "hashCode", "(Ljava/lang/Object;)I") => {
                 let value = Self::argument(r, args, 0)?;
                 if matches!(value, Value::Host(h) if h.kind() == HostKind::ShapeProbe)
-                    || expect_ref(value).is_some_and(|marker| {
-                        crate::runtime::stream_pipeline::is_stream_marker(marker)
-                    })
+                    || expect_ref(value)
+                        .is_some_and(|marker| crate::runtime::stream_pipeline::is_stream_marker(marker))
                 {
                     return self.unknown_host_call(r);
                 }
@@ -14757,8 +14745,7 @@ impl Host for StdHost {
                         // build a chain first and add nothing. Either way the
                         // array may have grown, so a layout is no longer known.
                         if owner == "java/util/ArrayDeque"
-                            || crate::runtime::jar_object::collection_class(marker)
-                                == "java/util/ArrayDeque"
+                            || crate::runtime::jar_object::collection_class(marker) == "java/util/ArrayDeque"
                         {
                             self.mutable_collections
                                 .entry(marker.to_owned())
@@ -17887,9 +17874,9 @@ impl Host for StdHost {
                 // handle the host made is known: the game bus (wrong event) and an
                 // opaque bus leave it unknown, and that membership is counted.
                 if let Some((key, _)) = host_deferred_register::parts(receiver) {
-                    let known_mod_bus = args.first().is_some_and(|bus| {
-                        crate::runtime::host_events::is_game_bus(bus) == Some(false)
-                    });
+                    let known_mod_bus = args
+                        .first()
+                        .is_some_and(|bus| crate::runtime::host_events::is_game_bus(bus) == Some(false));
                     if known_mod_bus {
                         self.deferred_bus_registered.insert(key.to_owned());
                     } else {
@@ -18428,11 +18415,13 @@ fn builder_append_text<H: Host>(
                 host.unknown_operand_call(&crate::runtime::jar_text::object_to_string())?;
                 stream_pipeline::STREAM_TEXT.into()
             }
-            Value::Ref(Some(text)) => crate::runtime::java_tostring::modelled_marker(host, value)
-                .unwrap_or_else(|| text.clone()),
+            Value::Ref(Some(text)) => {
+                crate::runtime::java_tostring::modelled_marker(host, value).unwrap_or_else(|| text.clone())
+            }
             Value::Boxed(boxed) => boxed.text(),
-            Value::Host(_) => crate::runtime::java_tostring::modelled(host, value)
-                .unwrap_or_else(|| value_text(value)),
+            Value::Host(_) => {
+                crate::runtime::java_tostring::modelled(host, value).unwrap_or_else(|| value_text(value))
+            }
             Value::Ref(None) => "null".into(),
             Value::Int(value) => value.to_string(),
             Value::Long(value) => value.to_string(),
@@ -19881,8 +19870,7 @@ impl StdHost {
         if handle.kind() == HostKind::Class
             && r.name == "isEnum"
             && r.descriptor == "()Z"
-            && let Some(class) =
-                crate::runtime::host_class::class_name(&Value::Host(handle.clone()))
+            && let Some(class) = crate::runtime::host_class::class_name(&Value::Host(handle.clone()))
             && game_enum_constants(class).is_some()
         {
             self.unknown_host_call(r)?;
@@ -20551,8 +20539,7 @@ fn queue_rejects_null(owner: &str) -> bool {
 /// interface (`Deque.add`, `Queue.offer`, `Collection.addAll`), so both the
 /// call site's `owner` and the receiver's own class (from its marker) count.
 fn queue_insert_rejects_null(owner: &str, marker: &str) -> bool {
-    queue_rejects_null(owner)
-        || queue_rejects_null(crate::runtime::jar_object::collection_class(marker))
+    queue_rejects_null(owner) || queue_rejects_null(crate::runtime::jar_object::collection_class(marker))
 }
 
 /// The `NullPointerException` a null-rejecting queue throws: JDK 25's
@@ -25222,10 +25209,7 @@ impl NativeJar {
             "Lorg/spongepowered/asm/mixin/injection/ModifyVariable;",
         ];
         let mut rows = Vec::new();
-        for class in self
-            .classes
-            .annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR)
-        {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class.annotations.iter().find(|a| a.descriptor == MIXIN) else {
                 continue;
             };
@@ -25349,10 +25333,7 @@ impl NativeJar {
     /// run for it.
     pub fn mixin_accessor_plans(&self) -> Vec<MixinAccessorPlan> {
         let mut plans = Vec::new();
-        for class in self
-            .classes
-            .annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR)
-        {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             if !class
                 .annotations
                 .iter()
@@ -25386,10 +25367,7 @@ impl NativeJar {
         const INJECT: &str = "Lorg/spongepowered/asm/mixin/injection/Inject;";
         let mut plans = Vec::new();
         let mut unresolved = Vec::new();
-        for class in self
-            .classes
-            .annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR)
-        {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class
                 .annotations
                 .iter()
@@ -25543,10 +25521,7 @@ impl NativeJar {
         const REDIRECT: &str = "Lorg/spongepowered/asm/mixin/injection/Redirect;";
         let mut plans = Vec::new();
         let mut unresolved = Vec::new();
-        for class in self
-            .classes
-            .annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR)
-        {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class
                 .annotations
                 .iter()
@@ -25695,10 +25670,7 @@ impl NativeJar {
         const MIXIN: &str = "Lorg/spongepowered/asm/mixin/Mixin;";
         const OVERWRITE: &str = "Lorg/spongepowered/asm/mixin/Overwrite;";
         let mut candidates = Vec::new();
-        for class in self
-            .classes
-            .annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR)
-        {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class
                 .annotations
                 .iter()
@@ -25814,10 +25786,7 @@ impl NativeJar {
         const MODIFY_ARG: &str = "Lorg/spongepowered/asm/mixin/injection/ModifyArg;";
         let mut plans = Vec::new();
         let mut unresolved = Vec::new();
-        for class in self
-            .classes
-            .annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR)
-        {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class
                 .annotations
                 .iter()
@@ -25943,10 +25912,7 @@ impl NativeJar {
         const MODIFY_VARIABLE: &str = "Lorg/spongepowered/asm/mixin/injection/ModifyVariable;";
         let mut plans = Vec::new();
         let mut unresolved = Vec::new();
-        for class in self
-            .classes
-            .annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR)
-        {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             let Some(mixin) = class
                 .annotations
                 .iter()
@@ -27704,10 +27670,7 @@ impl NativeJar {
         for (plan, _) in &unresolved {
             row(&plan.target, &plan.callback, "@ModifyVariable", false);
         }
-        for class in self
-            .classes
-            .annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR)
-        {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             if !class
                 .annotations
                 .iter()
@@ -27761,10 +27724,7 @@ impl NativeJar {
         interface_summary: &interface_mixins::InterfaceWeaveSummary,
         skipped: &mut Vec<SkippedMixinPlan>,
     ) {
-        for class in self
-            .classes
-            .annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR)
-        {
+        for class in self.classes.annotated(crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR) {
             if !class
                 .annotations
                 .iter()
@@ -34714,9 +34674,7 @@ impl<H: Host> Runtime<'_, H> {
                     value_class::component_of_array_class(host_array::class_of_key(marker));
                 let valid = match component.as_deref() {
                     Some("byte") => matches!(value, Value::Boxed(crate::runtime::Boxed::Byte(_))),
-                    Some("boolean") => {
-                        matches!(value, Value::Boxed(crate::runtime::Boxed::Boolean(_)))
-                    }
+                    Some("boolean") => matches!(value, Value::Boxed(crate::runtime::Boxed::Boolean(_))),
                     Some(component) if primitive_descriptor(component).is_none() => {
                         match self.store_fits(component, &value) {
                             Some(true) => true,
@@ -36103,8 +36061,8 @@ impl<H: Host> Runtime<'_, H> {
         if r.name != "valueOf" || r.descriptor != format!("(Ljava/lang/String;)L{};", r.owner) {
             return Ok(None);
         }
-        let Some(constants) = game_enum_constants(&r.owner)
-            .or_else(|| crate::runtime::fabric_mods::enum_constants(&r.owner))
+        let Some(constants) =
+            game_enum_constants(&r.owner).or_else(|| crate::runtime::fabric_mods::enum_constants(&r.owner))
         else {
             return Ok(None);
         };
@@ -41184,24 +41142,21 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(name.map(|name| Value::Ref(Some(name))));
         }
         if r.name == "<init>" && r.descriptor == "(Ljava/lang/String;I)V" {
-            let marker =
-                crate::runtime::jar_object::object_key(receiver.unwrap_or(&Value::Ref(None)))
-                    .or_else(|| {
-                        expect_ref(receiver.unwrap_or(&Value::Ref(None))).map(|text| text.as_str())
-                    })
-                    .ok_or_else(|| {
-                        NativeError::Metadata(
-                            "java/lang/Enum.<init> needs the constant object".into(),
-                        )
-                    })?;
+            let marker = crate::runtime::jar_object::object_key(receiver.unwrap_or(&Value::Ref(None)))
+                .or_else(|| {
+                    expect_ref(receiver.unwrap_or(&Value::Ref(None))).map(|text| text.as_str())
+                })
+                .ok_or_else(|| {
+                    NativeError::Metadata("java/lang/Enum.<init> needs the constant object".into())
+                })?;
             let name = expect_string(StdHost::argument(r, args, 0)?);
             let ordinal = expect_int(r, StdHost::argument(r, args, 1)?)?;
             self.enum_constants
                 .insert(marker.to_owned(), (name.to_owned(), ordinal));
             return Ok(Some(Value::Void));
         }
-        let marker = crate::runtime::jar_object::object_key(receiver.unwrap_or(&Value::Ref(None)))
-            .or_else(|| {
+        let marker =
+            crate::runtime::jar_object::object_key(receiver.unwrap_or(&Value::Ref(None))).or_else(|| {
                 expect_ref(receiver.unwrap_or(&Value::Ref(None))).map(|text| text.as_str())
             });
         let recorded = marker.and_then(|marker| self.enum_constants.get(marker).cloned());
@@ -42437,19 +42392,18 @@ impl<H: Host> Runtime<'_, H> {
         if *inventory == Value::Ref(None) {
             return Err(null_checks::read_field_on_null(&inv_player_ref));
         }
-        let player =
-            if crate::runtime::game_object::handle_key(inventory) == Some("client/inventory") {
-                if self.host.client_has_player() {
-                    crate::runtime::game_object::client_value("client/player".into())
-                } else {
-                    // Count `Inventory.player` when client frame has no player.
-                    self.host.get_field(inventory, &inv_player_ref)?
-                }
-            } else if let Some(player) = self.host.menu_field(inventory, &inv_player_ref) {
-                player
+        let player = if crate::runtime::game_object::handle_key(inventory) == Some("client/inventory") {
+            if self.host.client_has_player() {
+                crate::runtime::game_object::client_value("client/player".into())
             } else {
+                // Count `Inventory.player` when client frame has no player.
                 self.host.get_field(inventory, &inv_player_ref)?
-            };
+            }
+        } else if let Some(player) = self.host.menu_field(inventory, &inv_player_ref) {
+            player
+        } else {
+            self.host.get_field(inventory, &inv_player_ref)?
+        };
         if *definition == Value::Ref(None) {
             return Err(null_checks::invoke_on_null(&MethodRef {
                 owner: "net/minecraft/world/inventory/ItemCombinerMenuSlotDefinition".into(),
@@ -42626,9 +42580,7 @@ impl<H: Host> Runtime<'_, H> {
                     .is_none()
             {
                 stack
-            } else if crate::runtime::game_object::handle_key(&entry.container)
-                == Some("client/inventory")
-            {
+            } else if crate::runtime::game_object::handle_key(&entry.container) == Some("client/inventory") {
                 match self.host.client_inventory_stack(entry.container_slot) {
                     Some(stack) => {
                         let is_empty = stack.is_empty();
@@ -43662,8 +43614,7 @@ impl<H: Host> Runtime<'_, H> {
             }));
         }
         if receiver.is_some_and(|value| {
-            crate::runtime::jar_object::object_class(value)
-                .is_some_and(|class| class.contains("SubList"))
+            crate::runtime::jar_object::object_class(value).is_some_and(|class| class.contains("SubList"))
                 && self
                     .collection_elements(value)
                     .is_ok_and(|elements| elements.is_empty())
@@ -52678,15 +52629,8 @@ mod tests {
         // doubling: transcription used to grow without limit here.
         let mut value = Value::Ref(Some("x".repeat(64)));
         for _ in 0..64 {
-            value = crate::runtime::callback_marker::lambda(
-                "demo/C#m",
-                0,
-                "",
-                None,
-                None,
-                vec![value],
-                false,
-            );
+            value =
+                crate::runtime::callback_marker::lambda("demo/C#m", 0, "", None, None, vec![value], false);
         }
         let Some(marker) = crate::runtime::callback_marker::callback_text(&value) else {
             panic!("expected a callback");
@@ -56911,9 +56855,7 @@ mandatory = true
             host.invoke_instance(
                 &or,
                 &optional_wrap(Value::Ref(Some("demo".into()))),
-                &[crate::runtime::callback_marker::test_token(
-                    "unused-supplier"
-                )],
+                &[crate::runtime::callback_marker::test_token("unused-supplier")],
             )
             .unwrap(),
             optional_wrap(Value::Ref(Some("demo".into())))
@@ -56922,9 +56864,7 @@ mandatory = true
             host.invoke_instance(
                 &or,
                 &Value::Ref(None),
-                &[crate::runtime::callback_marker::test_token(
-                    "empty-supplier"
-                )],
+                &[crate::runtime::callback_marker::test_token("empty-supplier")],
             )
             .unwrap(),
             empty_optional()
@@ -56978,9 +56918,7 @@ mandatory = true
             .invoke_instance(
                 &or_else_throw_supplier,
                 &Value::Ref(None),
-                &[crate::runtime::callback_marker::test_token(
-                    "optional-error",
-                )],
+                &[crate::runtime::callback_marker::test_token("optional-error")],
             )
             .unwrap_err();
         assert!(
@@ -57373,9 +57311,7 @@ mandatory = true
             host.invoke_instance(
                 &for_each_remaining,
                 &remaining_iterator,
-                &[crate::runtime::callback_marker::test_token(
-                    "remaining-consumer"
-                )],
+                &[crate::runtime::callback_marker::test_token("remaining-consumer")],
             )
             .unwrap(),
             Value::Void
@@ -57485,9 +57421,7 @@ mandatory = true
             host.invoke_instance(
                 &remove_if,
                 &list_copy,
-                &[crate::runtime::callback_marker::test_token(
-                    "list-predicate"
-                )],
+                &[crate::runtime::callback_marker::test_token("list-predicate")],
             )
             .unwrap(),
             Value::Int(0)
@@ -59273,9 +59207,7 @@ mandatory = true
             .invoke_instance(
                 &with_path,
                 &id,
-                &[crate::runtime::callback_marker::test_token(
-                    "path-transform",
-                )],
+                &[crate::runtime::callback_marker::test_token("path-transform")],
             )
             .unwrap();
         // The operator is a jar lambda the host boundary cannot run; the call
@@ -60512,9 +60444,7 @@ mandatory = true
                         descriptor: "(Ljava/util/function/Predicate;)Z".into(),
                     },
                     Some(&stream),
-                    &[crate::runtime::callback_marker::test_token(
-                        "stream-predicate"
-                    )],
+                    &[crate::runtime::callback_marker::test_token("stream-predicate")],
                     "demo/Stream",
                     "probe",
                 )
@@ -60591,9 +60521,7 @@ mandatory = true
                         descriptor: "(Ljava/util/function/Predicate;)Z".into(),
                     },
                     Some(&stream),
-                    &[crate::runtime::callback_marker::test_token(
-                        "stream-predicate"
-                    )],
+                    &[crate::runtime::callback_marker::test_token("stream-predicate")],
                     "demo/Stream",
                     "probe",
                 )
@@ -60610,9 +60538,7 @@ mandatory = true
                         descriptor: "(Ljava/util/function/Predicate;)Z".into(),
                     },
                     Some(&stream),
-                    &[crate::runtime::callback_marker::test_token(
-                        "stream-predicate"
-                    )],
+                    &[crate::runtime::callback_marker::test_token("stream-predicate")],
                     "demo/Stream",
                     "probe",
                 )
@@ -61920,9 +61846,7 @@ mandatory = true
                 descriptor: "(Ljava/util/function/Consumer;)V".into(),
             },
             &mapped,
-            &[crate::runtime::callback_marker::test_token(
-                "capability-consumer",
-            )],
+            &[crate::runtime::callback_marker::test_token("capability-consumer")],
         )
         .unwrap();
         // `mapped` holds nothing (its function was counted): no consumer runs.
@@ -62064,12 +61988,8 @@ mandatory = true
             Value::Int(0)
         );
         assert_eq!(
-            host.invoke_instance(
-                &is_canceled,
-                &crate::runtime::posted_event("demo", true),
-                &[]
-            )
-            .unwrap(),
+            host.invoke_instance(&is_canceled, &crate::runtime::posted_event("demo", true), &[])
+                .unwrap(),
             Value::Int(1)
         );
         // A string spelled like the old cancelled marker is no event.
@@ -62096,9 +62016,7 @@ mandatory = true
         host.invoke_instance(
             &register,
             &bus,
-            &[crate::runtime::callback_marker::test_token(
-                "forge-static-handler",
-            )],
+            &[crate::runtime::callback_marker::test_token("forge-static-handler")],
         )
         .unwrap();
         let dispatches = host.dispatch_event(Value::Ref(Some("forge-event".into())));
@@ -62121,9 +62039,7 @@ mandatory = true
         host.invoke_instance(
             &add_listener,
             &bus,
-            &[crate::runtime::callback_marker::test_token(
-                "default-listener",
-            )],
+            &[crate::runtime::callback_marker::test_token("default-listener")],
         )
         .unwrap();
         host.invoke_instance(
@@ -62169,9 +62085,7 @@ mandatory = true
         assert_eq!(dispatches.len(), 1);
         assert_eq!(
             dispatches[0].listener.args.last(),
-            Some(&crate::runtime::callback_marker::test_token(
-                "typed-listener"
-            ))
+            Some(&crate::runtime::callback_marker::test_token("typed-listener"))
         );
     }
 
@@ -62301,10 +62215,7 @@ mandatory = true
                 .unwrap(),
             Value::Int(1)
         );
-        assert_eq!(
-            host.posted_events(),
-            &[crate::runtime::posted_event("forge", true)]
-        );
+        assert_eq!(host.posted_events(), &[crate::runtime::posted_event("forge", true)]);
     }
 
     #[test]
@@ -67164,10 +67075,10 @@ mandatory = true
 }
 
 // Data files the runtime embeds, as the Rust source a Sunrise package carries (tools/vendor.py).
-#[path = "bootstrap_clinit_order_26_3_client.txt.rs"]
-mod vendored_bootstrap_clinit_order_26_3_client_txt;
 #[path = "bootstrap_clinit_order_26_3.txt.rs"]
 mod vendored_bootstrap_clinit_order_26_3_txt;
+#[path = "bootstrap_clinit_order_26_3_client.txt.rs"]
+mod vendored_bootstrap_clinit_order_26_3_client_txt;
 #[path = "fabric_server_bootstrap_classes_26_3.txt.rs"]
 mod vendored_fabric_server_bootstrap_classes_26_3_txt;
 #[path = "game_rules_oracle.tsv.rs"]
