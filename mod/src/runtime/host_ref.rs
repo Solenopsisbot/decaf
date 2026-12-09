@@ -453,6 +453,9 @@ pub enum HostKind {
     FabricEntrypointContainer,
     /// A `PayloadTypeRegistry`: key its direction.
     FabricPayloadTypes,
+    /// A `CustomPacketPayload$TypeAndCodec` returned by `PayloadTypeRegistry.register`:
+    /// unique serial per call (`new CustomPacketPayload.TypeAndCodec<>(type, codec)`).
+    PayloadTypeAndCodec,
     /// A `ResourceLoader`: key its `PackType`.
     FabricResourceLoader,
     /// Fabric biome modification phase singleton.
@@ -979,6 +982,10 @@ const CLASS_SIDES: &[(HostKind, &ClassSide)] = &[
         &crate::runtime::host_gson_type::TOKEN_CLASS_SIDE,
     ),
     (HostKind::DfuPair, &crate::runtime::host_codec::PAIR_CLASS_SIDE),
+    (
+        HostKind::PayloadTypeAndCodec,
+        &crate::runtime::host_fabric_runtime::PAYLOAD_TYPE_AND_CODEC_CLASS_SIDE,
+    ),
     (
         HostKind::GameEvent,
         &crate::runtime::host_game_event::EVENT_CLASS_SIDE,
@@ -2329,6 +2336,14 @@ const KINDS: &[KindInfo] = &[
         // One of four static constants.
         canonical: always_canonical,
         methods: &crate::runtime::host_fabric_runtime::OBJECT_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::PayloadTypeAndCodec,
+        tag: "ptac",
+        class: ClassRule::Fixed(crate::runtime::host_fabric_runtime::PAYLOAD_TYPE_AND_CODEC),
+        // Every register/registerLarge call allocates a fresh serial: one serial, one object.
+        canonical: always_canonical,
+        methods: &crate::runtime::host_fabric_runtime::PAYLOAD_TYPE_AND_CODEC_METHODS,
     },
     KindInfo {
         kind: HostKind::FabricResourceLoader,

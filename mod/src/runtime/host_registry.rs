@@ -950,35 +950,48 @@ impl crate::runtime::StdHost {
     }
 
     /// Whether `handle`'s real-game counterpart is strongly reachable for the session
-    /// (static `final` fields, registered registry contents, or loader singletons), so
-    /// HotSpot must keep a strong session root to preserve Java identity under GC.
+    /// (exact `public static final` fields of loaded game/loader classes for the active loader,
+    /// or registered registry contents), so HotSpot must keep a strong session root to preserve
+    /// Java identity under GC.
     ///
-    /// Dynamic handles whose real-game maps hold weak values (e.g. `ResourceKey.create(...)`
-    /// in `ResourceKey.VALUES`, unregistered `AttachmentType.builder().build()`, freshly
-    /// allocated `StreamCodec` factory results) return `false`.
+    /// Dynamic handles whose real-game maps hold weak values or allocate fresh instances
+    /// (`ResourceKey.create(...)` for non-static keys in `ResourceKey.VALUES`, `opaque_codec`,
+    /// `particle_unit_codec`, unregistered `AttachmentType.builder().build()`, freshly allocated
+    /// `StreamCodec` factory results, and NeoForge-only statics on Fabric) return `false`.
     pub fn is_strongly_reachable_handle(&self, handle: &HostRef) -> bool {
+        let neoforge = self.neoforge_game_classes.unwrap_or(false);
         match handle.kind() {
-            // Static `final` `ByteBufCodecs.*` / `ItemStack.*` / `UUIDUtil.*` / `BlockPos.*` / `Identifier.*`.
-            HostKind::OpaqueCodec => true,
-            // Loader singletons (`FMLLoader.current` `AtomicReference`, etc.).
-            HostKind::LoaderSingleton => true,
-            // `Registries.*` and `NeoForgeRegistries$Keys.*` are `public static final ResourceKey`
-            // fields; dynamic `ResourceKey.create(...)` lives weakly in `ResourceKey.VALUES`.
+            // Exact `public static final` game codec fields (`ByteBufCodecs.*`, `ItemStack.*`,
+            // `UUIDUtil.*`, `BlockPos.*`, `Identifier.*`, etc.); excludes non-static `opaque_codec`
+            // and `particle_unit_codec`.
+            HostKind::OpaqueCodec => {
+                crate::runtime::host_codec::is_static_game_codec_handle(handle, neoforge)
+            }
+            // Loader singletons (`FMLLoader.current` `AtomicReference` on NeoForge only).
+            HostKind::LoaderSingleton => {
+                neoforge && handle.key() == "net/neoforged/fml/loading/FMLLoader"
+            }
+            // Exact `public static final ResourceKey` fields on the active loader (`Registries.*`,
+            // `Enchantments.*`, `CreativeModeTabs.*`, `DamageTypes.*`, `Level.OVERWORLD/NETHER/END`,
+            // and on NeoForge only `NeoForgeRegistries$Keys.*`). Because `ResourceKey.create`
+            // interns through `ResourceKey.VALUES`, a dynamic `create` equal to any static field
+            // shares the same handle and is also pinned.
             HostKind::ResourceKey => crate::runtime::host_ids::resource_key_parts(&Value::Host(
                 handle.clone(),
             ))
             .is_some_and(|(registry, location)| {
-                registry == "minecraft:root"
-                    && (crate::runtime::vanilla_registries::is_known_registry_key(&location)
-                        || crate::runtime::neoforge_registries::is_known_key(&location)
-                        || crate::runtime::REGISTRY_STATICS
-                            .iter()
-                            .any(|(_, id)| *id == location))
+                crate::runtime::vanilla_registry_keys::is_static_resource_key(&registry, &location, neoforge)
             }),
-            // Static `BuiltInRegistries.*` / `NeoForgeRegistries.*` registries.
-            HostKind::Registry => handle.key().get(1..).is_some_and(is_stable_built_in),
-            // Registered `AttachmentType`s are strongly reachable from `NeoForgeRegistries.ATTACHMENT_TYPES`.
-            HostKind::AttachmentType => self.neoforge_attachments.is_registered(handle.key()),
+            // Static `BuiltInRegistries.*` (and `NeoForgeRegistries.*` on NeoForge only).
+            HostKind::Registry => handle.key().get(1..).is_some_and(|id| {
+                crate::runtime::vanilla_registries::is_built_in(id)
+                    || (neoforge && crate::runtime::neoforge_registries::is_built_in(id))
+            }),
+            // Registered `AttachmentType`s are strongly reachable from
+            // `NeoForgeRegistries.ATTACHMENT_TYPES` (NeoForge only).
+            HostKind::AttachmentType => {
+                neoforge && self.neoforge_attachments.is_registered(handle.key())
+            }
             _ => false,
         }
     }
@@ -995,6 +1008,116 @@ mod tests {
             name: name.into(),
             descriptor: descriptor.into(),
         }
+    }
+
+    #[test]
+    fn r7_b1_exact_static_field_reachability_and_loader_scoping() {
+        let mut fabric = StdHost::new();
+        let neoforge = StdHost::new().with_neoforge_game_classes(true);
+
+        let key = |reg: &str, loc: &str| match crate::runtime::host_ids::resource_key_named(reg, loc) {
+            Value::Host(h) => h,
+            other => panic!("expected host ResourceKey: {other:?}"),
+        };
+
+        // 1. Real MC 26.3 static ResourceKey fields: pinned on BOTH Fabric and NeoForge.
+        for (reg, loc) in [
+            ("minecraft:root", "minecraft:item"),
+            ("minecraft:root", "minecraft:worldgen/biome"),
+            ("minecraft:root", "minecraft:data_component_predicate_type"),
+            ("minecraft:root", "minecraft:worldgen/structure_processor"),
+            ("minecraft:root", "minecraft:zombie_nautilus_variant"),
+            ("minecraft:enchantment", "minecraft:knockback"),
+            ("minecraft:creative_mode_tab", "minecraft:building_blocks"),
+            ("minecraft:damage_type", "minecraft:in_fire"),
+            ("minecraft:dimension", "minecraft:overworld"),
+            ("minecraft:dimension", "minecraft:the_nether"),
+            ("minecraft:dimension", "minecraft:the_end"),
+        ] {
+            let h = key(reg, loc);
+            assert!(
+                fabric.is_strongly_reachable_handle(&h),
+                "Fabric must pin static ResourceKey[{reg} / {loc}]"
+            );
+            assert!(
+                neoforge.is_strongly_reachable_handle(&h),
+                "NeoForge must pin static ResourceKey[{reg} / {loc}]"
+            );
+        }
+
+        // 2. Non-static / bogus REGISTRY_STATICS keys: NEVER pinned on either loader.
+        for (reg, loc) in [
+            ("minecraft:root", "minecraft:root"),
+            ("minecraft:root", "minecraft:biome"),
+            ("minecraft:root", "minecraft:attachment_type"),
+            ("minecraft:root", "minecraft:armor_material"),
+            ("minecraft:enchantment", "demo:custom_enchant"),
+            ("minecraft:dimension", "demo:custom_dim"),
+        ] {
+            let h = key(reg, loc);
+            assert!(
+                !fabric.is_strongly_reachable_handle(&h),
+                "Fabric must NOT pin non-static ResourceKey[{reg} / {loc}]"
+            );
+            assert!(
+                !neoforge.is_strongly_reachable_handle(&h),
+                "NeoForge must NOT pin non-static ResourceKey[{reg} / {loc}]"
+            );
+        }
+
+        // 3. NeoForge-only statics: pinned on NeoForge, NOT pinned on Fabric.
+        let nf_att_key = key("minecraft:root", "neoforge:attachment_types");
+        assert!(neoforge.is_strongly_reachable_handle(&nf_att_key));
+        assert!(!fabric.is_strongly_reachable_handle(&nf_att_key));
+
+        let fml = HostRef::new(
+            HostKind::LoaderSingleton,
+            "net/neoforged/fml/loading/FMLLoader",
+        );
+        assert!(neoforge.is_strongly_reachable_handle(&fml));
+        assert!(!fabric.is_strongly_reachable_handle(&fml));
+
+        // 4. OpaqueCodec: static game codec fields are pinned; opaque_codec(declared) and
+        //    particle_unit_codec are NOT pinned.
+        let static_codec = match crate::runtime::host_codec::static_codec(
+            "net/minecraft/network/codec/StreamCodec",
+            "net/minecraft/network/codec/ByteBufCodecs",
+            "VAR_INT",
+        ) {
+            Value::Host(h) => h,
+            _ => panic!(),
+        };
+        assert!(fabric.is_strongly_reachable_handle(&static_codec));
+        assert!(neoforge.is_strongly_reachable_handle(&static_codec));
+
+        let dynamic_opaque = match crate::runtime::host_codec::opaque_codec("com/mojang/serialization/Codec")
+        {
+            Value::Host(h) => h,
+            _ => panic!(),
+        };
+        assert!(!fabric.is_strongly_reachable_handle(&dynamic_opaque));
+        assert!(!neoforge.is_strongly_reachable_handle(&dynamic_opaque));
+
+        let particle_codec = HostRef::of_values(
+            HostKind::OpaqueCodec,
+            &[
+                Value::Ref(Some("com/mojang/serialization/MapCodec".into())),
+                Value::Ref(Some("particle/demo#0".into())),
+                Value::Ref(Some("codec".into())),
+            ],
+        );
+        assert!(!fabric.is_strongly_reachable_handle(&particle_codec));
+        assert!(!neoforge.is_strongly_reachable_handle(&particle_codec));
+
+        // 5. Real static ResourceKey fields Decaf does not model (e.g. Biomes.PLAINS) must
+        //    already be counted when read.
+        let before = fabric.unknown_host_call_count();
+        let _ = fabric.get_static(&method(
+            "net/minecraft/world/level/biome/Biomes",
+            "PLAINS",
+            "Lnet/minecraft/resources/ResourceKey;",
+        ));
+        assert_eq!(fabric.unknown_host_call_count(), before + 1);
     }
 
     /// `DeferredRegister.create(Registries.ITEM, "demo").register(name, ..)`.

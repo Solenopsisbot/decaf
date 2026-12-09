@@ -4,6 +4,33 @@ const ENCHANTMENTS: &str = "net/minecraft/world/item/enchantment/Enchantments";
 const CREATIVE_MODE_TABS: &str = "net/minecraft/world/item/CreativeModeTabs";
 const DAMAGE_TYPES: &str = "net/minecraft/world/damagesource/DamageTypes";
 const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
+
+/// All 14 vanilla 26.3 `CreativeModeTabs` `public static final ResourceKey` constants
+/// (`server-26.3.jar` `net.minecraft.world.item.CreativeModeTabs.<clinit>`).
+const CREATIVE_MODE_TAB_FIELDS: &[(&str, &str)] = &[
+    ("BUILDING_BLOCKS", "minecraft:building_blocks"),
+    ("COLORED_BLOCKS", "minecraft:colored_blocks"),
+    ("NATURAL_BLOCKS", "minecraft:natural_blocks"),
+    ("FUNCTIONAL_BLOCKS", "minecraft:functional_blocks"),
+    ("REDSTONE_BLOCKS", "minecraft:redstone_blocks"),
+    ("HOTBAR", "minecraft:hotbar"),
+    ("SEARCH", "minecraft:search"),
+    ("TOOLS_AND_UTILITIES", "minecraft:tools_and_utilities"),
+    ("COMBAT", "minecraft:combat"),
+    ("FOOD_AND_DRINKS", "minecraft:food_and_drinks"),
+    ("INGREDIENTS", "minecraft:ingredients"),
+    ("SPAWN_EGGS", "minecraft:spawn_eggs"),
+    ("OP_BLOCKS", "minecraft:op_blocks"),
+    ("INVENTORY", "minecraft:inventory"),
+];
+
+/// All 3 vanilla 26.3 `Level` `public static final ResourceKey<Level>` constants.
+pub(crate) const LEVEL_DIMENSION_FIELDS: &[(&str, &str)] = &[
+    ("OVERWORLD", "minecraft:overworld"),
+    ("NETHER", "minecraft:the_nether"),
+    ("END", "minecraft:the_end"),
+];
+
 fn captured(name: &str) -> Option<&'static str> {
     crate::runtime::vanilla_registry_captures::ENCHANTMENTS
         .lines()
@@ -12,6 +39,36 @@ fn captured(name: &str) -> Option<&'static str> {
             (n == name).then_some(rest)
         })
 }
+
+/// Whether `(registry, location)` is the exact value of a `public static final ResourceKey`
+/// field in vanilla 26.3 (`Registries.*`, `Enchantments.*`, `CreativeModeTabs.*`,
+/// `DamageTypes.*`, `Level.OVERWORLD/NETHER/END`) or, on NeoForge only, `NeoForgeRegistries$Keys.*`.
+///
+/// Built directly from the authoritative static-field tables (never `REGISTRY_STATICS` or
+/// heuristics), so a dynamic `ResourceKey.create` matching any static field interns to the same
+/// pinned object, while every other `ResourceKey` remains weak as in real `ResourceKey.VALUES`.
+pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: bool) -> bool {
+    match registry {
+        "minecraft:root" => {
+            crate::runtime::vanilla_registries::is_known_registry_key(location)
+                || (neoforge && crate::runtime::neoforge_registries::is_known_key(location))
+        }
+        "minecraft:enchantment" => crate::runtime::vanilla_registry_captures::ENCHANTMENTS
+            .lines()
+            .any(|l| l.rsplit_once('|').is_some_and(|(_, loc)| loc == location)),
+        "minecraft:creative_mode_tab" => CREATIVE_MODE_TAB_FIELDS
+            .iter()
+            .any(|(_, loc)| *loc == location),
+        "minecraft:damage_type" => crate::runtime::vanilla_registry_captures::DAMAGE_TYPES
+            .lines()
+            .any(|l| l.split_once('|').is_some_and(|(_, loc)| loc == location)),
+        "minecraft:dimension" => LEVEL_DIMENSION_FIELDS
+            .iter()
+            .any(|(_, loc)| *loc == location),
+        _ => false,
+    }
+}
+
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
     if r.descriptor != KEY {
         return None;
@@ -29,28 +86,12 @@ pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
         ));
     }
     if r.owner == CREATIVE_MODE_TABS {
-        // All 14 vanilla 26.3 `CreativeModeTabs` constants (`server-26.3.jar`
-        // `net.minecraft.world.item.CreativeModeTabs.<clinit>`).
-        let location = match r.name.as_str() {
-            "BUILDING_BLOCKS" => "building_blocks",
-            "COLORED_BLOCKS" => "colored_blocks",
-            "NATURAL_BLOCKS" => "natural_blocks",
-            "FUNCTIONAL_BLOCKS" => "functional_blocks",
-            "REDSTONE_BLOCKS" => "redstone_blocks",
-            "HOTBAR" => "hotbar",
-            "SEARCH" => "search",
-            "TOOLS_AND_UTILITIES" => "tools_and_utilities",
-            "COMBAT" => "combat",
-            "FOOD_AND_DRINKS" => "food_and_drinks",
-            "INGREDIENTS" => "ingredients",
-            "SPAWN_EGGS" => "spawn_eggs",
-            "OP_BLOCKS" => "op_blocks",
-            "INVENTORY" => "inventory",
-            _ => return None,
-        };
+        let location = CREATIVE_MODE_TAB_FIELDS
+            .iter()
+            .find_map(|&(name, loc)| (name == r.name).then_some(loc))?;
         return Some(crate::runtime::host_ids::resource_key_named(
             "minecraft:creative_mode_tab",
-            &format!("minecraft:{location}"),
+            location,
         ));
     }
     if r.owner != ENCHANTMENTS {

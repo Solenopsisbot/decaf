@@ -435,10 +435,10 @@ pub(crate) fn is_built_in(id: &str) -> bool {
         .any(|(_, built_in)| *built_in == id)
 }
 
-/// Whether `id` is named by a `public static final ResourceKey` field on `Registries`
-/// (or a `BuiltInRegistries` static registry's key).
+/// Whether `id` is named by one of the 156 `public static final ResourceKey` fields on
+/// vanilla 26.3 `net.minecraft.core.registries.Registries`.
 pub(crate) fn is_known_registry_key(id: &str) -> bool {
-    REGISTRIES_KEYS.iter().any(|(_, key_id)| *key_id == id) || is_built_in(id)
+    REGISTRIES_KEYS.iter().any(|(_, key_id)| *key_id == id)
 }
 
 /// The vanilla registry id one of the two registry classes' fields names.

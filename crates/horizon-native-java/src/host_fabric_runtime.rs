@@ -46,10 +46,16 @@
 //!
 //! [`ClassRule::Unknown`]: crate::host_ref::ClassRule
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::host_ref::{
     ClassHierarchy, ClassSide, HostKind, HostRef, Methods, Nested, instance_of_class,
 };
 use crate::{NativeError, Value};
+
+pub(crate) const PAYLOAD_TYPE_AND_CODEC: &str =
+    "net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec";
+static NEXT_TYPE_AND_CODEC: AtomicU64 = AtomicU64::new(0);
 
 const ENV_TYPE: &str = "net/fabricmc/api/EnvType";
 /// `EnvType`'s constants, in declaration order.
@@ -228,6 +234,45 @@ pub(crate) fn payload_types(direction: &str) -> Value {
 pub(crate) fn payload_types_direction(value: &Value) -> Option<String> {
     single(value, HostKind::FabricPayloadTypes)
 }
+
+/// Fresh `CustomPacketPayload.TypeAndCodec` handle allocated by `PayloadTypeRegistry.register` /
+/// `registerLarge`: each call allocates a distinct instance (unique serial), matching real
+/// Fabric API's `new CustomPacketPayload.TypeAndCodec<>(type, codec)`.
+pub(crate) fn payload_type_and_codec() -> Value {
+    let serial = NEXT_TYPE_AND_CODEC.fetch_add(1, Ordering::Relaxed);
+    Value::Host(HostRef::new(
+        HostKind::PayloadTypeAndCodec,
+        serial.to_string(),
+    ))
+}
+
+fn type_and_codec_instance_of(_: &str, wanted: &str, _: &dyn ClassHierarchy) -> Option<bool> {
+    Some(matches!(
+        wanted,
+        PAYLOAD_TYPE_AND_CODEC | "java/lang/Record" | "java/lang/Object"
+    ))
+}
+
+/// `CustomPacketPayload$TypeAndCodec` is a `final record`: `toString`, `hashCode`, and `equals`
+/// are value-semantics methods (counted on host rather than identity `Object` methods).
+pub(crate) const PAYLOAD_TYPE_AND_CODEC_METHODS: Methods = Methods {
+    to_string: |_, _| Ok(None),
+    hash_code: |_, _| Ok(None),
+    equals: |_, _, _| Ok(None),
+    instance_of: |_, wanted, hierarchy| {
+        type_and_codec_instance_of(PAYLOAD_TYPE_AND_CODEC, wanted, hierarchy)
+    },
+    crosses_jars: |_, _| false,
+    compare_to: None,
+};
+
+pub(crate) const PAYLOAD_TYPE_AND_CODEC_CLASS_SIDE: ClassSide = ClassSide {
+    owns: |class| class == PAYLOAD_TYPE_AND_CODEC,
+    instance_of: type_and_codec_instance_of,
+    superclass: |_| Some("java/lang/Record".to_owned()),
+    is_interface: |_| Some(false),
+    classes: || vec![PAYLOAD_TYPE_AND_CODEC.to_owned()],
+};
 
 /// `ResourceLoader.get(type)` for the game's `PackType` constant `pack_type`
 /// (a host enum marker): `None` for anything else.

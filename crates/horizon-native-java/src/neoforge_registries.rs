@@ -93,7 +93,7 @@ pub(crate) fn is_built_in(id: &str) -> bool {
 /// Whether `id` is named by one of the 12 `public static final ResourceKey` fields
 /// declared on `NeoForgeRegistries$Keys` in NeoForge 26.3.0.101.
 pub(crate) fn is_known_key(id: &str) -> bool {
-    KEY_FIELDS.iter().any(|&(_, key_id)| key_id == id) || is_built_in(id)
+    KEY_FIELDS.iter().any(|&(_, key_id)| key_id == id)
 }
 
 /// Answer an allow-listed `NeoForgeRegistries` or `NeoForgeRegistries$Keys` static field,

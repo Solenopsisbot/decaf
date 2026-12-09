@@ -8262,11 +8262,9 @@ impl StdHost {
                 thread: Value::Ref(None),
             }),
         }
-        // `CustomPacketPayload.TypeAndCodec`: a non-null pair marker.
-        Some(Value::Ref(Some(format!(
-            "net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec#{}",
-            value_marker(&payload_type)
-        ))))
+        // `CustomPacketPayload.TypeAndCodec`: fresh non-canonical instance per register call,
+        // matching Fabric API's `new CustomPacketPayload.TypeAndCodec<>(type, codec)`.
+        Some(host_fabric_runtime::payload_type_and_codec())
     }
 
     /// A Fabric networking send: queue the declared channel's frame with the
@@ -13409,7 +13407,7 @@ impl Host for StdHost {
         }
         // The loading stages' event objects (`neoforge_lifecycle.rs`).
         if let Some(value) = self.neoforge_lifecycle_instance(r, receiver, args) {
-            return Ok(value);
+            return value;
         }
         // UTF-8 decoders and their error actions (`charset_decoder.rs`).
         if let Some(value) = self.charset_decoder_call(r, receiver, args) {
@@ -18348,7 +18346,7 @@ fn resource_key_identifier(value: &Value) -> Option<(String, String)> {
 /// objects, but both expose the same field names and both are identified by
 /// the same registry id here. This is a lookup table only: no class is loaded
 /// and no game registry is inspected.
-pub(crate) const REGISTRY_STATICS: &[(&str, &str)] = &[
+const REGISTRY_STATICS: &[(&str, &str)] = &[
     ("REGISTRY", "minecraft:root"),
     ("ITEM", "minecraft:item"),
     ("BLOCK", "minecraft:block"),

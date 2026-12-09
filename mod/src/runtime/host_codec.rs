@@ -282,6 +282,31 @@ pub(crate) fn static_codec_field(value: &Value) -> Option<(String, String, Strin
     }
 }
 
+/// Whether `handle` (`HostKind::OpaqueCodec`) is the value of a real `public static final`
+/// game/loader codec field on the active loader (`neoforge`), rather than a non-static
+/// `opaque_codec(declared)` result or freshly allocated `particle_unit_codec`.
+pub(crate) fn is_static_game_codec_handle(handle: &HostRef, neoforge: bool) -> bool {
+    if handle.kind() != HostKind::OpaqueCodec {
+        return false;
+    }
+    let Some((declared, owner, name, for_neoforge)) = static_field_with_loader(handle.key()) else {
+        return false;
+    };
+    if owner.starts_with("particle/") || (for_neoforge && !neoforge) {
+        return false;
+    }
+    match declared.as_str() {
+        "net/minecraft/network/codec/StreamCodec" => {
+            crate::runtime::game_codec_fields::stream_codec_field(&owner, &name).is_some()
+        }
+        CODEC => {
+            crate::runtime::game_codecs::vanilla_dfu_codec_class(&owner, &name).is_some()
+                || (owner == "net/minecraft/resources/Identifier" && name == "CODEC")
+        }
+        _ => false,
+    }
+}
+
 /// A codec's label in a content declaration (`declarations_content.rs`): what it is.
 pub(crate) fn codec_label(value: &Value) -> Option<String> {
     if let Some(declared) = crate::runtime::stream_codec::codec_type(value) {

@@ -70,7 +70,7 @@
 
 use crate::events::ListenerCallback;
 use crate::neoforge_bus::BusListener;
-use crate::{ExecutionBudget, MethodRef, NativeJar, StdHost, Value};
+use crate::{ExecutionBudget, MethodRef, NativeError, NativeJar, StdHost, Value};
 
 const LIFECYCLE: &str = "net/neoforged/fml/event/lifecycle/";
 const CONSTRUCT: &str = "net/neoforged/fml/event/lifecycle/FMLConstructModEvent";
@@ -187,6 +187,15 @@ impl StdHost {
         std::mem::take(&mut self.neoforge_bus.deferred)
     }
 
+    /// Look up a currently queued deferred task by its monotonic per-host `serial`.
+    pub fn neoforge_deferred_task(&self, serial: usize) -> Option<(Value, bool)> {
+        self.neoforge_bus
+            .deferred
+            .iter()
+            .find(|task| task.serial == serial)
+            .map(|task| (task.work.clone(), task.supplier))
+    }
+
     /// The lifecycle event objects' own methods; `None` leaves a call to the rest of the chain,
     /// which counts it.
     pub(crate) fn neoforge_lifecycle_instance(
@@ -194,12 +203,12 @@ impl StdHost {
         r: &MethodRef,
         receiver: &Value,
         args: &[Value],
-    ) -> Option<Value> {
+    ) -> Option<Result<Value, NativeError>> {
         let (class, container) = crate::host_game_event::lifecycle_parts(receiver)?;
         let container = container.unwrap_or_default();
         match (r.name.as_str(), r.descriptor.as_str()) {
             ("getContainer", "()Lnet/neoforged/fml/ModContainer;") if !container.is_empty() => {
-                Some(self.neoforge_container(&container))
+                Some(Ok(self.neoforge_container(&container)))
             }
             (
                 "enqueueWork",
@@ -207,6 +216,16 @@ impl StdHost {
                 | "(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;",
             ) if class.starts_with(LIFECYCLE) && !container.is_empty() => {
                 let work = args.first()?.clone();
+                // Real NeoForge `DeferredWorkQueue#enqueueWork` calls
+                // `CompletableFuture.runAsync(work, ...)` / `supplyAsync(work, ...)`, which
+                // throws `NullPointerException` synchronously when `work == null`.
+                if matches!(work, Value::Ref(None)) {
+                    return Some(Err(NativeError::UncaughtException {
+                        class: "java/lang/NullPointerException".into(),
+                        message: None,
+                        frame: None,
+                    }));
+                }
                 self.neoforge_bus.deferred_serial += 1;
                 let serial = self.neoforge_bus.deferred_serial;
                 self.neoforge_bus.deferred.push(DeferredTask {
@@ -215,7 +234,7 @@ impl StdHost {
                     supplier: r.descriptor.contains("Supplier"),
                     serial,
                 });
-                Some(crate::host_events::deferred_work(serial))
+                Some(Ok(crate::host_events::deferred_work(serial)))
             }
             _ => None,
         }
@@ -347,22 +366,28 @@ impl NativeJar {
         Ok(())
     }
 
-    /// `DeferredWorkQueue#runTasks`: every task this jar's containers queued, in enqueue order.
-    /// Answers one line per task that threw; the rest still run.
+    /// `DeferredWorkQueue#runTasks`: every task this jar's containers queued, in FIFO order
+    /// (including tasks enqueued from inside running deferred work, matching
+    /// `ConcurrentLinkedDeque.forEach`). Answers one line per task that threw; the rest still run.
     pub fn run_deferred_work(&self, host: &mut StdHost, budget: &ExecutionBudget) -> Vec<String> {
-        let tasks = host.take_neoforge_deferred_work();
         let mut failures = Vec::new();
-        for task in tasks {
-            let Some(callback) = self.deferred_callback(host, &task) else {
-                continue;
-            };
-            let container = &task.container;
-            // `DeferredWorkQueue.lambda$makeRunnable$0` runs a task with its owner active.
-            let previous = crate::neoforge_imc::set_active(host, Some(container));
-            let ran = self.invoke_listener_callback(&callback, Vec::new(), host, budget);
-            crate::neoforge_imc::set_active(host, previous.as_deref());
-            if let Err(error) = ran {
-                failures.push(format!("deferred work of {container}: {error}"));
+        for _ in 0..10_000 {
+            let tasks = host.take_neoforge_deferred_work();
+            if tasks.is_empty() {
+                break;
+            }
+            for task in tasks {
+                let Some(callback) = self.deferred_callback(host, &task) else {
+                    continue;
+                };
+                let container = &task.container;
+                // `DeferredWorkQueue.lambda$makeRunnable$0` runs a task with its owner active.
+                let previous = crate::neoforge_imc::set_active(host, Some(container));
+                let ran = self.invoke_listener_callback(&callback, Vec::new(), host, budget);
+                crate::neoforge_imc::set_active(host, previous.as_deref());
+                if let Err(error) = ran {
+                    failures.push(format!("deferred work of {container}: {error}"));
+                }
             }
         }
         failures

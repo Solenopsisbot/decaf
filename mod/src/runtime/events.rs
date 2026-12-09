@@ -1824,13 +1824,11 @@ impl StdHost {
             {
                 Some(marker(format!("interaction-result/{name}")))
             }
-            ("net/minecraft/world/level/Level", "OVERWORLD") => {
-                Some(dimension_key("minecraft:overworld"))
+            ("net/minecraft/world/level/Level", name) => {
+                crate::runtime::vanilla_registry_keys::LEVEL_DIMENSION_FIELDS
+                    .iter()
+                    .find_map(|&(field, id)| (field == name).then(|| dimension_key(id)))
             }
-            ("net/minecraft/world/level/Level", "NETHER") => {
-                Some(dimension_key("minecraft:the_nether"))
-            }
-            ("net/minecraft/world/level/Level", "END") => Some(dimension_key("minecraft:the_end")),
             // `Blocks.STONE` and the other block constants answer in a firing,
             // with the id 26.3 registers for the constant (`vanilla_blocks.rs`:
             // `POTTED_AZALEA` is `potted_azalea_bush`). A constant 26.3 lacks is
