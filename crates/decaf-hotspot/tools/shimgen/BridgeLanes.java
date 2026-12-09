@@ -17,6 +17,7 @@ final class BridgeLanes {
     private static boolean available() {
         try {
             Bridge.class.getMethod("linkHandle", Object.class);
+            Bridge.class.getMethod("linkReceiver", Object.class);
             for (int n = 0; n <= 3; n++) {
                 Class<?>[] params = new Class<?>[n + 2];
                 Arrays.fill(params, long.class);
@@ -34,12 +35,16 @@ final class BridgeLanes {
     }
 
     static boolean emit(CodeBuilder c, int id, boolean instance, MethodTypeDesc mt) {
+        return emit(c, id, instance, false, mt);
+    }
+
+    static boolean emit(CodeBuilder c, int id, boolean instance, boolean constructor, MethodTypeDesc mt) {
         int n = mt.parameterCount();
         if (!AVAILABLE || n > 3) return false;
         boolean hasReferences = instance || mt.parameterList().stream().anyMatch(p -> !p.isPrimitive());
         var start = hasReferences ? c.newBoundLabel() : null;
         route(c, id);
-        if (instance) c.aload(0).invokestatic(BRIDGE, "linkHandle", HANDLE);
+        if (instance) c.aload(0).invokestatic(BRIDGE, constructor ? "linkReceiver" : "linkHandle", HANDLE);
         else c.lconst_0();
         int slot = instance ? 1 : 0;
         for (ClassDesc p : mt.parameterList()) {

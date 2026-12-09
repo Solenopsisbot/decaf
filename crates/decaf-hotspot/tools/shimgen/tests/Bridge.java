@@ -63,6 +63,7 @@ public class Bridge {
     }
 
     public static long linkHandle(Object o) { return o == null ? 0 : 61; }
+    public static long linkReceiver(Object o) { return linkHandle(o); }
     public static long invoke0(int id, long recv) {
         if (constructor(id, recv)) return 0;
         String[] row = rows.get(id).split(" ");

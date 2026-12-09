@@ -2,6 +2,7 @@ package decaf.rt.neoforge;
 
 import decaf.rt.Bridge;
 import decaf.rt.Driver;
+import decaf.rt.Refused;
 import decaf.rt.sandbox.Boundary;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -96,30 +97,59 @@ public final class Lifecycle {
     }
 
     /**
-     * Create a deferred-work {@link CompletableFuture} and its JDK {@code AsyncRun}/{@code AsyncSupply}
-     * runner exactly as NeoForge 26.3.0.101 {@code DeferredWorkQueue} does, via
-     * {@code CompletableFuture.runAsync(task, r -> runner[0] = r)} / {@code supplyAsync}.
+     * Create a deferred-work {@link CompletableFuture} and runner matching NeoForge 26.3.0.101
+     * {@code DeferredWorkQueue} ({@code AsyncRun}/{@code AsyncSupply} on JDK 25) while isolating
+     * {@link Refused}:
+     * <ul>
+     *   <li>returns a plain {@code CompletableFuture};</li>
+     *   <li>skips {@code task} if {@code future.isDone()} (JDK 25 {@code dep.result == null});</li>
+     *   <li>completes via {@code future.complete(v)} / {@code future.complete(null)} (JDK 25
+     *       {@code completeValue} maps {@code null} to {@code NIL}, identical to
+     *       {@code completeNull});</li>
+     *   <li>rethrows {@link Refused} immediately without completing {@code future} or invoking
+     *       mod {@code .exceptionally}/{@code .whenComplete}/{@code .handle} callbacks;</li>
+     *   <li>wraps any other {@code Throwable t} as {@code t instanceof CompletionException ? t :
+     *       new CompletionException(t)}, matching JDK 25 {@code CompletableFuture.encodeThrowable}.</li>
+     * </ul>
      */
     @SuppressWarnings("unchecked")
     public static Object[] createDeferredWork(Object task, boolean supplier) {
-        Runnable[] runner = new Runnable[1];
-        CompletableFuture<?> future = supplier
-                ? CompletableFuture.supplyAsync((Supplier<Object>) task, r -> runner[0] = r)
-                : CompletableFuture.runAsync((Runnable) task, r -> runner[0] = r);
-        return new Object[] { future, runner[0] };
+        if (task == null) {
+            throw new NullPointerException();
+        }
+        CompletableFuture<Object> future = new CompletableFuture<>();
+        Runnable runner = () -> {
+            if (future.isDone()) {
+                return;
+            }
+            try {
+                if (supplier) {
+                    Object v = ((Supplier<Object>) task).get();
+                    future.complete(v);
+                } else {
+                    ((Runnable) task).run();
+                    future.complete(null);
+                }
+            } catch (Refused r) {
+                throw r;
+            } catch (Throwable t) {
+                future.completeExceptionally(
+                        t instanceof CompletionException ? t : new CompletionException(t));
+            }
+        };
+        return new Object[] { future, runner };
     }
 
     /**
-     * Execute the JDK {@code AsyncRun}/{@code AsyncSupply} captured by {@link #createDeferredWork}.
-     * Early {@code complete}/{@code obtrudeValue}/{@code cancel} skips {@code task} via JDK's own
-     * {@code dep.result == null} check, and throwing tasks complete {@code future} with JDK's
-     * {@code CompletionException} wrapping while unwrapping on the Decaf side so stage failures
-     * and {@link decaf.rt.Refused} are never hidden.
+     * Execute the runner captured by {@link #createDeferredWork}. Registers NeoForge's
+     * {@code exceptionally(captureException)} handler unconditionally before running
+     * ({@code DeferredWorkQueue.makeRunnable}, NB3), so early {@code completeExceptionally} /
+     * {@code cancel} still fail the stage while normal early {@code complete}/{@code obtrudeValue}
+     * skip {@code task} cleanly.
      */
     public static void runWork(Runnable runner, CompletableFuture<?> future) {
         Throwable[] failed = new Throwable[1];
-        boolean alreadyDone = future != null && future.isDone();
-        if (!alreadyDone && future != null) {
+        if (future != null) {
             future.exceptionally(ex -> {
                 failed[0] = (ex instanceof CompletionException ce && ce.getCause() != null)
                         ? ce.getCause() : ex;
@@ -128,7 +158,7 @@ public final class Lifecycle {
         }
         guarded(() -> {
             runner.run();
-            if (!alreadyDone && failed[0] != null) {
+            if (failed[0] != null) {
                 throw failed[0];
             }
         });

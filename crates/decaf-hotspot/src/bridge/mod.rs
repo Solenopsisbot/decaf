@@ -1665,6 +1665,20 @@ impl State {
         self.mint(env, h, id, cls, None, false)
     }
 
+    /// Link a `<init>` receiver on the lane ABI (`Bridge.linkReceiver(this)`), matching the
+    /// boxed path's [`Self::decode_constructor_receiver`]: admits a freshly constructed
+    /// exact-shim instance while still refusing unlinked dynamic carriers (`decaf/impl/carrier/*`).
+    fn link_receiver(&mut self, env: &mut JNIEnv, h: &JObject) -> Result<i64, Fail> {
+        let id = self.handle_id(env, h)?;
+        if self.handles.get(id).is_some() {
+            return Ok(id);
+        }
+        let cls = self
+            .handle_string_field(env, h, |f| f.cls.0)?
+            .unwrap_or_default();
+        self.mint(env, h, id, cls, None, true)
+    }
+
     /// The value for a handle seen for the first time: what its Java object stands for.
     fn mint(
         &mut self,
@@ -3572,8 +3586,8 @@ pub(crate) struct ExactShimEntry {
 pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/resources/Identifier",
-        pin: PinPolicy::ValueObject(
-            "not pinned: value-semantics Identifier (toString/equals/hashCode are shim bridge stubs)",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned iff FabricStaticIdentifier (Event.DEFAULT_PHASE, ResourceReloaderKeys$Server.FUNCTIONS, ServerMessageDecoratorEvent.{CONTENT,STYLING}_PHASE, RecipeSynchronization.RECIPE_SYNC_EVENT_PHASE on Fabric); dynamic Identifier is unpinned",
         ),
         why: "final, super=Object, ifaces=[Comparable]; toString/equals/hashCode are shim bridge stubs in 70d9b323f",
     },
@@ -3586,50 +3600,50 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     },
     ExactShimEntry {
         class: "net/minecraft/network/chat/MutableComponent",
-        pin: PinPolicy::ValueObject(
-            "not pinned: value-semantics MutableComponent (toString/equals/hashCode are shim bridge stubs)",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned iff CommonComponents.EMPTY static final singleton; dynamic Component.literal/translatable/empty are unpinned",
         ),
         why: "final, super=Object, ifaces=[Component]; toString/equals/hashCode are shim bridge stubs in 70d9b323f",
     },
     ExactShimEntry {
         class: "net/minecraft/core/Holder$Direct",
         pin: PinPolicy::ValueObject(
-            "not pinned: value-semantics record Holder$Direct (toString/equals/hashCode are shim bridge stubs)",
+            "not pinned: no modeled static final Holder$Direct fields; value-semantics record",
         ),
         why: "final record, ifaces=[Holder]; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
     },
     ExactShimEntry {
         class: "net/minecraft/tags/TagKey",
-        pin: PinPolicy::ValueObject(
-            "not pinned: value-semantics record TagKey (toString/equals/hashCode are shim bridge stubs)",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned iff a real static final EntityTypeTags.* field (interned via TagKey.VALUES weak interner); all other TagKeys are unpinned",
         ),
         why: "final record; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
     },
     ExactShimEntry {
         class: "net/neoforged/fml/InterModComms$IMCMessage",
         pin: PinPolicy::ValueObject(
-            "not pinned: value-semantics record IMCMessage (toString/equals/hashCode are shim bridge stubs)",
+            "not pinned: allocated per InterModComms.sendTo call; value-semantics record",
         ),
         why: "final record; toString/equals/hashCode are shim bridge stubs in 70d9b323f/neoforge (not ObjectMethods)",
     },
     ExactShimEntry {
         class: "net/neoforged/neoforge/server/permission/nodes/PermissionType",
-        pin: PinPolicy::ValueObject(
-            "not pinned: value-semantics PermissionType (toString/equals/hashCode are shim bridge stubs)",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned iff NeoForge PermissionTypes.{BOOLEAN,INTEGER,STRING,COMPONENT} static final singletons on NeoForge",
         ),
         why: "final, super=Object, 0 interfaces; toString/equals/hashCode are shim bridge stubs in 70d9b323f/neoforge",
     },
     ExactShimEntry {
         class: "net/minecraft/world/phys/AABB",
         pin: PinPolicy::ValueObject(
-            "not pinned: value-semantics AABB (toString/equals/hashCode are shim bridge stubs)",
+            "not pinned: no modeled static final AABB fields; value-semantics AABB",
         ),
         why: "super=Object; toString/equals/hashCode are shim bridge stubs in 70d9b323f",
     },
     ExactShimEntry {
         class: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec",
         pin: PinPolicy::ValueObject(
-            "not pinned: value-semantics record TypeAndCodec (toString/equals/hashCode are shim bridge stubs)",
+            "not pinned: allocated fresh per PayloadTypeRegistry.register call; value-semantics record",
         ),
         why: "final record, 0 interfaces; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
     },
@@ -4418,6 +4432,15 @@ extern "system" fn link_handle<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, h: JObje
     )
 }
 
+extern "system" fn link_receiver<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, h: JObject<'l>) -> jlong {
+    native_call(
+        &mut env,
+        0,
+        |_| "link receiver".into(),
+        |s, env| s.link_receiver(env, &h),
+    )
+}
+
 extern "system" fn release(mut env: JNIEnv, class: JClass, id: jlong) {
     decaf_hotspot::native::boundary(&mut env, (), |env| {
         let result = (|| {
@@ -4838,6 +4861,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "bindHandle",
             "(Ldecaf/rt/H;)J",
             link_handle as *mut std::ffi::c_void,
+        ),
+        native(
+            "bindReceiver",
+            "(Ldecaf/rt/H;)J",
+            link_receiver as *mut std::ffi::c_void,
         ),
         native("release", "(J)V", release as *mut std::ffi::c_void),
         native("nop", "()V", nop as *mut std::ffi::c_void),

@@ -390,6 +390,7 @@ public final class Bridge {
     }
 
     private static native long bindHandle(H handle);
+    private static native long bindReceiver(H handle);
     private static native void release(long id);
 
     /** Link a reference lane. Callers must fence the original object after using the ID. */
@@ -399,6 +400,25 @@ public final class Bridge {
         try {
             if (!e.linked) {
                 bindHandle(e.handle(object));
+                e.linked = true;
+            }
+            return e.id;
+        } finally {
+            Reference.reachabilityFence(object);
+        }
+    }
+
+    /**
+     * Link a constructor's {@code this} receiver on the lane ABI. Mirrors the boxed path's
+     * {@code decode_constructor_receiver}: admits a freshly allocated exact-shim instance while
+     * keeping {@link #linkHandle} closed against stale cross-session exact shims.
+     */
+    public static long linkReceiver(Object object) {
+        if (object == null) return 0;
+        Entry e = entry(object);
+        try {
+            if (!e.linked) {
+                bindReceiver(e.handle(object));
                 e.linked = true;
             }
             return e.id;

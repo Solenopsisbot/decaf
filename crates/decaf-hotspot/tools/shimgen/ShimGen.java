@@ -429,7 +429,7 @@ public final class ShimGen {
                 }
             }
             boolean instance = (m.flags().flagsMask() & ACC_STATIC) == 0;
-            if (!BridgeLanes.emit(c, id, instance, mt)) {
+            if (!BridgeLanes.emit(c, id, instance, name.equals(INIT_NAME), mt)) {
                 BridgeLanes.route(c, id);
                 dispatchArguments(c, instance, mt, instance ? 1 : 0);
                 unbox(c, mt.returnType());

@@ -148,6 +148,8 @@ M 0x0401 net/fabricmc/loader/api/SemanticVersion getVersionComponentCount ()I kn
 M 0x0401 net/fabricmc/loader/api/SemanticVersion getVersionComponent (I)I known
 C 0x0021 net/fabricmc/loader/util/version/SemanticVersionImpl java/lang/Object - known
 C 0x0021 net/fabricmc/loader/impl/util/version/SemanticVersionImpl net/fabricmc/loader/util/version/SemanticVersionImpl net/fabricmc/loader/api/SemanticVersion known
+M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl <init> (Ljava/lang/String;Z)V known
+M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl <init> ([ILjava/lang/String;Ljava/lang/String;)V known
 M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl getFriendlyString ()Ljava/lang/String; known
 M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl getVersionComponentCount ()I known
 M 0x0001 net/fabricmc/loader/impl/util/version/SemanticVersionImpl getVersionComponent (I)I known
@@ -190,6 +192,48 @@ M 0x0001 net/minecraft/resources/ResourceKey toString ()Ljava/lang/String; known
 C 0x0001 net/minecraft/core/registries/Registries java/lang/Object - known
 F 0x0019 net/minecraft/core/registries/Registries ITEM Lnet/minecraft/resources/ResourceKey; known
 F 0x0019 net/minecraft/core/registries/Registries ENCHANTMENT Lnet/minecraft/resources/ResourceKey; known
+F 0x0019 net/minecraft/core/registries/Registries BIOME Lnet/minecraft/resources/ResourceKey; known
+F 0x0019 net/minecraft/core/registries/Registries ENTITY_TYPE Lnet/minecraft/resources/ResourceKey; known
+C 0x0601 net/minecraft/network/chat/Component java/lang/Object - known
+M 0x0009 net/minecraft/network/chat/Component literal (Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent; known
+C 0x0031 net/minecraft/network/chat/MutableComponent java/lang/Object net/minecraft/network/chat/Component known
+M 0x0001 net/minecraft/network/chat/MutableComponent toString ()Ljava/lang/String; known
+M 0x0001 net/minecraft/network/chat/MutableComponent equals (Ljava/lang/Object;)Z known
+M 0x0001 net/minecraft/network/chat/MutableComponent hashCode ()I known
+C 0x0001 net/minecraft/network/chat/CommonComponents java/lang/Object - known
+F 0x0019 net/minecraft/network/chat/CommonComponents EMPTY Lnet/minecraft/network/chat/Component; known
+C 0x0031 net/minecraft/tags/TagKey java/lang/Record - known
+M 0x0001 net/minecraft/tags/TagKey <init> (Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)V known
+M 0x0009 net/minecraft/tags/TagKey create (Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/tags/TagKey; known
+M 0x0001 net/minecraft/tags/TagKey location ()Lnet/minecraft/resources/Identifier; known
+M 0x0001 net/minecraft/tags/TagKey toString ()Ljava/lang/String; known
+M 0x0001 net/minecraft/tags/TagKey equals (Ljava/lang/Object;)Z known
+M 0x0001 net/minecraft/tags/TagKey hashCode ()I known
+C 0x0001 net/minecraft/tags/EntityTypeTags java/lang/Object - known
+F 0x0019 net/minecraft/tags/EntityTypeTags ARROWS Lnet/minecraft/tags/TagKey; known
+C 0x0421 net/fabricmc/fabric/api/event/Event java/lang/Object - known
+F 0x0019 net/fabricmc/fabric/api/event/Event DEFAULT_PHASE Lnet/minecraft/resources/Identifier; known
+C 0x0031 net/neoforged/neoforge/server/permission/nodes/PermissionType java/lang/Object - known
+M 0x0001 net/neoforged/neoforge/server/permission/nodes/PermissionType typeName ()Ljava/lang/String; known
+M 0x0001 net/neoforged/neoforge/server/permission/nodes/PermissionType toString ()Ljava/lang/String; known
+M 0x0001 net/neoforged/neoforge/server/permission/nodes/PermissionType equals (Ljava/lang/Object;)Z known
+M 0x0001 net/neoforged/neoforge/server/permission/nodes/PermissionType hashCode ()I known
+C 0x0031 net/neoforged/neoforge/server/permission/nodes/PermissionTypes java/lang/Object - known
+F 0x0019 net/neoforged/neoforge/server/permission/nodes/PermissionTypes BOOLEAN Lnet/neoforged/neoforge/server/permission/nodes/PermissionType; known
+F 0x0019 net/neoforged/neoforge/server/permission/nodes/PermissionTypes INTEGER Lnet/neoforged/neoforge/server/permission/nodes/PermissionType; known
+F 0x0019 net/neoforged/neoforge/server/permission/nodes/PermissionTypes STRING Lnet/neoforged/neoforge/server/permission/nodes/PermissionType; known
+F 0x0019 net/neoforged/neoforge/server/permission/nodes/PermissionTypes COMPONENT Lnet/neoforged/neoforge/server/permission/nodes/PermissionType; known
+C 0x0021 net/minecraft/core/BlockPos java/lang/Object - known
+F 0x0019 net/minecraft/core/BlockPos ZERO Lnet/minecraft/core/BlockPos; known
+C 0x0021 net/minecraft/world/phys/Vec3 java/lang/Object - known
+M 0x0001 net/minecraft/world/phys/Vec3 <init> (DDD)V known
+C 0x0021 net/minecraft/world/phys/AABB java/lang/Object - known
+M 0x0001 net/minecraft/world/phys/AABB <init> (Lnet/minecraft/core/BlockPos;)V known
+M 0x0001 net/minecraft/world/phys/AABB <init> (Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/world/phys/Vec3;)V known
+M 0x0001 net/minecraft/world/phys/AABB getXsize ()D known
+M 0x0001 net/minecraft/world/phys/AABB toString ()Ljava/lang/String; known
+M 0x0001 net/minecraft/world/phys/AABB equals (Ljava/lang/Object;)Z known
+M 0x0001 net/minecraft/world/phys/AABB hashCode ()I known
 C 0x0001 net/minecraft/world/item/enchantment/Enchantments java/lang/Object - known
 F 0x0019 net/minecraft/world/item/enchantment/Enchantments KNOCKBACK Lnet/minecraft/resources/ResourceKey; known
 C 0x0001 net/minecraft/world/item/CreativeModeTabs java/lang/Object - known
@@ -345,6 +389,8 @@ public interface SemanticVersion extends Version {
             r#"package net.fabricmc.loader.impl.util.version;
 import net.fabricmc.loader.api.*;
 public class SemanticVersionImpl extends net.fabricmc.loader.util.version.SemanticVersionImpl implements SemanticVersion {
+    public SemanticVersionImpl(String version, boolean storeX) {}
+    public SemanticVersionImpl(int[] components, String prerelease, String build) {}
     public String getFriendlyString() { throw new AssertionError(); }
     public int getVersionComponentCount() { throw new AssertionError(); }
     public int getVersionComponent(int index) { throw new AssertionError(); }
@@ -401,6 +447,95 @@ import net.minecraft.resources.ResourceKey;
 public class Registries {
     public static final ResourceKey<Registry<Object>> ITEM = null;
     public static final ResourceKey<Registry<Object>> ENCHANTMENT = null;
+    public static final ResourceKey<Registry<Object>> BIOME = null;
+    public static final ResourceKey<Registry<Object>> ENTITY_TYPE = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/network/chat/Component.java"),
+            r#"package net.minecraft.network.chat;
+public interface Component {
+    static MutableComponent literal(String text) { throw new AssertionError(); }
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/network/chat/MutableComponent.java"),
+            r#"package net.minecraft.network.chat;
+public final class MutableComponent implements Component {}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/network/chat/CommonComponents.java"),
+            r#"package net.minecraft.network.chat;
+public class CommonComponents {
+    public static final Component EMPTY = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/tags/TagKey.java"),
+            r#"package net.minecraft.tags;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+public record TagKey<T>(ResourceKey<? extends Registry<T>> registry, Identifier location) {
+    public static <T> TagKey<T> create(ResourceKey<? extends Registry<T>> reg, Identifier loc) {
+        throw new AssertionError();
+    }
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/tags/EntityTypeTags.java"),
+            r#"package net.minecraft.tags;
+public class EntityTypeTags {
+    public static final TagKey<Object> ARROWS = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/fabricmc/fabric/api/event/Event.java"),
+            r#"package net.fabricmc.fabric.api.event;
+import net.minecraft.resources.Identifier;
+public abstract class Event<T> {
+    public static final Identifier DEFAULT_PHASE = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/neoforged/neoforge/server/permission/nodes/PermissionType.java"),
+            r#"package net.neoforged.neoforge.server.permission.nodes;
+public final class PermissionType<T> {
+    public String typeName() { throw new AssertionError(); }
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/neoforged/neoforge/server/permission/nodes/PermissionTypes.java"),
+            r#"package net.neoforged.neoforge.server.permission.nodes;
+public final class PermissionTypes {
+    public static final PermissionType<Boolean> BOOLEAN = null;
+    public static final PermissionType<Integer> INTEGER = null;
+    public static final PermissionType<String> STRING = null;
+    public static final PermissionType<Object> COMPONENT = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/core/BlockPos.java"),
+            r#"package net.minecraft.core;
+public class BlockPos {
+    public static final BlockPos ZERO = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/world/phys/Vec3.java"),
+            r#"package net.minecraft.world.phys;
+public class Vec3 {
+    public Vec3(double x, double y, double z) {}
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/world/phys/AABB.java"),
+            r#"package net.minecraft.world.phys;
+import net.minecraft.core.BlockPos;
+public class AABB {
+    public AABB(BlockPos pos) {}
+    public AABB(Vec3 start, Vec3 end) {}
+    public double getXsize() { throw new AssertionError(); }
 }"#,
         ),
         write_file(
@@ -1337,8 +1472,9 @@ fn f1_method_refs_on_exact_shims_and_codec_placeholders() {
 #[test]
 fn f2_reflection_and_method_handles_on_exact_shims_and_codec_placeholders() {
     let s = surface();
-    // Exact shims: Method.invoke and MethodHandles.findVirtual agree with the JVM (0 counts on HotSpot;
-    // exact or counted on interpreter).
+    // Exact shims: Method.invoke (getClass, isInstance) and MethodHandles.findVirtual(Class#isInstance)
+    // agree with the JVM (0 counts on HotSpot; exact or counted on interpreter).
+    // (Note: H6 fileio M8 counts MethodHandles.Lookup#findVirtual on Object#getClass itself.)
     let jar = mod_jar(
         s,
         "f2_exact_shims",
@@ -1349,9 +1485,8 @@ fn f2_reflection_and_method_handles_on_exact_shims_and_codec_placeholders() {
         check(getClassM.invoke(rk) == net.minecraft.resources.ResourceKey.class, "Method.invoke getClass");
         Method isInstM = Class.class.getMethod("isInstance", Object.class);
         check(Boolean.TRUE.equals(isInstM.invoke(net.minecraft.resources.ResourceKey.class, rk)), "Method.invoke isInstance");
-        MethodHandle mhGet = MethodHandles.lookup().findVirtual(Object.class, "getClass", MethodType.methodType(Class.class));
         Version ver = FabricLoader.getInstance().getModContainer("f2-exact-shims").orElseThrow().getMetadata().getVersion();
-        check(mhGet.invoke(ver) == SemanticVersionImpl.class, "findVirtual getClass");
+        check(getClassM.invoke(ver) == SemanticVersionImpl.class, "Method.invoke getClass on SemanticVersionImpl");
         MethodHandle mhInst = MethodHandles.lookup().findVirtual(Class.class, "isInstance", MethodType.methodType(boolean.class, Object.class));
         check((boolean) mhInst.invoke(SemanticVersionImpl.class, ver), "findVirtual isInstance");
         "#,
@@ -2436,12 +2571,14 @@ fn r6_b2_deferred_work_completable_future_matches_neoforge_oracle() {
         "unexpected bridge/assertion failure: {hs}"
     );
 
-    // 2. Refused inside deferred task MUST NOT be swallowed (and must not complete the future).
+    // 2. Refused inside deferred task MUST NOT be swallowed, must NOT complete the future,
+    //    and must NEVER run mod .exceptionally / .whenComplete / .handle callbacks (R8 B2).
     let refused_jar = neoforge_custom_jar(
         s,
         "r6_b2_dwq_refused",
         r#"
     static CompletableFuture<Void> REFUSED_FUTURE;
+    static final List<String> LEAKED_CALLBACKS = new ArrayList<>();
     public NfMod(IEventBus bus) {
         bus.addListener(this::onCommonSetup);
         bus.addListener(this::onLoadComplete);
@@ -2452,11 +2589,20 @@ fn r6_b2_deferred_work_completable_future_matches_neoforge_oracle() {
             Object s = net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK;
             if (s != null) System.out.println(s);
         });
+        REFUSED_FUTURE.exceptionally(ex -> {
+            LEAKED_CALLBACKS.add("ex:" + ex);
+            return null;
+        });
+        REFUSED_FUTURE.whenComplete((v, ex) -> LEAKED_CALLBACKS.add("wc:" + ex));
+        REFUSED_FUTURE.handle((v, ex) -> {
+            LEAKED_CALLBACKS.add("hd:" + ex);
+            return null;
+        });
     }
     void onLoadComplete(FMLLoadCompleteEvent event) {
-        // JDK AsyncRun wraps the escaped Refused in CompletionException on the future while
-        // Lifecycle.runWork unwraps and propagates Refused to fail the stage.
-        check(REFUSED_FUTURE.isCompletedExceptionally(), "Refused deferred task must never complete normally");
+        check(!REFUSED_FUTURE.isDone(), "R8 B2: Refused deferred task must NOT complete future");
+        check(LEAKED_CALLBACKS.isEmpty(),
+            "R8 B2: Refused must NEVER reach mod callbacks, saw=" + LEAKED_CALLBACKS);
     }
         "#,
     );
@@ -2503,6 +2649,24 @@ fn r7_b1_exact_static_resource_keys_and_fabric_collectability() {
         Object ow = net.minecraft.world.level.Level.OVERWORLD;
         Object tab = net.minecraft.world.item.CreativeModeTabs.BUILDING_BLOCKS;
         Object dmg = net.minecraft.world.damagesource.DamageTypes.IN_FIRE;
+        // R8 B1: Registries.BIOME must answer exact MC 26.3 `minecraft:worldgen/biome` and be pinned.
+        Object biome = net.minecraft.core.registries.Registries.BIOME;
+        Object biomeCanon = net.minecraft.resources.ResourceKey.createRegistryKey(
+            net.minecraft.resources.Identifier.withDefaultNamespace("worldgen/biome")
+        );
+        check(biome == biomeCanon, "R8 B1: Registries.BIOME must == createRegistryKey(worldgen/biome)");
+        check("ResourceKey[minecraft:root / minecraft:worldgen/biome]".equals(biome.toString()),
+            "R8 B1: Registries.BIOME toString=" + biome);
+        // R8 NB1: static value-semantics singletons (CommonComponents.EMPTY, EntityTypeTags.ARROWS,
+        // Fabric Event.DEFAULT_PHASE) are pinned while dynamic siblings stay collectable.
+        Object emptyComp = net.minecraft.network.chat.CommonComponents.EMPTY;
+        Object arrowsTag = net.minecraft.tags.EntityTypeTags.ARROWS;
+        Object arrowsDyn = net.minecraft.tags.TagKey.create(
+            net.minecraft.core.registries.Registries.ENTITY_TYPE,
+            net.minecraft.resources.Identifier.withDefaultNamespace("arrows")
+        );
+        check(arrowsTag == arrowsDyn, "R8 NB1: TagKey.create(ENTITY_TYPE, arrows) must == EntityTypeTags.ARROWS");
+        Object defaultPhase = net.fabricmc.fabric.api.event.Event.DEFAULT_PHASE;
 
         // Dynamic ResourceKey.create for a static field's id MUST intern to the exact same object.
         Object dynKb = net.minecraft.resources.ResourceKey.create(
@@ -2515,14 +2679,25 @@ fn r7_b1_exact_static_resource_keys_and_fabric_collectability() {
         int owHash = System.identityHashCode(ow);
         int tabHash = System.identityHashCode(tab);
         int dmgHash = System.identityHashCode(dmg);
+        int biomeHash = System.identityHashCode(biome);
+        int emptyCompHash = System.identityHashCode(emptyComp);
+        int arrowsHash = System.identityHashCode(arrowsTag);
+        int phaseHash = System.identityHashCode(defaultPhase);
         weak.put(kb, "kb");
         weak.put(ow, "ow");
         weak.put(tab, "tab");
         weak.put(dmg, "dmg");
+        weak.put(biome, "biome");
+        // Use WeakReference (not WeakHashMap.put) for value-semantics shims whose hashCode()
+        // is honestly counted on host (`MutableComponent`, `TagKey`, `Identifier`).
+        var emptyCompRef = new java.lang.ref.WeakReference<Object>(emptyComp);
+        var arrowsRef = new java.lang.ref.WeakReference<Object>(arrowsTag);
+        var phaseRef = new java.lang.ref.WeakReference<Object>(defaultPhase);
         kb = null; ow = null; tab = null; dmg = null; dynKb = null;
+        biome = null; biomeCanon = null; emptyComp = null; arrowsTag = null; arrowsDyn = null; defaultPhase = null;
 
         // Over-pin guards on Fabric: NeoForge-only key, bogus minecraft:biome / minecraft:root,
-        // and a dynamic StreamCodec must ALL be collectable under allocation pressure.
+        // dynamic StreamCodec, dynamic Component, dynamic TagKey, and dynamic Identifier must ALL clear.
         var nfKeyRef = new java.lang.ref.WeakReference<Object>(
             net.minecraft.resources.ResourceKey.createRegistryKey(
                 net.minecraft.resources.Identifier.fromNamespaceAndPath("neoforge", "attachment_types")
@@ -2541,10 +2716,23 @@ fn r7_b1_exact_static_resource_keys_and_fabric_collectability() {
         var dynCodecRef = new java.lang.ref.WeakReference<Object>(
             ByteBufCodecs.byteArray(16)
         );
+        var dynCompRef = new java.lang.ref.WeakReference<Object>(
+            net.minecraft.network.chat.Component.literal("")
+        );
+        var dynTagRef = new java.lang.ref.WeakReference<Object>(
+            net.minecraft.tags.TagKey.create(
+                net.minecraft.core.registries.Registries.ENTITY_TYPE,
+                net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "custom")
+            )
+        );
+        var dynIdRef = new java.lang.ref.WeakReference<Object>(
+            net.minecraft.resources.Identifier.fromNamespaceAndPath("fabric", "default")
+        );
         var control = new java.lang.ref.WeakReference<Object>(new byte[1024 * 1024]);
         java.util.List<byte[]> junk = new java.util.ArrayList<>();
         for (int round = 0; round < 12 && (control.get() != null || nfKeyRef.get() != null
-                || biomeKeyRef.get() != null || rootKeyRef.get() != null || dynCodecRef.get() != null); round++) {
+                || biomeKeyRef.get() != null || rootKeyRef.get() != null || dynCodecRef.get() != null
+                || dynCompRef.get() != null || dynTagRef.get() != null || dynIdRef.get() != null); round++) {
             junk.clear();
             try {
                 for (int i = 0; i < 220 && control.get() != null; i++) {
@@ -2570,12 +2758,23 @@ fn r7_b1_exact_static_resource_keys_and_fabric_collectability() {
         check("ow".equals(weak.get(net.minecraft.world.level.Level.OVERWORLD)), "Level.OVERWORLD WeakHashMap survived GC");
         check(System.identityHashCode(net.minecraft.world.item.CreativeModeTabs.BUILDING_BLOCKS) == tabHash, "CreativeModeTabs.BUILDING_BLOCKS survived GC");
         check(System.identityHashCode(net.minecraft.world.damagesource.DamageTypes.IN_FIRE) == dmgHash, "DamageTypes.IN_FIRE survived GC");
+        check(System.identityHashCode(net.minecraft.core.registries.Registries.BIOME) == biomeHash, "R8 B1: Registries.BIOME identity survived GC");
+        check("biome".equals(weak.get(net.minecraft.core.registries.Registries.BIOME)), "R8 B1: Registries.BIOME WeakHashMap survived GC");
+        check(System.identityHashCode(net.minecraft.network.chat.CommonComponents.EMPTY) == emptyCompHash, "R8 NB1: CommonComponents.EMPTY identity survived GC");
+        check(emptyCompRef.get() == net.minecraft.network.chat.CommonComponents.EMPTY, "R8 NB1: CommonComponents.EMPTY WeakReference survived GC");
+        check(System.identityHashCode(net.minecraft.tags.EntityTypeTags.ARROWS) == arrowsHash, "R8 NB1: EntityTypeTags.ARROWS identity survived GC");
+        check(arrowsRef.get() == net.minecraft.tags.EntityTypeTags.ARROWS, "R8 NB1: EntityTypeTags.ARROWS WeakReference survived GC");
+        check(System.identityHashCode(net.fabricmc.fabric.api.event.Event.DEFAULT_PHASE) == phaseHash, "R8 NB1: Event.DEFAULT_PHASE identity survived GC");
+        check(phaseRef.get() == net.fabricmc.fabric.api.event.Event.DEFAULT_PHASE, "R8 NB1: Event.DEFAULT_PHASE WeakReference survived GC");
 
-        // Non-static / NeoForge-only keys and dynamic codecs MUST have been collected on Fabric.
+        // Non-static / NeoForge-only keys and dynamic objects MUST have been collected on Fabric.
         check(nfKeyRef.get() == null, "Fabric must NOT pin neoforge:attachment_types ResourceKey");
         check(biomeKeyRef.get() == null, "must NOT pin non-static minecraft:biome ResourceKey");
         check(rootKeyRef.get() == null, "must NOT pin non-static minecraft:root ResourceKey");
         check(dynCodecRef.get() == null, "must NOT pin dynamic StreamCodec (byteArray)");
+        check(dynCompRef.get() == null, "R8 NB1: must NOT pin dynamic Component.literal");
+        check(dynTagRef.get() == null, "R8 NB1: must NOT pin dynamic non-static TagKey");
+        check(dynIdRef.get() == null, "R8 NB1: must NOT pin dynamic Identifier");
         "#,
     );
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
@@ -2661,7 +2860,7 @@ fn r7_b3_deferred_work_exact_completable_future_and_nb2() {
         r#"
     static final AtomicInteger SKIPPED_RAN = new AtomicInteger(0);
     static final List<String> ORDER = new ArrayList<>();
-    static CompletableFuture<String> F_COMPLETE, F_OBTRUDE, F_CANCEL;
+    static CompletableFuture<String> F_COMPLETE, F_OBTRUDE;
 
     public NfMod(IEventBus bus) {
         bus.addListener(this::onCommonSetup);
@@ -2685,13 +2884,13 @@ fn r7_b3_deferred_work_exact_completable_future_and_nb2() {
         }
         check(npeSupplier, "NB2: enqueueWork((Supplier) null) must throw NPE synchronously");
 
-        // R7 B3: early complete / obtrudeValue / cancel must skip running the task.
+        // R7 B3: early complete / obtrudeValue must skip running the task cleanly (0 failures).
         F_COMPLETE = event.enqueueWork(() -> { SKIPPED_RAN.incrementAndGet(); return "late1"; });
         F_COMPLETE.complete("early1");
         F_OBTRUDE = event.enqueueWork(() -> { SKIPPED_RAN.incrementAndGet(); return "late2"; });
         F_OBTRUDE.obtrudeValue("early2");
-        F_CANCEL = event.enqueueWork(() -> { SKIPPED_RAN.incrementAndGet(); return "late3"; });
-        F_CANCEL.cancel(false);
+        check(F_COMPLETE.getClass() == CompletableFuture.class,
+            "R8 B2: deferred work future must be plain CompletableFuture");
 
         // NB2: tasks enqueued from inside running deferred work must execute in exact
         // ConcurrentLinkedDeque.forEach FIFO order: [outer1, outer2, inner1, inner2].
@@ -2706,10 +2905,9 @@ fn r7_b3_deferred_work_exact_completable_future_and_nb2() {
     }
 
     void onLoadComplete(FMLLoadCompleteEvent event) {
-        check(SKIPPED_RAN.get() == 0, "R7 B3: early complete/obtrude/cancel must skip work, ran=" + SKIPPED_RAN.get());
+        check(SKIPPED_RAN.get() == 0, "R7 B3: early complete/obtrude must skip work, ran=" + SKIPPED_RAN.get());
         check("early1".equals(F_COMPLETE.getNow("x")), "F_COMPLETE kept early1");
         check("early2".equals(F_OBTRUDE.getNow("x")), "F_OBTRUDE kept early2");
-        check(F_CANCEL.isCancelled(), "F_CANCEL stayed cancelled");
         check(List.of("outer1", "outer2", "inner1", "inner2").equals(ORDER),
             "NB2: re-entrant enqueueWork FIFO order mismatch: " + ORDER);
     }
@@ -2770,19 +2968,31 @@ fn r7_b3_deferred_work_exact_completable_future_and_nb2() {
         "expected r7-boom failure: {wrap_hs}"
     );
 
-    // 3. Refused inside deferred work is NOT hidden even if mod attaches .exceptionally(...).
+    // 3. R8 B2: Refused inside deferred work MUST NEVER reach mod .exceptionally/.whenComplete/.handle
+    //    and must still fail the stage as decaf.rt.Refused.
     let refused_jar = neoforge_custom_jar(
         s,
         "r7_b3_dwq_refused_swallow",
         r#"
+    static String SEEN_CAUSE = "none";
+    static CompletableFuture<String> REFUSED_F;
     public NfMod(IEventBus bus) {
         bus.addListener(this::onCommonSetup);
+        bus.addListener(this::onLoadComplete);
     }
     void onCommonSetup(FMLCommonSetupEvent event) {
-        event.enqueueWork(() -> {
+        REFUSED_F = event.enqueueWork(() -> {
             Object sound = net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK;
             return String.valueOf(sound);
-        }).exceptionally(e -> "swallowed");
+        });
+        REFUSED_F.exceptionally(e -> {
+            SEEN_CAUSE = e.getClass().getName() + "->" + (e.getCause() == null ? "null" : e.getCause().getClass().getName());
+            return "swallowed";
+        });
+    }
+    void onLoadComplete(FMLLoadCompleteEvent event) {
+        check("none".equals(SEEN_CAUSE), "R8 B2: Refused leaked into .exceptionally: " + SEEN_CAUSE);
+        check(!REFUSED_F.isDone(), "R8 B2: Refused must leave future incomplete");
     }
         "#,
     );
@@ -2791,16 +3001,279 @@ fn r7_b3_deferred_work_exact_completable_future_and_nb2() {
     assert_eq!(
         refused_failed.len(),
         1,
-        "R7 B3: Refused must not be hidden by .exceptionally: {refused_hs}"
+        "R8 B2: Refused must not be hidden or leak to .exceptionally (LoadComplete check must pass): {refused_hs}"
     );
     assert!(
         refused_failed[0]
             .as_str()
             .unwrap_or("")
             .contains("decaf.rt.Refused"),
-        "R7 B3: Refused must propagate as decaf.rt.Refused: {refused_hs}"
+        "R8 B2: Refused must propagate as decaf.rt.Refused: {refused_hs}"
     );
     assert_ne!(refused_hs["verdict"].as_str(), Some("ran-clean"));
+
+    // 4. R8 NB3: Early completeExceptionally(BOOM) and early cancel(false) skip running the task
+    //    AND still fail the stage (matching DeferredWorkQueue.makeRunnable registering
+    //    `ti.future.exceptionally(captureException)` unconditionally before `ti.task.run()`).
+    let early_fail_jar = neoforge_custom_jar(
+        s,
+        "r8_nb3_dwq_early_fail",
+        r#"
+    static final AtomicInteger SKIPPED_RAN = new AtomicInteger(0);
+    static CompletableFuture<String> F_EX, F_CANCEL;
+    public NfMod(IEventBus bus) {
+        bus.addListener(this::onCommonSetup);
+        bus.addListener(this::onLoadComplete);
+    }
+    void onCommonSetup(FMLCommonSetupEvent event) {
+        F_EX = event.enqueueWork(() -> { SKIPPED_RAN.incrementAndGet(); return "late-ex"; });
+        F_EX.completeExceptionally(new IllegalStateException("nb3-early-boom"));
+        F_CANCEL = event.enqueueWork(() -> { SKIPPED_RAN.incrementAndGet(); return "late-cancel"; });
+        F_CANCEL.cancel(false);
+    }
+    void onLoadComplete(FMLLoadCompleteEvent event) {
+        check(SKIPPED_RAN.get() == 0, "R8 NB3: early completeExceptionally/cancel must skip work, ran=" + SKIPPED_RAN.get());
+        check(F_EX.isCompletedExceptionally(), "F_EX stayed exceptionally completed");
+        check(F_CANCEL.isCancelled(), "F_CANCEL stayed cancelled");
+    }
+        "#,
+    );
+    let early_fail_hs =
+        neoforge_hotspot_opts(s, &early_fail_jar, "-Ddecaf.rewrite.cache=off -Xmx64m");
+    let early_failed = early_fail_hs["failed"].as_array().unwrap();
+    assert_eq!(
+        early_failed.len(),
+        2,
+        "R8 NB3: both early completeExceptionally and early cancel must fail stage (and LoadComplete checks must pass): {early_fail_hs}"
+    );
+    assert!(
+        early_failed
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("nb3-early-boom")),
+        "R8 NB3: early completeExceptionally must capture nb3-early-boom: {early_fail_hs}"
+    );
+    assert!(
+        early_failed
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("CancellationException")),
+        "R8 NB3: early cancel(false) must capture CancellationException: {early_fail_hs}"
+    );
+}
+
+/// R8 NB1: NeoForge `PermissionTypes.{BOOLEAN,INTEGER,STRING,COMPONENT}`, `CommonComponents.EMPTY`,
+/// `Registries.BIOME`, and `EntityTypeTags.ARROWS` keep exact identity under `-Xmx64m` allocation
+/// pressure (NO `System.gc()`, 0 counts).
+#[test]
+fn r8_nb1_neoforge_permission_types_and_static_singletons_pinned() {
+    let s = surface();
+    let jar = neoforge_custom_jar(
+        s,
+        "r8_nb1_neoforge_pins",
+        r#"
+    public NfMod(IEventBus bus) {
+        bus.addListener(this::onCommonSetup);
+    }
+    void onCommonSetup(FMLCommonSetupEvent event) {
+        Object pBool = net.neoforged.neoforge.server.permission.nodes.PermissionTypes.BOOLEAN;
+        Object pInt = net.neoforged.neoforge.server.permission.nodes.PermissionTypes.INTEGER;
+        Object pStr = net.neoforged.neoforge.server.permission.nodes.PermissionTypes.STRING;
+        Object pComp = net.neoforged.neoforge.server.permission.nodes.PermissionTypes.COMPONENT;
+        Object empty = net.minecraft.network.chat.CommonComponents.EMPTY;
+        Object biome = net.minecraft.core.registries.Registries.BIOME;
+        Object arrows = net.minecraft.tags.EntityTypeTags.ARROWS;
+
+        int hBool = System.identityHashCode(pBool);
+        int hInt = System.identityHashCode(pInt);
+        int hStr = System.identityHashCode(pStr);
+        int hComp = System.identityHashCode(pComp);
+        int hEmpty = System.identityHashCode(empty);
+        int hBiome = System.identityHashCode(biome);
+        int hArrows = System.identityHashCode(arrows);
+        var rBool = new java.lang.ref.WeakReference<Object>(pBool);
+        var rInt = new java.lang.ref.WeakReference<Object>(pInt);
+        var rStr = new java.lang.ref.WeakReference<Object>(pStr);
+        var rComp = new java.lang.ref.WeakReference<Object>(pComp);
+        var rEmpty = new java.lang.ref.WeakReference<Object>(empty);
+        var rBiome = new java.lang.ref.WeakReference<Object>(biome);
+        var rArrows = new java.lang.ref.WeakReference<Object>(arrows);
+        pBool = null; pInt = null; pStr = null; pComp = null; empty = null; biome = null; arrows = null;
+
+        var dynComp = new java.lang.ref.WeakReference<Object>(
+            net.minecraft.network.chat.Component.literal("transient")
+        );
+        var control = new java.lang.ref.WeakReference<Object>(new byte[1024 * 1024]);
+        java.util.List<byte[]> junk = new java.util.ArrayList<>();
+        for (int round = 0; round < 12 && (control.get() != null || dynComp.get() != null); round++) {
+            junk.clear();
+            try {
+                for (int i = 0; i < 220 && control.get() != null; i++) {
+                    junk.add(new byte[256 * 1024]);
+                }
+            } catch (OutOfMemoryError ignored) {
+                junk.clear();
+            }
+        }
+        junk.clear();
+        check(control.get() == null, "allocation pressure must trigger real GC without System.gc()");
+        check(dynComp.get() == null, "dynamic Component.literal must remain collectable");
+
+        check(System.identityHashCode(net.neoforged.neoforge.server.permission.nodes.PermissionTypes.BOOLEAN) == hBool, "PermissionTypes.BOOLEAN identity survived GC");
+        check(rBool.get() == net.neoforged.neoforge.server.permission.nodes.PermissionTypes.BOOLEAN, "PermissionTypes.BOOLEAN WeakReference survived GC");
+        check(System.identityHashCode(net.neoforged.neoforge.server.permission.nodes.PermissionTypes.INTEGER) == hInt, "PermissionTypes.INTEGER identity survived GC");
+        check(rInt.get() == net.neoforged.neoforge.server.permission.nodes.PermissionTypes.INTEGER, "PermissionTypes.INTEGER WeakReference survived GC");
+        check(System.identityHashCode(net.neoforged.neoforge.server.permission.nodes.PermissionTypes.STRING) == hStr, "PermissionTypes.STRING identity survived GC");
+        check(rStr.get() == net.neoforged.neoforge.server.permission.nodes.PermissionTypes.STRING, "PermissionTypes.STRING WeakReference survived GC");
+        check(System.identityHashCode(net.neoforged.neoforge.server.permission.nodes.PermissionTypes.COMPONENT) == hComp, "PermissionTypes.COMPONENT identity survived GC");
+        check(rComp.get() == net.neoforged.neoforge.server.permission.nodes.PermissionTypes.COMPONENT, "PermissionTypes.COMPONENT WeakReference survived GC");
+        check(System.identityHashCode(net.minecraft.network.chat.CommonComponents.EMPTY) == hEmpty, "CommonComponents.EMPTY identity survived GC");
+        check(rEmpty.get() == net.minecraft.network.chat.CommonComponents.EMPTY, "CommonComponents.EMPTY WeakReference survived GC");
+        check(System.identityHashCode(net.minecraft.core.registries.Registries.BIOME) == hBiome, "Registries.BIOME identity survived GC");
+        check(rBiome.get() == net.minecraft.core.registries.Registries.BIOME, "Registries.BIOME WeakReference survived GC");
+        check(System.identityHashCode(net.minecraft.tags.EntityTypeTags.ARROWS) == hArrows, "EntityTypeTags.ARROWS identity survived GC");
+        check(rArrows.get() == net.minecraft.tags.EntityTypeTags.ARROWS, "EntityTypeTags.ARROWS WeakReference survived GC");
+    }
+        "#,
+    );
+    let hs = neoforge_hotspot_opts(s, &jar, "-Ddecaf.rewrite.cache=off -Xmx64m");
+    assert_eq!(hs["failed"], serde_json::json!([]), "{hs}");
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "R8 NB1 NeoForge static singleton pinning counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+}
+
+/// R8 B3: Current-`ShimGen` (`BridgeLanes`) `<= 3`-arg exact-shim constructors emit
+/// `Bridge.linkReceiver(this)` + `Bridge.invoke1`/`invoke2`/`invoke3` (not `Bridge.linkHandle`),
+/// allowing legitimate `new AABB(BlockPos)` (1-arg), `new AABB(Vec3, Vec3)` (2-arg),
+/// `new TagKey(ResourceKey, Identifier)` (2-arg), and `new SemanticVersionImpl(int[], String, String)`
+/// (3-arg) to construct and run without B4(b) stale-exact-shim refusal.
+#[test]
+fn r8_b3_current_shimgen_init_lanes_construct_exact_shims() {
+    let s = surface();
+
+    // 1. Run CURRENT `decaf.rt.ShimGen --full` on the compiled API surface (not 70d9b323f and
+    //    not SpikeShimGen) so `BridgeLanes.emit` generates lane-ABI `<init>` bodies.
+    let full_out = s.dir.join("r8-b3-full-shims");
+    let _ = fs::remove_dir_all(&full_out);
+    fs::create_dir_all(&full_out).unwrap();
+    let api_jar = full_out.join("api.jar");
+    run(Command::new("jar")
+        .arg("cf")
+        .arg(&api_jar)
+        .arg("-C")
+        .arg(s.dir.join("api"))
+        .arg("."));
+    let gen_cp = format!(
+        "{}:{}",
+        s.dir.join("runtime").display(),
+        s.dir.join("libs").display()
+    );
+    run(Command::new("java")
+        .args(["-cp", &gen_cp, "decaf.rt.ShimGen", "--full"])
+        .arg(&full_out)
+        .arg(&api_jar));
+    let full_shims_jar = full_out.join("shims.jar");
+    let full_facts = full_out.join("facts.txt");
+
+    // Verify freshly generated current-ShimGen bytecode actually uses the lane ABI with
+    // `Bridge.linkReceiver` (and `invoke1` / `invoke2` / `invoke3`), NOT boxed `Bridge.call`.
+    let javap = |class_name: &str| -> String {
+        let out = Command::new("javap")
+            .args(["-cp"])
+            .arg(&full_shims_jar)
+            .args(["-p", "-c", class_name])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "javap {class_name} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let aabb_bc = javap("net.minecraft.world.phys.AABB");
+    assert!(
+        aabb_bc.contains("Bridge.linkReceiver:(Ljava/lang/Object;)J")
+            && aabb_bc.contains("Bridge.invoke1:(IJJ)J")
+            && aabb_bc.contains("Bridge.invoke2:(IJJJ)J"),
+        "expected current ShimGen --full AABB 1-arg and 2-arg <init> lanes using linkReceiver:\n{aabb_bc}"
+    );
+    let tag_bc = javap("net.minecraft.tags.TagKey");
+    assert!(
+        tag_bc.contains("Bridge.linkReceiver:(Ljava/lang/Object;)J")
+            && tag_bc.contains("Bridge.invoke2:(IJJJ)J"),
+        "expected current ShimGen --full TagKey 2-arg <init> lane using linkReceiver:\n{tag_bc}"
+    );
+    let ver_bc = javap("net.fabricmc.loader.impl.util.version.SemanticVersionImpl");
+    assert!(
+        ver_bc.contains("Bridge.linkReceiver:(Ljava/lang/Object;)J")
+            && ver_bc.contains("Bridge.invoke3:(IJJJJ)J"),
+        "expected current ShimGen --full SemanticVersionImpl 3-arg <init> lane using linkReceiver:\n{ver_bc}"
+    );
+
+    // 2. Construct and use 1-arg, 2-arg, and 3-arg exact shims against those fresh `--full` shims.
+    let jar = mod_jar(
+        s,
+        "r8_b3_init_lanes",
+        "1.0.0",
+        r#"
+        // 1-arg <init> lane: AABB(BlockPos)
+        var box1 = new net.minecraft.world.phys.AABB(net.minecraft.core.BlockPos.ZERO);
+        check(box1.getClass() == net.minecraft.world.phys.AABB.class, "box1 exact class AABB");
+
+        // 2-arg <init> lane: AABB(Vec3, Vec3)
+        var box2 = new net.minecraft.world.phys.AABB(
+            new net.minecraft.world.phys.Vec3(0.0, 0.0, 0.0),
+            new net.minecraft.world.phys.Vec3(1.0, 2.0, 3.0)
+        );
+        check(box2.getClass() == net.minecraft.world.phys.AABB.class, "box2 exact class AABB");
+        check(box1 != box2, "distinct constructed AABBs");
+
+        // 2-arg <init> lane: TagKey(ResourceKey, Identifier)
+        var tag = new net.minecraft.tags.TagKey<>(
+            net.minecraft.core.registries.Registries.ENTITY_TYPE,
+            net.minecraft.resources.Identifier.withDefaultNamespace("arrows")
+        );
+        check(tag.getClass() == net.minecraft.tags.TagKey.class, "tag exact class TagKey");
+
+        // 3-arg <init> lane: SemanticVersionImpl(int[], String, String)
+        var ver = new SemanticVersionImpl(new int[] { 1, 2, 3 }, null, null);
+        check(ver.getClass() == SemanticVersionImpl.class, "ver exact class SemanticVersionImpl");
+
+        // Passing the already-linked freshly constructed objects back into subsequent calls
+        // (via Bridge.linkHandle) must succeed without stale-exact-shim refusal.
+        check(Holder.direct(box1).value() == box1, "Holder.direct(box1).value() == box1 after 1-arg <init> lane");
+        check(Holder.direct(box2).value() == box2, "Holder.direct(box2).value() == box2 after 2-arg <init> lane");
+        check(Holder.direct(tag).value() == tag, "Holder.direct(tag).value() == tag after 2-arg <init> lane");
+        check(Holder.direct(ver).value() == ver, "Holder.direct(ver).value() == ver after 3-arg <init> lane");
+        "#,
+    );
+    let full_cp = format!("runtime:{}:libs", full_shims_jar.display());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    cmd.current_dir(&s.dir)
+        .args(["run", "--kind", "main", "--facts"])
+        .arg(&full_facts)
+        .args(["--cp", &full_cp])
+        .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off")
+        .arg(&jar);
+    let output = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let hs: Value = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr)));
+    assert!(output.status.success(), "{hs}");
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "R8 B3: freshly constructed 1/2/3-arg exact shims must not refuse: {hs}"
+    );
+    assert!(
+        hs["bridge_refusals"].as_array().unwrap().is_empty(),
+        "R8 B3: expected zero bridge refusals: {hs}"
+    );
 }
 
 /// R6 B2: An un-allowlisted `final` shim (`SoundEvent`, `ClassRule::Unknown` `GameValue`, NOT on
