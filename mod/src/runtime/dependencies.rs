@@ -616,6 +616,37 @@ mod tests {
         zip.finish().unwrap().into_inner()
     }
 
+    /// Dungeons and Taverns 6.2.0 lists `fabric.mod.json` after 32 MiB of data. The reader
+    /// exempts loader metadata from the shared resource total, and that has to hold where
+    /// the bytes are kept as well as at the size check. Otherwise the document is read,
+    /// dropped, and the selected jar refused as "missing fabric.mod.json". Ordinary
+    /// resources past the total are still dropped.
+    #[test]
+    fn metadata_after_the_shared_resource_total_is_kept() {
+        let chunk = vec![0u8; crate::runtime::MAX_RESOURCE_BYTES];
+        let names: Vec<String> = (0..8).map(|i| format!("data/x/big{i}.bin")).collect();
+        let metadata = br#"{"schemaVersion":1,"id":"late-meta","version":"6.2.0"}"#;
+        let mut entries: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|n| (n.as_str(), chunk.as_slice()))
+            .collect();
+        entries.push(("fabric.mod.json", metadata.as_slice()));
+        entries.push(("data/x/after.json", b"{}".as_slice()));
+        let jar = NativeJar::from_bytes(&zip_of(&entries)).unwrap();
+        // Eight 4 MiB entries fill the 32 MiB total exactly.
+        assert!(names.iter().all(|n| jar.resource_bytes.contains_key(n)));
+        assert_eq!(
+            jar.resource_bytes
+                .get("fabric.mod.json")
+                .map(|b| b.to_vec()),
+            Some(metadata.to_vec())
+        );
+        assert!(!jar.resource_bytes.contains_key("data/x/after.json"));
+        let node = jar.fabric_dependency_node().unwrap();
+        assert_eq!(node.fabric_id.as_deref(), Some("late-meta"));
+        assert_eq!(node.fabric_version.as_deref(), Some("6.2.0"));
+    }
+
     fn fabric_jar(metadata: &str, nested: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut entries: Vec<(&str, &[u8])> = vec![("fabric.mod.json", metadata.as_bytes())];
         entries.extend(nested.iter().map(|(name, bytes)| (*name, bytes.as_slice())));

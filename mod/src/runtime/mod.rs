@@ -26437,8 +26437,16 @@ impl NativeJar {
                     .map_err(|e| NativeError::Zip(e.to_string()))?;
                 let place = entry_place(&e);
                 drop(e);
+                // Loader metadata is kept whatever the shared total, as the size check above
+                // promises: a `fabric.mod.json` listed after 32 MiB of data (Dungeons and
+                // Taverns 6.2.0) was read and then dropped here, and the jar refused as
+                // "missing fabric.mod.json". Its size is still bounded: the declared size is
+                // at most `MAX_RESOURCE_BYTES` (checked above), the zip reader fails past the
+                // declared size, and a name appears once, so a jar keeps at most four
+                // metadata documents of 4 MiB each beyond the total.
                 if bytes.len() <= MAX_RESOURCE_BYTES
-                    && resource_total.saturating_add(bytes.len()) <= MAX_RESOURCE_TOTAL
+                    && (metadata_entry
+                        || resource_total.saturating_add(bytes.len()) <= MAX_RESOURCE_TOTAL)
                 {
                     if !metadata_entry {
                         resource_total = resource_total.saturating_add(bytes.len());
