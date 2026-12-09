@@ -284,25 +284,17 @@ public final class Boundary {
         });
         // realpack-r5b: a handler that fails (a record whose throwable's `toString` throws, a
         // formatter error) reports to its ErrorManager, and the JDK's default one prints to the
-        // host's real `System.err`. This one prints what the JDK's would, once, to the contained
-        // stderr, and never lets a second failure out.
-        handler.setErrorManager(new java.util.logging.ErrorManager() {
-            private boolean reported;
-            @Override public synchronized void error(String msg, Exception ex, int code) {
-                if (reported) return;
-                reported = true;
-                try {
-                    PrintStream err = console(true);
-                    String text = "java.util.logging.ErrorManager: " + code;
-                    err.println(msg == null ? text : text + ": " + msg);
-                    if (ex != null) ex.printStackTrace(err);
-                } catch (Throwable ignored) {
-                    // Nothing about a failed report may reach the host.
-                }
-            }
-        });
+        // host's real `System.err`. The contained one (JulErrors, realpack-r6) prints what the
+        // JDK's would, once, to the contained stderr, and never lets a second failure out.
+        handler.setErrorManager(new JulErrors.Contained());
+        JulErrors.register(handler);
         root.addHandler(handler);
         loggingReady = true;
+    }
+
+    /** realpack-r6 NB1: the rewrite's hook after a mod's JUL handler constructor (JulErrors). */
+    public static void containHandler(java.util.logging.Handler handler) {
+        JulErrors.contain(handler);
     }
 
     public static Object castExecutor(Object value) {
@@ -656,6 +648,11 @@ public final class Boundary {
                 if (action(target, "<init>", "()V") != Action.PASS || shim(target)) {
                     throw Bridge.refuse(internal(target) + "#<init>()V");
                 }
+            } else if (owner.startsWith("java/util/logging/")) {
+                // realpack-r6 NB1 (JulErrors): a handler still holding the JDK's ErrorManager
+                // (a mod subclass's constructor window) is refused; `addHandler` checks its argument.
+                JulErrors.require(owner.equals("java/util/logging/Logger") ? args[1] : receiver,
+                        owner + "#" + name + desc);
             } else if (FileStreams.modelledClass(owner) != null) {
                 // H6 ("File streams"): only a modelled stream answers, from its overrides.
                 if (!isStatic && !FileStreams.modelled(receiver)) return counted(owner, name, desc, result);

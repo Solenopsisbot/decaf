@@ -327,9 +327,17 @@ final class Policy {
             case "java/util/logging/Logger" -> name.equals("setResourceBundle") ||
                     name.equals("getLogger") && type.startsWith("(Ljava/lang/String;Ljava/lang/String;")
                     || name.equals("getAnonymousLogger") && type.startsWith("(Ljava/lang/String;")
-                    ? Action.COUNT : Action.PASS;
-            case "java/util/logging/Level", "java/util/logging/Handler", "java/util/logging/StreamHandler",
-                    "java/util/logging/Filter" -> Action.PASS;
+                    ? Action.COUNT : name.equals("addHandler") ? Action.GUARD : Action.PASS;
+            // realpack-r6 NB1 (JulErrors): a mod's handler gets a contained ErrorManager as its
+            // JDK constructor returns (INIT), and what can reach a handler's manager runs only on
+            // a handler that has one (GUARD), never in a mod subclass's constructor window.
+            case "java/util/logging/Handler", "java/util/logging/StreamHandler" -> switch (name) {
+                case "<init>" -> Action.INIT;
+                case "reportError", "getErrorManager", "setErrorManager", "publish", "flush", "close",
+                        "setOutputStream", "setEncoding" -> Action.GUARD;
+                default -> Action.PASS;
+            };
+            case "java/util/logging/Level", "java/util/logging/Filter" -> Action.PASS;
             case "java/util/logging/LogManager" -> switch (name) {
                 case "<init>" -> Action.REFUSE;
                 case "readConfiguration", "updateConfiguration", "reset" -> Action.COUNT;

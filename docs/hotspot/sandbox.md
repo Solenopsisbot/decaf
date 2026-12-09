@@ -103,6 +103,24 @@ properties, so no mod or environment can select another configuration file or cl
 the same report once to `Boundary.console(true)` and drops anything that fails while reporting
 (`tests/mixin.rs`, `a_failing_log_record_prints_nothing`).
 
+A handler the mod makes gets one too (realpack-r6, `JulErrors`). A mod can only build a handler
+through `Handler.<init>` or `StreamHandler.<init>`: every other JDK handler's constructor is counted or
+refused, and so is `ErrorManager`'s. Those two constructors are INIT sites. The rewrite constructs as
+written, then passes the new handler to `JulErrors.contain`, before anything else in the mod's
+constructor runs. That installs a contained manager and records the handler in an identity set that
+holds it weakly. A subclass that overrides `setErrorManager` is refused there, because calling the
+override would run mod code and need not install the manager. This covers a mod subclass's own
+`reportError`, and the JDK's own paths through a mod's `StreamHandler`: a formatter failure inside
+`Logger.log` and a failed `flush` or `close`. The JDK's handler constructors call `setLevel`,
+`setFilter`, `setFormatter`, `setEncoding` and `setOutputStream` virtually, so a subclass's override
+runs while the handler still holds the JDK's manager. So every member that can reach a handler's
+manager is a GUARD site, and it is refused on a handler `JulErrors` has not contained, which is only
+ever that constructor window. These members are `reportError`, `get`/`setErrorManager`, `publish`,
+`flush`, `close`, `setOutputStream`, `setEncoding`, and `Logger.addHandler` of such a handler.
+Reflection on these members counts, as it does for every gated member. Tests:
+`a_mod_jul_handler_reports_to_the_contained_stderr` and
+`a_report_from_a_jul_handler_constructor_is_refused` in `tests/mixin.rs`.
+
 `System.getLogger(String)` passes too (realpack-r5). The JDK answers it in the mod's own frame, so
 the caller's module picks the logger, as it does for a mod on the real server. No library of
 Minecraft 26.3 ships a `System.LoggerFinder` provider, and mods are not on the system class loader,

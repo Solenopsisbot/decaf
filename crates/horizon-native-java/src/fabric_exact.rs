@@ -51,9 +51,10 @@
 //! | `V1ModMetadata` | `getDescription` | `description`, or `""` when absent |
 //! | `V1ModMetadata` | `getEnvironment` | `*` or absent `UNIVERSAL`, `client`, `server` |
 //! | `V1ModMetadata` | `containsCustomValue`, `containsCustomElement` | `custom` has the key |
-//! | `V1ModMetadata` | `getCustomValue` of a key `custom` lacks | `null` |
+//! | `V1ModMetadata` | `getCustomValue` of a key `custom` lacks (`null` included) | `null` |
 //! | `V1ModMetadata` | `getCustomValues` | the map handle below, one per metadata |
-//! | `BuiltinMetadataWrapper` | `containsCustomValue`, `getCustomValue`, `getCustomValues` | `false`, `null`, the shared empty map |
+//! | `V1ModMetadata` | `getProvides` | the `provides` strings' handle, one per metadata (realpack-r6) |
+//! | `BuiltinMetadataWrapper` | `containsCustomValue`, `getCustomValue`, `getCustomValues`, `getProvides` | `false`, `null`, the shared empty map, the shared empty list |
 //! | the `getCustomValues` map | `get`, `containsKey` of a `String` key it lacks, or `null`; `size`, `isEmpty` | |
 //! | `V1ModMetadata` | `getVersion` | the version handle, only where its class is exact |
 //! | `BuiltinMetadataWrapper`, id-only `V1ModMetadata` | `getId` | the container's id |
@@ -409,6 +410,44 @@ fn custom_values_equals(
     })
 }
 
+/// What a `getProvides()` handle is declared as.
+pub(crate) fn provides_types(_: &str) -> &'static [&'static str] {
+    &["java/util/Collection"]
+}
+
+/// The collection `V1ModMetadata.getProvides()` returns for mod `id`: the parser's `ArrayList`
+/// of `provides` (document order, every entry `add`ed), wrapped once by the constructor's
+/// `Collections.unmodifiableCollection` into a final field (0.20.1 bytecode), so one object per
+/// metadata. HotSpot's bridge builds that JDK object from these values (realpack-r6).
+fn provides(id: &str, items: &[&str]) -> Value {
+    let mut values = vec![text(id)];
+    values.extend(items.iter().map(|item| text(item)));
+    Value::Host(HostRef::of_values(HostKind::FabricExactProvides, &values))
+}
+
+/// `Collections.emptyList()`, which every `BuiltinModMetadata.getProvides()` returns: one
+/// shared object, so no values. The bridge hands a mod the JDK's own.
+fn empty_provides() -> Value {
+    Value::Host(HostRef::of_values(HostKind::FabricExactProvides, &[]))
+}
+
+/// realpack-r6: what a `getProvides()` handle crosses as: `Some(None)` for a built-in's shared
+/// `Collections.emptyList()`, `Some(Some(items))` for a mod's own collection of `items`, `None`
+/// for any other handle.
+pub fn fabric_exact_provides(handle: &HostRef) -> Option<Option<Vec<String>>> {
+    let values = strings(&Value::Host(handle.clone()), HostKind::FabricExactProvides)?;
+    match values.split_first() {
+        None => Some(None),
+        Some((_, items)) => Some(Some(items.to_vec())),
+    }
+}
+
+/// A `getProvides()` collection is a JDK object in the JVM; on the host it is only ever itself.
+pub(crate) const PROVIDES_METHODS: Methods = Methods {
+    equals: custom_values_equals,
+    ..loader::OBJECT_METHODS
+};
+
 /// The map's `toString` and `hashCode` read its contents (present values, in `HashMap` order):
 /// counted.
 pub(crate) const CUSTOM_VALUES_METHODS: Methods = Methods {
@@ -646,6 +685,7 @@ impl StdHost {
                 ("getCustomValues", "()Ljava/util/Map;", []) if builtin => {
                     Ok(empty_custom_values())
                 }
+                ("getProvides", "()Ljava/util/Collection;", []) if builtin => Ok(empty_provides()),
                 _ => self.unknown_host_call(r),
             };
         };
@@ -686,33 +726,47 @@ impl StdHost {
                     )))
                 })
             }
-            // `getCustomValues().containsKey(key)`.
+            // `getCustomValues().containsKey(key)`. The map wraps a `HashMap`, which takes a
+            // `null` key and holds none (realpack-r6 NB6: no JSON key is null).
             (
                 "containsCustomValue" | "containsCustomElement",
                 "(Ljava/lang/String;)Z",
-                [Value::Ref(Some(key))],
+                [Value::Ref(key)],
             ) => match field("custom") {
                 None => Some(Value::Int(0)),
-                Some(serde_json::Value::Object(custom)) => {
-                    Some(Value::Int(i32::from(custom.contains_key(key))))
-                }
+                Some(serde_json::Value::Object(custom)) => Some(Value::Int(i32::from(
+                    key.as_ref().is_some_and(|key| custom.contains_key(key)),
+                ))),
                 Some(_) => None,
             },
-            // `getCustomValues().get(key)`: `null` for a key `custom` lacks. A present value is a
-            // `CustomValueImpl$…` this module does not build (counted).
+            // `getCustomValues().get(key)`: `null` for a key `custom` lacks, `null` included. A
+            // present value is a `CustomValueImpl$…` this module does not build (counted).
             (
                 "getCustomValue" | "getCustomElement",
                 "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;",
-                [Value::Ref(Some(key))],
+                [Value::Ref(key)],
             ) => match field("custom") {
                 None => Some(Value::Ref(None)),
-                Some(serde_json::Value::Object(custom)) if !custom.contains_key(key) => {
+                Some(serde_json::Value::Object(custom))
+                    if key.as_ref().is_none_or(|key| !custom.contains_key(key)) =>
+                {
                     Some(Value::Ref(None))
                 }
                 Some(_) => None,
             },
             ("getCustomValues", "()Ljava/util/Map;", []) => match field("custom") {
                 None | Some(serde_json::Value::Object(_)) => Some(custom_values(id)),
+                Some(_) => None,
+            },
+            // realpack-r6: `V1ModMetadataParser` adds each `provides` string to an `ArrayList`
+            // (none without the key); anything but strings fails the parse, so never reaches here.
+            ("getProvides", "()Ljava/util/Collection;", []) => match field("provides") {
+                None => Some(provides(id, &[])),
+                Some(serde_json::Value::Array(items)) => items
+                    .iter()
+                    .map(serde_json::Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+                    .map(|items| provides(id, &items)),
                 Some(_) => None,
             },
             ("getVersion", "()Lnet/fabricmc/loader/api/Version;", []) => field("version")
@@ -1172,7 +1226,7 @@ mod tests {
     }
 
     /// Everything off the allow-list is counted: path members, the throwing accessors, the
-    /// loader objects this module does not build, a built-in mod, a `null` argument.
+    /// loader objects this module does not build, a built-in mod.
     #[test]
     fn off_the_allow_list_is_counted() {
         let mut host = host();
@@ -1194,7 +1248,6 @@ mod tests {
                 "()Lnet/fabricmc/loader/api/metadata/ContactInformation;",
             ),
             ("getLicense", "()Ljava/util/Collection;"),
-            ("getProvides", "()Ljava/util/Collection;"),
             ("getDependencies", "()Ljava/util/Collection;"),
             // `a` is in `modmeta_full`'s `custom`: a present value is counted.
             (
@@ -1210,16 +1263,6 @@ mod tests {
             };
             expect_counted(&mut host, &m, call(V1_MOD_METADATA, name, descriptor), args);
         }
-        expect_counted(
-            &mut host,
-            &m,
-            call(
-                V1_MOD_METADATA,
-                "containsCustomValue",
-                "(Ljava/lang/String;)Z",
-            ),
-            &[Value::Ref(None)],
-        );
         let path = origin(
             "modmeta_full",
             &FabricExactOrigin::Path("/srv/mods/full.jar".into()),
@@ -1459,6 +1502,27 @@ mod tests {
             ),
             Value::Int(1)
         );
+        // realpack-r6 NB6: a `null` key is the `HashMap`'s: absent, so `false` and `null`.
+        for name in ["containsCustomValue", "containsCustomElement"] {
+            assert_eq!(
+                get(
+                    &mut host,
+                    &m,
+                    call(V1_MOD_METADATA, name, "(Ljava/lang/String;)Z"),
+                    &[Value::Ref(None)]
+                ),
+                Value::Int(0)
+            );
+        }
+        assert_eq!(
+            get(
+                &mut host,
+                &m,
+                call(V1_MOD_METADATA, "getCustomValue", CV),
+                &[Value::Ref(None)]
+            ),
+            Value::Ref(None)
+        );
         counted_once(
             &mut host,
             &m,
@@ -1589,6 +1653,95 @@ mod tests {
             &mut host,
             &metadata("fabric-api-base", false),
             call(V1_MOD_METADATA, "getCustomValues", "()Ljava/util/Map;"),
+            &[],
+        );
+    }
+
+    /// realpack-r6: `getProvides()` is the document's `provides` strings in order, one handle per
+    /// metadata (a mod without the key has an empty one of its own); the built-ins share
+    /// `Collections.emptyList()`; a non-string entry (which 0.20.1's parser rejects) is counted.
+    #[test]
+    fn get_provides_is_the_documents_strings() {
+        const PROVIDES: &str = "()Ljava/util/Collection;";
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::from([
+            ("mixinextras".to_owned(), FabricExactMod::mixinextras()),
+            (
+                "modmeta_min".to_owned(),
+                exact(MINIMAL, FabricExactOrigin::Path("/srv/mods/min.jar".into())),
+            ),
+            (
+                "modmeta_full".to_owned(),
+                exact(FULL, FabricExactOrigin::Path("/srv/mods/full.jar".into())),
+            ),
+            (
+                "modmeta_twice".to_owned(),
+                exact(
+                    r#"{"schemaVersion":1,"id":"modmeta_twice","version":"1","provides":["b","a","b"]}"#,
+                    FabricExactOrigin::Path("/srv/mods/twice.jar".into()),
+                ),
+            ),
+            (
+                "modmeta_bad".to_owned(),
+                exact(
+                    r#"{"schemaVersion":1,"id":"modmeta_bad","version":"1","provides":["a",1]}"#,
+                    FabricExactOrigin::Path("/srv/mods/bad.jar".into()),
+                ),
+            ),
+        ]));
+        let provides = |host: &mut StdHost, id: &str, builtin: bool| {
+            let owner = if builtin {
+                BUILTIN_METADATA_WRAPPER
+            } else {
+                V1_MOD_METADATA
+            };
+            let before = host.unknown_host_call_count();
+            let value = host
+                .fabric_exact_instance(
+                    &call(owner, "getProvides", PROVIDES),
+                    &metadata(id, builtin),
+                    &[],
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(host.unknown_host_call_count(), before, "{id}");
+            let Value::Host(handle) = value else {
+                panic!("{id}: {value:?}")
+            };
+            handle
+        };
+        let listed = |items: &[&str]| {
+            Some(Some(
+                items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            ))
+        };
+        let mixinextras = provides(&mut host, "mixinextras", false);
+        assert_eq!(
+            fabric_exact_provides(&mixinextras),
+            listed(&["com_github_llamalad7_mixinextras"])
+        );
+        assert_eq!(
+            mixinextras.same_object(&provides(&mut host, "mixinextras", false)),
+            Some(true)
+        );
+        let twice = provides(&mut host, "modmeta_twice", false);
+        assert_eq!(fabric_exact_provides(&twice), listed(&["b", "a", "b"]));
+        let full = provides(&mut host, "modmeta_full", false);
+        assert_eq!(fabric_exact_provides(&full), listed(&[]));
+        let min = provides(&mut host, "modmeta_min", false);
+        assert_eq!(fabric_exact_provides(&min), listed(&[]));
+        assert_eq!(full.same_object(&min), Some(false));
+        let java = provides(&mut host, "java", true);
+        assert_eq!(fabric_exact_provides(&java), Some(None));
+        assert_eq!(
+            java.same_object(&provides(&mut host, "minecraft", true)),
+            Some(true)
+        );
+        assert_eq!(java.same_object(&full), Some(false));
+        counted_once(
+            &mut host,
+            &metadata("modmeta_bad", false),
+            call(V1_MOD_METADATA, "getProvides", PROVIDES),
             &[],
         );
     }

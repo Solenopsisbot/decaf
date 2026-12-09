@@ -132,7 +132,13 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             "jar_source_refusals": horizon_native_java::jar_source_refusals() - jar_refusals_start,
             "malloc_bytes": crate::scale::malloc_in_use(),
             "memory": std::env::var_os("DECAF_RESOLVE_SMAPS").map(|_| crate::scale::memory_breakdown())});
-        println!("{report}");
+        // realpack-r6: the report goes where every other report goes. `driver` has already
+        // created `--report-file` (empty), and this path exits without returning to it.
+        match &args.report_file {
+            Some(path) => std::fs::write(path, format!("{report}\n"))
+                .map_err(|e| format!("writing report {}: {e}", path.display()))?,
+            None => println!("{report}"),
+        }
         if let Some(path) = std::env::var_os("DECAF_RESOLVE_DECISIONS") {
             // The host's own counts so far (bootstrap, checks) and the plan, for diffing.
             let mut decisions = plan.decisions_json();

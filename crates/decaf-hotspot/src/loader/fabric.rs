@@ -325,6 +325,8 @@ fn parse_roots(paths: &[String]) -> Vec<Result<NativeJar, String>> {
 ///   its own "Some of your mods are incompatible with the game or each other!" message), or it
 ///   selected a set Decaf cannot run as selected (a MixinExtras other than the loader's own, a
 ///   builtin Decaf's host does not supply);
+/// * `setup`: Fabric Loader 0.20.1's `setupMods` would fail: an entrypoint names an adapter no
+///   selected mod declares (`Could not find adapter '<name>' (mod <id>!)`, realpack-r6);
 /// * `seed`: Decaf could not seed its host or evaluate the load decisions for the selected set;
 /// * `discover`: the set resolved, and the requested stages name no entrypoint on this side.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -737,6 +739,13 @@ fn resolve(
         ));
     }
     steps.mark("graph");
+    // realpack-r6 NB2: 0.20.1's `setupMods` (before Mixin starts) stores every entrypoint of
+    // every selected mod, in mod order, and fails on an adapter name it has no adapter for: its
+    // own `default` or a key of a selected mod's `languageAdapters`. The name is the one the
+    // metadata spells: a declaration without `adapter` is `default`, an explicit `""` is `""`.
+    if let Some(reason) = missing_adapter(nodes.iter().map(|(i, _)| providers[*i].as_ref())) {
+        return Err(Refusal::at("setup", reason));
+    }
     // H7: Fabric adds configs in `getModsInternal()` order, which is mod-id order here. Read
     // before any mod code runs (seed, config plugins): a `depends` or `breaks` range on either
     // MixinExtras id that leaves the builtin copy out is a resolver answer, so it refuses here,
@@ -1081,13 +1090,38 @@ pub fn invoke<'l>(
     .map_err(|_| crate::java_error(env))
 }
 
-/// The adapter the declaration at `ordinal` of one key names, as `fabric.mod.json` spells it
-/// (`""` when it names none). `Entrypoints` refuses all but Fabric's own (`""`, `"default"`).
+/// The adapter the declaration at `ordinal` of one key names, as Fabric Loader 0.20.1's
+/// metadata answers it: `"default"` when the declaration names none (realpack-r6: an explicit
+/// `""` stays `""`, which `missing_adapter` has already refused). `Entrypoints` refuses all but
+/// `"default"`.
 fn entry_adapter(declared: &[horizon_native_java::Entrypoint], ordinal: usize) -> String {
     declared
         .get(ordinal)
         .and_then(|entry| entry.adapter.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|| "default".to_owned())
+}
+
+/// 0.20.1's `EntrypointStorage.add` failure for the first entrypoint (mod order, then key and
+/// declaration order) whose adapter name is neither `default` nor a `languageAdapters` key of a
+/// mod in `selected`, or `None`.
+fn missing_adapter<'a>(
+    selected: impl Iterator<Item = &'a horizon_native_java::NativeJar> + Clone,
+) -> Option<String> {
+    let mut adapters = BTreeSet::from(["default".to_owned()]);
+    for jar in selected.clone() {
+        adapters.extend(jar.fabric_language_adapters());
+    }
+    selected.into_iter().find_map(|jar| {
+        jar.fabric_entrypoints.values().flatten().find_map(|entry| {
+            let name = entry.adapter.as_deref().unwrap_or("default");
+            (!adapters.contains(name)).then(|| {
+                format!(
+                    "Could not find adapter '{name}' (mod {}!)",
+                    jar.fabric_id.as_deref().unwrap_or("")
+                )
+            })
+        })
+    })
 }
 
 #[cfg(test)]

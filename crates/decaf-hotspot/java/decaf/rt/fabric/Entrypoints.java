@@ -52,6 +52,8 @@ public final class Entrypoints {
         }
         containers.clear();
         containerFactory = null;
+        containerClass = null;
+        realLoader = null;
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);
         Driver.loader = loader;
@@ -106,7 +108,10 @@ public final class Entrypoints {
      * (Fabric collects them into an {@code EntrypointException}, which Decaf does not build).
      */
     public static List<?> getEntrypoints(Object loader, String kind, Class<?> type) throws Throwable {
-        Objects.requireNonNull(loader);
+        if (!real(loader, "getEntrypoints")) {
+            return (List<?>) call(Class.forName(FABRIC_LOADER, false, Driver.loader)
+                    .getMethod("getEntrypoints", String.class, Class.class), loader, kind, type);
+        }
         var slots = slotsOf(kind);
         if (slots.isEmpty()) return Collections.emptyList();
         var result = new ArrayList<>(slots.size());
@@ -123,9 +128,13 @@ public final class Entrypoints {
         return slots;
     }
 
-    /** Fabric's own adapter: no {@code adapter} in the declaration, or {@code "default"}. */
+    /**
+     * Fabric's own adapter. The row carries the name 0.20.1's metadata answers: {@code "default"}
+     * for a declaration without {@code adapter} (realpack-r6 NB2: an explicit {@code ""} is not
+     * Fabric's adapter, and setup has already refused it, {@code loader/fabric.rs}).
+     */
     private static boolean defaultAdapter(String adapter) {
-        return adapter.isEmpty() || adapter.equals("default");
+        return adapter.equals("default");
     }
 
     /**
@@ -216,9 +225,12 @@ public final class Entrypoints {
      * provider) refuses. A null type is kept for {@code getEntrypoint()}, where Fabric fails.
      */
     public static List<?> getEntrypointContainers(Object loader, String kind, Class<?> type) throws Throwable {
-        Objects.requireNonNull(loader);
-        Class<?> api = Class.forName("net.fabricmc.loader.api.FabricLoader", false, Driver.loader);
+        boolean real = real(loader, "getEntrypointContainers");
+        Class<?> api = Class.forName(FABRIC_LOADER, false, Driver.loader);
         Method query = api.getMethod("getEntrypointContainers", String.class, Class.class);
+        // realpack-r6 NB7: another loader (a mod's own `FabricLoader`) answers its own method; the
+        // host lists cached below are this launch's loader's.
+        if (!real) return (List<?>) call(query, loader, kind, type);
         MethodHandle factory = containerFactory();
         // Without an exact container class the query is the host's (`getEntrypoint()` counted).
         if (factory == null) return (List<?>) call(query, loader, kind, type);
@@ -266,6 +278,30 @@ public final class Entrypoints {
             result.add(made);
         }
         return result;
+    }
+
+    private static final String FABRIC_LOADER = "net.fabricmc.loader.api.FabricLoader";
+
+    /** This launch's {@code FabricLoader.getInstance()} (a pinned host object), once asked. */
+    private static volatile Object realLoader;
+
+    /**
+     * realpack-r6 (NB4, NB7): whether a rewritten query's receiver is this launch's loader. A
+     * counted call's placeholder is refused as the boundary refuses any use of one; a null
+     * receiver throws the original call's {@code NullPointerException}.
+     */
+    private static boolean real(Object loader, String name) throws Throwable {
+        Objects.requireNonNull(loader);
+        if (decaf.rt.Placeholders.isPlaceholder(loader)) {
+            throw decaf.rt.Placeholders.used(loader,
+                    "net/fabricmc/loader/api/FabricLoader#" + name + "(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
+        }
+        Object real = realLoader;
+        if (real == null) {
+            real = call(Class.forName(FABRIC_LOADER, false, Driver.loader).getMethod("getInstance"), null);
+            realLoader = real;
+        }
+        return loader == real;
     }
 
     /** A container {@link #getEntrypointContainers} built, or null for any other receiver. */

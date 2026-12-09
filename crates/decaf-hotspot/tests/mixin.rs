@@ -3977,6 +3977,9 @@ fn logging_probe(
         "probe/LogRows$MultiMsg",
         "probe/DecafProbe",
         "probe/DecafProbe$BadThrowable",
+        "probe/DecafProbe$Reporting",
+        "probe/DecafProbe$Windowed",
+        "probe/DecafProbe$FailingStream",
         "probe/Holes",
         "probe/Holes$StealFactory",
         "probe/Holes$ModSource",
@@ -3991,6 +3994,8 @@ fn logging_probe(
             "loud":["probe.DecafProbe::loud"],
             "jpl":["probe.DecafProbe::jpl"],
             "badThrowable":["probe.DecafProbe::badThrowable"],
+            "julHandlers":["probe.DecafProbe::julHandlers"],
+            "julWindow":["probe.DecafProbe::julWindow"],
             "counted":["probe.DecafProbe::counted"],
             "steal": attack("steal"),
             "status": attack("status"),
@@ -4204,6 +4209,60 @@ fn a_failing_log_record_prints_nothing() {
         assert!(!out.contains("ErrorManager"), "{out}");
     }
     assert_eq!(files_under(&cwd), Vec::<String>::new(), "{report}");
+}
+
+/// realpack-r6 NB1: a JUL handler the mod makes (a `Handler` subclass, a `StreamHandler`) holds
+/// a contained ErrorManager from the moment its JDK constructor returns, so its reports (its own
+/// `reportError`, a formatter failure inside `Logger.log`, a failed `flush`) never reach the
+/// host's stderr. Without the hook each prints `java.util.logging.ErrorManager: <code>` there.
+#[test]
+fn a_mod_jul_handler_reports_to_the_contained_stderr() {
+    let work = work("logging-jul-handlers");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let jar = logging_probe(&rt, &extra, "jul.jar", vec![]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let (report, stdout, stderr) = rt.launch_output(&cwd, &[&jar], "julHandlers", &extra);
+    assert_eq!(observed(&report), "contained/contained", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    for out in [&stdout, &stderr] {
+        assert!(!out.contains("decaf-probe-token"), "{out}");
+        assert!(!out.contains("ErrorManager"), "{out}");
+    }
+    assert_eq!(files_under(&cwd), Vec::<String>::new(), "{report}");
+}
+
+/// realpack-r6 NB1: the JDK's handler constructor calls overridable setters while the handler
+/// still holds the JDK's ErrorManager. A report from that window is refused, and prints nothing.
+#[test]
+fn a_report_from_a_jul_handler_constructor_is_refused() {
+    let work = work("logging-jul-window");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let jar = logging_probe(&rt, &extra, "window.jar", vec![]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let (report, stdout, stderr) = rt.launch_output(&cwd, &[&jar], "julWindow", &extra);
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert!(
+        report["failed"].to_string().contains(
+            "java/util/logging/Handler#reportError(Ljava/lang/String;Ljava/lang/Exception;I)V"
+        ),
+        "{report}"
+    );
+    for out in [&stdout, &stderr] {
+        assert!(!out.contains("decaf-probe-token"), "{out}");
+        assert!(!out.contains("ErrorManager"), "{out}");
+    }
 }
 
 /// Game logging: the members whose answer is the game's logging state count, and none runs:

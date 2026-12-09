@@ -43,6 +43,67 @@ public class DecafProbe {
         out("badThrowable");
     }
 
+    /**
+     * realpack-r6 NB1: every JUL handler a mod makes reports to a contained ErrorManager: a
+     * {@code Handler} subclass's own {@code reportError}, and a {@code StreamHandler} whose
+     * formatter fails inside {@code Logger.log} (the JDK's path, no mod call site) and whose
+     * stream fails on {@code flush}. Reports whether each still holds the JDK's own manager.
+     */
+    public static void julHandlers() {
+        var reporting = new Reporting();
+        reporting.publish(null);
+        var stream = new java.util.logging.StreamHandler(new FailingStream(), new java.util.logging.SimpleFormatter());
+        var logger = java.util.logging.Logger.getLogger("probe.jul");
+        logger.setUseParentHandlers(false);
+        logger.addHandler(stream);
+        logger.log(java.util.logging.Level.SEVERE, "decaf-probe-token severe", new BadThrowable());
+        logger.severe("decaf-probe-token written");
+        stream.flush();
+        out(jdkManager(reporting) + "/" + jdkManager(stream));
+    }
+
+    private static String jdkManager(java.util.logging.Handler handler) {
+        return handler.getErrorManager().getClass() == java.util.logging.ErrorManager.class ? "jdk" : "contained";
+    }
+
+    /**
+     * realpack-r6 NB1: the JDK's {@code Handler} constructor calls {@code setLevel} virtually, so
+     * this override runs while the handler still holds the JDK's ErrorManager. Its report is
+     * refused; it would print to the host's stderr.
+     */
+    public static void julWindow() {
+        new Windowed();
+        out("julWindow");
+    }
+
+    /** A mod handler that reports its own failure (packed as {@code probe/DecafProbe$Reporting}). */
+    static final class Reporting extends java.util.logging.Handler {
+        @Override public void publish(java.util.logging.LogRecord record) {
+            reportError("decaf-probe-token report", new Exception("decaf-probe-token ex"),
+                    java.util.logging.ErrorManager.GENERIC_FAILURE);
+        }
+        @Override public void flush() {}
+        @Override public void close() {}
+    }
+
+    /** Reports from inside the JDK constructor (packed as {@code probe/DecafProbe$Windowed}). */
+    static final class Windowed extends java.util.logging.StreamHandler {
+        @Override public synchronized void setLevel(java.util.logging.Level level) {
+            super.setLevel(level);
+            reportError("decaf-probe-token window", null, java.util.logging.ErrorManager.GENERIC_FAILURE);
+        }
+    }
+
+    /** A stream every write and flush of fails (packed as {@code probe/DecafProbe$FailingStream}). */
+    static final class FailingStream extends java.io.OutputStream {
+        @Override public void write(int b) throws java.io.IOException {
+            throw new java.io.IOException("decaf-probe-token write");
+        }
+        @Override public void flush() throws java.io.IOException {
+            throw new java.io.IOException("decaf-probe-token flush");
+        }
+    }
+
     /** A throwable whose {@code toString} throws (packed as {@code probe/DecafProbe$BadThrowable}). */
     static final class BadThrowable extends IllegalStateException {
         BadThrowable() {

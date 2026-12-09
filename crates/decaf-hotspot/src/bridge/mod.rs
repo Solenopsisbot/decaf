@@ -2398,6 +2398,39 @@ impl State {
                     Answer::Long(_) => return Err(Fail::Jni),
                 }
             }
+            // realpack-r6: `V1ModMetadata.getProvides()` is the JDK's
+            // `Collections.unmodifiableCollection` of an `ArrayList` (built once per metadata:
+            // the kind is session-pinned), and `BuiltinModMetadata`'s the JDK's own
+            // `Collections.emptyList()`, so `getClass()`, `==` and every method are the JDK's.
+            HostKind::FabricExactProvides => {
+                let answer = match horizon_native_java::fabric_exact_provides(handle) {
+                    Some(None) => self.upcall(env, Upcall::EmptyList, &[])?,
+                    Some(Some(items)) => {
+                        let len = i32::try_from(items.len())
+                            .map_err(|_| Fail::Refuse("getProvides(): too many entries".into()))?;
+                        let array =
+                            env.new_object_array(len, "java/lang/String", JObject::null())?;
+                        for (i, item) in (0..len).zip(&items) {
+                            let text = env.new_string(item)?;
+                            env.set_object_array_element(&array, i, &text)?;
+                            env.delete_local_ref(text)?;
+                        }
+                        let res =
+                            self.upcall(env, Upcall::Provides, &[JValue::Object(&array).as_jni()]);
+                        env.delete_local_ref(array)?;
+                        res?
+                    }
+                    None => {
+                        return Err(Fail::Refuse(format!(
+                            "{handle:?}: not a getProvides() handle"
+                        )));
+                    }
+                };
+                match answer {
+                    Answer::Object(o) => o,
+                    Answer::Long(_) => return Err(Fail::Jni),
+                }
+            }
             HostKind::Optional => {
                 if handle.key().is_empty() {
                     match self.upcall(env, Upcall::OptionalEmpty, &[])? {
@@ -2701,6 +2734,8 @@ enum Upcall {
     OptionalOf,
     MakeCarrier,
     EmptyMap,
+    EmptyList,
+    Provides,
 }
 
 impl Upcall {
@@ -2748,6 +2783,12 @@ impl Upcall {
             ),
             Self::OptionalEmpty => ("java/util/Optional", "empty", "()Ljava/util/Optional;"),
             Self::EmptyMap => ("java/util/Collections", "emptyMap", "()Ljava/util/Map;"),
+            Self::EmptyList => ("java/util/Collections", "emptyList", "()Ljava/util/List;"),
+            Self::Provides => (
+                "decaf/rt/fabric/Provides",
+                "of",
+                "([Ljava/lang/String;)Ljava/util/Collection;",
+            ),
             Self::OptionalOf => (
                 "java/util/Optional",
                 "of",
@@ -3666,14 +3707,16 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
 /// re-minted with another identity.
 /// * With the exact loader surface on: a container, a metadata, an origin
 ///   (`loader::exact::is_loader_singleton_kind`), and a metadata's `getCustomValues()` map,
-///   which lives in a final field of the metadata (realpack-r5).
+///   which lives in a final field of the metadata (realpack-r5), and its `getProvides()`
+///   collection, another final field (realpack-r6).
 /// * Always: `FabricLoader.getInstance()` (`FabricLoaderImpl.INSTANCE`, a static final), which
 ///   the legacy `net.fabricmc.loader.FabricLoader.INSTANCE` also answers (realpack-r5b).
 fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
     kind == HostKind::FabricLoaderInstance
         || (loader_exact
             && (crate::loader::exact::is_loader_singleton_kind(kind)
-                || kind == HostKind::FabricExactCustomValues))
+                || kind == HostKind::FabricExactCustomValues
+                || kind == HostKind::FabricExactProvides))
 }
 
 /// Audited identity-`Object` exact shims whose real 26.3 / NeoForge 26.3.0.101 classes genuinely
@@ -5363,6 +5406,7 @@ mod session_pin_tests {
             HostKind::FabricExactMetadata,
             HostKind::FabricExactOrigin,
             HostKind::FabricExactCustomValues,
+            HostKind::FabricExactProvides,
         ] {
             assert!(session_pinned_kind(true, kind), "{kind:?}");
             assert!(!session_pinned_kind(false, kind), "{kind:?}");

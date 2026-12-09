@@ -474,10 +474,37 @@ public class Probe implements ModInitializer {{
         if (!c.equals(c) || c.equals(again.get(0)) || c.hashCode() != System.identityHashCode(c))
             throw new AssertionError("container identity");
         if (cs.get(1).getEntrypoint() == e || Custom.made != 2) throw new AssertionError("a repeated declaration");
+        // realpack-r6 NB3: `getEntrypoints` of a key that is no stage answers the same
+        // `getOrCreate(type)` instances as the containers, in a new list per call; and a type
+        // `getEntrypoints` asks first is the one the containers then answer.
+        var es = loader.getEntrypoints("modmeta_custom", java.util.function.Supplier.class);
+        if (es.size() != 2 || es.get(0) != e || es.get(1) != cs.get(1).getEntrypoint() || Custom.made != 2
+                || es == loader.getEntrypoints("modmeta_custom", java.util.function.Supplier.class))
+            throw new AssertionError("getEntrypoints shares the containers' instances");
+        var rs = loader.getEntrypoints("modmeta_custom", Runnable.class);
+        if (rs.size() != 2 || rs.get(0) == e || rs.get(0) == rs.get(1) || Custom.made != 4)
+            throw new AssertionError("getEntrypoints of another type");
         var seen = new java.util.ArrayList<Object>();
         loader.getEntrypointContainers("modmeta_custom", Runnable.class).forEach(r -> seen.add(r.getEntrypoint()));
-        if (seen.size() != 2 || seen.get(0) == e || seen.get(0) == seen.get(1) || Custom.made != 4)
+        if (seen.size() != 2 || seen.get(0) != rs.get(0) || seen.get(1) != rs.get(1) || Custom.made != 4)
             throw new AssertionError("another type is another instance");
+        // realpack-r6 NB4: the deprecated `net.fabricmc.loader.FabricLoader` spelling
+        // (`INVOKEVIRTUAL`) is the same loader and answers the same.
+        @SuppressWarnings("deprecation")
+        net.fabricmc.loader.FabricLoader legacy = net.fabricmc.loader.FabricLoader.INSTANCE;
+        var legacyContainers = legacy.getEntrypointContainers("modmeta_custom", java.util.function.Supplier.class);
+        if (legacyContainers.size() != 2 || legacyContainers.get(0).getEntrypoint() != e
+                || legacyContainers.get(0).getClass() != net.fabricmc.loader.impl.entrypoint.EntrypointContainerImpl.class
+                || legacy.getEntrypoints("modmeta_custom", java.util.function.Supplier.class).get(0) != e
+                || Custom.made != 4)
+            throw new AssertionError("the legacy loader's queries");
+        // realpack-r6 NB7: another `FabricLoader` (here a proxy) answers its own method.
+        FabricLoader own = (FabricLoader) java.lang.reflect.Proxy.newProxyInstance(Probe.class.getClassLoader(),
+                new Class<?>[] {{FabricLoader.class}}, (proxy, method, args) -> java.util.List.of("own " + method.getName()));
+        if (!own.getEntrypoints("modmeta_custom", Runnable.class).equals(java.util.List.of("own getEntrypoints"))
+                || !own.getEntrypointContainers("modmeta_custom", Runnable.class)
+                        .equals(java.util.List.of("own getEntrypointContainers")))
+            throw new AssertionError("a loader of the mod's own");
         if (!loader.getEntrypointContainers("modmeta_none", Runnable.class).isEmpty())
             throw new AssertionError("a key no mod declares");
         // realpack-r5b: `EntrypointStorage` answers `Collections.emptyList()` itself for a key no
@@ -856,7 +883,10 @@ public class Race implements ModInitializer {
 /// * a lifecycle key's stage type (`server` asked as `DedicatedServerModInitializer`) is built
 ///   by the same `getDeclaredConstructor().newInstance()`, so a class or constructor that is not
 ///   public fails its access check, and a constructor that throws fails too;
-/// * a `"kotlin"` adapter (`fabric-language-kotlin` builds those) refuses;
+/// * a `"kotlin"` adapter (`fabric-language-kotlin` builds those) refuses; the mod declares it in
+///   `languageAdapters`, so setup passes;
+/// * realpack-r6 NB2: an explicit `"adapter": ""` fails setup as 0.20.1's does, with
+///   `Could not find adapter '' (mod <id>!)`; it is not Fabric's `default`;
 /// * a null requested type is a list of containers, and `getEntrypoint()` refuses;
 /// * a call that does not go through a rewritten call site (a method reference) reaches the
 ///   shim's own method, which the host counts.
@@ -904,6 +934,16 @@ public class Cases {
         java.util.function.Function<EntrypointContainer<Runnable>, Runnable> get = EntrypointContainer::getEntrypoint;
         kept = get.apply(FabricLoader.getInstance().getEntrypointContainers("ep_ok", Runnable.class).get(0));
     }
+    // realpack-r6: `FabricLoaderImpl.INSTANCE` is counted, so this loader is a placeholder, and
+    // a rewritten query on it is a use the boundary refuses (it is not this launch's loader).
+    public static void placeholderLoader() {
+        FabricLoader loader = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
+        kept = loader.getEntrypoints("ep_ok", Runnable.class);
+    }
+    public static void placeholderContainers() {
+        FabricLoader loader = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
+        kept = loader.getEntrypointContainers("ep_ok", Runnable.class);
+    }
     public static void control() {
         var c = FabricLoader.getInstance().getEntrypointContainers("ep_ok", Runnable.class).get(0);
         if (!(c.getEntrypoint() instanceof Ok) || c.getEntrypoint() != c.getEntrypoint()) throw new AssertionError("control");
@@ -931,6 +971,15 @@ public class Cases {
             "Ok.java",
             "package probe;\npublic class Ok implements Runnable {\n    @Override public void run() {}\n}\n",
         ),
+        // realpack-r6 NB3: the lifecycle builds this class (not public) as the server stage, so
+        // its stage instance exists before the query; `create` could not have built it.
+        (
+            "HiddenAsker.java",
+            "package probe;\nclass HiddenAsker implements net.fabricmc.api.DedicatedServerModInitializer {\n    \
+             @Override public void onInitializeServer() {\n        \
+             Cases.kept = net.fabricmc.loader.api.FabricLoader.getInstance().getEntrypointContainers(\"server\", \
+             net.fabricmc.api.DedicatedServerModInitializer.class).get(0).getEntrypoint();\n    }\n}\n",
+        ),
     ];
     let mut paths = Vec::new();
     for (name, text) in sources {
@@ -946,6 +995,14 @@ public class Cases {
         ("hiddenByQuery", "IllegalAccessException"),
         ("kotlin", "language adapter kotlin"),
         ("nullType", "no requested type"),
+        (
+            "placeholderLoader",
+            "api/FabricLoader#getEntrypoints(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;: unknown value",
+        ),
+        (
+            "placeholderContainers",
+            "api/FabricLoader#getEntrypointContainers(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;: unknown value",
+        ),
     ];
     let mut entrypoints = serde_json::json!({
         "server": ["probe.Hidden", "probe.PrivateConstructor", "probe.Throwing"],
@@ -957,23 +1014,48 @@ public class Cases {
     for (case, _) in cases {
         entrypoints[format!("case_{case}")] = serde_json::json!([format!("probe.Cases::{case}")]);
     }
+    let probe_jar = |file: &str, meta: serde_json::Value| {
+        let mut entries = vec![("fabric.mod.json".to_owned(), meta.to_string().into_bytes())];
+        for class in [
+            "Cases",
+            "Hidden",
+            "PrivateConstructor",
+            "Throwing",
+            "Ok",
+            "HiddenAsker",
+        ] {
+            entries.push((
+                format!("probe/{class}.class"),
+                fs::read(classes.join(format!("probe/{class}.class"))).unwrap(),
+            ));
+        }
+        let entries: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.clone()))
+            .collect();
+        let path = work.0.join(file);
+        fs::write(&path, jar(&entries)).unwrap();
+        path
+    };
     let meta = serde_json::json!({
         "schemaVersion": 1, "id": "modmeta_entrypoints", "version": "1", "entrypoints": entrypoints,
+        "languageAdapters": {"kotlin": "probe.KotlinAdapter"},
     });
-    let mut entries = vec![("fabric.mod.json".to_owned(), meta.to_string().into_bytes())];
-    for class in ["Cases", "Hidden", "PrivateConstructor", "Throwing", "Ok"] {
-        entries.push((
-            format!("probe/{class}.class"),
-            fs::read(classes.join(format!("probe/{class}.class"))).unwrap(),
-        ));
-    }
-    let entries: Vec<(&str, Vec<u8>)> = entries
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.clone()))
-        .collect();
-    let jar_path = work.0.join("entrypoints.jar");
-    fs::write(&jar_path, jar(&entries)).unwrap();
-    let jars = [jar_path];
+    let jars = [probe_jar("entrypoints.jar", meta)];
+
+    // NB2: the same mod with one more key whose declaration spells an empty adapter name.
+    let mut empty = entrypoints.clone();
+    empty["ep_empty"] = serde_json::json!([{"adapter": "", "value": "probe.Ok"}]);
+    let meta = serde_json::json!({
+        "schemaVersion": 1, "id": "modmeta_adapter", "version": "1", "entrypoints": empty,
+        "languageAdapters": {"kotlin": "probe.KotlinAdapter"},
+    });
+    let report = launch(&inputs, "case_control", &[probe_jar("adapter.jar", meta)]);
+    assert_eq!(report["stage"], "setup", "{report}");
+    assert_eq!(
+        report["error"], "Could not find adapter '' (mod modmeta_adapter!)",
+        "{report}"
+    );
 
     let report = launch(&inputs, "case_control", &jars);
     assert_eq!(report["verdict"], "ran-clean", "{report}");
@@ -983,6 +1065,20 @@ public class Cases {
         assert_eq!(report["verdict"], "refused", "{case}: {report}");
         assert!(report.to_string().contains(why), "{case}: {report}");
     }
+    // NB3: a stage instance the lifecycle already built is still refused to a query when
+    // `create` could not have built it (the access check comes before the cached instance).
+    let meta = serde_json::json!({
+        "schemaVersion": 1, "id": "modmeta_prepopulated", "version": "1",
+        "entrypoints": {"server": ["probe.HiddenAsker"]},
+    });
+    let report = launch(&inputs, "server", &[probe_jar("prepopulated.jar", meta)]);
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert!(
+        report
+            .to_string()
+            .contains("getEntrypoint() of server probe.HiddenAsker: IllegalAccessException"),
+        "{report}"
+    );
     let report = launch(&inputs, "case_methodReference", &jars);
     assert_ne!(report["verdict"], "ran-clean", "{report}");
     assert!(
@@ -990,6 +1086,47 @@ public class Cases {
             .to_string()
             .contains("getEntrypoint()Ljava/lang/Object;"),
         "{report}"
+    );
+}
+
+/// realpack-r6: a resolve-only launch (`DECAF_RESOLVE_ONLY`) writes its report to
+/// `--report-file`, as every other launch does, instead of to stdout past an empty file.
+#[test]
+fn a_resolve_only_launch_writes_the_report_file() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("resolve-only");
+    let meta = serde_json::json!({
+        "schemaVersion": 1, "id": "modmeta_resolve_only", "version": "1",
+        "entrypoints": {"main": ["probe.Main"]},
+    });
+    let jar_path = work.0.join("resolve-only.jar");
+    fs::write(
+        &jar_path,
+        jar(&[("fabric.mod.json", meta.to_string().into_bytes())]),
+    )
+    .unwrap();
+    let report_path = work.0.join("report.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .env("DECAF_RESOLVE_ONLY", "1")
+        .args(["run", "--kind", "main", "--report-file"])
+        .arg(&report_path)
+        .arg("--facts")
+        .arg(&inputs.facts)
+        .arg("--cp")
+        .arg(&inputs.cp)
+        .arg(&jar_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = fs::read_to_string(&report_path).unwrap();
+    let report: Value =
+        serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{e}: {text:?}"));
+    assert_eq!(report["status"], "resolved", "{report}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("\"status\""),
+        "{out:?}"
     );
 }
 

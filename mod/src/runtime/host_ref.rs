@@ -389,6 +389,10 @@ pub enum HostKind {
     /// of an exact `V1ModMetadata`, or [`crate::runtime::fabric_exact::EMPTY_CUSTOM_VALUES`] for the
     /// shared `Collections.emptyMap()` a built-in's `BuiltinModMetadata` answers.
     FabricExactCustomValues,
+    /// HotSpot's exact `ModMetadata#getProvides()` collection (`fabric_exact.rs`, realpack-r6):
+    /// values the mod id of an exact `V1ModMetadata` and then its `provides` strings, or none for
+    /// the shared `Collections.emptyList()` a built-in's `BuiltinModMetadata` answers.
+    FabricExactProvides,
     /// A Fabric metadata `Person`: key the mod id and JSON pointer.
     FabricPerson,
     /// A Fabric `ContactInformation`: key the mod id and JSON pointer, or no
@@ -985,7 +989,10 @@ const CLASS_SIDES: &[(HostKind, &ClassSide)] = &[
         HostKind::GsonTypeToken,
         &crate::runtime::host_gson_type::TOKEN_CLASS_SIDE,
     ),
-    (HostKind::DfuPair, &crate::runtime::host_codec::PAIR_CLASS_SIDE),
+    (
+        HostKind::DfuPair,
+        &crate::runtime::host_codec::PAIR_CLASS_SIDE,
+    ),
     (
         HostKind::PayloadTypeAndCodec,
         &crate::runtime::host_fabric_runtime::PAYLOAD_TYPE_AND_CODEC_CLASS_SIDE,
@@ -1039,7 +1046,10 @@ const CLASS_SIDES: &[(HostKind, &ClassSide)] = &[
         HostKind::LoaderSingleton,
         &crate::runtime::host_service::LOADER_SINGLETON_CLASS_SIDE,
     ),
-    (HostKind::RandomSource, &crate::runtime::random_source::CLASS_SIDE),
+    (
+        HostKind::RandomSource,
+        &crate::runtime::random_source::CLASS_SIDE,
+    ),
     (
         HostKind::TooltipFlagDefault,
         &crate::runtime::client_surface::TOOLTIP_FLAG_DEFAULT_CLASS_SIDE,
@@ -2086,6 +2096,19 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::runtime::fabric_exact::CUSTOM_VALUES_METHODS,
     },
     KindInfo {
+        kind: HostKind::FabricExactProvides,
+        tag: "fxpv",
+        // A JDK class (`Collections$UnmodifiableCollection`, or `Collections$EmptyList` for a
+        // built-in), never a shim: HotSpot's bridge builds the JDK object itself.
+        class: ClassRule::Unknown {
+            declared: crate::runtime::fabric_exact::provides_types,
+        },
+        // `V1ModMetadata.provides`, a final field: one collection per metadata. The built-ins
+        // share `Collections.EMPTY_LIST`.
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_exact::PROVIDES_METHODS,
+    },
+    KindInfo {
         kind: HostKind::FabricPerson,
         tag: "fper",
         class: ClassRule::Unknown {
@@ -2357,7 +2380,9 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::PayloadTypeAndCodec,
         tag: "ptac",
-        class: ClassRule::FromKey(crate::runtime::host_fabric_runtime::payload_type_and_codec_class),
+        class: ClassRule::FromKey(
+            crate::runtime::host_fabric_runtime::payload_type_and_codec_class,
+        ),
         // Every register/registerLarge call allocates a fresh serial: one serial, one object.
         canonical: always_canonical,
         methods: &crate::runtime::host_fabric_runtime::PAYLOAD_TYPE_AND_CODEC_METHODS,
@@ -3369,7 +3394,11 @@ impl HostRef {
     }
 
     /// A callback handle keyed `key` that carries `row` (`callback_marker.rs`).
-    pub(crate) fn with_row(kind: HostKind, key: String, row: crate::runtime::callback_marker::Row) -> Self {
+    pub(crate) fn with_row(
+        kind: HostKind,
+        key: String,
+        row: crate::runtime::callback_marker::Row,
+    ) -> Self {
         let mut handle = Self::new(kind, key);
         handle.row = Some(Arc::new(row));
         handle
@@ -3825,7 +3854,10 @@ mod tests {
             );
             // A collection element.
             assert_eq!(
-                crate::runtime::parse_value_marker(&crate::runtime::collection_item_marker(&handle)).ok(),
+                crate::runtime::parse_value_marker(&crate::runtime::collection_item_marker(
+                    &handle
+                ))
+                .ok(),
                 Some(handle.clone()),
                 "{held:?}"
             );

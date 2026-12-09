@@ -101,7 +101,9 @@ mod fabric_block_api;
 mod fabric_builtin_pack;
 mod fabric_creative_tab;
 mod fabric_exact;
-pub use fabric_exact::{FabricExactMod, FabricExactOrigin, fabric_version_display_class};
+pub use fabric_exact::{
+    FabricExactMod, FabricExactOrigin, fabric_exact_provides, fabric_version_display_class,
+};
 mod fabric_json;
 pub use fabric_json::fabric_mod_json;
 #[cfg(test)]
@@ -26114,6 +26116,22 @@ impl NativeJar {
             }
         }
         (configs, errors)
+    }
+
+    /// The keys of `fabric.mod.json`'s `languageAdapters` object, in document order (none
+    /// without Fabric metadata or the object). Fabric Loader 0.20.1's `setupMods` resolves every
+    /// entrypoint's adapter name against these keys, of every mod, plus its own `"default"`.
+    pub fn fabric_language_adapters(&self) -> Vec<String> {
+        self.resource_bytes
+            .get("fabric.mod.json")
+            .and_then(|b| fabric_json::fabric_mod_json(b).ok())
+            .and_then(|v| match v.get("languageAdapters") {
+                Some(serde_json::Value::Object(adapters)) => {
+                    Some(adapters.keys().cloned().collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     /// The declared Mixin config paths in loader order, plus bounded warnings.

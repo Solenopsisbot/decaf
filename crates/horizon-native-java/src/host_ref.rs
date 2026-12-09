@@ -389,6 +389,10 @@ pub enum HostKind {
     /// of an exact `V1ModMetadata`, or [`crate::fabric_exact::EMPTY_CUSTOM_VALUES`] for the
     /// shared `Collections.emptyMap()` a built-in's `BuiltinModMetadata` answers.
     FabricExactCustomValues,
+    /// HotSpot's exact `ModMetadata#getProvides()` collection (`fabric_exact.rs`, realpack-r6):
+    /// values the mod id of an exact `V1ModMetadata` and then its `provides` strings, or none for
+    /// the shared `Collections.emptyList()` a built-in's `BuiltinModMetadata` answers.
+    FabricExactProvides,
     /// A Fabric metadata `Person`: key the mod id and JSON pointer.
     FabricPerson,
     /// A Fabric `ContactInformation`: key the mod id and JSON pointer, or no
@@ -2084,6 +2088,19 @@ const KINDS: &[KindInfo] = &[
         // `Collections.EMPTY_MAP`.
         canonical: always_canonical,
         methods: &crate::fabric_exact::CUSTOM_VALUES_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactProvides,
+        tag: "fxpv",
+        // A JDK class (`Collections$UnmodifiableCollection`, or `Collections$EmptyList` for a
+        // built-in), never a shim: HotSpot's bridge builds the JDK object itself.
+        class: ClassRule::Unknown {
+            declared: crate::fabric_exact::provides_types,
+        },
+        // `V1ModMetadata.provides`, a final field: one collection per metadata. The built-ins
+        // share `Collections.EMPTY_LIST`.
+        canonical: always_canonical,
+        methods: &crate::fabric_exact::PROVIDES_METHODS,
     },
     KindInfo {
         kind: HostKind::FabricPerson,

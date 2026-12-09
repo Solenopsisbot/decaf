@@ -299,11 +299,21 @@ final class FabricClassLoader extends ModClassLoader {
         return entrypointQuery(element, "getEntrypointContainers");
     }
 
+    /**
+     * Both spellings a mod can compile: the API interface's ({@code INVOKEINTERFACE}) and the
+     * deprecated {@code net.fabricmc.loader.FabricLoader} class's ({@code INVOKEVIRTUAL}, realpack-r6
+     * NB4; its {@code INSTANCE} is the same loader). {@code Entrypoints} answers only this launch's
+     * loader and dispatches any other receiver to its own method.
+     */
     private static boolean entrypointQuery(CodeElement element, String name) {
-        return element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEINTERFACE
-                && call.name().equalsString(name)
-                && call.owner().asInternalName().equals("net/fabricmc/loader/api/FabricLoader")
-                && call.type().equalsString("(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
+        if (!(element instanceof InvokeInstruction call) || !call.name().equalsString(name)
+                || !call.type().equalsString("(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;")) {
+            return false;
+        }
+        String owner = call.owner().asInternalName();
+        return call.opcode() == Opcode.INVOKEINTERFACE
+                ? owner.equals("net/fabricmc/loader/api/FabricLoader")
+                : call.opcode() == Opcode.INVOKEVIRTUAL && owner.equals("net/fabricmc/loader/FabricLoader");
     }
 
     private static final ClassDesc MOD_CONTAINER = ClassDesc.of("net.fabricmc.loader.api.ModContainer");

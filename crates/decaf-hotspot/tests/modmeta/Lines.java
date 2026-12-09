@@ -51,6 +51,14 @@ public final class Lines {
                 line(out, name, "meta.getCustomValue(" + key + ")", String.valueOf(meta.getCustomValue(key)));
             }
         }
+        // realpack-r6 NB6: the map wraps a `HashMap`, which takes a null key and holds none.
+        line(out, name, "meta.containsCustomValue(null)", String.valueOf(meta.containsCustomValue(null)));
+        line(out, name, "meta.getCustomValue(null)", String.valueOf(meta.getCustomValue(null)));
+        // realpack-r6: `provides`, wrapped once into a final field.
+        java.util.Collection<String> provides = meta.getProvides();
+        line(out, name, "meta.provides.class", provides.getClass().getName());
+        line(out, name, "meta.provides", provides.toString());
+        line(out, name, "meta.provides.same", String.valueOf(provides == meta.getProvides()));
         java.util.Map<String, ?> values = meta.getCustomValues();
         line(out, name, "customValues.same", String.valueOf(values == meta.getCustomValues()));
         line(out, name, "customValues.size", String.valueOf(values.size()));

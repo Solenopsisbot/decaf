@@ -229,7 +229,10 @@ public final class Rewrite {
                     if (f.site.action == Action.INIT) {
                         ClassDesc type = f.type.returnType();
                         code.new_(type).dup();
-                        initialize(code, f.site, type);
+                        for (int i = 0; i < f.type.parameterCount(); i++) {
+                            code.loadLocal(TypeKind.from(f.type.parameterType(i)), code.parameterSlot(i));
+                        }
+                        initialize(code, f.site, type, f.type.changeReturnType(CD_void));
                         code.areturn();
                         return;
                     }
@@ -283,7 +286,7 @@ public final class Rewrite {
                     return true;
                 }
                 if (site.action == Action.INIT) {
-                    initialize(code, site, i.owner().asSymbol());
+                    initialize(code, site, i.owner().asSymbol(), i.typeSymbol());
                 } else if (site.name.equals("<init>") && site.action == Action.MODEL
                         && swapped(site.owner) != null) {
                     // H6: the matching `new` made the modelled class (below); construct it.
@@ -605,7 +608,28 @@ public final class Rewrite {
                 site.descriptor, site.action.ordinal(), site.kind));
     }
 
-    private static void initialize(CodeBuilder code, Site site, ClassDesc type) {
+    /**
+     * An INIT site: the receiver (uninitialized, from {@code new} or a constructor's own
+     * {@code this}) and {@code ctor}'s arguments are on the stack.
+     */
+    private static void initialize(CodeBuilder code, Site site, ClassDesc type, MethodTypeDesc ctor) {
+        if (site.owner.startsWith("java/util/logging/")) {
+            // realpack-r6 NB1 (JulErrors): construct as written, then hand a copy of the receiver,
+            // initialized by the call, to the hook. The arguments wait in fresh locals so that the
+            // copy can be made under them.
+            int[] slots = new int[ctor.parameterCount()];
+            for (int p = slots.length - 1; p >= 0; p--) {
+                TypeKind kind = TypeKind.from(ctor.parameterType(p));
+                slots[p] = code.allocateLocal(kind);
+                code.storeLocal(kind, slots[p]);
+            }
+            code.dup();
+            for (int p = 0; p < slots.length; p++) code.loadLocal(TypeKind.from(ctor.parameterType(p)), slots[p]);
+            code.invokespecial(type, "<init>", ctor);
+            code.invokestatic(BOUNDARY, "containHandler",
+                    MethodTypeDesc.of(CD_void, ClassDesc.of("java.util.logging.Handler")));
+            return;
+        }
         boolean random = site.owner.equals("java/util/Random");
         if (random) code.dup();
         code.lconst_0();
