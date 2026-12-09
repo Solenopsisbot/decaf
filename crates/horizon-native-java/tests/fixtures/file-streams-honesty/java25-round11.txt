@@ -1,0 +1,20 @@
+listMissing=null
+listMissingNames=null
+listRegularFile=null/null
+listEmpty=0,0,0,0,0,[]
+listOne=[a.txt]/[hon11/one/a.txt]/[hon11/one/a.txt]
+listOneDir=[hon11/nest/inner]
+listTwo=2
+listOneFiltered=1
+readerThenWriter=k=v/0
+readerThenStreams=111/110/w
+readerAfterWriter=121
+writerThenWriter=c
+readerThenWriteString=b
+outputStreamWrite=abcd/ok/java.io.IOException:Stream Closed/ok/java.nio.channels.ClosedChannelException:null
+writerOptions=a = 1
+atomicSibling=b = 2/false
+atomicAcross=c = 3
+leaveReaderOpen=108
+writeAfterLeftOpen=m
+readAfterLeftOpen=m

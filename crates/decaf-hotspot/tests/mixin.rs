@@ -705,6 +705,82 @@ public class VetoMixin { /** @author d @reason t */ @Overwrite public static int
     assert_clean(&report);
 }
 
+/// Fileio round 11 (docs/hotspot/sandbox.md, "Config plugins and the file model"): the JDK file
+/// I/O four real-pack mods' config plugins do at config selection, in one `onLoad`. kiwi and
+/// Snow! Real Magic list a folder that is not there (JDK 25: `null`, round 10 counted it and
+/// the placeholder refused); Packet Fixer creates its properties file, loads it through a
+/// `Files.newInputStream` it never closes and saves through `Files.newOutputStream` (round 10
+/// counted the write-open under the open reader). `createNewFile` answers `true`, as it does on
+/// Fabric, where the plugin runs once: the interpreter's own run of the plugin while checking
+/// entrypoints no longer leaves its file behind for the JVM's run.
+#[test]
+fn config_plugin_file_io_matches_one_fabric_run() {
+    let work = work("plugin-files");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let on_load = r#"try {
+        java.io.File[] packs = new java.io.File("r11packs").listFiles(f -> f.isDirectory() || f.getName().endsWith(".zip"));
+        java.io.File dir = new java.io.File("config/r11demo");
+        if (!dir.exists()) dir.mkdirs();
+        java.io.File f = new java.io.File(dir, "pf.properties");
+        boolean created = f.createNewFile();
+        Properties props = new Properties();
+        props.load(java.nio.file.Files.newInputStream(f.toPath()));
+        try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(f.toPath())) {
+            out.write("k=v".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        Main.CONFIG = "packs=" + (packs == null ? "null" : "" + packs.length) + " created=" + created
+            + " props=" + props.size() + " read=" + java.nio.file.Files.readString(f.toPath());
+    } catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }"#;
+    rt.compile(&[
+        (
+            "demo/Worker.java",
+            "package demo; public class Worker { public static int value() { return 1; } }",
+        ),
+        (
+            "demo/Main.java",
+            r#"package demo;
+public class Main {
+    public static String CONFIG;
+    public static void run() { throw new AssertionError("OBSERVED " + CONFIG); }
+}"#,
+        ),
+        ("demo/Plug.java", &plugin(on_load, "return true;")),
+        (
+            "demo/mixin/KeepMixin.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.*;
+@Mixin(demo.Worker.class)
+public class KeepMixin { /** @author d @reason t */ @Overwrite public static int value() { return 2; } }"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "plugin-files.jar",
+        json!({"schemaVersion":1,"id":"plugfiles","version":"1","mixins":["files.mixins.json"],
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &["demo/Main", "demo/Worker", "demo/Plug", "demo/mixin/KeepMixin"],
+        vec![(
+            "files.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","mixins":["KeepMixin"]}"#.to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_eq!(
+        observed(&report),
+        "packs=null created=true props=0 read=k=v",
+        "{report}"
+    );
+    let calls = report["unknown_host_calls"].to_string();
+    for call in [
+        "java/io/File#listFiles",
+        "java/nio/file/Files#newOutputStream",
+        "java/io/File#createNewFile",
+    ] {
+        assert!(!calls.contains(call), "{call}: {report}");
+    }
+}
+
 /// H7 adversarial round: the Collective shape. A plugin's `shouldApplyMixin` sets state (on
 /// Fabric, Collective's reads its config and initializes three `DuskConfig` classes), but the
 /// config's one mixin targets the game, so it is left to H5a and Mixin never asks the plugin.

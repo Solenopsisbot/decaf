@@ -14,8 +14,10 @@ final class Policy {
     /** The tables a cold JVM must not build: javac turns each into a hash switch. */
     private static boolean fileModel(String name) {
         return switch (name) {
+            // Fileio round 11: `list` and `listFiles` (docs/hotspot/sandbox.md, "Directory
+            // listings"); the model answers a listing whose order cannot matter, and counts the rest.
             case "exists", "isFile", "isDirectory", "length", "mkdir", "mkdirs", "createNewFile",
-                    "delete", "getAbsolutePath", "getCanonicalPath" -> true;
+                    "delete", "getAbsolutePath", "getCanonicalPath", "list", "listFiles" -> true;
             default -> false;
         };
     }

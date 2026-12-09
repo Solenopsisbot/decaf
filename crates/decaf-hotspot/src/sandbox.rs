@@ -299,6 +299,7 @@ extern "system" fn model<'l>(
                 call.owner.as_str(),
                 "java/nio/file/Files" | "java/io/File" | "java/nio/file/Path"
             );
+            let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
             let Some(answer) = with_model(env, |s| {
                 let counted_before = s.host().unknown_host_call_count();
                 let answer = model_answer(s, &call, files, values);
@@ -307,8 +308,15 @@ extern "system" fn model<'l>(
                 // or bytes payload and option bits (it refuses any other operand), so the
                 // Java operands were JDK data at most.
                 if s.host().unknown_host_call_count() > counted_before {
-                    s.model_context()
-                        .note_counted_call(&call, OperandTier::JdkData);
+                    // Fileio round 11: a listing's filter is the mod's object, which the
+                    // interpreter classifies `Other` (its counted listing sets the epoch); the
+                    // bridge sends only that there is one, so it gives the tier here.
+                    let tier = if listing_call(&call) && filtered {
+                        OperandTier::Other
+                    } else {
+                        OperandTier::JdkData
+                    };
+                    s.model_context().note_counted_call(&call, tier);
                 }
                 answer
             }) else {
@@ -1014,6 +1022,46 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
         runtime.invoke_virtual_with_args("java/nio/file/Path", name, desc, path.clone(), args, host)
     };
     let ret = match call.owner.as_str() {
+        "java/io/File" if listing_call(call) => {
+            // Fileio round 11 (docs/hotspot/sandbox.md, "Directory listings"): the interpreter's
+            // `File` model decides the listing, with its own gate and counting, from whether
+            // there is a filter (`Models.listing` sends `"filter"` for one, never the filter).
+            let file = invoke_path("toFile", "()Ljava/io/File;", host)?;
+            let filter = match args.get(1) {
+                Some(Value::Ref(Some(_))) => Value::Ref(Some("filter".into())),
+                _ => Value::Ref(None),
+            };
+            let operands: &[Value] = if call.descriptor.starts_with("()") {
+                &[]
+            } else {
+                std::slice::from_ref(&filter)
+            };
+            let value = runtime.invoke_virtual_with_args(
+                &call.owner,
+                &call.name,
+                &call.descriptor,
+                file,
+                operands,
+                host,
+            )?;
+            // An answered listing is an array, which lives in the interpreter's own run: the
+            // names come from the same rule over the files the host keeps.
+            return match value {
+                Value::Host(h) if h.kind() == HostKind::Array => text
+                    .as_deref()
+                    .and_then(|text| host.io_listing(text))
+                    .map(|names| {
+                        Answer::Entries(
+                            names
+                                .into_iter()
+                                .map(|name| Value::Ref(Some(name)))
+                                .collect(),
+                        )
+                    })
+                    .ok_or_else(|| NativeError::UnknownHostCall(call.clone())),
+                value => Ok(Answer::Value(value)),
+            };
+        }
         "java/io/File" => {
             let file = invoke_path("toFile", "()Ljava/io/File;", host)?;
             runtime.invoke_virtual_with_args(
@@ -1065,6 +1113,12 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
         }
     };
     file_answer(host, call, counted_path(call, text.as_deref(), ret))
+}
+
+/// `File.list` and `listFiles`, each of whose descriptors `Models.listing` sends (fileio round
+/// 11).
+fn listing_call(call: &MethodRef) -> bool {
+    call.owner == "java/io/File" && matches!(call.name.as_str(), "list" | "listFiles")
 }
 
 /// Whether a `Files`/`File` call replaces, removes or rewrites a whole file: the calls the
@@ -2304,6 +2358,17 @@ mod tests {
                 None,
             ),
             ("r3ChannelByte", "[65, -128, 66, -61]", &[], Some(&[])),
+            // Fileio round 11 (JDK 25 in FileProbe's comments): listings with no order to
+            // choose, a write-open over a reader never closed, and night-config's explicit
+            // default open options, exactly on both sides.
+            (
+                "r11Listings",
+                "null|null|0|[h6-fs-r11-a.txt]|1:config/h6-fs-r11-one/h6-fs-r11-a.txt",
+                &[],
+                Some(&[]),
+            ),
+            ("r11ReaderThenWriter", "k=v/0", &[], Some(&[])),
+            ("r11WriterOptions", "a = 1", &[], Some(&[])),
         ];
         let name = env.new_string(PROBE).unwrap();
         let probe = JClass::from(

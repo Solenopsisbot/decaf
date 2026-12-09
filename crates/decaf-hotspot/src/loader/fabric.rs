@@ -893,6 +893,14 @@ fn resolve(
     steps.mark("bootstrap");
     let mut entries = Vec::new();
     let mut entry_failures = BTreeMap::new();
+    // Fileio round 11 (docs/hotspot/sandbox.md, "Config plugins and the file model"): the
+    // checks below run each jar's config plugins in the interpreter
+    // (`prepare_config_plugins_for_entrypoint`), on this host, and the real Mixin runs them
+    // again in the JVM on the same host. Real Fabric runs a plugin once, so what the
+    // interpreter's copy did to the files (a config it created, a mark or the epoch its counted
+    // calls set) is put back before the JVM's run. The bootstrap injectors above, which the
+    // JVM does not rerun, keep their effects. Its counted calls stay counted.
+    let files_before_plugins = host.files_snapshot();
     // Evaluate Decaf's config plugins and load decisions on the declaring jar, on the
     // Rust launcher stack. Once the JVM is attached it owns this thread's guard pages.
     for (provider, stage, entry) in declarations {
@@ -904,6 +912,7 @@ fn resolve(
         }
         entries.push((stage.to_owned(), entry));
     }
+    host.restore_files(files_before_plugins);
     steps.mark("entrypoint_checks");
     // The interpreter owns these static values: the bootstrap injectors above and the
     // config plugins an entrypoint check runs both set them on the same host. Count a

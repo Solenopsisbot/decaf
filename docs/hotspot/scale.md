@@ -2243,9 +2243,26 @@ alone stops the same way) on a counted `File#listFiles(FileFilter)`, and worldwe
 |---|---|---|
 | Fabric Loader API models: `getCustomValue(s)` (`CustomValue`), the legacy `net.fabricmc.loader.FabricLoader.INSTANCE`, `EntrypointContainer#getEntrypoint` | ferrite-core, vmp-fabric, supermartijn642s-core-lib, rechiseled (needs supermartijn642s-core-lib), do-a-barrel-roll | unowned since gamemodels r2 merged; each needs a new exact model of the loader's objects, not a policy change |
 | `IntProviders#codec` in worldweaver's `CherryFoliagePlacerMixin` | bclib, betterend, betternether, worldweaver | gamemodels (codec carriers, the next round) |
-| JDK file I/O in a config plugin: `File#listFiles`, `Files#newInputStream` | kiwi, packet-fixer, zfastnoise, snow-real-magic (needs kiwi) | fileio (`hotspot-fileio-r10`) |
+| JDK file I/O in a config plugin: `File#listFiles`, `Files#newInputStream` | kiwi, packet-fixer, zfastnoise, snow-real-magic (needs kiwi) | fileio: fixed in round 11 (below) |
 | Reflection or module access into a library: `Field#setAccessible`, `MethodHandles#privateLookupIn`, `Module#addReads` | c2me, axiom, subtle-effects, servercore | refused by design: no exact answer |
 | `System.getLogger` | libjf, respackopts (needs libjf) | not fixed: the server's `System.LoggerFinder` answer is not modelled yet |
+
+*Update, fileio round 11 (`hotspot-fileio-r11`, docs/hotspot/sandbox.md "Directory listings" and "Config plugins
+and the file model"):* the four mods' config-plugin file I/O no longer stops selection. Each launched alone with its
+required dependencies (zfastnoise with Fabric API, which its entrypoint needs):
+
+| Mod | realpack-r4 stop | Round 11 |
+|---|---|---|
+| kiwi | refused at selection: counted `File#listFiles(FileFilter)` on the missing `kiwipacks` | listing answered (`null`); next stop at selection: a counted `AbstractModMetadata#getCustomValue` (Fabric Loader API cluster) |
+| snow-real-magic | the same as kiwi (it needs kiwi) | the same as kiwi |
+| packet-fixer | refused at selection: the interpreter's shadow run of its plugin counted the write-open under its unclosed reader, set the epoch, and the JVM's `InputStream#read` on a counted `newInputStream` refused | past selection, runs (hollow: its one entrypoint class's load is counted, H5a) |
+| zfastnoise | refused at selection: night-config's `newBufferedWriter(WRITE, CREATE, TRUNCATE_EXISTING)` counted on HotSpot | past selection; stops further on in Fabric API's `BiomeModifiersImpl` (a counted `ExtraCodecs#idResolverCodec`, the codec-carrier cluster) |
+
+**The one launch of all 198 still does not get past selection**, and kiwi's `listFiles` is still the selection stop,
+but no longer because of file I/O: it is counted because the epoch is already set. In the 198 the epoch comes from
+worldweaver's `CherryFoliagePlacerMixin`, whose bootstrap injector counts `IntProviders#codec(II)` (gamemodels) before
+the JVM starts; without the worldweaver cluster (194 mods), from a counted `AbstractModMetadata#getCustomValue` early in
+the JVM's own selection (Fabric Loader API). Either way the next fixes are those two clusters, not fileio.
 
 ### Reproduce
 

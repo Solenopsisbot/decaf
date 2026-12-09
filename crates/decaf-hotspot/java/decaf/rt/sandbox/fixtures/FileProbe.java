@@ -900,6 +900,56 @@ public final class FileProbe {
                 + Files.isExecutable(Path.of("config/h6-fs-r6-l.txt"));
     }
 
+    /**
+     * Fileio round 11 (kiwi, Snow! Real Magic): listings with no order to choose. JDK 25: a
+     * missing folder with a filter and a regular file are `null` (the filter never called), an
+     * empty folder an empty array, one entry without a filter that entry
+     * ("null|null|0|[h6-fs-r11-a.txt]|1:config/h6-fs-r11-one/h6-fs-r11-a.txt").
+     */
+    public static String r11Listings() throws Exception {
+        File missing = new File("config/h6-fs-r11-missing");
+        File[] packs = missing.listFiles(f -> f.isDirectory() || f.getName().endsWith(".zip"));
+        Files.writeString(Path.of("config/h6-fs-r11-plain.txt"), "p");
+        String[] plain = new File("config/h6-fs-r11-plain.txt").list();
+        Files.createDirectories(Path.of("config/h6-fs-r11-empty"));
+        Files.createDirectories(Path.of("config/h6-fs-r11-one"));
+        Files.writeString(Path.of("config/h6-fs-r11-one/h6-fs-r11-a.txt"), "a");
+        File[] one = new File("config/h6-fs-r11-one").listFiles();
+        return (packs == null ? "null" : "array") + "|" + (plain == null ? "null" : "array") + "|"
+                + new File("config/h6-fs-r11-empty").list().length + "|"
+                + Arrays.toString(new File("config/h6-fs-r11-one").list()) + "|"
+                + one.length + ":" + one[0].getPath();
+    }
+
+    /**
+     * Fileio round 11 (Packet Fixer): `Properties` loaded through a stream never closed, then
+     * the file saved through a write-open. JDK 25: the reader changes nothing ("k=v/0").
+     */
+    public static String r11ReaderThenWriter() throws Exception {
+        Path p = Path.of("config/h6-fs-r11-pf.properties");
+        Files.writeString(p, "");
+        var props = new java.util.Properties();
+        props.load(Files.newInputStream(p));
+        try (OutputStream out = Files.newOutputStream(p)) {
+            out.write("k=v".getBytes(StandardCharsets.UTF_8));
+        }
+        return Files.readString(p) + "/" + props.size();
+    }
+
+    /**
+     * Fileio round 11 (ZFastNoise's night-config): `WRITE, CREATE, TRUNCATE_EXISTING` is the
+     * default open (JDK 25: "a = 1").
+     */
+    public static String r11WriterOptions() throws Exception {
+        Path p = Path.of("config/h6-fs-r11-nc.toml");
+        Files.writeString(p, "old");
+        try (var w = Files.newBufferedWriter(p, StandardCharsets.UTF_8, StandardOpenOption.WRITE,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            w.write("a = 1");
+        }
+        return Files.readString(p);
+    }
+
     private static String nullFailure(NullPointerException e) {
         return e.getMessage() + " @" + e.getStackTrace()[0].getClassName();
     }

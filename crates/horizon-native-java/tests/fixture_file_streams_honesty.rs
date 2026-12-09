@@ -806,8 +806,8 @@ fn round5_wrapper_chains_answer_only_from_the_outside() {
     );
 }
 
-/// R4-M3: a directory is never a move's source (deviation (d) is gone), and an `ATOMIC_MOVE`
-/// onto a path that exists is counted (JDK 25: `FileSystemException: Not a directory`).
+/// R4-M3: a directory is never a move's source (deviation (d) is gone): an `ATOMIC_MOVE` of
+/// one onto a file is counted (JDK 25: `FileSystemException: Not a directory`).
 #[test]
 fn round5_directory_and_atomic_moves_count() {
     let (texts, counted) = round5(&["atomicMove"]);
@@ -817,20 +817,12 @@ fn round5_directory_and_atomic_moves_count() {
         1,
         "{counted:?}"
     );
-    // A file's atomic replace of a file that exists (JDK 25: the rename replaces it) is
-    // counted too, and sets the epoch, so the read after it counts.
+    // Fileio round 11: a file's atomic replace of a file that exists in the same folder is
+    // JDK 25's `rename(2)`, which replaces it: answered, and the read after it too (round 5
+    // counted it; across folders it stays counted, `round11_retired_readers_and_other_holders_count`).
     let (texts, counted) = round5(&["atomicReplace"]);
     assert_eq!(texts, vec!["ok,ok"]);
-    assert_eq!(
-        times(&counted, "java/nio/file/Files#move("),
-        1,
-        "{counted:?}"
-    );
-    assert_eq!(
-        times(&counted, "java/nio/file/Files#readString("),
-        1,
-        "{counted:?}"
-    );
+    assert_eq!(counted, vec![]);
 }
 
 const ROUND6: &str = include_str!("fixtures/file-streams-honesty/demo/Round6.java");
@@ -1769,4 +1761,134 @@ fn round10_load_leaves_the_stream_at_its_end() {
 fn round10_jdk_packages_past_sun_count_their_constructors() {
     round10_counts("comSunCtor", "com/sun/net/httpserver/HttpPrincipal#<init>");
     round10_counts("saxCtor", "org/xml/sax/InputSource#<init>");
+}
+
+const ROUND11: &str = include_str!("fixtures/file-streams-honesty/demo/Round11.java");
+const ROUND11_ORACLE: &str = include_str!("fixtures/file-streams-honesty/java25-round11.txt");
+
+/// Fileio round 11 (`Round11.java`, docs/hotspot/sandbox.md "Directory listings" and "Readers
+/// and a later write-open"): the `ticks` methods of `demo.Round11` in a row on one fresh host
+/// (an invocation boundary between each, as a tick would be). Their texts and every counted call.
+fn round11(ticks: &[&str]) -> (Vec<String>, Vec<(String, usize)>) {
+    let f =
+        javac_fixture::Fixture::build("file-streams-honesty-11", &[("demo/Round11.java", ROUND11)]);
+    let mut host = f.jar.seed_host(StdHost::new());
+    let texts = ticks
+        .iter()
+        .map(|name| {
+            match f.jar.invoke_method_with_args(
+                "demo/Round11",
+                name,
+                "()Ljava/lang/String;",
+                None,
+                &[],
+                &mut host,
+            ) {
+                Ok(value) => text(value),
+                Err(error) => format!("refused: {error}"),
+            }
+        })
+        .collect();
+    (texts, host.unknown_host_calls())
+}
+
+/// JDK 25's answer for `name` (java25-round11.txt).
+fn round11_oracle(name: &str) -> &'static str {
+    ROUND11_ORACLE
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no oracle line for {name}"))
+}
+
+/// Assert `probe` alone answers JDK 25's text with nothing counted.
+fn round11_exact(probe: &str) {
+    let (texts, counted) = round11(&[probe]);
+    assert_eq!(texts, vec![round11_oracle(probe)], "{probe}: {counted:?}");
+    assert_eq!(counted, vec![], "{probe}");
+}
+
+/// Assert `probe` alone counted `call` (a prefix) at least once.
+fn round11_counts(probe: &str, call: &str) {
+    let (texts, counted) = round11(&[probe]);
+    assert!(times(&counted, call) >= 1, "{probe}: {texts:?} {counted:?}");
+}
+
+/// kiwi and Snow! Real Magic list a folder that is not there (`gameDir/kiwipacks`) from their
+/// Mixin config plugins: JDK 25 answers `null` for a missing folder or a regular file, an empty
+/// array for an empty folder (the filters are never called), and one entry without a filter,
+/// whose order cannot matter. Round 10 counted every `list`/`listFiles`.
+#[test]
+fn round11_listings_without_an_order_to_choose_are_exact() {
+    for probe in [
+        "listMissing",
+        "listMissingNames",
+        "listRegularFile",
+        "listEmpty",
+        "listOne",
+        "listOneDir",
+    ] {
+        round11_exact(probe);
+    }
+}
+
+/// Two or more entries (`readdir` order is the file system's, which nothing specifies), any
+/// entry under a filter (mod code decides), and the loader's own folders (the model knows them
+/// only in part) stay counted.
+#[test]
+fn round11_listings_with_an_order_or_a_filter_count() {
+    round11_counts("listTwo", "java/io/File#list");
+    round11_counts("listOneFiltered", "java/io/File#listFiles");
+    round11_counts("listConfig", "java/io/File#list");
+}
+
+/// Packet Fixer loads its `Properties` through a `Files.newInputStream` it never closes and
+/// then saves through `Files.newOutputStream`. On JDK 25 an open reader changes nothing about a
+/// later write-open, so the write is answered and the reader is retired (counted from then on).
+/// So are the `FileInputStream`/`FileReader` shapes, `write(byte[])` through `OutputStream` on a
+/// file stream (Packet Fixer's, counted before round 11), night-config's explicit
+/// `WRITE, CREATE, TRUNCATE_EXISTING` options, and its same-folder `ATOMIC_MOVE` (a `rename`).
+#[test]
+fn round11_write_open_over_a_reader_and_atomic_saves_are_exact() {
+    for probe in [
+        "readerThenWriter",
+        "readerThenStreams",
+        "outputStreamWrite",
+        "writerOptions",
+        "atomicSibling",
+    ] {
+        round11_exact(probe);
+    }
+}
+
+/// Still counted: the retired reader's own read (JDK 25 reads the new bytes from its old
+/// position), a writer open over a writer, a whole-file write under a reader, and an atomic
+/// move across folders (`EXDEV` is possible there).
+#[test]
+fn round11_retired_readers_and_other_holders_count() {
+    round11_counts("readerAfterWriter", "java/io/FileInputStream#read");
+    round11_counts("writerThenWriter", "java/io/FileOutputStream#<init>");
+    round11_counts("readerThenWriteString", "java/nio/file/Files#writeString");
+    round11_counts("atomicAcross", "java/nio/file/Files#move");
+}
+
+/// A reader left open at the end of an invocation (rule 5) holds its file as a reader only: a
+/// later write-open is answered (round 10 had made the file unknown), and a later whole-file
+/// read is still counted, since the reader is still open.
+#[test]
+fn round11_reader_left_open_across_invocations() {
+    let (texts, counted) = round11(&["leaveReaderOpen", "writeAfterLeftOpen"]);
+    assert_eq!(
+        texts,
+        vec![
+            round11_oracle("leaveReaderOpen"),
+            round11_oracle("writeAfterLeftOpen")
+        ],
+        "{counted:?}"
+    );
+    assert_eq!(counted, vec![]);
+    let (texts, counted) = round11(&["leaveReaderOpen", "readAfterLeftOpen"]);
+    assert!(
+        times(&counted, "java/nio/file/Files#readString") >= 1,
+        "{texts:?} {counted:?}"
+    );
 }

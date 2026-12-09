@@ -129,7 +129,6 @@ fn null_path() -> NativeError {
     )
 }
 
-/// Whether `ancestor` is a proper parent of `path`, by path text.
 /// Whether `path` (canonical, no trailing `/`) is a directory the model knows: the working
 /// directory, a loader folder or one above it, a recorded directory, or the parent of a
 /// recorded directory or file. Shared by [`Runtime::file_kind`] and
@@ -149,6 +148,60 @@ pub(crate) fn known_directory(
         || files.keys().any(|known| is_parent_of(path, known))
 }
 
+/// What JDK 25's `File.list()` answers for a path, as far as the model knows it (fileio round
+/// 11, docs/hotspot/sandbox.md "Directory listings").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Listing {
+    /// Not a directory the model knows (missing, or a regular file): `File.list()` answers
+    /// `null`, as JDK 25's does for every path it cannot open as a directory.
+    NotDirectory,
+    /// A directory whose every entry the model holds: the entries' names, sorted by text.
+    /// Sorted is the model's order, not the file system's: `File.list()` promises no order
+    /// (JDK 25 returns `readdir`'s, which depends on the file system), so a caller may answer
+    /// a listing only while its order cannot matter (no entry, or one).
+    Entries(Vec<String>),
+    /// A directory whose contents are not all the model's: the working directory, a loader
+    /// folder (`config`, `mods`: their contents are the game's) or a directory above one, or
+    /// a directory outside the modelled roots.
+    Unknown,
+}
+
+/// What `File.list()` answers for `path` (canonical, no trailing `/`). Shared by the
+/// interpreter's `File` model and `StdHost::io_listing` (HotSpot's file bridge), so both
+/// runtimes answer a listing from the same rule.
+///
+/// The entries of a directory are the files and directories the model recorded below it:
+/// what a mod made there (`mkdirs`, `createNewFile`, a write). Nothing else can be there: the
+/// directory is strictly inside a modelled root and is no loader folder, so the game put
+/// nothing in it. Unknown paths below it are the caller's to check (the file gate counts a
+/// listing over one before any model runs).
+pub(crate) fn directory_listing(
+    dirs: &BTreeSet<String>,
+    files: &BTreeMap<String, String>,
+    path: &str,
+) -> Listing {
+    if !known_directory(dirs, files, path) {
+        return Listing::NotDirectory;
+    }
+    if !within_modelled_roots(path)
+        || LOADER_DIRECTORIES
+            .iter()
+            .any(|root| *root == path || is_parent_of(path, root))
+    {
+        return Listing::Unknown;
+    }
+    let below = format!("{path}/");
+    let names: BTreeSet<&str> = dirs
+        .iter()
+        .chain(files.keys())
+        .filter_map(|known| known.strip_prefix(&below))
+        .filter_map(|rest| rest.split('/').next())
+        .filter(|name| !name.is_empty())
+        .collect();
+    Listing::Entries(names.into_iter().map(str::to_owned).collect())
+}
+
+/// Whether `ancestor` is a proper parent of `path`, by path text.
 fn is_parent_of(ancestor: &str, path: &str) -> bool {
     let ancestor = ancestor.trim_end_matches('/');
     path.strip_prefix(ancestor)

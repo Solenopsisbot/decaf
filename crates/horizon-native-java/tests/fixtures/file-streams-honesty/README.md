@@ -72,3 +72,13 @@ from an empty folder.
 rm -rf hon10
 "$J/javac" --release 21 demo/Round10.java && "$J/java" -cp . demo.Round10
 ```
+
+`Round11.java` is fileio round 11 (the JDK file I/O of four real-pack mods' Mixin config plugins:
+`File.list`/`listFiles`, a write-open over a file a reader still holds, night-config's
+`newBufferedWriter` options and its atomic move into place). Each prints `probe=answer`, the
+lines of `java25-round11.txt`, captured on JDK 25.0.4.1 under `unshare -rn` from an empty folder.
+`readAfterLeftOpen` is printed after `writeAfterLeftOpen`; the test runs it on a host of its own.
+```sh
+rm -rf hon11
+"$J/javac" --release 21 demo/Round11.java && "$J/java" -cp . demo.Round11
+```

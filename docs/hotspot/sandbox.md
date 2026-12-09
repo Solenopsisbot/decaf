@@ -205,7 +205,10 @@ apply the same rules, and anything they do not answer under them is counted.
    `createNewFile`, `mkdir` and `mkdirs` answer false, `createFile` and `createDirectory` throw
    `FileAlreadyExistsException`; `mkdirs` records every directory it makes. A directory is
    never a `Files.move` source or target, and an `ATOMIC_MOVE` onto a path that exists is
-   counted. `Files.lines`, `walk` and `list` are lazy in the JDK and always counted. A whole-file
+   counted, except (fileio round 11) one regular file onto another in the same directory:
+   JDK 25's atomic move is `rename(2)` alone, which replaces the target and cannot fail with
+   `EXDEV` inside one directory (night-config's `REPLACE_ATOMIC` save moves `x.toml.new.tmp`
+   onto `x.toml`). Across directories (two file systems are possible) it stays counted. `Files.lines`, `walk` and `list` are lazy in the JDK and always counted. A whole-file
    read (`readString`, `readAllBytes`, `readAllLines`) of a directory is counted (JDK 25 throws
    `IOException: Is a directory`, an OS `strerror`); `readAllLines` splits as
    `BufferedReader.readLine` does (`\n`, `\r`, `\r\n`, no trailing empty line).
@@ -218,7 +221,18 @@ apply the same rules, and anything they do not answer under them is counted.
 4. **One stream, nothing else.** While any stream is open on a file (a reader or writer of
    any kind: `FileInputStream`, `newBufferedWriter`'s, `PrintWriter(File)`, `Scanner(File)`, a
    reader over a seeded resource, a stream whose constructor was counted), every other call
-   naming that file is counted: a read, a stat, a change, a second open. Every interpreter
+   naming that file is counted: a read, a stat, a change, a second open. One exception
+   (fileio round 11, Packet Fixer's `Properties` loaded through a `Files.newInputStream` it
+   never closes, then saved): a **write-open** (`FileOutputStream`/`FileWriter` naming a file,
+   `Files.newOutputStream`, `newBufferedWriter`) over a file that only **readers** hold
+   (read-only chains rooted at `FileInputStream`, `FileReader`, `BufferedReader` or `Scanner`,
+   a reader left open by an earlier invocation included) goes ahead. On Linux a read
+   descriptor changes nothing about what `open(O_TRUNC)` and the writes after it do to the
+   file; only the reader's own later reads differ (the new bytes, from its old position). So
+   the open **retires** those readers (`Runtime::io_retire_readers_on`, HotSpot's
+   `stream_write_open`): every later call on them is counted, and they no longer hold the file.
+   A writer still holds its file against any open, and a whole-file write (`Files.writeString`)
+   under a reader stays counted. Every interpreter
    stream registers through `Runtime::io_register_stream`; HotSpot's carry their tables
    across collection points. A wrapper (`BufferedReader` over a `FileReader`, `PrintWriter`
    over a `FileOutputStream`) is one stream with what it wraps (`Runtime::io_link_wrapper`),
@@ -246,10 +260,14 @@ apply the same rules, and anything they do not answer under them is counted.
    there.
 5. **Streams across invocations.** The interpreter's stream tables end with its invocation.
    A stream still open when `persist_io_state` runs leaves its file unknown and is poisoned (a
-   `?poisoned:<marker>` row): every later call on it is counted. HotSpot's streams are Java
+   `?poisoned:<marker>` row): every later call on it is counted. A read-only chain left open
+   (round 11) changed nothing in its file, so it leaves an `?open-reader:<path>` row instead:
+   the file stays known, every call naming it is still counted under rule 4, and a later
+   write-open retires the row as above. HotSpot's streams are Java
    objects whose session keeps their tables, so they stay exact; a stream Java collects before
    it was closed leaves its file unknown (a writer's JDK buffer flushed some of it, in 8192-byte
-   blocks; a reader's file stays held until then). Round 7 made this independent of GC timing:
+   blocks); a reader collected unclosed leaves the same `?open-reader:<path>` row (round 11), so
+   its file is held exactly as while it was open, whenever the collector runs. Round 7 made this independent of GC timing:
    a stream whose open was counted never registers its path, and its file is marked unknown
    when it opens, so no answer depends on when, or whether, the collector runs.
 6. **Open, copy and link options** (round 6, `io_epoch::option_allowed`). A member taking
@@ -273,8 +291,55 @@ apply the same rules, and anything they do not answer under them is counted.
    (`"<local2>"` is null) or is empty, depending on the member.
 
 Where the JDK's text depends on what the model does not keep (an OS `strerror`, a path's
-resolution), the call is counted. No mark ever goes away: not by a truncating open, a write
-or a delete.
+resolution), the call is counted. No mark ever goes away (not by a truncating open, a write
+or a delete), with two exceptions from round 11: a write-open that retires the readers left
+open on a file drops their `?open-reader:` row (rule 4), and the config plugins' shadow runs
+are undone whole (below).
+
+### Directory listings
+
+Fileio round 11 (kiwi and Snow! Real Magic list `gameDir/kiwipacks` from their Mixin config
+plugins; round 10 counted every listing, the placeholder refused at `ifnull`, and kiwi's
+refusal is what stopped the settled-198 real-pack launch). `File.list()`, `list(FilenameFilter)`,
+`listFiles()`, `listFiles(FileFilter)` and `listFiles(FilenameFilter)` are modelled
+(`file_attributes::directory_listing`, the interpreter's `File` model; HotSpot routes them to it
+through `Policy.fileModel` and `Models.listing`). The JDK's order is `readdir(3)`'s, which no
+specification fixes and which differs between file systems (ext4's hash order, tmpfs's
+creation order), so the model answers exactly the listings where no order has to be chosen
+and counts the rest:
+
+- not a directory (missing, or a regular file): `null` on every overload, filters never called
+  (JDK 25 `File.normalizedList` returns null when `list` fails);
+- an empty known directory: an empty array on every overload, filters never called;
+- one entry, no filter (or a null one): that entry, as a `String` or as
+  `new File(this, name)` (the path as the receiver spelled it, then `/name`);
+- counted: two or more entries, any entry under a non-null filter (the filter is mod code, and
+  its answer decides the array), the loader's own folders and their ancestors (the game folder,
+  `config`, `mods`: what the loader put there is not all in the model), and anything outside
+  the modelled roots or unknown (rules 1 to 3 first). A counted filtered listing is noted at
+  the Other tier, so it sets the epoch; an unfiltered one is JDK data (entry B).
+
+### Config plugins and the file model
+
+A Mixin config plugin's file I/O takes the same path as entrypoint code once the JVM runs it: the
+real Mixin calls the plugin, and every JDK call it makes crosses the same `Boundary` natives into
+the same session and file model. The gap was before that. Before the JVM starts, `loader/fabric.rs`
+checks entrypoints (`check_fabric_entrypoint` → `prepare_config_plugins_for_entrypoint`), which
+runs each jar's config plugins in the interpreter on the launch host itself. (The load decisions'
+plugin sessions run on a host of their own, `config_plugin_host`, not this one.) That shadow run
+left its file effects behind: a `createNewFile` made the JVM's own call answer `false`, and a
+counted call in it (Packet Fixer's write-open under its open reader) set the epoch, so the JVM's
+later `exists`/`newInputStream` were counted and the read refused. On Fabric a plugin runs once.
+Round 11 snapshots the host's files, marks and epoch before the entrypoint checks
+(`StdHost::files_snapshot`) and puts them back after (`StdHost::restore_files`), so the JVM's run
+starts from the files Fabric's would. Everything about the files goes back (contents, directories,
+every `?unknown-…` and `?open-reader:` mark, and every stream row: a reader the shadow run left
+open would otherwise hold its file against the JVM's own open of it under rule 4: Packet Fixer's
+unclosed `newInputStream`). Only two kinds of row the shadow run made stay, since the plugin
+classes' interpreted statics may still reach those objects and the JVM never does: a path given to
+one of the interpreter's own `File` objects (no stream, it holds nothing) and a `?poisoned:` stream
+(it only ever counts more). The interpreter's bootstrap injectors run before the checks and keep
+their effects (the JVM does not rerun them). The shadow run's counted calls stay counted.
 
 ## File streams
 
@@ -463,9 +528,9 @@ call before the interpreter sees it.
   | `FileOutputStream(String\|File)`, `FileOutputStream(…, false)` | writes are on, the path is an existing file or a new one in a known directory, and no other stream is open on it |
   | `FileWriter(String\|File[, boolean])`, `FileWriter(…, UTF_8[, boolean])` | as `FileOutputStream`, and an append starts from a known file whose bytes are UTF-8 |
   | `Files.newBufferedReader(p[, UTF_8])` | a `BufferedReader` over the `FileReader` stand-in for `p` (a missing file answers the model's `NoSuchFileException`) |
-  | `Files.newBufferedWriter(p[, UTF_8])` | no options: a `BufferedWriter` over the `FileWriter` stand-in for `p` |
+  | `Files.newBufferedWriter(p[, UTF_8][, CREATE, TRUNCATE_EXISTING, …])` | a `BufferedWriter` over the `FileWriter` stand-in for `p`, with the options `newOutputStream` takes (round 11: night-config's `WRITE, CREATE, TRUNCATE_EXISTING` is the default open, `Models.createOrTruncate`) |
   | `Files.newInputStream(p)` | no options, under the same conditions as `FileInputStream` |
-  | `Files.newOutputStream(p[, CREATE, TRUNCATE_EXISTING, …])` | no options, or `CREATE` and `TRUNCATE_EXISTING` with only `WRITE`/`SYNC`/`DSYNC`/`SPARSE` (Sound Physics' configs), under the `FileOutputStream` conditions |
+  | `Files.newOutputStream(p[, CREATE, TRUNCATE_EXISTING, …])` | no options, or `CREATE` and `TRUNCATE_EXISTING` with only `WRITE`/`SYNC`/`DSYNC`/`SPARSE` (Sound Physics' configs), under the `FileOutputStream` conditions; over a file only readers hold, the readers are retired (rule 4) |
   | `write(int)`, `write(byte[])`, `write(byte[], int, int)` on a byte stream | the stream is open, its file known, the array non-null and the range valid |
   | `FileWriter.write(int\|String\|String, int, int\|char[]\|char[], int, int)` | open, known file, valid range, and no surrogate anywhere in the text written |
   | `read()`, `read(byte[])`, `read(byte[], int, int)`, `readAllBytes()`, `available()` | open, known file, valid range |

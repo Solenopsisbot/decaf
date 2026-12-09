@@ -143,6 +143,7 @@ final class Models {
             // Both are counted; the text goes to the model as the `File` holds it, where the
             // strict path rule reads it (`Runtime::io_path_answerable`).
             if (!plainText(path)) return counted("java/io/File", name, desc, Boundary.operandTier("java/io/File", name, desc, args));
+            if (name.equals("list") || name.equals("listFiles")) return listing(file, path, name, desc, args);
             return Boundary.model("java/io/File", name, desc, new String[] { path });
         }
         if (owner.equals("java/nio/file/Files")) {
@@ -187,7 +188,7 @@ final class Models {
                 } else throw Bridge.refuse(owner + "#" + name + desc + " (unsupported file operand)");
             }
             if (name.equals("newBufferedWriter")) {
-                if (options != 0) {
+                if (!createOrTruncate(options)) {
                     // Counted (`APPEND` and the other options are not modelled here), which
                     // sets the epoch; the answer is the writer's placeholder, never `null`.
                     return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
@@ -239,6 +240,42 @@ final class Models {
             return result == null ? null : Path.of((String) result);
         }
         throw Bridge.refuse(owner + "#" + name + desc);
+    }
+
+    /**
+     * Fileio round 11 (docs/hotspot/sandbox.md, "Directory listings"): {@code File.list} and
+     * {@code listFiles}. The model answers {@code null} for a path that is no directory, and the
+     * entries of a directory it holds whole while their order cannot matter (none, or one and no
+     * filter); it counts every other listing ({@code Runtime}'s {@code File} model). The model
+     * sends the names; this builds the JDK's array from them, each {@code File} as JDK 25's
+     * {@code listFiles} makes it ({@code new File(name, this)}, the same path as
+     * {@code new File(this, name)}). The filter goes to the model only as whether there is one:
+     * it is never called, as JDK 25 calls it for no entry.
+     */
+    private static Object listing(File file, String path, String name, String desc, Object[] args) {
+        boolean filtered = args.length > 1 && args[1] != null;
+        Object answer = Boundary.model("java/io/File", name, desc,
+                filtered ? new String[] { path, "filter" } : new String[] { path });
+        if (!(answer instanceof String[] names) || name.equals("list")) return answer;
+        File[] files = new File[names.length];
+        for (int i = 0; i < names.length; i++) files[i] = new File(file, names[i]);
+        return files;
+    }
+
+    /**
+     * Fileio round 11: whether {@code options} (a {@code StandardOpenOption} bit set, by ordinal) is
+     * an open JDK 25 makes exactly as the default one, create-or-truncate: no option, or
+     * {@code CREATE} and {@code TRUNCATE_EXISTING} with any of {@code WRITE}, {@code SPARSE},
+     * {@code SYNC} and {@code DSYNC}, which change nothing the model holds. The interpreter's rule,
+     * {@code open_options::check}'s {@code CreateOrTruncate}: night-config saves with
+     * {@code WRITE, CREATE, TRUNCATE_EXISTING}, which was counted here and answered there.
+     */
+    static boolean createOrTruncate(int options) {
+        if (options == 0) return true;
+        int required = 1 << StandardOpenOption.CREATE.ordinal() | 1 << StandardOpenOption.TRUNCATE_EXISTING.ordinal();
+        int silent = 1 << StandardOpenOption.WRITE.ordinal() | 1 << StandardOpenOption.SPARSE.ordinal()
+                | 1 << StandardOpenOption.SYNC.ordinal() | 1 << StandardOpenOption.DSYNC.ordinal();
+        return (options & required) == required && (options & ~(required | silent)) == 0;
     }
 
     /** Whether {@code text} holds no NUL and no lone surrogate (round 4, the strict path rule). */

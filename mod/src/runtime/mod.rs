@@ -4477,6 +4477,15 @@ pub struct UnknownCallsMark {
     erroneous: std::collections::BTreeSet<String>,
 }
 
+/// The host's file model at one point (`StdHost::files_snapshot`, fileio round 11).
+#[derive(Clone, Debug, Default)]
+pub struct FilesSnapshot {
+    paths: BTreeMap<String, String>,
+    files: BTreeMap<String, String>,
+    file_bytes: BTreeMap<String, Vec<u8>>,
+    dirs: BTreeSet<String>,
+}
+
 /// Deterministic, game-independent mappings for the small standard-library
 /// surface commonly reached during mod bootstrap.
 #[derive(Debug, Clone)]
@@ -5391,7 +5400,8 @@ impl StdHost {
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn reset_file_marks_for_test(&mut self) {
-        self.io_paths.retain(|key, _| !key.starts_with("?unknown-"));
+        self.io_paths
+            .retain(|key, _| !key.starts_with("?unknown-") && !key.starts_with("?open-reader:"));
     }
 
     /// Whether `path` (a `Path`'s text) is a directory the model knows, as
@@ -5405,6 +5415,59 @@ impl StdHost {
             &self.io_files,
             canonical.trim_end_matches('/'),
         )
+    }
+
+    /// Fileio round 11: a copy of the host's file model (every file, directory and mark), for
+    /// [`Self::restore_files`]. decaf-hotspot takes one before the interpreter's own run of the
+    /// config plugins and restores it after (`loader/fabric.rs`): the JVM runs each plugin again,
+    /// as the one run real Fabric makes, and that run must see the game folder as it was.
+    pub fn files_snapshot(&self) -> FilesSnapshot {
+        FilesSnapshot {
+            paths: self.io_paths.clone(),
+            files: self.io_files.clone(),
+            file_bytes: self.io_file_bytes.clone(),
+            dirs: self.io_dirs.clone(),
+        }
+    }
+
+    /// Put back the file model [`Self::files_snapshot`] copied: the files, directories and bytes,
+    /// every mark (`?unknown-…`, the epoch among them, `?open-reader:`) and every stream row (a
+    /// stream the undone run left open must not hold its file against the JVM's run, rule 4).
+    /// Two kinds of row the undone run made stay: a `File` object's path (no stream, it holds
+    /// nothing) and a `?poisoned:` stream (it only ever counts more), since the plugin classes'
+    /// interpreted static state may still reach those objects. The JVM never sees them.
+    pub fn restore_files(&mut self, snapshot: FilesSnapshot) {
+        let kept: Vec<(String, String)> = std::mem::take(&mut self.io_paths)
+            .into_iter()
+            .filter(|(key, _)| {
+                !snapshot.paths.contains_key(key)
+                    && (key.starts_with("?poisoned:")
+                        || jar_object::packaged_key_class(key) == Some("java/io/File"))
+            })
+            .collect();
+        self.io_paths = snapshot.paths;
+        self.io_paths.extend(kept);
+        self.io_files = snapshot.files;
+        self.io_file_bytes = snapshot.file_bytes;
+        self.io_dirs = snapshot.dirs;
+    }
+
+    /// The names in the directory at `path` (a `File`'s text), in the model's order, once the
+    /// interpreter's `File.list`/`listFiles` model answered that listing (fileio round 11):
+    /// `file_attributes::directory_listing`, the rule that model follows, read from the files
+    /// kept with the host. `None` when the rule gives no entries to hand over (not a directory,
+    /// or a directory the model does not hold whole). HotSpot's file bridge builds the JDK's
+    /// array from these names (decaf-hotspot `sandbox.rs`).
+    pub fn io_listing(&self, path: &str) -> Option<Vec<String>> {
+        let canonical = host_path::sandbox_canonical(path);
+        match file_attributes::directory_listing(
+            &self.io_dirs,
+            &self.io_files,
+            canonical.trim_end_matches('/'),
+        ) {
+            file_attributes::Listing::Entries(names) => Some(names),
+            file_attributes::Listing::NotDirectory | file_attributes::Listing::Unknown => None,
+        }
     }
 
     /// Whether the file at `path` (a `Path`'s text) is unknown to the model, as
@@ -31310,7 +31373,18 @@ impl<H: Host> Runtime<'_, H> {
             .map(|(marker, path)| (marker.clone(), path.clone()))
             .collect();
         for (marker, path) in open {
-            self.io_mark_file_unknown(&path);
+            // Fileio round 11: a reader left open changed nothing in its file; the path stays
+            // held for rule 4 instead (`io_open_reader_key`).
+            if self.io_read_only_chain(&marker) {
+                // A retired reader holds nothing (`io_reader_retired`).
+                if !self.io_chain_counted(&marker) {
+                    let canonical = host_path::sandbox_canonical(&path);
+                    self.io_paths
+                        .insert(Self::io_open_reader_key(&canonical), canonical);
+                }
+            } else {
+                self.io_mark_file_unknown(&path);
+            }
             self.io_paths.insert(Self::io_poisoned_key(&marker), path);
         }
         self.host.store_persistent_io_state(
@@ -36390,6 +36464,118 @@ impl<H: Host> Runtime<'_, H> {
         format!("?poisoned:{marker}")
     }
 
+    /// The `io_paths` row recording that a read stream over canonical `path` was left open
+    /// past the point the model can follow it (fileio round 11): an invocation ended with it
+    /// open (rule 5, [`Self::persist_io_state`]), or Java collected it unclosed (B8,
+    /// `HostContext::forget_stream`). A reader changes nothing in its file, so the file's
+    /// contents stay known; rule 4 treats the path as one a stream holds open
+    /// ([`Self::io_stream_open_on`]) until a write-open retires the reader
+    /// ([`Self::io_retire_readers_on`]).
+    fn io_open_reader_key(path: &str) -> String {
+        format!("?open-reader:{path}")
+    }
+
+    /// Whether a read stream over canonical `path` was left open ([`Self::io_open_reader_key`]).
+    pub(crate) fn io_reader_left_open(&self, path: &str) -> bool {
+        self.io_paths.contains_key(&Self::io_open_reader_key(path))
+    }
+
+    /// Fileio round 11: whether the stream `marker` and everything it wraps only read: its
+    /// innermost stream is a `FileInputStream` (`Files.newInputStream`'s included), a
+    /// `FileReader`, a reader `Files.newBufferedReader` opened, or a `Scanner`, and nothing in
+    /// the chain writes. Such a stream never changes its file.
+    pub(crate) fn io_read_only_chain(&self, marker: &str) -> bool {
+        let root = self.io_stream_root(marker);
+        let mut current = marker;
+        for _ in 0..16 {
+            if self.io_is_writer_marker(current) {
+                return false;
+            }
+            match self.io_stream_wraps.get(current) {
+                Some(inner) => current = inner,
+                None => break,
+            }
+        }
+        self.scanners.contains_key(root)
+            || matches!(
+                jar_object::packaged_key_class(root),
+                Some(
+                    "java/io/FileInputStream"
+                        | "java/io/FileReader"
+                        | "java/io/BufferedReader"
+                        | "java/util/Scanner"
+                )
+            )
+    }
+
+    /// The streams open over canonical `path` other than `except` (and the streams it wraps
+    /// or is wrapped by): every row of the stream registry and every stream marker naming the
+    /// path, as rule 4 sees them.
+    fn io_streams_open_on(&self, path: &str, except: Option<&str>) -> Vec<String> {
+        self.io_stream_paths
+            .iter()
+            .chain(self.io_paths.iter())
+            .filter(|(marker, open)| {
+                open.as_str() == path
+                    && !marker.starts_with('?')
+                    && jar_object::packaged_key_class(marker) != Some("java/io/File")
+                    && !except.is_some_and(|except| self.io_same_stream(marker, except))
+                    && !self.io_stream_closed(marker)
+                    && !self.io_closed.contains(marker.as_str())
+                    && !self.io_reader_retired(marker)
+            })
+            .map(|(marker, _)| marker.clone())
+            .collect()
+    }
+
+    /// Fileio round 11: whether every stream open over canonical `path` other than `except`
+    /// only reads it (a reader left open included, [`Self::io_reader_left_open`]), and no
+    /// writer holds it. JDK 25 then opens `path` for writing exactly as with no reader open:
+    /// on Linux a read descriptor does not change what `open(O_TRUNC)` or the writes after it
+    /// do to the file. Only the reader's own later reads differ (they read the new bytes from
+    /// its old position), so they are what the model gives up ([`Self::io_retire_readers_on`]).
+    pub(crate) fn io_only_readers_open_on(&self, path: &str, except: Option<&str>) -> bool {
+        !self.io_open_writer_on(path, except)
+            && self
+                .io_streams_open_on(path, except)
+                .iter()
+                .all(|marker| self.io_read_only_chain(marker))
+    }
+
+    /// Fileio round 11: a write-open over canonical `path` went ahead with only readers open
+    /// ([`Self::io_only_readers_open_on`]). Every later call on each of those readers is
+    /// counted (it would read what the writer wrote, from a position the model does not
+    /// follow), and a reader left open is forgotten: nothing still holds the path for rule 4.
+    /// The file's contents stay known: no reader changed them.
+    pub(crate) fn io_retire_readers_on(&mut self, path: &str, except: Option<&str>) {
+        for marker in self.io_streams_open_on(path, except) {
+            let mut current = marker;
+            for _ in 0..16 {
+                self.io_counted_streams.insert(current.clone());
+                match self.io_stream_wraps.get(&current) {
+                    Some(inner) => current = inner.clone(),
+                    None => break,
+                }
+            }
+        }
+        self.io_paths.remove(&Self::io_open_reader_key(path));
+    }
+
+    /// Fileio round 11: whether `r` opens a stream that writes the file it names, which may go
+    /// ahead while only readers hold the file ([`Self::io_only_readers_open_on`]): a
+    /// `FileOutputStream` or `FileWriter` constructor naming a file, `Files.newOutputStream`
+    /// and `Files.newBufferedWriter`. HotSpot's `HostContext::stream_write_open` decides the
+    /// same opens the same way.
+    fn io_write_open(r: &MethodRef) -> bool {
+        match (r.owner.as_str(), r.name.as_str()) {
+            ("java/io/FileOutputStream" | "java/io/FileWriter", "<init>") => {
+                Self::io_constructor_names_file(r)
+            }
+            ("java/nio/file/Files", "newOutputStream" | "newBufferedWriter") => true,
+            _ => false,
+        }
+    }
+
     /// Mark `path`'s contents unknown: a write the model could not follow reached it.
     pub(crate) fn io_mark_file_unknown(&mut self, path: &str) {
         self.io_paths
@@ -36806,11 +36992,21 @@ impl<H: Host> Runtime<'_, H> {
     /// writer a HotSpot session carries in with the file's sink ([`Self::io_open_writer_on`]).
     pub(crate) fn io_stream_open_on(&self, path: &str, except: Option<&str>) -> bool {
         self.io_open_writer_on(path, except)
+            || self.io_reader_left_open(path)
             || self.io_stream_paths.iter().any(|(marker, open)| {
                 open == path
                     && !except.is_some_and(|except| self.io_same_stream(marker, except))
                     && !self.io_stream_closed(marker)
+                    && !self.io_reader_retired(marker)
             })
+    }
+
+    /// Fileio round 11: whether `marker` is a read stream whose every call is counted (a
+    /// write-open retired it, [`Self::io_retire_readers_on`], or it was poisoned). The model
+    /// follows nothing of it any more and it changes nothing in its file, so it no longer
+    /// holds the file for rule 4.
+    pub(crate) fn io_reader_retired(&self, marker: &str) -> bool {
+        self.io_chain_counted(marker) && self.io_read_only_chain(marker)
     }
 
     /// Whether a `Files`/`File` call or a file-stream constructor creates, writes, replaces,
@@ -37037,7 +37233,12 @@ impl<H: Host> Runtime<'_, H> {
             // Review round 5 (R4-M3): an `ATOMIC_MOVE` of a path that exists onto a path that
             // exists is the OS's `rename`, whose answer depends on what both paths are:
             // counted. (A missing source fails `rename` with `ENOENT` first, which the model
-            // answers exactly: `NoSuchFileException: src -> dst`.)
+            // answers exactly: `NoSuchFileException: src -> dst`.) A directory at either end
+            // is counted above, so both are regular files here. Fileio round 11: one regular
+            // file renamed onto another in the same directory is answered. JDK 25's atomic
+            // move is `rename(2)` alone, which replaces the target and cannot fail with `EXDEV`
+            // inside one directory (night-config's `REPLACE_ATOMIC` save: `x.toml.new.tmp` onto
+            // `x.toml`). Files in two directories may be on two file systems: still counted.
             if (owner, name) == ("java/nio/file/Files", "move")
                 && args.iter().any(|arg| {
                     self.owned_array(arg).is_some_and(|options| {
@@ -37054,22 +37255,38 @@ impl<H: Host> Runtime<'_, H> {
                         .filter(|entry| !entry.stream)
                         .map(|entry| entry.canonical.clone())
                         .collect();
+                    let parent =
+                        |path: &str| path.rsplit_once('/').map(|(parent, _)| parent.to_owned());
                     paths.len() >= 2
                         && paths[..2]
                             .iter()
                             .all(|path| self.file_kind(path) != file_attributes::FileKind::Missing)
+                        && parent(&paths[0]) != parent(&paths[1])
                 }
             {
                 return counted(self);
             }
         }
-        // 3. Any other stream over a named path.
-        let except = receiver.and_then(expect_ref).map(String::as_str);
-        if entries
+        // 3. Any other stream over a named path. Fileio round 11: a write-open over a path that
+        //    only readers hold goes ahead, and retires the readers (`io_only_readers_open_on`).
+        let except = receiver.and_then(expect_ref).cloned();
+        let except = except.as_deref();
+        let held: Vec<String> = entries
             .iter()
-            .any(|entry| !entry.stream && self.io_stream_open_on(&entry.canonical, except))
-        {
-            return counted(self);
+            .filter(|entry| !entry.stream && self.io_stream_open_on(&entry.canonical, except))
+            .map(|entry| entry.canonical.clone())
+            .collect();
+        if !held.is_empty() {
+            if !Self::io_write_open(r)
+                || !held
+                    .iter()
+                    .all(|path| self.io_only_readers_open_on(path, except))
+            {
+                return counted(self);
+            }
+            for path in &held {
+                self.io_retire_readers_on(path, except);
+            }
         }
         // 4. A listing, a walk or a directory delete over unknown paths below.
         let reads_below = matches!(
@@ -38135,6 +38352,60 @@ impl<H: Host> Runtime<'_, H> {
                             return self.host.unknown_operand_call(r).map(Some);
                         }
                     },
+                    // Fileio round 11 (docs/hotspot/sandbox.md, "Directory listings"): JDK 25's
+                    // `list` and `listFiles` answer `null` for a path that is no directory, and
+                    // otherwise the directory's entries in `readdir` order, which depends on the
+                    // file system and which the model does not know. So a listing is answered
+                    // only while its order cannot matter: no entry (the filter is never called),
+                    // or one entry with no filter (a filter is the mod's code, which this model
+                    // does not call). Anything else is not answered here, and so is counted.
+                    (
+                        "list",
+                        "()[Ljava/lang/String;" | "(Ljava/io/FilenameFilter;)[Ljava/lang/String;",
+                    )
+                    | (
+                        "listFiles",
+                        "()[Ljava/io/File;"
+                        | "(Ljava/io/FileFilter;)[Ljava/io/File;"
+                        | "(Ljava/io/FilenameFilter;)[Ljava/io/File;",
+                    ) => {
+                        // A `null` filter is none: JDK 25 tests `filter == null` first.
+                        let filtered = !r.descriptor.starts_with("()")
+                            && !matches!(args.first(), None | Some(Value::Ref(None)));
+                        match file_attributes::directory_listing(
+                            &self.io_dirs,
+                            &self.io_files,
+                            path.trim_end_matches('/'),
+                        ) {
+                            file_attributes::Listing::NotDirectory => Value::Ref(None),
+                            file_attributes::Listing::Entries(names)
+                                if names.is_empty() || (names.len() == 1 && !filtered) =>
+                            {
+                                if r.name == "list" {
+                                    let names = names.into_iter().map(|n| Value::Ref(Some(n)));
+                                    self.new_array_value("[Ljava/lang/String;", names.collect())
+                                } else {
+                                    // `new File(name, this)`: JDK 25's
+                                    // `UnixFileSystem.resolve(path, name)`.
+                                    let mut files = Vec::with_capacity(names.len());
+                                    for name in names {
+                                        let child = if display_path == "/" {
+                                            format!("/{name}")
+                                        } else {
+                                            format!("{display_path}/{name}")
+                                        };
+                                        let value = self.new_object("java/io/File");
+                                        if let Some(marker) = expect_ref(&value) {
+                                            self.io_paths.insert(marker.to_owned(), child);
+                                        }
+                                        files.push(value);
+                                    }
+                                    self.new_array_value("[Ljava/io/File;", files)
+                                }
+                            }
+                            _ => return Ok(None),
+                        }
+                    }
                     ("getPath" | "toString", "()Ljava/lang/String;") => {
                         Value::Ref(Some(display_path))
                     }
@@ -38896,7 +39167,13 @@ impl<H: Host> Runtime<'_, H> {
                     self.io_write(&marker, &slice)?;
                     return Ok(Some(Value::Void));
                 }
-                let file_output_byte_array = r.owner == "java/io/FileOutputStream"
+                // Fileio round 11: through `OutputStream` too (`OutputStream out = new
+                // FileOutputStream(…)`), where virtual dispatch reaches the same
+                // `FileOutputStream` body. (A closed `Files.newOutputStream` stream's writes are
+                // `open_options::closed_channel_write`'s, before this.)
+                let file_output_byte_array = (r.owner == "java/io/FileOutputStream"
+                    || (r.owner == "java/io/OutputStream"
+                        && jar_object::key_class(&marker) == Some("java/io/FileOutputStream")))
                     && r.name == "write"
                     && matches!(r.descriptor.as_str(), "([B)V" | "([BII)V");
                 let open_check = r.name != "close" && (r.name != "flush" || checks_open);
@@ -38998,7 +39275,16 @@ impl<H: Host> Runtime<'_, H> {
                         self.io_write_binary(&marker, &bytes);
                         Value::Void
                     }
-                    ("write", "([B)V") if r.owner == "java/io/FileOutputStream" => {
+                    // `write(byte[])` as `FileOutputStream`'s own, or through `OutputStream` on
+                    // one of the model's file streams (fileio round 11, Packet Fixer's
+                    // `Files.newOutputStream(…).write(bytes)`): JDK 25's `FileOutputStream`
+                    // overrides it with `writeBytes(b, 0, b.length)`, and `ChannelOutputStream`
+                    // inherits `OutputStream.write(b, 0, b.length)`. Both write every byte at
+                    // the stream's position; a closed stream differs (`closed_channel_write`).
+                    ("write", "([B)V")
+                        if r.owner == "java/io/FileOutputStream"
+                            || (r.owner == "java/io/OutputStream" && raw_file_stream) =>
+                    {
                         let Some(array) = args.first() else {
                             return self.host.unknown_operand_call(r).map(Some);
                         };

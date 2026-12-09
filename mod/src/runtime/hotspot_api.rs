@@ -597,10 +597,15 @@ impl Runtime<'_, StdHost> {
 
     /// Drop one object's rows: the ones keyed by its marker, and its in-memory sink.
     fn forget_stream_rows(&mut self, marker: &str) {
+        // Fileio round 11: a read stream collected unclosed changed nothing in its file. It
+        // held the file for rule 4 until now, and still does (`io_open_reader_key`), so no
+        // answer depends on when Java collected it, and its file's contents stay known.
+        let reader = !self.io_stream_closed(marker) && self.io_read_only_chain(marker);
         // Review round 5 (R4-H3): a writer collected before it was closed. JDK 25's encoder
         // writes its buffer out every 8192 bytes and drops the rest unflushed, so what reached
         // the file depends on buffer sizes the model does not follow: its file is unknown.
-        if !self.io_stream_closed(marker)
+        if !reader
+            && !self.io_stream_closed(marker)
             && (self.io_is_writer_marker(marker) || self.io_channel_streams.contains(marker))
             && let Some(path) = self
                 .io_sink_key(marker)
@@ -623,15 +628,36 @@ impl Runtime<'_, StdHost> {
                 })
                 .cloned();
             if let Some(path) = open {
-                self.io_mark_file_unknown(&host_path::sandbox_canonical(&path));
+                let path = host_path::sandbox_canonical(&path);
+                if reader {
+                    // A retired reader held nothing (`Runtime::io_reader_retired`).
+                    if !self.io_chain_counted(marker) {
+                        self.io_paths.insert(Self::io_open_reader_key(&path), path);
+                    }
+                } else {
+                    self.io_mark_file_unknown(&path);
+                }
             }
         }
         // Review round 6 (R5-H5): a wrapper collected open may have read ahead of what it gave
         // out (a `BufferedReader`'s buffer): what it wraps is no longer the model's to answer.
+        // Fileio round 11: under a reader, only the wrapped streams' own calls are counted; the
+        // file is unchanged.
         if !self.io_stream_closed(marker)
             && let Some(inner) = self.io_stream_wraps.get(marker).cloned()
         {
-            self.io_poison_stream(&inner);
+            if reader {
+                let mut current = inner;
+                for _ in 0..16 {
+                    self.io_counted_streams.insert(current.clone());
+                    match self.io_stream_wraps.get(&current) {
+                        Some(next) => current = next.clone(),
+                        None => break,
+                    }
+                }
+            } else {
+                self.io_poison_stream(&inner);
+            }
         }
         // A collected stream is closed for good (Java never flushed what it buffered): its
         // file's sink rows go with the last open stream over that file, as at `close`.
@@ -731,6 +757,10 @@ impl HostContext<'_, '_> {
     /// position and buffer, which one shared model sink cannot follow.
     fn stream_open_on(&self, path: &str, except: Option<&str>) -> bool {
         let rt = &*self.runtime;
+        // Fileio round 11: a reader left open still holds its file (`io_open_reader_key`).
+        if rt.io_reader_left_open(path) {
+            return true;
+        }
         rt.io_paths
             .iter()
             .chain(rt.io_stream_paths.iter())
@@ -740,6 +770,7 @@ impl HostContext<'_, '_> {
                     && !marker.starts_with('?')
                     && crate::runtime::jar_object::packaged_key_class(marker) != Some("java/io/File")
                     && !rt.io_closed.contains(marker)
+                    && !rt.io_reader_retired(marker)
             })
     }
 
@@ -774,8 +805,12 @@ impl HostContext<'_, '_> {
     /// it; and, for an append, a known file whose bytes (for text) are UTF-8 the model can
     /// hold exactly.
     fn stream_write_open(&mut self, path: &str, append: bool, text: bool) -> bool {
+        // Fileio round 11: a write-open over a file only readers hold is JDK 25's open with none
+        // (`Runtime::io_only_readers_open_on`); the interpreter's file gate then retires the
+        // readers as it runs the open (rule 4, `Runtime::io_retire_readers_on`).
         if !crate::runtime::IO_ANSWER_WRITES
-            || self.stream_open_on(path, None)
+            || (self.stream_open_on(path, None)
+                && !self.runtime.io_only_readers_open_on(path, None))
             || self.runtime.io_file_unknown(path)
         {
             return false;
@@ -972,7 +1007,10 @@ impl HostContext<'_, '_> {
         if m.name == "close" && desc == "()V" {
             return StreamVerdict::Answer;
         }
-        if rt.io_file_unknown(file) || rt.io_closed.contains(marker) {
+        // Fileio round 11: a reader a write-open retired (`Runtime::io_retire_readers_on`) is
+        // counted from then on, as the interpreter counts it (file gate, step 0).
+        if rt.io_file_unknown(file) || rt.io_closed.contains(marker) || rt.io_chain_counted(marker)
+        {
             return counted();
         }
         let answer = match (owner, m.name.as_str(), desc) {
@@ -1074,7 +1112,7 @@ impl HostContext<'_, '_> {
     pub fn reset_file_marks_for_test(&mut self) {
         self.runtime
             .io_paths
-            .retain(|key, _| !key.starts_with("?unknown-"));
+            .retain(|key, _| !key.starts_with("?unknown-") && !key.starts_with("?open-reader:"));
     }
 
     /// Review round 5 (`io_epoch.rs`): HotSpot counted `call`, whose receiver and operands
