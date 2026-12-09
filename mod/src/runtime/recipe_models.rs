@@ -220,10 +220,47 @@ impl LiveStack {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum TemplateItem {
+    /// Canonical bound item (`minecraft:item` id). `item()`/`typeHolder()` returns
+    /// [`item_holder_for_id`].
+    Bound(String),
+    /// Exact un-normalized `Holder<Item>` passed to `ItemStackTemplate(Holder, int, DataComponentPatch)`
+    /// (e.g., an unbound standalone `Holder$Reference` or `Holder$Direct`), preserved verbatim on
+    /// `item()` / `typeHolder()` and across `withCount(...)`.
+    ExactHolder(Value),
+}
+
+impl TemplateItem {
+    pub(crate) fn bound_id(&self) -> Option<&str> {
+        match self {
+            Self::Bound(id) => Some(id.as_str()),
+            Self::ExactHolder(_) => None,
+        }
+    }
+
+    pub(crate) fn holder(&self, host: &StdHost) -> Value {
+        match self {
+            Self::Bound(id) => item_holder_for_id(host, id),
+            Self::ExactHolder(holder) => holder.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct TemplateData {
-    pub(crate) item_id: String,
+    pub(crate) item: TemplateItem,
     pub(crate) count: i32,
     pub(crate) patch: ComponentPatch,
+}
+
+impl TemplateData {
+    pub(crate) fn bound(item_id: String, count: i32, patch: ComponentPatch) -> Self {
+        Self {
+            item: TemplateItem::Bound(item_id),
+            count,
+            patch,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,6 +409,9 @@ impl RecipeState {
             }
         }
         if let Some(template) = self.templates.get(key) {
+            if let TemplateItem::ExactHolder(holder) = &template.item {
+                visit(holder);
+            }
             for value in template.patch.entries.values().flatten() {
                 visit(value);
             }
@@ -584,6 +624,9 @@ impl RecipeState {
             .filter(|(key, _)| root(key))
             .map(|(_, tpl)| tpl)
         {
+            if let TemplateItem::ExactHolder(holder) = &tpl.item {
+                push_val(holder, out);
+            }
             for val in tpl.patch.entries.values().flatten() {
                 push_val(val, out);
             }
@@ -875,7 +918,28 @@ pub(crate) fn item_value_for_id(host: &StdHost, id: &str) -> Value {
 }
 
 pub(crate) fn item_holder_for_id(host: &StdHost, id: &str) -> Value {
-    crate::runtime::host_registry_holder::vanilla("minecraft:item", id, item_value_for_id(host, id))
+    crate::runtime::host_registry_holder::item_holder_for_id(host, id)
+}
+
+/// Exact MC 26.3 `TypedInstance.is(Holder<T>)` (`this.typeHolder() == other`).
+/// Returns `Some(bool)` only when reference identity is known (never guesses across
+/// unknown or unmodelled holder kinds).
+pub(crate) fn holder_same_identity(lhs: &Value, rhs: &Value) -> Option<bool> {
+    if matches!(rhs, Value::Ref(None)) {
+        return Some(false);
+    }
+    let (Value::Host(a), Value::Host(b)) = (lhs, rhs) else {
+        return None;
+    };
+    if a.kind() == b.kind() {
+        return a.same_object(b);
+    }
+    if matches!(a.kind(), HostKind::RegistryHolder | HostKind::DirectHolder)
+        && matches!(b.kind(), HostKind::RegistryHolder | HostKind::DirectHolder)
+    {
+        return Some(false);
+    }
+    None
 }
 
 pub(crate) fn resolve_item_id(host: &StdHost, value: &Value) -> Option<String> {
@@ -901,6 +965,9 @@ pub(crate) fn resolve_item_id(host: &StdHost, value: &Value) -> Option<String> {
             None
         }
         HostKind::RegistryHolder => {
+            if !crate::runtime::host_registry_holder::is_bound_reference(value) {
+                return None;
+            }
             let held = handle.values()?;
             let reg = crate::runtime::host_ids::registry_name(held.first()?)?;
             let id = crate::runtime::host_ids::identifier_key(held.get(1)?)?.to_owned();
@@ -912,10 +979,7 @@ pub(crate) fn resolve_item_id(host: &StdHost, value: &Value) -> Option<String> {
                 None
             }
         }
-        HostKind::DirectHolder => {
-            let inner = handle.values()?.first()?.clone();
-            resolve_item_id(host, &inner)
-        }
+        HostKind::DirectHolder => None,
         HostKind::JarObject => {
             let key = handle.key();
             if let Some(field) =
@@ -1620,19 +1684,16 @@ pub(crate) fn decode_item_stack_template_map(
             .collect::<Vec<_>>()
             .join("; ");
         let partial = item_id.map(|id| {
-            host.recipes.alloc_template(TemplateData {
-                item_id: id,
-                count,
-                patch,
-            })
+            host.recipes
+                .alloc_template(TemplateData::bound(id, count, patch))
         });
         return DfuCodecResult::Error { message, partial };
     }
-    DfuCodecResult::Ok(host.recipes.alloc_template(TemplateData {
-        item_id: item_id.unwrap(),
+    DfuCodecResult::Ok(host.recipes.alloc_template(TemplateData::bound(
+        item_id.unwrap(),
         count,
         patch,
-    }))
+    )))
 }
 
 pub(crate) fn decode_item_stack_template_json(
@@ -1657,11 +1718,11 @@ pub(crate) fn decode_item_stack_template_json(
     };
     let second = match value {
         serde_json::Value::String(raw_id) => match decode_non_air_item_id(host, raw_id) {
-            Ok(item_id) => DfuCodecResult::Ok(host.recipes.alloc_template(TemplateData {
+            Ok(item_id) => DfuCodecResult::Ok(host.recipes.alloc_template(TemplateData::bound(
                 item_id,
-                count: 1,
-                patch: ComponentPatch::default(),
-            })),
+                1,
+                ComponentPatch::default(),
+            ))),
             Err(DecodeError::Invalid(message)) => DfuCodecResult::Error {
                 message,
                 partial: None,
@@ -1731,12 +1792,13 @@ pub(crate) fn template_apply(
     base_patch: &ComponentPatch,
 ) -> Option<Value> {
     let tpl = host.recipes.templates.get(template_key)?.clone();
+    let item_id = tpl.item.bound_id()?.to_owned();
     let mut patch = ComponentPatch::default();
-    if tpl.item_id != "minecraft:air" {
-        patched_apply_patch(host, &tpl.item_id, &mut patch, base_patch)?;
-        patched_apply_patch(host, &tpl.item_id, &mut patch, &tpl.patch)?;
+    if item_id != "minecraft:air" {
+        patched_apply_patch(host, &item_id, &mut patch, base_patch)?;
+        patched_apply_patch(host, &item_id, &mut patch, &tpl.patch)?;
     }
-    let stack = LiveStack::from_item_id(tpl.item_id, count, patch);
+    let stack = LiveStack::from_item_id(item_id, count, patch);
     if stack.is_empty() {
         return Some(host.recipes.alloc_stack(stack));
     }
@@ -1764,11 +1826,17 @@ pub(crate) fn template_apply(
     Some(host.recipes.alloc_stack(stack))
 }
 
+pub(crate) fn is_live_stack_handle(handle: &HostRef) -> bool {
+    handle.kind() == HostKind::ItemStack
+        || (handle.kind() == HostKind::JarObject
+            && crate::runtime::jar_object::marker_class(handle.key()) == Some(ITEM_STACK))
+}
+
 pub(crate) fn read_live_stack_opt(host: &StdHost, stack: &Value) -> Option<LiveStack> {
     let Value::Host(handle) = stack else {
         return None;
     };
-    if handle.kind() != HostKind::ItemStack {
+    if !is_live_stack_handle(handle) {
         return None;
     }
     if let Some(live) = host.recipes.stacks.get(handle.key()) {
@@ -1870,13 +1938,9 @@ pub(crate) fn random_new(host: &mut StdHost, class: &str) -> Option<Value> {
         ITEM_STACK if !host.in_client_frame() => Some(host.recipes.alloc_stack(
             LiveStack::from_item_id("minecraft:air".into(), 0, ComponentPatch::default()),
         )),
-        "net/minecraft/world/item/ItemStackTemplate" => {
-            Some(host.recipes.alloc_template(TemplateData {
-                item_id: "minecraft:air".into(),
-                count: 0,
-                patch: ComponentPatch::default(),
-            }))
-        }
+        "net/minecraft/world/item/ItemStackTemplate" => Some(host.recipes.alloc_template(
+            TemplateData::bound("minecraft:air".into(), 0, ComponentPatch::default()),
+        )),
         RECIPE_COMMON_INFO => Some(host.recipes.alloc_common_info(true)),
         RECIPE_HOLDER => Some(
             host.recipes
@@ -2119,6 +2183,12 @@ pub(crate) fn instance_call(
         HostKind::ItemStack if !host.in_client_frame() => {
             live_stack_instance_call(host, handle, r, args)
         }
+        HostKind::JarObject
+            if !host.in_client_frame()
+                && crate::runtime::jar_object::marker_class(handle.key()) == Some(ITEM_STACK) =>
+        {
+            live_stack_instance_call(host, handle, r, args)
+        }
         HostKind::DataComponentPatch => patch_instance_call(host, handle, r, args),
         HostKind::DataComponentPatchBuilder => patch_builder_instance_call(host, handle, r, args),
         HostKind::Ingredient => ingredient_instance_call(host, handle, r, args),
@@ -2169,11 +2239,9 @@ fn stack_instance_call_empty(
         }
         ("is", "(Lnet/minecraft/core/Holder;)Z") => {
             let arg = args.first()?;
-            if matches!(arg, Value::Ref(None)) {
-                return Some(Ok(Value::Int(0)));
-            }
-            let item_id = resolve_item_id(host, arg)?;
-            Some(Ok(Value::Int(i32::from(item_id == "minecraft:air"))))
+            let air_holder = item_holder_for_id(host, "minecraft:air");
+            let same = holder_same_identity(&air_holder, arg)?;
+            Some(Ok(Value::Int(i32::from(same))))
         }
         ("is", "(Lnet/minecraft/tags/TagKey;)Z") => Some(Ok(Value::Int(0))),
         ("getComponentsPatch", "()Lnet/minecraft/core/component/DataComponentPatch;") => {
@@ -2268,6 +2336,20 @@ fn live_stack_instance_call(
                         Err(e) => return Some(Err(e)),
                     }
                 };
+                let item_arg = args.first()?;
+                if matches!(item_arg, Value::Ref(None)) {
+                    return Some(Err(npe()));
+                }
+                // MC 26.3 `ItemStack(Holder, int[, DataComponentPatch])` calls `item.components()`
+                // before reading `patch`; on an unbound `Holder$Reference` (standalone or
+                // intrusive), `Holder$Reference.components()` throws NPE("Components not bound yet").
+                if crate::runtime::host_registry_holder::is_unbound_reference(item_arg) {
+                    return Some(Err(NativeError::UncaughtException {
+                        class: "java/lang/NullPointerException".into(),
+                        message: Some("Components not bound yet".into()),
+                        frame: None,
+                    }));
+                }
                 let patch = if r.descriptor
                     == "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V"
                 {
@@ -2275,15 +2357,25 @@ fn live_stack_instance_call(
                     if matches!(patch_arg, Value::Ref(None)) {
                         return Some(Err(npe()));
                     }
-                    host.recipes.patch_of(patch_arg)?.clone()
+                    let Some(patch) = host.recipes.patch_of(patch_arg).cloned() else {
+                        host.recipes.stacks.remove(&key);
+                        return Some(host.unknown_host_call(r));
+                    };
+                    patch
                 } else {
                     ComponentPatch::default()
                 };
-                let item_arg = args.first()?;
-                if matches!(item_arg, Value::Ref(None)) {
-                    return Some(Err(npe()));
-                }
-                let item_id = resolve_item_id(host, item_arg)?;
+                // Only canonical bound `minecraft:item` `Holder$Reference`s share the item's
+                // bound prototype components and holder identity; `Holder$Direct` (whose
+                // `components()` is `DataComponentMap.EMPTY`) and unknown/mismatched holders
+                // must be explicitly counted (and uninitialized placeholder state removed)
+                // rather than falling through to `lib.rs`'s silent `<init>` fallback.
+                let Some(item_id) = crate::runtime::host_registry_holder::bound_item_holder_id(item_arg)
+                    .filter(|id| item_holder_for_id(host, id) == *item_arg)
+                else {
+                    host.recipes.stacks.remove(&key);
+                    return Some(host.unknown_host_call(r));
+                };
                 let mut sanitized = ComponentPatch::default();
                 if item_id != "minecraft:air" && !patch.is_empty() {
                     patched_apply_patch(host, &item_id, &mut sanitized, &patch)?;
@@ -2370,12 +2462,10 @@ fn live_stack_instance_call(
         }
         ("is", "(Lnet/minecraft/core/Holder;)Z") => {
             let arg = args.first()?;
-            if matches!(arg, Value::Ref(None)) {
-                return Some(Ok(Value::Int(0)));
-            }
-            let other_id = resolve_item_id(host, arg)?;
             let my_id = live.resolved_item_id(host)?;
-            Some(Ok(Value::Int(i32::from(my_id == other_id))))
+            let my_holder = item_holder_for_id(host, &my_id);
+            let same = holder_same_identity(&my_holder, arg)?;
+            Some(Ok(Value::Int(i32::from(same))))
         }
         ("is", "(Lnet/minecraft/tags/TagKey;)Z") => {
             if live.is_empty() {
@@ -2974,7 +3064,13 @@ pub(crate) fn host_object_equals(host: &StdHost, handle: &HostRef, other: &Value
             Value::Host(other) if other.kind() == HostKind::ItemStackTemplate => {
                 let a = host.recipes.templates.get(handle.key())?;
                 let b = host.recipes.templates.get(other.key())?;
-                if a.item_id != b.item_id || a.count != b.count {
+                if a.count != b.count {
+                    return Some(false);
+                }
+                let (Some(a_id), Some(b_id)) = (a.item.bound_id(), b.item.bound_id()) else {
+                    return None;
+                };
+                if a_id != b_id {
                     return Some(false);
                 }
                 if a.patch.is_empty() && b.patch.is_empty() {
@@ -3066,7 +3162,13 @@ pub(crate) fn runtime_object_equals<H: Host>(
             ) else {
                 return Ok(None);
             };
-            if a.item_id != b.item_id || a.count != b.count {
+            if a.count != b.count {
+                return Ok(Some(false));
+            }
+            let (Some(a_id), Some(b_id)) = (a.item.bound_id(), b.item.bound_id()) else {
+                return Ok(None);
+            };
+            if a_id != b_id {
                 return Ok(Some(false));
             }
             patches_equal_runtime(runtime, &a.patch, &b.patch)
@@ -4139,11 +4241,11 @@ mod tests {
             "minecraft:repair_cost".into(),
             Some(Value::Boxed(Boxed::Integer(11))),
         );
-        let tpl = host.recipes.alloc_template(TemplateData {
-            item_id: "minecraft:ender_pearl".into(),
-            count: 16,
-            patch: tpl_patch,
-        });
+        let tpl = host.recipes.alloc_template(TemplateData::bound(
+            "minecraft:ender_pearl".into(),
+            16,
+            tpl_patch,
+        ));
         let Value::Host(tpl_handle) = &tpl else {
             panic!("expected template handle");
         };

@@ -1146,6 +1146,22 @@ mod tests {
         assert!(fabric.is_strongly_reachable_handle(&static_codec));
         assert!(neoforge.is_strongly_reachable_handle(&static_codec));
 
+        // 4b. R12 NB2: Inventory.DEFAULT_NAME static component is pinned on both loaders, while
+        //     fresh Component.translatable("container.inventory") is NOT pinned.
+        let inv_default = match crate::host_component::inventory_default_name() {
+            Value::Host(h) => h,
+            other => panic!("expected Component handle: {other:?}"),
+        };
+        assert!(fabric.is_strongly_reachable_handle(&inv_default));
+        assert!(neoforge.is_strongly_reachable_handle(&inv_default));
+        let fresh_translatable = match crate::component_value("translatable", "container.inventory")
+        {
+            Value::Host(h) => h,
+            other => panic!("expected Component handle: {other:?}"),
+        };
+        assert!(!fabric.is_strongly_reachable_handle(&fresh_translatable));
+        assert!(!neoforge.is_strongly_reachable_handle(&fresh_translatable));
+
         let dynamic_opaque = match crate::host_codec::opaque_codec("com/mojang/serialization/Codec")
         {
             Value::Host(h) => h,

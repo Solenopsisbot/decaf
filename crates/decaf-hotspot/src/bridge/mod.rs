@@ -3873,7 +3873,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/network/chat/MutableComponent",
         pin: PinPolicy::WhenHostStronglyReachable(
-            "pinned iff CommonComponents.EMPTY static final singleton; dynamic Component.literal/translatable/empty are unpinned",
+            "pinned iff CommonComponents.EMPTY or Inventory.DEFAULT_NAME static final singleton; dynamic Component.literal/translatable/empty are unpinned",
         ),
         why: "final, super=Object, ifaces=[Component]; toString/equals/hashCode are shim bridge stubs in 70d9b323f",
     },

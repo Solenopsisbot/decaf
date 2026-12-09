@@ -7415,7 +7415,7 @@ impl StdHost {
             return Some((host_creative_tab::air_item_value(), 0, true));
         }
         if let Value::Host(handle) = stack
-            && handle.kind() == HostKind::ItemStack
+            && recipe_models::is_live_stack_handle(handle)
         {
             if let Some(live) = self.recipes.stacks.get(handle.key()) {
                 return if live.is_empty() {
@@ -8296,7 +8296,7 @@ impl StdHost {
         r: &MethodRef,
         receiver: Option<&Value>,
         args: &[Value],
-    ) -> Option<Value> {
+    ) -> Option<Result<Value, NativeError>> {
         const OWNER: &str = "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry";
         if r.owner != OWNER {
             return None;
@@ -8308,17 +8308,73 @@ impl StdHost {
             let (_, direction) = host_fabric_runtime::PAYLOAD_DIRECTIONS
                 .iter()
                 .find(|(factory, _)| *factory == r.name)?;
-            return Some(host_fabric_runtime::payload_types(direction));
+            return Some(Ok(host_fabric_runtime::payload_types(direction)));
         };
         let direction = host_fabric_runtime::payload_types_direction(receiver)?;
         if !matches!(r.name.as_str(), "register" | "registerLarge") || args.len() < 2 {
             return None;
         }
+        // Fabric API `PayloadTypeRegistryImpl.registerLarge(..., int maxPacketSize)` validates
+        // `maxPacketSize >= 0` before calling `register(type, codec)`.
+        if r.name == "registerLarge"
+            && let Some(Value::Int(max_size)) = args.get(2)
+            && *max_size < 0
+        {
+            return Some(Err(NativeError::UncaughtException {
+                class: "java/lang/IllegalArgumentException".into(),
+                message: Some("Provided maxPacketSize needs to be positive!".into()),
+                frame: None,
+            }));
+        }
         let (payload_type, codec) = (args[0].clone(), args[1].clone());
+        if matches!(payload_type, Value::Ref(None)) {
+            return Some(Err(NativeError::UncaughtException {
+                class: "java/lang/NullPointerException".into(),
+                message: Some("type".into()),
+                frame: None,
+            }));
+        }
+        if matches!(codec, Value::Ref(None)) {
+            return Some(Err(NativeError::UncaughtException {
+                class: "java/lang/NullPointerException".into(),
+                message: Some("codec".into()),
+                frame: None,
+            }));
+        }
+        // Fabric API `PayloadTypeRegistryImpl.register` rejects duplicate `type.id()` within
+        // the same direction with `IllegalArgumentException("Packet type " + type + " is already registered!")`.
+        let new_id = expect_ref(&payload_type)
+            .and_then(|marker| self.packet_types.get(marker))
+            .cloned();
+        let duplicate = self.payload_registrations.iter().any(|row| {
+            row.direction == direction
+                && !matches!(row.codec, Value::Ref(None))
+                && match &new_id {
+                    Some(id) => expect_ref(&row.payload_type)
+                        .and_then(|m| self.packet_types.get(m))
+                        .is_some_and(|existing| existing == id),
+                    None => row.payload_type == payload_type,
+                }
+        });
+        if duplicate {
+            // Without a recorded `packet_types` id, `type.toString()` is unknown -> count.
+            return new_id.map(|id| {
+                Err(NativeError::UncaughtException {
+                    class: "java/lang/IllegalArgumentException".into(),
+                    message: Some(format!("Packet type Type[id={id}] is already registered!")),
+                    frame: None,
+                })
+            });
+        }
         match self.payload_registrations.iter_mut().find(|row| {
             row.direction == direction
-                && row.payload_type == payload_type
                 && matches!(row.codec, Value::Ref(None))
+                && (row.payload_type == payload_type
+                    || new_id.as_ref().is_some_and(|id| {
+                        expect_ref(&row.payload_type)
+                            .and_then(|m| self.packet_types.get(m))
+                            .is_some_and(|existing| existing == id)
+                    }))
         }) {
             Some(row) => row.codec = codec,
             None => self.payload_registrations.push(PayloadRegistration {
@@ -8334,7 +8390,7 @@ impl StdHost {
         }
         // `CustomPacketPayload.TypeAndCodec`: fresh non-canonical instance per register call,
         // matching Fabric API's `new CustomPacketPayload.TypeAndCodec<>(type, codec)`.
-        Some(host_fabric_runtime::payload_type_and_codec())
+        Some(Ok(host_fabric_runtime::payload_type_and_codec()))
     }
 
     /// A Fabric networking send: queue the declared channel's frame with the
@@ -8424,6 +8480,19 @@ impl StdHost {
             (!namespace.is_empty() && !path.is_empty()).then(|| format!("{namespace}:{path}"))
         })?;
         let value = args.get(value_index).cloned().unwrap_or(Value::Void);
+        // `MappedRegistry.register(ResourceKey, T, RegistrationInfo)` binds and returns a
+        // `Holder$Reference<T>` with the same canonical identity as `registerForHolder`, `get`,
+        // `wrapAsHolder`, and `Item.builtInRegistryHolder()`. Validate before mutating state
+        // so an invalid key or null value stays counted without partial registration.
+        let holder_return = if registration_info {
+            if matches!(value, Value::Ref(None)) {
+                return None;
+            }
+            let holder = host_registry_holder::make_for_key(receiver?, &args[0], &value, true)?;
+            Some(holder)
+        } else {
+            None
+        };
         let lifecycle = if registration_info {
             args.last().and_then(Self::registration_lifecycle_stable)
         } else {
@@ -8464,7 +8533,7 @@ impl StdHost {
         if registry == "minecraft:entity_type" {
             let _ = self.entity_registration.register_entity_type(&value);
         }
-        Some(value)
+        Some(holder_return.unwrap_or(value))
     }
 
     /// Infer a typed declaration from the builder chain a registration's
@@ -11724,7 +11793,7 @@ impl Host for StdHost {
             return Ok(value);
         }
         if let Some(value) = self.payload_type_registry_call(r, None, args) {
-            return Ok(value);
+            return value;
         }
         // Mixin's environment and MixinExtras' bootstrap (`mixin_plugins.rs`).
         if let Some(value) = self.mixin_platform_invoke(r) {
@@ -13672,7 +13741,7 @@ impl Host for StdHost {
             };
         }
         if let Some(value) = self.payload_type_registry_call(r, Some(receiver), args) {
-            return Ok(value);
+            return value;
         }
         // Dedicated tooltip handles (`TooltipConsumer`, `TooltipContext`,
         // `TooltipDisplay`, `TooltipFlag`) work both inside and outside a
@@ -66192,6 +66261,95 @@ mandatory = true
         )
         .unwrap();
         assert!(host.registrations().is_empty());
+    }
+
+    #[test]
+    fn r12_nb3_payload_type_registry_duplicate_id_throws_illegal_argument() {
+        let mut host = StdHost::new();
+        let c2s = Host::invoke(
+            &mut host,
+            &MethodRef {
+                owner: "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry".into(),
+                name: "serverboundPlay".into(),
+                descriptor: "()Lnet/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry;".into(),
+            },
+            &[],
+        )
+        .unwrap();
+        let s2c = Host::invoke(
+            &mut host,
+            &MethodRef {
+                owner: "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry".into(),
+                name: "clientboundPlay".into(),
+                descriptor: "()Lnet/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry;".into(),
+            },
+            &[],
+        )
+        .unwrap();
+        let type1 = Value::Ref(Some("type-1".into()));
+        let type2 = Value::Ref(Some("type-2".into()));
+        let init = MethodRef {
+            owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type".into(),
+            name: "<init>".into(),
+            descriptor: "(Lnet/minecraft/resources/Identifier;)V".into(),
+        };
+        host.invoke_instance(&init, &type1, &[identifier_value("demo", "ping")])
+            .unwrap();
+        host.invoke_instance(&init, &type2, &[identifier_value("demo", "ping")])
+            .unwrap();
+        let codec = Value::Ref(Some("stream-codec".into()));
+        let reg_m = MethodRef {
+            owner: "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry".into(),
+            name: "register".into(),
+            descriptor: "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;".into(),
+        };
+        let r1 = host
+            .invoke_instance(&reg_m, &c2s, &[type1.clone(), codec.clone()])
+            .unwrap();
+        let r2 = host
+            .invoke_instance(&reg_m, &s2c, &[type1.clone(), codec.clone()])
+            .unwrap();
+        assert_ne!(r1, r2);
+        // Same id on same direction (even with a distinct Type instance) throws exact IAE.
+        for dup_type in [&type1, &type2] {
+            let err = host
+                .invoke_instance(&reg_m, &c2s, &[dup_type.clone(), codec.clone()])
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    NativeError::UncaughtException { class, message: Some(msg), .. }
+                    if class == "java/lang/IllegalArgumentException"
+                        && msg == "Packet type Type[id=demo:ping] is already registered!"
+                ),
+                "expected exact duplicate PayloadTypeRegistry IAE, got {err:?}"
+            );
+        }
+        // Negative maxPacketSize in registerLarge throws exact IAE.
+        let type3 = Value::Ref(Some("type-3".into()));
+        host.invoke_instance(&init, &type3, &[identifier_value("demo", "big")])
+            .unwrap();
+        let neg_err = host
+            .invoke_instance(
+                &MethodRef {
+                    owner: "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry".into(),
+                    name: "registerLarge".into(),
+                    descriptor: "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;I)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;".into(),
+                },
+                &c2s,
+                &[type3, codec, Value::Int(-1)],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &neg_err,
+                NativeError::UncaughtException { class, message: Some(msg), .. }
+                if class == "java/lang/IllegalArgumentException"
+                    && msg == "Provided maxPacketSize needs to be positive!"
+            ),
+            "expected exact negative maxPacketSize IAE, got {neg_err:?}"
+        );
+        assert!(host.unknown_host_calls().is_empty());
     }
 
     /// A block whose id the host could not name is recorded opaque, not as a

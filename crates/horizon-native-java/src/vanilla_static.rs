@@ -11,7 +11,8 @@ pub(crate) const COMMON_COMPONENTS_EMPTY_KEY: &str = "CommonComponents.EMPTY:{\"
 
 pub(crate) fn is_static_component(handle: &crate::host_ref::HostRef) -> bool {
     handle.kind() == crate::host_ref::HostKind::Component
-        && handle.key() == COMMON_COMPONENTS_EMPTY_KEY
+        && (handle.key() == COMMON_COMPONENTS_EMPTY_KEY
+            || handle.key() == crate::host_component::INVENTORY_DEFAULT_NAME_KEY)
 }
 
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {

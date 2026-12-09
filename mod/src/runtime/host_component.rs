@@ -133,6 +133,9 @@ fn with_canonical_json(json: &str) -> Value {
     ))
 }
 
+pub(crate) const INVENTORY_DEFAULT_NAME_KEY: &str =
+    "MutableComponent#inventory-default:{\"translate\":\"container.inventory\"}";
+
 /// 26.3 `Inventory.DEFAULT_NAME = Component.translatable("container.inventory")`
 /// (`Inventory.<clinit>` offsets 93-99): one canonical `static final` `MutableComponent`
 /// handle so `inv.getDisplayName() == inv.getName()` holds by reference equality and
@@ -140,7 +143,7 @@ fn with_canonical_json(json: &str) -> Value {
 pub(crate) fn inventory_default_name() -> Value {
     Value::Host(HostRef::new(
         HostKind::Component,
-        format!("{MUTABLE}#inventory-default:{{\"translate\":\"container.inventory\"}}"),
+        INVENTORY_DEFAULT_NAME_KEY,
     ))
 }
 

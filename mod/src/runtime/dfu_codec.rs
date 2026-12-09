@@ -3279,7 +3279,12 @@ fn encode_item_stack_template_map(
             "unmodelled ItemStackTemplate handle".into(),
         ));
     };
-    if tpl.item_id == "minecraft:air" {
+    let Some(item_id) = tpl.item.bound_id() else {
+        return Err(DecodeError::Unmodelled(
+            "ItemStackTemplate with non-bound holder".into(),
+        ));
+    };
+    if item_id == "minecraft:air" {
         return Err(DecodeError::Invalid(
             "Item must not be minecraft:air".into(),
         ));
@@ -3290,7 +3295,7 @@ fn encode_item_stack_template_map(
             tpl.count
         )));
     }
-    map.insert("id".to_owned(), Encoded::String(tpl.item_id.clone()));
+    map.insert("id".to_owned(), Encoded::String(item_id.to_owned()));
     if tpl.count != 1 {
         map.insert("count".to_owned(), Encoded::Int(tpl.count));
     }

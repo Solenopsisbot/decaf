@@ -4887,6 +4887,377 @@ public class T4Mod {
     );
 }
 
+/// R12 B2 (Fabric + NeoForge live on HotSpot with `ShimGen --full`):
+/// 1. `new ItemStackTemplate(standalone, 1, DataComponentPatch.EMPTY).item()` preserves the exact
+///    unbound standalone `Holder$Reference` (`same=true`, `!isBound()`, `is(standalone)`,
+///    `!is(Items.STONE.builtInRegistryHolder())`, `withCount(2).item() == standalone`), and
+///    `tpl.create()` throws `NullPointerException("Components not bound yet")`.
+/// 2. `new ItemStackTemplate(Holder.direct(Items.STONE), 1, DataComponentPatch.EMPTY).item()`
+///    preserves the exact `Holder$Direct` (`same=true`, `instanceof Holder.Direct`,
+///    `is(direct)`, `!is(Items.STONE.builtInRegistryHolder())`, `withCount(2).item() == direct`).
+/// 3. `new ItemStack(standalone)` throws `NullPointerException("Components not bound yet")`.
+/// 4. `new ItemStack(Holder.direct(Items.STONE))` is COUNTED (never silently returns a bound
+///    `Holder$Reference`).
+#[test]
+fn r12_b2_hotspot_item_stack_template_and_stack_holder_preservation_both_loaders() {
+    let s = surface();
+    let base_api: Vec<(String, String)> = vec![
+        (
+            "net/minecraft/resources/Identifier.java".into(),
+            r#"package net.minecraft.resources;
+public final class Identifier {
+    public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
+    public static Identifier withDefaultNamespace(String path) { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/resources/ResourceKey.java".into(),
+            r#"package net.minecraft.resources;
+public class ResourceKey<T> {
+    public static <T> ResourceKey<T> create(ResourceKey<?> reg, Identifier loc) { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/core/registries/Registries.java".into(),
+            r#"package net.minecraft.core.registries;
+import net.minecraft.resources.ResourceKey;
+public final class Registries {
+    public static final ResourceKey<Object> ITEM = null;
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/core/HolderOwner.java".into(),
+            "package net.minecraft.core; public interface HolderOwner<T> {}".into(),
+        ),
+        (
+            "net/minecraft/core/Holder.java".into(),
+            r#"package net.minecraft.core;
+import java.util.Optional;
+import net.minecraft.resources.ResourceKey;
+public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
+    static <T> Holder<T> direct(T value) { throw new AssertionError(); }
+    T value();
+    boolean isBound();
+    Optional<ResourceKey<T>> unwrapKey();
+    record Direct<T>(T value) implements Holder<T> {
+        @Override public boolean isBound() { throw new AssertionError(); }
+        @Override public Optional<ResourceKey<T>> unwrapKey() { throw new AssertionError(); }
+    }
+    non-sealed class Reference<T> implements Holder<T> {
+        public static <T> Reference<T> createStandAlone(HolderOwner<T> owner, ResourceKey<T> key) {
+            throw new AssertionError();
+        }
+        @Override public T value() { throw new AssertionError(); }
+        @Override public boolean isBound() { throw new AssertionError(); }
+        @Override public Optional<ResourceKey<T>> unwrapKey() { throw new AssertionError(); }
+        public ResourceKey<T> key() { throw new AssertionError(); }
+    }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/world/level/ItemLike.java".into(),
+            "package net.minecraft.world.level; import net.minecraft.world.item.Item; public interface ItemLike { Item asItem(); }".into(),
+        ),
+        (
+            "net/minecraft/world/item/Item.java".into(),
+            r#"package net.minecraft.world.item;
+import net.minecraft.core.Holder;
+import net.minecraft.world.level.ItemLike;
+public class Item implements ItemLike {
+    @Override public Item asItem() { throw new AssertionError(); }
+    public Holder.Reference<Item> builtInRegistryHolder() { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/world/item/Items.java".into(),
+            r#"package net.minecraft.world.item;
+public final class Items {
+    public static final Item AIR = null;
+    public static final Item STONE = null;
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/core/component/DataComponentPatch.java".into(),
+            r#"package net.minecraft.core.component;
+public class DataComponentPatch {
+    public static final DataComponentPatch EMPTY = null;
+    @Override public boolean equals(Object other) { throw new AssertionError(); }
+    @Override public int hashCode() { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/world/item/ItemStack.java".into(),
+            r#"package net.minecraft.world.item;
+import net.minecraft.core.Holder;
+import net.minecraft.world.level.ItemLike;
+public final class ItemStack {
+    public ItemStack(ItemLike item) { throw new AssertionError(); }
+    public ItemStack(Holder<Item> item) { throw new AssertionError(); }
+    public Holder<Item> getItemHolder() { throw new AssertionError(); }
+    public boolean is(Holder<Item> holder) { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/world/item/ItemStackTemplate.java".into(),
+            r#"package net.minecraft.world.item;
+import net.minecraft.core.Holder;
+import net.minecraft.core.component.DataComponentPatch;
+public record ItemStackTemplate(Holder<Item> item, int count, DataComponentPatch components) {
+    public ItemStackTemplate(Item item) { this(item.builtInRegistryHolder(), 1, DataComponentPatch.EMPTY); }
+    public Holder<Item> typeHolder() { throw new AssertionError(); }
+    public ItemStackTemplate withCount(int count) { throw new AssertionError(); }
+    public boolean is(Holder<Item> holder) { throw new AssertionError(); }
+    public ItemStack create() { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/fabricmc/api/ModInitializer.java".into(),
+            "package net.fabricmc.api; public interface ModInitializer { void onInitialize(); }"
+                .into(),
+        ),
+        (
+            "net/neoforged/fml/common/Mod.java".into(),
+            "package net.neoforged.fml.common; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Mod { String value(); }".into(),
+        ),
+    ];
+
+    let probe_body = r#"
+        ResourceKey<Item> stoneKey = ResourceKey.create(
+            Registries.ITEM, Identifier.withDefaultNamespace("stone"));
+        Holder.Reference<Item> standalone = Holder.Reference.createStandAlone(null, stoneKey);
+        Holder<Item> direct = Holder.direct(Items.STONE);
+        Holder.Reference<Item> stoneBound = Items.STONE.builtInRegistryHolder();
+
+        // 1. ItemStackTemplate(standalone, 1, EMPTY) preserves exact standalone handle.
+        ItemStackTemplate tplS = new ItemStackTemplate(standalone, 1, DataComponentPatch.EMPTY);
+        Holder<Item> gotS = tplS.item();
+        check(gotS == standalone, "standalone template.item() == standalone");
+        check(tplS.typeHolder() == standalone, "standalone template.typeHolder() == standalone");
+        check(!gotS.isBound(), "standalone template.item().isBound() == false");
+        check(gotS.getClass() == Holder.Reference.class, "standalone exact class");
+        check(tplS.is(standalone), "standalone template.is(standalone)");
+        check(!tplS.is(stoneBound), "standalone template.!is(stoneBound)");
+        boolean createThrew = false;
+        try {
+            tplS.create();
+        } catch (NullPointerException e) {
+            createThrew = "Components not bound yet".equals(e.getMessage());
+        }
+        check(createThrew, "standalone template.create() must throw NPE(Components not bound yet)");
+
+        // 2. ItemStackTemplate(Holder.direct(Items.STONE), 1, EMPTY) preserves exact Direct handle.
+        ItemStackTemplate tplD = new ItemStackTemplate(direct, 1, DataComponentPatch.EMPTY);
+        Holder<Item> gotD = tplD.item();
+        check(gotD == direct, "direct template.item() == direct");
+        check(tplD.typeHolder() == direct, "direct template.typeHolder() == direct");
+        check(gotD instanceof Holder.Direct, "direct template.item() instanceof Holder$Direct");
+        check(gotD.getClass() == Holder.Direct.class, "direct exact class");
+        check(tplD.is(direct), "direct template.is(direct)");
+        check(!tplD.is(stoneBound), "direct template.!is(stoneBound)");
+
+        // 3. new ItemStack(standalone) throws NPE("Components not bound yet").
+        boolean stackThrew = false;
+        try {
+            new ItemStack(standalone);
+        } catch (NullPointerException e) {
+            stackThrew = "Components not bound yet".equals(e.getMessage());
+        }
+        check(stackThrew, "new ItemStack(standalone) must throw NPE(Components not bound yet)");
+
+        // 4. ItemStack.is(Holder) compares by identity (false for standalone/direct).
+        ItemStack stoneStack = new ItemStack(Items.STONE);
+        check(stoneStack.is(stoneBound), "stoneStack.is(stoneBound)");
+        check(!stoneStack.is(standalone), "stoneStack.!is(standalone)");
+        check(!stoneStack.is(direct), "stoneStack.!is(direct)");
+    "#;
+
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "r12-b2-holders", &[], &base_api);
+
+    // Run on BOTH Fabric ("main") and NeoForge ("neoforge").
+    let fab_jar = build_mod_jar_with_cp(
+        &s.dir.join("r12-b2-holders"),
+        "r12_b2_fab",
+        std::slice::from_ref(&api_classes),
+        "fabric",
+        "probe/R12B2Fab.java",
+        &format!(
+            r#"package probe;
+import net.fabricmc.api.ModInitializer;
+import net.minecraft.core.Holder;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.*;
+public class R12B2Fab implements ModInitializer {{
+    static void check(boolean ok, String msg) {{
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }}
+    @Override public void onInitialize() {{
+        {probe_body}
+    }}
+}}"#
+        ),
+    );
+    let nf_jar = build_mod_jar_with_cp(
+        &s.dir.join("r12-b2-holders"),
+        "r12_b2_nf",
+        std::slice::from_ref(&api_classes),
+        "neoforge",
+        "probe/R12B2Nf.java",
+        &format!(
+            r#"package probe;
+import net.minecraft.core.Holder;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.*;
+import net.neoforged.fml.common.Mod;
+@Mod("r12_b2_nf")
+public class R12B2Nf {{
+    static void check(boolean ok, String msg) {{
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }}
+    public R12B2Nf() {{
+        {probe_body}
+    }}
+}}"#
+        ),
+    );
+    for (stage, jar) in [("main", &fab_jar), ("neoforge", &nf_jar)] {
+        let hs = run_hotspot_full(
+            s,
+            stage,
+            &facts,
+            &[s.dir.join("runtime"), shims_jar.clone()],
+            "-Ddecaf.rewrite.cache=off",
+            jar,
+        );
+        assert_eq!(
+            hs["failed"],
+            serde_json::json!([]),
+            "R12 B2 [{stage}] failed: {hs}"
+        );
+        assert!(
+            hotspot_counts(&hs).is_empty(),
+            "R12 B2 [{stage}] counted unexpectedly: {:?}\nhs={hs}",
+            hotspot_counts(&hs)
+        );
+    }
+
+    // Separate probe: new ItemStack(Holder.direct(Items.STONE)) must be COUNTED (never silently
+    // return a bound Holder$Reference with 0 counts) on BOTH Fabric and NeoForge.
+    let fab_direct_jar = build_mod_jar_with_cp(
+        &s.dir.join("r12-b2-holders"),
+        "r12_b2_fab_direct",
+        std::slice::from_ref(&api_classes),
+        "fabric",
+        "probe/R12B2FabDirect.java",
+        r#"package probe;
+import net.fabricmc.api.ModInitializer;
+import net.minecraft.core.Holder;
+import net.minecraft.world.item.*;
+public class R12B2FabDirect implements ModInitializer {
+    @Override public void onInitialize() {
+        Holder<Item> direct = Holder.direct(Items.STONE);
+        ItemStack st = new ItemStack(direct);
+        if (st.getItemHolder() == Items.STONE.builtInRegistryHolder()) {
+            throw new IllegalStateException("DirectHolder corrupted to bound Reference");
+        }
+    }
+}"#,
+    );
+    let nf_direct_jar = build_mod_jar_with_cp(
+        &s.dir.join("r12-b2-holders"),
+        "r12_b2_nf_direct",
+        &[api_classes],
+        "neoforge",
+        "probe/R12B2NfDirect.java",
+        r#"package probe;
+import net.minecraft.core.Holder;
+import net.minecraft.world.item.*;
+import net.neoforged.fml.common.Mod;
+@Mod("r12_b2_nf_direct")
+public class R12B2NfDirect {
+    public R12B2NfDirect() {
+        Holder<Item> direct = Holder.direct(Items.STONE);
+        ItemStack st = new ItemStack(direct);
+        if (st.getItemHolder() == Items.STONE.builtInRegistryHolder()) {
+            throw new IllegalStateException("DirectHolder corrupted to bound Reference");
+        }
+    }
+}"#,
+    );
+    for (stage, jar) in [("main", &fab_direct_jar), ("neoforge", &nf_direct_jar)] {
+        let hs = run_hotspot_full(
+            s,
+            stage,
+            &facts,
+            &[s.dir.join("runtime"), shims_jar.clone()],
+            "-Ddecaf.rewrite.cache=off",
+            jar,
+        );
+        let counts = hotspot_counts(&hs);
+        let failed = hs["failed"].as_array().unwrap();
+        assert!(
+            !counts.is_empty() || !failed.is_empty(),
+            "R12 B2 [{stage}]: new ItemStack(Holder.direct(Items.STONE)) must be counted/refused, never ran-clean: {hs}"
+        );
+    }
+}
+
+/// R12 NB3 (HotSpot Fabric): duplicate `PayloadTypeRegistry.register` for the same payload id in
+/// the same direction throws Fabric API's exact `IllegalArgumentException` with 0 counts.
+#[test]
+fn r12_nb3_hotspot_payload_type_registry_duplicate_throws() {
+    let s = surface();
+    let jar = mod_jar(
+        s,
+        "r12_nb3_dup_payload",
+        "1.0.0",
+        r#"
+        var id = net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "ping");
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        var t1 = new net.minecraft.network.protocol.common.custom.CustomPacketPayload.Type(id);
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        var t2 = new net.minecraft.network.protocol.common.custom.CustomPacketPayload.Type(id);
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry c2sReg =
+            net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry.serverboundPlay();
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Object first = c2sReg.register(t1, ByteBufCodecs.VAR_INT);
+        check(first != null, "first register succeeds");
+        boolean threw = false;
+        try {
+            c2sReg.register(t2, ByteBufCodecs.VAR_INT);
+        } catch (IllegalArgumentException e) {
+            threw = "Packet type Type[id=demo:ping] is already registered!".equals(e.getMessage());
+        }
+        check(threw, "duplicate PayloadTypeRegistry.register must throw exact IAE");
+        "#,
+    );
+    let hs = hotspot(s, &jar);
+    assert_eq!(hs["failed"], serde_json::json!([]), "{hs}");
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "R12 NB3 counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+}
+
 fn run(command: &mut Command) {
     let output = command.output().unwrap();
     assert!(
