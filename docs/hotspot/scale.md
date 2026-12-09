@@ -1257,6 +1257,83 @@ to beat real Fabric on memory the per-mod cost has to fall by about 6×, and the
 - Decaf at 23 mods warm showed 277.7 MiB after entrypoints against 365.4 cold (peak 341.8 either way); RSS after entrypoints is not steady on this machine, so peak RSS is the safer column.
 - The rewrite cache did not help here: cold and warm Decaf launches took the same time at every pack size (no archive); I did not investigate why.
 
+#### On `06595eef6` (realpack-r5)
+
+*Branch `hotspot-realpack-r5`: `hotspot` at `06595eef6` plus the Fabric Loader API models and `System.getLogger`, below.
+Same agentbox host class, same pinned jars and shims, 2026-12-10, untimed. "Base" is `06595eef6` alone, measured the
+same day: its verdicts and greedy sets are byte-identical to realpack-r4's files. Raw results, from this run:
+`verdicts-r5.json`, `greedy-r5.json`, `vanilla/verdicts-settled-r5.json`, `vanilla/greedy-settled-r5.json`,
+`vanilla/report-settled-r5.json`.*
+
+**What changed** ([fabric.md](fabric.md), [sandbox.md](sandbox.md), "Logging"):
+- `getCustomValue` and `getCustomElement` of a key the mod's `custom` lacks answer `null`, as 0.20.1 does
+  (`getCustomValues().get(key)`). `getCustomValues()` is one map per metadata, and `size`, `isEmpty`, `get` and
+  `containsKey` answer exactly. The builtins answer `BuiltinModMetadata`'s constants. A key that is present stays
+  counted: Decaf does not build `CustomValueImpl`. No mod in the pack declares a key that ferrite-core, vmp-fabric or kiwi
+  reads (`ferritecore:disabled_options`, `vmp:incompatibleConfig`, `kiwi`), so every one of those reads is exact.
+- A provider whose origin Decaf cannot place keeps exact metadata (its `getOrigin` counted), and the loader's nested
+  `mixinextras` is exact. So the loop over every mod's metadata that ferrite-core and vmp-fabric run answers for every
+  mod.
+- The legacy `net.fabricmc.loader.FabricLoader.INSTANCE` is the loader `getInstance()` returns. `FabricLoaderImpl.INSTANCE`
+  stays counted: that class is final, and the loader crosses as a carrier, which can never be an instance of it.
+- `getEntrypointContainers` is answered in the JVM: a new list of new containers on every call, whose `getEntrypoint()`
+  builds the instance as `DefaultLanguageAdapter.create` does, one per entry and requested type.
+- `System.getLogger(String)` passes: on the 26.3 server it is the JDK's default `java.util.logging` logger (no
+  `System.LoggerFinder` provider is on the game's class path), whose output reaches Decaf's contained root handler.
+
+| Settled 198 | `fb1acc3ca` | realpack-r4 (= `06595eef6`) | realpack-r5 |
+|---|---:|---:|---:|
+| clean | 24 | 24 | 25 |
+| hollow | 20 | 21 | 21 |
+| partial | 95 | 96 | **99** |
+| refused | 22 | 20 | **16** |
+| no entrypoint | 34 | 34 | 34 |
+| client-only | 3 | 3 | 3 |
+| **largest greedy-bootable subset** | 177 | 179 | **172** |
+
+**Four refused mods now run.** respackopts is clean; libjf, supermartijn642s-core-lib and rechiseled read partial. Each
+stops further on, in its entrypoint:
+- libjf on an entrypoint key no mod declares to its type;
+- supermartijn642s-core-lib on a counted `TagEntry.CODEC`;
+- rechiseled on `BaseItem` overriding `Item#getDescriptionId`, which the class definition rejects as final.
+
+Three more get past the call they stopped on:
+- ferrite-core gets past Mixin selection; it declares no entrypoint, so its verdict reads the same.
+- vmp-fabric now stops on a counted `Files#newOutputStream`, the fileio cluster.
+- do-a-barrel-roll now stops on `Field#setAccessible` into Mixin's internals (MixinSquared), refused by design, as c2me
+  is.
+
+Verdicts on the 200-pack move the same way (`verdicts-r5.json`): clean 25, partial 101, refused 31 (raw verdicts).
+
+**The greedy subset shrinks: 179 → 172 on the settled 198, 181 → 174 on the 200-pack.** It gains ferrite-core, libjf
+and respackopts and loses ten: controlify, debugify, distanthorizons, fusion-connected-textures, ksyxis, lithium,
+modernfix-mvus, neruina, notenoughcrashes and spark. Each of the ten now stops at Mixin selection on a counted
+`Files#newInputStream`. The cause is ferrite-core, which greedy adds third. Before, its config plugin stopped at
+`getCustomValue`. Now it goes on to write its config with `Files#write(Path, Iterable, OpenOption...)`, which is counted.
+That counted write ends the launch's file epoch, so the read of each later plugin's config file is counted too, and the
+plugin refuses. Measured directly on this branch:
+- fabric-api + lithium boots;
+- fabric-api + ferrite-core boots;
+- fabric-api + ferrite-core + lithium is refused on lithium's `Files#newInputStream`.
+
+This is the config-plugin file I/O cluster (fileio); no change on this branch is wrong. Once ferrite-core's write is
+answered, greedy should keep the 179 plus ferrite-core, libjf and respackopts. That has not been measured.
+
+**The one launch of all 198 is unchanged** (`booted: false`): selection stops at kiwi's plugin on a counted
+`File#listFiles(FileFilter)`, worldweaver's Mixin still fails, 56 counted host calls, 229 entrypoints declared and none
+ran. kiwi's `getCustomValue("kiwi")` loop, which fileio-r11 reaches next, now answers exactly (`null` for every mod).
+
+**The parity board** is identical before and after: MATCH 11, HOTSPOT_UNVERIFIED 8, HOTSPOT_WORSE 5, NOT_REACHED 8,
+DIVERGENT 37, INTERPRETER_CENSUS_BUG 1, UNSTABLE 0.
+
+**The mods that cannot be in a pack that boots**, by cluster:
+
+| Cluster | Mods | Whose |
+|---|---|---|
+| JDK file I/O in a config plugin, and the file epoch a counted write ends: `File#listFiles`, `Files#newInputStream`, `Files#newOutputStream`, ferrite-core's `Files#write` | kiwi, packet-fixer, zfastnoise, vmp-fabric, snow-real-magic (needs kiwi); behind ferrite-core in greedy order: lithium, spark, modernfix-mvus, notenoughcrashes, controlify, debugify, distanthorizons, fusion-connected-textures, ksyxis, neruina, supermartijn642s-core-lib, rechiseled (needs supermartijn642s-core-lib) | fileio (`hotspot-fileio-r11` in review) |
+| `IntProviders#codec` in worldweaver's `CherryFoliagePlacerMixin` | bclib, betterend, betternether, worldweaver | gamemodels |
+| Reflection or module access into a library: `Field#setAccessible`, `MethodHandles#privateLookupIn`, `Module#addReads` | c2me, do-a-barrel-roll, axiom, subtle-effects, servercore | refused by design: no exact answer |
+
 ### Reproduce
 
 ```
@@ -1693,6 +1770,12 @@ host calls, 49 bridge refusals (the base's 179: 186, 115, 842, 43). Verdicts (`v
 21, partial 103 → 92 → 97 → 98, refused 41 → 38 → 37 → 35, no-entrypoint 21 → 22 → 22 → 22; entrypoints 213 → 215 → 216 →
 218, failed 125 → 111 → 117 → 118, counted 459 → 788 → 800 → 802.
 
+On `06595eef6` with realpack-r5's Fabric Loader API models the same run keeps **174** (`greedy-r5.json`):
+ferrite-core, libjf and respackopts are kept, and ten mods whose config plugins read a file are lost behind
+ferrite-core's counted config write ([On `06595eef6`](#on-06595eef6-realpack-r5)). One launch of the 174 kept boots
+(`ran-partial`): 182 entrypoints, 114 failed, 625 counted host calls, 41 bridge refusals. Verdicts (`verdicts-r5.json`):
+clean 25, hollow 21, partial 101, refused 31, no-entrypoint 22; entrypoints 225, failed 122, counted 787.
+
 Verdicts, before → after: clean 19 → 19, hollow 16 → 16, partial 100 → 103, refused 52 → 41, no-entrypoint 13 → 21.
 Entrypoints 182 → 213, failed 115 → 125, counted 384 → 459; the extra entrypoints, failures and counts are Fabric API's
 own, which now run in every launch that holds it. The 11 moved verdicts:
@@ -1764,7 +1847,9 @@ those 200 jars, so there was no fair 200-mod baseline. The real pack ([Real pack
 ### Bottom line
 
 *Update 2026-12-09: with the real resolver and the jar-reader fix, Decaf resolves the whole settled set, but the one
-launch of all 198 is still refused at Mixin config selection; the largest subset that boots is 179 (realpack-r4). See
+launch of all 198 is still refused at Mixin config selection; the largest subset that boots is 179 (realpack-r4).
+realpack-r5 moves four refused mods to running, but its greedy run keeps 172: once ferrite-core gets past selection, its
+counted config write makes later plugins' file reads count (see [On `06595eef6`](#on-06595eef6-realpack-r5)). See
 [With the real resolver](#with-the-real-resolver). The numbers in this subsection are from `fca5aff28`.*
 
 **Real Fabric boots 198 of the 200 real mods. Decaf cannot boot that pack at all** (it refuses the whole set at resolve), and the
