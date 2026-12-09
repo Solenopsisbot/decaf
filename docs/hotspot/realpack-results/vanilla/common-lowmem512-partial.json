@@ -1,0 +1,23 @@
+{
+ "note": "common set (166 jars), vanilla `lowmem` (512 MiB heap), the two launches (the priming one and rep 0) of an interleaved run that was stopped because every launch hung at shutdown until the 600 s timeout. Done was reached; a Distant Horizons thread then threw OutOfMemoryError. Transcribed from the run's log, not from a result file.",
+ "launches": [
+  {
+   "rep": -1,
+   "init_ms": 32383,
+   "init_rss_mib": 680,
+   "done_ms": 39384,
+   "done_rss_mib": 869,
+   "idle_rss_mib": 906,
+   "exit": -9
+  },
+  {
+   "rep": 0,
+   "init_ms": 32264,
+   "init_rss_mib": 678,
+   "done_ms": 39090,
+   "done_rss_mib": 870,
+   "idle_rss_mib": 907,
+   "exit": -9
+  }
+ ]
+}
