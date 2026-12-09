@@ -34,6 +34,7 @@
   "shulkerboxtooltip",
   "enchantment-descriptions",
   "prickle",
+  "debugify",
   "biomes-o-plenty",
   "glitchcore",
   "iceberg",
@@ -198,13 +199,6 @@
    "status": "ok",
    "stage": null
   },
-  "debugify": {
-   "why": "refused",
-   "stop": "mixin config selection: decaf.rt.Refused: net/fabricmc/loader/api/metadata/ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version;: unknown value from counted host call net/fabricmc/loader/impl/ModContainerImpl#getMetadata()Lnet/fabricmc/loader/api/metadata/ModMetadata; was used",
-   "cause": "Mixin config selection refused",
-   "status": "ok",
-   "stage": null
-  },
   "packet-fixer": {
    "why": "refused",
    "stop": "mixin config selection: decaf.rt.Refused: java/io/InputStream#read([B)I: unknown value from counted host call java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream; was used",
@@ -242,15 +236,15 @@
   },
   "servercore": {
    "why": "refused",
-   "stop": "mixin config selection: java.util.ServiceConfigurationError: me.wesley1808.servercore.common.services.platform.ModPlatform: Provider me.wesley1808.servercore.fabric.common.FabricModPlatform could not be instantiated <- decaf.rt.Refused: net/fabricmc/loader/api/metadata/ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version;: unknown value from counted host call net/fabricmc/loader/impl/ModContainerImpl#getMetadata()Lnet/fabricmc/loader/api/metadata/ModMetadata; was used",
+   "stop": "mixin config selection: java.util.ServiceConfigurationError: me.wesley1808.servercore.common.services.platform.ModPlatform: Provider me.wesley1808.servercore.fabric.common.FabricModPlatform could not be instantiated <- decaf.rt.Refused: net/fabricmc/loader/api/Version#getFriendlyString()Ljava/lang/String;: unknown value from counted host call net/fabricmc/loader/impl/metadata/V1ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version; was used",
    "cause": "Mixin config selection refused",
    "status": "ok",
    "stage": null
   },
   "vmp-fabric": {
    "why": "refused",
-   "stop": "mixin config selection: decaf.rt.Refused: ifnull: unknown value from counted host call java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream; was used",
-   "cause": "file I/O",
+   "stop": "mixin config selection: decaf.rt.Refused: ifnull: unknown value from counted host call net/fabricmc/loader/impl/metadata/AbstractModMetadata#getCustomValue(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue; was used",
+   "cause": "Mixin config selection refused",
    "status": "ok",
    "stage": null
   },
@@ -298,7 +292,7 @@
   },
   "modernfix-mvus": {
    "why": "refused",
-   "stop": "mixin config selection: refused while selecting: net/fabricmc/loader/api/metadata/ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version;: unknown value from counted host call net/fabricmc/loader/impl/ModContainerImpl#getMetadata()Lnet/fabricmc/loader/api/metadata/ModMetadata; was used",
+   "stop": "mixin config selection: refused while selecting: net/fabricmc/loader/api/Version#getFriendlyString()Ljava/lang/String;: unknown value from counted host call net/fabricmc/loader/impl/metadata/V1ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version; was used",
    "cause": "Mixin config selection refused",
    "status": "ok",
    "stage": null

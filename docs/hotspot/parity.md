@@ -64,8 +64,9 @@ interpreter keeps its stand-in and runs the jar alone.
 
 34 Fabric rows changed; no NeoForge or oracle row did. Each is one of these:
 - **Fabric API's own entrypoints (23 rows).** With the real jar in the launch, Fabric API's `main` entrypoints run and
-  two stop on every launch: `BiomeModifiersImpl` (a counted `Codec#dispatch`) and `ModProtocolInit` (the slf4j
-  stopgap). The HotSpot verdict becomes partial and the row DIVERGENT against an interpreter run without Fabric API.
+  two stop on every launch: `BiomeModifiersImpl` (a counted `Codec#dispatch`) and `ModProtocolInit` (a counted
+  `ModContainer#findPath`; before the rebase onto `hotspot-modmeta` it stopped one call later, on the slf4j stopgap,
+  and the round-3b board shows that as a reason-only change in those 23 rows). The HotSpot verdict becomes partial and the row DIVERGENT against an interpreter run without Fabric API.
   The mod's own first stop is the one it had before in every one of them (none for AppleSkin, Architectury,
   NoChatRestrictions, StringDupersReturn, mcwifipnp, CustomPlayerModels and Konkrete; the slf4j logger for
   BedrockSkins, baguettelib, clientsort, Collective, LocatorHeads, modernregsyncfix, Naturally Trimmed, Runes,

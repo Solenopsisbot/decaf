@@ -1670,8 +1670,11 @@ whose jars depend on one of its ids, which Modrinth's `required` list misses for
 (`fabric_api_added` in `realpack-results/verdicts-real-resolver.json`). Same agentbox host class, same pinned jars,
 2026-12-09; before is the review round's `verdicts-review-round.json`.
 
-The bootable pack is unchanged: the same **175** mods in the same order, the same 25 dropped
-(`greedy-real-resolver.json`).
+Before the rebase onto `hotspot-modmeta` the bootable pack was unchanged: the same **175** mods in the same order,
+the same 25 dropped. After it (review round 3b, the run on the rebased branch, same jars) it is **176**: Debugify is
+kept as the 35th mod, where before it stopped at Mixin config selection on a counted `ModContainerImpl#getMetadata`
+that `hotspot-modmeta` now answers exactly. Nothing else moved; `greedy-real-resolver.json` is that run. The verdicts
+below (`verdicts-real-resolver.json`) are from before the rebase.
 
 Verdicts, before → after: clean 19 → 19, hollow 16 → 16, partial 100 → 103, refused 52 → 41, no-entrypoint 13 → 21.
 Entrypoints 182 → 213, failed 115 → 125, counted 384 → 459; the extra entrypoints, failures and counts are Fabric API's
@@ -1689,6 +1692,7 @@ refused with Fabric's own message for the same missing dependency. Debugify, Spa
 (the real Fabric API answers their module dependencies) and stop at Mixin config selection, as Decaf's Mixin
 selection rules did before for packs that held Fabric API. Trade Cycling stays hollow, first counted call now Fabric
 API's `LifecycleEventsImpl#onInitialize` before its networking one.
+
 ### Row 4 after `hotspot-modmeta`
 
 `hotspot-modmeta` (2026-12-09) answers `ModContainer` metadata and origin exactly as Fabric Loader 0.20.1 does, or
