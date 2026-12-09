@@ -539,12 +539,19 @@ fn root_origin(path: &str) -> Option<FabricExactOrigin> {
 /// `ModContainerImpl` builds a `NESTED` origin from `getParentMods().iterator().next()` and
 /// `getLocalPath()`. By then `ModResolver.resolve` has taken every candidate it left out of the
 /// parent set, so `parents` holds exactly the parents that survived selection. With one, the
-/// origin is known. With more, it depends on a hash set's iteration order, and stays counted.
+/// parent is known. With more, it depends on a hash set's iteration order, and stays counted.
+///
+/// The entry is another matter (review round 4). Discovery dedups nested jars by their bytes
+/// across its scanning threads, so `getLocalPath()` is the entry name of whichever parent was
+/// scanned first, dropped parents included, and resolution never revisits it. Where the real
+/// resolver cannot show every discovered parent used the same name
+/// (`Nested::entry_certain`), the entry is left out: `getParentSubLocation` and the origin's
+/// `toString` are counted, `getParentModId` is still answered.
 fn nested_origin(nested: &super::real::Nested) -> Option<FabricExactOrigin> {
     match nested.parents.as_slice() {
         [parent] if !parent.is_empty() => Some(FabricExactOrigin::Nested {
             parent: parent.clone(),
-            entry: nested.entry.clone(),
+            entry: nested.entry_certain.then(|| nested.entry.clone()),
         }),
         _ => None,
     }
@@ -1362,13 +1369,53 @@ mod tests {
         let found = &selection.nested[0];
         assert_eq!(found.parents, ["pa"]);
         assert_eq!(found.entry, entry);
+        // Every discovered parent (the dropped `pb 1` too) nests the leaf under one name.
+        assert!(found.entry_certain);
         assert_eq!(
             nested_origin(found),
             Some(FabricExactOrigin::Nested {
                 parent: "pa".to_owned(),
-                entry: entry.to_owned(),
+                entry: Some(entry.to_owned()),
             })
         );
+        // Review round 4: the dropped `pb 1` nests the same bytes under another name. Which
+        // name Fabric keeps depends on which parent a discovery thread scanned first (the
+        // reviewer saw both), so the parent is answered and the entry is not.
+        let raced = Archives::new().unwrap();
+        let other = "META-INF/jars/from-pb.jar";
+        let write_raced = |name: &str, bytes: Vec<u8>| {
+            let path = raced.0.join(format!("{name}.jar"));
+            fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let pb_other = archive(meta("pb", "1", &[other]), &[(other, &leaf)]);
+        let race_jars = [
+            write_raced(
+                "carrier",
+                archive(
+                    meta("carrier", "1", &["META-INF/jars/pb.jar"]),
+                    &[("META-INF/jars/pb.jar", &pb_other)],
+                ),
+            ),
+            write_raced("pb", archive(meta("pb", "2", &[]), &[])),
+            write_raced("pa", archive(meta("pa", "1", &[entry]), &[(entry, &leaf)])),
+        ];
+        for _ in 0..3 {
+            let selection = crate::loader::real::tests::select(&race_jars, "SERVER").unwrap();
+            let found = &selection.nested[0];
+            assert_eq!(
+                (found.id.as_str(), found.parents.as_slice()),
+                ("leaf", &["pa".to_owned()][..])
+            );
+            assert!(!found.entry_certain, "{found:?}");
+            assert_eq!(
+                nested_origin(found),
+                Some(FabricExactOrigin::Nested {
+                    parent: "pa".to_owned(),
+                    entry: None,
+                })
+            );
+        }
         // Both parents kept: the origin depends on Fabric's hash-set order, so it is counted.
         let pc = write("pc", archive(meta("pc", "1", &[entry]), &[(entry, &leaf)]));
         let both = crate::loader::real::tests::select(&[pa, pc], "SERVER").unwrap();

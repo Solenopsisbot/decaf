@@ -32,8 +32,9 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         let (vm, create_ms) = create_vm(owner, &args.cp)?;
         let rss_after_vm = rss();
         // A missing or unpinned loader jar refuses the launch like Fabric's own refusal; a
-        // failed attach or detach is an error of the run.
-        let selection = match real::class_path() {
+        // failed attach or detach is an error of the run. `select_in_vm` checks the pins as it
+        // copies the jars, so the value is read and hashed once.
+        let selection = match real::class_path_value() {
             Ok(cp) => {
                 crate::attached(vm, |env| Ok(real::select_in_vm(env, &cp, &args.jars, side)))?
             }

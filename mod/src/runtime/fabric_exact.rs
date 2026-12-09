@@ -119,8 +119,14 @@ const CONTAINER_PATH_MEMBERS: &[&str] = &[
 pub enum FabricExactOrigin {
     /// `Kind.PATH` over one path: the jar's real path, as `toRealPath()` gives it.
     Path(String),
-    /// `Kind.NESTED`: the one parent's mod id and the zip entry name in that parent.
-    Nested { parent: String, entry: String },
+    /// `Kind.NESTED`: the one parent's mod id and the zip entry name in that parent. The entry
+    /// is `None` where Fabric's own answer is not the same in every run (a discovery thread race
+    /// over identical nested bytes, `loader::real::Nested::entry_certain` in decaf-hotspot):
+    /// `getParentSubLocation` and `toString` are counted then, `getParentModId` still answered.
+    Nested {
+        parent: String,
+        entry: Option<String>,
+    },
 }
 
 /// One mod the launcher can place exactly: its own `fabric.mod.json` and its origin, `None`
@@ -305,22 +311,36 @@ fn metadata_id(value: &Value) -> Option<String> {
         .next()
 }
 
-/// The origin of mod `id`: `[id, kind, first, second]`, where `PATH` holds its path and `""`,
-/// and `NESTED` its parent and entry. The id keeps two containers' origins apart.
+/// The origin of mod `id`: `[id, kind, first, second, known]`, where `PATH` holds its path and
+/// `""`, and `NESTED` its parent and entry; `known` is `"1"` when `second` is an answer and `""`
+/// when it is not (an uncertain nested entry). The id keeps two containers' origins apart.
 pub(crate) fn origin(id: &str, origin: &FabricExactOrigin) -> Value {
     let (kind, first, second) = match origin {
-        FabricExactOrigin::Path(path) => ("PATH", path.as_str(), ""),
-        FabricExactOrigin::Nested { parent, entry } => ("NESTED", parent.as_str(), entry.as_str()),
+        FabricExactOrigin::Path(path) => ("PATH", path.as_str(), Some("")),
+        FabricExactOrigin::Nested { parent, entry } => {
+            ("NESTED", parent.as_str(), entry.as_deref())
+        }
     };
     Value::Host(HostRef::of_values(
         HostKind::FabricExactOrigin,
-        &[text(id), text(kind), text(first), text(second)],
+        &[
+            text(id),
+            text(kind),
+            text(first),
+            text(second.unwrap_or("")),
+            text(if second.is_some() { "1" } else { "" }),
+        ],
     ))
 }
 
-fn origin_parts(value: &Value) -> Option<(String, String, String)> {
+/// An origin handle's kind, first part, and second part where it is known.
+fn origin_parts(value: &Value) -> Option<(String, String, Option<String>)> {
     match strings(value, HostKind::FabricExactOrigin)?.as_slice() {
-        [_, kind, first, second] => Some((kind.clone(), first.clone(), second.clone())),
+        [_, kind, first, second, known] => Some((
+            kind.clone(),
+            first.clone(),
+            (known == "1").then(|| second.clone()),
+        )),
         _ => None,
     }
 }
@@ -332,7 +352,7 @@ fn origin_text(handle: &HostRef, _: &mut dyn Nested) -> Result<Option<String>, N
         origin_parts(&Value::Host(handle.clone())).and_then(|(kind, first, second)| {
             match kind.as_str() {
                 "PATH" => Some(first),
-                "NESTED" => Some(format!("{first}:{second}")),
+                "NESTED" => second.map(|second| format!("{first}:{second}")),
                 _ => None,
             }
         }),
@@ -525,7 +545,7 @@ impl StdHost {
     fn exact_origin_call(
         &mut self,
         r: &MethodRef,
-        (kind, first, second): (String, String, String),
+        (kind, first, second): (String, String, Option<String>),
     ) -> Result<Value, NativeError> {
         if !ORIGIN_OWNERS.contains(&r.owner.as_str()) {
             return self.unknown_host_call(r);
@@ -536,7 +556,9 @@ impl StdHost {
                 crate::runtime::mod_origin::kind_value(&kind)
             }
             ("getParentModId", "()Ljava/lang/String;") if nested => Some(text(&first)),
-            ("getParentSubLocation", "()Ljava/lang/String;") if nested => Some(text(&second)),
+            ("getParentSubLocation", "()Ljava/lang/String;") if nested => {
+                second.as_deref().map(text)
+            }
             _ => None,
         };
         match answer {
@@ -626,7 +648,7 @@ mod tests {
                     NESTED,
                     FabricExactOrigin::Nested {
                         parent: "modmeta_full".into(),
-                        entry: "META-INF/jars/lib-0.3.0.jar".into(),
+                        entry: Some("META-INF/jars/lib-0.3.0.jar".into()),
                     },
                 ),
             ),
@@ -823,6 +845,71 @@ mod tests {
             ),
             crate::runtime::mod_origin::kind_value("NESTED").unwrap()
         );
+    }
+
+    /// Review round 4: a nested origin whose entry Fabric picks by a thread race answers its
+    /// parent and kind, and counts `getParentSubLocation` and `toString`.
+    #[test]
+    fn an_uncertain_nested_entry_is_counted_and_its_parent_answered() {
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::from([(
+            "modmeta_lib".to_owned(),
+            exact(
+                NESTED,
+                FabricExactOrigin::Nested {
+                    parent: "modmeta_full".into(),
+                    entry: None,
+                },
+            ),
+        )]));
+        let origin = answer(
+            &mut host,
+            &loader::container("modmeta_lib", None),
+            call(
+                CONTAINER_IMPL,
+                "getOrigin",
+                "()Lnet/fabricmc/loader/api/metadata/ModOrigin;",
+            ),
+            &[],
+        );
+        let Value::Host(handle) = &origin else {
+            panic!("{origin:?}")
+        };
+        assert_eq!(origin_text(handle, &mut crate::runtime::MarkerText).unwrap(), None);
+        assert_eq!(
+            string(answer(
+                &mut host,
+                &origin,
+                call(MOD_ORIGIN_IMPL, "getParentModId", "()Ljava/lang/String;"),
+                &[]
+            )),
+            "modmeta_full"
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &origin,
+                call(
+                    MOD_ORIGIN_IMPL,
+                    "getKind",
+                    "()Lnet/fabricmc/loader/api/metadata/ModOrigin$Kind;"
+                ),
+                &[]
+            ),
+            crate::runtime::mod_origin::kind_value("NESTED").unwrap()
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+        let _ = answer(
+            &mut host,
+            &origin,
+            call(
+                MOD_ORIGIN_IMPL,
+                "getParentSubLocation",
+                "()Ljava/lang/String;",
+            ),
+            &[],
+        );
+        assert_eq!(host.unknown_host_call_count(), 1);
     }
 
     /// Everything off the allow-list is counted: path members, the throwing accessors, the

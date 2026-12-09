@@ -7,6 +7,7 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -16,6 +17,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * The real Fabric Loader 0.20.1's mod selection, run over exactly one launch's jars
@@ -54,14 +58,16 @@ import java.util.Set;
  *     predicates joined by {@code " || "}), so the caller can check the builtins are the real
  *     server's;
  * <li>{@code root INDEX ID VERSION}: a selected launch jar, by its index in {@code jars};
- * <li>{@code nested FILE ID VERSION ORIGIN PARENTS ENTRY}: a selected nested jar, extracted by
+ * <li>{@code nested FILE ID VERSION ORIGIN PARENTS ENTRY CERTAIN}: a selected nested jar, extracted by
  *     Fabric's own {@code ModCandidateImpl.copyToDir} to {@code FILE} under {@code out}.
  *     {@code ORIGIN} is the chain of jar entries it came from through its first selected parent
  *     (by id), {@code PARENTS} the ids of its selected parents, comma separated and sorted, and
  *     {@code ENTRY} its {@code ModCandidateImpl.getLocalPath()}, the jar entry its parents nest
  *     it under. {@code ModResolver.resolve} has already taken every candidate it left out of
  *     its children's {@code getParentMods()} (bytecode offsets 1006-1143), so these parents are
- *     the ones a {@code ModContainerImpl}'s {@code NESTED} origin is built from.
+ *     the ones a {@code ModContainerImpl}'s {@code NESTED} origin is built from. {@code CERTAIN}
+ *     is {@code entry} when {@code ENTRY} cannot depend on discovery's thread race and
+ *     {@code raced} otherwise ({@link #entryCertain}).
  * </ul>
  *
  * <p><b>System properties.</b> Every {@code fabric.*} property is cleared for the call and put
@@ -203,9 +209,11 @@ public final class RealResolver {
         Map<String, Set<Object>> disabled = new HashMap<>();
         Class<?> candidate = cl.loadClass("net.fabricmc.loader.impl.discovery.ModCandidateImpl");
         List<?> selected;
+        Map<Object, List<Object>> discoveredParents;
         try {
             List<?> candidates = (List<?>) discovererType.getMethod("discoverMods", loader.getClass(), Map.class)
                     .invoke(discoverer, loader, disabled);
+            discoveredParents = discoveredParents(candidates, candidate);
             selected = (List<?>) cl.loadClass("net.fabricmc.loader.impl.discovery.ModResolver")
                     .getMethod("resolve", Collection.class, envType, Map.class).invoke(null, candidates, side, disabled);
         } catch (InvocationTargetException e) {
@@ -281,9 +289,11 @@ public final class RealResolver {
                 Path file = (Path) copyToDir.invoke(c, dir, false);
                 List<String> ids = new ArrayList<>();
                 for (Object parent : parents) ids.add((String) getId.invoke(parent));
+                boolean certain = entryCertain(c, entry, discoveredParents.get(c), candidate, cl,
+                        out.resolve("parents").resolve(Integer.toString(extracted)));
                 line(answer, "nested", file.toAbsolutePath().toString(), id, version,
                         origin(c, roots, parentMods, getId, isRoot, originPaths, localPath, chosen),
-                        String.join(",", ids), entry);
+                        String.join(",", ids), entry, certain ? "entry" : "raced");
             }
         }
         return answer.toString();
@@ -333,6 +343,82 @@ public final class RealResolver {
             }
         });
         return parents;
+    }
+
+    /**
+     * Every discovered candidate's parents as discovery left them, before
+     * {@code ModResolver.resolve} prunes the unselected ones (review round 4).
+     */
+    private static Map<Object, List<Object>> discoveredParents(List<?> candidates, Class<?> candidate)
+            throws Exception {
+        Method parentMods = candidate.getMethod("getParentMods");
+        Method nestedMods = candidate.getMethod("getNestedMods");
+        Map<Object, List<Object>> parents = new IdentityHashMap<>();
+        ArrayDeque<Object> todo = new ArrayDeque<>(candidates);
+        while (!todo.isEmpty()) {
+            Object c = todo.pop();
+            if (parents.containsKey(c)) continue;
+            parents.put(c, new ArrayList<>((Collection<?>) parentMods.invoke(c)));
+            todo.addAll((Collection<?>) nestedMods.invoke(c));
+        }
+        return parents;
+    }
+
+    /**
+     * Whether a nested candidate's {@code getLocalPath()} is the same in every run. Discovery
+     * scans parents on a {@code ForkJoinPool} and keeps one candidate per nested jar's bytes
+     * ({@code ModDiscoverer$ModScanTask.computeNestedMods}: {@code nestedCache}, keyed by
+     * {@code ModCandidateImpl.hash}, the entry's CRC-32 and size), so its local path is the entry
+     * name of whichever parent scanned it first. {@code ModResolver.resolve} later prunes losing
+     * parents but never changes that path. It is certain only when every parent discovery gave
+     * it (env-disabled roots scan no nested jars, so they are none) declares exactly one entry
+     * with those bytes, under that very name. Anything this cannot read is not certain.
+     */
+    private static boolean entryCertain(Object c, String entry, List<Object> parents, Class<?> candidate,
+            ClassLoader cl, Path scratch) {
+        try {
+            if (parents == null || parents.isEmpty()) return false;
+            var hashField = candidate.getDeclaredField("hash");
+            hashField.setAccessible(true);
+            long hash = hashField.getLong(c);
+            Method entryHash = candidate.getDeclaredMethod("hash", ZipEntry.class);
+            entryHash.setAccessible(true);
+            Method hasPath = candidate.getMethod("hasPath");
+            Method getPaths = candidate.getMethod("getPaths");
+            Method copyToDir = candidate.getMethod("copyToDir", Path.class, boolean.class);
+            Method getMetadata = candidate.getMethod("getMetadata");
+            Method getJars = cl.loadClass("net.fabricmc.loader.impl.metadata.LoaderModMetadata").getMethod("getJars");
+            Method getFile = cl.loadClass("net.fabricmc.loader.impl.metadata.NestedJarEntry").getMethod("getFile");
+            int[] copies = {0};
+            for (Object parent : parents) {
+                Path jar;
+                List<?> paths = (Boolean) hasPath.invoke(parent) ? (List<?>) getPaths.invoke(parent) : null;
+                if (paths != null) {
+                    if (paths.size() != 1) return false;
+                    jar = (Path) paths.get(0);
+                } else {
+                    // A parent nested in another jar: Fabric's own copy of its bytes, one
+                    // directory per parent (the copy is named after the parent's id).
+                    Path dir = Files.createDirectories(scratch.resolve(Integer.toString(copies[0]++)));
+                    jar = (Path) copyToDir.invoke(parent, dir, false);
+                }
+                Set<String> declared = new TreeSet<>();
+                for (Object nested : (Collection<?>) getJars.invoke(getMetadata.invoke(parent))) {
+                    declared.add((String) getFile.invoke(nested));
+                }
+                Set<String> names = new TreeSet<>();
+                try (ZipFile zip = new ZipFile(jar.toFile())) {
+                    for (String name : declared) {
+                        ZipEntry e = zip.getEntry(name);
+                        if (e != null && (Long) entryHash.invoke(null, e) == hash) names.add(name);
+                    }
+                }
+                if (!names.equals(Set.of(entry))) return false;
+            }
+            return true;
+        } catch (Throwable unreadable) {
+            return false;
+        }
     }
 
     /** Where a nested jar came from: its first selected parent's origin, then its own entry. */

@@ -568,6 +568,139 @@ public class Counted implements DedicatedServerModInitializer {
     );
 }
 
+/// Review round 4, end to end: a nested jar whose entry name Fabric picks by a discovery
+/// thread race. `pa` nests `leaf` at `from-pa.jar`; `carrier` nests `pb 1.0.0`, which nests the
+/// same `leaf` bytes at another name; the root `pb 2.0.0` wins, so `pb 1.0.0` is dropped and
+/// `leaf`'s only surviving parent is `pa`. Fabric's `getParentSubLocation()` is either name,
+/// depending on which parent a `ForkJoinPool` thread scanned first, so HotSpot counts it and the
+/// origin's `toString`, and still answers `getParentModId()` and `getKind()`. The control nests
+/// both copies under the same name: then every answer is exact and the launch is `ran-clean`.
+#[test]
+fn a_nested_entry_fabric_picks_by_a_race_is_counted() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("race");
+    let loader = inputs.loader.to_str().unwrap();
+    let src = work.0.join("src/probe");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("Race.java"),
+        r#"package probe;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+public class Race implements ModInitializer {
+    public static Object kept;
+    @Override public void onInitialize() {
+        var origin = FabricLoader.getInstance().getModContainer("leaf").get().getOrigin();
+        if (!origin.getKind().name().equals("NESTED")) throw new AssertionError("kind " + origin.getKind());
+        if (!origin.getParentModId().equals("pa")) throw new AssertionError("parent " + origin.getParentModId());
+        // Answered only where it is certain, and then it must be `pa`'s own name.
+        try {
+            String at = origin.getParentSubLocation();
+            if (!at.equals("META-INF/jars/from-pa.jar")) throw new AssertionError("sub-location " + at);
+        } catch (AssertionError wrong) {
+            throw wrong;
+        } catch (Throwable counted) {
+            kept = counted;
+        }
+        try {
+            String text = origin.toString();
+            if (!text.equals("pa:META-INF/jars/from-pa.jar")) throw new AssertionError("toString " + text);
+        } catch (AssertionError wrong) {
+            throw wrong;
+        } catch (Throwable counted) {
+            kept = counted;
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&["-cp", loader], &[src.join("Race.java")], &classes);
+    let race_class = fs::read(classes.join("probe/Race.class")).unwrap();
+    let meta = |id: &str, version: &str, extra: &str| {
+        format!(r#"{{"schemaVersion":1,"id":"{id}","version":"{version}"{extra}}}"#).into_bytes()
+    };
+    let nests = |file: &str| format!(r#","jars":[{{"file":"{file}"}}]"#);
+    let leaf = jar(&[("fabric.mod.json", meta("leaf", "1.0.0", ""))]);
+    let from_pa = "META-INF/jars/from-pa.jar";
+
+    for (case, pb_entry, counts) in [
+        (
+            "race",
+            "META-INF/jars/from-pb.jar",
+            BTreeMap::from([
+                (
+                    "net/fabricmc/loader/impl/metadata/ModOriginImpl#getParentSubLocation()Ljava/lang/String;"
+                        .to_owned(),
+                    1,
+                ),
+                (
+                    "net/fabricmc/loader/impl/metadata/ModOriginImpl#toString()Ljava/lang/String;"
+                        .to_owned(),
+                    1,
+                ),
+            ]),
+        ),
+        ("same", from_pa, BTreeMap::new()),
+    ] {
+        let mods = work.0.join(case);
+        fs::create_dir_all(&mods).unwrap();
+        let pb = jar(&[
+            ("fabric.mod.json", meta("pb", "1.0.0", &nests(pb_entry))),
+            (pb_entry, leaf.clone()),
+        ]);
+        let entrypoint = r#","entrypoints":{"main":["probe.Race"]}"#;
+        let files = [
+            (
+                "carrier.jar",
+                jar(&[
+                    (
+                        "fabric.mod.json",
+                        meta("carrier", "1.0.0", &nests("META-INF/jars/pb.jar")),
+                    ),
+                    ("META-INF/jars/pb.jar", pb),
+                ]),
+            ),
+            ("pb.jar", jar(&[("fabric.mod.json", meta("pb", "2.0.0", ""))])),
+            (
+                "pa.jar",
+                jar(&[
+                    (
+                        "fabric.mod.json",
+                        meta("pa", "1.0.0", &format!("{}{entrypoint}", nests(from_pa))),
+                    ),
+                    (from_pa, leaf.clone()),
+                    ("probe/Race.class", race_class.clone()),
+                ]),
+            ),
+        ];
+        let mut jars = Vec::new();
+        for (name, bytes) in files {
+            fs::write(mods.join(name), bytes).unwrap();
+            jars.push(mods.join(name));
+        }
+        // More than one launch: the race is Fabric's, and the answer must not depend on it.
+        for _ in 0..3 {
+            let report = launch(&inputs, "main", &jars);
+            assert!(
+                report["entrypoints"].to_string().contains("probe.Race"),
+                "{case}: {report}"
+            );
+            assert!(
+                !report.to_string().contains("AssertionError"),
+                "{case}: {report}"
+            );
+            assert_eq!(counted(&report), counts, "{case}: {report}");
+            if counts.is_empty() {
+                assert_eq!(report["verdict"], "ran-clean", "{case}: {report}");
+            }
+        }
+    }
+}
+
 /// Each class of the exact-shim allow-list has the same shape in the real loader and in the
 /// production shim jar: `tests/modmeta/shapes.txt`, which `loader/exact.rs` also pins the list's
 /// `final` and overrides to.

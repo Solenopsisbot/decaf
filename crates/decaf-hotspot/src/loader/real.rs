@@ -91,6 +91,12 @@ pub struct Nested {
     /// Its `ModCandidateImpl.getLocalPath()`: the jar entry its parents nest it under, the
     /// second half of a `NESTED` origin.
     pub entry: String,
+    /// Whether [`Self::entry`] is the same in every run. Discovery keeps one candidate per
+    /// nested jar's bytes across its scanning threads, so the entry is the name of whichever
+    /// parent scanned it first, and resolution never changes it. `RealResolver.entryCertain`
+    /// says it is certain only when every parent discovery found nests those bytes under that
+    /// one name (review round 4).
+    pub entry_certain: bool,
 }
 
 /// The real loader's selected set for one launch.
@@ -111,13 +117,18 @@ pub struct Selection {
 
 /// The pinned class path from [`CLASS_PATH`], each entry checked against [`PINNED`].
 pub fn class_path() -> Result<String, String> {
-    let value = std::env::var(CLASS_PATH).map_err(|_| {
+    checked(&class_path_value()?)
+}
+
+/// [`CLASS_PATH`]'s value, unchecked: for a caller that hands it to [`select_in_vm`], which
+/// checks each jar once as it makes its private copy (review round 4, NB4: no second read).
+pub fn class_path_value() -> Result<String, String> {
+    std::env::var(CLASS_PATH).map_err(|_| {
         format!(
             "{CLASS_PATH} is not set: Decaf launches only the mod set the real Fabric Loader \
              {FABRIC_LOADER} selects, and needs its pinned jar (scripts/fetch_loader.sh)"
         )
-    })?;
-    checked(&value)
+    })
 }
 
 /// Each entry of the class path `value` (a path list, `std::env::split_paths`) with its bytes,
@@ -165,11 +176,18 @@ pub fn checked(value: &str) -> Result<String, String> {
 }
 
 /// The pinned jars of `value`, as private copies under `folder`: the bytes [`verified`] hashed,
-/// written to files only this process's user can reach (the folder is 0700), and their class
-/// path. `RealResolver` opens these, never the caller's paths.
+/// written to files only this process's user can reach, and their class path. `RealResolver`
+/// opens these, never the caller's paths. On unix the modes are set at creation, whatever the
+/// umask (review round 4): the folder ([`folder`]) and `resolver-cp/` are 0700, each copy is
+/// 0600 and created new, so nothing already at that name is written through.
 fn private_class_path(value: &str, folder: &Path) -> Result<String, String> {
+    use std::io::Write;
     let dir = folder.join("resolver-cp");
-    std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut dirs = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+    dirs.create(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut copies = Vec::new();
     for (i, (entry, bytes)) in verified(value)?.into_iter().enumerate() {
         let name = entry
@@ -177,18 +195,31 @@ fn private_class_path(value: &str, folder: &Path) -> Result<String, String> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "entry.jar".to_owned());
         let copy = dir.join(format!("{i}-{name}"));
-        std::fs::write(&copy, &bytes).map_err(|e| format!("{}: {e}", copy.display()))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+            .open(&copy)
+            .and_then(|mut file| file.write_all(&bytes))
+            .map_err(|e| format!("{}: {e}", copy.display()))?;
         copies.push(copy);
     }
     let joined = std::env::join_paths(&copies).map_err(|e| format!("{CLASS_PATH}: {e}"))?;
     Ok(joined.to_string_lossy().into_owned())
 }
 
+/// The selection's private folder: the resolver class path's copies, Fabric's extracted nested
+/// jars and the answer's files. On unix it is created 0700 (`mkdir` with that mode, so no
+/// umask widens it and no other user can reach anything under it).
 fn folder() -> Result<tempfile::TempDir, Refusal> {
-    tempfile::Builder::new()
-        // Not `decaf-fabric-`: that prefix is the plan's archive folder, whose appearance the
-        // changed-jar tests read as "resolve is done".
-        .prefix("decaf-select-")
+    let mut builder = tempfile::Builder::new();
+    // Not `decaf-fabric-`: that prefix is the plan's archive folder, whose appearance the
+    // changed-jar tests read as "resolve is done".
+    builder.prefix("decaf-select-");
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder
         .tempdir()
         .map_err(|e| Refusal::at("resolve", format!("the resolver's folder: {e}")))
 }
@@ -296,14 +327,7 @@ fn select_in_process_with(
     jars: &[String],
     side: &str,
 ) -> Result<Selection, Refusal> {
-    let value = std::env::var(CLASS_PATH).map_err(|_| {
-        Refusal::at(
-            "resolve",
-            class_path()
-                .err()
-                .unwrap_or_else(|| format!("{CLASS_PATH} is not set")),
-        )
-    })?;
+    let value = class_path_value().map_err(|e| Refusal::at("resolve", e))?;
     let jars = absolute(jars)?;
     let folder = folder()?;
     let cp = private_class_path(&value, folder.path()).map_err(|e| Refusal::at("resolve", e))?;
@@ -442,7 +466,12 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
                 }
                 roots.push((index, id.to_string(), version.to_string()));
             }
-            ["nested", file, id, version, origin, parents, entry] => {
+            ["nested", file, id, version, origin, parents, entry, certain] => {
+                let entry_certain = match *certain {
+                    "entry" => true,
+                    "raced" => false,
+                    _ => return Err(bad(line)),
+                };
                 let file = PathBuf::from(file);
                 if !file.starts_with(folder.path()) {
                     return Err(bad(line));
@@ -458,6 +487,7 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
                         .map(str::to_owned)
                         .collect(),
                     entry: entry.to_string(),
+                    entry_certain,
                 });
             }
             _ => return Err(bad(line)),
@@ -575,7 +605,7 @@ pub(crate) mod tests {
         let selection = parse(
             &answer(&format!(
                 "root\t0\tcrmod\t1.0\\r\n\
-                 nested\t{file_field}\tinner\t2\t/x\\ty.jar!/META-INF/jars/a\\nb.jar\tcrmod\tMETA-INF/jars/a\\nb.jar\n"
+                 nested\t{file_field}\tinner\t2\t/x\\ty.jar!/META-INF/jars/a\\nb.jar\tcrmod\tMETA-INF/jars/a\\nb.jar\tentry\n"
             )),
             1,
             dir,
@@ -590,6 +620,22 @@ pub(crate) mod tests {
             "/x\ty.jar!/META-INF/jars/a\nb.jar"
         );
         assert_eq!(selection.nested[0].entry, "META-INF/jars/a\nb.jar");
+        assert!(selection.nested[0].entry_certain);
+        // The certainty field is `entry` or `raced`, and nothing else; it is not optional.
+        for (tail, certain) in [("\traced", Some(false)), ("\tmaybe", None), ("", None)] {
+            let dir = folder();
+            let file = dir.path().join("nested/0/a.jar");
+            let text = answer(&format!(
+                "nested\t{}\tinner\t2\to\tcrmod\tMETA-INF/jars/a.jar{tail}\n",
+                file.to_string_lossy().replace('\\', "\\\\")
+            ));
+            let parsed = parse(&text, 1, dir);
+            assert_eq!(
+                parsed.as_ref().ok().map(|s| s.nested[0].entry_certain),
+                certain,
+                "{text}"
+            );
+        }
         // An escape `RealResolver` never writes.
         assert_eq!(
             parse(&answer("root\t0\taa\t1\\x\n"), 1, folder())
@@ -751,6 +797,81 @@ pub(crate) mod tests {
         assert!(checked(value.to_str().unwrap()).is_err());
     }
 
+    /// Review round 4 (B3 permissions, NB1): through the real call path
+    /// (`select_in_process_with`), the program is handed only private copies under the
+    /// selection's folder, and the folder, `resolver-cp/` and each copy are private even under
+    /// a umask of 0. A spy stands in for `RealResolver`: it answers `error` with the class path
+    /// and folder it was given and their POSIX modes, read while they exist.
+    #[test]
+    #[cfg(unix)]
+    fn the_resolver_is_handed_private_copies_whatever_the_umask() {
+        let pinned = class_path().expect("the pinned Fabric resolver (DECAF_FABRIC_RESOLVER_CP)");
+        let dir = folder();
+        let spy = dir.path().join("Spy.java");
+        std::fs::write(
+            &spy,
+            r#"import java.nio.file.*;
+import java.nio.file.attribute.PosixFilePermissions;
+public class Spy {
+    static String mode(Path p) throws Exception {
+        return PosixFilePermissions.toString(Files.getPosixFilePermissions(p, LinkOption.NOFOLLOW_LINKS));
+    }
+    public static void main(String[] a) throws Exception {
+        // A blank first line: the refusal prefixes it ("... refuses the mod set: ").
+        StringBuilder o = new StringBuilder("error\n\n");
+        Path out = Path.of(a[2]);
+        o.append("folder ").append(mode(out)).append(' ').append(out).append('\n');
+        Path cp = out.resolve("resolver-cp");
+        o.append("resolver-cp ").append(mode(cp)).append(' ').append(cp).append('\n');
+        for (String e : a[0].split(java.io.File.pathSeparator)) {
+            o.append("copy ").append(mode(Path.of(e))).append(' ').append(e).append('\n');
+        }
+        System.out.print(o);
+    }
+}
+"#,
+        )
+        .unwrap();
+        // Only where `libc` is a dependency; elsewhere the default umask (usually 022) would
+        // already make the old code's modes wider than these.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let old = unsafe { libc::umask(0) };
+        let answer = select_in_process_with(Program::Source(&spy), &[], &[], "SERVER");
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::umask(old);
+        }
+        let reason = answer.expect_err("the spy answers `error`").reason;
+        let rows: Vec<(&str, &str, &str)> = reason
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(3, ' ');
+                let kind = parts.next()?;
+                ["folder", "resolver-cp", "copy"]
+                    .contains(&kind)
+                    .then(|| (kind, parts.next().unwrap(), parts.next().unwrap()))
+            })
+            .collect();
+        let folder = rows.iter().find(|r| r.0 == "folder").expect(&reason).2;
+        assert!(folder.contains("decaf-select-"), "{reason}");
+        let originals: Vec<PathBuf> = std::env::split_paths(&pinned).collect();
+        let copies: Vec<_> = rows.iter().filter(|r| r.0 == "copy").collect();
+        assert_eq!(copies.len(), originals.len(), "{reason}");
+        for (kind, mode, path) in &rows {
+            let expected = if *kind == "copy" {
+                "rw-------"
+            } else {
+                "rwx------"
+            };
+            assert_eq!(*mode, expected, "{kind} {path}: {reason}");
+            assert!(Path::new(path).starts_with(folder), "{path}: {reason}");
+            assert!(
+                !originals.iter().any(|o| o == Path::new(path)),
+                "{path} is the caller's own jar: {reason}"
+            );
+        }
+    }
+
     #[test]
     fn an_error_answer_is_fabrics_refusal_verbatim() {
         let refusal = parse(
@@ -809,7 +930,7 @@ pub(crate) mod tests {
             "ok\nroot\t1\taa\t1\n",
             "ok\nroot\tx\taa\t1\n",
             // A copy outside the selection's folder.
-            "ok\nnested\t/elsewhere/x.jar\tid\t1\to\tp\tMETA-INF/jars/x.jar\n",
+            "ok\nnested\t/elsewhere/x.jar\tid\t1\to\tp\tMETA-INF/jars/x.jar\tentry\n",
             // No entry field.
             "ok\nnested\t/elsewhere/x.jar\tid\t1\to\tp\n",
             "ok\nsomething\n",
