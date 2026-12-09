@@ -2926,7 +2926,17 @@ public class ModApi {
         out("resource=" + MixinService.getService().getResourceAsStream("decaf/rt/Bridge.class"));
     }
     public static void transformer() {
-        out("transformer=" + MixinEnvironment.getCurrentEnvironment().getActiveTransformer());
+        var t = (org.spongepowered.asm.mixin.transformer.IMixinTransformer)
+                MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
+        var registry = (org.spongepowered.asm.mixin.transformer.ext.Extensions) t.getExtensions();
+        out("transformer=" + registry.getExtensions());
+    }
+    public static void generator() {
+        var t = (org.spongepowered.asm.mixin.transformer.IMixinTransformer)
+                MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
+        var registry = (org.spongepowered.asm.mixin.transformer.ext.Extensions) t.getExtensions();
+        registry.add((org.spongepowered.asm.mixin.transformer.ext.IClassGenerator) null);
+        out("generator=done");
     }
     public static void node() throws Exception {
         out("node=" + MixinService.getService().getBytecodeProvider().getClassNode("decaf.rt.Bridge").name);
@@ -2946,6 +2956,7 @@ fn files_jar(rt: &Runtime, file: &str, config: &str) -> PathBuf {
         "provider",
         "resource",
         "transformer",
+        "generator",
         "node",
         "reader",
     ]
@@ -3042,7 +3053,9 @@ fn mixin_api_for_mods_is_gated() {
     for (stage, member) in [
         ("provider", "IMixinService#getClassProvider"),
         ("resource", "IMixinService#getResourceAsStream"),
-        ("transformer", "MixinEnvironment#getActiveTransformer"),
+        // The transformer and its registry answer (realpack-r4); the registry's other members
+        // still count.
+        ("transformer", "transformer/ext/Extensions#getExtensions"),
     ] {
         let report = rt.launch(&[&jar], stage, true, "");
         assert_eq!(report["verdict"], "refused", "{stage}: {report}");
@@ -3061,6 +3074,19 @@ fn mixin_api_for_mods_is_gated() {
         assert_eq!(observed(&report), "", "{stage}: {report}");
     }
 
+    // `add(IClassGenerator)` registers a synthetic-class generator: it counts, and returns.
+    let report = rt.launch(&[&jar], "generator", true, "");
+    assert_eq!(observed(&report), "generator=done", "{report}");
+    let counted = report["unknown_host_calls"].as_array().unwrap();
+    assert!(
+        counted.len() == 1
+            && counted[0][0].as_str().unwrap().contains(
+                "transformer/ext/Extensions#add(Lorg/spongepowered/asm/mixin/transformer/ext/IClassGenerator;)V"
+            ),
+        "{report}"
+    );
+    assert_eq!(report["bridge_refusals"], json!([]), "{report}");
+
     for (stage, refusal) in [
         ("node", "Mixin service class bytes decaf.rt.Bridge"),
         (
@@ -3073,6 +3099,93 @@ fn mixin_api_for_mods_is_gated() {
         assert!(report.to_string().contains(refusal), "{stage}: {report}");
         assert_eq!(observed(&report), "", "{stage}: {report}");
     }
+}
+
+/// The real pack's one use of Mixin's transformer (spark, NotEnoughCrashes, c2me's
+/// worldgen-threading fix, Do a Barrel Roll's MixinSquared): a config plugin's `onLoad` takes
+/// the active transformer, checks it is an `IMixinTransformer` whose registry is `Extensions`,
+/// and adds an `IExtension`. On Fabric Loader 0.20.1 the transformer is sponge-mixin 0.17.5's
+/// `MixinTransformer` (its constructor makes itself the active one) and `MixinProcessor.select`
+/// runs the plugins' `onLoad` before `Extensions.select`, so the extension is active for the
+/// weave. Decaf runs that same Mixin build and answers the same objects: the JVM's run counts
+/// nothing, and the extension's `preApply`/`postApply` run when the target is woven. The one
+/// count is the interpreter's own copy of `onLoad` (docs/hotspot/mixin.md, "Plugin `onLoad`
+/// before the first mod class": its host calls are seen twice), which has no transformer to
+/// answer. Before the fix the JVM's call counted too, and selection refused.
+#[test]
+fn a_plugin_registers_a_transformer_extension_as_on_fabric() {
+    let work = work("extension");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let on_load = r#"
+        Object t = org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
+        StringBuilder seen = new StringBuilder("transformer=")
+                .append(t instanceof org.spongepowered.asm.mixin.transformer.IMixinTransformer);
+        if (t instanceof org.spongepowered.asm.mixin.transformer.IMixinTransformer mt) {
+            Object registry = mt.getExtensions();
+            seen.append(",registry=").append(registry instanceof org.spongepowered.asm.mixin.transformer.ext.Extensions)
+                    .append(",class=").append(t.getClass().getName());
+            if (registry instanceof org.spongepowered.asm.mixin.transformer.ext.Extensions ext) ext.add(new Ext());
+        }
+        Seen.log = seen.toString();"#;
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        (
+            "demo/Seen.java",
+            "package demo; public class Seen { public static String log = \"\"; }",
+        ),
+        (
+            "demo/Ext.java",
+            r#"package demo;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.ext.*;
+public class Ext implements IExtension {
+    public boolean checkActive(MixinEnvironment environment) { return true; }
+    public void preApply(ITargetClassContext context) { Seen.log += ",pre"; }
+    public void postApply(ITargetClassContext context) { Seen.log += ",post"; }
+    public void export(MixinEnvironment environment, String name, boolean force, ClassNode node) {}
+}"#,
+        ),
+        (
+            "demo/Observe.java",
+            r#"package demo; public class Observe { public static void run() {
+    int count = Target.count();
+    throw new AssertionError("OBSERVED " + Seen.log + ",count=" + count);
+} }"#,
+        ),
+        ("demo/Plug.java", &plugin(on_load, "return true;")),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ]);
+    let jar = rt.jar(
+        "ext.jar",
+        json!({"schemaVersion":1,"id":"ext","version":"1","mixins":["ext.mixins.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
+        &["demo/Target", "demo/Seen", "demo/Ext", "demo/Observe", "demo/Plug", "demo/mixin/OnlyMixin"],
+        vec![(
+            "ext.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin"]}"#
+                .to_vec(),
+        )],
+    );
+    // The rewrite cache would serve a warm launch's woven Target without a weave (and so
+    // without the extension's calls); this launch is cold.
+    let report = rt.launch(&[&jar], "main", true, "-Ddecaf.rewrite.cache=off");
+    assert_eq!(
+        observed(&report),
+        "transformer=true,registry=true,class=org.spongepowered.asm.mixin.transformer.MixinTransformer,pre,post,count=42",
+        "{report}"
+    );
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([[
+            "org/spongepowered/asm/mixin/MixinEnvironment#getActiveTransformer()Ljava/lang/Object;",
+            1
+        ]]),
+        "{report}"
+    );
+    assert_eq!(report["booted"], true, "{report}");
+    assert_eq!(report["bridge_refusals"], json!([]), "{report}");
 }
 
 /// A config names its plugin, and Mixin's trusted code constructs it. Only a class the mod

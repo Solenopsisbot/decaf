@@ -384,20 +384,34 @@ exporting on. `LibraryPolicy` (H6's `Policy` consults it) passes what the 60-jar
 - the `injection`, `extensibility` and annotation packages, and `Mixins` (H7 reads late configs);
 - `MixinEnvironment`'s `get*`/`is*` reads, `org.spongepowered.asm.util.Annotations` and `Bytecode` (not its
   `dump*`/`print*` methods);
-- in-memory ASM.
+- in-memory ASM;
+- registering a transformer extension (realpack-r4, `a_plugin_registers_a_transformer_extension_as_on_fabric`):
+  `getActiveTransformer()`, `IMixinTransformer#getExtensions()` and `Extensions#add(IExtension)`, by exact owner,
+  name and descriptor. This is the real pack's one use of the transformer: a config plugin's `onLoad` adds an
+  `IExtension` (spark, NotEnoughCrashes, c2me's worldgen-threading fix, Do a Barrel Roll's MixinSquared). Each call
+  answers the real object, and the answer is Fabric's: Decaf's transformer is the one sponge-mixin 0.17.5's factory
+  builds (the build Fabric Loader 0.20.1 ships), which makes itself the active transformer in its constructor as on
+  Knot, and `MixinProcessor.select` runs the plugins' `onLoad` before `Extensions.select`, so the extension is
+  active for the weave in both. Reflection into the transformer stays refused (`setAccessible` needs a mod class).
+  The interpreter's own copy of the plugin's `onLoad` still counts `getActiveTransformer()` once: it has no
+  transformer to answer, and its host calls are seen twice (the "Plugin `onLoad`" row above). So a mod whose plugin
+  does this boots, and its verdict is not clean.
+  A warm launch's cached classes are not woven again, so an extension's `preApply`/`postApply` do not run for them,
+  as for a plugin's own.
 
 The one service use in the corpus is conditional-mixin's plugin (bundled in moreculling), which calls
 `MixinService.getService().getBytecodeProvider().getClassNode(name)`. That chain passes and reads through Decaf's
 service, which refuses Decaf's names (below).
 
 Everything else counts:
-- `setOption` and every other `MixinEnvironment` write, and `getActiveTransformer`;
+- `setOption` and every other `MixinEnvironment` write;
+- every other member of the transformer and of its extension registry, `add(IClassGenerator)` among them;
 - the rest of `IMixinService` (class provider, resources, transformer provider, audit trail, …);
 - the `transformer` package (transformer, extensions, exporter, `ClassInfo`) and `launch` (bootstrap);
 - `util.Files`, shaded Guava and the annotation processor;
 - every ASM `main`.
 
-A counted member that answers an object (`getClassProvider`, `getResourceAsStream`, `getActiveTransformer`) is
+A counted member that answers an object (`getClassProvider`, `getResourceAsStream`, `Extensions#getExtensions`) is
 refused at its return, as every counted host call is since #705: Decaf has no object to hand back.
 
 `new ClassReader(String)` reads the system class path and is refused. The boundary treats these owners like the
