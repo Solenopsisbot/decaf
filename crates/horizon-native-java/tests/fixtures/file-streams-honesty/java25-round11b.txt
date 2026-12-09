@@ -1,0 +1,19 @@
+nullWriteChannel=NPE:Cannot read the array length because "b" is null
+nullWritePlain=NPE:Cannot read the array length because "b" is null
+nullWriteRange=NPE:Cannot read the array length because "bs" is null
+refusedOpenKeepsReader=97/java.lang.IllegalArgumentException:READ not allowed/98
+closeRetiredReader=yv/false
+atomicAcrossMissing=m = 1
+closedWriter=b
+readerThenWriterAfterClosedWriter=98/c
+writeLines=a = 1|b|
+writeLinesCharset=x|null||
+writeLinesEmpty=[]0
+writeLinesBuilder=s|
+writeLinesEnum=CCE
+writeLinesLatin=2
+writeLinesAppend=a|b|
+writeLinesOverLeakedReader=# c|a = false|
+writeStringOverLeakedReader=111/new
+readerAfterWholeWrite=111/101
+refusedWriteKeepsReader=97/java.lang.IllegalArgumentException:READ not allowed/98

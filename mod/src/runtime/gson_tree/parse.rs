@@ -421,7 +421,9 @@ impl<H: Host> Runtime<'_, H> {
             Value::Ref(Some(text)) if !reader => Source::Text(text.clone()),
             // A reader the jar `new`ed (`new StringReader(..)`): an object.
             value if reader => crate::runtime::jar_object::object_key(value)
-                .and_then(|marker| self.string_readers.get(marker))
+                // Fileio round 11b (B1): `Unknown` (the call is counted) for a retired,
+                // closed or counted reader.
+                .and_then(|marker| self.io_reader_text(marker))
                 .cloned()
                 .map_or(Source::Unknown, Source::Text),
             _ => Source::Unknown,

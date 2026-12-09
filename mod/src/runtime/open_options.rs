@@ -128,6 +128,33 @@ fn invoke_files<H: Host>(
     class: &str,
     method: &str,
 ) -> Result<Option<Value>, NativeError> {
+    let result = invoke_files_writer(rt, r, receiver, args, class, method);
+    // Fileio round 11b (ferrite-core's config save, `props.load(Files.newInputStream(p))`
+    // never closed, then `Files.write(p, lines)`): a whole-file write is an open, a write and
+    // a close. The file gate's rule 4 lets it go ahead over a file only readers hold, as it
+    // does a stream open (`Runtime::io_write_open`), and here the readers retire once it went
+    // through, stored or counted: what they would read next is the new file, not their text.
+    // A write that throws (the JDK's own exception, before the file is touched) leaves them
+    // readable, as a refused stream open does (NB2).
+    if matches!(r.name.as_str(), "write" | "writeString")
+        && matches!(result, Ok(Some(_)))
+        && let Some(path) = args.first().filter(|path| **path != Value::Ref(None))
+    {
+        let path = crate::runtime::host_path::sandbox_canonical(crate::runtime::host_path::path_text(path));
+        rt.io_retire_readers_after_whole_write(&path);
+    }
+    result
+}
+
+/// [`invoke_files`]'s writer-option checks, for the writers that take `OpenOption...`.
+fn invoke_files_writer<H: Host>(
+    rt: &mut Runtime<'_, H>,
+    r: &MethodRef,
+    receiver: Option<&Value>,
+    args: &[Value],
+    class: &str,
+    method: &str,
+) -> Result<Option<Value>, NativeError> {
     let writer = matches!(
         r.name.as_str(),
         "newOutputStream" | "newBufferedWriter" | "write" | "writeString"

@@ -28088,6 +28088,7 @@ impl NativeJar {
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -28375,6 +28376,7 @@ impl NativeJar {
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -28521,6 +28523,7 @@ impl NativeJar {
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -28781,6 +28784,7 @@ impl NativeJar {
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -31079,6 +31083,12 @@ struct Runtime<'a, H: Host> {
     /// text is committed once and a later close cannot truncate it.
     io_writers: BTreeMap<String, String>,
     io_closed: BTreeSet<String>,
+    /// Fileio round 11b: the readers (and wrappers over them) a successful write-open retired
+    /// (`Runtime::io_retire_readers_on`). Narrower than a counted read-only chain
+    /// ([`Runtime::io_reader_retired`]), which also covers a reader whose own constructor was
+    /// counted or one poisoned across invocations: only these answer `close` and keep their
+    /// operand tier.
+    io_retired_readers: BTreeSet<String>,
     io_writer_bytes: BTreeMap<String, Vec<u8>>,
     io_stream_positions: BTreeMap<String, usize>,
     /// Charset selected by each writer sink; UTF-8 is Java 25's default.
@@ -36282,6 +36292,60 @@ impl<H: Host> Runtime<'_, H> {
         Ok(())
     }
 
+    /// Fileio round 11b: `Files.write(Path, Iterable<? extends CharSequence>, [Charset,]
+    /// OpenOption...)`. JDK 25 opens `newOutputStream(path, options)` (the options were checked
+    /// before this, `open_options::invoke_files`: only the default create-or-truncate open
+    /// reaches here), wraps it in a `BufferedWriter` over the charset's encoder (malformed or
+    /// unmappable input throws), and writes each element's `String.valueOf` and
+    /// `System.lineSeparator()` (`\n`: the sandbox is Linux). Answered exactly for a JDK
+    /// collection the model holds the elements of, each a `String` or `null` (`append(null)`
+    /// writes `"null"`), under UTF-8, which every model string encodes (it holds no lone
+    /// surrogate). Anything else is counted, and the file is unknown from then on (JDK 25 has
+    /// truncated it before the first element is looked at): a jar `Iterable` (its iterator is
+    /// the mod's code), another `CharSequence` or a non-`CharSequence` element (the JDK's
+    /// `checkcast` fails), a counted string, another charset. HotSpot's `Models` sends the same
+    /// lines here (`VfsCalls.writeLines`), on the same terms.
+    fn io_files_write_lines(
+        &mut self,
+        r: &MethodRef,
+        path: String,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let utf8 = !r.descriptor.contains("Ljava/nio/charset/Charset;")
+            || args
+                .get(2)
+                .and_then(expect_ref)
+                .is_some_and(|charset| charset == "charset/UTF-8");
+        let lines = args
+            .get(1)
+            .filter(|_| utf8)
+            .and_then(|lines| self.host.mutable_collection_values(lines))
+            .and_then(|items| {
+                let mut text = String::new();
+                for item in &items {
+                    match item {
+                        Value::Ref(None) => text.push_str("null"),
+                        Value::Ref(Some(line))
+                            if crate::runtime::value_class::is_plain_string(line)
+                                && !self.contains_counted_string_deep(item) =>
+                        {
+                            text.push_str(line)
+                        }
+                        _ => return None,
+                    }
+                    text.push('\n');
+                }
+                Some(text)
+            });
+        let Some(text) = lines else {
+            self.io_mark_file_unknown(&path);
+            return self.host.unknown_operand_call(r).map(Some);
+        };
+        self.watch_whole_write(&path, text.is_empty());
+        self.io_store_encoded_file(path, text, "UTF-8")?;
+        Ok(Some(args.first().cloned().unwrap_or(Value::Ref(None))))
+    }
+
     pub(crate) fn io_store_file_with_charset_args(
         &mut self,
         path: String,
@@ -36511,6 +36575,12 @@ impl<H: Host> Runtime<'_, H> {
     /// The streams open over canonical `path` other than `except` (and the streams it wraps
     /// or is wrapped by): every row of the stream registry and every stream marker naming the
     /// path, as rule 4 sees them.
+    ///
+    /// Fileio round 11b (NB1): `io_paths` outlives the invocation that opened a stream, but
+    /// `io_closed` does not, so a stream row there is one only this invocation registered
+    /// (`io_stream_paths`; a HotSpot session carries both) or one an earlier invocation left
+    /// open ([`Self::io_poisoned_key`]). A writer an earlier invocation opened and closed is
+    /// neither, and holds nothing.
     fn io_streams_open_on(&self, path: &str, except: Option<&str>) -> Vec<String> {
         self.io_stream_paths
             .iter()
@@ -36519,6 +36589,8 @@ impl<H: Host> Runtime<'_, H> {
                 open.as_str() == path
                     && !marker.starts_with('?')
                     && jar_object::packaged_key_class(marker) != Some("java/io/File")
+                    && (self.io_stream_paths.contains_key(marker.as_str())
+                        || self.io_paths.contains_key(&Self::io_poisoned_key(marker)))
                     && !except.is_some_and(|except| self.io_same_stream(marker, except))
                     && !self.io_stream_closed(marker)
                     && !self.io_closed.contains(marker.as_str())
@@ -36547,18 +36619,103 @@ impl<H: Host> Runtime<'_, H> {
     /// counted (it would read what the writer wrote, from a position the model does not
     /// follow), and a reader left open is forgotten: nothing still holds the path for rule 4.
     /// The file's contents stay known: no reader changed them.
+    ///
+    /// Fileio round 11b (B1): the model also forgets what each retired reader held (its text,
+    /// its position, its `Scanner`), together with every wrapper over it, so no consumer
+    /// outside `java.io` (Gson, `JsonParser`) can still read the pre-write text. Those
+    /// consumers read through [`Self::io_reader_text`], which refuses a retired chain anyway.
     pub(crate) fn io_retire_readers_on(&mut self, path: &str, except: Option<&str>) {
         for marker in self.io_streams_open_on(path, except) {
             let mut current = marker;
             for _ in 0..16 {
                 self.io_counted_streams.insert(current.clone());
+                self.io_retired_readers.insert(current.clone());
                 match self.io_stream_wraps.get(&current) {
                     Some(inner) => current = inner.clone(),
                     None => break,
                 }
             }
         }
+        let stale: Vec<String> = self
+            .string_readers
+            .keys()
+            .chain(self.io_stream_positions.keys())
+            .chain(self.scanners.keys())
+            .filter(|marker| self.io_retired_by_write_open(marker))
+            .cloned()
+            .collect();
+        for marker in stale {
+            self.string_readers.remove(&marker);
+            self.io_stream_positions.remove(&marker);
+            self.scanners.remove(&marker);
+        }
         self.io_paths.remove(&Self::io_open_reader_key(path));
+    }
+
+    /// Fileio round 11b (NB2): the write-open `marker` over `path` succeeded. If only readers
+    /// hold the path (the file gate's rule 4 let the open go ahead for that reason, and
+    /// HotSpot's `stream_write_open` the same), they are retired now
+    /// ([`Self::io_retire_readers_on`]). A wrapper over an open writer finds the writer and
+    /// retires nothing; with no other stream there is nothing to retire.
+    fn io_retire_readers_for_open(&mut self, marker: &str, path: &str) {
+        self.io_retire_readers_for_write(Some(marker), path);
+    }
+
+    /// Fileio round 11b: a whole-file write (`Files.write`, `Files.writeString`) over `path`
+    /// went through, stored or counted (`open_options::invoke_files`). As for a write-open
+    /// ([`Self::io_retire_readers_for_open`]), the readers left on the file retire.
+    pub(crate) fn io_retire_readers_after_whole_write(&mut self, path: &str) {
+        self.io_retire_readers_for_write(None, path);
+    }
+
+    /// Retire the readers over `path` when only readers hold it, `except` (the writer itself)
+    /// aside ([`Self::io_retire_readers_on`]).
+    fn io_retire_readers_for_write(&mut self, except: Option<&str>, path: &str) {
+        let canonical = host_path::sandbox_canonical(path);
+        if (!self.io_streams_open_on(&canonical, except).is_empty()
+            || self.io_reader_left_open(&canonical))
+            && self.io_only_readers_open_on(&canonical, except)
+        {
+            self.io_retire_readers_on(&canonical, except);
+        }
+    }
+
+    /// Fileio round 11b: whether a successful write-open retired `marker`, or a stream it wraps
+    /// ([`Self::io_retire_readers_on`]; `io_retired_readers`).
+    pub(crate) fn io_retired_by_write_open(&self, marker: &str) -> bool {
+        let mut current = marker;
+        for _ in 0..16 {
+            if self.io_retired_readers.contains(current) {
+                return true;
+            }
+            match self.io_stream_wraps.get(current) {
+                Some(inner) => current = inner,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Fileio round 11b (B1): whether the model no longer knows what reading `marker` gives: a
+    /// call on its chain was counted (a retired reader included), it was closed, or its
+    /// position is unknown.
+    pub(crate) fn io_reader_refused(&self, marker: &str) -> bool {
+        self.io_chain_counted(marker)
+            || self.io_closed.contains(marker)
+            || self.reader_positions_unknown.contains(marker)
+    }
+
+    /// Fileio round 11b (B1): the text a reader or stream `marker` still holds, for a consumer
+    /// that is not a `java.io` member (Gson's `fromJson(Reader, ..)`, `JsonParser`'s
+    /// `parseReader`/`parse(Reader)`, the text-wrapper allow-list). The file gate's step 0
+    /// counts every `java.io` call on a refused chain before it reads `string_readers`; these
+    /// consumers are declared elsewhere, so they ask here, and count the call when it is `None`
+    /// on a refused reader ([`Self::io_reader_refused`]).
+    pub(crate) fn io_reader_text(&self, marker: &str) -> Option<&String> {
+        if self.io_reader_refused(marker) {
+            return None;
+        }
+        self.string_readers.get(marker)
     }
 
     /// Fileio round 11: whether `r` opens a stream that writes the file it names, which may go
@@ -36572,6 +36729,13 @@ impl<H: Host> Runtime<'_, H> {
                 Self::io_constructor_names_file(r)
             }
             ("java/nio/file/Files", "newOutputStream" | "newBufferedWriter") => true,
+            // Fileio round 11b: a whole-file write opens the file to write it, as
+            // `newOutputStream` does (ferrite-core writes its config over the input stream it
+            // never closed). Its readers retire once it went through
+            // (`open_options::invoke_files`).
+            ("java/nio/file/Files", "write" | "writeString") => {
+                r.descriptor.starts_with("(Ljava/nio/file/Path;")
+            }
             _ => false,
         }
     }
@@ -37139,6 +37303,23 @@ impl<H: Host> Runtime<'_, H> {
             if r.name != "<init>" && io_epoch::stream_class(&r.owner) {
                 self.io_touched_streams.insert(marker.clone());
             }
+            // Fileio round 11b (NB3): `close` of a reader a write-open retired is answered.
+            // JDK 25's reader `close` releases the descriptor and changes nothing in the file
+            // (or a second time, nothing at all), whatever the writer did, so it is exact and
+            // file-inert; counting it would set the epoch for no reason. HotSpot's
+            // `stream_call` answers every `close` and runs it here.
+            if r.name == "close" && r.descriptor == "()V" && self.io_retired_by_write_open(&marker)
+            {
+                let mut current = marker;
+                for _ in 0..16 {
+                    self.io_closed.insert(current.clone());
+                    match self.io_stream_wraps.get(&current) {
+                        Some(inner) => current = inner.clone(),
+                        None => break,
+                    }
+                }
+                return Ok(Some(Value::Void));
+            }
             if self.io_chain_counted(&marker) {
                 return counted(self);
             }
@@ -37239,6 +37420,9 @@ impl<H: Host> Runtime<'_, H> {
             // move is `rename(2)` alone, which replaces the target and cannot fail with `EXDEV`
             // inside one directory (night-config's `REPLACE_ATOMIC` save: `x.toml.new.tmp` onto
             // `x.toml`). Files in two directories may be on two file systems: still counted.
+            // Round 11b (NB4): whatever the target is. `rename(2)` fails with `EXDEV` across
+            // file systems before it looks at the target, and nothing shows the sandbox's
+            // directories are one file system (a mod's `config` may be a mount of its own).
             if (owner, name) == ("java/nio/file/Files", "move")
                 && args.iter().any(|arg| {
                     self.owned_array(arg).is_some_and(|options| {
@@ -37258,9 +37442,7 @@ impl<H: Host> Runtime<'_, H> {
                     let parent =
                         |path: &str| path.rsplit_once('/').map(|(parent, _)| parent.to_owned());
                     paths.len() >= 2
-                        && paths[..2]
-                            .iter()
-                            .all(|path| self.file_kind(path) != file_attributes::FileKind::Missing)
+                        && self.file_kind(&paths[0]) != file_attributes::FileKind::Missing
                         && parent(&paths[0]) != parent(&paths[1])
                 }
             {
@@ -37268,7 +37450,9 @@ impl<H: Host> Runtime<'_, H> {
             }
         }
         // 3. Any other stream over a named path. Fileio round 11: a write-open over a path that
-        //    only readers hold goes ahead, and retires the readers (`io_only_readers_open_on`).
+        //    only readers hold goes ahead (`io_only_readers_open_on`). Round 11b (NB2): it
+        //    retires the readers only once the open succeeds (`io_open_writer`), so an open the
+        //    model then refuses (`Files.newOutputStream(p, READ)`) leaves them readable.
         let except = receiver.and_then(expect_ref).cloned();
         let except = except.as_deref();
         let held: Vec<String> = entries
@@ -37276,17 +37460,13 @@ impl<H: Host> Runtime<'_, H> {
             .filter(|entry| !entry.stream && self.io_stream_open_on(&entry.canonical, except))
             .map(|entry| entry.canonical.clone())
             .collect();
-        if !held.is_empty() {
-            if !Self::io_write_open(r)
+        if !held.is_empty()
+            && (!Self::io_write_open(r)
                 || !held
                     .iter()
-                    .all(|path| self.io_only_readers_open_on(path, except))
-            {
-                return counted(self);
-            }
-            for path in &held {
-                self.io_retire_readers_on(path, except);
-            }
+                    .all(|path| self.io_only_readers_open_on(path, except)))
+        {
+            return counted(self);
         }
         // 4. A listing, a walk or a directory delete over unknown paths below.
         let reads_below = matches!(
@@ -37443,6 +37623,7 @@ impl<H: Host> Runtime<'_, H> {
         // other writer, so the one-stream rule sees it, a wrapper around it links to it, and a
         // writer still open when the invocation ends poisons its file.
         self.io_register_stream(marker, &path);
+        self.io_retire_readers_for_open(marker, &path);
         self.io_writers
             .insert(key.clone(), String::from_utf8(bytes).unwrap_or_default());
         self.io_writer_bytes.remove(&key);
@@ -37620,6 +37801,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 // Round 4, rule 4: every stream over a file is in the one registry.
                 self.io_register_stream(marker, &path);
+                self.io_retire_readers_for_open(marker, &path);
                 format!("file:{path}")
             }
             None => format!("mem:{marker}"),
@@ -38695,9 +38877,15 @@ impl<H: Host> Runtime<'_, H> {
                                 self.watch_whole_write(&path, bytes.is_empty());
                                 self.io_store_bytes(path, bytes)?;
                             }
-                            // Lines (`write(Path, Iterable)`) never reach the model's text: this
-                            // stored an empty file (round 4, review round 3 M3). Counted, which
-                            // sets the epoch.
+                            // Fileio round 11b: lines (`write(Path, Iterable, [Charset,] ..)`,
+                            // ferrite-core's config save) are written exactly or counted
+                            // (`io_files_write_lines`). Round 4 counted them all (review round 3
+                            // M3: they had stored an empty file).
+                            None if descriptor
+                                .starts_with("(Ljava/nio/file/Path;Ljava/lang/Iterable;") =>
+                            {
+                                return self.io_files_write_lines(r, path, args);
+                            }
                             None => return self.host.unknown_operand_call(r).map(Some),
                         }
                         args.first().cloned().unwrap_or(Value::Ref(None))
@@ -39239,12 +39427,14 @@ impl<H: Host> Runtime<'_, H> {
                         let Some(array) = args.first() else {
                             return self.host.unknown_operand_call(r).map(Some);
                         };
+                        // Fileio round 11b (NB5): a null array is counted (as at the top of
+                        // `invoke_io`, which reaches it first). JDK 25's
+                        // `FileOutputStream.write(null, 0, 0)` throws a bare NPE from native
+                        // code, but `ChannelOutputStream`'s (`Files.newOutputStream`) is the
+                        // JVM's helpful one, naming its local; HotSpot's `stream_call` counts
+                        // both, and so does the model.
                         if matches!(array, Value::Ref(None)) {
-                            return Err(NativeError::UncaughtException {
-                                class: "java/lang/NullPointerException".into(),
-                                message: None,
-                                frame: None,
-                            });
+                            return self.io_count_sink_write(r, &marker).map(Some);
                         }
                         let values = self.array(array).map(std::borrow::Cow::into_owned)?;
                         let off = expect_int(r, StdHost::argument(r, args, 1)?)? as i64;
@@ -39288,12 +39478,15 @@ impl<H: Host> Runtime<'_, H> {
                         let Some(array) = args.first() else {
                             return self.host.unknown_operand_call(r).map(Some);
                         };
+                        // Fileio round 11b (B2): a null array is counted. (The null-array check
+                        // at the top of `invoke_io` counts it before this arm; the arm no
+                        // longer answers differently if that check ever narrows.) Both JDK 25 bodies
+                        // start `aload_1; arraylength`, so the NPE is the JVM's helpful one
+                        // naming the parameter ("Cannot read the array length because \"b\" is
+                        // null"), which the model does not build. As `closed_channel_write` and
+                        // HotSpot's `stream_call`.
                         if matches!(array, Value::Ref(None)) {
-                            return Err(NativeError::UncaughtException {
-                                class: "java/lang/NullPointerException".into(),
-                                message: None,
-                                frame: None,
-                            });
+                            return self.io_count_sink_write(r, &marker).map(Some);
                         }
                         let values = self.array(array).map(std::borrow::Cow::into_owned)?;
                         if is_closed && !values.is_empty() {
@@ -40757,7 +40950,11 @@ impl<H: Host> Runtime<'_, H> {
                         let reader = args.first().and_then(expect_ref).ok_or_else(|| {
                             NativeError::Metadata("Gson.fromJson needs a Reader".into())
                         })?;
-                        let text = self.string_readers.get(reader).cloned().ok_or_else(|| {
+                        // Fileio round 11b (B1): a retired, closed or counted reader is counted.
+                        if self.io_reader_refused(reader) {
+                            return self.host.unknown_operand_call(r).map(Some);
+                        }
+                        let text = self.io_reader_text(reader).cloned().ok_or_else(|| {
                             NativeError::Metadata(format!(
                                 "Gson.fromJson Reader {reader} is not a modelled StringReader, \
                              file or stream reader"
@@ -40787,12 +40984,16 @@ impl<H: Host> Runtime<'_, H> {
                             let reader = args.first().and_then(expect_ref).ok_or_else(|| {
                                 NativeError::Metadata("Gson.fromJson needs a Reader".into())
                             })?;
-                            let text =
-                                self.string_readers.get(reader).cloned().ok_or_else(|| {
-                                    NativeError::Metadata(format!(
-                                        "Gson.fromJson Reader {reader} is not a modelled reader"
-                                    ))
-                                })?;
+                            // Fileio round 11b (B1): a retired, closed or counted reader is
+                            // counted.
+                            if self.io_reader_refused(reader) {
+                                return self.host.unknown_operand_call(r).map(Some);
+                            }
+                            let text = self.io_reader_text(reader).cloned().ok_or_else(|| {
+                                NativeError::Metadata(format!(
+                                    "Gson.fromJson Reader {reader} is not a modelled reader"
+                                ))
+                            })?;
                             let token = args
                                 .get(1)
                                 .filter(|token| **token != Value::Ref(None))
@@ -52052,6 +52253,7 @@ mod tests {
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -52144,6 +52346,7 @@ mod tests {
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -59628,6 +59831,7 @@ mandatory = true
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -59869,6 +60073,7 @@ mandatory = true
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -60078,6 +60283,7 @@ mandatory = true
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -60466,6 +60672,7 @@ mandatory = true
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -60795,6 +61002,7 @@ mandatory = true
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -66271,6 +66479,7 @@ mandatory = true
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -66350,6 +66559,7 @@ mandatory = true
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
@@ -66676,6 +66886,7 @@ mandatory = true
             io_channel_streams: BTreeSet::new(),
             io_writers: BTreeMap::new(),
             io_closed: BTreeSet::new(),
+            io_retired_readers: BTreeSet::new(),
             io_writer_bytes: BTreeMap::new(),
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),

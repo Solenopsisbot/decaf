@@ -35,8 +35,14 @@ buffers with `ByteOrder`, `DataInput` and `DataOutput`, the methods of `java.io`
 `MessageDigest`, seeded `SplittableRandom`, the `Date` getters, `AccessController.doPrivileged`
 (which runs its action), `Thread.isInterrupted`, `isAlive` and `holdsLock`,
 `System.identityHashCode`, and the `ScheduledThreadPoolExecutor` constructor. Its scheduling
-methods still count. `Throwable.printStackTrace()` writes to the console sink. The gates
-below take precedence over package defaults.
+methods still count. `Throwable.printStackTrace()` writes to the console sink. `Properties`
+passes except `loadFromXML` and (fileio round 11b) `store` and `save`: JDK 25's `store` writes
+`#` and `new Date().toString()`, the host's clock in the host's time zone, unless
+`java.properties.date` is set. `Date#toString`, `Instant.now` and `ZoneId.systemDefault` are
+counted, and the interpreter counts `store`, so HotSpot counts it too. Setting
+`java.properties.date` would make the bytes fixed but not a real launch's (which carries the
+launch's time), so it would trade one wrong answer for another. `storeToXML` writes no date and
+stays the JDK's own. The gates below take precedence over package defaults.
 
 | Gate | Reason |
 |---|---|
@@ -208,14 +214,27 @@ apply the same rules, and anything they do not answer under them is counted.
    counted, except (fileio round 11) one regular file onto another in the same directory:
    JDK 25's atomic move is `rename(2)` alone, which replaces the target and cannot fail with
    `EXDEV` inside one directory (night-config's `REPLACE_ATOMIC` save moves `x.toml.new.tmp`
-   onto `x.toml`). Across directories (two file systems are possible) it stays counted. `Files.lines`, `walk` and `list` are lazy in the JDK and always counted. A whole-file
+   onto `x.toml`). Across directories (two file systems are possible) it stays counted, and
+   (round 11b) so does a cross-directory `ATOMIC_MOVE` onto a missing target: `rename(2)` fails
+   with `EXDEV` before it looks at the target, and nothing shows the sandbox's directories are
+   one file system. `Files.lines`, `walk` and `list` are lazy in the JDK and always counted. A whole-file
    read (`readString`, `readAllBytes`, `readAllLines`) of a directory is counted (JDK 25 throws
    `IOException: Is a directory`, an OS `strerror`); `readAllLines` splits as
    `BufferedReader.readLine` does (`\n`, `\r`, `\r\n`, no trailing empty line).
    `isExecutable` answers true for a directory, false for a missing path and false for a file
    the model created (the JDK creates files `0666 & ~umask`, never executable); a file only a
    jar seeds is the host's, with a mode the model does not know, and is counted.
-   `Files.write(path, lines)` is counted (it stored an empty file). **`IO_ANSWER_WRITES`** (`lib.rs`) is the switch: off, every create, write,
+   `Files.write(path, lines, [charset,] options)` (round 11b, ferrite-core's config save)
+   writes each element's `String.valueOf` and `\n` (JDK 25's `System.lineSeparator()` on
+   Linux) through a UTF-8 `BufferedWriter`, after the open its options make
+   (`newOutputStream`'s: only the default create-or-truncate open is answered). It is answered
+   for a JDK collection of `String`s and `null`s (written `"null"`) under UTF-8, and counted
+   otherwise, the file unknown from then on (JDK 25 truncated it before the first element): a
+   jar or library `Iterable` (its iterator is not the JDK's), any other element (another
+   `CharSequence`, or a non-`CharSequence` the JDK's `checkcast` rejects), a lone surrogate
+   (the encoder throws), another charset. HotSpot's `Models` sends the lines' text to the
+   interpreter's same `Files.write` (`VfsCalls.writeLines`). Round 4 counted every such call (it
+   had stored an empty file). **`IO_ANSWER_WRITES`** (`lib.rs`) is the switch: off, every create, write,
    move, delete and open for writing is counted on both runtimes, and the model answers reads
    only.
 4. **One stream, nothing else.** While any stream is open on a file (a reader or writer of
@@ -231,8 +250,25 @@ apply the same rules, and anything they do not answer under them is counted.
    file; only the reader's own later reads differ (the new bytes, from its old position). So
    the open **retires** those readers (`Runtime::io_retire_readers_on`, HotSpot's
    `stream_write_open`): every later call on them is counted, and they no longer hold the file.
-   A writer still holds its file against any open, and a whole-file write (`Files.writeString`)
-   under a reader stays counted. Every interpreter
+   Round 11b: the readers are retired only once the open succeeds (`io_open_writer`), so an open
+   its options refuse (`Files.newOutputStream(p, READ)`) leaves them readable. Retiring drops
+   each reader's text, position and `Scanner` (with every wrapper over it), and the consumers
+   that read a reader's text without being `java.io` members, which the file gate never sees
+   (Gson's `fromJson(Reader, Class)` and `fromJson(Reader, TypeToken)`, `JsonParser`'s
+   `parseReader`/`parse(Reader)`, the text-wrapper allow-list), read it only through
+   `Runtime::io_reader_text`: a retired, closed or counted reader, or one at an unknown
+   position, has none, and the call is counted. Round 11 handed Gson the pre-write text. The
+   one call a retired reader answers is `close` (and its wrapper's): JDK 25's reader `close`
+   changes nothing in the file, so it is exact and sets no epoch.
+   Round 11b (ferrite-core: `props.load(Files.newInputStream(p))`, never closed, then
+   `Files.write(p, lines)`): a **whole-file write** (`Files.write`, `Files.writeString`) is an
+   open, a write and a close, and goes ahead over a file only readers hold as a write-open
+   does (`Runtime::io_write_open`; HotSpot's `HostContext::whole_file_write_over_readers`
+   before `Boundary.model` would count it). The readers retire once it went through, stored or
+   counted (`open_options::invoke_files`, the sandbox's `model_answer`); one the JDK refuses
+   before it opens the file (`READ`) leaves them readable. Round 11 had counted it, and the
+   counted write set the epoch: every config read of the pack after ferrite-core's was counted.
+   A writer still holds its file against any open and any whole-file write. Every interpreter
    stream registers through `Runtime::io_register_stream`; HotSpot's carry their tables
    across collection points. A wrapper (`BufferedReader` over a `FileReader`, `PrintWriter`
    over a `FileOutputStream`) is one stream with what it wraps (`Runtime::io_link_wrapper`),
@@ -263,7 +299,10 @@ apply the same rules, and anything they do not answer under them is counted.
    `?poisoned:<marker>` row): every later call on it is counted. A read-only chain left open
    (round 11) changed nothing in its file, so it leaves an `?open-reader:<path>` row instead:
    the file stays known, every call naming it is still counted under rule 4, and a later
-   write-open retires the row as above. HotSpot's streams are Java
+   write-open retires the row as above. A stream's `io_paths` row outlives its invocation but
+   its closed state does not, so rule 4 sees an earlier invocation's stream only if it was left
+   open (its `?poisoned:` row, round 11b): a writer opened and closed in an earlier invocation
+   holds nothing. HotSpot's streams are Java
    objects whose session keeps their tables, so they stay exact; a stream Java collects before
    it was closed leaves its file unknown (a writer's JDK buffer flushed some of it, in 8192-byte
    blocks); a reader collected unclosed leaves the same `?open-reader:<path>` row (round 11), so
@@ -494,7 +533,10 @@ call before the interpreter sees it.
     exception lands); a byte above 0x7f or a byte array into a `ByteArrayOutputStream` or
     `PrintStream` (their sinks keep text); a `null` string written to any writer but the two
     encoders (each class answers its own way); `Properties.load` from a closed, counted or
-    already-read stream.
+    already-read stream; a `null` array read or written through a byte stream (JDK 25's NPE is
+    the JVM's helpful one, naming the JDK method's local: counted at the top of `invoke_io`,
+    by `closed_channel_write` and by HotSpot's `stream_call`; round 11b made the file-stream
+    `write` arms behind that check count a `null` array too, where they threw a bare NPE).
   - **Every counted stream primitive is refused (review round 9).** Also on a JDK filter's
     forwarded call (counted under `InputStream`), on the opaque-argument path (a mod's filter
     reading into an opaque buffer), and on `StreamTokenizer.nextToken`. An in-memory sink
@@ -552,7 +594,8 @@ call before the interpreter sees it.
   constructor still makes its stand-in; every call on that stream is counted too
   (`bridge::State::counted_streams`). The whole-file `Files`/`File` models run through the
   interpreter's gate in their own runtime; `Boundary.model` counts a whole-file call under a
-  stream the session holds open before it gets there (rule 4).
+  stream the session holds open before it gets there (rule 4), but for a whole-file write
+  over a file only readers hold, which goes ahead and retires them (round 11b).
 - *Interpreter.* `Files.newOutputStream(p).write(int)` (`OutputStream#write(I)V`) writes the
   byte at the stream's position, as the bulk writes do.
 - **Sessions.** `FileStreams`' collected-marker queue is JVM-wide, and a JVM can host one

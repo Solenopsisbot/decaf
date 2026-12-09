@@ -548,6 +548,7 @@ struct StreamTables {
     io_channel_streams: BTreeSet<String>,
     io_writers: BTreeMap<String, String>,
     io_closed: BTreeSet<String>,
+    io_retired_readers: BTreeSet<String>,
     io_writer_bytes: BTreeMap<String, Vec<u8>>,
     io_stream_positions: BTreeMap<String, usize>,
     io_writer_charsets: BTreeMap<String, String>,
@@ -567,6 +568,7 @@ macro_rules! stream_tables {
             io_channel_streams,
             io_writers,
             io_closed,
+            io_retired_readers,
             io_writer_bytes,
             io_stream_positions,
             io_writer_charsets,
@@ -673,6 +675,7 @@ impl Runtime<'_, StdHost> {
         self.io_touched_streams.remove(marker);
         self.io_channel_streams.remove(marker);
         self.io_closed.remove(marker);
+        self.io_retired_readers.remove(marker);
         self.io_stream_positions.remove(marker);
         self.io_writer_sinks.remove(marker);
         self.counted_text_objects.remove(marker);
@@ -1172,13 +1175,36 @@ impl HostContext<'_, '_> {
         self.stream_open_on(&path, None)
     }
 
-    /// H6 review round 2: whether a whole-file `Files`/`File` change at `path` lands under a
-    /// stream this session holds open. Java's stream keeps its own position (and, for a
-    /// reader, reads what the change left), where the model's stream holds its own copy and
-    /// a writer's sink would put that copy back at `close`. The file is unknown from now on,
-    /// and the caller counts the change. The sandbox runs whole-file models in a runtime of
-    /// their own ([`HostSession::with_host_io`]), which sees the streams' paths but not
+    /// Fileio round 11b (ferrite-core's config save over the input stream it never closed):
+    /// whether a whole-file write (`Files.write`, `Files.writeString`) at `path` goes ahead
+    /// under rule 4 because only readers hold the file (`Runtime::io_only_readers_open_on`),
+    /// as a write-open does ([`Self::stream_write_open`]). A whole-file write is an open, a
+    /// write and a close; on Linux a read descriptor changes nothing it does to the file.
+    ///
+    /// H6 review round 2, for every other whole-file change
+    /// ([`Self::whole_file_change_under_stream`]): Java's stream keeps its own position (and,
+    /// for a reader, reads what the change left), where the model's stream holds its own copy
+    /// and a writer's sink would put that copy back at `close`. The file is unknown from then
+    /// on, and the caller counts the change. The sandbox runs whole-file models in a runtime
+    /// of their own ([`HostSession::with_host_io`]), which sees the streams' paths but not
     /// their sinks, so this check is the session's.
+    pub fn whole_file_write_over_readers(&self, path: &str) -> bool {
+        let path = host_path::sandbox_canonical(path);
+        self.stream_open_on(&path, None) && self.runtime.io_only_readers_open_on(&path, None)
+    }
+
+    /// Fileio round 11b: the whole-file write [`Self::whole_file_write_over_readers`] let go
+    /// ahead went through (stored or counted): the readers over `path` retire, as the
+    /// interpreter's `open_options::invoke_files` retires its own
+    /// (`Runtime::io_retire_readers_after_whole_write`). What they would read next is the new
+    /// file.
+    pub fn retire_readers_after_whole_write(&mut self, path: &str) {
+        let path = host_path::sandbox_canonical(path);
+        self.runtime.io_retire_readers_after_whole_write(&path);
+    }
+
+    /// H6 review round 2: whether a whole-file `Files`/`File` change at `path` lands under a
+    /// stream this session holds open (see the comment above [`Self::whole_file_write_over_readers`]).
     pub fn whole_file_change_under_stream(&mut self, path: &str) -> bool {
         let path = host_path::sandbox_canonical(path);
         if !self.stream_open_on(&path, None) {

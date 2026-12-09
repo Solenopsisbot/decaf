@@ -170,7 +170,13 @@ final class Models {
                 Object arg = args[i];
                 if (arg instanceof CharSequence s) payload = s.toString();
                 else if (arg instanceof byte[] bytes) payload = Base64.getEncoder().encodeToString(bytes);
-                else if (name.equals("write") && arg instanceof Iterable<?>) continue;
+                else if (i == 1 && name.equals("write") && desc.startsWith("(Ljava/nio/file/Path;Ljava/lang/Iterable;")) {
+                    // Fileio round 11b (ferrite-core's config save): the lines (operand 1 only;
+                    // the charset and the option array follow) go to the model as the text JDK
+                    // 25 writes (`lines`), or the call is counted.
+                    payload = arg instanceof Iterable<?> lines ? lines(lines) : null;
+                    if (payload == null) return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
+                }
                 else if (arg == StandardCharsets.UTF_8) continue;
                 else if (arg instanceof java.nio.charset.Charset) {
                     // Another charset is not modelled: counted, answering the counted call's
@@ -240,6 +246,36 @@ final class Models {
             return result == null ? null : Path.of((String) result);
         }
         throw Bridge.refuse(owner + "#" + name + desc);
+    }
+
+    /**
+     * Fileio round 11b: the text JDK 25's {@code Files.write(Path, Iterable, [Charset,] ..)}
+     * writes for {@code lines}: each element's {@code String.valueOf} and
+     * {@code System.lineSeparator()} ({@code \n}: the sandbox is Linux), or {@code null} (the
+     * call is counted) where the model's answer could differ: an {@code Iterable} that is not a
+     * JDK class (iterating it runs a mod's or a library's code), an element that is neither a
+     * {@code String} nor {@code null} (another {@code CharSequence}, or the JDK's
+     * {@code checkcast} failing), or a lone surrogate (JDK 25's UTF-8 encoder reports it after
+     * the open truncated the file). The interpreter answers the same lines on the same terms
+     * ({@code Runtime::io_files_write_lines}, through {@code VfsCalls.writeLines}).
+     */
+    private static String lines(Iterable<?> lines) {
+        if (lines.getClass().getClassLoader() != null) return null;
+        StringBuilder text = new StringBuilder();
+        for (Object line : lines) {
+            if (line != null && !(line instanceof String)) return null;
+            String s = String.valueOf(line);
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (Character.isHighSurrogate(c) && i + 1 < s.length() && Character.isLowSurrogate(s.charAt(i + 1))) {
+                    i++;
+                } else if (Character.isSurrogate(c)) {
+                    return null;
+                }
+            }
+            text.append(s).append('\n');
+        }
+        return text.toString();
     }
 
     /**

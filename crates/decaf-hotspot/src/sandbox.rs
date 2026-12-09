@@ -358,10 +358,18 @@ fn model_answer(
         // (round 4, rule 4: any operation on a path a stream holds open). Every path operand
         // is checked, so `move` and `copy` mark both ends.
         let change = whole_file_change(call);
+        // Fileio round 11b: a whole-file write over a file only readers hold goes ahead
+        // (rule 4, `HostContext::whole_file_write_over_readers`); its readers retire below.
+        let write = call.owner == "java/nio/file/Files"
+            && matches!(call.name.as_str(), "write" | "writeString");
         let mut under = false;
+        let mut retire = Vec::new();
         for text in path_operands(call, &values) {
             let mut ctx = s.model_context();
-            under |= if change {
+            under |= if write && ctx.whole_file_write_over_readers(text) {
+                retire.push(text.to_owned());
+                false
+            } else if change {
                 ctx.whole_file_change_under_stream(text)
             } else {
                 ctx.stream_open_on_path(text)
@@ -373,6 +381,20 @@ fn model_answer(
                 .host()
                 .unknown_operand_call(call)
                 .map(|value| Answer::Value(counted_path(call, text.as_deref(), value)));
+        }
+        if !retire.is_empty() {
+            let result = s
+                .with_host_io(|host| answer(host, call, values))
+                .and_then(|answer| answer);
+            // Stored or counted, the write went through; the JDK's own exception (`READ`,
+            // a directory) left the file and its readers as they were.
+            if result.is_ok() {
+                let mut ctx = s.model_context();
+                for path in &retire {
+                    ctx.retire_readers_after_whole_write(path);
+                }
+            }
+            return result;
         }
     }
     if files {
@@ -1219,14 +1241,19 @@ fn vfs_helper(
     let (name, descriptor) = match call.name.as_str() {
         "list" => ("list", "(Ljava/nio/file/Path;)Ljava/util/List;"),
         "readAllBytes" => ("readBytes", "(Ljava/nio/file/Path;)Ljava/lang/String;"),
-        // Round 4 (review round 3, M3): `Files.write(path, lines)` wrote an empty file here,
-        // as `Models` does not send the lines. Counted (and the epoch set) instead.
+        // Fileio round 11b: `Files.write(path, lines, ..)`. `Models` sends the text JDK 25
+        // writes for the lines (or counted the call); `VfsCalls.writeLines` cuts it back into
+        // lines for the interpreter's own `Files.write` (`Runtime::io_files_write_lines`), with
+        // the options' flags. (Round 4 counted it: it had written an empty file.)
         "write"
             if call
                 .descriptor
                 .starts_with("(Ljava/nio/file/Path;Ljava/lang/Iterable;") =>
         {
-            return host.unknown_operand_call(call).map(Some);
+            (
+                "writeLines",
+                "(Ljava/nio/file/Path;Ljava/lang/String;I)Ljava/nio/file/Path;",
+            )
         }
         "writeString" | "write" => {
             let name =
@@ -2309,10 +2336,6 @@ mod tests {
                         "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
                         1,
                     ),
-                    (
-                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
-                        1,
-                    ),
                 ],
                 None,
             ),
@@ -2328,15 +2351,9 @@ mod tests {
                 ],
                 None,
             ),
-            (
-                "r3BufferedReader",
-                "one,two,null|opened",
-                &[(
-                    "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
-                    1,
-                )],
-                None,
-            ),
+            // Round 11b: a whole-file write under a reader goes ahead and retires it (rule 4),
+            // here and in `r3UnderStreams`; review round 3 had counted it.
+            ("r3BufferedReader", "one,two,null|opened", &[], None),
             (
                 "r3Reflection",
                 "decaf.rt.Refused|opened|opened|opened|decaf.rt.Refused",
@@ -2358,6 +2375,34 @@ mod tests {
                 None,
             ),
             ("r3ChannelByte", "[65, -128, 66, -61]", &[], Some(&[])),
+            // Fileio round 11b: `Properties.store` writes the host's clock (counted on both
+            // sides), and a null array written to a raw file stream (counted on both sides).
+            // Not last: the tick scenarios after the table run on its last row's marks.
+            (
+                "r11bPropertiesStore",
+                "stored",
+                &[(
+                    "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                    1,
+                )],
+                Some(&[(
+                    "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                    1,
+                )]),
+            ),
+            ("r11bWriteLines", "a = 1|b|", &[], Some(&[])),
+            (
+                "r11bWriteLinesOverLeakedReader",
+                "# c|a = false|",
+                &[],
+                Some(&[]),
+            ),
+            (
+                "r11bNullWrite",
+                "wrote",
+                &[("java/io/OutputStream#write([B)V", 1)],
+                Some(&[("java/io/OutputStream#write([B)V", 1)]),
+            ),
             // Fileio round 11 (JDK 25 in FileProbe's comments): listings with no order to
             // choose, a write-open over a reader never closed, and night-config's explicit
             // default open options, exactly on both sides.
@@ -3189,7 +3234,9 @@ mod tests {
             ("reflectFiles", "null"),
             ("reflectThread", "continued"),
             ("fileLatin", "null"),
-            ("fileWriteLines", ""),
+            // Fileio round 11b: `Files.write(path, lines)` is exact on both runtimes (JDK 25:
+            // each line and `\n`). Round 4 counted it.
+            ("fileWriteLines", "a\nb\n"),
             ("fileExistsNoFollow", "true"),
             ("defaultBeansEvent", "true"),
             ("defaultXmlFactory", "true"),
@@ -3238,33 +3285,6 @@ mod tests {
                     s.refusals[refused..].to_vec(),
                 )
             });
-            if method == "fileWriteLines" {
-                // Round 4 (R3-M3): `Files.write(path, lines)` is counted on both runtimes (the
-                // model stored an empty file; JDK 25 reads back "a\nb\n"), so the read after it
-                // is counted too: HotSpot refuses that counted `String` at its return, and the
-                // interpreter hands back its placeholder.
-                let read = "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;";
-                let counts = vec![
-                    (read.to_owned(), 1),
-                    (
-                        "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;"
-                            .to_owned(),
-                        1,
-                    ),
-                ];
-                assert_eq!(
-                    actual,
-                    Err(format!("decaf.rt.Refused: {}", refused_at(read)))
-                );
-                assert_eq!(refusals, [refused_at(read)]);
-                assert!(
-                    matches!(&reference, Ok(Value::Host(handle)) if handle.kind() == HostKind::UnknownValue),
-                    "{reference:?}"
-                );
-                assert_eq!(hotspot_counts, counts);
-                assert_eq!(interpreter_counts, counts);
-                continue;
-            }
             if method == "date" {
                 assert_eq!(actual, Ok(Some("0".into())));
                 assert_eq!(hotspot_counts, [("java/util/Date#<init>()V".into(), 1)]);

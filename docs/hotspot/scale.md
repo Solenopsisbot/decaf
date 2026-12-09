@@ -2264,6 +2264,28 @@ worldweaver's `CherryFoliagePlacerMixin`, whose bootstrap injector counts `IntPr
 the JVM starts; without the worldweaver cluster (194 mods), from a counted `AbstractModMetadata#getCustomValue` early in
 the JVM's own selection (Fabric Loader API). Either way the next fixes are those two clusters, not fileio.
 
+*Update, fileio round 11b (`hotspot-fileio-r11` on `hotspot` at `69417ef6e`, realpack-r5b merged; 200-pack greedy
+phase only, untimed; raw result `greedy-r11b.json`):* realpack-r5 answers `getCustomValue`, so ferrite-core's config
+plugin got as far as saving its config: `props.load(Files.newInputStream(p))` (a stream it never closes), then
+`Files.write(p, lines)`. That write was counted and set the epoch, and the greedy run fell from 181 to 174
+(`greedy-r5.json`, `greedy-r5b.json`). Round 11b models `Files.write(Path, Iterable, ..)` and lets a whole-file write go
+ahead over a file only readers hold (rule 4, [sandbox.md](sandbox.md)). **Greedy keeps 185** (the same set on a
+throwaway merge with realpack-r5 alone):
+
+- against realpack-r5b's 174, the ten mods lost behind ferrite-core are back (controlify, debugify,
+  fusion-connected-textures, ksyxis, lithium, modernfix-mvus, neruina, notenoughcrashes, spark,
+  supermartijn642s-core-lib), plus rechiseled, which needs supermartijn642s-core-lib; nothing is lost;
+- against realpack-r4's 181, ferrite-core, libjf, respackopts, supermartijn642s-core-lib and rechiseled are gained, and
+  distanthorizons is lost. That is not fileio: distanthorizons' config plugin calls a counted
+  `ThreadPoolExecutor#execute` (tier Other, so it sets the epoch) before ferrite-core's plugin, so ferrite-core's
+  `Files#newInputStream` is counted and its `InputStream#read` refused at selection. Greedy adds ferrite-core first, so
+  distanthorizons is the mod dropped. Each alone boots.
+- vmp-fabric now gets past its config file (`Files.newOutputStream(p, CREATE, TRUNCATE_EXISTING)`, answered since
+  round 11; its `Properties.store` is counted on both runtimes, since it writes the host clock). Launched with its
+  dependencies, it stops in Mixin selection on log4j: `instanceof LoggerContext` on a counted
+  `LogManager#getContext(Z)`. In the greedy pack it stops earlier, on a counted `CustomValue#getType` (Fabric Loader
+  API). Neither is fileio.
+
 ### Reproduce
 
 ```bash

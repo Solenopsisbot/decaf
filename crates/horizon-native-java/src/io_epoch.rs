@@ -481,7 +481,13 @@ impl<H: Host> Runtime<'_, H> {
         if self.io_mod_class_marker(marker) {
             return false;
         }
-        if self.scanners.contains_key(marker) || self.string_readers.contains_key(marker) {
+        // Fileio round 11b (B1): a reader a write-open retired lost its text and scanner rows
+        // (`Runtime::io_retire_readers_on`), but is still the stream the model built: a read on
+        // it is counted, and stays file-inert as it was before the retirement.
+        if self.scanners.contains_key(marker)
+            || self.string_readers.contains_key(marker)
+            || self.io_retired_by_write_open(marker)
+        {
             return true;
         }
         let root = self.io_stream_root(marker);

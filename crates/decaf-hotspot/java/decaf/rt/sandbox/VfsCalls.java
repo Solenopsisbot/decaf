@@ -20,6 +20,23 @@ final class VfsCalls {
         return Files.writeString(path, text, StandardCharsets.UTF_8, options(flags));
     }
 
+    /**
+     * Fileio round 11b: {@code Files.write(path, lines, options)} for the lines {@code Models}
+     * joined into {@code text}, each followed by {@code \n}. Cutting the text after each
+     * {@code \n} gives lines whose writes are the same text, whatever line breaks the mod's own
+     * elements held.
+     */
+    static Path writeLines(Path path, String text, int flags) throws IOException {
+        java.util.List<String> lines = new java.util.ArrayList<>();
+        int start = 0;
+        while (start < text.length()) {
+            int end = text.indexOf('\n', start);
+            lines.add(text.substring(start, end));
+            start = end + 1;
+        }
+        return Files.write(path, lines, options(flags));
+    }
+
     static Path writeBytes(Path path, String base64, int flags) throws IOException {
         return Files.write(path, Base64.getDecoder().decode(base64), options(flags));
     }

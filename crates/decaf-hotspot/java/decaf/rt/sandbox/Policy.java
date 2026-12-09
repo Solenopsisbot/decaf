@@ -306,8 +306,15 @@ final class Policy {
             };
             case "java/util/ResourceBundle" -> name.equals("getBundle") || name.equals("clearCache")
                     ? Action.COUNT : Action.PASS;
-            case "java/util/Properties" ->
-                    name.equals("loadFromXML") ? Action.COUNT : Action.PASS;
+            // Fileio round 11b: `store` (and the deprecated `save`, which calls it) writes
+            // `#` + `new Date().toString()`, the host's clock in the host's time zone, unless
+            // `java.properties.date` is set. `Date#toString`, `Instant.now` and
+            // `ZoneId.systemDefault` are counted, so this is too, as the interpreter counts it.
+            // `storeToXML` writes no date and stays the JDK's own.
+            case "java/util/Properties" -> switch (name) {
+                case "loadFromXML", "store", "save" -> Action.COUNT;
+                default -> Action.PASS;
+            };
             case "java/util/stream/StreamSupport" -> Action.MODEL;
             case "java/util/stream/Gatherers" -> name.equals("mapConcurrent") ? Action.COUNT : Action.PASS;
             case "java/awt/image/BufferedImage" -> name.equals("getGraphics") || name.equals("createGraphics")

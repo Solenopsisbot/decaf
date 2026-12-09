@@ -190,7 +190,9 @@ impl<H: Host> Runtime<'_, H> {
             Value::Ref(Some(text)) if !reader => Some(text.clone()),
             value if reader => crate::runtime::jar_object::object_key(value)
                 .or_else(|| crate::runtime::expect_ref(value).map(String::as_str))
-                .and_then(|marker| self.string_readers.get(marker))
+                // Fileio round 11b (B1): `None` (the call is counted) for a retired, closed
+                // or counted reader.
+                .and_then(|marker| self.io_reader_text(marker))
                 .cloned(),
             _ => None,
         }

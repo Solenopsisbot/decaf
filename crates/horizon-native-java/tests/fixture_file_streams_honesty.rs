@@ -349,7 +349,8 @@ fn round3_answers_as_java25_or_counts() {
         // H2: an appending FileOutputStream.
         ("java/io/FileOutputStream#<init>(Ljava/io/File;Z)V", 1),
         ("java/io/FileOutputStream#<init>(Ljava/lang/String;)V", 2),
-        // H6: the reader's read after a whole-file write under it.
+        // H6: the reader's read after a whole-file write under it (round 11b: the write
+        // retired the reader).
         ("java/io/FileReader#read()I", 1),
         // H3: a regular file as a directory.
         ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
@@ -380,11 +381,12 @@ fn round3_answers_as_java25_or_counts() {
             "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
             5,
         ),
-        // H2 under the counted stream, H6 under the reader; round 4: H5's `READ` option
-        // check (under the epoch) and its replacing write (rule 3: an unknown target).
+        // H2 under the counted stream; round 4: H5's `READ` option check (under the epoch)
+        // and its replacing write (rule 3: an unknown target). Round 11b: H6's write under the
+        // reader goes ahead and retires it (rule 4); the reader's read after it is counted.
         (
             "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
-            4,
+            3,
         ),
     ]
     .into_iter()
@@ -1855,19 +1857,20 @@ fn round11_write_open_over_a_reader_and_atomic_saves_are_exact() {
         "outputStreamWrite",
         "writerOptions",
         "atomicSibling",
+        "readerThenWriteString",
     ] {
         round11_exact(probe);
     }
 }
 
 /// Still counted: the retired reader's own read (JDK 25 reads the new bytes from its old
-/// position), a writer open over a writer, a whole-file write under a reader, and an atomic
-/// move across folders (`EXDEV` is possible there).
+/// position), a writer open over a writer, and an atomic move across folders (`EXDEV` is
+/// possible there). Round 11b: a whole-file write under a reader (`readerThenWriteString`) is
+/// answered, as a write-open is; see `round11b_whole_file_writes_over_a_leaked_reader_are_exact`.
 #[test]
 fn round11_retired_readers_and_other_holders_count() {
     round11_counts("readerAfterWriter", "java/io/FileInputStream#read");
     round11_counts("writerThenWriter", "java/io/FileOutputStream#<init>");
-    round11_counts("readerThenWriteString", "java/nio/file/Files#writeString");
     round11_counts("atomicAcross", "java/nio/file/Files#move");
 }
 
@@ -1891,4 +1894,234 @@ fn round11_reader_left_open_across_invocations() {
         times(&counted, "java/nio/file/Files#readString") >= 1,
         "{texts:?} {counted:?}"
     );
+}
+
+const ROUND11B: &str = include_str!("fixtures/file-streams-honesty/demo/Round11b.java");
+const ROUND11B_ORACLE: &str = include_str!("fixtures/file-streams-honesty/java25-round11b.txt");
+const ROUND11B_GSON: &str = include_str!("fixtures/file-streams-honesty/demo/Round11bGson.java");
+
+/// Signature-only copies of the gson-2.14.0 members `Round11bGson` calls. Only `demo/` goes
+/// into the fixture jar, so every Gson call reaches the runtime's model.
+const ROUND11B_GSON_STUBS: &[(&str, &str)] = &[
+    (
+        "com/google/gson/Gson.java",
+        r#"package com.google.gson;
+public class Gson {
+    public Gson() {}
+    public <T> T fromJson(java.io.Reader reader, Class<T> type) { return null; }
+    public <T> T fromJson(java.io.Reader reader, com.google.gson.reflect.TypeToken<T> type) { return null; }
+}
+"#,
+    ),
+    (
+        "com/google/gson/JsonElement.java",
+        "package com.google.gson; public abstract class JsonElement {}",
+    ),
+    (
+        "com/google/gson/JsonParser.java",
+        r#"package com.google.gson;
+public final class JsonParser {
+    @Deprecated public JsonParser() {}
+    public static JsonElement parseReader(java.io.Reader reader) { return null; }
+    @Deprecated public JsonElement parse(java.io.Reader reader) { return null; }
+}
+"#,
+    ),
+    (
+        "com/google/gson/reflect/TypeToken.java",
+        "package com.google.gson.reflect; public class TypeToken<T> { protected TypeToken() {} }",
+    ),
+];
+
+/// Fileio round 11b (`Round11b.java`, `Round11bGson.java`): as [`round11`], for `class`.
+fn round11b(class: &str, ticks: &[&str]) -> (Vec<String>, Vec<(String, usize)>) {
+    let mut sources = vec![
+        ("demo/Round11b.java", ROUND11B),
+        ("demo/Round11bGson.java", ROUND11B_GSON),
+    ];
+    sources.extend_from_slice(ROUND11B_GSON_STUBS);
+    let f = javac_fixture::Fixture::build("file-streams-honesty-11b", &sources);
+    let mut host = f.jar.seed_host(StdHost::new());
+    let texts = ticks
+        .iter()
+        .map(|name| {
+            match f.jar.invoke_method_with_args(
+                class,
+                name,
+                "()Ljava/lang/String;",
+                None,
+                &[],
+                &mut host,
+            ) {
+                Ok(value) => text(value),
+                Err(error) => format!("refused: {error}"),
+            }
+        })
+        .collect();
+    (texts, host.unknown_host_calls())
+}
+
+/// JDK 25's answer for `name` (java25-round11b.txt).
+fn round11b_oracle(name: &str) -> &'static str {
+    ROUND11B_ORACLE
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no oracle line for {name}"))
+}
+
+/// Assert `demo.Round11b`'s `ticks`, in a row on one host, answer JDK 25's texts with nothing
+/// counted.
+fn round11b_exact(ticks: &[&str]) {
+    let (texts, counted) = round11b("demo/Round11b", ticks);
+    let oracle: Vec<&str> = ticks.iter().map(|tick| round11b_oracle(tick)).collect();
+    assert_eq!(texts, oracle, "{ticks:?}: {counted:?}");
+    assert_eq!(counted, vec![], "{ticks:?}");
+}
+
+/// Assert `probe` of `class` alone counted `call` (a prefix) at least once.
+fn round11b_counts(class: &str, probe: &str, call: &str) {
+    let (texts, counted) = round11b(class, &[probe]);
+    assert!(times(&counted, call) >= 1, "{probe}: {texts:?} {counted:?}");
+}
+
+/// B1: a write-open over a `FileReader` retires the reader. Gson's `fromJson(Reader, ..)` (both
+/// overloads) and `JsonParser`'s `parseReader`/`parse(Reader)` are no `java.io` members, so the
+/// file gate never sees them: they ask `Runtime::io_reader_text`, which refuses a retired
+/// reader, and count the read. Round 11 gave the pre-write `{"v":1}` with nothing counted where
+/// JDK 25 reads `{"v":2}`. The control (no write-open) stays exact.
+#[test]
+fn round11b_gson_and_json_parser_count_a_retired_reader() {
+    let (texts, counted) = round11b("demo/Round11bGson", &["open"]);
+    assert_eq!(texts, vec!["1"], "{counted:?}");
+    assert_eq!(counted, vec![]);
+    for (probe, call) in [
+        (
+            "fromJsonClass",
+            "com/google/gson/Gson#fromJson(Ljava/io/Reader;Ljava/lang/Class;)",
+        ),
+        (
+            "fromJsonToken",
+            "com/google/gson/Gson#fromJson(Ljava/io/Reader;Lcom/google/gson/reflect/TypeToken;)",
+        ),
+        (
+            "parseReader",
+            "com/google/gson/JsonParser#parseReader(Ljava/io/Reader;)",
+        ),
+        (
+            "parseInstance",
+            "com/google/gson/JsonParser#parse(Ljava/io/Reader;)",
+        ),
+    ] {
+        let (texts, counted) = round11b("demo/Round11bGson", &[probe]);
+        assert!(times(&counted, call) >= 1, "{probe}: {texts:?} {counted:?}");
+        assert!(
+            !["1", "{v=1}", "{\"v\":1}"].contains(&texts[0].as_str()),
+            "{probe} read the retired reader's old text: {texts:?}"
+        );
+    }
+}
+
+/// B2 and NB5: a null array written to a raw file stream is counted. JDK 25's NPE is the JVM's
+/// helpful one, naming the parameter (`"b"`, or `"bs"` for `ChannelOutputStream`'s range
+/// write), which the model does not build; round 11 threw a bare NPE with nothing counted.
+#[test]
+fn round11b_null_array_writes_to_file_streams_count() {
+    round11b_counts(
+        "demo/Round11b",
+        "nullWriteChannel",
+        "java/io/OutputStream#write([B)V",
+    );
+    round11b_counts(
+        "demo/Round11b",
+        "nullWritePlain",
+        "java/io/FileOutputStream#write([B)V",
+    );
+    round11b_counts(
+        "demo/Round11b",
+        "nullWriteRange",
+        "java/io/OutputStream#write([BII)V",
+    );
+}
+
+/// NB2: a write-open its options refuse (`READ`) retires nothing; the reader goes on reading
+/// exactly. NB3: `close` of a retired reader (and of the wrapper over one) is answered and sets
+/// no epoch, so the whole-file read after it is answered too.
+#[test]
+fn round11b_refused_open_and_retired_close_are_exact() {
+    round11b_exact(&["refusedOpenKeepsReader"]);
+    round11b_exact(&["closeRetiredReader"]);
+}
+
+/// NB4: an atomic move across folders is counted whatever its target is (`rename(2)` fails
+/// with `EXDEV` across file systems before it looks at the target).
+#[test]
+fn round11b_atomic_move_across_folders_onto_a_missing_target_counts() {
+    round11b_counts(
+        "demo/Round11b",
+        "atomicAcrossMissing",
+        "java/nio/file/Files#move",
+    );
+}
+
+/// NB1: a writer an earlier invocation opened and closed holds nothing in a later one. Its
+/// `io_paths` row outlives the invocation; `io_closed` does not. The later invocation's
+/// write-open over a file only its own reader holds is answered.
+#[test]
+fn round11b_closed_writer_from_an_earlier_invocation_holds_nothing() {
+    round11b_exact(&["closedWriter", "readerThenWriterAfterClosedWriter"]);
+}
+
+/// ferrite-core saves its config with `Files.write(Path, Iterable, ..)`. JDK 25 writes each
+/// element's `String.valueOf` and `\n` through a UTF-8 encoder, after the default
+/// create-or-truncate open: exact, and the reads after it are answered (round 4 counted the
+/// write, which set the epoch and refused every later plugin's config read).
+#[test]
+fn round11b_files_write_lines_is_exact() {
+    for probe in ["writeLines", "writeLinesCharset", "writeLinesEmpty"] {
+        round11b_exact(&[probe]);
+    }
+}
+
+/// ferrite-core's config save: `props.load(Files.newInputStream(p))`, whose stream is never
+/// closed, then `Files.write(p, lines)`. A whole-file write is an open, so the file gate's rule 4
+/// lets it go ahead over a file only readers hold (`Runtime::io_write_open`), as `writeString`
+/// too. A whole-file write JDK 25 refuses before it opens the file (`READ`) leaves the reader
+/// exact. Before, both writes were counted and set the epoch, and every later config read of
+/// the pack (lithium's) was counted.
+#[test]
+fn round11b_whole_file_writes_over_a_leaked_reader_are_exact() {
+    for probe in [
+        "writeLinesOverLeakedReader",
+        "writeStringOverLeakedReader",
+        "refusedWriteKeepsReader",
+    ] {
+        round11b_exact(&[probe]);
+    }
+}
+
+/// The reader a whole-file write went past retires: its next read is counted, never its old
+/// text's next byte (JDK 25 reads the new file).
+#[test]
+fn round11b_reader_after_a_whole_file_write_counts() {
+    round11b_counts(
+        "demo/Round11b",
+        "readerAfterWholeWrite",
+        "java/io/FileInputStream#read",
+    );
+}
+
+/// Still counted: an element that is not a `String` (a `StringBuilder`, an enum constant in a
+/// raw list: JDK 25 throws `ClassCastException`), another charset, an
+/// `APPEND` (`open_options`: the write happens unseen).
+#[test]
+fn round11b_files_write_lines_off_the_model_count() {
+    let write = "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;";
+    for probe in [
+        "writeLinesBuilder",
+        "writeLinesEnum",
+        "writeLinesLatin",
+        "writeLinesAppend",
+    ] {
+        round11b_counts("demo/Round11b", probe, write);
+    }
 }

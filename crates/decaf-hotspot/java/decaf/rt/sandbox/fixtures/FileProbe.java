@@ -624,8 +624,9 @@ public final class FileProbe {
     }
 
     /**
-     * Finding 6: a whole-file read or stat under an open writer, and a whole-file write under an
-     * open reader, are counted (JDK: the encoder flushes 8192 bytes on its own).
+     * Finding 6: a whole-file read or stat under an open writer is counted (JDK: the encoder
+     * flushes 8192 bytes on its own). Round 11b: a whole-file write under an open reader goes
+     * ahead and retires the reader (rule 4), as a write-open does.
      */
     public static String r3UnderStreams() throws Exception {
         Path w = Path.of("config/h6-fs-r3u.txt");
@@ -643,8 +644,9 @@ public final class FileProbe {
 
     /**
      * Finding 6: the buffered reader and writer are streams the session holds. A second stream
-     * under `newBufferedWriter`, and a whole-file write under `newBufferedReader`, are counted;
-     * lines read through `newBufferedReader` are the file's.
+     * under `newBufferedWriter` is counted; lines read through `newBufferedReader` are the
+     * file's. (A whole-file write under `newBufferedReader` was counted too, until round 11b's
+     * rule 4 let it retire the reader.)
      */
     public static String r3Buffered() throws Exception {
         Path p = Path.of("config/h6-fs-r3k.txt");
@@ -948,6 +950,61 @@ public final class FileProbe {
             w.write("a = 1");
         }
         return Files.readString(p);
+    }
+
+    /**
+     * Fileio round 11b: `Properties.store` writes `#` and the host's clock in the host's time
+     * zone (JDK 25, unless `java.properties.date` is set), so it is counted, as the interpreter
+     * counts it. The JDK's answer is "stored".
+     */
+    public static String r11bPropertiesStore() throws Exception {
+        Path p = Path.of("config/h6-fs-r11b-store.properties");
+        var props = new java.util.Properties();
+        props.setProperty("k", "v");
+        OutputStream out = Files.newOutputStream(p);
+        props.store(out, null);
+        return "stored";
+    }
+
+    /**
+     * Fileio round 11b (B2): a null array written to a raw file stream is counted on both sides
+     * (JDK 25: `NullPointerException: Cannot read the array length because "b" is null`).
+     */
+    public static String r11bNullWrite() throws Exception {
+        OutputStream out = Files.newOutputStream(Path.of("config/h6-fs-r11b-null.bin"));
+        try {
+            out.write((byte[]) null);
+        } catch (NullPointerException e) {
+            return "NPE";
+        }
+        return "wrote";
+    }
+
+    /**
+     * Fileio round 11b (ferrite-core's config save): {@code Files.write(path, lines)} writes each
+     * line and {@code \n} (JDK 25: "a = 1|b|"), exactly on both sides.
+     */
+    public static String r11bWriteLines() throws Exception {
+        Path p = Path.of("config/h6-fs-r11b-lines.properties");
+        Files.write(p, java.util.List.of("a = 1", "b"));
+        return Files.readString(p).replace("\n", "|");
+    }
+
+    /**
+     * Fileio round 11b, ferrite-core's config save: {@code props.load(Files.newInputStream(p))}
+     * never closes its stream, then {@code Files.write(p, lines)}. Rule 4: only that reader
+     * holds the file, so the write goes ahead (JDK 25: "# c|a = false|"), exactly on both sides.
+     */
+    public static String r11bWriteLinesOverLeakedReader() throws Exception {
+        Path p = Path.of("config/h6-fs-r11b-ferrite.properties");
+        Files.writeString(p, "a=false\n");
+        java.util.Properties props = new java.util.Properties();
+        props.load(Files.newInputStream(p));
+        java.util.List<String> lines = new java.util.ArrayList<>();
+        lines.add("# c");
+        lines.add("a = " + props.getProperty("a"));
+        Files.write(p, lines);
+        return Files.readString(p).replace("\n", "|");
     }
 
     private static String nullFailure(NullPointerException e) {

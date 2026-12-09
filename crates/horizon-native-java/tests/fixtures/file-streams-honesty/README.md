@@ -82,3 +82,16 @@ lines of `java25-round11.txt`, captured on JDK 25.0.4.1 under `unshare -rn` from
 rm -rf hon11
 "$J/javac" --release 21 demo/Round11.java && "$J/java" -cp . demo.Round11
 ```
+
+`Round11b.java` is fileio round 11b (the review of round 11: a null array written to a raw file
+stream, a write-open its options refuse, `close` of a retired reader, an atomic move across
+folders onto a missing target, a closed writer from an earlier invocation) and ferrite-core's
+config save (`Files.write(Path, Iterable, ..)`, also over the input stream it never closed). Each prints
+`probe=answer`, the lines of `java25-round11b.txt`, captured on JDK 25.0.4.1 under `unshare -rn`
+from an empty folder. `Round11bGson.java` reads a retired reader through Gson and `JsonParser`;
+the test compiles it against signature-only Gson copies and checks that each read is counted.
+Its answers on JDK 25.0.4.1 with the real gson-2.14.0 jar are in its comments.
+```sh
+rm -rf hon11b
+"$J/javac" --release 21 demo/Round11b.java && "$J/java" -cp . demo.Round11b
+```

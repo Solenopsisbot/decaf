@@ -266,7 +266,9 @@ impl<H: Host> Runtime<'_, H> {
         let Some(marker) = expect_ref(value) else {
             return false;
         };
-        if self.io_mod_class_marker(marker) || self.io_chain_counted(marker) {
+        // Fileio round 11b (B1): a closed reader, or one at an unknown position, holds no text
+        // the model knows either (`Runtime::io_reader_refused`).
+        if self.io_mod_class_marker(marker) || self.io_reader_refused(marker) {
             return false;
         }
         if self.string_readers.contains_key(marker) {
