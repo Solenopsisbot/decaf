@@ -163,6 +163,9 @@ fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<(Installation, JLongArray<'
         // The receiver that overrides the lane stub, a block position like the first.
         handle(HostKind::GameValue, "block-pos/7,2,3"),
     ];
+    // The session lives as long as the fixture holds its installation; install first so
+    // `install()` unconditionally resets `Bridge.IDS` before adopting the fixture's operands.
+    let installation = install(state);
     let mut ids = [0; 7];
     for (i, value) in values.into_iter().enumerate() {
         let obj = env
@@ -174,12 +177,9 @@ fn setup<'local>(env: &mut JNIEnv<'local>) -> Result<(Installation, JLongArray<'
             )
             .and_then(|v| v.l())
             .map_err(|e| e.to_string())?;
-        ids[i] = state
-            .adopt(env, &obj, value)
-            .map_err(|_| "adopt fixture operand")?;
+        ids[i] =
+            with(|state| state.adopt(env, &obj, value)).map_err(|_| "adopt fixture operand")?;
     }
-    // The session lives as long as the fixture holds its installation.
-    let installation = install(state);
     let out = env
         .new_long_array(ids.len() as i32)
         .map_err(|e| e.to_string())?;
@@ -1629,13 +1629,14 @@ public final class B4B5Scanner {
         }
 
         // 6. NB2: negative restartIndex throws IllegalArgumentException, removed EnumDesc is skipped cleanly.
+        Object switchTarget = new Object();
         try {
-            Carriers.typeSwitch(brig, -1, MethodHandles.lookup(), new Object[0]);
+            Carriers.typeSwitch(switchTarget, -1, MethodHandles.lookup(), new Object[0]);
             throw new AssertionError("NB2: negative restartIndex must throw IllegalArgumentException");
         } catch (IllegalArgumentException expected) {}
 
         var missing = Enum.EnumDesc.of(ClassDesc.of(SmallEnum.class.getName()), "REMOVED_CONSTANT");
-        int idx = Carriers.typeSwitch(brig, 0, MethodHandles.lookup(), new Object[] { missing, Object.class });
+        int idx = Carriers.typeSwitch(switchTarget, 0, MethodHandles.lookup(), new Object[] { missing, Object.class });
         if (idx != 1) {
             throw new AssertionError("NB2: expected fallback to Object.class at index 1, got " + idx);
         }
@@ -1656,6 +1657,109 @@ public final class B4B5Scanner {
         return carrier.getName();
     }
 
+    static Object savedS1Carrier;
+    static Object savedS1ExactShim;
+
+    public static void saveCrossSessionHandles(Object carrier, Object exactShim) {
+        savedS1Carrier = carrier;
+        savedS1ExactShim = exactShim;
+    }
+
+    public static void checkStaleCrossSessionRefused() {
+        // R7 B4(b): stale Session-1 UnknownClassCarrier must refuse on getClass/checkcast/instanceof
+        // (never short-circuiting as HostKind::JarObject and leaking decaf.impl.carrier.*).
+        boolean threwGetClass = false;
+        try {
+            Carriers.checkGetClass(savedS1Carrier);
+        } catch (Refused expected) {
+            threwGetClass = true;
+        }
+        if (!threwGetClass) {
+            throw new AssertionError("R7 B4b: stale Session-1 carrier checkGetClass did not refuse");
+        }
+        boolean threwCheckCast = false;
+        try {
+            Carriers.checkCast(savedS1Carrier, "net/minecraft/world/LeafShim");
+        } catch (Refused expected) {
+            threwCheckCast = true;
+        }
+        if (!threwCheckCast) {
+            throw new AssertionError("R7 B4b: stale Session-1 carrier checkCast did not refuse");
+        }
+        boolean threwInstanceOf = false;
+        try {
+            Carriers.unknownInstanceOf(savedS1Carrier, "net/minecraft/world/LeafShim");
+        } catch (Refused expected) {
+            threwInstanceOf = true;
+        }
+        if (!threwInstanceOf) {
+            throw new AssertionError("R7 B4b: stale Session-1 carrier instanceOf did not refuse");
+        }
+        // R7 B4(b): stale Session-1 exact-shim object must also refuse when linked in Session 2.
+        boolean threwExact = false;
+        try {
+            Bridge.linkHandle(savedS1ExactShim);
+        } catch (Refused expected) {
+            threwExact = true;
+        }
+        if (!threwExact) {
+            throw new AssertionError("R7 B4b: stale Session-1 exact shim linkHandle did not refuse");
+        }
+        savedS1Carrier = null;
+        savedS1ExactShim = null;
+    }
+
+    public static boolean isReaperAlive() {
+        for (Thread t : Thread.getAllStackTraces().keySet()) {
+            if ("decaf-handle-reaper".equals(t.getName())) {
+                return t.isAlive();
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Deterministically make the static REAPER observe a collected Entry (with current tableEpoch)
+     * while LIFECYCLE == QUIESCED and closed == false, so release(e.id) throws Refused.
+     * With the R7 B4(a) fix, REAPER continues instead of terminating.
+     */
+    public static void triggerReaperDuringQuiesce() throws Exception {
+        for (int i = 0; i < 16; i++) {
+            Bridge.adopt(new Object());
+        }
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        while (Bridge.identityEntries() > 0 && System.nanoTime() < deadline) {
+            System.gc();
+            Thread.sleep(20);
+        }
+        // Give REAPER a brief window to finish its release(e.id) catch block.
+        Thread.sleep(50);
+    }
+
+    public static void checkSession2ReapingWorks() throws Exception {
+        if (!isReaperAlive()) {
+            throw new AssertionError("R7 B4a: static Bridge.REAPER died between sessions");
+        }
+        int before = Bridge.identityEntries();
+        for (int i = 0; i < 64; i++) {
+            Bridge.linkHandle(new Object());
+        }
+        int peak = Bridge.identityEntries();
+        if (peak <= before) {
+            throw new AssertionError("expected identityEntries to grow: before=" + before + " peak=" + peak);
+        }
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        while (Bridge.identityEntries() > before && System.nanoTime() < deadline) {
+            System.gc();
+            Thread.sleep(20);
+        }
+        int after = Bridge.identityEntries();
+        if (after > before) {
+            throw new AssertionError("R7 B4a: Session-2 handles were not reaped (before=" + before
+                    + " peak=" + peak + " after=" + after + ", reaperAlive=" + isReaperAlive() + ")");
+        }
+    }
+
     /** R5 B3: verify real CompletableFuture behavior (not allocateInstance). */
     public static void checkRealCompletableFuture(Object obj) {
         if (obj == null || obj.getClass() != CompletableFuture.class) {
@@ -1668,6 +1772,30 @@ public final class B4B5Scanner {
         if (all.isDone()) throw new AssertionError("allOf(uncompleted) must not be done yet");
         cf.complete("ok");
         if (!all.isDone()) throw new AssertionError("allOf must complete once future completes");
+    }
+
+    private static void checkNoUnguardedNonShimDefaults(Class<?> cls, String internal, String label) {
+        ArrayDeque<Class<?>> q = new ArrayDeque<>();
+        Set<Class<?>> seenIfaces = new HashSet<>();
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Class<?> i : c.getInterfaces()) {
+                if (seenIfaces.add(i)) q.add(i);
+            }
+        }
+        while (!q.isEmpty()) {
+            Class<?> iface = q.poll();
+            for (Class<?> supIface : iface.getInterfaces()) {
+                if (seenIfaces.add(supIface)) q.add(supIface);
+            }
+            if (Carriers.isShim(iface)) continue;
+            for (Method m : iface.getDeclaredMethods()) {
+                int mm = m.getModifiers();
+                if (m.isDefault() && !Modifier.isStatic(mm) && !Modifier.isPrivate(mm)) {
+                    throw new AssertionError("Allowlist " + label + " shim leaked default: "
+                            + internal + " -> " + iface.getName() + "#" + m.getName());
+                }
+            }
+        }
     }
 
     public static void auditAllowlist(String[] objOverridden, String[] identityObject) {
@@ -1690,6 +1818,9 @@ public final class B4B5Scanner {
             if (Modifier.isFinal(cls.getModifiers()) && !Carriers.isSafeFinalShim(internal)) {
                 throw new AssertionError("Allowlist final shim failed isSafeFinalShim: " + internal);
             }
+            // NB3: walk transitive non-shim interface defaults for EVERY Object-overridden entry,
+            // not only final ones.
+            checkNoUnguardedNonShimDefaults(cls, internal, "Object-overridden");
             for (String[] m : new String[][] {
                 {"toString", "()Ljava/lang/String;"},
                 {"equals", "(Ljava/lang/Object;)Z"},
@@ -1721,26 +1852,7 @@ public final class B4B5Scanner {
                     throw new AssertionError("Allowlist identity shim non-shim super: " + internal + " -> " + s.getName());
                 }
             }
-            ArrayDeque<Class<?>> q = new ArrayDeque<>();
-            Set<Class<?>> seenIfaces = new HashSet<>();
-            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
-                for (Class<?> i : c.getInterfaces()) {
-                    if (seenIfaces.add(i)) q.add(i);
-                }
-            }
-            while (!q.isEmpty()) {
-                Class<?> iface = q.poll();
-                for (Class<?> supIface : iface.getInterfaces()) {
-                    if (seenIfaces.add(supIface)) q.add(supIface);
-                }
-                if (Carriers.isShim(iface)) continue;
-                for (Method m : iface.getDeclaredMethods()) {
-                    int mm = m.getModifiers();
-                    if (m.isDefault() && !Modifier.isStatic(mm) && !Modifier.isPrivate(mm)) {
-                        throw new AssertionError("Allowlist identity shim leaked default: " + internal + " -> " + iface.getName() + "#" + m.getName());
-                    }
-                }
-            }
+            checkNoUnguardedNonShimDefaults(cls, internal, "identity");
         }
         // Explicitly assert FMLLoader (if present in this pack) is rejected by isSafeFinalShim
         // (it inherits Object's toString/equals/hashCode, so it is only admitted via
@@ -1848,6 +1960,37 @@ public final class B4B5Scanner {
             String::from_utf8_lossy(&status.stderr)
         );
 
+        // Fallback stubs for standalone unit test runs without DECAF_SCAN_SHIMS_JAR; appended
+        // AFTER any external shims jar on the classpath so real 70d9b323f shims always win.
+        let fallback_src = out.join("fallback_src");
+        let fallback_classes = out.join("fallback_classes");
+        std::fs::create_dir_all(&fallback_classes).unwrap();
+        let fallback_sources = [
+            write_java(
+                &fallback_src,
+                "net/minecraft/resources/ResourceKey.java",
+                "package net.minecraft.resources; public class ResourceKey<T> {}",
+            ),
+            write_java(
+                &fallback_src,
+                "net/minecraft/network/protocol/common/custom/CustomPacketPayload.java",
+                "package net.minecraft.network.protocol.common.custom; public interface CustomPacketPayload { final record TypeAndCodec<B, T>(Object type, Object codec) {} }",
+            ),
+        ];
+        let mut fb_javac = Command::new("javac");
+        fb_javac
+            .args(["--release", "25", "-d"])
+            .arg(&fallback_classes);
+        for path in &fallback_sources {
+            fb_javac.arg(path);
+        }
+        let fb_status = fb_javac.output().unwrap();
+        assert!(
+            fb_status.status.success(),
+            "fallback javac failed:\n{}",
+            String::from_utf8_lossy(&fb_status.stderr)
+        );
+
         let mut cp_parts = vec![classes.to_string_lossy().into_owned()];
         let external_shims: Vec<String> = match std::env::var("DECAF_SCAN_SHIMS_JAR") {
             Ok(jar_path) if !jar_path.is_empty() => {
@@ -1876,6 +2019,7 @@ public final class B4B5Scanner {
             }
             _ => Vec::new(),
         };
+        cp_parts.push(fallback_classes.to_string_lossy().into_owned());
 
         use decaf_hotspot::vm::{Vm, VmConfig};
         let cp = cp_parts.join(":");
@@ -1976,6 +2120,72 @@ public final class B4B5Scanner {
                 .unwrap();
             let s1_name: String = env.get_string(&JString::from(s1_carrier)).unwrap().into();
 
+            // R7 B2: raw legacy Value::Ref declared as an allow-listed final record
+            // (`CustomPacketPayload$TypeAndCodec`) must NEVER reach bare `alloc_object`.
+            {
+                let legacy_ref = Value::Ref(Some(
+                    "net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec#demo"
+                        .to_owned(),
+                ));
+                let encoded = with(|s| {
+                    s.encode_value(
+                        env,
+                        legacy_ref,
+                        "Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;",
+                    )
+                });
+                assert!(
+                    encoded.is_err(),
+                    "R7 B2: raw Value::Ref must never bare-allocate a final allow-listed class"
+                );
+            }
+
+            // R7 B4(b): save a Session-1 UnknownClassCarrier AND an exact-shim (`ResourceKey`) in
+            // parent-loader statics before Session 1 drops, so Session 2 can verify both refuse.
+            let leaf_name = env.new_string("net/minecraft/world/LeafShim").unwrap();
+            let empty_str_arr = env
+                .new_object_array(0, "java/lang/String", JObject::null())
+                .unwrap();
+            let empty_bool_arr = env.new_boolean_array(0).unwrap();
+            let s1_carrier_obj = env
+                .call_static_method(
+                    "decaf/rt/Carriers",
+                    "make",
+                    "(Ljava/lang/String;Z[Ljava/lang/String;[ZZ)Ljava/lang/Object;",
+                    &[
+                        JValue::Object(&leaf_name),
+                        JValue::Bool(1),
+                        JValue::Object(&empty_str_arr),
+                        JValue::Object(&empty_bool_arr),
+                        JValue::Bool(1),
+                    ],
+                )
+                .map_err(|_| crate::java_error(env))?
+                .l()
+                .unwrap();
+            env.delete_local_ref(leaf_name).unwrap();
+            env.delete_local_ref(empty_str_arr).unwrap();
+            env.delete_local_ref(empty_bool_arr).unwrap();
+            let rk_cls = env
+                .find_class("net/minecraft/resources/ResourceKey")
+                .map_err(|_| crate::java_error(env))?;
+            let s1_exact_obj = env
+                .alloc_object(&rk_cls)
+                .map_err(|_| crate::java_error(env))?;
+            env.delete_local_ref(rk_cls).unwrap();
+            env.call_static_method(
+                "decaf/rt/B4B5Scanner",
+                "saveCrossSessionHandles",
+                "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                &[
+                    JValue::Object(&s1_carrier_obj),
+                    JValue::Object(&s1_exact_obj),
+                ],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            env.delete_local_ref(s1_carrier_obj).unwrap();
+            env.delete_local_ref(s1_exact_obj).unwrap();
+
             // Keep a strong local ref adopted in session 1 so Bridge.IDS is guaranteed non-empty
             // before Installation::drop and before session 2's install() clears it.
             let s1_obj = env.new_string("session1-handle").unwrap();
@@ -2007,6 +2217,17 @@ public final class B4B5Scanner {
                 "R6 NB: Installation::drop must clear Bridge.IDS"
             );
 
+            // R7 B4(a): deterministically cause REAPER to invoke release() while quiesced
+            // (LIFECYCLE == QUIESCED, closed == false) so any premature `return;` on Refused kills
+            // the static REAPER before Session 2 starts.
+            env.call_static_method(
+                "decaf/rt/B4B5Scanner",
+                "triggerReaperDuringQuiesce",
+                "()V",
+                &[],
+            )
+            .map_err(|_| crate::java_error(env))?;
+
             // Also verify installing a fresh session clears pre-existing Bridge.IDS entries.
             let _ = env
                 .call_static_method(
@@ -2032,6 +2253,7 @@ public final class B4B5Scanner {
             let mut facts2 = Facts::default();
             facts2.insert_class("net/minecraft/world/MidShim", Shim::default());
             facts2.insert_class("net/minecraft/world/LeafShim", Shim::default());
+            facts2.insert_class("net/minecraft/resources/ResourceKey", Shim::default());
             facts2.insert_class(
                 "net/minecraft/world/MissingOnClasspathShim",
                 Shim::default(),
@@ -2049,6 +2271,24 @@ public final class B4B5Scanner {
                 "R6 NB: bridge::install must clear Bridge.IDS (had {entries_pre_install} before, {entries_after} after)"
             );
             env.delete_local_ref(s1_obj).unwrap();
+
+            // R7 B4(b): stale Session-1 carrier and exact-shim objects must refuse in Session 2.
+            env.call_static_method(
+                "decaf/rt/B4B5Scanner",
+                "checkStaleCrossSessionRefused",
+                "()V",
+                &[],
+            )
+            .map_err(|_| crate::java_error(env))?;
+
+            // R7 B4(a): static REAPER must still be alive and reap Session-2 handles.
+            env.call_static_method(
+                "decaf/rt/B4B5Scanner",
+                "checkSession2ReapingWorks",
+                "()V",
+                &[],
+            )
+            .map_err(|_| crate::java_error(env))?;
 
             // R6 NB: auditAllowlist MUST fail (not skip) when a Facts-listed class cannot load.
             {

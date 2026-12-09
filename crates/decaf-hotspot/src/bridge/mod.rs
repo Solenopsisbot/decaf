@@ -117,11 +117,12 @@ pub struct State {
     /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
     /// Released automatically when `State` drops at session end.
     session_pins: BTreeMap<i64, GlobalRef>,
-    /// Strong JVM roots for `HostKind::DeferredWork` `CompletableFuture`s queued by
-    /// `ParallelDispatchEvent#enqueueWork`, keyed by monotonic task serial, held until
-    /// `loader::neoforge::run_work` drains them (matching NeoForge's `DeferredWorkQueue.tasks`
-    /// deque so `.thenRun` chains survive GC without ever removing entries from `self.handles`).
-    deferred_pins: BTreeMap<usize, GlobalRef>,
+    /// Strong JVM roots for `HostKind::DeferredWork` `CompletableFuture`s and their JDK
+    /// `AsyncRun`/`AsyncSupply` runners queued by `ParallelDispatchEvent#enqueueWork`, keyed by
+    /// monotonic task serial, held until `loader::neoforge::run_work` drains them (matching
+    /// NeoForge's `DeferredWorkQueue.tasks` deque so `.thenRun` chains survive GC without ever
+    /// removing entries from `self.handles`).
+    deferred_pins: BTreeMap<usize, DeferredPin>,
     /// Shim classes whose initializer has already run on the owning thread,
     /// outside any state borrow.
     initialized: HashSet<String>,
@@ -178,6 +179,13 @@ pub struct State {
 
 /// The next [`State::stream_session`].
 static STREAM_SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A queued NeoForge deferred-work entry: its `CompletableFuture` and the JDK `AsyncRun`/
+/// `AsyncSupply` `Runnable` captured by `Lifecycle.createDeferredWork`.
+pub struct DeferredPin {
+    pub future: GlobalRef,
+    pub runner: GlobalRef,
+}
 
 struct ModelPin {
     value: Value,
@@ -439,9 +447,7 @@ pub struct Installation {
 }
 
 pub fn install(state: State) -> Installation {
-    if state.handles.is_empty() {
-        reset_java_handles();
-    }
+    reset_java_handles();
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
     *STATE.lock().as_mut() = Some(state);
@@ -1045,11 +1051,12 @@ impl State {
         self.backend.host().is_strongly_reachable_handle(handle)
     }
 
-    /// Drain the strong pin for a queued `DeferredWork` `CompletableFuture` (`serial` is the
-    /// monotonic per-host task serial from `DeferredTask.serial`) so `loader::neoforge::run_work`
-    /// can complete it (normally or exceptionally). Never removes the handle from `self.handles`,
-    /// so a future saved in a mod field stays linked in `Bridge.IDS` after `run_work`.
-    pub fn take_deferred_future(&mut self, serial: usize) -> Option<GlobalRef> {
+    /// Drain the strong pin (future + JDK `AsyncRun`/`AsyncSupply` runner) for a queued
+    /// `DeferredWork` (`serial` is the monotonic per-host task serial from `DeferredTask.serial`)
+    /// so `loader::neoforge::run_work` can execute it. Never removes the handle from
+    /// `self.handles`, so a future saved in a mod field stays linked in `Bridge.IDS` after
+    /// `run_work`.
+    pub fn take_deferred_work(&mut self, serial: usize) -> Option<DeferredPin> {
         self.deferred_pins.remove(&serial)
     }
 
@@ -1461,7 +1468,7 @@ impl State {
             };
         }
         if code == MINT_REQUEST {
-            return self.decode_new(env, obj);
+            return self.decode_new(env, obj, false);
         }
         let class = BOX_CLASSES[(-code - 1) as usize];
         match ty.as_bytes()[0] {
@@ -1591,8 +1598,40 @@ impl State {
         Ok(Some(text))
     }
 
+    /// Decode a constructor's `this` receiver (`route.is_constructor == true`), permitting an
+    /// unlinked exact-shim object freshly allocated by `new` (while still refusing synthetic
+    /// `decaf/impl/carrier/*` classes).
+    fn decode_constructor_receiver(
+        &mut self,
+        env: &mut JNIEnv,
+        obj: &JObject,
+    ) -> Result<Value, Fail> {
+        if obj.is_null() {
+            return Ok(Value::Ref(None));
+        }
+        let code = match self.upcall(env, Upcall::Describe, &[JValue::Object(obj).as_jni()])? {
+            Answer::Long(code) => code,
+            Answer::Object(_) => return Err(Fail::Jni),
+        };
+        if code >= 0 {
+            return match self.handles.get(code) {
+                Some(value) => Ok(value.clone()),
+                None => Err(Fail::Refuse(format!("stale or unlinked handle {code}"))),
+            };
+        }
+        if code == MINT_REQUEST {
+            return self.decode_new(env, obj, true);
+        }
+        self.decode_value(env, obj, "Ljava/lang/Object;")
+    }
+
     /// An object seen for the first time: read what its Java handle stands for.
-    fn decode_new(&mut self, env: &mut JNIEnv, obj: &JObject) -> Result<Value, Fail> {
+    fn decode_new(
+        &mut self,
+        env: &mut JNIEnv,
+        obj: &JObject,
+        allow_unlinked_exact_shim: bool,
+    ) -> Result<Value, Fail> {
         let h = match self.upcall(env, Upcall::Metadata, &[JValue::Object(obj).as_jni()])? {
             Answer::Object(h) => h,
             Answer::Long(_) => return Err(Fail::Jni),
@@ -1606,7 +1645,7 @@ impl State {
         let cls = self
             .handle_string_field(env, &h, |f| f.cls.0)?
             .unwrap_or_default();
-        let minted = self.mint(env, &h, id, cls, Some(obj));
+        let minted = self.mint(env, &h, id, cls, Some(obj), allow_unlinked_exact_shim);
         env.delete_local_ref(h)?;
         minted?;
         // Mark the Java identity entry linked so subsequent boxed calls hit Bridge.describe's
@@ -1623,7 +1662,7 @@ impl State {
         let cls = self
             .handle_string_field(env, h, |f| f.cls.0)?
             .unwrap_or_default();
-        self.mint(env, h, id, cls, None)
+        self.mint(env, h, id, cls, None, false)
     }
 
     /// The value for a handle seen for the first time: what its Java object stands for.
@@ -1634,7 +1673,22 @@ impl State {
         id: i64,
         cls: String,
         known_obj: Option<&JObject>,
+        allow_unlinked_exact_shim: bool,
     ) -> Result<i64, Fail> {
+        // Stale cross-session handles (R7 B4b): an unlinked synthetic carrier
+        // (`decaf/impl/carrier/*`) or an unlinked exact-shim object outside `<init>` can only
+        // come from an earlier session whose `Bridge.IDS` was cleared; never mint it as
+        // `HostKind::JarObject` (which would short-circuit carrier guards and leak carrier names).
+        if cls.starts_with("decaf/impl/carrier/") {
+            return Err(Fail::Refuse(format!(
+                "stale cross-session host carrier {cls}"
+            )));
+        }
+        if !allow_unlinked_exact_shim && is_verified_exact_shim(&cls) {
+            return Err(Fail::Refuse(format!(
+                "stale cross-session exact shim {cls}"
+            )));
+        }
         let fetched = match known_obj {
             Some(_) => None,
             None => {
@@ -1906,21 +1960,34 @@ impl State {
         let mut exact_extra: [&str; 1] = [""];
         let mut extra_types: &[&str] = &[];
         if let Value::Host(handle) = &value {
+            if handle.kind() == HostKind::DeferredWork {
+                let (future, runner) = self.create_deferred_work(env, handle)?;
+                if !self.is_instance_of(env, &future, declared)? {
+                    return Err(Fail::Refuse(format!("{handle:?} does not implement {ty}")));
+                }
+                let deferred_serial = handle.key().parse::<usize>().ok();
+                self.adopt(env, &future, value)?;
+                if let (Some(serial), Some(runner)) = (deferred_serial, runner) {
+                    // Pin queued DeferredWork CompletableFutures and their JDK AsyncRun/AsyncSupply
+                    // runners strongly until `run_work` drains them, so `.thenRun` chains survive
+                    // GC without removing the future's handle from `self.handles` / `Bridge.IDS`.
+                    self.deferred_pins.insert(
+                        serial,
+                        DeferredPin {
+                            future: env.new_global_ref(&future)?,
+                            runner,
+                        },
+                    );
+                }
+                return Ok(future);
+            }
             if let Some(obj) = self.encode_jdk_value(env, handle, &value)? {
                 if !self.is_instance_of(env, &obj, declared)? {
                     return Err(Fail::Refuse(format!("{handle:?} does not implement {ty}")));
                 }
-                let deferred_serial = (handle.kind() == HostKind::DeferredWork)
-                    .then(|| handle.key().parse::<usize>().ok())
-                    .flatten();
                 let pin = self.should_session_pin(&value);
                 let id = self.adopt(env, &obj, value)?;
-                if let Some(serial) = deferred_serial {
-                    // Pin queued DeferredWork CompletableFutures strongly until `run_work`
-                    // drains them, so `.thenRun` chains survive GC without removing `id`
-                    // from `self.handles` / `Bridge.IDS`.
-                    self.deferred_pins.insert(serial, env.new_global_ref(&obj)?);
-                } else if pin {
+                if pin {
                     self.pin_for_session(env, id, &obj)?;
                 }
                 return Ok(obj);
@@ -1976,12 +2043,9 @@ impl State {
                     extra_types = handle.declared_types();
                 }
             }
-        } else if !is_verified_exact_shim(declared)
-            && !self.facts.class(declared).is_some_and(|s| s.is_enum)
-        {
-            // Non-`Value::Host` legacy marker whose declared type is not on the verified exact-shim
-            // allow-list must go through a guarded dynamic `UnknownClassCarrier`, never bare
-            // `alloc_object`.
+        } else if !self.facts.class(declared).is_some_and(|s| s.is_enum) {
+            // Non-`Value::Host` legacy markers NEVER reach bare `alloc_object`:
+            // live exact-shim objects are minted only from typed `Value::Host` handles.
             needs_dynamic_carrier = true;
             unknown_class = true;
         }
@@ -2048,9 +2112,10 @@ impl State {
             }
             return Ok(obj);
         }
-        // Explicit defense-in-depth invariant: every bare `alloc_object` MUST be on the
-        // verified exact-shim allow-list (never a `$$Impl` or un-allowlisted class).
-        if !is_verified_exact_shim(carrier) {
+        // Explicit defense-in-depth invariant: every bare `alloc_object` MUST come from a typed
+        // `Value::Host` handle (never a raw legacy `Value::Ref` marker) on the verified
+        // exact-shim allow-list (never a `$$Impl` or un-allowlisted class).
+        if !matches!(value, Value::Host(_)) || !is_verified_exact_shim(carrier) {
             return Err(Fail::Refuse(format!(
                 "{value:?} declared {ty}: unverified bare-alloc class {carrier}"
             )));
@@ -2217,6 +2282,63 @@ impl State {
         Ok(obj)
     }
 
+    /// Construct a `DeferredWork` `CompletableFuture` (and, when backed by a queued
+    /// `ParallelDispatchEvent#enqueueWork` task, its JDK `AsyncRun`/`AsyncSupply` runner via
+    /// `Lifecycle.createDeferredWork`, matching NeoForge 26.3.0.101 `DeferredWorkQueue`).
+    fn create_deferred_work<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        handle: &HostRef,
+    ) -> Result<(JObject<'l>, Option<GlobalRef>), Fail> {
+        let task = handle
+            .key()
+            .parse::<usize>()
+            .ok()
+            .and_then(|serial| self.backend.host().neoforge_deferred_task(serial));
+        if let Some((work_val, supplier)) = task {
+            let work_global = self.pinned_object_for(&work_val);
+            let work_local = if work_global.is_none() {
+                let id = self
+                    .handles
+                    .id(&work_val)
+                    .ok_or_else(|| Fail::Refuse("unlinked deferred work callback".into()))?;
+                let obj = self.object_for(env, id)?;
+                if obj.is_null() {
+                    return Err(Fail::Refuse("collected deferred work callback".into()));
+                }
+                Some(obj)
+            } else {
+                None
+            };
+            let work_ref: &JObject = work_global
+                .as_ref()
+                .map(GlobalRef::as_obj)
+                .or(work_local.as_ref())
+                .expect("work object resolved above");
+            let pair = env
+                .call_static_method(
+                    "decaf/rt/neoforge/Lifecycle",
+                    "createDeferredWork",
+                    "(Ljava/lang/Object;Z)[Ljava/lang/Object;",
+                    &[JValue::Object(work_ref), JValue::Bool(supplier.into())],
+                )?
+                .l()?;
+            if let Some(local) = work_local {
+                env.delete_local_ref(local)?;
+            }
+            let pair_arr = JObjectArray::from(pair);
+            let future = env.get_object_array_element(&pair_arr, 0)?;
+            let runner_local = env.get_object_array_element(&pair_arr, 1)?;
+            let runner = env.new_global_ref(&runner_local)?;
+            env.delete_local_ref(runner_local)?;
+            env.delete_local_ref(pair_arr)?;
+            return Ok((future, Some(runner)));
+        }
+        // Standalone DeferredWork handle without an enqueued task (unit test path).
+        let future = env.new_object("java/util/concurrent/CompletableFuture", "()V", &[])?;
+        Ok((future, None))
+    }
+
     fn encode_jdk_value<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -2251,12 +2373,6 @@ impl State {
                     Answer::Object(o) => o,
                     Answer::Long(_) => return Err(Fail::Jni),
                 }
-            }
-            HostKind::DeferredWork => {
-                // Real JDK `new CompletableFuture<>()` (never `allocateInstance`), matching
-                // NeoForge's `DeferredWorkQueue#enqueueWork`. Completed by `loader::neoforge::run_work`
-                // once the queued task finishes.
-                env.new_object("java/util/concurrent/CompletableFuture", "()V", &[])?
             }
             HostKind::Optional => {
                 if handle.key().is_empty() {
@@ -2348,7 +2464,11 @@ impl State {
                 if recv.is_null() {
                     return Err(null_receiver());
                 }
-                Some(self.decode_value(env, recv, "Ljava/lang/Object;")?)
+                Some(if route.is_constructor {
+                    self.decode_constructor_receiver(env, recv)?
+                } else {
+                    self.decode_value(env, recv, "Ljava/lang/Object;")?
+                })
             }
             _ => None,
         };
@@ -3552,13 +3672,15 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
     },
     ExactShimEntry {
         class: "net/neoforged/fml/loading/FMLLoader",
-        pin: PinPolicy::Always("pinned: reachable from static AtomicReference FMLLoader.current"),
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned on NeoForge only: reachable from static AtomicReference FMLLoader.current",
+        ),
         why: "final, super=Object, ifaces=[AutoCloseable] (0 default methods); inherits Object toString/equals/hashCode in NeoForge 26.3.0.101",
     },
     ExactShimEntry {
         class: "net/minecraft/resources/ResourceKey",
         pin: PinPolicy::WhenHostStronglyReachable(
-            "pinned for Registries.* / NeoForgeRegistries$Keys.* static final fields; not pinned for dynamic ResourceKey.create (weak in real ResourceKey.VALUES)",
+            "pinned for exact static final ResourceKey fields (Registries.*, Enchantments.*, CreativeModeTabs.*, DamageTypes.*, Level.OVERWORLD/NETHER/END, and NeoForgeRegistries$Keys.* on NeoForge only); not pinned for other dynamic ResourceKey.create calls (weak in real ResourceKey.VALUES)",
         ),
         why: "super=Object; toString is a shim bridge stub; equals/hashCode are Object identity on 26.3 (interned singleton)",
     },
@@ -3578,22 +3700,30 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
     },
     ExactShimEntry {
         class: "net/minecraft/world/item/ItemStack$1",
-        pin: PinPolicy::Always("pinned: reachable from static final field on ItemStack"),
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned only for static final field on ItemStack (verified via is_strongly_reachable_handle)",
+        ),
         why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar; super=Object, 0 non-shim defaults",
     },
     ExactShimEntry {
         class: "net/minecraft/world/item/ItemStack$2",
-        pin: PinPolicy::Always("pinned: reachable from static final field on ItemStack"),
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned only for static final field on ItemStack (verified via is_strongly_reachable_handle)",
+        ),
         why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar; super=Object, 0 non-shim defaults",
     },
     ExactShimEntry {
         class: "net/minecraft/core/UUIDUtil$1",
-        pin: PinPolicy::Always("pinned: reachable from static final field UUIDUtil.STREAM_CODEC"),
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned only for static final field UUIDUtil.STREAM_CODEC (verified via is_strongly_reachable_handle)",
+        ),
         why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar; super=Object, 0 non-shim defaults",
     },
     ExactShimEntry {
         class: "net/minecraft/core/BlockPos$1",
-        pin: PinPolicy::Always("pinned: reachable from static final field BlockPos.STREAM_CODEC"),
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned only for static final field BlockPos.STREAM_CODEC (verified via is_strongly_reachable_handle)",
+        ),
         why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar; super=Object, 0 non-shim defaults",
     },
     ExactShimEntry {
@@ -4639,6 +4769,10 @@ fn native(name: &str, sig: &str, fn_ptr: *mut std::ffi::c_void) -> jni::NativeMe
 }
 
 fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
+    // Capture the active JVM before any bridge install or reset can run (R7 NB1).
+    if let Ok(vm) = env.get_java_vm() {
+        *BRIDGE_VM.lock().unwrap_or_else(|e| e.into_inner()) = Some(vm);
+    }
     let mut methods = vec![
         native(
             "call",
@@ -4735,9 +4869,6 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
         let _ = env.delete_local_ref(carriers);
     } else {
         let _ = env.exception_clear();
-    }
-    if let Ok(vm) = env.get_java_vm() {
-        *BRIDGE_VM.lock().unwrap_or_else(|e| e.into_inner()) = Some(vm);
     }
     env.call_static_method(class, "nativesRegistered", "()V", &[])
         .map_err(|e| format!("Bridge.nativesRegistered: {e}: {}", crate::java_error(env)))?;

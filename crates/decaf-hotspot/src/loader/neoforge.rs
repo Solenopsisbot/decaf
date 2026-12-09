@@ -398,31 +398,34 @@ fn post(
 }
 
 fn run_work(env: &mut JNIEnv, jar: &NativeJar, errors: &mut Vec<String>) {
-    let tasks = bridge::with(|s| s.backend.host().take_neoforge_deferred_work());
-    for task in tasks {
-        let future = bridge::with(|s| s.take_deferred_future(task.serial));
-        if bridge::with(|s| jar.deferred_callback(s.backend.host(), &task)).is_none() {
-            continue;
+    // Drain in a loop so tasks enqueued from inside running deferred work execute in exact
+    // FIFO order (matching NeoForge's `ConcurrentLinkedDeque.forEach`).
+    for _ in 0..10_000 {
+        let tasks = bridge::with(|s| s.backend.host().take_neoforge_deferred_work());
+        if tasks.is_empty() {
+            break;
         }
-        let run = active(Some(&task.container), || {
-            let work = retained(&task.work)?;
-            let null_future = JObject::null();
-            let future_obj = future.as_ref().map(|g| g.as_obj()).unwrap_or(&null_future);
-            env.call_static_method(
-                DRIVER,
-                "runWork",
-                "(Ljava/lang/Object;ZLjava/util/concurrent/CompletableFuture;)V",
-                &[
-                    work.as_obj().into(),
-                    JValue::Bool(task.supplier.into()),
-                    JValue::Object(future_obj),
-                ],
-            )
-            .map(|_| ())
-            .map_err(|_| java_error(env))
-        });
-        if let Err(e) = run {
-            errors.push(format!("deferred work of {}: {e}", task.container));
+        for task in tasks {
+            let pin = bridge::with(|s| s.take_deferred_work(task.serial));
+            if bridge::with(|s| jar.deferred_callback(s.backend.host(), &task)).is_none() {
+                continue;
+            }
+            let run = active(Some(&task.container), || {
+                let Some(pin) = pin else {
+                    return Err("missing deferred work runner".into());
+                };
+                env.call_static_method(
+                    DRIVER,
+                    "runWork",
+                    "(Ljava/lang/Runnable;Ljava/util/concurrent/CompletableFuture;)V",
+                    &[pin.runner.as_obj().into(), pin.future.as_obj().into()],
+                )
+                .map(|_| ())
+                .map_err(|_| java_error(env))
+            });
+            if let Err(e) = run {
+                errors.push(format!("deferred work of {}: {e}", task.container));
+            }
         }
     }
 }

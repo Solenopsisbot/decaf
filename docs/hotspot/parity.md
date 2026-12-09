@@ -476,6 +476,28 @@ Four rows changed vs Round 5 (zero regressions from removing `MappedRegistry`/`D
   16 `ModMetadata#containsCustomValue(Ljava/lang/String;)Z` counts from rebasing onto `fca5aff28` (`hotspot-modmeta`
   exact mode counting `containsCustomValue` on non-exact/builtin containers during `getAllMods()` traversal).
 
+### Round 7 exact static-field reachability, `PayloadTypeAndCodec`, `DeferredWorkQueue`, and session lifetime (`hotspot-gamemodels-r2`)
+
+Round 7 closed four honesty/lifetime bugs with **0 semantic row diffs** across the 70-jar corpus (saved as
+`parity-hotspot-gamemodels-r7.json`: **21 MATCH, 8 UNV, 9 WORSE, 9 NR, 22 DIV, 1 CENSUS, 0 PROCESS_FAILURE, 0 UNSTABLE**):
+
+- **B1**: Replaced heuristic `is_strongly_reachable_handle` with exact loader-scoped static-field tables (all 156
+  `Registries.*`, 43 `Enchantments.*`, 14 `CreativeModeTabs.*`, 51 `DamageTypes.*`, 3 `Level.*`, 12
+  `NeoForgeRegistries$Keys.*` on NeoForge only, and exact static `OpaqueCodec` fields only — removing `REGISTRY_STATICS`,
+  `opaque_codec`, and `particle_unit_codec` over-pins).
+- **B2**: Modeled `CustomPacketPayload$TypeAndCodec` as a fresh per-call `HostKind::PayloadTypeAndCodec` (distinct
+  serial per `PayloadTypeRegistry.register`) and banned all legacy `Value::Ref` markers from bare `env.alloc_object`
+  (0 board cost).
+- **B3 & NB2**: Switched `DeferredWork` to create and execute JDK's own `CompletableFuture.runAsync` / `supplyAsync`
+  (`Lifecycle.createDeferredWork` / `runWork`), matching NeoForge 26.3.0.101 `DeferredWorkQueue` on early
+  `complete`/`obtrudeValue`/`cancel` task skipping, `CompletionException` wrapping in `exceptionally`/`whenComplete`/`handle`,
+  Decaf-side `Refused` unwrapping, synchronous `enqueueWork(null)` `NullPointerException`, and re-entrant FIFO draining.
+- **B4 & NB1/NB3/NB4**: Kept static `Bridge.REAPER` alive across `Installation::drop` (`if (closed) return; continue;`),
+  refused stale cross-session `decaf/impl/carrier/*` and exact-shim objects in `State::mint`, made `bridge::install`
+  reset `Bridge.IDS` unconditionally with `BRIDGE_VM` initialized at the start of `register_on`, walked transitive
+  non-shim interface defaults for all `EXACT_SHIM_OBJECT_OVERRIDDEN` entries in `auditAllowlist`, and retired handle
+  slots at `Integer.MAX_VALUE` so packed handle IDs never go negative.
+
 ## Triage of the 7 December board
 
 Change since `3abc65f73`: MATCH 23 → 27, DIVERGENT 24 → 18, HOTSPOT_WORSE 9 → 11. The prose below this section

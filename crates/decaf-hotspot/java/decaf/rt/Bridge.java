@@ -166,9 +166,9 @@ public final class Bridge {
             for (int i = 1; i < OBJECTS.size(); i++) {
                 Slot slot = OBJECTS.get(i);
                 slot.live = null;
-                if (slot.generation != -1) {
+                if (slot.generation != Integer.MAX_VALUE) {
                     slot.generation++;
-                    if (slot.generation != -1) FREE.addLast(i);
+                    if (slot.generation != Integer.MAX_VALUE) FREE.addLast(i);
                 }
             }
             while (COLLECTED.poll() != null) {
@@ -356,8 +356,11 @@ public final class Bridge {
             try {
                 release(e.id);
             } catch (Refused shutdown) {
-                // Native admission closes before Rust asks the reaper to stop.
-                return;
+                // Native admission closes both on permanent shutdown (closed == true) and
+                // transiently between sessions during Installation::drop (closed == false).
+                // Only terminate the static REAPER thread on permanent shutdown.
+                if (closed) return;
+                continue;
             }
             synchronized (HANDLE_LOCK) {
                 if (e.epoch != tableEpoch) continue;
@@ -366,8 +369,9 @@ public final class Bridge {
                     Slot slot = OBJECTS.get(index);
                     if (slot.live == e) {
                         slot.live = null;
-                        // A slot whose generation would wrap is retired permanently.
-                        if (slot.generation != -1) FREE.addLast(index);
+                        // A slot whose generation reached Integer.MAX_VALUE is retired permanently
+                        // so packed handle IDs ((long) generation << 32) | index never go negative.
+                        if (slot.generation != Integer.MAX_VALUE) FREE.addLast(index);
                     }
                 }
             }

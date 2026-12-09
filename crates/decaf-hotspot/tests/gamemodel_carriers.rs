@@ -182,11 +182,33 @@ M 0x0001 net/minecraft/network/UnsafeFinalDefaultShim test (Ljava/lang/Object;)Z
 C 0x0001 net/minecraft/resources/Identifier java/lang/Object - known
 F 0x0019 net/minecraft/resources/Identifier CODEC Lcom/mojang/serialization/Codec; known
 M 0x0009 net/minecraft/resources/Identifier fromNamespaceAndPath (Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier; known
+M 0x0009 net/minecraft/resources/Identifier withDefaultNamespace (Ljava/lang/String;)Lnet/minecraft/resources/Identifier; known
 C 0x0001 net/minecraft/resources/ResourceKey java/lang/Object - known
 M 0x0009 net/minecraft/resources/ResourceKey create (Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey; known
+M 0x0009 net/minecraft/resources/ResourceKey createRegistryKey (Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey; known
 M 0x0001 net/minecraft/resources/ResourceKey toString ()Ljava/lang/String; known
 C 0x0001 net/minecraft/core/registries/Registries java/lang/Object - known
 F 0x0019 net/minecraft/core/registries/Registries ITEM Lnet/minecraft/resources/ResourceKey; known
+F 0x0019 net/minecraft/core/registries/Registries ENCHANTMENT Lnet/minecraft/resources/ResourceKey; known
+C 0x0001 net/minecraft/world/item/enchantment/Enchantments java/lang/Object - known
+F 0x0019 net/minecraft/world/item/enchantment/Enchantments KNOCKBACK Lnet/minecraft/resources/ResourceKey; known
+C 0x0001 net/minecraft/world/item/CreativeModeTabs java/lang/Object - known
+F 0x0019 net/minecraft/world/item/CreativeModeTabs BUILDING_BLOCKS Lnet/minecraft/resources/ResourceKey; known
+C 0x0001 net/minecraft/world/damagesource/DamageTypes java/lang/Object - known
+F 0x0019 net/minecraft/world/damagesource/DamageTypes IN_FIRE Lnet/minecraft/resources/ResourceKey; known
+C 0x0001 net/minecraft/world/level/Level java/lang/Object - known
+F 0x0019 net/minecraft/world/level/Level OVERWORLD Lnet/minecraft/resources/ResourceKey; known
+C 0x0601 net/minecraft/network/protocol/common/custom/CustomPacketPayload java/lang/Object - known
+C 0x0031 net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type java/lang/Record - known
+M 0x0001 net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type <init> (Lnet/minecraft/resources/Identifier;)V known
+C 0x0031 net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec java/lang/Record - known
+M 0x0011 net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec toString ()Ljava/lang/String; known
+M 0x0011 net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec equals (Ljava/lang/Object;)Z known
+M 0x0011 net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec hashCode ()I known
+C 0x0601 net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry java/lang/Object - known
+M 0x0009 net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry serverboundPlay ()Lnet/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry; known
+M 0x0009 net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry clientboundPlay ()Lnet/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry; known
+M 0x0401 net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry register (Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec; known
 C 0x0031 net/minecraft/sounds/SoundEvent java/lang/Object - known
 C 0x0001 net/minecraft/sounds/SoundEvents java/lang/Object - known
 F 0x0019 net/minecraft/sounds/SoundEvents UI_BUTTON_CLICK Lnet/minecraft/sounds/SoundEvent; known
@@ -356,6 +378,7 @@ import com.mojang.serialization.Codec;
 public class Identifier {
     public static final Codec<Identifier> CODEC = null;
     public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
+    public static Identifier withDefaultNamespace(String path) { throw new AssertionError(); }
 }"#,
         ),
         write_file(
@@ -363,6 +386,9 @@ public class Identifier {
             r#"package net.minecraft.resources;
 public class ResourceKey<T> {
     public static <T> ResourceKey<T> create(ResourceKey<? extends net.minecraft.core.Registry<T>> reg, Identifier loc) {
+        throw new AssertionError();
+    }
+    public static <T> ResourceKey<net.minecraft.core.Registry<T>> createRegistryKey(Identifier loc) {
         throw new AssertionError();
     }
 }"#,
@@ -374,6 +400,61 @@ import net.minecraft.core.Registry;
 import net.minecraft.resources.ResourceKey;
 public class Registries {
     public static final ResourceKey<Registry<Object>> ITEM = null;
+    public static final ResourceKey<Registry<Object>> ENCHANTMENT = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/world/item/enchantment/Enchantments.java"),
+            r#"package net.minecraft.world.item.enchantment;
+import net.minecraft.resources.ResourceKey;
+public class Enchantments {
+    public static final ResourceKey<Object> KNOCKBACK = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/world/item/CreativeModeTabs.java"),
+            r#"package net.minecraft.world.item;
+import net.minecraft.resources.ResourceKey;
+public class CreativeModeTabs {
+    public static final ResourceKey<Object> BUILDING_BLOCKS = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/world/damagesource/DamageTypes.java"),
+            r#"package net.minecraft.world.damagesource;
+import net.minecraft.resources.ResourceKey;
+public class DamageTypes {
+    public static final ResourceKey<Object> IN_FIRE = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/world/level/Level.java"),
+            r#"package net.minecraft.world.level;
+import net.minecraft.resources.ResourceKey;
+public class Level {
+    public static final ResourceKey<Level> OVERWORLD = null;
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/network/protocol/common/custom/CustomPacketPayload.java"),
+            r#"package net.minecraft.network.protocol.common.custom;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.resources.Identifier;
+public interface CustomPacketPayload {
+    record Type<T extends CustomPacketPayload>(Identifier id) {}
+    record TypeAndCodec<B, T extends CustomPacketPayload>(Type<T> type, StreamCodec<B, T> codec) {}
+}"#,
+        ),
+        write_file(
+            &api_src.join("net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry.java"),
+            r#"package net.fabricmc.fabric.api.networking.v1;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+public interface PayloadTypeRegistry<B> {
+    static PayloadTypeRegistry<Object> serverboundPlay() { throw new AssertionError(); }
+    static PayloadTypeRegistry<Object> clientboundPlay() { throw new AssertionError(); }
+    <T extends CustomPacketPayload> CustomPacketPayload.TypeAndCodec<B, T> register(
+        CustomPacketPayload.Type<T> type, StreamCodec<? super B, T> codec);
 }"#,
         ),
         write_file(
@@ -2373,8 +2454,9 @@ fn r6_b2_deferred_work_completable_future_matches_neoforge_oracle() {
         });
     }
     void onLoadComplete(FMLLoadCompleteEvent event) {
-        // A Refused task must never have completed its future normally or with Refused.
-        check(!REFUSED_FUTURE.isDone(), "Refused deferred task must not complete its future");
+        // JDK AsyncRun wraps the escaped Refused in CompletionException on the future while
+        // Lifecycle.runWork unwraps and propagates Refused to fail the stage.
+        check(REFUSED_FUTURE.isCompletedExceptionally(), "Refused deferred task must never complete normally");
     }
         "#,
     );
@@ -2383,7 +2465,7 @@ fn r6_b2_deferred_work_completable_future_matches_neoforge_oracle() {
     assert_eq!(
         refused_failed.len(),
         1,
-        "Refused inside deferred task must fail the deferred work (and LoadComplete check(!isDone) must pass): {refused_hs}"
+        "Refused inside deferred task must fail the deferred work (and LoadComplete check must pass): {refused_hs}"
     );
     assert!(
         refused_failed[0]
@@ -2397,6 +2479,328 @@ fn r6_b2_deferred_work_completable_future_matches_neoforge_oracle() {
         Some("ran-clean"),
         "Refused inside deferred task must never produce ran-clean: {refused_hs}"
     );
+}
+
+/// R7 B1: Exact static-field reachability on Fabric and NeoForge:
+/// - Non-root static `ResourceKey` fields (`Enchantments.KNOCKBACK`, `Level.OVERWORLD`,
+///   `CreativeModeTabs.BUILDING_BLOCKS`, `DamageTypes.IN_FIRE`) keep exact identity under
+///   allocation pressure (NO `System.gc()`), AND dynamic `ResourceKey.create` matching a static
+///   field returns the exact same pinned object (`==`).
+/// - On Fabric, `neoforge:attachment_types`, `minecraft:biome`, `minecraft:root`, and dynamic
+///   stream codecs (`ByteBufCodecs.byteArray(16)`) are collectable (`WeakReference` clears).
+#[test]
+fn r7_b1_exact_static_resource_keys_and_fabric_collectability() {
+    let s = surface();
+
+    // Fabric probe (runs under -Xmx64m with pure allocation pressure, NO System.gc()).
+    let fabric_jar = mod_jar(
+        s,
+        "r7_b1_fabric_pin_exactness",
+        "1.0.0",
+        r#"
+        var weak = new java.util.WeakHashMap<Object, String>();
+        Object kb = net.minecraft.world.item.enchantment.Enchantments.KNOCKBACK;
+        Object ow = net.minecraft.world.level.Level.OVERWORLD;
+        Object tab = net.minecraft.world.item.CreativeModeTabs.BUILDING_BLOCKS;
+        Object dmg = net.minecraft.world.damagesource.DamageTypes.IN_FIRE;
+
+        // Dynamic ResourceKey.create for a static field's id MUST intern to the exact same object.
+        Object dynKb = net.minecraft.resources.ResourceKey.create(
+            net.minecraft.core.registries.Registries.ENCHANTMENT,
+            net.minecraft.resources.Identifier.withDefaultNamespace("knockback")
+        );
+        check(dynKb == kb, "ResourceKey.create(ENCHANTMENT, knockback) must == Enchantments.KNOCKBACK");
+
+        int kbHash = System.identityHashCode(kb);
+        int owHash = System.identityHashCode(ow);
+        int tabHash = System.identityHashCode(tab);
+        int dmgHash = System.identityHashCode(dmg);
+        weak.put(kb, "kb");
+        weak.put(ow, "ow");
+        weak.put(tab, "tab");
+        weak.put(dmg, "dmg");
+        kb = null; ow = null; tab = null; dmg = null; dynKb = null;
+
+        // Over-pin guards on Fabric: NeoForge-only key, bogus minecraft:biome / minecraft:root,
+        // and a dynamic StreamCodec must ALL be collectable under allocation pressure.
+        var nfKeyRef = new java.lang.ref.WeakReference<Object>(
+            net.minecraft.resources.ResourceKey.createRegistryKey(
+                net.minecraft.resources.Identifier.fromNamespaceAndPath("neoforge", "attachment_types")
+            )
+        );
+        var biomeKeyRef = new java.lang.ref.WeakReference<Object>(
+            net.minecraft.resources.ResourceKey.createRegistryKey(
+                net.minecraft.resources.Identifier.withDefaultNamespace("biome")
+            )
+        );
+        var rootKeyRef = new java.lang.ref.WeakReference<Object>(
+            net.minecraft.resources.ResourceKey.createRegistryKey(
+                net.minecraft.resources.Identifier.withDefaultNamespace("root")
+            )
+        );
+        var dynCodecRef = new java.lang.ref.WeakReference<Object>(
+            ByteBufCodecs.byteArray(16)
+        );
+        var control = new java.lang.ref.WeakReference<Object>(new byte[1024 * 1024]);
+        java.util.List<byte[]> junk = new java.util.ArrayList<>();
+        for (int round = 0; round < 12 && (control.get() != null || nfKeyRef.get() != null
+                || biomeKeyRef.get() != null || rootKeyRef.get() != null || dynCodecRef.get() != null); round++) {
+            junk.clear();
+            try {
+                for (int i = 0; i < 220 && control.get() != null; i++) {
+                    junk.add(new byte[256 * 1024]);
+                }
+            } catch (OutOfMemoryError ignored) {
+                junk.clear();
+            }
+        }
+        junk.clear();
+        check(control.get() == null, "allocation pressure must trigger real GC without System.gc()");
+
+        // Static ResourceKey fields survived GC with identical identityHashCode and ==.
+        Object kb2 = net.minecraft.world.item.enchantment.Enchantments.KNOCKBACK;
+        Object dynKb2 = net.minecraft.resources.ResourceKey.create(
+            net.minecraft.core.registries.Registries.ENCHANTMENT,
+            net.minecraft.resources.Identifier.withDefaultNamespace("knockback")
+        );
+        check(kb2 == dynKb2, "dynamic ResourceKey.create after GC must still == Enchantments.KNOCKBACK");
+        check(System.identityHashCode(kb2) == kbHash, "Enchantments.KNOCKBACK identity survived GC");
+        check("kb".equals(weak.get(kb2)), "Enchantments.KNOCKBACK WeakHashMap survived GC");
+        check(System.identityHashCode(net.minecraft.world.level.Level.OVERWORLD) == owHash, "Level.OVERWORLD identity survived GC");
+        check("ow".equals(weak.get(net.minecraft.world.level.Level.OVERWORLD)), "Level.OVERWORLD WeakHashMap survived GC");
+        check(System.identityHashCode(net.minecraft.world.item.CreativeModeTabs.BUILDING_BLOCKS) == tabHash, "CreativeModeTabs.BUILDING_BLOCKS survived GC");
+        check(System.identityHashCode(net.minecraft.world.damagesource.DamageTypes.IN_FIRE) == dmgHash, "DamageTypes.IN_FIRE survived GC");
+
+        // Non-static / NeoForge-only keys and dynamic codecs MUST have been collected on Fabric.
+        check(nfKeyRef.get() == null, "Fabric must NOT pin neoforge:attachment_types ResourceKey");
+        check(biomeKeyRef.get() == null, "must NOT pin non-static minecraft:biome ResourceKey");
+        check(rootKeyRef.get() == null, "must NOT pin non-static minecraft:root ResourceKey");
+        check(dynCodecRef.get() == null, "must NOT pin dynamic StreamCodec (byteArray)");
+        "#,
+    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    cmd.current_dir(&s.dir)
+        .args(["run", "--kind", "main", "--facts"])
+        .arg(&s.facts)
+        .args(["--cp", "runtime:shims:libs"])
+        .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off -Xmx64m")
+        .arg(&fabric_jar);
+    let output = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let hs: Value = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr)));
+    assert!(output.status.success(), "{hs}");
+    assert_eq!(hs["failed"], serde_json::json!([]), "{hs}");
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "R7 B1 Fabric pin exactness counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+}
+
+/// R7 B2: `PayloadTypeRegistry.register(...)` returns a fresh `CustomPacketPayload$TypeAndCodec`
+/// per call (`c2s != s2c`, 0 counts) rather than interning a legacy `Value::Ref` by payload type.
+#[test]
+fn r7_b2_payload_type_and_codec_fresh_identity() {
+    let s = surface();
+    let jar = mod_jar(
+        s,
+        "r7_b2_type_and_codec_identity",
+        "1.0.0",
+        r#"
+        var id = net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "ping");
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        var type = new net.minecraft.network.protocol.common.custom.CustomPacketPayload.Type(id);
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry c2sReg =
+            net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry.serverboundPlay();
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry s2cReg =
+            net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry.clientboundPlay();
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Object c2s = c2sReg.register(type, ByteBufCodecs.VAR_INT);
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Object s2c = s2cReg.register(type, ByteBufCodecs.byteArray(16));
+        check(c2s != null && s2c != null, "register must return non-null TypeAndCodec");
+        check(c2s != s2c, "R7 B2: playC2S().register(T, A) != playS2C().register(T, B) while both live");
+        check(
+            "net.minecraft.network.protocol.common.custom.CustomPacketPayload$TypeAndCodec"
+                .equals(c2s.getClass().getName()),
+            "exact class CustomPacketPayload$TypeAndCodec"
+        );
+        "#,
+    );
+    let hs = hotspot(s, &jar);
+    assert_eq!(hs["failed"], serde_json::json!([]), "{hs}");
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "R7 B2 TypeAndCodec identity counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+}
+
+/// R7 B3 + NB2: Exact `CompletableFuture.runAsync`/`supplyAsync` semantics for `DeferredWork`:
+/// 1. Early `complete`/`obtrudeValue`/`cancel` skips running the task (0 counts, `ran-clean`).
+/// 2. Throwing task delivers `CompletionException(cause=BOOM)` to `.exceptionally`, `.whenComplete`,
+///    and `.handle` (matching NeoForge 26.3.0.101 `DeferredWorkQueue`).
+/// 3. `decaf.rt.Refused` inside deferred work propagates to fail the stage even if the mod
+///    attaches `.exceptionally(e -> "swallowed")`.
+/// 4. NB2: `enqueueWork(null)` throws `NullPointerException` synchronously; tasks enqueued from
+///    inside running deferred work execute in exact `ConcurrentLinkedDeque.forEach` FIFO order.
+#[test]
+fn r7_b3_deferred_work_exact_completable_future_and_nb2() {
+    let s = surface();
+
+    // 1. Early complete/obtrude/cancel skip + NB2 null NPE + re-entrant FIFO enqueueWork.
+    let clean_jar = neoforge_custom_jar(
+        s,
+        "r7_b3_dwq_skip_and_nb2",
+        r#"
+    static final AtomicInteger SKIPPED_RAN = new AtomicInteger(0);
+    static final List<String> ORDER = new ArrayList<>();
+    static CompletableFuture<String> F_COMPLETE, F_OBTRUDE, F_CANCEL;
+
+    public NfMod(IEventBus bus) {
+        bus.addListener(this::onCommonSetup);
+        bus.addListener(this::onLoadComplete);
+    }
+
+    void onCommonSetup(FMLCommonSetupEvent event) {
+        // NB2: enqueueWork(null) must throw NullPointerException synchronously.
+        boolean npeRunnable = false;
+        try {
+            event.enqueueWork((Runnable) null);
+        } catch (NullPointerException expected) {
+            npeRunnable = true;
+        }
+        check(npeRunnable, "NB2: enqueueWork((Runnable) null) must throw NPE synchronously");
+        boolean npeSupplier = false;
+        try {
+            event.enqueueWork((java.util.function.Supplier<Object>) null);
+        } catch (NullPointerException expected) {
+            npeSupplier = true;
+        }
+        check(npeSupplier, "NB2: enqueueWork((Supplier) null) must throw NPE synchronously");
+
+        // R7 B3: early complete / obtrudeValue / cancel must skip running the task.
+        F_COMPLETE = event.enqueueWork(() -> { SKIPPED_RAN.incrementAndGet(); return "late1"; });
+        F_COMPLETE.complete("early1");
+        F_OBTRUDE = event.enqueueWork(() -> { SKIPPED_RAN.incrementAndGet(); return "late2"; });
+        F_OBTRUDE.obtrudeValue("early2");
+        F_CANCEL = event.enqueueWork(() -> { SKIPPED_RAN.incrementAndGet(); return "late3"; });
+        F_CANCEL.cancel(false);
+
+        // NB2: tasks enqueued from inside running deferred work must execute in exact
+        // ConcurrentLinkedDeque.forEach FIFO order: [outer1, outer2, inner1, inner2].
+        event.enqueueWork(() -> {
+            ORDER.add("outer1");
+            event.enqueueWork(() -> {
+                ORDER.add("inner1");
+                event.enqueueWork(() -> ORDER.add("inner2"));
+            });
+        });
+        event.enqueueWork(() -> ORDER.add("outer2"));
+    }
+
+    void onLoadComplete(FMLLoadCompleteEvent event) {
+        check(SKIPPED_RAN.get() == 0, "R7 B3: early complete/obtrude/cancel must skip work, ran=" + SKIPPED_RAN.get());
+        check("early1".equals(F_COMPLETE.getNow("x")), "F_COMPLETE kept early1");
+        check("early2".equals(F_OBTRUDE.getNow("x")), "F_OBTRUDE kept early2");
+        check(F_CANCEL.isCancelled(), "F_CANCEL stayed cancelled");
+        check(List.of("outer1", "outer2", "inner1", "inner2").equals(ORDER),
+            "NB2: re-entrant enqueueWork FIFO order mismatch: " + ORDER);
+    }
+        "#,
+    );
+    let clean_hs = neoforge_hotspot_opts(s, &clean_jar, "-Ddecaf.rewrite.cache=off -Xmx64m");
+    assert_eq!(clean_hs["failed"], serde_json::json!([]), "{clean_hs}");
+    assert!(
+        hotspot_counts(&clean_hs).is_empty(),
+        "R7 B3 skip/NB2 counted unexpectedly: {:?}\nhs={clean_hs}",
+        hotspot_counts(&clean_hs)
+    );
+
+    // 2. Throwing task: exceptionally / whenComplete / handle all see CompletionException(BOOM).
+    let wrap_jar = neoforge_custom_jar(
+        s,
+        "r7_b3_dwq_wrap",
+        r#"
+    static final IllegalStateException BOOM = new IllegalStateException("r7-boom");
+    static final List<String> SEEN = new ArrayList<>();
+
+    public NfMod(IEventBus bus) {
+        bus.addListener(this::onCommonSetup);
+        bus.addListener(this::onLoadComplete);
+    }
+
+    void onCommonSetup(FMLCommonSetupEvent event) {
+        CompletableFuture<Void> f = event.enqueueWork((Runnable) () -> { throw BOOM; });
+        f.exceptionally(e -> {
+            SEEN.add("ex:" + (e instanceof CompletionException) + ":" + (e.getCause() == BOOM));
+            return null;
+        });
+        f.whenComplete((v, e) ->
+            SEEN.add("wc:" + (e instanceof CompletionException) + ":" + (e.getCause() == BOOM)));
+        f.handle((v, e) -> {
+            SEEN.add("hd:" + (e instanceof CompletionException) + ":" + (e.getCause() == BOOM));
+            return null;
+        });
+    }
+
+    void onLoadComplete(FMLLoadCompleteEvent event) {
+        check(SEEN.size() == 3, "expected 3 completion callbacks, got " + SEEN);
+        check(SEEN.contains("ex:true:true"), "R7 B3: exceptionally must see CompletionException(BOOM): " + SEEN);
+        check(SEEN.contains("wc:true:true"), "R7 B3: whenComplete must see CompletionException(BOOM): " + SEEN);
+        check(SEEN.contains("hd:true:true"), "R7 B3: handle must see CompletionException(BOOM): " + SEEN);
+    }
+        "#,
+    );
+    let wrap_hs = neoforge_hotspot_opts(s, &wrap_jar, "-Ddecaf.rewrite.cache=off -Xmx64m");
+    let wrap_failed = wrap_hs["failed"].as_array().unwrap();
+    assert_eq!(
+        wrap_failed.len(),
+        1,
+        "expected only the BOOM deferred work failure (and LoadComplete checks passing): {wrap_hs}"
+    );
+    assert!(
+        wrap_failed[0].as_str().unwrap_or("").contains("r7-boom"),
+        "expected r7-boom failure: {wrap_hs}"
+    );
+
+    // 3. Refused inside deferred work is NOT hidden even if mod attaches .exceptionally(...).
+    let refused_jar = neoforge_custom_jar(
+        s,
+        "r7_b3_dwq_refused_swallow",
+        r#"
+    public NfMod(IEventBus bus) {
+        bus.addListener(this::onCommonSetup);
+    }
+    void onCommonSetup(FMLCommonSetupEvent event) {
+        event.enqueueWork(() -> {
+            Object sound = net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK;
+            return String.valueOf(sound);
+        }).exceptionally(e -> "swallowed");
+    }
+        "#,
+    );
+    let refused_hs = neoforge_hotspot_opts(s, &refused_jar, "-Ddecaf.rewrite.cache=off -Xmx64m");
+    let refused_failed = refused_hs["failed"].as_array().unwrap();
+    assert_eq!(
+        refused_failed.len(),
+        1,
+        "R7 B3: Refused must not be hidden by .exceptionally: {refused_hs}"
+    );
+    assert!(
+        refused_failed[0]
+            .as_str()
+            .unwrap_or("")
+            .contains("decaf.rt.Refused"),
+        "R7 B3: Refused must propagate as decaf.rt.Refused: {refused_hs}"
+    );
+    assert_ne!(refused_hs["verdict"].as_str(), Some("ran-clean"));
 }
 
 /// R6 B2: An un-allowlisted `final` shim (`SoundEvent`, `ClassRule::Unknown` `GameValue`, NOT on

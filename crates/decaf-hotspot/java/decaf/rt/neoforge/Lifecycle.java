@@ -6,6 +6,7 @@ import decaf.rt.sandbox.Boundary;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -94,19 +95,41 @@ public final class Lifecycle {
         return result[0];
     }
 
-    public static void runWork(Object task, boolean supplier, CompletableFuture<Object> future) {
+    /**
+     * Create a deferred-work {@link CompletableFuture} and its JDK {@code AsyncRun}/{@code AsyncSupply}
+     * runner exactly as NeoForge 26.3.0.101 {@code DeferredWorkQueue} does, via
+     * {@code CompletableFuture.runAsync(task, r -> runner[0] = r)} / {@code supplyAsync}.
+     */
+    @SuppressWarnings("unchecked")
+    public static Object[] createDeferredWork(Object task, boolean supplier) {
+        Runnable[] runner = new Runnable[1];
+        CompletableFuture<?> future = supplier
+                ? CompletableFuture.supplyAsync((Supplier<Object>) task, r -> runner[0] = r)
+                : CompletableFuture.runAsync((Runnable) task, r -> runner[0] = r);
+        return new Object[] { future, runner[0] };
+    }
+
+    /**
+     * Execute the JDK {@code AsyncRun}/{@code AsyncSupply} captured by {@link #createDeferredWork}.
+     * Early {@code complete}/{@code obtrudeValue}/{@code cancel} skips {@code task} via JDK's own
+     * {@code dep.result == null} check, and throwing tasks complete {@code future} with JDK's
+     * {@code CompletionException} wrapping while unwrapping on the Decaf side so stage failures
+     * and {@link decaf.rt.Refused} are never hidden.
+     */
+    public static void runWork(Runnable runner, CompletableFuture<?> future) {
+        Throwable[] failed = new Throwable[1];
+        boolean alreadyDone = future != null && future.isDone();
+        if (!alreadyDone && future != null) {
+            future.exceptionally(ex -> {
+                failed[0] = (ex instanceof CompletionException ce && ce.getCause() != null)
+                        ? ce.getCause() : ex;
+                return null;
+            });
+        }
         guarded(() -> {
-            try {
-                Object result = null;
-                if (supplier) result = ((Supplier<?>) task).get();
-                else ((Runnable) task).run();
-                if (future != null) future.complete(result);
-            } catch (decaf.rt.Refused refused) {
-                // Never swallow a sandbox or bridge refusal or complete the future with it.
-                throw refused;
-            } catch (Throwable failure) {
-                if (future != null) future.completeExceptionally(failure);
-                throw failure;
+            runner.run();
+            if (!alreadyDone && failed[0] != null) {
+                throw failed[0];
             }
         });
     }
