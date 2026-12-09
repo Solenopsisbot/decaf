@@ -814,6 +814,19 @@ evidence is FML's own bytecode: `AutomaticEventSubscriber.inject` reads `Logging
 `FMLModContainer.constructMod` calls it for every mod after construction, so `Logging`'s initializer has run
 once the first mod (NeoForge's own) is built, on either side.
 
+**Minecraft's `LogUtils`.** `scripts/fetch_mojang_logging.sh` puts the game's `com.mojang:logging` 1.7.12 on the
+parent class path (pinned by SHA-256, from agentbox storage, never from Mojang), and `com/mojang/logging/` stays a
+COUNT family. One member is answered: `LogUtils.getLogger()`, which most mods use for their `LOGGER` field. Its 26.3
+bytecode is `LoggerFactory.getLogger(STACK_WALKER.getCallerClass())`, and slf4j's `getLogger(Class)` is
+`getLogger(clazz.getName())` (plus the host-property warning above). `decaf.rt.sandbox.MojangLogging` gives the call
+site's class name to the game's `LoggerFactory.getLogger(String)`, so the mod gets the same object its own
+`LoggerFactory.getLogger(thatName)` returns. The call site's class is the caller `StackWalker` reports, except for
+two routes that count instead: a method reference (`LogUtils::getLogger` as a `Supplier`, whose real caller is
+whoever runs `get()`, since the lambda proxy is a hidden frame) and a site in a hidden class. `isLoggerActive` (the
+game context's state), `configureRootLoggingLevel` (it changes the game's root level), `defer` and the static
+fields still count. `logutils_get_logger_is_the_callers_slf4j_logger` (tests/mixin.rs) checks a static field
+initializer and a lambda body (answered, named after their own classes) and a method reference (counted).
+
 Remaining gaps:
 - A mod's own `org.slf4j.Marker` implementation (not the binding's `Log4jMarker`) passed to a logger is converted
   through the registry by its name inside `Log4jLogger`, which no site sees. One named `PACKET_SENT` or

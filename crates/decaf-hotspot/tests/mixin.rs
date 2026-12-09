@@ -4065,6 +4065,58 @@ fn a_mod_cannot_reach_the_games_logging_state() {
     }
 }
 
+/// Minecraft's `LogUtils.getLogger()` is `LoggerFactory.getLogger(StackWalker.getCallerClass())`
+/// in 26.3 (com.mojang:logging 1.7.12). Decaf answers it from the call site
+/// (`decaf.rt.sandbox.MojangLogging`): the caller's logger, the same object the mod's own
+/// `LoggerFactory.getLogger(callerName)` returns, from the game's Log4j. A method reference,
+/// whose real caller is whoever runs the `Supplier`, counts instead.
+#[test]
+fn logutils_get_logger_is_the_callers_slf4j_logger() {
+    let work = work("logutils");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logging/LogUtilsProbe.java"),
+    )
+    .unwrap();
+    rt.compile_with(&[("probe/LogUtilsProbe.java", &source)], &extra);
+    let jar = rt.jar(
+        "logutils.jar",
+        json!({"id":"logutils","version":"1","entrypoints":{
+            "field":["probe.LogUtilsProbe::field"],
+            "lambda":["probe.LogUtilsProbe::lambda"],
+            "reference":["probe.LogUtilsProbe::reference"],
+        }}),
+        &["probe/LogUtilsProbe", "probe/LogUtilsProbe$Holder"],
+        vec![("decaf-test-jar.txt", b"logutils".to_vec())],
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let member = "com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger;";
+    let logger = "/true/org.apache.logging.slf4j.Log4jLogger/true";
+    let cases = [
+        (
+            "field",
+            format!("probe.LogUtilsProbe$Holder{logger}"),
+            false,
+        ),
+        ("lambda", format!("probe.LogUtilsProbe{logger}"), false),
+        ("reference", "reference".to_owned(), true),
+    ];
+    for (stage, seen, counts) in cases {
+        let (report, _, stderr) = rt.launch_output(&cwd, &[&jar], stage, &extra);
+        assert!(!stderr.contains("SLF4J"), "{stage}: {stderr}");
+        assert_eq!(observed(&report), seen, "{stage}: {report}");
+        let calls = report["unknown_host_calls"].to_string();
+        assert_eq!(calls.contains(member), counts, "{stage}: {report}");
+        assert!(!calls.contains("LogUtils#<load>"), "{stage}: {report}");
+    }
+}
+
 /// The planned action of each logging member the second review found ungated
 /// (`tests/logging/PolicyTable.java`, run against Decaf's policy classes), with the members
 /// that must still pass beside them.
@@ -4119,6 +4171,12 @@ fn logging_state_members_are_gated() {
         "PASS org/slf4j/Logger#info(Ljava/lang/String;)V",
         "PASS org/apache/logging/log4j/LogManager#getLogger(Ljava/lang/String;)Lorg/apache/logging/log4j/Logger;",
         "MODEL org/slf4j/MarkerFactory#getMarker(Ljava/lang/String;)Lorg/slf4j/Marker;",
+        // Minecraft's LogUtils: getLogger() is answered from the call site (MojangLogging);
+        // the rest reads or changes the game's logging state, or is not modeled, and counts.
+        "MODEL com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger;",
+        "COUNT com/mojang/logging/LogUtils#isLoggerActive()Z",
+        "COUNT com/mojang/logging/LogUtils#configureRootLoggingLevel(Lorg/slf4j/event/Level;)V",
+        "COUNT com/mojang/logging/LogUtils#defer(Ljava/util/function/Supplier;)Ljava/lang/Object;",
     ];
     let output = Command::new("java")
         .arg("-cp")

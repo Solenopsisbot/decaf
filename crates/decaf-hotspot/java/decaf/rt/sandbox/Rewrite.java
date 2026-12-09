@@ -51,6 +51,9 @@ public final class Rewrite {
 
     private static final ClassDesc BOUNDARY = ClassDesc.of("decaf.rt.sandbox.Boundary");
     private static final ClassDesc BRIDGE = ClassDesc.of("decaf.rt.Bridge");
+    /** The name prefix of a method-reference forwarder ({@code lambda}); {@code MojangLogging} reads it. */
+    static final String FORWARDER_PREFIX = "$decaf$sandbox$";
+
     private static final DirectMethodHandleDesc LINK = MethodHandleDesc.ofMethod(
             DirectMethodHandleDesc.Kind.STATIC, BOUNDARY, "link",
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType,
@@ -187,7 +190,7 @@ public final class Rewrite {
             String name;
             int suffix = forwarders.size();
             do {
-                name = "$decaf$sandbox$" + suffix++;
+                name = FORWARDER_PREFIX + suffix++;
             } while (!names.add(name));
             MethodTypeDesc type = old.invocationType();
             // A static implementation's captured parameters must be exactly the call site's

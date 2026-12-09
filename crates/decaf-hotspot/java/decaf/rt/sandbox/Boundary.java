@@ -545,6 +545,8 @@ public final class Boundary {
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
                 case MODEL -> GameMarkers.lookup(owner, name)
                         ? GameMarkers.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args)
+                        : MojangLogging.modeled(owner, name, desc)
+                        ? MojangLogging.getLogger(lookup.lookupClass(), owner, name, desc)
                         : Models.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args);
                 case GUARD -> guarded(args);
                 case PASS, INIT, SELECT -> throw new AssertionError("unclassified sandbox site");

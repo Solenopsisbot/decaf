@@ -14,8 +14,8 @@
 # and is pinned here by SHA-256. A mismatch stops the script.
 #
 # `LibraryPolicy` keeps `com/mojang/logging/` in the COUNT family: every call into it is
-# counted, never run. `LogUtils.getLogger()` answers a log4j-backed slf4j logger on the real
-# server; the parent's slf4j binds no provider (NOP), so running it would be a wrong answer.
+# counted, never run, except `LogUtils.getLogger()`, which `decaf.rt.sandbox.MojangLogging`
+# answers as the game does (the caller's slf4j logger from the game's Log4j binding).
 logging_dir=${1:-scratch/libs}
 mkdir -p "$logging_dir"
 logging_file="$logging_dir/logging-1.7.12.jar"

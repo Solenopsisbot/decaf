@@ -131,7 +131,8 @@ final class LibraryPolicy {
             }
             case REFUSE -> Action.REFUSE;
             case PASS -> Action.PASS;
-            case COUNT -> counted(name);
+            // LogUtils.getLogger() answers exactly from the call site (MojangLogging).
+            case COUNT -> MojangLogging.modeled(owner, name, type) ? Action.MODEL : counted(name);
             case TAINT -> {
                 if (gameLoggingState(owner, name)) yield counted(name);
                 // A marker lookup by name counts for the names the game links (GameMarkers).
