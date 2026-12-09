@@ -1053,6 +1053,8 @@ page where the numbers are not from agentbox, so do not compare them with the ta
 **Question.** How does Decaf compare with the real thing, meaning the real Minecraft 26.3 dedicated server under the real
 Fabric Loader, loading the same mod jars?
 
+*Update 2026-12-09: the real 200-mod pack is now measured on real Fabric too; see [Against vanilla Fabric: the real pack](#against-vanilla-fabric-the-real-pack). The 116 refusals above were the replicas' doing.*
+
 ### What each side does (read this before any number)
 
 Decaf-on-HotSpot never boots Minecraft. Sunrise, a Rust reimplementation, runs the game, and Decaf only runs the mods
@@ -1614,3 +1616,261 @@ python3 tools/hotspot_realpack_report.py scratch/realpack-run
 
 `realpack.py resolve` rebuilds the manifest from Modrinth's current state (it will pick newer versions);
 the committed manifest is what the measurements use.
+
+
+## Against vanilla Fabric: the real pack
+
+*Measured 2026-12-09 on cytonic (Ryzen 7 3700X, 16 threads, 32 GB, shared with other sessions; load averages below). Decaf is the
+`origin/hotspot` `fca5aff28` release binary built in agentbox (`decaf-dev`) and pulled back; real Fabric Loader 0.20.1 runs the real
+Mojang 26.3 dedicated server jar, JDK 25.0.4.1 for both, every game-side process under `unshare -rn`. Raw results:
+[`realpack-results/vanilla/`](realpack-results/vanilla/); driver: `crates/decaf-hotspot/tools/scale/vanilla/vanilla_realpack.py`.*
+
+**Question.** "Against vanilla Fabric" could only run real Fabric on a synthetic pack of relocated replicas, and it refused 116 of
+those 200 jars, so there was no fair 200-mod baseline. The real pack ([Real pack](#real-pack-about-200-distinct-modrinth-fabric-mods),
+200 distinct Modrinth mods, pinned by hash) has no replicas. How does Decaf compare on it?
+
+### Bottom line
+
+**Real Fabric boots 198 of the 200 real mods. Decaf cannot boot that pack at all** (it refuses the whole set at resolve), and the
+largest subset it does boot is 170 mods. On the 166 mods both sides run, Decaf runs 171 entrypoints and 124 of them fail. Its mod layer is
+2.4–5× faster to ready and uses less memory than the real game, and Sunrise + Decaf, summed, is below vanilla `lowmem` by about
+14% at `Done` and 37% at 60 s idle, but the sum is an estimate and the two sides do different work.
+
+Common set = the 166 mods both sides run (Decaf's `greedy.json` set minus the two mods real Fabric refuses). `lowmem` here is
+Decaf's profile with the heap ceiling raised to 768 MiB, because 512 MiB is not enough for real mods (see "Things that surprised").
+
+| | Time to ready | RSS at ready MiB | RSS after 60 s idle / end state MiB | Above the 0-mod floor (same flags), at ready |
+|---|---:|---:|---:|---:|
+| **0-mod floor**, vanilla `lowmem` (Fabric API + probe, `Done`) | 9.2 s | 338.6 | 342.6 | – |
+| 0-mod floor, vanilla default flags | 7.7 s | 721.8 | 904.9 | – |
+| Vanilla `lowmem` (768 MiB heap), 166 common mods (`Done`) | 40.9 s | 854.5 | 1,165.0 | **+517 MiB**, +31.9 s |
+| Vanilla default flags, 166 common mods (`Done`) | 25.2 s | 2,153.0 | 2,674.7 | +1,431 MiB, +17.6 s |
+| Vanilla `lowmem` (768 MiB heap), all 198 settled mods | 56.0 s | 1,121.8 | 1,281.6 | +785 MiB, +46.9 s |
+| Vanilla default flags, all 198 settled mods | 31.8 s | 2,173.9 | 3,218.3 | +1,452 MiB, +24.1 s |
+| **Decaf**, 166 common mods, cold (mods initialised, no game) | 8.5 s | 315.3 (GC-RSS 240.7) | GC-RSS 240.7 | n/a (no Minecraft) |
+| Decaf, 166 common mods, warm | 8.0 s | 325.4 (GC-RSS 250.7) | GC-RSS 250.7 | n/a |
+| Decaf, all 198 settled mods | **refused at resolve** | – | – | – |
+| Decaf, `greedy.json` set (168), cold / warm | 8.1 s / 8.1 s | 320.8 / 324.6 | GC-RSS 246.1 / 249.6 | n/a |
+| Decaf, Fabric API alone | 0.7 s | 110.0 | GC-RSS 103.4 | n/a |
+| **Sunrise + Decaf, estimated** (sum of two processes, 166 mods) | ~9–12 s (assumed) | **~731–741** | ~731–741 | +394 to +404 MiB |
+
+How to read it, bluntly:
+
+- **Memory: a win on the common set, by a smaller margin than the numbers suggest.** ~735 MiB against vanilla `lowmem`'s 854.5 at
+  `Done` (−120 MiB, −14%) and 1,165 after 60 s idle (−430 MiB, −37%); against default flags 2,153 (−66%). The win exists because
+  the real pack costs the real game a lot (+517 MiB at `Done`, against +57 MiB for the 84 quiet replicas in the earlier section),
+  not because Decaf got cheaper: its mod layer is 315–325 MiB for 166 mods, against 313 MiB for 84 in the earlier section.
+  Sunrise alone (415 MiB idle) is already 73 MiB above vanilla's 0-mod `lowmem` floor (342.6), so every MiB of the win comes
+  from the mods.
+- **Time: a clear win, with a caveat.** Decaf initialises the 166 mods in 8.0–8.5 s; vanilla needs 33.7 s to reach the probe and
+  40.9 s to `Done` under `lowmem` (25.2 s with default flags). Vanilla's increment over its own floor is 26.7 s to init; Decaf does
+  not do the work behind it (weaving Mixins into Minecraft's classes, running the registries).
+- **Fidelity: we lose, and badly.** On the 166 common mods Decaf runs 171 entrypoints and **124 of them fail** (72%), 287 host calls
+  are counted rather than answered and 29 are bridge refusals; real Fabric has no failed entrypoint on the same jars. Per mod
+  (alone with its required dependencies): of the 198 settled mods, 26 run clean (13%), 12 hollow, 95 partial, 29 have no
+  entrypoint, 5 are client-only and **31 are refused**. A mod layer at 315 MiB that runs a quarter of what it was asked to is not
+  the same product as a 854 MiB server that runs all of it.
+- **Coverage: we lose.** 28 of the 198 mods real Fabric boots cannot be in a Decaf pack (listed below), and Decaf refuses the full
+  198-mod set at resolve. Real Fabric refused 2.
+
+### What each side does
+
+The table in [What each side does](#what-each-side-does-read-this-before-any-number) still holds, so no part of this is a like-for-like
+whole-process comparison. Decaf-on-HotSpot does not boot Minecraft: Sunrise does, and its cost is **out of scope** of the Decaf rows.
+Decaf runs each mod's entrypoints against shims and H4's models, and a call into Minecraft that it cannot answer is **counted, not
+answered**: the mod sees a placeholder, and a counted call is not a real answer. Mixins that target game classes are **not woven**
+(the real-pack launches weave 2 classes), so a mod's game-side behaviour is absent. An entrypoint that throws is recorded and the launch
+continues (`ran-partial`); real Fabric stops the server. Real Fabric loads each mod against the real game, in one JVM, with Fabric
+API's 45 nested modules. All of this is why "Decaf is smaller" and "Decaf is faster" are statements about a layer that does less.
+
+### How it was measured
+
+- **Same method as the earlier section:** interleaved repetitions (every rep runs all real-Fabric cells, then all Decaf cells), one
+  unrecorded priming launch per cell, **median of 3**, init measured by the probe (`LastInit.java`, a mod depending on every other mod,
+  so Fabric runs it last) and `Done` by the driver. Cells show median (min–max). `online-mode=false`, `level-seed=1234`, view distance
+  10 (default), no players, one pre-generated world copied fresh into every launch. Flags: `lowmem` is Decaf's profile
+  (`-XX:+UseSerialGC -XX:+UseCompactObjectHeaders -Xms16m -Xmx512m -Xmn8m ... -XX:TieredStopAtLevel=1`); `lowmem768` is the same with
+  `-Xmx768m`; `default` is no flags (G1, all compilers, 8 GiB heap here).
+- **New here:** every vanilla launch is held 60 s after `Done` before `stop`, and RSS/HWM are sampled at `Done` (read the moment the
+  line appears) and at `Done` + 60 s. The Fabric API jar is the pack's own (`0.168.0+26.3`), not the earlier `0.165.2`; the 0-mod floor is that jar plus the
+  probe. Decaf runs with a private `HOME` (its rewrite and facts caches), so the other sessions on this machine were not touched.
+  Decaf "cold" is an emptied rewrite cache with the facts cache kept (the earlier section's definition); "warm" is the next launch.
+  Decaf's time is its report's `timing.total_ms`, its RSS `rss_kib.after_entry`, GC-RSS the RSS after the harness's forced full GC.
+- **Versions.** Fabric Loader 0.20.1 and its libraries (`asm` 9.10.1 ×5, `sponge-mixin` 0.17.5+mixin.0.8.7, `mixinextras-fabric` 0.5.5)
+  downloaded from `maven.fabricmc.net` and checked against the SHA-256 pins in "Against vanilla Fabric" (all matched). Server jar:
+  the local copy of Mojang's `server-26.3.jar`, SHA-256 `d052f14d…679be64`, used locally only. The 200 pack jars from
+  `cdn.modrinth.com` per the manifest, sha512-checked, user agent `modpack-fetch/1.0`. No jar and nothing Mojang-derived is committed.
+- **Machine and load.** 1-minute load average sampled after each recorded rep, from the tables below: settled-set run 4.6, 4.4, 5.3;
+  common-set run 7.9, 6.8, 4.8 (other sessions share cytonic, and my own server JVMs are in those numbers). A difference under ~10% is not a result.
+- **Network.** Nothing connected. The vanilla server still *tries* to: after `Done` it runs authlib's Services discovery
+  (`discovery.minecraftservices.com`), even with `online-mode=false`, and it fails with `UnknownHostException` because the network
+  namespace is empty (loopback only). Mods tried `api.modrinth.com` and `updates.blamejared.com` the same way. A DNS lookup is as far as
+  any of it got; the launch does not need the network and nothing was worked around.
+
+### Settling the pack on vanilla
+
+`vanilla_realpack.py settle`: launch all 200 jars, drop the mod the error names, repeat. Three rounds:
+
+| Round | Mods requested | Result | Dropped | Fabric's exact text (truncated) |
+|---:|---:|---|---|---|
+| 0 | 200 | stops during `main` entrypoints | `krypton` | `Critical injection failure: Redirector onKey$initializeVelocityCipher(ILjava/security/Key;)Ljavax/crypto/Cipher; in krypton.mixins.json:shared.network.pipeline.encryption.ServerLoginPacketListenerImplMixin from mod krypton failed injection check, (0/1) succeeded. Scanned 0 target(s). No refMap loaded.` The log shows the same method already redirected by e4mc, so e4mc is the other half of the conflict. |
+| 1 | 199 | stops loading data packs | `justenoughbreeding` | `Failed to parse justenoughbreeding:breeding/friendsandfoes/crab from pack justenoughbreeding` (`Failed to parse either. First: Not a JSON object: [{"item":"friendsandfoes:crab_egg",...`): the pack's recipe JSON is not in 26.3's format. |
+| 2 | 198 | **boots** (`Done`) | | Fabric reports **368 mods loaded** (the 198 plus nested jars, 45 of them Fabric API's) |
+
+- **Settled set: 198 of 200** (166 of those are also in Decaf's `greedy.json`; see overlap below). Every other mod loads and runs its entrypoints on real Fabric; there is
+  no unmet dependency and no incompatibility error in any round. Real Fabric's own warnings are not failures: for example
+  Spawn Animations "recommends" a missing mod, and `openpartiesandclaims` carries an invalid `mixins_temp_disabled` entry.
+- The procedure inherits "Fabric reports the first error only" from the earlier section: the settled set is verified to boot, and not guaranteed maximal.
+- **Client-only mods.** 12 of the 198 declare `environment: client` and Fabric env-disables them on a dedicated server (they are loaded as
+  mods, and their server-side entrypoints and Mixins are skipped): moreculling, enchantment-descriptions, fast-ip-ping, sodium-shadowy-path-blocks,
+  particle-rain, sound, imblocker-original, xaeroplus, srdp, auth-me, modmenu, sodium. None caused an error. Decaf's own side check calls a different 5 client-only
+  (auth-me, distanthorizons, fast-ip-ping, sodium, sodium-shadowy-path-blocks); Distant Horizons has a server side that real Fabric runs
+  (its `DH-` world-generation threads are in the vanilla logs).
+
+### Vanilla numbers
+
+0-mod floor, the 198-mod settled set, and the 166-mod common set, with min–max. `lowmem768` is `lowmem` with `-Xmx768m`. **The 512 MiB `lowmem` heap does not
+boot the settled set: 3 of 3 launches reach init (43.8–44.9 s, 799–804 MiB RSS) and die with `OutOfMemoryError: Java heap space`.** 640 MiB reaches `Done` but throws OutOfMemoryError in the log; 768 MiB and 1 GiB boot clean
+(single probe launches). On the 166-mod common set 512 MiB reaches `Done` but not cleanly: in the two launches I ran (before stopping that cell) `Done` came at
+39.4 and 39.1 s with 869 and 870 MiB RSS, 906 and 907 MiB after 60 s, a Distant Horizons thread threw OutOfMemoryError, and the server never shut down on `stop` (killed at the 600 s limit; `common-lowmem512-partial.json`).
+The `lowmem768` common-set launches also hang at shutdown after `Done` (all three killed at the limit, a quirk of `stop` with these mods, not measured).
+
+#### Settled run: 0-mod floor and the 198-mod settled set
+
+##### Real Fabric, `lowmem` JVM flags
+
+| Pack | Boots (of reps) | Fabric mods loaded | Init ms | Init RSS MiB | Done ms | Done RSS MiB | Done HWM MiB | Idle +60 s RSS MiB | Idle HWM MiB | Server's own Done s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 mods (Fabric API + probe only) | 3 of 3 | 44 | 7112 (6915–7304) | 264.1 (264.1–265.2) | 9150 (9140–9314) | 338.6 (338.4–338.7) | 338.6 (338.4–338.7) | 342.6 (341.8–342.9) | 342.6 (341.8–342.9) | 0.32 |
+| settled set (198 jars) | 0 of 3 | – | does not boot (3 OutOfMemoryError) | | | | | | | |
+
+##### Real Fabric, `lowmem768` JVM flags
+
+| Pack | Boots (of reps) | Fabric mods loaded | Init ms | Init RSS MiB | Done ms | Done RSS MiB | Done HWM MiB | Idle +60 s RSS MiB | Idle HWM MiB | Server's own Done s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 mods (Fabric API + probe only) | 3 of 3 | 44 | 6982 (6975–7140) | 265.9 (264.6–274.2) | 9051 (8856–9144) | 337.1 (335.3–337.2) | 337.1 (335.3–337.2) | 340.2 (339.1–341.6) | 340.2 (339.1–341.6) | 0.30 |
+| settled set (198 jars) | 3 of 3 | 368 | 44873 (44111–46054) | 803.4 (803.3–803.7) | 55962 (55511–57802) | 1121.8 (1118.6–1126.1) | 1121.8 (1118.6–1126.1) | 1281.6 (1277.0–1282.0) | 1281.6 (1277.0–1282.0) | 2.52 |
+
+##### Real Fabric, `default` JVM flags
+
+| Pack | Boots (of reps) | Fabric mods loaded | Init ms | Init RSS MiB | Done ms | Done RSS MiB | Done HWM MiB | Idle +60 s RSS MiB | Idle HWM MiB | Server's own Done s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 mods (Fabric API + probe only) | 3 of 3 | 44 | 6017 (5881–6357) | 603.8 (602.2–629.6) | 7650 (7605–8080) | 721.8 (717.5–736.7) | 721.8 (717.5–736.7) | 904.9 (853.9–941.3) | 904.9 (853.9–941.3) | 0.23 |
+| settled set (198 jars) | 3 of 3 | 368 | 24801 (24671–25021) | 1471.0 (1468.4–1500.2) | 31751 (31293–31797) | 2173.9 (2091.0–2180.6) | 2173.9 (2091.0–2180.6) | 3218.3 (3205.7–3358.9) | 3218.3 (3205.7–3358.9) | 1.55 |
+
+load averages (1/5/15 min) after each repetition: [[4.6, 4.6, 4.2], [4.4, 4.7, 4.4], [5.3, 5.6, 4.9]]
+
+#### Common-set run: the 166 mods both sides run
+
+##### Real Fabric, `lowmem768` JVM flags
+
+| Pack | Boots (of reps) | Fabric mods loaded | Init ms | Init RSS MiB | Done ms | Done RSS MiB | Done HWM MiB | Idle +60 s RSS MiB | Idle HWM MiB | Server's own Done s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| common set (166 jars) | 3 of 3 | 264 | 33715 (32955–33942) | 676.9 (676.6–677.2) | 40949 (39999–41099) | 854.5 (852.4–881.8) | 854.5 (852.4–881.8) | 1165.0 (1163.2–1171.1) | 1165.0 (1163.2–1171.1) | 1.25 |
+
+##### Real Fabric, `default` JVM flags
+
+| Pack | Boots (of reps) | Fabric mods loaded | Init ms | Init RSS MiB | Done ms | Done RSS MiB | Done HWM MiB | Idle +60 s RSS MiB | Idle HWM MiB | Server's own Done s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| common set (166 jars) | 3 of 3 | 264 | 19816 (19659–26171) | 1464.0 (1437.7–1549.4) | 25235 (24883–31222) | 2153.0 (2038.8–2257.6) | 2153.0 (2038.8–2257.6) | 2674.7 (2532.6–2820.4) | 2674.7 (2532.6–2820.4) | 1.05 |
+
+load averages (1/5/15 min) after each repetition: [[7.9, 9.4, 7.3], [6.8, 6.6, 6.7], [4.8, 6.2, 6.8]]
+
+**Where the extra 300 MiB after `Done` comes from is not attributed.** Vanilla grows 854 → 1,165 MiB (`lowmem768`) and 2,153 → 2,675 MiB (default) in the 60 s after `Done`. It is not Distant Horizons: one launch each of the
+common set without it gives 1,150 and 2,625 MiB at +60 s (`result-nodh.json`, n=1). The game is loading spawn chunks, mods are running their first ticks and JIT is warming; I did not split it further. The 60 s figure is one point on a curve that is still rising
+(`VmHWM` equals `VmRSS` at both sample points, so RSS only grew).
+
+### Decaf numbers
+
+Decaf's census uses the harness's columns (`ep / failed / counted / refused` = entrypoints run, failed, counted host calls, bridge refusals). Every launch that boots is `ran-partial`. Decaf's rewrite cache is off past ~150 real mods
+(`MAX_CLOSURE = 256`), which is why warm is no faster than cold (the real-pack section's finding, unchanged).
+
+- **The settled set is refused, in all 6 launches, at resolve:** `Fabric's mod resolver would decide equal-version copies of com_ibm_async_asyncutil; Decaf cannot prove its byte tie-break`.
+  c2me-fabric and vmp-fabric each bundle `asyncutil-0.1.0` at the same version; real Fabric picks one, Decaf has no proof of which and stops the whole launch.
+- **Decaf's largest bootable set on this base** (the harness's greedy phase over the settled set, `greedy-settled.json`): **170 of 198**. 28 mods cannot be in a pack that boots. The committed
+  `greedy.json` set (from an older base) is 168. They differ by six mods: the new set also keeps debugify, fusion-connected-textures, smartbrainlib and zconfig, and lacks justenoughbreeding and krypton (real Fabric refuses those two).
+- **Overlap with vanilla's settled set.** `greedy.json` ∩ settled = **166** (the common set); settled only = **32** (real Fabric runs them, `greedy.json` does not); `greedy.json` only = **2** (justenoughbreeding and krypton, which real Fabric refuses).
+  Of the 32, this binary's fresh greedy keeps 4 (debugify, fusion-connected-textures, smartbrainlib, zconfig) and drops 28, by the harness's own cause groups: 11 Mixin config selection refused on a loader, game or JDK member (for example axiom, ferrite-core, lithium, spark, vmp-fabric),
+  4 file I/O, 4 a strict-JSON `fabric.mod.json` (BCLib, BetterEnd, BetterNether, WorldWeaver: one shared jar), 3 the resolver's Fabric API dependency proofs (simple-voice-chat, worldedit, trade-cycling), 3 dropped with a refused dependency (rechiseled, respackopts, snow-real-magic),
+  one equal-version tie-break (c2me, `exp4j`), one missing Fabric API module ids (emotecraft) and one jar without `fabric.mod.json` (dungeons-and-taverns). Per-mod reasons are in `greedy-settled.json`.
+
+| Pack | Cache | Launches ok | Total ms | Resolve ms | Entrypoints ms | RSS after entrypoints MiB | GC-RSS MiB | Peak RSS MiB | ep / failed / counted / refused |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| fabric-api alone | cold | 3 of 3 | 674 (660–736) | 136 (134–146) | 180 (164–191) | 110.0 (110.0–110.3) | 103.4 (103.3–103.6) | 111.4 (111.2–111.4) | 18 / 18 / 18 / 0 |
+| fabric-api alone | warm | 3 of 3 | 674 (630–706) | 131 (128–146) | 176 (156–186) | 110.0 (109.9–110.0) | 103.4 (103.2–103.4) | 111.3 (111.2–111.4) | 18 / 18 / 18 / 0 |
+| settled set (198) | cold | 0 of 3 | refused at resolve: Fabric's mod resolver would decide equal-version copies of com_ibm_async_asyncutil; Decaf cannot prove its byte tie-break | | | | | | |
+| settled set (198) | warm | 0 of 3 | refused at resolve: Fabric's mod resolver would decide equal-version copies of com_ibm_async_asyncutil; Decaf cannot prove its byte tie-break | | | | | | |
+| greedy.json set (168) | cold | 3 of 3 | 8118 (7722–8310) | 2998 (2966–3159) | 3952 (3824–4293) | 320.8 (320.2–327.6) | 246.1 (245.5–252.6) | 328.1 (322.4–330.1) | 174 / 125 / 300 / 30 |
+| greedy.json set (168) | warm | 3 of 3 | 8100 (8049–8147) | 3133 (3027–3135) | 4010 (3972–4032) | 324.6 (324.1–328.2) | 249.6 (249.6–253.5) | 330.4 (326.7–331.1) | 174 / 125 / 300 / 30 |
+| common set (166) | cold | 3 of 3 | 8465 (8231–8589) | 3234 (3148–3292) | 4180 (4101–4181) | 315.3 (313.4–321.1) | 240.7 (238.4–246.6) | 322.7 (320.9–328.9) | 171 / 124 / 287 / 29 |
+| common set (166) | warm | 3 of 3 | 7980 (7949–8081) | 3044 (3019–3065) | 3970 (3846–4077) | 325.4 (320.7–326.0) | 250.7 (246.2–251.1) | 328.1 (322.9–333.5) | 171 / 124 / 287 / 29 |
+
+(The `fabric-api`, `settled` and `greedy.json` rows are from the settled run; the `common` rows from the common-set run, where Decaf ran interleaved with vanilla.)
+
+
+Per-mod verdicts (each mod with its required dependencies, minus the dependencies alone; the same harness phase as the real-pack section, run on the settled set with this binary; `verdicts-settled.json`):
+
+| Verdict | 198 settled | 166 common |
+|---|---:|---:|
+| clean | 26 | 26 |
+| hollow | 12 | 11 |
+| partial | 95 | 91 |
+| refused | 31 | 7 |
+| no entrypoint (library or Mixin-only) | 29 | 26 |
+| client-only (skipped on a server) | 5 | 5 |
+
+The 31 refused, by first-stop group: 13 Mixin config selection, 9 missing dependency (Fabric API module ids and mods that need them), 4 file I/O, 5 other (strict-JSON parse, a jar without `fabric.mod.json`, resolver proofs); the first stop of each is in the JSON.
+The common set has far fewer refusals because the greedy procedure removes the refused mods by construction.
+
+### Steady-state RSS
+
+- **Vanilla, `Done` + 60 s idle** (RSS = HWM in every cell): `lowmem768` **1,165 MiB** common set / **1,282 MiB** all 198; default flags **2,675 / 3,218 MiB**; 0-mod floor 343 (`lowmem`) / 905 (default).
+- **Decaf, end state.** A Decaf launch runs the mods' entrypoints and exits, so it has no idle. Its end state is the RSS after a forced full GC and heap trim at the end of the launch: **240.7 MiB cold / 250.7 MiB warm** (common set), 246.1 / 249.6 (`greedy.json`), against the 315–325 MiB right after the entrypoints.
+  Sunrise's idle (415.5 MiB) is from "Sunrise's own footprint".
+
+### The bottom line against vanilla `lowmem`, with Sunrise
+
+Same shape as the earlier "Bottom line", same caveat: **Sunrise + Decaf is a sum of two separately measured processes** (Sunrise: engine process, no mods, idle at Done + 60 s, from a different engine revision, 7a48935; Decaf: its own process, after entrypoints). Decaf inside Sunrise will not cost
+exactly its standalone number, and neither process includes the other's mods or Mixins.
+
+| MiB RSS | At ready | After 60 s idle |
+|---|---:|---:|
+| Vanilla Fabric, 166 mods, `lowmem` (768 MiB heap) | 854.5 | 1,165.0 |
+| Vanilla Fabric, 166 mods, default flags | 2,153.0 | 2,674.7 |
+| Sunrise alone, no mods | ~459.6 (Done + 1 s) | **~415.5** (peak 487.4) |
+| Decaf's 166-mod layer, after entrypoints | 315.3 (cold) to 325.4 (warm) | GC-RSS 240.7 to 250.7 |
+| **Sunrise + Decaf (sum, assumed)** | **~731 to 741** (using after-entrypoints RSS) | **~656 to 666** (using GC-RSS) |
+
+- Against `lowmem` vanilla at `Done`: ~735 against 854.5, **14% lower** (about 120 MiB). Against its 60 s idle: 37% lower (about 430 MiB) if you compare Sunrise's idle with vanilla's idle, and
+  that is the generous comparison: Sunrise ran no mods, an empty world and no ticks of mod code, while the vanilla number includes the 166 mods working.
+- Against default flags: **66% lower** at `Done`, 72% at idle. Default is not the honest bar (Decaf's own profile is `lowmem`), but it is what `java -jar` does.
+- This **reverses the earlier verdict** (625 against 396 MiB, 1.6× worse) because the baseline changed, not Decaf: vanilla with 84 quiet replicas needed +57 MiB over its floor at `Done`; vanilla with the real pack needs +517 MiB at `Done` and +825 MiB after 60 s idle (`lowmem768`), while Decaf's layer stayed about 315 MiB. Decaf wins by what real mods cost the real game, on mods it mostly cannot run.
+- Time: vanilla needs 40.9 s (`lowmem`) or 25.2 s (default) to `Done`; Decaf's mod layer needs 8.0–8.5 s and Sunrise a few seconds, so ~9–12 s (not measured together). That is the larger win: about 2× to 4.5×.
+- Sunrise alone is 73 MiB above vanilla's 0-mod `lowmem` floor, so with no mods we lose. Where the lines cross as mods are added was not measured.
+
+### Things that surprised
+
+- **Real Fabric boots the real pack almost whole** (198 of 200, two drops), where it refused 116 of 200 replicas. The old "no fair 200-mod baseline" was entirely the replicas' fault.
+- **`lowmem`'s 512 MiB heap is not enough for real Minecraft with 198 real mods** (OutOfMemoryError at init, 3 of 3), while the earlier 84 replicas fit with room. 768 MiB is the smallest that boots clean of those I tried.
+  Under `lowmem` the 198-mod server takes **44.9 s to init and 56 s to `Done`** (C1 only, serial GC), against 24.8 s and 31.8 s with default flags (but 1.4 GiB / 2.2 GiB of RSS at init / `Done`).
+- **Decaf's blocker on the full pack is not a mod, it is the resolver:** two jars bundling the same nested library at equal versions stop the whole launch. Fixing that tie-break lets the other 28 mods be tried; most of them stop at Mixin selection and file I/O, the causes in the real-pack section.
+- Vanilla's RSS grows ~300 MiB in the minute after `Done` and does not obviously settle; the idle figure depends on how long you wait.
+- Distant Horizons runs server-side in vanilla (LOD generation threads), and Decaf calls it client-only and skips it.
+- The vanilla `stop` command did not shut the common-set server down in either `lowmem` flavour (killed at the timeout after `Done`); not investigated, and it did not affect any recorded number (all are taken before `stop`).
+
+### Reproduce
+
+```bash
+# inputs: the real Mojang server jar (local only), Fabric files from maven.fabricmc.net (hash-checked), the pack (crates/decaf-hotspot/scripts/fetch_realpack.sh DIR),
+# and the Decaf bundle built in agentbox from a clean checkout: crates/decaf-hotspot/scripts/build.sh, package-rt.sh, H3's pinned shims (see "Against vanilla Fabric")
+V=crates/decaf-hotspot/tools/scale/vanilla/vanilla_realpack.py
+ARGS="--lib FABRIC_LIB --server-jar server-26.3.jar --jars REALPACK_JARS --manifest crates/decaf-hotspot/scripts/realpack.manifest.json --out OUT"
+python3 $V settle $ARGS
+python3 $V bench  $ARGS --reps 3 --result OUT/result.json --greedy docs/hotspot/realpack-results/greedy.json \
+  --decaf-bin decaf-hotspot --decaf-cp 'rt.jar:shims.jar:libs/a.jar:...' --decaf-facts facts.txt          # settled + 0-mod floor + Decaf
+python3 $V bench --common --profile lowmem768,default $ARGS --reps 3 --result OUT/result-common.json --greedy ... # the 166 mods both sides run
+python3 $V verdicts $ARGS --decaf-bin ... ; python3 $V greedy $ARGS --decaf-bin ...                      # untimed
+python3 $V table OUT/result.json
+```
+
+`--decaf-cp` was an explicit list of jars (rt.jar, shims.jar, the pinned libs); a glob was not tried. `JAVA_HOME` must point at JDK 25 for the Decaf binary (the script sets it from `JAVA`). The settled run takes about 50 minutes, the common-set run about 25.
