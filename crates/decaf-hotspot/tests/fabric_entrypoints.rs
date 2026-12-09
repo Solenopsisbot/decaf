@@ -95,7 +95,10 @@ fn runtime(work: &Work) -> Runtime {
             "net/fabricmc/loader/api/FabricLoader",
             r#"package net.fabricmc.loader.api;
           public interface FabricLoader {
-            static FabricLoader getInstance() { return new FabricLoader() {}; }
+            // One loader, as Fabric's `FabricLoaderImpl.INSTANCE` is: `Entrypoints` answers
+            // only the loader `getInstance()` returns (realpack-r6).
+            FabricLoader INSTANCE = new FabricLoader() {};
+            static FabricLoader getInstance() { return INSTANCE; }
             default <T> java.util.List<T> getEntrypoints(String kind, Class<T> type) {
                 throw new AssertionError("entrypoint query was not routed");
             }
