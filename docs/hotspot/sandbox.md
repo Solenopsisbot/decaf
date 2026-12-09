@@ -570,20 +570,16 @@ is a library's. Five kinds:
   every constructor refuses, since a constructor has no value to count.
   Minecraft's `com.mojang:logging` (`LogUtils`) is
   on the parent since the real-pack round (`scripts/fetch_mojang_logging.sh`, pinned, never from Mojang), so a mod
-  sees the class as on a real server. It stays COUNT: `LogUtils.getLogger()` answers a log4j-backed logger there,
-  and the parent's slf4j has no provider (it binds NOP), so running it would answer wrongly.
+  sees the class as on a real server. It stays COUNT, except `LogUtils.getLogger()`, which answers the caller's
+  logger from the game's Log4j binding ("Game logging").
 - **TAINT**: in-memory libraries with a few members that reach the host. Guava's other packages, Gson, fastutil,
   JOML, slf4j, the log4j API and its slf4j binding, netty buffers, commons-lang3, brigadier, DataFixerUpper, Mojang serialization and
   night-config. `LibraryMembers` lists the members that count or refuse, and everything else in an analysed
   package passes. A TAINT package the generator never saw counts.
-  One stopgap sits on top, from the real-pack review round: a mod's own call to any member of slf4j's
-  `LoggerFactory`, `MarkerFactory` or `MDC` (and their nested classes) counts (`LibraryPolicy.slf4jBinding`).
-  Their answers come from the bound provider. The real game binds Log4j; the parent's slf4j has none, so
-  `getLogger` handed out `NOPLogger` (wrong `getName`, `isXEnabled` and `getClass`), `MarkerFactory` a
-  `BasicMarker`, and `MDC` an adapter that forgets every value. Before, such a run was clean with no counts. The
-  rest of slf4j hands out nothing provider-bound. The gate is on the mod's call, not the family, so `LibraryGen`'s
-  analysis is unchanged, and library code that reaches these factories still passes: that is the gap the stopgap
-  leaves until the parent has the game's Log4j binding.
+  slf4j and the log4j API are bound to the game's Log4j ("Game logging"), so a logger, a marker and the MDC answer
+  as in the game; the members whose answer is the game's logging state count. The real-pack round's stopgap,
+  which counted every mod call into `LoggerFactory`, `MarkerFactory` and `MDC` while the parent's slf4j had no
+  provider, is gone.
 - **PASS**: annotations (errorprone, j2objc, jcip, checkerframework, jspecify).
 
 Blanket PASS was wrong for some of the families the brief named pure, so they are TAINT, member by member.
@@ -707,9 +703,9 @@ Remaining gaps:
 Minecraft binds slf4j to Log4j: `log4j-slf4j2-impl` and `log4j-core` sit on its class path next to `slf4j-api` and
 `log4j-api`. The parent class path used to have only the two APIs. slf4j then handed a mod `NOPLogger` (name
 `NOP`, every level off, arguments never formatted), `BasicMarker` and an MDC that forgot every value, and log4j-api
-fell back to its `SimpleLogger`. Those answers passed, and the game gives none of them. A stopgap on
-`hotspot-realpack-loader` (`LibraryPolicy.slf4jBinding`) counted every mod call into `LoggerFactory`, `MarkerFactory`
-and `MDC`. This section is the real fix.
+fell back to its `SimpleLogger`. Those answers passed, and the game gives none of them. The real-pack round's
+stopgap counted every mod call into `LoggerFactory`, `MarkerFactory` and `MDC`. This section is the real fix, and
+it replaced the stopgap.
 
 **The jars.** `scripts/fetch_logging.sh` (sourced by `fetch_inputs.sh`) puts `log4j-core` and `log4j-slf4j2-impl`
 2.26.0 in `scratch/libs`, pinned by SHA-256, and checks that the `log4j-api` 2.26.0 and `slf4j-api` 2.0.17 from

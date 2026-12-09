@@ -3566,20 +3566,20 @@ public class Libs {
         out("netty=returned");
     }
     // Real pack: Minecraft's com.mojang:logging is on the parent (scripts/fetch_mojang_logging.sh),
-    // COUNT family. The real getLogger() answers a log4j-backed logger; the parent's slf4j has no
-    // provider, so Decaf counts the call and never runs it.
+    // COUNT family, except getLogger(), which answers the caller's logger from the game's Log4j
+    // binding (MojangLogging; docs/hotspot/sandbox.md, "Game logging").
     public static void logUtils() {
         org.slf4j.Logger logger = com.mojang.logging.LogUtils.getLogger();
-        out("logutils=returned");
+        out("logutils=" + logger.getName());
     }
-    // Real-pack review stopgap: slf4j's factories answer from the bound provider. The game's is
-    // Log4j; the parent's slf4j has none, so getLogger would hand out NOPLogger (and MDC forget
-    // every value). Each call counts and returns a placeholder instead.
+    // slf4j is bound to the game's Log4j (GameLogging), so its factories and the MDC answer as in
+    // the game. Until that binding, the real-pack round counted these calls (a stopgap).
     public static void slf4j() {
         org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger("demo");
         org.slf4j.Marker marker = org.slf4j.MarkerFactory.getMarker("demo");
         org.slf4j.MDC.put("k", "v");
-        out("slf4j=returned");
+        out("slf4j=" + logger.getClass().getSimpleName() + "/" + marker.getClass().getSimpleName()
+                + "/" + org.slf4j.MDC.get("k"));
     }
     public static void memory() { out("memory=" + org.lwjgl.system.MemoryUtil.nmemAlloc(16)); }
     public static void jna() { new com.sun.jna.Memory(8); out("jna=returned"); }
@@ -3660,16 +3660,6 @@ fn parent_library_calls_are_gated() {
             "ref=returned",
             "org/apache/commons/io/FileUtils#touch(Ljava/io/File;)V",
         ),
-        (
-            "logUtils",
-            "logutils=returned",
-            "com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger;",
-        ),
-        (
-            "slf4j",
-            "slf4j=returned",
-            "org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger;|org/slf4j/MarkerFactory#getMarker(Ljava/lang/String;)Lorg/slf4j/Marker;|org/slf4j/MDC#put(Ljava/lang/String;Ljava/lang/String;)V",
-        ),
     ] {
         let cwd = work.0.join(format!("cwd-{stage}"));
         fs::create_dir_all(&cwd).unwrap();
@@ -3681,6 +3671,18 @@ fn parent_library_calls_are_gated() {
                 "{stage}: {member}: {report}"
             );
         }
+        assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
+    }
+    // The game's logging answers as in the game, with nothing counted ("Game logging").
+    for (stage, seen) in [
+        ("logUtils", "logutils=demo.Libs"),
+        ("slf4j", "slf4j=Log4jLogger/Log4jMarker/v"),
+    ] {
+        let cwd = work.0.join(format!("cwd-{stage}"));
+        fs::create_dir_all(&cwd).unwrap();
+        let report = rt.launch_with(&cwd, &[&jar], stage, &extra, "");
+        assert_eq!(observed(&report), seen, "{stage}: {report}");
+        assert_eq!(report["unknown_host_call_count"], 0, "{stage}: {report}");
         assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
     }
     for (stage, member) in [
@@ -3759,7 +3761,7 @@ fn logging_probe(
     let attack = |name: &str| json!([format!("probe.Holes::{name}"), "probe.Holes::live"]);
     rt.jar(
         file,
-        json!({"id":"logprobe","version":"1","entrypoints":{
+        json!({"schemaVersion":1,"id":"logprobe","version":"1","entrypoints":{
             "main":["probe.DecafProbe::rows"],
             "client":["probe.DecafProbe::rows"],
             "loud":["probe.DecafProbe::loud"],
@@ -4086,7 +4088,7 @@ fn logutils_get_logger_is_the_callers_slf4j_logger() {
     rt.compile_with(&[("probe/LogUtilsProbe.java", &source)], &extra);
     let jar = rt.jar(
         "logutils.jar",
-        json!({"id":"logutils","version":"1","entrypoints":{
+        json!({"schemaVersion":1,"id":"logutils","version":"1","entrypoints":{
             "field":["probe.LogUtilsProbe::field"],
             "lambda":["probe.LogUtilsProbe::lambda"],
             "reference":["probe.LogUtilsProbe::reference"],

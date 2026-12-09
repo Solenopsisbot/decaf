@@ -1650,6 +1650,8 @@ Entrypoints 186 → 182, failed 110 → 115, counted 353 → 384. The changes:
 
 The slf4j gate is a stopgap. It trades clean runs on a wrong logger for honest stops. Binding the game's
 `log4j-slf4j2-impl` on the parent would give mods the logger the real server gives them.
+(Since done: `hotspot-slf4j-binding` binds slf4j to the game's Log4j, answers `LogUtils.getLogger()`, and
+deleted the gate; sandbox.md, "Game logging".)
 
 Smaller groups: Mixin selection refused on a JDK/loader member (`System#getLogger`, `FabricLoader#INSTANCE`,
 `MethodHandles#privateLookupIn`, `Charset#encode`; 2 each), the equal-version library tie-break (c2me: two jars
