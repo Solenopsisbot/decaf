@@ -1,0 +1,3113 @@
+{
+ "status": "ok",
+ "runtime": "hotspot",
+ "kind": "fabric",
+ "entrypoints": [
+  "net.adorabuild.structures.AdorabuildStructuresMod",
+  "com.autovw.advancednetherite.AdvancedNetheriteFabric",
+  "net.adventurez.fabric.AdventureFabric",
+  "com.yanny.ali.fabric.CommonAliMod",
+  "com.frikinjay.almanac.Almanac",
+  "alternate.current.AlternateCurrentMod",
+  "slexom.animal_feeding_trough.platform.fabric.AnimalFeedingTroughModFabric",
+  "dev.worldgen.apollib.platform.fabric.ApollibFabric",
+  "squeek.appleskin.AppleSkinCommon",
+  "dev.architectury.utils.fabric.GameInstanceImpl",
+  "net.darkhax.attributefix.fabric.AttributeFixFabric",
+  "com.moulberry.axiom.Axiom",
+  "mod.azure.azurelib.fabric.FabricAzureLibMod",
+  "net.blay09.mods.balm.fabric.internal.FabricBalm",
+  "fuzs.barteringstation.fabric.BarteringStationFabric",
+  "dev.wuffs.bcc.fabric.BetterCompatabilityCheckerFabric",
+  "org.betterx.bclib.BCLib",
+  "io.github.suel_ki.beautify.platform.fabric.FabricEntrypoint",
+  "net.Pandarix.fabric.BAFabric",
+  "net.bettercombat.fabric.FabricMod",
+  "org.betterx.betterend.BetterEnd",
+  "org.betterx.betternether.BetterNether",
+  "com.thecsdev.betterstats.fabric.BetterStatsFabric",
+  "net.darkhax.bookshelf.fabric.BookshelfFabric",
+  "com.ishland.c2me.C2MEMod",
+  "com.ishland.c2me.notickvd.common.NoTickVDInitializer",
+  "com.ishland.c2me.rewrites.chunk_serializer.TheMod",
+  "org.ladysnake.cca.internal.base.ComponentsInternals",
+  "org.ladysnake.cca.internal.CardinalComponentsBlock",
+  "org.ladysnake.cca.internal.chunk.CardinalComponentsChunk",
+  "org.ladysnake.cca.internal.entity.CardinalComponentsEntity",
+  "org.ladysnake.cca.internal.item.StaticItemComponentPlugin",
+  "org.ladysnake.cca.internal.level.CardinalComponentsLevel",
+  "org.ladysnake.cca.internal.leveldata.CardinalComponentsLevelData",
+  "org.ladysnake.cca.internal.scoreboard.CardinalComponentsScoreboard",
+  "tschipp.carryon.CarryOnFabricMod",
+  "net.redstonegames.ChefsDelight",
+  "org.popcraft.chunky.ChunkyFabric",
+  "nl.enjarai.cicada.Cicada",
+  "com.lunazstudios.cobblefurnies.fabric.CobbleFurniesFabric",
+  "com.natamus.collective.CollectiveFabric",
+  "commonnetwork.CommonNetworkFabric",
+  "io.github.thebossmagnus.mods.config_manager.fabric.ConfigManagerFabric",
+  "com.bawnorton.configurable.platform.ConfigurableEntrypoint",
+  "dev.isxander.controlify.fabric.ControlifyBootstrap",
+  "net.blay09.mods.craftingtweaks.fabric.FabricCraftingTweaks",
+  "ru.fewizz.crawl.fabric.CrawlInitializer",
+  "team.creative.creativecore.CreativeCore",
+  "de.cristelknight.cristellib.CristelLibFabric",
+  "net.choicetheorem.ctov.fabric.CTOVFabric",
+  "uk.co.dotcode.customvillagertrades.fabric.CVTFabric",
+  "dev.isxander.debugify.Debugify",
+  "fuzs.diagonalblocks.fabric.impl.DiagonalBlocksFabric",
+  "fuzs.diagonalfences.fabric.DiagonalFencesFabric",
+  "com.serilum.difficultylock.ModFabric",
+  "nl.enjarai.doabarrelroll.DoABarrelRollInitializer",
+  "com.serilum.doubledoors.ModFabric",
+  "com.frikinjay.dungeonconfig.fabric.DungeonConfigFabric",
+  "link.e4mc.fabric.E4mcClientFabric",
+  "fuzs.easyanvils.fabric.EasyAnvilsFabric",
+  "fuzs.easymagic.fabric.EasyMagicFabric",
+  "io.github.kosmx.emotes.fabric.EmotecraftFabricMod",
+  "fuzs.enchantinginfuser.fabric.EnchantingInfuserFabric",
+  "team.creative.enhancedvisuals.EnhancedVisuals",
+  "com.chaosthedude.explorerscompass.ExplorersCompass",
+  "net.fabricmc.fabric.impl.lookup.ApiLookupImpl",
+  "net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl",
+  "net.fabricmc.fabric.impl.tag.convention.v2.TranslationConventionLogWarnings",
+  "net.fabricmc.fabric.impl.attachment.AttachmentEntrypoint",
+  "net.fabricmc.fabric.impl.attachment.sync.AttachmentSync",
+  "net.fabricmc.fabric.impl.dimension.DimensionModificationImpl",
+  "net.fabricmc.fabric.impl.event.interaction.InteractionEventsRouter",
+  "net.fabricmc.fabric.impl.event.lifecycle.LifecycleEventsImpl",
+  "net.fabricmc.fabric.impl.menu.Networking",
+  "net.fabricmc.fabric.impl.modprotocol.ModProtocolInit",
+  "net.fabricmc.fabric.impl.networking.CommonPacketsImpl",
+  "net.fabricmc.fabric.impl.networking.NetworkingImpl",
+  "net.fabricmc.fabric.impl.particle.ExtendedBlockParticleOptionSync",
+  "net.fabricmc.fabric.impl.recipe.ingredient.CustomIngredientInit",
+  "net.fabricmc.fabric.impl.recipe.ingredient.CustomIngredientSync",
+  "net.fabricmc.fabric.impl.recipe.sync.RecipeSyncImpl",
+  "net.fabricmc.fabric.impl.registry.sync.FabricRegistryInit",
+  "net.fabricmc.fabric.impl.resource.conditions.ResourceConditionsImpl",
+  "net.fabricmc.fabric.impl.tag.TagInit",
+  "fr.rakambda.fallingtree.fabric.FallingTree",
+  "de.keksuccino.fancymenu.FancyMenuFabric",
+  "vectorwing.farmersdelight.FarmersDelight",
+  "fuzs.forgeconfigapiport.fabric.impl.ForgeConfigAPIPortFabric",
+  "com.supermartijn642.formations.Formations",
+  "com.faboslav.friendsandfoes.fabric.FriendsAndFoesFabric",
+  "com.supermartijn642.fusion.Fusion",
+  "me.fzzyhmstrs.fzzy_config.FC",
+  "com.geckolib.GeckoLib",
+  "glitchcore.fabric.core.GlitchCoreFabric",
+  "net.blay09.mods.hardcorerevival.fabric.FabricHardcoreRevival",
+  "immersive_armors.fabric.CommonFabric",
+  "immersive_melodies.fabric.CommonFabric",
+  "snownee.jade.util.CommonProxy",
+  "io.github.jamalam360.jamlib.impl.fabric.JamLibFabric",
+  "mezz.jei.fabric.JustEnoughItems",
+  "journeymap.common.JourneymapFabric",
+  "de.keksuccino.konkrete.KonkreteFabric",
+  "ru.vidtu.ksyxis.platform.KFabric",
+  "fuzs.leavesbegone.fabric.LeavesBeGoneFabric",
+  "com.frikinjay.letmedespawn.LetMeDespawn",
+  "dev.jfronny.libjf.coprocess.CoProcessManager",
+  "dev.jfronny.libjf.config.impl.commands.server.ServerConfigCommand",
+  "dev.jfronny.libjf.web.impl.JfWeb",
+  "net.caffeinemc.mods.lithium.fabric.LithiumFabricMod",
+  "dev.worldgen.lithostitched.impl.platform.fabric.LithostitchedFabric",
+  "noobanidus.mods.lootr.fabric.Lootr",
+  "mcjty.lostcities.LostCities",
+  "fuzs.magnumtorch.fabric.MagnumTorchFabric",
+  "net.kikoz.mcwbridges.MacawsBridges",
+  "net.kikoz.mcwdoors.MacawsDoors",
+  "net.kikoz.mcwfences.MacawsFences",
+  "net.kikoz.mcwfurnitures.MacawsFurniture",
+  "io.github.satxm.mcwifipnp.MCWiFiPnP",
+  "net.kikoz.mcwroofs.MacawsRoofs",
+  "com.mcwstairs.kikoz.MacawsStairs",
+  "net.kikoz.mcwwindows.MacawsWindows",
+  "de.keksuccino.melody.MelodyFabric",
+  "net.mezzdev.config.fabric.ConfigFabric",
+  "org.embeddedt.modernfix.ModernFixFabric",
+  "com.finndog.moogs_structures.fabric.MoogsStructuresFabric",
+  "cc.cassian.mru.fabric.FabricEvents",
+  "dev.nanite.library.fabric.NaniteLibraryFabric",
+  "com.crispytwig.naturalist.fabric.NaturalistFabric",
+  "com.chaosthedude.naturescompass.NaturesCompass",
+  "com.bawnorton.neruina.platform.NeruinaWrapper",
+  "net.blay09.mods.netherportalfix.fabric.FabricNetherPortalFix",
+  "com.aizistral.nochatreports.fabric.NoChatReports",
+  "fudge.notenoughcrashes.fabric.NotEnoughCrashesFabric",
+  "dev.corgitaco.ohthetreesyoullgrow.fabric.OhTheTreesYoullGrowFabric",
+  "dev.tonimatas.packetfixer.fabric.PacketFixerFabric",
+  "nx.pingwheel.fabric.FabricMain",
+  "net.darkhax.pricklemc.fabric.PrickleMCFabric",
+  "fuzs.puzzleslib.fabric.impl.PuzzlesLibFabric",
+  "com.supermartijn642.rechiseled.Rechiseled",
+  "com.telepathicgrunt.repurposedstructures.RepurposedStructuresFabric",
+  "com.teamresourceful.resourcefulconfig.web.server.WebServer",
+  "com.teamresourceful.resourcefulconfig.common.fabric.ResourcefulConfigFabric",
+  "com.teamresourceful.resourcefulconfig.demo.Demo",
+  "com.teamresourceful.resourcefullib.ResourcefulLib",
+  "dev.jfronny.respackopts.platform.fabric.RespackoptsFabric",
+  "io.github.jamalam360.rightclickharvest.fabric.RightClickHarvestFabric",
+  "me.shedaniel.rei.impl.init.RoughlyEnoughItemsInitializer",
+  "ca.spottedleaf.starlight.common.ScalableLuxEntrypoint",
+  "me.wesley1808.servercore.fabric.common.ServerCoreFabric",
+  "it.hurts.shatterbyte.shatterlib.fabric.ShatterLibFabric",
+  "net.blay09.mods.shogi.fabric.FabricShogi",
+  "com.misterpemodder.shulkerboxtooltip.fabric.ShulkerBoxTooltipImpl",
+  "net.tslat.smartbrainlib.SmartBrainLib",
+  "snownee.snow.util.CommonProxy",
+  "com.sonicether.soundphysics.FabricSoundPhysicsMod",
+  "me.lucko.spark.fabric.FabricSparkMod",
+  "io.github.maxencedc.sparsestructures.SparseStructuresFabric",
+  "net.tschipcraft.spawnanimations.fabric.Init",
+  "com.serilum.starterkit.ModFabric",
+  "fuzs.stoneworks.fabric.StoneworksFabric",
+  "telepathicgrunt.structure_layout_optimizer.fabric.entrypoints.Main",
+  "einstein.subtle_effects.SubtleEffectsFabric",
+  "com.supermartijn642.configlib.ConfigLib",
+  "com.supermartijn642.core.CoreLib",
+  "com.thecsdev.commonmc.fabric.TCDCommonsFabric",
+  "dev.worldgen.tectonic.platform.fabric.TectonicFabric",
+  "terrablender.core.TerraBlenderFabric",
+  "net.stardustlabs.terralith.TerralithFabric",
+  "net.tiny_config.fabric.ExampleModFabric",
+  "com.tom.storagemod.StorageMod",
+  "de.maxhenkel.tradecycling.FabricTradeCyclingMod",
+  "fuzs.tradingpost.fabric.TradingPostFabric",
+  "com.tiviacz.travelersbackpack.TravelersBackpack",
+  "com.serilum.treeharvester.ModFabric",
+  "net.tslat.tslatentitystatus.TES",
+  "de.miraculixx.veinminer.Veinminer",
+  "de.miraculixx.veinminerEnchant.fabric.VeinminerEnchantment",
+  "com.serilum.villagernames.ModFabric",
+  "com.lion.villagersplus.fabric.VillagersPlusFabric",
+  "com.lion.villagertradingplus.fabric.VillagerTradingPlusFabric",
+  "com.faboslav.villagesandpillages.fabric.VillagesAndPillagesFabric",
+  "fuzs.visualworkbench.fabric.VisualWorkbenchFabric",
+  "com.ishland.vmp.VMPMod",
+  "de.maxhenkel.voicechat.FabricVoicechatMod",
+  "net.blay09.mods.waystones.fabric.FabricWaystones",
+  "com.sk89q.worldedit.fabric.internal.FabricWorldEdit",
+  "org.enginehub.worldeditcui.fabric.network.FabricCUIPacketRegistration",
+  "de.ambertation.wover.entrypoint.Wover",
+  "de.ambertation.wover.entrypoint.LibWoverBiome",
+  "de.ambertation.wover.entrypoint.LibWoverBlock",
+  "de.ambertation.wover.entrypoint.LibWoverCore",
+  "de.ambertation.wover.entrypoint.LibWoverDatagen",
+  "de.ambertation.wover.entrypoint.LibWoverEvents",
+  "de.ambertation.wover.entrypoint.LibWoverFeature",
+  "de.ambertation.wover.entrypoint.LibWoverWorldGenerator",
+  "de.ambertation.wover.entrypoint.LibWoverItem",
+  "de.ambertation.wover.entrypoint.LibWoverLoot",
+  "de.ambertation.wover.entrypoint.LibWoverMath",
+  "de.ambertation.wover.entrypoint.LibWoverPortal",
+  "de.ambertation.wover.entrypoint.LibWoverPottable",
+  "de.ambertation.wover.entrypoint.LibWoverWorldPreset",
+  "de.ambertation.wover.entrypoint.LibWoverRecipe",
+  "de.ambertation.wover.entrypoint.LibWoverSets",
+  "de.ambertation.wover.entrypoint.LibWoverStory",
+  "de.ambertation.wover.entrypoint.LibWoverStructure",
+  "de.ambertation.wover.entrypoint.LibWoverSurface",
+  "de.ambertation.wover.entrypoint.LibWoverTag",
+  "de.ambertation.wover.entrypoint.LibWoverTest",
+  "de.ambertation.wover.entrypoint.LibWoverUi",
+  "dev.architectury.init.fabric.ArchitecturyServer",
+  "org.betterx.bclib.server.BCLibServer",
+  "com.thecsdev.betterstats.fabric.BetterStatsFabric",
+  "carpet.CarpetServer",
+  "carpet.utils.CarpetRulePrinter",
+  "dev.isxander.controlify.fabric.ControlifyBootstrap",
+  "com.seibel.distanthorizons.fabric.FabricMain",
+  "com.anthonyhilyard.iceberg.fabric.server.IcebergFabricServer",
+  "snownee.kiwi.loader.Platform",
+  "dev.jfronny.libjf.config.impl.network.server.JfConfigNetworkServer",
+  "io.github.satxm.mcwifipnp.MCWiFiPnP",
+  "eu.midnightdust.lib.config.AutoCommand",
+  "it.hurts.shatterbyte.nerb.fabric.NERBFabric",
+  "xaero.pac.OpenPartiesAndClaimsFabric",
+  "com.teamresourceful.resourcefulconfig.common.compat.CompatabilityLayers",
+  "com.teamresourceful.resourcefullib.fabric.ResourcefulLibFabricServer",
+  "com.thecsdev.commonmc.fabric.TCDCommonsFabric",
+  "xaero.lib.XaeroLibFabric",
+  "xaero.minimap.XaeroMinimapFabric",
+  "xaero.map.WorldMapFabric"
+ ],
+ "verdict": "refused",
+ "report_refused": null,
+ "booted": false,
+ "failed": [
+  "de/ambertation/wover/feature/mixin/CherryFoliagePlacerMixin#wover_writeTheCornerHoleChance at the end of net/minecraft/world/level/levelgen/feature/foliageplacers/CherryFoliagePlacer.<clinit>: unknown value from counted host call net/minecraft/util/valueproviders/IntProviders#codec(II)Lcom/mojang/serialization/Codec; was used",
+  "mixin config selection: decaf.rt.Refused: org/slf4j/Logger#info(Ljava/lang/String;Ljava/lang/Object;)V: unknown value from counted host call org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger; was used"
+ ],
+ "host_calls": 0,
+ "unknown_host_call_count": 44,
+ "unknown_host_calls": [
+  [
+   "net/fabricmc/fabric/mixin/object/builder/EntityDataSerializersMixin#storeVanillaHandlers(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+   1
+  ],
+  [
+   "net/fabricmc/fabric/mixin/recipe/ingredient/IngredientMixin#injectCodec(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+   1
+  ],
+  [
+   "net/fabricmc/fabric/mixin/registry/sync/BlocksMixin#initShapeCache(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+   1
+  ],
+  [
+   "net/minecraft/class_864#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/core/registries/BuiltInRegistries#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/core/registries/BuiltInRegistries#bootStrap",
+   1
+  ],
+  [
+   "net/minecraft/core/registries/BuiltInRegistries#createContents",
+   1
+  ],
+  [
+   "net/minecraft/core/registries/BuiltInRegistries#freeze",
+   4
+  ],
+  [
+   "net/minecraft/data/registries/VanillaRegistries#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/entity/Entity#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/locale/Language#loadDefault",
+   1
+  ],
+  [
+   "net/minecraft/network/chat/ComponentSerialization#bootstrap",
+   1
+  ],
+  [
+   "net/minecraft/network/protocol/status/ServerStatus#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/resources/RegistryDataLoader#<clinit>",
+   2
+  ],
+  [
+   "net/minecraft/server/Bootstrap#bootStrap",
+   5
+  ],
+  [
+   "net/minecraft/server/commands/ReloadCommand#lambda$register$0",
+   1
+  ],
+  [
+   "net/minecraft/server/network/PlayerChunkSender#sendChunk",
+   1
+  ],
+  [
+   "net/minecraft/unmapped/C_0539808#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/util/Mth#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/util/datafix/fixes/BlockStateData#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/util/valueproviders/IntProviders#codec(II)Lcom/mojang/serialization/Codec;",
+   1
+  ],
+  [
+   "net/minecraft/world/attribute/EnvironmentAttributeSystem#addDynamicLayers",
+   1
+  ],
+  [
+   "net/minecraft/world/entity/Avatar#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/world/entity/ai/attributes/DefaultAttributes#<clinit>*",
+   1
+  ],
+  [
+   "net/minecraft/world/entity/ai/behavior/GiveGiftToHero#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/world/entity/animal/golem/CopperGolemAi#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/world/item/CreativeModeTabs#buildAllTabContents",
+   1
+  ],
+  [
+   "net/minecraft/world/item/CreativeModeTabs#validate",
+   1
+  ],
+  [
+   "net/minecraft/world/item/crafting/RecipeManager#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/world/level/biome/TheEndBiomeSource#create",
+   1
+  ],
+  [
+   "net/minecraft/world/level/block/DoublePlantBlock#preventDropFromBottomPart",
+   1
+  ],
+  [
+   "net/minecraft/world/level/chunk/status/ChunkStatusTasks#lambda$full$0",
+   1
+  ],
+  [
+   "net/minecraft/world/level/chunk/storage/SerializableChunkData#saveTicks",
+   1
+  ],
+  [
+   "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement#<clinit>",
+   1
+  ],
+  [
+   "net/minecraft/world/level/storage/loot/LootPool#<clinit>",
+   1
+  ],
+  [
+   "org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger;",
+   1
+  ]
+ ],
+ "bridge_refusals": [
+  "java/lang/invoke/MethodHandles#privateLookupIn(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;"
+ ],
+ "bridge_poisoned": null,
+ "outside_context_refusals": 0,
+ "reentrant_bridge_refusals": 0,
+ "registrations": [
+  {
+   "registry": "minecraft:data_component_type",
+   "id": "bettercombat:preset_id",
+   "type": "custom:data_component",
+   "typed": true
+  }
+ ],
+ "listeners": 0,
+ "game_listeners": {
+  "events": {},
+  "unsupported": {}
+ },
+ "lambdas_crossed": 0,
+ "lambdas_live": 0,
+ "model_pins": 0,
+ "timing": {
+  "seed_ms": 6184.479819,
+  "real_select_ms": 843.600492,
+  "jvm_create_ms": 28.669878999999998,
+  "load_and_entry_ms": 975.2984449999999,
+  "open_ms": 969.9339209999999,
+  "total_ms": 8012.870515,
+  "classes_transformed": 6,
+  "resolve_steps": [
+   {
+    "step": "parse",
+    "ms": 1592.961994,
+    "malloc_bytes": 122780736
+   },
+   {
+    "step": "nested",
+    "ms": 1099.069158,
+    "malloc_bytes": 135498208
+   },
+   {
+    "step": "graph",
+    "ms": 18.702876,
+    "malloc_bytes": 135985200
+   },
+   {
+    "step": "mixin_rows",
+    "ms": 36.097789999999996,
+    "malloc_bytes": 136070960
+   },
+   {
+    "step": "seed",
+    "ms": 1956.259391,
+    "malloc_bytes": 201484800
+   },
+   {
+    "step": "decisions",
+    "ms": 583.886903,
+    "malloc_bytes": 218835216
+   },
+   {
+    "step": "bootstrap",
+    "ms": 278.111357,
+    "malloc_bytes": 230122832
+   },
+   {
+    "step": "entrypoint_checks",
+    "ms": 8.569795,
+    "malloc_bytes": 230130720
+   },
+   {
+    "step": "state_and_rows",
+    "ms": 5.011483,
+    "malloc_bytes": 230130720
+   },
+   {
+    "step": "dormant",
+    "ms": 100.89530300000001,
+    "malloc_bytes": 138133664
+   },
+   {
+    "step": "rehome",
+    "ms": 500.342818,
+    "malloc_bytes": 50535280
+   }
+  ],
+  "linked_dormant": 62974,
+  "linked_revived": 0,
+  "jar_class_reparses": 126,
+  "jar_source_refusals": 0
+ },
+ "rss_kib": {
+  "start": 4372,
+  "before_vm": 4564,
+  "after_vm": 39060,
+  "after_open": 305088,
+  "after_entry": 301032,
+  "hwm": 449872,
+  "end": 188684,
+  "hwm_end": 449872
+ },
+ "nested_entrypoints": true,
+ "mixin_configs": [
+  {
+   "provider": "advancednetherite",
+   "config": "advancednetherite.mixins.json",
+   "classpath_index": 106
+  },
+  {
+   "provider": "adventurez",
+   "config": "adventurez.mixins.json",
+   "classpath_index": 160
+  },
+  {
+   "provider": "adventurez",
+   "config": "adventurez.fabric.mixins.json",
+   "classpath_index": 160
+  },
+  {
+   "provider": "ali",
+   "config": "ali.mixins.json",
+   "classpath_index": 145
+  },
+  {
+   "provider": "ali",
+   "config": "ali.fabric.mixins.json",
+   "classpath_index": 145
+  },
+  {
+   "provider": "dungeonconfig",
+   "config": "dungeonconfig.mixins.json",
+   "classpath_index": 243
+  },
+  {
+   "provider": "almanac",
+   "config": "almanac.mixins.json",
+   "classpath_index": 168
+  },
+  {
+   "provider": "almanac",
+   "config": "almanac.fabric.mixins.json",
+   "classpath_index": 168
+  },
+  {
+   "provider": "alternate-current",
+   "config": "alternate-current.mixins.json",
+   "classpath_index": 96
+  },
+  {
+   "provider": "animal_feeding_trough",
+   "config": "mixins.animal_feeding_trough.json",
+   "classpath_index": 136
+  },
+  {
+   "provider": "appleskin",
+   "config": "appleskin.mixins.json",
+   "classpath_index": 10
+  },
+  {
+   "provider": "appleskin",
+   "config": "appleskin.jei.mixins.json",
+   "classpath_index": 10
+  },
+  {
+   "provider": "architectury",
+   "config": "architectury-common.mixins.json",
+   "classpath_index": 7
+  },
+  {
+   "provider": "architectury",
+   "config": "architectury.mixins.json",
+   "classpath_index": 7
+  },
+  {
+   "provider": "athena",
+   "config": "athena.mixins.json",
+   "classpath_index": 169
+  },
+  {
+   "provider": "prickle",
+   "config": "prickle.common.mixins.json",
+   "classpath_index": 180
+  },
+  {
+   "provider": "prickle",
+   "config": "prickle.fabric.mixins.json",
+   "classpath_index": 180
+  },
+  {
+   "provider": "attributefix",
+   "config": "attributefix.common.mixins.json",
+   "classpath_index": 53
+  },
+  {
+   "provider": "attributefix",
+   "config": "attributefix.fabric.mixins.json",
+   "classpath_index": 53
+  },
+  {
+   "provider": "axiom",
+   "config": "axiom.mixins.json",
+   "classpath_index": 86
+  },
+  {
+   "provider": "azurelib",
+   "config": "azurelib.mixins.json",
+   "classpath_index": 98
+  },
+  {
+   "provider": "azurelib",
+   "config": "azurelib.fabric.mixins.json",
+   "classpath_index": 98
+  },
+  {
+   "provider": "azurelib",
+   "config": "azurelib.compat.mixins.json",
+   "classpath_index": 98
+  },
+  {
+   "provider": "badpackets",
+   "config": "badpackets.mixins.json",
+   "classpath_index": 124
+  },
+  {
+   "provider": "balm",
+   "config": "balm.mixins.json",
+   "classpath_index": 20
+  },
+  {
+   "provider": "balm",
+   "config": "balm.api.mixins.json",
+   "classpath_index": 20
+  },
+  {
+   "provider": "balm",
+   "config": "balm.fabric.mixins.json",
+   "classpath_index": 20
+  },
+  {
+   "provider": "forgeconfigapiport",
+   "config": "forgeconfigapiport.common.mixins.json",
+   "classpath_index": 16
+  },
+  {
+   "provider": "forgeconfigapiport",
+   "config": "forgeconfigapiport.fabric.mixins.json",
+   "classpath_index": 16
+  },
+  {
+   "provider": "puzzleslib",
+   "config": "puzzleslib.common.mixins.json",
+   "classpath_index": 19
+  },
+  {
+   "provider": "puzzleslib",
+   "config": "puzzleslib.fabric.mixins.json",
+   "classpath_index": 19
+  },
+  {
+   "provider": "barteringstation",
+   "config": "barteringstation.common.mixins.json",
+   "classpath_index": 158
+  },
+  {
+   "provider": "barteringstation",
+   "config": "barteringstation.fabric.mixins.json",
+   "classpath_index": 158
+  },
+  {
+   "provider": "bcc",
+   "config": "bcc.mixins.json",
+   "classpath_index": 161
+  },
+  {
+   "provider": "bclib",
+   "config": "ui.mixins.client.json",
+   "classpath_index": 170
+  },
+  {
+   "provider": "bclib",
+   "config": "bclib.mixins.common.json",
+   "classpath_index": 170
+  },
+  {
+   "provider": "bclib",
+   "config": "bclib.mixins.client.json",
+   "classpath_index": 170
+  },
+  {
+   "provider": "resourcefulconfig",
+   "config": "resourcefulconfig.mixins.json",
+   "classpath_index": 41
+  },
+  {
+   "provider": "betterarcheology",
+   "config": "betterarcheology.mixins.json",
+   "classpath_index": 157
+  },
+  {
+   "provider": "fabric-command-api-v2",
+   "config": "fabric-command-api-v2.mixins.json",
+   "classpath_index": 250
+  },
+  {
+   "provider": "fabric-command-api-v2",
+   "config": "fabric-command-api-v2.client.mixins.json",
+   "classpath_index": 250
+  },
+  {
+   "provider": "fabric-resource-loader-v1",
+   "config": "fabric-resource-loader-v1.mixins.json",
+   "classpath_index": 278
+  },
+  {
+   "provider": "fabric-resource-loader-v1",
+   "config": "fabric-resource-loader-v1.client.mixins.json",
+   "classpath_index": 278
+  },
+  {
+   "provider": "player_animation_library",
+   "config": "player_animation_library.mixins.json",
+   "classpath_index": 179
+  },
+  {
+   "provider": "bettercombat",
+   "config": "bettercombat.mixins.json",
+   "classpath_index": 72
+  },
+  {
+   "provider": "bettercombat",
+   "config": "bettercombat-fabric.mixins.json",
+   "classpath_index": 72
+  },
+  {
+   "provider": "betterend",
+   "config": "betterend.mixins.common.json",
+   "classpath_index": 80
+  },
+  {
+   "provider": "betterend",
+   "config": "betterend.mixins.client.json",
+   "classpath_index": 80
+  },
+  {
+   "provider": "betternether",
+   "config": "betternether.mixins.common.json",
+   "classpath_index": 87
+  },
+  {
+   "provider": "betternether",
+   "config": "betternether.mixins.client.json",
+   "classpath_index": 87
+  },
+  {
+   "provider": "tcdcommons",
+   "config": "tcdcommons.client.mixin.events.json",
+   "classpath_index": 182
+  },
+  {
+   "provider": "tcdcommons",
+   "config": "tcdcommons.client.mixin.hooks.json",
+   "classpath_index": 182
+  },
+  {
+   "provider": "tcdcommons",
+   "config": "tcdcommons.mixin.events.json",
+   "classpath_index": 182
+  },
+  {
+   "provider": "tcdcommons",
+   "config": "tcdcommons.mixin.hooks.json",
+   "classpath_index": 182
+  },
+  {
+   "provider": "betterstats",
+   "config": "betterstats.mixin.hooks.json",
+   "classpath_index": 59
+  },
+  {
+   "provider": "glitchcore",
+   "config": "glitchcore.mixins.json",
+   "classpath_index": 173
+  },
+  {
+   "provider": "glitchcore",
+   "config": "glitchcore.fabric.mixins.json",
+   "classpath_index": 173
+  },
+  {
+   "provider": "terrablender",
+   "config": "terrablender.mixins.json",
+   "classpath_index": 26
+  },
+  {
+   "provider": "terrablender",
+   "config": "terrablender.fabric.mixins.json",
+   "classpath_index": 26
+  },
+  {
+   "provider": "biomesoplenty",
+   "config": "biomesoplenty.mixins.json",
+   "classpath_index": 31
+  },
+  {
+   "provider": "biomesoplenty",
+   "config": "biomesoplenty.fabric.mixins.json",
+   "classpath_index": 31
+  },
+  {
+   "provider": "bookshelf",
+   "config": "bookshelf.common.mixins.json",
+   "classpath_index": 24
+  },
+  {
+   "provider": "bookshelf",
+   "config": "bookshelf.fabric.mixins.json",
+   "classpath_index": 24
+  },
+  {
+   "provider": "c2me-base",
+   "config": "c2me-base.mixins.json",
+   "classpath_index": 189
+  },
+  {
+   "provider": "c2me-fixes-chunkio-threading-issues",
+   "config": "c2me-fixes-chunkio-threading-issues.mixins.json",
+   "classpath_index": 190
+  },
+  {
+   "provider": "c2me-fixes-general-threading-issues",
+   "config": "c2me-fixes-general-threading-issues.mixins.json",
+   "classpath_index": 191
+  },
+  {
+   "provider": "c2me-fixes-worldgen-threading-issues",
+   "config": "c2me-fixes-worldgen-threading-issues.mixins.json",
+   "classpath_index": 192
+  },
+  {
+   "provider": "c2me-fixes-worldgen-vanilla-bugs",
+   "config": "c2me-fixes-worldgen-vanilla-bugs.mixins.json",
+   "classpath_index": 193
+  },
+  {
+   "provider": "c2me-rewrites-chunk-system",
+   "config": "c2me-rewrites-chunk-system.mixins.json",
+   "classpath_index": 203
+  },
+  {
+   "provider": "c2me-notickvd",
+   "config": "c2me-notickvd.mixins.json",
+   "classpath_index": 194
+  },
+  {
+   "provider": "c2me-opts-allocs",
+   "config": "c2me-opts-allocs.mixins.json",
+   "classpath_index": 195
+  },
+  {
+   "provider": "c2me-opts-chunkio",
+   "config": "c2me-opts-chunkio.mixins.json",
+   "classpath_index": 196
+  },
+  {
+   "provider": "c2me-opts-math",
+   "config": "c2me-opts-math.mixins.json",
+   "classpath_index": 197
+  },
+  {
+   "provider": "c2me-opts-natives-math",
+   "config": "c2me-opts-natives-math.mixins.json",
+   "classpath_index": 198
+  },
+  {
+   "provider": "c2me-opts-scheduling",
+   "config": "c2me-opts-scheduling.mixins.json",
+   "classpath_index": 199
+  },
+  {
+   "provider": "c2me-opts-worldgen-general",
+   "config": "c2me-opts-worldgen-general.mixins.json",
+   "classpath_index": 200
+  },
+  {
+   "provider": "c2me-opts-worldgen-vanilla",
+   "config": "c2me-opts-worldgen-vanilla.mixins.json",
+   "classpath_index": 201
+  },
+  {
+   "provider": "c2me-rewrites-chunk-serializer",
+   "config": "c2me-rewrites-chunk-serializer.mixins.json",
+   "classpath_index": 202
+  },
+  {
+   "provider": "c2me-rewrites-chunkio",
+   "config": "c2me-rewrites-chunkio.mixins.json",
+   "classpath_index": 204
+  },
+  {
+   "provider": "c2me-server-utils",
+   "config": "c2me-server-utils.mixins.json",
+   "classpath_index": 205
+  },
+  {
+   "provider": "c2me-threading-lighting",
+   "config": "c2me-threading-lighting.mixins.json",
+   "classpath_index": 206
+  },
+  {
+   "provider": "cardinal-components-base",
+   "config": "mixins.cardinal_components_base.json",
+   "classpath_index": 207
+  },
+  {
+   "provider": "fabric-lifecycle-events-v1",
+   "config": "fabric-lifecycle-events-v1.mixins.json",
+   "classpath_index": 263
+  },
+  {
+   "provider": "fabric-lifecycle-events-v1",
+   "config": "fabric-lifecycle-events-v1.client.mixins.json",
+   "classpath_index": 263
+  },
+  {
+   "provider": "fabric-api-lookup-api-v1",
+   "config": "fabric-api-lookup-api-v1.mixins.json",
+   "classpath_index": 246
+  },
+  {
+   "provider": "fabric-networking-api-v1",
+   "config": "fabric-networking-api-v1.mixins.json",
+   "classpath_index": 268
+  },
+  {
+   "provider": "fabric-networking-api-v1",
+   "config": "fabric-networking-api-v1.client.mixins.json",
+   "classpath_index": 268
+  },
+  {
+   "provider": "cardinal-components-block",
+   "config": "mixins.cardinal_components_block.json",
+   "classpath_index": 208
+  },
+  {
+   "provider": "cardinal-components-chunk",
+   "config": "mixins.cardinal_components_chunk.json",
+   "classpath_index": 209
+  },
+  {
+   "provider": "cardinal-components-entity",
+   "config": "mixins.cardinal_components_entity.json",
+   "classpath_index": 210
+  },
+  {
+   "provider": "cardinal-components-item",
+   "config": "mixins.cardinal_components_item.json",
+   "classpath_index": 211
+  },
+  {
+   "provider": "cardinal-components-level",
+   "config": "mixins.cardinal_components_level.json",
+   "classpath_index": 212
+  },
+  {
+   "provider": "cardinal-components-leveldata",
+   "config": "mixins.cardinal_components_leveldata.json",
+   "classpath_index": 213
+  },
+  {
+   "provider": "cardinal-components-scoreboard",
+   "config": "mixins.cardinal_components_scoreboard.json",
+   "classpath_index": 214
+  },
+  {
+   "provider": "carpet",
+   "config": "carpet.mixins.json",
+   "classpath_index": 101
+  },
+  {
+   "provider": "carryon",
+   "config": "carryon.fabric.mixins.json",
+   "classpath_index": 39
+  },
+  {
+   "provider": "carryon",
+   "config": "carryon.mixins.json",
+   "classpath_index": 39
+  },
+  {
+   "provider": "farmersdelight",
+   "config": "farmersdelight.mixins.json",
+   "classpath_index": 74
+  },
+  {
+   "provider": "chunky",
+   "config": "chunky.mixins.json",
+   "classpath_index": 60
+  },
+  {
+   "provider": "cicada",
+   "config": "cicada.mixins.json",
+   "classpath_index": 77
+  },
+  {
+   "provider": "clumps",
+   "config": "clumps.mixins.json",
+   "classpath_index": 27
+  },
+  {
+   "provider": "collective",
+   "config": "collective_fabric.mixins.json",
+   "classpath_index": 17
+  },
+  {
+   "provider": "collective",
+   "config": "collective_fabric.crop.mixins.json",
+   "classpath_index": 17
+  },
+  {
+   "provider": "collective",
+   "config": "collective_neoforge.mixins.json",
+   "classpath_index": 17
+  },
+  {
+   "provider": "collective",
+   "config": "collective_forge.mixins.json",
+   "classpath_index": 17
+  },
+  {
+   "provider": "configurable",
+   "config": "configurable.mixins.json",
+   "classpath_index": 171
+  },
+  {
+   "provider": "configurable",
+   "config": "configurable.client.mixins.json",
+   "classpath_index": 171
+  },
+  {
+   "provider": "yet_another_config_lib_v3",
+   "config": "yacl.mixins.json",
+   "classpath_index": 4
+  },
+  {
+   "provider": "yet_another_config_lib_v3",
+   "config": "yacl-fabric.mixins.json",
+   "classpath_index": 4
+  },
+  {
+   "provider": "controlify",
+   "config": "controlify.mixins.json",
+   "classpath_index": 48
+  },
+  {
+   "provider": "controlify",
+   "config": "controlify-compat.yacl.mixins.json",
+   "classpath_index": 48
+  },
+  {
+   "provider": "controlify",
+   "config": "controlify-compat.rrls.mixins.json",
+   "classpath_index": 48
+  },
+  {
+   "provider": "controlify",
+   "config": "controlify-platform.fabric.mixins.json",
+   "classpath_index": 48
+  },
+  {
+   "provider": "craftingtweaks",
+   "config": "craftingtweaks.mixins.json",
+   "classpath_index": 115
+  },
+  {
+   "provider": "craftingtweaks",
+   "config": "craftingtweaks.fabric.mixins.json",
+   "classpath_index": 115
+  },
+  {
+   "provider": "crawl",
+   "config": "crawl.mixins.json",
+   "classpath_index": 151
+  },
+  {
+   "provider": "crawl",
+   "config": "crawl.client.mixins.json",
+   "classpath_index": 151
+  },
+  {
+   "provider": "crawl",
+   "config": "crawl.compat.nea.mixins.json",
+   "classpath_index": 151
+  },
+  {
+   "provider": "crawl",
+   "config": "crawl.compat.fpm.mixins.json",
+   "classpath_index": 151
+  },
+  {
+   "provider": "creativecore",
+   "config": "creativecore.mixins.json",
+   "classpath_index": 23
+  },
+  {
+   "provider": "creativecore",
+   "config": "creativecore.fabric.mixins.json",
+   "classpath_index": 23
+  },
+  {
+   "provider": "cristellib",
+   "config": "cristellib.mixins.json",
+   "classpath_index": 65
+  },
+  {
+   "provider": "cristellib",
+   "config": "cristellib.fabric.mixins.json",
+   "classpath_index": 65
+  },
+  {
+   "provider": "lithostitched",
+   "config": "lithostitched.mixins.json",
+   "classpath_index": 45
+  },
+  {
+   "provider": "customvillagertrades",
+   "config": "customvillagertrades.mixins.json",
+   "classpath_index": 144
+  },
+  {
+   "provider": "debugify",
+   "config": "debugify.mixins.json",
+   "classpath_index": 30
+  },
+  {
+   "provider": "debugify",
+   "config": "debugify.client.mixins.json",
+   "classpath_index": 30
+  },
+  {
+   "provider": "diagonalblocks",
+   "config": "diagonalblocks.common.mixins.json",
+   "classpath_index": 242
+  },
+  {
+   "provider": "diagonalblocks",
+   "config": "diagonalblocks.fabric.mixins.json",
+   "classpath_index": 242
+  },
+  {
+   "provider": "diagonalfences",
+   "config": "diagonalfences.common.mixins.json",
+   "classpath_index": 102
+  },
+  {
+   "provider": "diagonalfences",
+   "config": "diagonalfences.fabric.mixins.json",
+   "classpath_index": 102
+  },
+  {
+   "provider": "difficultylock",
+   "config": "difficultylock_fabric.mixins.json",
+   "classpath_index": 164
+  },
+  {
+   "provider": "difficultylock",
+   "config": "difficultylock_neoforge.mixins.json",
+   "classpath_index": 164
+  },
+  {
+   "provider": "difficultylock",
+   "config": "difficultylock_forge.mixins.json",
+   "classpath_index": 164
+  },
+  {
+   "provider": "distanthorizons",
+   "config": "DistantHorizons.fabric.mixins.json",
+   "classpath_index": 33
+  },
+  {
+   "provider": "distanthorizons",
+   "config": "DistantHorizons.neoforge.mixins.json",
+   "classpath_index": 33
+  },
+  {
+   "provider": "do_a_barrel_roll",
+   "config": "do_a_barrel_roll.mixins.json",
+   "classpath_index": 105
+  },
+  {
+   "provider": "do_a_barrel_roll",
+   "config": "do_a_barrel_roll.compat.modmenu.mixins.json",
+   "classpath_index": 105
+  },
+  {
+   "provider": "doubledoors",
+   "config": "doubledoors_fabric.mixins.json",
+   "classpath_index": 125
+  },
+  {
+   "provider": "doubledoors",
+   "config": "doubledoors_neoforge.mixins.json",
+   "classpath_index": 125
+  },
+  {
+   "provider": "doubledoors",
+   "config": "doubledoors_forge.mixins.json",
+   "classpath_index": 125
+  },
+  {
+   "provider": "e4mc",
+   "config": "e4mc.mixins.json",
+   "classpath_index": 44
+  },
+  {
+   "provider": "easyanvils",
+   "config": "easyanvils.common.mixins.json",
+   "classpath_index": 71
+  },
+  {
+   "provider": "easyanvils",
+   "config": "easyanvils.fabric.mixins.json",
+   "classpath_index": 71
+  },
+  {
+   "provider": "easymagic",
+   "config": "easymagic.common.mixins.json",
+   "classpath_index": 85
+  },
+  {
+   "provider": "easymagic",
+   "config": "easymagic.fabric.mixins.json",
+   "classpath_index": 85
+  },
+  {
+   "provider": "emotecraft",
+   "config": "emotecraft-arch.mixins.json",
+   "classpath_index": 150
+  },
+  {
+   "provider": "emotecraft",
+   "config": "emotecraft-neo.mixins.json",
+   "classpath_index": 150
+  },
+  {
+   "provider": "enchantinginfuser",
+   "config": "enchantinginfuser.common.mixins.json",
+   "classpath_index": 139
+  },
+  {
+   "provider": "enchantinginfuser",
+   "config": "enchantinginfuser.fabric.mixins.json",
+   "classpath_index": 139
+  },
+  {
+   "provider": "enhancedvisuals",
+   "config": "enhancedvisuals.mixins.json",
+   "classpath_index": 62
+  },
+  {
+   "provider": "explorerscompass",
+   "config": "explorerscompass.mixins.json",
+   "classpath_index": 95
+  },
+  {
+   "provider": "fabric-advancement-api-v1",
+   "config": "fabric-advancement-api-v1.mixins.json",
+   "classpath_index": 244
+  },
+  {
+   "provider": "fabric-registry-sync-v0",
+   "config": "fabric-registry-sync-v0.mixins.json",
+   "classpath_index": 274
+  },
+  {
+   "provider": "fabric-registry-sync-v0",
+   "config": "fabric-registry-sync-v0.client.mixins.json",
+   "classpath_index": 274
+  },
+  {
+   "provider": "fabric-biome-api-v1",
+   "config": "fabric-biome-api-v1.mixins.json",
+   "classpath_index": 247
+  },
+  {
+   "provider": "fabric-block-api-v1",
+   "config": "fabric-block-api-v1.mixins.json",
+   "classpath_index": 248
+  },
+  {
+   "provider": "fabric-block-getter-api-v2",
+   "config": "fabric-block-getter-api-v2.mixins.json",
+   "classpath_index": 249
+  },
+  {
+   "provider": "fabric-block-getter-api-v2",
+   "config": "fabric-block-getter-api-v2.client.mixins.json",
+   "classpath_index": 249
+  },
+  {
+   "provider": "fabric-item-api-v1",
+   "config": "fabric-item-api-v1.mixins.json",
+   "classpath_index": 262
+  },
+  {
+   "provider": "fabric-item-api-v1",
+   "config": "fabric-item-api-v1.client.mixins.json",
+   "classpath_index": 262
+  },
+  {
+   "provider": "fabric-content-registries-v0",
+   "config": "fabric-content-registries-v0.mixins.json",
+   "classpath_index": 251
+  },
+  {
+   "provider": "fabric-content-registries-v0",
+   "config": "fabric-content-registries-v0.client.mixins.json",
+   "classpath_index": 251
+  },
+  {
+   "provider": "fabric-convention-tags-v2",
+   "config": "fabric-convention-tags-api-v2.mixins.json",
+   "classpath_index": 252
+  },
+  {
+   "provider": "fabric-crash-report-info-v1",
+   "config": "fabric-crash-report-info-v1.mixins.json",
+   "classpath_index": 253
+  },
+  {
+   "provider": "fabric-creative-tab-api-v1",
+   "config": "fabric-creative-tab-api-v1.mixins.json",
+   "classpath_index": 254
+  },
+  {
+   "provider": "fabric-creative-tab-api-v1",
+   "config": "fabric-creative-tab-api-v1.client.mixins.json",
+   "classpath_index": 254
+  },
+  {
+   "provider": "fabric-entity-events-v1",
+   "config": "fabric-entity-events-v1.mixins.json",
+   "classpath_index": 259
+  },
+  {
+   "provider": "fabric-object-builder-api-v1",
+   "config": "fabric-object-builder-v1.mixins.json",
+   "classpath_index": 269
+  },
+  {
+   "provider": "fabric-object-builder-api-v1",
+   "config": "fabric-object-builder-v1.client.mixins.json",
+   "classpath_index": 269
+  },
+  {
+   "provider": "fabric-data-attachment-api-v1",
+   "config": "fabric-data-attachment-api-v1.mixins.json",
+   "classpath_index": 255
+  },
+  {
+   "provider": "fabric-data-attachment-api-v1",
+   "config": "fabric-data-attachment-api-v1.client.mixins.json",
+   "classpath_index": 255
+  },
+  {
+   "provider": "fabric-recipe-api-v1",
+   "config": "fabric-recipe-api-v1.mixins.json",
+   "classpath_index": 273
+  },
+  {
+   "provider": "fabric-recipe-api-v1",
+   "config": "fabric-recipe-api-v1.client.mixins.json",
+   "classpath_index": 273
+  },
+  {
+   "provider": "fabric-resource-conditions-api-v1",
+   "config": "fabric-resource-conditions-api-v1.mixins.json",
+   "classpath_index": 276
+  },
+  {
+   "provider": "fabric-tag-api-v1",
+   "config": "fabric-tag-api-v1.mixins.json",
+   "classpath_index": 280
+  },
+  {
+   "provider": "fabric-data-generation-api-v1",
+   "config": "fabric-data-generation-api-v1.mixins.json",
+   "classpath_index": 256
+  },
+  {
+   "provider": "fabric-data-generation-api-v1",
+   "config": "fabric-data-generation-api-v1.client.mixins.json",
+   "classpath_index": 256
+  },
+  {
+   "provider": "fabric-debug-api-v1",
+   "config": "fabric-debug-api-v1.mixins.json",
+   "classpath_index": 257
+  },
+  {
+   "provider": "fabric-debug-api-v1",
+   "config": "fabric-debug-api-v1.client.mixins.json",
+   "classpath_index": 257
+  },
+  {
+   "provider": "fabric-dimensions-v1",
+   "config": "fabric-dimensions-v1.mixins.json",
+   "classpath_index": 258
+  },
+  {
+   "provider": "fabric-events-interaction-v0",
+   "config": "fabric-events-interaction-v0.mixins.json",
+   "classpath_index": 260
+  },
+  {
+   "provider": "fabric-events-interaction-v0",
+   "config": "fabric-events-interaction-v0.client.mixins.json",
+   "classpath_index": 260
+  },
+  {
+   "provider": "fabric-game-rule-api-v1",
+   "config": "fabric-game-rule-api-v1.mixins.json",
+   "classpath_index": 261
+  },
+  {
+   "provider": "fabric-game-rule-api-v1",
+   "config": "fabric-game-rule-api-v1.client.mixins.json",
+   "classpath_index": 261
+  },
+  {
+   "provider": "fabric-loot-api-v3",
+   "config": "fabric-loot-api-v3.mixins.json",
+   "classpath_index": 264
+  },
+  {
+   "provider": "fabric-menu-api-v1",
+   "config": "fabric-menu-api-v1.mixins.json",
+   "classpath_index": 265
+  },
+  {
+   "provider": "fabric-message-api-v1",
+   "config": "fabric-message-api-v1.mixins.json",
+   "classpath_index": 266
+  },
+  {
+   "provider": "fabric-message-api-v1",
+   "config": "fabric-message-api-v1.client.mixins.json",
+   "classpath_index": 266
+  },
+  {
+   "provider": "fabric-mod-protocol-api-v1",
+   "config": "fabric-mod-protocol-api-v1.mixins.json",
+   "classpath_index": 267
+  },
+  {
+   "provider": "fabric-mod-protocol-api-v1",
+   "config": "fabric-mod-protocol-api-v1.client.mixins.json",
+   "classpath_index": 267
+  },
+  {
+   "provider": "fabric-particles-v1",
+   "config": "fabric-particles-v1.mixins.json",
+   "classpath_index": 270
+  },
+  {
+   "provider": "fabric-particles-v1",
+   "config": "fabric-particles-v1.client.mixins.json",
+   "classpath_index": 270
+  },
+  {
+   "provider": "fabric-permission-api-v1",
+   "config": "fabric-permission-api-v1.mixins.json",
+   "classpath_index": 271
+  },
+  {
+   "provider": "fabric-rendering-fluids-v1",
+   "config": "fabric-rendering-fluids-v1.mixins.json",
+   "classpath_index": 275
+  },
+  {
+   "provider": "fabric-serialization-api-v1",
+   "config": "fabric-serialization-api-v1.mixins.json",
+   "classpath_index": 279
+  },
+  {
+   "provider": "fabric-transfer-api-v1",
+   "config": "fabric-transfer-api-v1.mixins.json",
+   "classpath_index": 281
+  },
+  {
+   "provider": "fallingtree",
+   "config": "fallingtree.mixins.json",
+   "classpath_index": 91
+  },
+  {
+   "provider": "konkrete",
+   "config": "konkrete.mixins.json",
+   "classpath_index": 174
+  },
+  {
+   "provider": "konkrete",
+   "config": "konkrete.fabric.mixins.json",
+   "classpath_index": 174
+  },
+  {
+   "provider": "melody",
+   "config": "melody.mixins.json",
+   "classpath_index": 175
+  },
+  {
+   "provider": "melody",
+   "config": "melody.fabric.mixins.json",
+   "classpath_index": 175
+  },
+  {
+   "provider": "fancymenu",
+   "config": "fancymenu.mixins.json",
+   "classpath_index": 18
+  },
+  {
+   "provider": "fancymenu",
+   "config": "fancymenu.fabric.mixins.json",
+   "classpath_index": 18
+  },
+  {
+   "provider": "ferritecore",
+   "config": "ferritecore.accessors.mixin.json",
+   "classpath_index": 2
+  },
+  {
+   "provider": "ferritecore",
+   "config": "ferritecore.blockstatecache.mixin.json",
+   "classpath_index": 2
+  },
+  {
+   "provider": "ferritecore",
+   "config": "ferritecore.fastmap.mixin.json",
+   "classpath_index": 2
+  },
+  {
+   "provider": "ferritecore",
+   "config": "ferritecore.datacomponents.mixin.json",
+   "classpath_index": 2
+  },
+  {
+   "provider": "ferritecore",
+   "config": "ferritecore.threaddetec.mixin.json",
+   "classpath_index": 2
+  },
+  {
+   "provider": "formations",
+   "config": "formations.mixins.json",
+   "classpath_index": 162
+  },
+  {
+   "provider": "resourcefullib",
+   "config": "resourcefullib.mixins.json",
+   "classpath_index": 34
+  },
+  {
+   "provider": "friendsandfoes",
+   "config": "friendsandfoes-common.mixins.json",
+   "classpath_index": 97
+  },
+  {
+   "provider": "friendsandfoes",
+   "config": "friendsandfoes-fabric.mixins.json",
+   "classpath_index": 97
+  },
+  {
+   "provider": "fusion",
+   "config": "fusion.mixins.json",
+   "classpath_index": 172
+  },
+  {
+   "provider": "geckolib",
+   "config": "geckolib.mixins.json",
+   "classpath_index": 12
+  },
+  {
+   "provider": "globalpacks",
+   "config": "globalpacks.mixins.json",
+   "classpath_index": 78
+  },
+  {
+   "provider": "hardcorerevival",
+   "config": "hardcorerevival.mixins.json",
+   "classpath_index": 119
+  },
+  {
+   "provider": "hardcorerevival",
+   "config": "hardcorerevival.fabric.mixins.json",
+   "classpath_index": 119
+  },
+  {
+   "provider": "iceberg",
+   "config": "iceberg.mixins.json",
+   "classpath_index": 32
+  },
+  {
+   "provider": "iceberg",
+   "config": "iceberg.fabric.mixins.json",
+   "classpath_index": 32
+  },
+  {
+   "provider": "immersive_armors",
+   "config": "immersive_armors.mixins.json",
+   "classpath_index": 155
+  },
+  {
+   "provider": "immersive_armors",
+   "config": "immersive_armors.fabric.mixins.json",
+   "classpath_index": 155
+  },
+  {
+   "provider": "immersive_melodies",
+   "config": "immersive_melodies.mixins.json",
+   "classpath_index": 128
+  },
+  {
+   "provider": "jade",
+   "config": "jade.mixins.json",
+   "classpath_index": 15
+  },
+  {
+   "provider": "jamlib",
+   "config": "jamlib.mixins.json",
+   "classpath_index": 81
+  },
+  {
+   "provider": "jamlib",
+   "config": "jamlib.client.mixins.json",
+   "classpath_index": 81
+  },
+  {
+   "provider": "jamlib",
+   "config": "jamlib.fabric.mixins.json",
+   "classpath_index": 81
+  },
+  {
+   "provider": "jei",
+   "config": "jei.mixins.json",
+   "classpath_index": 11
+  },
+  {
+   "provider": "journeymap",
+   "config": "journeymap.mixins.json",
+   "classpath_index": 82
+  },
+  {
+   "provider": "journeymap",
+   "config": "journeymap.fabric.mixins.json",
+   "classpath_index": 82
+  },
+  {
+   "provider": "kiwi",
+   "config": "kiwi.mixins.json",
+   "classpath_index": 54
+  },
+  {
+   "provider": "ksyxis",
+   "config": "ksyxis.mixins.json",
+   "classpath_index": 129
+  },
+  {
+   "provider": "kuma_api",
+   "config": "kuma_api.mixins.json",
+   "classpath_index": 286
+  },
+  {
+   "provider": "kuma_api",
+   "config": "kuma_api.fabric.mixins.json",
+   "classpath_index": 286
+  },
+  {
+   "provider": "lattice",
+   "config": "lattice261.mixins.json",
+   "classpath_index": 287
+  },
+  {
+   "provider": "lattice",
+   "config": "lattice262.mixins.json",
+   "classpath_index": 287
+  },
+  {
+   "provider": "lattice",
+   "config": "lattice263.mixins.json",
+   "classpath_index": 287
+  },
+  {
+   "provider": "leavesbegone",
+   "config": "leavesbegone.common.mixins.json",
+   "classpath_index": 88
+  },
+  {
+   "provider": "leavesbegone",
+   "config": "leavesbegone.fabric.mixins.json",
+   "classpath_index": 88
+  },
+  {
+   "provider": "letmedespawn",
+   "config": "letmedespawn.mixins.json",
+   "classpath_index": 47
+  },
+  {
+   "provider": "letmedespawn",
+   "config": "letmedespawn.fabric.mixins.json",
+   "classpath_index": 47
+  },
+  {
+   "provider": "libjf-base",
+   "config": "libjf-base.mixins.json",
+   "classpath_index": 288
+  },
+  {
+   "provider": "libjf-base",
+   "config": "libjf-base.client.mixins.json",
+   "classpath_index": 288
+  },
+  {
+   "provider": "libjf-unsafe-v0",
+   "config": "libjf-unsafe-v0.mixins.json",
+   "classpath_index": 297
+  },
+  {
+   "provider": "libjf-data-manipulation-v0",
+   "config": "libjf-data-manipulation-v0.mixins.json",
+   "classpath_index": 292
+  },
+  {
+   "provider": "libjf-data-v0",
+   "config": "libjf-data-v0.mixins.json",
+   "classpath_index": 293
+  },
+  {
+   "provider": "libjf-mainhttp-v0",
+   "config": "libjf-mainhttp-v0.mixins.json",
+   "classpath_index": 294
+  },
+  {
+   "provider": "libjf-resource-pack-entry-widgets-v0",
+   "config": "libjf-resource-pack-entry-widgets-v0.client.mixins.json",
+   "classpath_index": 295
+  },
+  {
+   "provider": "lithium",
+   "config": "lithium.mixins.json",
+   "classpath_index": 3
+  },
+  {
+   "provider": "lithium",
+   "config": "lithium-fabric.mixins.json",
+   "classpath_index": 3
+  },
+  {
+   "provider": "lootr",
+   "config": "lootr-common.mixins.json",
+   "classpath_index": 51
+  },
+  {
+   "provider": "lootr",
+   "config": "lootr-fabric.mixins.json",
+   "classpath_index": 51
+  },
+  {
+   "provider": "lostcities",
+   "config": "lostcities.mixins.json",
+   "classpath_index": 108
+  },
+  {
+   "provider": "magnumtorch",
+   "config": "magnumtorch.common.mixins.json",
+   "classpath_index": 138
+  },
+  {
+   "provider": "magnumtorch",
+   "config": "magnumtorch.fabric.mixins.json",
+   "classpath_index": 138
+  },
+  {
+   "provider": "mcwifipnp",
+   "config": "mcwifipnp.mixins.json",
+   "classpath_index": 159
+  },
+  {
+   "provider": "moogs_structures",
+   "config": "moogs_structures-fabric.mixins.json",
+   "classpath_index": 177
+  },
+  {
+   "provider": "moogs_structures",
+   "config": "moogs_structures-common.mixins.json",
+   "classpath_index": 177
+  },
+  {
+   "provider": "midnightlib",
+   "config": "midnightlib.mixins.json",
+   "classpath_index": 37
+  },
+  {
+   "provider": "mixinsquared",
+   "config": "mixinsquared.fabric.init.mixins.json",
+   "classpath_index": 299
+  },
+  {
+   "provider": "modernfix",
+   "config": "modernfix-fabric.mixins.json",
+   "classpath_index": 92
+  },
+  {
+   "provider": "modernfix",
+   "config": "modernfix-common.mixins.json",
+   "classpath_index": 92
+  },
+  {
+   "provider": "mru",
+   "config": "mru.mixins.json",
+   "classpath_index": 56
+  },
+  {
+   "provider": "nanitelibrary",
+   "config": "nanitelibrary.mixins.json",
+   "classpath_index": 178
+  },
+  {
+   "provider": "nanitelibrary",
+   "config": "nanitelibrary.fabric.mixins.json",
+   "classpath_index": 178
+  },
+  {
+   "provider": "naturalist",
+   "config": "naturalist.mixins.json",
+   "classpath_index": 104
+  },
+  {
+   "provider": "naturalist",
+   "config": "naturalist.fieldguide.mixins.json",
+   "classpath_index": 104
+  },
+  {
+   "provider": "naturescompass",
+   "config": "naturescompass.mixins.json",
+   "classpath_index": 40
+  },
+  {
+   "provider": "shatterlib",
+   "config": "shatterlib-common.mixins.json",
+   "classpath_index": 70
+  },
+  {
+   "provider": "shatterlib",
+   "config": "shatterlib-fabric.mixins.json",
+   "classpath_index": 70
+  },
+  {
+   "provider": "nerb",
+   "config": "nerb-common.mixins.json",
+   "classpath_index": 135
+  },
+  {
+   "provider": "neruina",
+   "config": "neruina.mixins.json",
+   "classpath_index": 113
+  },
+  {
+   "provider": "netherportalfix",
+   "config": "netherportalfix.mixins.json",
+   "classpath_index": 46
+  },
+  {
+   "provider": "netherportalfix",
+   "config": "netherportalfix.fabric.mixins.json",
+   "classpath_index": 46
+  },
+  {
+   "provider": "nochatreports",
+   "config": "mixins/common/nochatreports.mixins.json",
+   "classpath_index": 21
+  },
+  {
+   "provider": "nochatreports",
+   "config": "mixins/fabric/nochatreports-fabric.mixins.json",
+   "classpath_index": 21
+  },
+  {
+   "provider": "notenoughcrashes",
+   "config": "notenoughcrashes.mixins.json",
+   "classpath_index": 76
+  },
+  {
+   "provider": "notenoughcrashes",
+   "config": "notenoughcrashes.fabric.mixins.json",
+   "classpath_index": 76
+  },
+  {
+   "provider": "ohthetreesyoullgrow",
+   "config": "ohthetreesyoullgrow-fabric.mixins.json",
+   "classpath_index": 148
+  },
+  {
+   "provider": "ohthetreesyoullgrow",
+   "config": "ohthetreesyoullgrow.mixins.json",
+   "classpath_index": 148
+  },
+  {
+   "provider": "openpartiesandclaims",
+   "config": "openpartiesandclaims.mixins.json",
+   "classpath_index": 52
+  },
+  {
+   "provider": "openpartiesandclaims",
+   "config": "openpartiesandclaims.fabric.mixins.json",
+   "classpath_index": 52
+  },
+  {
+   "provider": "packetfixer",
+   "config": "packetfixer.mixins.json",
+   "classpath_index": 36
+  },
+  {
+   "provider": "packetfixer",
+   "config": "packetfixer.fabric.mixins.json",
+   "classpath_index": 36
+  },
+  {
+   "provider": "pingwheel",
+   "config": "pingwheel.mixins.json",
+   "classpath_index": 84
+  },
+  {
+   "provider": "supermartijn642configlib",
+   "config": "supermartijn642configlib.mixins.json",
+   "classpath_index": 35
+  },
+  {
+   "provider": "supermartijn642corelib",
+   "config": "supermartijn642corelib.mixins.json",
+   "classpath_index": 63
+  },
+  {
+   "provider": "rechiseled",
+   "config": "rechiseled.mixins.json",
+   "classpath_index": 130
+  },
+  {
+   "provider": "repurposed_structures",
+   "config": "repurposed_structures-fabric.mixins.json",
+   "classpath_index": 83
+  },
+  {
+   "provider": "repurposed_structures",
+   "config": "repurposed_structures-common.mixins.json",
+   "classpath_index": 83
+  },
+  {
+   "provider": "respackopts",
+   "config": "respackopts.mixins.json",
+   "classpath_index": 99
+  },
+  {
+   "provider": "respackopts",
+   "config": "respackopts.client.mixins.json",
+   "classpath_index": 99
+  },
+  {
+   "provider": "rightclickharvest",
+   "config": "rightclickharvest.mixins.json",
+   "classpath_index": 89
+  },
+  {
+   "provider": "roughlyenoughitems",
+   "config": "rei.mixins.json",
+   "classpath_index": 42
+  },
+  {
+   "provider": "scalablelux",
+   "config": "scalablelux.mixins.json",
+   "classpath_index": 75
+  },
+  {
+   "provider": "sereneseasons",
+   "config": "sereneseasons.mixins.json",
+   "classpath_index": 152
+  },
+  {
+   "provider": "sereneseasons",
+   "config": "sereneseasons.fabric.mixins.json",
+   "classpath_index": 152
+  },
+  {
+   "provider": "servercore",
+   "config": "servercore.common.mixins.json",
+   "classpath_index": 64
+  },
+  {
+   "provider": "servercore",
+   "config": "servercore.fabric.mixins.json",
+   "classpath_index": 64
+  },
+  {
+   "provider": "shogi",
+   "config": "shogi.mixins.json",
+   "classpath_index": 181
+  },
+  {
+   "provider": "shogi",
+   "config": "shogi.fabric.mixins.json",
+   "classpath_index": 181
+  },
+  {
+   "provider": "shulkerboxtooltip",
+   "config": "shulkerboxtooltip-common.mixins.json",
+   "classpath_index": 29
+  },
+  {
+   "provider": "shulkerboxtooltip",
+   "config": "shulkerboxtooltip-fabric.mixins.json",
+   "classpath_index": 29
+  },
+  {
+   "provider": "smartbrainlib",
+   "config": "smartbrainlib.mixins.json",
+   "classpath_index": 166
+  },
+  {
+   "provider": "snowrealmagic",
+   "config": "snowrealmagic.mixins.json",
+   "classpath_index": 146
+  },
+  {
+   "provider": "sound_physics_remastered",
+   "config": "sound_physics_remastered.mixins.json",
+   "classpath_index": 22
+  },
+  {
+   "provider": "spark",
+   "config": "spark.mixins.json",
+   "classpath_index": 50
+  },
+  {
+   "provider": "sparsestructures",
+   "config": "sparsestructures.mixins.json",
+   "classpath_index": 137
+  },
+  {
+   "provider": "sparsestructures",
+   "config": "sparsestructures.fabric.mixins.json",
+   "classpath_index": 137
+  },
+  {
+   "provider": "starterkit",
+   "config": "starterkit_fabric.mixins.json",
+   "classpath_index": 114
+  },
+  {
+   "provider": "starterkit",
+   "config": "starterkit_neoforge.mixins.json",
+   "classpath_index": 114
+  },
+  {
+   "provider": "starterkit",
+   "config": "starterkit_forge.mixins.json",
+   "classpath_index": 114
+  },
+  {
+   "provider": "stoneworks",
+   "config": "stoneworks.common.mixins.json",
+   "classpath_index": 117
+  },
+  {
+   "provider": "stoneworks",
+   "config": "stoneworks.fabric.mixins.json",
+   "classpath_index": 117
+  },
+  {
+   "provider": "structure_layout_optimizer",
+   "config": "structure_layout_optimizer.mixins.json",
+   "classpath_index": 134
+  },
+  {
+   "provider": "subtle_effects",
+   "config": "subtle_effects.mixins.json",
+   "classpath_index": 90
+  },
+  {
+   "provider": "subtle_effects",
+   "config": "subtle_effects.fabric.mixins.json",
+   "classpath_index": 90
+  },
+  {
+   "provider": "tectonic",
+   "config": "tectonic.mixins.json",
+   "classpath_index": 69
+  },
+  {
+   "provider": "terralith",
+   "config": "terralith.mixins.json",
+   "classpath_index": 49
+  },
+  {
+   "provider": "tiny_config",
+   "config": "tiny_config.mixins.json",
+   "classpath_index": 335
+  },
+  {
+   "provider": "trade_cycling",
+   "config": "trade_cycling.mixins.json",
+   "classpath_index": 165
+  },
+  {
+   "provider": "tradingpost",
+   "config": "tradingpost.common.mixins.json",
+   "classpath_index": 123
+  },
+  {
+   "provider": "tradingpost",
+   "config": "tradingpost.fabric.mixins.json",
+   "classpath_index": 123
+  },
+  {
+   "provider": "travelersbackpack",
+   "config": "travelersbackpack.mixins.json",
+   "classpath_index": 57
+  },
+  {
+   "provider": "treeharvester",
+   "config": "treeharvester_neoforge.mixins.json",
+   "classpath_index": 153
+  },
+  {
+   "provider": "treeharvester",
+   "config": "treeharvester_forge.mixins.json",
+   "classpath_index": 153
+  },
+  {
+   "provider": "tslatentitystatus",
+   "config": "tslatentitystatus.mixins.json",
+   "classpath_index": 143
+  },
+  {
+   "provider": "veinminer",
+   "config": "veinminer.mixins.json",
+   "classpath_index": 8
+  },
+  {
+   "provider": "villagernames",
+   "config": "villagernames_fabric.mixins.json",
+   "classpath_index": 94
+  },
+  {
+   "provider": "villagernames",
+   "config": "villagernames_neoforge.mixins.json",
+   "classpath_index": 94
+  },
+  {
+   "provider": "villagernames",
+   "config": "villagernames_forge.mixins.json",
+   "classpath_index": 94
+  },
+  {
+   "provider": "villagertradingplus",
+   "config": "villagertradingplus-common.mixins.json",
+   "classpath_index": 183
+  },
+  {
+   "provider": "villagersplus",
+   "config": "villagersplus-fabric.mixins.json",
+   "classpath_index": 133
+  },
+  {
+   "provider": "villagersplus",
+   "config": "villagersplus-common.mixins.json",
+   "classpath_index": 133
+  },
+  {
+   "provider": "villagesandpillages",
+   "config": "villagesandpillages-common.mixins.json",
+   "classpath_index": 131
+  },
+  {
+   "provider": "visualworkbench",
+   "config": "visualworkbench.common.mixins.json",
+   "classpath_index": 43
+  },
+  {
+   "provider": "visualworkbench",
+   "config": "visualworkbench.fabric.mixins.json",
+   "classpath_index": 43
+  },
+  {
+   "provider": "vmp",
+   "config": "vmp.mixins.json",
+   "classpath_index": 68
+  },
+  {
+   "provider": "voicechat",
+   "config": "voicechat.mixins.json",
+   "classpath_index": 13
+  },
+  {
+   "provider": "waystones",
+   "config": "waystones.mixins.json",
+   "classpath_index": 38
+  },
+  {
+   "provider": "waystones",
+   "config": "waystones.fabric.mixins.json",
+   "classpath_index": 38
+  },
+  {
+   "provider": "worldedit",
+   "config": "worldedit-coremc.mixins.json",
+   "classpath_index": 100
+  },
+  {
+   "provider": "wover-biome",
+   "config": "wover.biome.mixins.common.json",
+   "classpath_index": 338
+  },
+  {
+   "provider": "wover-block",
+   "config": "wover.block.mixins.client.json",
+   "classpath_index": 339
+  },
+  {
+   "provider": "wover-block",
+   "config": "wover.block.mixins.common.json",
+   "classpath_index": 339
+  },
+  {
+   "provider": "wover-block",
+   "config": "wover.poi.mixins.common.json",
+   "classpath_index": 339
+  },
+  {
+   "provider": "wover-block",
+   "config": "wover.villager.mixins.common.json",
+   "classpath_index": 339
+  },
+  {
+   "provider": "wover-block",
+   "config": "wover.villager.mixins.client.json",
+   "classpath_index": 339
+  },
+  {
+   "provider": "wover-core",
+   "config": "wover.core.mixins.common.json",
+   "classpath_index": 341
+  },
+  {
+   "provider": "wover-core",
+   "config": "wover.core.mixins.client.json",
+   "classpath_index": 341
+  },
+  {
+   "provider": "wover-datagen",
+   "config": "wover.datagen.mixins.common.json",
+   "classpath_index": 342
+  },
+  {
+   "provider": "wover-events",
+   "config": "wover.event.mixins.common.json",
+   "classpath_index": 343
+  },
+  {
+   "provider": "wover-events",
+   "config": "wover.event.mixins.client.json",
+   "classpath_index": 343
+  },
+  {
+   "provider": "wover-feature",
+   "config": "wover.feature.mixins.common.json",
+   "classpath_index": 344
+  },
+  {
+   "provider": "wover-generator",
+   "config": "wover.generator.mixins.common.json",
+   "classpath_index": 345
+  },
+  {
+   "provider": "wover-generator",
+   "config": "wover.generator.mixins.client.json",
+   "classpath_index": 345
+  },
+  {
+   "provider": "wover-item",
+   "config": "wover.item.mixins.common.json",
+   "classpath_index": 346
+  },
+  {
+   "provider": "wover-item",
+   "config": "wover.item.mixins.client.json",
+   "classpath_index": 346
+  },
+  {
+   "provider": "wover-loot",
+   "config": "wover.loot.mixins.common.json",
+   "classpath_index": 347
+  },
+  {
+   "provider": "wover-math",
+   "config": "wover.math.mixins.common.json",
+   "classpath_index": 348
+  },
+  {
+   "provider": "wover-portal",
+   "config": "wover.portal.mixins.common.json",
+   "classpath_index": 349
+  },
+  {
+   "provider": "wover-preset",
+   "config": "wover.preset.mixins.common.json",
+   "classpath_index": 351
+  },
+  {
+   "provider": "wover-preset",
+   "config": "wover.preset.mixins.client.json",
+   "classpath_index": 351
+  },
+  {
+   "provider": "wover-recipe",
+   "config": "wover.recipe.mixins.common.json",
+   "classpath_index": 352
+  },
+  {
+   "provider": "wover-recipe",
+   "config": "wover.recipe.mixins.client.json",
+   "classpath_index": 352
+  },
+  {
+   "provider": "wover-sets",
+   "config": "wover.sets.mixins.common.json",
+   "classpath_index": 353
+  },
+  {
+   "provider": "wover-sets",
+   "config": "wover.sets.mixins.client.json",
+   "classpath_index": 353
+  },
+  {
+   "provider": "wover-sets",
+   "config": "wover.traits.mixins.common.json",
+   "classpath_index": 353
+  },
+  {
+   "provider": "wover-sets",
+   "config": "wover.traits.mixins.client.json",
+   "classpath_index": 353
+  },
+  {
+   "provider": "wover-story",
+   "config": "wover.story.mixins.common.json",
+   "classpath_index": 354
+  },
+  {
+   "provider": "wover-story",
+   "config": "wover.story.mixins.client.json",
+   "classpath_index": 354
+  },
+  {
+   "provider": "wover-story",
+   "config": "wover.story.mixins.xaero.json",
+   "classpath_index": 354
+  },
+  {
+   "provider": "wover-structure",
+   "config": "wover.structure.mixins.common.json",
+   "classpath_index": 355
+  },
+  {
+   "provider": "wover-surface",
+   "config": "wover.surface.mixins.common.json",
+   "classpath_index": 356
+  },
+  {
+   "provider": "wover-tag",
+   "config": "wover.tag.mixins.common.json",
+   "classpath_index": 357
+  },
+  {
+   "provider": "wover-test",
+   "config": "wover.test.mixins.common.json",
+   "classpath_index": 358
+  },
+  {
+   "provider": "wover-ui",
+   "config": "wover.ui.mixins.common.json",
+   "classpath_index": 359
+  },
+  {
+   "provider": "wover-ui",
+   "config": "wover.ui.mixins.client.json",
+   "classpath_index": 359
+  },
+  {
+   "provider": "xaerolib",
+   "config": "xaerolib.mixins.json",
+   "classpath_index": 361
+  },
+  {
+   "provider": "xaerolib",
+   "config": "xaerolib.fabric.mixins.json",
+   "classpath_index": 361
+  },
+  {
+   "provider": "xaerominimap",
+   "config": "xaerohud.mixins.json",
+   "classpath_index": 6
+  },
+  {
+   "provider": "xaerominimap",
+   "config": "xaerohud.fabric.mixins.json",
+   "classpath_index": 6
+  },
+  {
+   "provider": "xaerominimap",
+   "config": "xaerominimap.mixins.json",
+   "classpath_index": 6
+  },
+  {
+   "provider": "xaerominimap",
+   "config": "xaerominimap.fabric.mixins.json",
+   "classpath_index": 6
+  },
+  {
+   "provider": "xaeroworldmap",
+   "config": "xaeroworldmap.mixins.json",
+   "classpath_index": 9
+  },
+  {
+   "provider": "xaeroworldmap",
+   "config": "xaeroworldmap.fabric.mixins.json",
+   "classpath_index": 9
+  },
+  {
+   "provider": "yeetusexperimentus",
+   "config": "yeetusexperimentus-common.mixins.json",
+   "classpath_index": 61
+  },
+  {
+   "provider": "zfastnoise",
+   "config": "zfastnoise.mixins.json",
+   "classpath_index": 118
+  }
+ ],
+ "mixin": {
+  "weaver": "sponge-mixin 0.8.7",
+  "configs": 349,
+  "config_order": [
+   "advancednetherite",
+   "adventurez",
+   "adventurez",
+   "ali",
+   "ali",
+   "almanac",
+   "almanac",
+   "alternate-current",
+   "animal_feeding_trough",
+   "appleskin",
+   "architectury",
+   "architectury",
+   "athena",
+   "attributefix",
+   "attributefix",
+   "axiom",
+   "azurelib",
+   "azurelib",
+   "azurelib",
+   "badpackets",
+   "balm",
+   "balm",
+   "balm",
+   "barteringstation",
+   "barteringstation",
+   "bcc",
+   "bclib",
+   "bclib",
+   "bclib",
+   "betterarcheology",
+   "bettercombat",
+   "bettercombat",
+   "betterend",
+   "betterend",
+   "betternether",
+   "betternether",
+   "betterstats",
+   "biomesoplenty",
+   "biomesoplenty",
+   "bookshelf",
+   "bookshelf",
+   "c2me-base",
+   "c2me-fixes-chunkio-threading-issues",
+   "c2me-fixes-general-threading-issues",
+   "c2me-fixes-worldgen-threading-issues",
+   "c2me-fixes-worldgen-vanilla-bugs",
+   "c2me-notickvd",
+   "c2me-opts-allocs",
+   "c2me-opts-chunkio",
+   "c2me-opts-math",
+   "c2me-opts-natives-math",
+   "c2me-opts-scheduling",
+   "c2me-opts-worldgen-general",
+   "c2me-opts-worldgen-vanilla",
+   "c2me-rewrites-chunk-serializer",
+   "c2me-rewrites-chunk-system",
+   "c2me-rewrites-chunkio",
+   "c2me-server-utils",
+   "c2me-threading-lighting",
+   "cardinal-components-base",
+   "cardinal-components-block",
+   "cardinal-components-chunk",
+   "cardinal-components-entity",
+   "cardinal-components-item",
+   "cardinal-components-level",
+   "cardinal-components-leveldata",
+   "cardinal-components-scoreboard",
+   "carpet",
+   "carryon",
+   "carryon",
+   "chunky",
+   "cicada",
+   "clumps",
+   "collective",
+   "collective",
+   "configurable",
+   "controlify",
+   "controlify",
+   "controlify",
+   "controlify",
+   "craftingtweaks",
+   "craftingtweaks",
+   "crawl",
+   "crawl",
+   "crawl",
+   "crawl",
+   "creativecore",
+   "creativecore",
+   "cristellib",
+   "cristellib",
+   "customvillagertrades",
+   "debugify",
+   "diagonalblocks",
+   "diagonalblocks",
+   "diagonalfences",
+   "diagonalfences",
+   "difficultylock",
+   "distanthorizons",
+   "do_a_barrel_roll",
+   "do_a_barrel_roll",
+   "doubledoors",
+   "dungeonconfig",
+   "e4mc",
+   "easyanvils",
+   "easyanvils",
+   "easymagic",
+   "easymagic",
+   "emotecraft",
+   "enchantinginfuser",
+   "enchantinginfuser",
+   "enhancedvisuals",
+   "explorerscompass",
+   "fabric-advancement-api-v1",
+   "fabric-api-lookup-api-v1",
+   "fabric-biome-api-v1",
+   "fabric-block-api-v1",
+   "fabric-block-getter-api-v2",
+   "fabric-command-api-v2",
+   "fabric-content-registries-v0",
+   "fabric-convention-tags-v2",
+   "fabric-crash-report-info-v1",
+   "fabric-creative-tab-api-v1",
+   "fabric-data-attachment-api-v1",
+   "fabric-data-generation-api-v1",
+   "fabric-debug-api-v1",
+   "fabric-dimensions-v1",
+   "fabric-entity-events-v1",
+   "fabric-events-interaction-v0",
+   "fabric-game-rule-api-v1",
+   "fabric-item-api-v1",
+   "fabric-lifecycle-events-v1",
+   "fabric-loot-api-v3",
+   "fabric-menu-api-v1",
+   "fabric-message-api-v1",
+   "fabric-mod-protocol-api-v1",
+   "fabric-networking-api-v1",
+   "fabric-object-builder-api-v1",
+   "fabric-particles-v1",
+   "fabric-permission-api-v1",
+   "fabric-recipe-api-v1",
+   "fabric-registry-sync-v0",
+   "fabric-resource-conditions-api-v1",
+   "fabric-resource-loader-v1",
+   "fabric-serialization-api-v1",
+   "fabric-tag-api-v1",
+   "fabric-transfer-api-v1",
+   "fallingtree",
+   "fancymenu",
+   "fancymenu",
+   "farmersdelight",
+   "ferritecore",
+   "ferritecore",
+   "ferritecore",
+   "ferritecore",
+   "ferritecore",
+   "forgeconfigapiport",
+   "forgeconfigapiport",
+   "formations",
+   "friendsandfoes",
+   "friendsandfoes",
+   "fusion",
+   "geckolib",
+   "glitchcore",
+   "glitchcore",
+   "globalpacks",
+   "hardcorerevival",
+   "hardcorerevival",
+   "iceberg",
+   "iceberg",
+   "immersive_armors",
+   "immersive_armors",
+   "immersive_melodies",
+   "jade",
+   "jamlib",
+   "jamlib",
+   "jamlib",
+   "jei",
+   "journeymap",
+   "journeymap",
+   "kiwi",
+   "konkrete",
+   "konkrete",
+   "ksyxis",
+   "kuma_api",
+   "kuma_api",
+   "lattice",
+   "lattice",
+   "lattice",
+   "leavesbegone",
+   "leavesbegone",
+   "letmedespawn",
+   "letmedespawn",
+   "libjf-base",
+   "libjf-data-manipulation-v0",
+   "libjf-data-v0",
+   "libjf-mainhttp-v0",
+   "libjf-unsafe-v0",
+   "lithium",
+   "lithium",
+   "lithostitched",
+   "lootr",
+   "lootr",
+   "lostcities",
+   "magnumtorch",
+   "magnumtorch",
+   "mcwifipnp",
+   "melody",
+   "melody",
+   "midnightlib",
+   "mixinextras",
+   "mixinsquared",
+   "modernfix",
+   "modernfix",
+   "moogs_structures",
+   "moogs_structures",
+   "mru",
+   "nanitelibrary",
+   "nanitelibrary",
+   "naturalist",
+   "naturalist",
+   "naturescompass",
+   "nerb",
+   "neruina",
+   "netherportalfix",
+   "netherportalfix",
+   "nochatreports",
+   "nochatreports",
+   "notenoughcrashes",
+   "notenoughcrashes",
+   "ohthetreesyoullgrow",
+   "ohthetreesyoullgrow",
+   "openpartiesandclaims",
+   "openpartiesandclaims",
+   "packetfixer",
+   "packetfixer",
+   "pingwheel",
+   "player_animation_library",
+   "prickle",
+   "prickle",
+   "puzzleslib",
+   "puzzleslib",
+   "rechiseled",
+   "repurposed_structures",
+   "repurposed_structures",
+   "resourcefulconfig",
+   "resourcefullib",
+   "respackopts",
+   "rightclickharvest",
+   "roughlyenoughitems",
+   "scalablelux",
+   "sereneseasons",
+   "sereneseasons",
+   "servercore",
+   "servercore",
+   "shatterlib",
+   "shatterlib",
+   "shogi",
+   "shogi",
+   "shulkerboxtooltip",
+   "shulkerboxtooltip",
+   "smartbrainlib",
+   "snowrealmagic",
+   "sound_physics_remastered",
+   "spark",
+   "sparsestructures",
+   "sparsestructures",
+   "starterkit",
+   "stoneworks",
+   "stoneworks",
+   "structure_layout_optimizer",
+   "subtle_effects",
+   "subtle_effects",
+   "supermartijn642configlib",
+   "supermartijn642corelib",
+   "tcdcommons",
+   "tcdcommons",
+   "tcdcommons",
+   "tcdcommons",
+   "tectonic",
+   "terrablender",
+   "terrablender",
+   "terralith",
+   "tiny_config",
+   "trade_cycling",
+   "tradingpost",
+   "tradingpost",
+   "travelersbackpack",
+   "tslatentitystatus",
+   "veinminer",
+   "villagernames",
+   "villagersplus",
+   "villagersplus",
+   "villagertradingplus",
+   "villagesandpillages",
+   "visualworkbench",
+   "visualworkbench",
+   "vmp",
+   "voicechat",
+   "waystones",
+   "waystones",
+   "worldedit",
+   "wover-biome",
+   "wover-block",
+   "wover-block",
+   "wover-block",
+   "wover-block",
+   "wover-block",
+   "wover-core",
+   "wover-core",
+   "wover-datagen",
+   "wover-events",
+   "wover-events",
+   "wover-feature",
+   "wover-generator",
+   "wover-generator",
+   "wover-item",
+   "wover-item",
+   "wover-loot",
+   "wover-math",
+   "wover-portal",
+   "wover-preset",
+   "wover-preset",
+   "wover-recipe",
+   "wover-recipe",
+   "wover-sets",
+   "wover-sets",
+   "wover-sets",
+   "wover-sets",
+   "wover-story",
+   "wover-story",
+   "wover-story",
+   "wover-structure",
+   "wover-surface",
+   "wover-tag",
+   "wover-test",
+   "wover-ui",
+   "wover-ui",
+   "xaerolib",
+   "xaerolib",
+   "xaerominimap",
+   "xaerominimap",
+   "xaerominimap",
+   "xaerominimap",
+   "xaeroworldmap",
+   "xaeroworldmap",
+   "yeetusexperimentus",
+   "yet_another_config_lib_v3",
+   "yet_another_config_lib_v3",
+   "zfastnoise"
+  ],
+  "mixins": 26,
+  "left_to_h5a": 2544,
+  "unwoven_targets": [],
+  "unwoven_library_targets": [],
+  "selection_counted": false,
+  "woven_classes": 0,
+  "generated_classes": 0,
+  "failed_transformations": 0,
+  "log": [
+   "[mixin/WARN] Failed to select mixin config: axiom.mixins.json: java.lang.RuntimeException: decaf.rt.Refused: java/lang/invoke/MethodHandles#privateLookupIn(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;",
+   "[mixin/WARN] Reference map 'biomesoplenty.refmap.json' for biomesoplenty.mixins.json could not be read. If this is a development environment you can ignore this message",
+   "[mixin/WARN] Reference map 'biomesoplenty.refmap.json' for biomesoplenty.fabric.mixins.json could not be read. If this is a development environment you can ignore this message"
+  ]
+ },
+ "entrypoint_stages": [
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "main",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server",
+  "server"
+ ],
+ "scale": {
+  "phases": {
+   "loader": {
+    "ms": 273.409489,
+    "count": 1
+   },
+   "mixin_open": {
+    "ms": 547.381211,
+    "count": 1
+   },
+   "mixin_select": {
+    "ms": 72.795428,
+    "count": 1
+   },
+   "parent": {
+    "ms": 1.55762,
+    "count": 23
+   },
+   "missing": {
+    "ms": 0.0,
+    "count": 0
+   },
+   "lookup": {
+    "ms": 0.415703,
+    "count": 32
+   },
+   "read": {
+    "ms": 0.81351,
+    "count": 9
+   },
+   "weave": {
+    "ms": 0.024376,
+    "count": 9
+   },
+   "rewrite": {
+    "ms": 42.814874,
+    "count": 9
+   },
+   "define": {
+    "ms": 0.755506,
+    "count": 9
+   }
+  },
+  "heap_used_bytes": 141813896,
+  "heap_committed_bytes": 143187968,
+  "metaspace_used_bytes": 10318256,
+  "metaspace_committed_bytes": 10747904,
+  "class_space_used_bytes": 2340376,
+  "code_cache_used_bytes": 6171648,
+  "code_cache_committed_bytes": 6225920,
+  "classes_loaded": 3426,
+  "classes_loaded_total": 3426,
+  "classes_unloaded": 0,
+  "rewrite_cache_hits": 0,
+  "loader_index": {
+   "answered": 3771,
+   "checked": 0,
+   "mismatches": 0,
+   "jars": 363,
+   "packages": 17396
+  },
+  "malloc_in_use_bytes": 57665168,
+  "heap_after_gc_bytes": 18223832,
+  "rss_after_gc_kib": 188680
+ },
+ "_process": {
+  "exit": 0,
+  "maxrss_kib": 449872,
+  "wall_s": 8.180314249999356,
+  "stderr_tail": "",
+  "label": "settled cold",
+  "archive": {
+   "mode": "none",
+   "requested": 0,
+   "without": [],
+   "hotspot": []
+  }
+ }
+}

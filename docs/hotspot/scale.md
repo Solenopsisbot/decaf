@@ -1676,6 +1676,11 @@ kept as the 35th mod, where before it stopped at Mixin config selection on a cou
 that `hotspot-modmeta` now answers exactly. Nothing else moved; `greedy-real-resolver.json` is that run. The verdicts
 below (`verdicts-real-resolver.json`) are from before the rebase.
 
+With the jar reader keeping loader metadata past its 32 MiB resource total (`hotspot-realpack-meta32`), the same
+greedy run keeps **177**: Dungeons and Taverns as well, which stopped at "missing `fabric.mod.json`" only because Decaf
+dropped the document (see [With the real resolver](#with-the-real-resolver)). Nothing else moved; `greedy-meta32.json`
+is that run.
+
 Verdicts, before → after: clean 19 → 19, hollow 16 → 16, partial 100 → 103, refused 52 → 41, no-entrypoint 13 → 21.
 Entrypoints 182 → 213, failed 115 → 125, counted 384 → 459; the extra entrypoints, failures and counts are Fabric API's
 own, which now run in every launch that holds it. The 11 moved verdicts:
@@ -1745,6 +1750,9 @@ those 200 jars, so there was no fair 200-mod baseline. The real pack ([Real pack
 200 distinct Modrinth mods, pinned by hash) has no replicas. How does Decaf compare on it?
 
 ### Bottom line
+
+*Update 2026-12-09: with the real resolver and the jar-reader fix, Decaf boots the whole settled set; see
+[With the real resolver](#with-the-real-resolver). The numbers in this subsection are from `fca5aff28`.*
 
 **Real Fabric boots 198 of the 200 real mods. Decaf cannot boot that pack at all** (it refuses the whole set at resolve), and the
 largest subset it does boot is 170 mods. On the 166 mods both sides run, Decaf runs 171 entrypoints and 124 of them fail. Its mod layer is
@@ -1907,7 +1915,9 @@ Decaf's census uses the harness's columns (`ep / failed / counted / refused` = e
 - **Overlap with vanilla's settled set.** `greedy.json` ∩ settled = **166** (the common set); settled only = **32** (real Fabric runs them, `greedy.json` does not); `greedy.json` only = **2** (justenoughbreeding and krypton, which real Fabric refuses).
   Of the 32, this binary's fresh greedy keeps 4 (debugify, fusion-connected-textures, smartbrainlib, zconfig) and drops 28, by the harness's own cause groups: 11 Mixin config selection refused on a loader, game or JDK member (for example axiom, ferrite-core, lithium, spark, vmp-fabric),
   4 file I/O, 4 a strict-JSON `fabric.mod.json` (BCLib, BetterEnd, BetterNether, WorldWeaver: one shared jar), 3 the resolver's Fabric API dependency proofs (simple-voice-chat, worldedit, trade-cycling), 3 dropped with a refused dependency (rechiseled, respackopts, snow-real-magic),
-  one equal-version tie-break (c2me, `exp4j`), one missing Fabric API module ids (emotecraft) and one jar without `fabric.mod.json` (dungeons-and-taverns). Per-mod reasons are in `greedy-settled.json`.
+  one equal-version tie-break (c2me, `exp4j`), one missing Fabric API module ids (emotecraft) and one "missing `fabric.mod.json`" (dungeons-and-taverns). Per-mod reasons are in `greedy-settled.json`.
+  *Correction 2026-12-09:* that last one was Decaf's own bug, not the jar. `dungeons-and-taverns-6.2.0.jar` has a `fabric.mod.json`, listed after 32 MiB of data, and Decaf's jar
+  reader read it and then dropped it against its shared 32 MiB resource total. Fixed on `hotspot-realpack-meta32`; see [With the real resolver](#with-the-real-resolver).
 
 | Pack | Cache | Launches ok | Total ms | Resolve ms | Entrypoints ms | RSS after entrypoints MiB | GC-RSS MiB | Peak RSS MiB | ep / failed / counted / refused |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -1934,7 +1944,7 @@ Per-mod verdicts (each mod with its required dependencies, minus the dependencie
 | no entrypoint (library or Mixin-only) | 29 | 26 |
 | client-only (skipped on a server) | 5 | 5 |
 
-The 31 refused, by first-stop group: 13 Mixin config selection, 9 missing dependency (Fabric API module ids and mods that need them), 4 file I/O, 5 other (strict-JSON parse, a jar without `fabric.mod.json`, resolver proofs); the first stop of each is in the JSON.
+The 31 refused, by first-stop group: 13 Mixin config selection, 9 missing dependency (Fabric API module ids and mods that need them), 4 file I/O, 5 other (strict-JSON parse, Decaf's dropped `fabric.mod.json` in dungeons-and-taverns (see the correction above), resolver proofs); the first stop of each is in the JSON.
 The common set has far fewer refusals because the greedy procedure removes the refused mods by construction.
 
 ### Steady-state RSS
@@ -1972,6 +1982,59 @@ exactly its standalone number, and neither process includes the other's mods or 
 - Vanilla's RSS grows ~300 MiB in the minute after `Done` and does not obviously settle; the idle figure depends on how long you wait.
 - Distant Horizons runs server-side in vanilla (LOD generation threads), and Decaf calls it client-only and skips it.
 - The vanilla `stop` command did not shut the common-set server down in either `lowmem` flavour (killed at the timeout after `Done`); not investigated, and it did not affect any recorded number (all are taken before `stop`).
+
+### With the real resolver
+
+*Branch `hotspot-realpack-meta32`, on `hotspot` at `77554f63b` (the real resolver merged) plus the jar-reader fix below.
+agentbox `standard-4`, `decaf-dev`, H3's pinned shims, the same pinned jars, 2026-12-09. Untimed: one launch, then the
+harness's `verdicts` and `greedy` phases on the settled set (`vanilla_realpack.py verdicts|greedy`). Raw results:
+`vanilla/report-settled-real-resolver.json`, `vanilla/verdicts-settled-real-resolver.json`,
+`vanilla/greedy-settled-real-resolver.json`.*
+
+**The resolve blocker is gone.** Fabric Loader 0.20.1's own selection (`RealResolver`) resolves the settled 198: 186 roots
+and 177 nested jars, every nested entry certain. It takes `com_ibm_async_asyncutil 0.1.0` from c2me in 5 of 5 runs, so the
+equal-version copies that stopped the `fca5aff28` launch are Fabric's decision now, not Decaf's.
+
+**The next stop was Decaf's own bug.** The launch then refused at `load` with `Metadata("missing fabric.mod.json")`, on
+`dungeons-and-taverns-6.2.0.jar`. That jar has a `fabric.mod.json`, listed after 32 MiB of data. The jar reader exempts
+loader metadata from its shared 32 MiB resource total at the size check but not where it stores the bytes, so it read the
+document and dropped it. Every earlier real-pack run that reports dungeons-and-taverns as "missing `fabric.mod.json`"
+(`greedy*.json`, `verdicts*.json`, here and in `vanilla/`) has that wrong; each carries a `note` on the entry. With the store
+fixed the document is kept. Its size stays bounded: the declared size must be at most 4 MiB, the zip reader fails past the
+declared size, and a name appears once.
+
+**The settled set now boots, in one launch.** All 198 mods load and their entrypoints run; the report's verdict is `refused` because one bridge refusal was
+recorded:
+
+| Entrypoints run | Failed | Counted host calls | Bridge refusals | Total ms | RSS after entrypoints MiB | Peak RSS MiB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 229 | 2 | 44 | 1 | 8,013 | 294.0 | 439.3 |
+
+- The two failures: worldweaver's `CherryFoliagePlacerMixin` used a counted `IntProviders#codec`, and one Mixin config
+  plugin used a counted slf4j logger. The refusal is `MethodHandles#privateLookupIn`.
+- Time and RSS are from one untimed agentbox launch; do not compare them with the cytonic tables above.
+
+**Per-mod verdicts** (each mod with its required dependencies, minus the dependencies alone; same grouping as the table above):
+
+| Verdict | 198 settled, `fca5aff28` | 198 settled, this branch |
+|---|---:|---:|
+| clean | 26 | 16 |
+| hollow | 12 | 21 |
+| partial | 95 | 100 |
+| refused | 31 | **24** |
+| no entrypoint (library or Mixin-only) | 29 | 34 |
+| client-only (skipped on a server) | 5 | 3 |
+
+The 24 refused, by first-stop group: 14 Mixin config selection, 4 other Mixin, 3 missing dependency, 3 file I/O. Most of
+the other moves are the base, not this fix: `fca5aff28` predates the real resolver, `hotspot-modmeta` and the strict-JSON
+reader change, so the BCLib family no longer refuses at parse, several data-only mods read as no-entrypoint instead of
+refused, and several clean mods now count an slf4j or file call and read as hollow or partial. Dungeons and Taverns moves
+from refused to no-entrypoint (it has no entrypoint).
+
+**Largest greedy-bootable subset: 175 of 198** (was 170). Kept now: dungeons-and-taverns, emotecraft, simple-voice-chat,
+trade-cycling and worldedit; none lost. The 23 that cannot be in a pack that boots: 16 stop at Mixin config selection (for
+example axiom, c2me, ferrite-core, lithium, spark, vmp-fabric), 4 at worldweaver's Mixin (bclib, betterend, betternether,
+worldweaver), and 3 go with a refused dependency (rechiseled, respackopts, snow-real-magic).
 
 ### Reproduce
 

@@ -223,6 +223,7 @@
   },
   "dungeons-and-taverns": {
    "why": "refused",
+   "note": "Added 2026-12-09: this refusal was Decaf's, not the jar's. dungeons-and-taverns-6.2.0.jar has a fabric.mod.json, listed after 32 MiB of data; Decaf's jar reader read it and then dropped it against the shared 32 MiB resource total (fixed on hotspot-realpack-meta32, see scale.md, 'With the real resolver').",
    "stop": "Metadata(\"missing fabric.mod.json\")",
    "cause": "other",
    "status": "error",
