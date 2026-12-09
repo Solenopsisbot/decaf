@@ -40,8 +40,10 @@ import java.util.zip.ZipInputStream;
  * selects to a gated member ({@link #interfacePairs}).
  *
  * <p>Usage: {@code java -cp <runtime classes> decaf.rt.sandbox.GatedGen <out.java> --lib <jar>...}
- * writes the source; {@code ... GatedGen --check --lib <jar>...} exits 1 and lists the pairs the
- * committed {@link GatedMembers} misses on this JDK (the test runs this); {@code --list} prints
+ * writes the source; {@code ... GatedGen --check --lib <jar>...} exits 1 unless the committed
+ * {@link GatedMembers} holds exactly the pairs this JDK and these jars produce: it lists the pairs
+ * the table misses, and the hashes it holds that nothing produces any more (a stale table, as
+ * {@code LibraryGen --check} also fails on); the test runs this. {@code --list} prints
  * the pairs and {@code --why <name+desc>} the classes that gate one. Regenerate on the JDK the
  * runtime ships with (25) and the library jars of {@code scripts/fetch_inputs.sh}: another
  * release has other members.
@@ -130,7 +132,7 @@ public final class GatedGen {
             return;
         }
         if ("--check".equals(mode)) {
-            int missing = 0;
+            int missing = 0, stale = 0;
             for (var entry : gated.entrySet()) {
                 for (String desc : entry.getValue()) {
                     if (!GatedMembers.gated(entry.getKey(), desc)) {
@@ -147,11 +149,16 @@ public final class GatedGen {
                     missing++;
                 }
             }
+            // The other direction: the committed table stores hashes only, so a stale entry is
+            // named by its hash. Both tables are compared as sets, so a JDK update's header text
+            // (java.runtime.version) alone never fails the check.
+            stale += stale("", committed("HASHES"), hashes(gated));
+            stale += stale("interface ", committed("INTERFACES"), interfaceHashes(interfaces));
             int pairs = gated.values().stream().mapToInt(TreeSet::size).sum();
             System.out.println(pairs + " gated pairs and " + interfaces.size() + " interface pairs on "
                     + System.getProperty("java.runtime.version") + " with " + libs.size() + " library jars, "
-                    + missing + " missing");
-            System.exit(missing == 0 ? 0 : 1);
+                    + missing + " missing, " + stale + " stale");
+            System.exit(missing == 0 && stale == 0 ? 0 : 1);
         }
         Files.writeString(Path.of(mode), source(gated, interfaces, libs.size()));
     }
@@ -284,15 +291,53 @@ public final class GatedGen {
      * on first use. A hash collision only links an ordinary call as a SELECT site, which then
      * runs it directly: slower, never wrong. {@code --list} prints the pairs themselves.
      */
-    private static String source(TreeMap<String, TreeSet<String>> gated, TreeMap<String, String> interfaces, int libs) {
+    /** The hashes {@link GatedMembers#gated} looks up, one per (name, descriptor) pair. */
+    private static TreeSet<Integer> hashes(TreeMap<String, TreeSet<String>> gated) {
         TreeSet<Integer> hashes = new TreeSet<>();
         gated.forEach((name, descs) -> descs.forEach(desc -> hashes.add(GatedMembers.hash(name, desc))));
-        TreeSet<Integer> interfaceHashes = new TreeSet<>();
+        return hashes;
+    }
+
+    /** The hashes {@link GatedMembers#interfaceSelects} looks up, one per {@code interface#name+desc}. */
+    private static TreeSet<Integer> interfaceHashes(TreeMap<String, String> interfaces) {
+        TreeSet<Integer> hashes = new TreeSet<>();
         for (String pair : interfaces.keySet()) {
             int hash = pair.indexOf('#'), paren = pair.indexOf('(');
-            interfaceHashes.add(GatedMembers.hash(pair.substring(0, hash), pair.substring(hash + 1, paren),
-                    pair.substring(paren)));
+            hashes.add(GatedMembers.hash(pair.substring(0, hash), pair.substring(hash + 1, paren), pair.substring(paren)));
         }
+        return hashes;
+    }
+
+    /**
+     * One table of the committed {@link GatedMembers} ({@code HASHES} or {@code INTERFACES}),
+     * read from its private holder: the generator is the only reader, so the runtime class keeps
+     * no accessor a mod could look for.
+     */
+    private static int[] committed(String table) {
+        try {
+            var field = Class.forName("decaf.rt.sandbox.GatedMembers$Table").getDeclaredField(table);
+            field.setAccessible(true);
+            return (int[]) field.get(null);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("GatedMembers." + table, e);
+        }
+    }
+
+    /** Prints and counts each committed hash that {@code produced} lacks. */
+    private static int stale(String kind, int[] committed, TreeSet<Integer> produced) {
+        int stale = 0;
+        for (int hash : committed) {
+            if (!produced.contains(hash)) {
+                System.out.printf("stale %shash 0x%08x (in GatedMembers, produced by nothing)%n", kind, hash);
+                stale++;
+            }
+        }
+        return stale;
+    }
+
+    private static String source(TreeMap<String, TreeSet<String>> gated, TreeMap<String, String> interfaces, int libs) {
+        TreeSet<Integer> hashes = hashes(gated);
+        TreeSet<Integer> interfaceHashes = interfaceHashes(interfaces);
         int pairs = gated.values().stream().mapToInt(TreeSet::size).sum();
         var out = new StringBuilder();
         out.append("package decaf.rt.sandbox;\n\n");

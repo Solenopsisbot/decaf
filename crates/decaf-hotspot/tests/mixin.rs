@@ -3370,6 +3370,40 @@ fn gated_members_cover_the_running_jdk() {
     );
 }
 
+/// `GatedGen --check` is two-sided, as `LibraryGen --check` is: a committed `GatedMembers`
+/// holding pairs that the JDK and jars no longer produce is stale and fails too. Leaving Guava
+/// out of the jars stands in for a library removed after the last regeneration: its service
+/// classes' gated pairs are then in the table and produced by nothing (a missing-only check
+/// passes this, since the smaller set misses nothing).
+#[test]
+fn gated_members_check_fails_on_a_stale_pair() {
+    let work = work("gated-stale");
+    let Some(libs) = mixin_libs() else {
+        return;
+    };
+    let out = generator_classes(&work, &libs, "GatedGen");
+    let jars = parent_library_jars(&libs);
+    let guava = |jar: &PathBuf| {
+        jar.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("guava-"))
+    };
+    assert!(jars.iter().any(guava), "no Guava jar among {jars:?}");
+    let mut check = Command::new("java");
+    check
+        .arg("-cp")
+        .arg(&out)
+        .args(["decaf.rt.sandbox.GatedGen", "--check"]);
+    for jar in jars.iter().filter(|jar| !guava(jar)) {
+        check.arg("--lib").arg(jar);
+    }
+    let check = check.output().unwrap();
+    let stdout = String::from_utf8_lossy(&check.stdout);
+    assert!(!check.status.success(), "{stdout}");
+    assert!(stdout.contains("stale hash 0x"), "{stdout}");
+    assert!(stdout.contains(" 0 missing, "), "{stdout}");
+}
+
 /// The runtime classes plus one generator from `sandbox/fixtures`, compiled into `work`.
 fn generator_classes(work: &Work, libs: &[PathBuf], generator: &str) -> PathBuf {
     let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");

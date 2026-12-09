@@ -819,8 +819,10 @@ site's class name to the game's `LoggerFactory.getLogger(String)`, so the mod ge
 `LoggerFactory.getLogger(thatName)` returns. The call site's class is the caller `StackWalker` reports, except for
 two routes that count instead: a method reference (`LogUtils::getLogger` as a `Supplier`, whose real caller is
 whoever runs `get()`, since the lambda proxy is a hidden frame) and a site in a hidden class. `isLoggerActive` (the
-game context's state), `configureRootLoggingLevel` (it changes the game's root level), `defer` and the static
-fields still count. `logutils_get_logger_is_the_callers_slf4j_logger` (tests/mixin.rs) checks a static field
+game context's state), `configureRootLoggingLevel` (it changes the game's root level) and `defer` still count. The
+static fields are answered exactly: `FATAL_MARKER` is a plain `getstatic` that runs `LogUtils.<clinit>`
+(`MarkerFactory.getMarker("FATAL")`) on the game's slf4j and returns the game's own `Log4jMarker`, and
+`FATAL_MARKER_ID` is the compile-time constant `"FATAL"`. `logutils_get_logger_is_the_callers_slf4j_logger` (tests/mixin.rs) checks a static field
 initializer and a lambda body (answered, named after their own classes) and a method reference (counted).
 
 Remaining gaps:
@@ -836,8 +838,10 @@ Remaining gaps:
   `toString` throws makes slf4j print to stderr. Logging through a logger still passes.
 - `StackLocatorUtil` can return `Class` objects of `decaf.rt` frames to a mod (it walks the real stack).
 - Dispatch through an ungated supertype onto a handle the game built is not seen, as for netty's buffers
-  ("Game libraries"). `core.Logger` is also a `util.Supplier`, and `Supplier#get` returns its `LoggerConfig`;
-  a mod reaches a `core.Logger` only through a counted call.
+  ("Game libraries"). `core.Logger` is not such a case, though a mod gets one uncounted from
+  `LogManager.getLogger(String)`: it is also a `util.Supplier` whose `get` returns its `LoggerConfig`, and
+  `GatedMembers` selects `core/Logger#get()Ljava/lang/Object;`, so `Supplier#get` on it counts and its
+  placeholder refuses on use.
 
 ## Scope and remaining gaps
 
