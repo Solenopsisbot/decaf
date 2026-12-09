@@ -791,13 +791,50 @@ fn direct_holder_call(
     Some(answer)
 }
 
+/// Whether a `Holder$Reference` handle is strongly reachable in the real game (either a vanilla
+/// `game_owned` built-in registry/attribute entry or a `bound` entry registered in a static
+/// built-in registry). Standalone and intrusive unbound holders are not pinned.
+pub(crate) fn is_strongly_reachable(handle: &HostRef) -> bool {
+    parts(&Value::Host(handle.clone())).is_some_and(|p| p.game_owned || p.bound)
+}
+
 fn identity_equals(
     handle: &HostRef,
     other: &Value,
     _: &mut dyn Nested,
 ) -> Result<Option<bool>, NativeError> {
     Ok(match other {
-        Value::Host(other) if other.kind() == HostKind::RegistryHolder => handle.same_object(other),
+        Value::Host(other) if other.kind() == HostKind::RegistryHolder => {
+            if handle.same_object(other) == Some(true) {
+                return Ok(Some(true));
+            }
+            // NeoForge 26.3.0.101 patches `Holder$Reference.equals` to compare `key()` across
+            // `Holder$Reference` instances while Vanilla/Fabric inherits `Object.equals`. Count
+            // whenever two distinct `RegistryHolder`s share the same `(registry_key, id)`.
+            if let (Some(a), Some(b)) = (
+                parts(&Value::Host(handle.clone())),
+                parts(&Value::Host(other.clone())),
+            ) && a.registry_key == b.registry_key
+                && a.id == b.id
+            {
+                return Ok(None);
+            }
+            handle.same_object(other)
+        }
+        // NeoForge's `DeferredHolder` (and any unknown subclass of `Holder$Reference`) can
+        // compare equal to a `Holder$Reference` on NeoForge; never answer a silent `false`.
+        Value::Host(other)
+            if matches!(other.kind(), HostKind::Holder | HostKind::JarObject)
+                || other.class().is_none_or(|c| {
+                    matches!(
+                        c,
+                        "net/neoforged/neoforge/registries/DeferredHolder"
+                            | "net/minecraft/core/registries/PatchedRegistry$LazyHolder"
+                    )
+                }) =>
+        {
+            None
+        }
         _ => Some(false),
     })
 }

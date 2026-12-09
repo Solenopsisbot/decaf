@@ -2160,12 +2160,13 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::NeoForgeModInfo,
         tag: "nfmi",
-        class: ClassRule::Unknown {
-            declared: crate::runtime::host_neoforge_loader::mod_info_types,
-        },
+        // FML 12.0.12 (`loader-12.0.12.jar`): every `IModInfo` (user mods, `neoforge`, and
+        // `minecraft` via `MinecraftModInfo.buildMinecraftModInfo`) is a concrete
+        // `net/neoforged/fml/loading/moddiscovery/ModInfo`.
+        class: ClassRule::Fixed("net/neoforged/fml/loading/moddiscovery/ModInfo"),
         // The container's final `modInfo` field.
         canonical: always_canonical,
-        methods: &crate::runtime::host_neoforge_loader::OBJECT_METHODS,
+        methods: &crate::runtime::host_neoforge_loader::MOD_INFO_METHODS,
     },
     KindInfo {
         kind: HostKind::NeoForgeModFileInfo,
@@ -2760,8 +2761,10 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::GameValue,
         tag: "gval",
-        // The exact class comes with the family's producer (#156 P16b–e).
-        class: ClassRule::Unknown {
+        // Exact class where proven (`sound-event/` -> final record `SoundEvent`), otherwise
+        // declared supertypes until the remaining families get exact-class rules (#156 P16b–e).
+        class: ClassRule::MaybeFromKey {
+            class_of: crate::runtime::game_object::exact_value_class,
             declared: crate::runtime::game_object::declared_types,
         },
         // Each `new BlockPos(..)` is its own object; equal by fields. The

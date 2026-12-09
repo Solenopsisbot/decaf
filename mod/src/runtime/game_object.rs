@@ -675,17 +675,37 @@ pub(crate) const VALUE_METHODS: Methods = Methods {
             _ => None,
         })
     }),
+    instance_of: |handle, wanted, hierarchy| {
+        if handle.key().starts_with("sound-event/") {
+            // `SoundEvent` is a `final record` with no interfaces (MC 26.3).
+            return Some(matches!(
+                wanted,
+                "net/minecraft/sounds/SoundEvent" | "java/lang/Record" | "java/lang/Object"
+            ));
+        }
+        identity_instance_of(handle, wanted, hierarchy)
+    },
     ..IDENTITY_METHODS
 };
 
 /// Whether two handles of one value key are one object: the client's
 /// constants and `LevelResource`'s are (`client_values::canonical`,
 /// `server_values::canonical`); any other value is per producer.
+/// Exact runtime class for `HostKind::GameValue` keys whose concrete final class is proven.
+pub(crate) fn exact_value_class(key: &str) -> Option<&'static str> {
+    if key.starts_with("sound-event/") {
+        Some("net/minecraft/sounds/SoundEvent")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn value_canonical(key: &str) -> bool {
     crate::runtime::client_values::canonical(key)
         || crate::runtime::server_values::canonical(key)
         || key.starts_with("client/input-key/")
         || key.starts_with("game/entity_type/")
+        || key.starts_with("sound-event/")
         || key == "client/stack/empty"
 }
 

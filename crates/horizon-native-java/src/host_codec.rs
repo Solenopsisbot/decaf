@@ -253,7 +253,7 @@ fn static_field_with_loader(key: &str) -> Option<(String, String, String, bool)>
 }
 
 /// The `[declared, owner, name]` of a static codec's key, `None` for a method result's.
-fn static_field(key: &str) -> Option<(String, String, String)> {
+pub(crate) fn static_field(key: &str) -> Option<(String, String, String)> {
     static_field_with_loader(key).map(|(declared, owner, name, _)| (declared, owner, name))
 }
 

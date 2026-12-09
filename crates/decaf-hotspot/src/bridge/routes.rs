@@ -44,6 +44,9 @@ pub(super) struct Route {
     /// `InterModComms.getMessages`: the host's queue, filtered by a predicate
     /// that is the mod's own code and runs once the state is released.
     pub(super) imc_read: bool,
+    /// `ModConfigSpec.Builder.configure(Function)`: runs the mod's Java `Function` on HotSpot
+    /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
+    pub(super) configure_spec: bool,
     /// The argument a model keeps past the call. The bridge pins that
     /// argument's Java object until the model gives it up.
     pub(super) keeps: Keeps,
@@ -234,7 +237,13 @@ impl Route {
                     .owner
                     .starts_with("net/neoforged/neoforge/common/ModConfigSpec$")
                 || (spec.member.owner == "net/neoforged/fml/ModContainer"
-                    && spec.member.name == "registerConfig"),
+                    && spec.member.name == "registerConfig")
+                || matches!(
+                    spec.member.owner.as_str(),
+                    "net/minecraft/core/Vec3i"
+                        | "net/minecraft/core/BlockPos"
+                        | "net/minecraft/core/BlockPos$MutableBlockPos"
+                ),
             neoforge_listener: spec.kind == RouteKind::Virtual
                 && matches!(
                     spec.member.owner.as_str(),
@@ -252,6 +261,10 @@ impl Route {
                     "(Ljava/lang/String;)Ljava/util/stream/Stream;"
                         | "(Ljava/lang/String;Ljava/util/function/Predicate;)Ljava/util/stream/Stream;"
                 ),
+            configure_spec: spec.kind == RouteKind::Virtual
+                && spec.member.owner == "net/neoforged/neoforge/common/ModConfigSpec$Builder"
+                && spec.member.name == "configure"
+                && desc == "(Ljava/util/function/Function;)Lorg/apache/commons/lang3/tuple/Pair;",
             keeps: Keeps::new(spec.kind, &spec.member, &params),
             has_array_param: params.iter().any(|p| p.starts_with('[')),
             is_constructor: spec.member.name == "<init>",
@@ -1214,7 +1227,7 @@ mod tests {
     /// Everything a call reads of a route.
     fn summary(r: &Route) -> String {
         format!(
-            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {:?} {} {:?} {} {} {}",
+            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {:?} {} {} {}",
             r.kind,
             r.member,
             r.params,
@@ -1226,6 +1239,7 @@ mod tests {
             r.config_model,
             r.neoforge_listener,
             r.imc_read,
+            r.configure_spec,
             r.keeps,
             r.has_array_param,
             r.interface_member,

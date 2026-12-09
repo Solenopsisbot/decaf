@@ -1027,6 +1027,27 @@ impl crate::StdHost {
                         &location,
                     )
                 }),
+            // Static `final` DFU `Codec` constants (`Identifier.CODEC`, `BlockPos.CODEC`,
+            // `ExtraCodecs.{POSITIVE_INT,NON_NEGATIVE_INT}`, `Codec.*`); derived codecs are
+            // unpinned.
+            HostKind::DfuCodec => crate::dfu_codec::static_constant_parts(handle).is_some(),
+            // FML 12.0.12 `ModInfo` instances are strongly reachable from `ModContainer.modInfo`
+            // and `ModList.mods` for JVM lifetime (NeoForge only).
+            HostKind::NeoForgeModInfo => neoforge,
+            // Vanilla `game_owned` (`BuiltInRegistries` / `Attributes`) and `bound` registered
+            // `Holder$Reference` entries are strongly reachable from their static registries;
+            // standalone/intrusive unbound holders are unpinned.
+            HostKind::RegistryHolder => crate::host_registry_holder::is_strongly_reachable(handle),
+            // `SoundEvents.<NAME>` static final `SoundEvent` singletons carry `#static`; dynamic
+            // `createVariableRangeEvent`/`createFixedRangeEvent`/`new SoundEvent` carry a serial
+            // and stay unpinned.
+            HostKind::GameValue => {
+                handle.key().starts_with("sound-event/") && handle.key().ends_with("#static")
+            }
+            // `ImmutablePair.nullPair()` is a `static final` singleton in commons-lang3.
+            HostKind::JarObject => {
+                handle.key() == "org/apache/commons/lang3/tuple/ImmutablePair#nullPair"
+            }
             _ => false,
         }
     }
@@ -1271,6 +1292,110 @@ mod tests {
         };
         assert!(!fabric.is_strongly_reachable_handle(&custom_tag));
         assert!(!neoforge.is_strongly_reachable_handle(&custom_tag));
+
+        // 8. R10: DfuCodec static constants, NeoForgeModInfo (NeoForge-only), bound/game-owned
+        //    RegistryHolder vs standalone, static vs dynamic SoundEvent, and ImmutablePair#nullPair.
+        let Value::Host(block_pos_codec) = fabric
+            .get_static(&method(
+                "net/minecraft/core/BlockPos",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ))
+            .unwrap()
+        else {
+            panic!("expected BlockPos.CODEC handle");
+        };
+        assert!(fabric.is_strongly_reachable_handle(&block_pos_codec));
+        assert!(neoforge.is_strongly_reachable_handle(&block_pos_codec));
+
+        let derived_dfu = HostRef::new(HostKind::DfuCodec, "codec/list/0");
+        assert!(!fabric.is_strongly_reachable_handle(&derived_dfu));
+        assert!(!neoforge.is_strongly_reachable_handle(&derived_dfu));
+
+        let mod_info = HostRef::new(HostKind::NeoForgeModInfo, "modinfo/demo");
+        assert!(neoforge.is_strongly_reachable_handle(&mod_info));
+        assert!(!fabric.is_strongly_reachable_handle(&mod_info));
+
+        let Value::Host(static_sound) = fabric
+            .get_static(&method(
+                "net/minecraft/sounds/SoundEvents",
+                "STONE_BREAK",
+                "Lnet/minecraft/sounds/SoundEvent;",
+            ))
+            .unwrap()
+        else {
+            panic!("expected SoundEvents.STONE_BREAK handle");
+        };
+        assert!(fabric.is_strongly_reachable_handle(&static_sound));
+        assert!(neoforge.is_strongly_reachable_handle(&static_sound));
+
+        let Value::Host(dyn_sound) = fabric
+            .invoke(
+                &method(
+                    "net/minecraft/sounds/SoundEvent",
+                    "createVariableRangeEvent",
+                    "(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/sounds/SoundEvent;",
+                ),
+                &[crate::host_ids::identifier("demo", "ping")],
+            )
+            .unwrap()
+        else {
+            panic!("expected dynamic SoundEvent handle");
+        };
+        assert!(!fabric.is_strongly_reachable_handle(&dyn_sound));
+        assert!(!neoforge.is_strongly_reachable_handle(&dyn_sound));
+
+        let Value::Host(standalone_holder) = fabric
+            .invoke(
+                &method(
+                    "net/minecraft/core/Holder$Reference",
+                    "createStandAlone",
+                    "(Lnet/minecraft/core/HolderOwner;Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Holder$Reference;",
+                ),
+                &[
+                    Value::Ref(None),
+                    crate::host_ids::resource_key_named("minecraft:item", "demo:foo"),
+                ],
+            )
+            .unwrap()
+        else {
+            panic!("expected standalone Holder$Reference handle");
+        };
+        assert!(!fabric.is_strongly_reachable_handle(&standalone_holder));
+        assert!(!neoforge.is_strongly_reachable_handle(&standalone_holder));
+
+        let Value::Host(bound_holder) = fabric
+            .invoke(
+                &method(
+                    "net/minecraft/core/Registry",
+                    "registerForHolder",
+                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+                ),
+                &[
+                    built_registry(MAPPED, "minecraft:sound_event"),
+                    crate::host_ids::identifier("demo", "ping"),
+                    Value::Host(dyn_sound),
+                ],
+            )
+            .unwrap()
+        else {
+            panic!("expected bound Holder$Reference handle");
+        };
+        assert!(fabric.is_strongly_reachable_handle(&bound_holder));
+        assert!(neoforge.is_strongly_reachable_handle(&bound_holder));
+
+        let null_pair = HostRef::new(
+            HostKind::JarObject,
+            "org/apache/commons/lang3/tuple/ImmutablePair#nullPair",
+        );
+        assert!(fabric.is_strongly_reachable_handle(&null_pair));
+        assert!(neoforge.is_strongly_reachable_handle(&null_pair));
+        let fresh_pair = HostRef::new(
+            HostKind::JarObject,
+            "org/apache/commons/lang3/tuple/ImmutablePair#0",
+        );
+        assert!(!fabric.is_strongly_reachable_handle(&fresh_pair));
+        assert!(!neoforge.is_strongly_reachable_handle(&fresh_pair));
     }
 
     /// `DeferredRegister.create(Registries.ITEM, "demo").register(name, ..)`.

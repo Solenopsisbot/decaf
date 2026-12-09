@@ -430,6 +430,23 @@ pub enum Failure {
 /// through, or the call returned, the placeholder of a counted call, so no Java
 /// answer exists. Throwing a Java exception for it instead would hand the mod a
 /// `catch` path the real game never takes.
+/// If `handle` is a static `final` DFU `Codec` constant (from `dfu_codec::static_field` or
+/// `vanilla_static`'s `Identifier.CODEC`), returns `(owner, field_name)`.
+pub fn dfu_codec_static_constant(handle: &HostRef) -> Option<(String, String)> {
+    if let Some(parts) = crate::runtime::dfu_codec::static_constant_parts(handle) {
+        return Some(parts);
+    }
+    if handle.kind() == HostKind::OpaqueCodec
+        && let Some((declared, owner, name)) = crate::runtime::host_codec::static_field(handle.key())
+        && declared == "com/mojang/serialization/Codec"
+        && owner == "net/minecraft/resources/Identifier"
+        && name == "CODEC"
+    {
+        return Some((owner, name));
+    }
+    None
+}
+
 pub fn classify(error: NativeError) -> Failure {
     match error {
         NativeError::UncaughtException { class, message, .. } => Failure::Throw { class, message },
@@ -1506,6 +1523,37 @@ impl HostContext<'_, '_> {
     /// Elements of a runtime-owned array. An opaque handle has no readable row.
     pub fn array_elements<'a>(&'a self, array: &Value) -> Option<Cow<'a, [Value]>> {
         self.runtime.owned_array(array)
+    }
+
+    /// Left and right values of a runtime-owned `org/apache/commons/lang3/tuple/ImmutablePair`
+    /// built by `ModConfigSpec.Builder#configure` (`mod_config_spec.rs`) or `Pair.of` /
+    /// `ImmutablePair.of` (`commons_pair.rs`), so HotSpot can materialize the real parent-loader
+    /// `org.apache.commons.lang3.tuple.ImmutablePair`.
+    pub fn commons_immutable_pair_parts(&self, marker: &str) -> Option<(Value, Value)> {
+        if !marker.starts_with("org/apache/commons/lang3/tuple/ImmutablePair#") {
+            return None;
+        }
+        if let Some(left) = self.runtime.mcs_get(marker, "mcs#left").cloned() {
+            let right = self
+                .runtime
+                .mcs_get(marker, "mcs#right")
+                .cloned()
+                .unwrap_or(Value::Ref(None));
+            return Some((left, right));
+        }
+        let left_key =
+            format!("{marker}|org/apache/commons/lang3/tuple/ImmutablePair#leftLjava/lang/Object;");
+        let right_key = format!(
+            "{marker}|org/apache/commons/lang3/tuple/ImmutablePair#rightLjava/lang/Object;"
+        );
+        let left = self.runtime.fields.get(&left_key).cloned()?;
+        let right = self
+            .runtime
+            .fields
+            .get(&right_key)
+            .cloned()
+            .unwrap_or(Value::Ref(None));
+        Some((left, right))
     }
 
     /// Allocate the receiver for a mod object or superclass constructor using

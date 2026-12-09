@@ -191,12 +191,23 @@ pub(crate) fn mod_info_id(value: &Value) -> Option<String> {
     held_text(value, HostKind::NeoForgeModInfo)
 }
 
-pub(crate) fn mod_info_types(_: &str) -> &'static [&'static str] {
-    &[
-        "net/neoforged/neoforgespi/language/IModInfo",
-        "net/neoforged/neoforgespi/language/IConfigurable",
-    ]
+const MOD_INFO: &str = "net/neoforged/fml/loading/moddiscovery/ModInfo";
+const IMOD_INFO: &str = "net/neoforged/neoforgespi/language/IModInfo";
+const ICONFIGURABLE: &str = "net/neoforged/neoforgespi/language/IConfigurable";
+
+/// `instanceof` of a NeoForge `ModInfo`: FML 12.0.12's concrete `IModInfo` implementation
+/// extends `Object` and implements `IModInfo` and `IConfigurable` alone.
+fn mod_info_instance_of(_: &HostRef, wanted: &str, _: &dyn ClassHierarchy) -> Option<bool> {
+    Some(matches!(
+        wanted,
+        MOD_INFO | IMOD_INFO | ICONFIGURABLE | "java/lang/Object"
+    ))
 }
+
+pub(crate) const MOD_INFO_METHODS: Methods = Methods {
+    instance_of: mod_info_instance_of,
+    ..OBJECT_METHODS
+};
 
 /// The `ModFileInfo` of the mod file whose first mod is `id`.
 pub(crate) fn mod_file_info(id: &str) -> Value {

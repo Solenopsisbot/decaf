@@ -259,9 +259,14 @@ C 0x0601 net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry java/lang/Obj
 M 0x0009 net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry serverboundPlay ()Lnet/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry; known
 M 0x0009 net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry clientboundPlay ()Lnet/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry; known
 M 0x0401 net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry register (Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec; known
-C 0x0031 net/minecraft/sounds/SoundEvent java/lang/Object - known
+C 0x0031 net/minecraft/sounds/SoundEvent java/lang/Record - known
+M 0x0011 net/minecraft/sounds/SoundEvent toString ()Ljava/lang/String; known
+M 0x0011 net/minecraft/sounds/SoundEvent equals (Ljava/lang/Object;)Z known
+M 0x0011 net/minecraft/sounds/SoundEvent hashCode ()I known
 C 0x0001 net/minecraft/sounds/SoundEvents java/lang/Object - known
 F 0x0019 net/minecraft/sounds/SoundEvents UI_BUTTON_CLICK Lnet/minecraft/sounds/SoundEvent; known
+C 0x0031 net/minecraft/world/level/storage/LevelResource java/lang/Record - known
+F 0x0019 net/minecraft/world/level/storage/LevelResource PLAYER_DATA_DIR Lnet/minecraft/world/level/storage/LevelResource; known
 C 0x0601 net/minecraft/core/Holder java/lang/Object - known
 M 0x0009 net/minecraft/core/Holder direct (Ljava/lang/Object;)Lnet/minecraft/core/Holder; known
 M 0x0401 net/minecraft/core/Holder value ()Ljava/lang/Object; known
@@ -604,11 +609,15 @@ public interface PayloadTypeRegistry<B> {
         ),
         write_file(
             &api_src.join("net/minecraft/sounds/SoundEvent.java"),
-            "package net.minecraft.sounds; public final class SoundEvent {}",
+            "package net.minecraft.sounds; public record SoundEvent() {}",
         ),
         write_file(
             &api_src.join("net/minecraft/sounds/SoundEvents.java"),
             "package net.minecraft.sounds; public class SoundEvents { public static final SoundEvent UI_BUTTON_CLICK = null; }",
+        ),
+        write_file(
+            &api_src.join("net/minecraft/world/level/storage/LevelResource.java"),
+            "package net.minecraft.world.level.storage; public record LevelResource(String id) { public static final LevelResource PLAYER_DATA_DIR = null; }",
         ),
         write_file(
             &api_src.join("net/minecraft/core/Holder.java"),
@@ -2595,9 +2604,9 @@ fn r6_b2_deferred_work_completable_future_matches_neoforge_oracle() {
     }
     void onCommonSetup(FMLCommonSetupEvent event) {
         REFUSED_FUTURE = event.enqueueWork((Runnable) () -> {
-            // SoundEvents.UI_BUTTON_CLICK is un-allowlisted final shim -> Bridge refuses!
-            Object s = net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK;
-            if (s != null) System.out.println(s);
+            // BlockPredicate.CODEC is a counted #705 placeholder -> using it throws decaf.rt.Refused!
+            Object bp = net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate.CODEC;
+            System.out.println(bp.toString());
         });
         REFUSED_FUTURE.exceptionally(ex -> {
             LEAKED_CALLBACKS.add("ex:" + ex);
@@ -2999,8 +3008,8 @@ fn r7_b3_deferred_work_exact_completable_future_and_nb2() {
     }
     void onCommonSetup(FMLCommonSetupEvent event) {
         REFUSED_F = event.enqueueWork(() -> {
-            Object sound = net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK;
-            return String.valueOf(sound);
+            Object bp = net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate.CODEC;
+            return bp.toString();
         });
         REFUSED_F.exceptionally(e -> {
             SEEN_CAUSE = e.getClass().getName() + "->" + (e.getCause() == null ? "null" : e.getCause().getClass().getName());
@@ -3405,25 +3414,1100 @@ fn r9_b1_final_identifier_fabric_static_identifier_exact_shim() {
     );
 }
 
-/// R6 B2: An un-allowlisted `final` shim (`SoundEvent`, `ClassRule::Unknown` `GameValue`, NOT on
-/// `EXACT_SHIM_OBJECT_OVERRIDDEN` or `EXACT_SHIM_IDENTITY_OBJECT`) must NEVER be bare-allocated
-/// via a runtime `isSafeFinalShim` fallback.
+/// R6 B2: An un-allowlisted `final` shim (`LevelResource`, `ClassRule::Unknown` `GameValue`, NOT
+/// on `EXACT_SHIM_OBJECT_OVERRIDDEN` or `EXACT_SHIM_IDENTITY_OBJECT`) must NEVER be bare-allocated
+/// via a runtime `isSafeFinalShim` fallback. Uses `ShimGen --full` so `LevelResource` actually
+/// carries `ACC_FINAL` (and explicitly asserts `Modifier.isFinal` before reading the static field).
 #[test]
-fn r6_b2_unallowlisted_final_shim_sound_event_refuses_instead_of_bare_alloc() {
+fn r6_b2_unallowlisted_final_shim_level_resource_refuses_instead_of_bare_alloc() {
     let s = surface();
-    let jar = mod_jar(
-        s,
-        "r6_b2_sound_event",
-        "1.0.0",
-        r#"
-        Object sound = net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK;
-        check(false, "un-allowlisted final SoundEvent must refuse before here: " + sound);
-        "#,
+    let api_files = vec![(
+        "net/minecraft/world/level/storage/LevelResource.java".into(),
+        "package net.minecraft.world.level.storage; public record LevelResource(String id) { public static final LevelResource PLAYER_DATA_DIR = null; }".into(),
+    )];
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "r6-b2-level-resource", &[], &api_files);
+    let jar = build_mod_jar_with_cp(
+        &s.dir.join("r6-b2-level-resource"),
+        "r6_b2_level_resource",
+        &[api_classes],
+        "fabric",
+        "probe/R6B2Mod.java",
+        r#"package probe;
+import java.lang.reflect.Modifier;
+import net.minecraft.world.level.storage.LevelResource;
+public class R6B2Mod {
+    public void onInitialize() {
+        if (!Modifier.isFinal(LevelResource.class.getModifiers())) {
+            throw new IllegalStateException("LevelResource shim must be final");
+        }
+        Object lr = LevelResource.PLAYER_DATA_DIR;
+        throw new IllegalStateException("un-allowlisted final LevelResource must refuse before here: " + lr);
+    }
+}"#,
     );
-    let hs = hotspot(s, &jar);
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &[s.dir.join("runtime"), shims_jar],
+        "-Ddecaf.rewrite.cache=off",
+        &jar,
+    );
+    let failed = hs["failed"].as_array().unwrap();
     assert!(
-        !hs["failed"].as_array().unwrap().is_empty(),
-        "HotSpot must refuse un-allowlisted final SoundEvent (no bare alloc fallback): {hs}"
+        !failed.is_empty(),
+        "HotSpot must refuse un-allowlisted final LevelResource (no bare alloc fallback): {hs}"
+    );
+    let msg = failed[0].as_str().unwrap_or("");
+    assert!(
+        msg.contains("no shim class"),
+        "HotSpot must refuse LevelResource via Bridge no-shim-class (not assertion failed): {hs}"
+    );
+}
+
+fn real_libs_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("DECAF_MIXIN_LIBS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/libs"));
+    let required = [
+        "datafixerupper-10.0.21.jar",
+        "gson-2.14.0.jar",
+        "guava-33.6.0-jre.jar",
+        "commons-lang3-3.20.0.jar",
+    ];
+    if required.iter().all(|name| dir.join(name).is_file()) {
+        return Some(dir);
+    }
+    if std::env::var_os("DECAF_REQUIRE_MIXIN").is_some() {
+        panic!(
+            "DECAF_REQUIRE_MIXIN is set but required real library jars are missing from {}",
+            dir.display()
+        );
+    }
+    eprintln!(
+        "skipped: required real library jars missing from {}",
+        dir.display()
+    );
+    None
+}
+
+fn build_full_shim_surface(
+    s: &Surface,
+    tag: &str,
+    extra_cp: &[PathBuf],
+    api_files: &[(String, String)],
+) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = s.dir.join(tag);
+    let _ = fs::remove_dir_all(&dir);
+    let api_src = dir.join("api-src");
+    let api_classes = dir.join("api");
+    let full_out = dir.join("full-shims");
+    fs::create_dir_all(&api_classes).unwrap();
+    fs::create_dir_all(&full_out).unwrap();
+    let paths: Vec<PathBuf> = api_files
+        .iter()
+        .map(|(rel, body)| write_file(&api_src.join(rel), body))
+        .collect();
+    let mut javac = Command::new("javac");
+    javac.args(["--release", "25", "-d"]).arg(&api_classes);
+    if !extra_cp.is_empty() {
+        let cp = extra_cp
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        javac.args(["-cp", &cp]);
+    }
+    javac.args(&paths);
+    run(&mut javac);
+
+    let api_jar = full_out.join("api.jar");
+    run(Command::new("jar")
+        .arg("cf")
+        .arg(&api_jar)
+        .arg("-C")
+        .arg(&api_classes)
+        .arg("."));
+    let mut gen_cp = vec![s.dir.join("runtime").display().to_string()];
+    for p in extra_cp {
+        gen_cp.push(p.display().to_string());
+    }
+    run(Command::new("java")
+        .args(["-cp", &gen_cp.join(":"), "decaf.rt.ShimGen", "--full"])
+        .arg(&full_out)
+        .arg(&api_jar));
+    (
+        api_classes,
+        full_out.join("shims.jar"),
+        full_out.join("facts.txt"),
+    )
+}
+
+fn build_mod_jar_with_cp(
+    dir: &Path,
+    id: &str,
+    extra_cp: &[PathBuf],
+    kind: &str,
+    source_path: &str,
+    source_body: &str,
+) -> PathBuf {
+    let work = dir.join(format!("mod-{id}"));
+    let _ = fs::remove_dir_all(&work);
+    let src = work.join("src");
+    let classes = work.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    let java_file = write_file(&src.join(source_path), source_body);
+    let cp = extra_cp
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp", &cp, "-d"])
+        .arg(&classes)
+        .arg(&java_file));
+    if kind == "fabric" {
+        let ep = source_path.strip_suffix(".java").unwrap().replace('/', ".");
+        write_file(
+            &classes.join("fabric.mod.json"),
+            &format!(
+                r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","entrypoints":{{"main":["{ep}"]}}}}"#
+            ),
+        );
+    } else {
+        write_file(
+            &classes.join("META-INF/neoforge.mods.toml"),
+            &format!(
+                "modLoader = \"javafml\"\nloaderVersion = \"[1,)\"\nlicense = \"MIT\"\n[[mods]]\nmodId = \"{id}\"\nversion = \"1.0.0\"\n"
+            ),
+        );
+    }
+    let jar = dir.join(format!("{id}.jar"));
+    run(Command::new("jar")
+        .arg("cf")
+        .arg(&jar)
+        .arg("-C")
+        .arg(&classes)
+        .arg("."));
+    jar
+}
+
+fn run_hotspot_full(
+    s: &Surface,
+    kind: &str,
+    facts: &Path,
+    cp_entries: &[PathBuf],
+    jvm_opts: &str,
+    jar: &Path,
+) -> Value {
+    let cp = cp_entries
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    cmd.current_dir(&s.dir)
+        .args(["run", "--kind", kind, "--facts"])
+        .arg(facts)
+        .args(["--cp", &cp])
+        .env("DECAF_JVM_OPTS", jvm_opts)
+        .arg(jar);
+    let output = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr)))
+}
+
+/// R10 Target 1: `Identifier.CODEC`, `BlockPos.CODEC`, `ExtraCodecs.{NON_NEGATIVE_INT,POSITIVE_INT}`,
+/// and `Codec.*` materialize as exact parent-loader DFU `Codec` instances (`Codec$1`, `Codec$2`,
+/// real static `Codec.*`) matching MC 26.3's `toString`, `Lifecycle`, combinators, valid/error/partial
+/// `parse` & `encodeStart`, and GC pinning (0 counts). Unmodeled static codecs (`ItemStackTemplate.CODEC`)
+/// stay honest counted `#705` placeholders.
+#[test]
+fn r10_t1_exact_dfu_static_codecs_and_honest_unmodeled_placeholders() {
+    let Some(libs) = real_libs_dir() else {
+        return;
+    };
+    let s = surface();
+    let dfu_cp = vec![
+        libs.join("datafixerupper-10.0.21.jar"),
+        libs.join("gson-2.14.0.jar"),
+        libs.join("guava-33.6.0-jre.jar"),
+        libs.join("failureaccess-1.0.3.jar"),
+        libs.join("fastutil-8.5.18.jar"),
+        libs.join("slf4j-api-2.0.17.jar"),
+        libs.join("log4j-api-2.26.0.jar"),
+        libs.join("log4j-core-2.26.0.jar"),
+        libs.join("log4j-slf4j2-impl-2.26.0.jar"),
+        libs.join("commons-lang3-3.20.0.jar"),
+    ];
+    let api_files = vec![
+        (
+            "net/minecraft/resources/Identifier.java".into(),
+            r#"package net.minecraft.resources;
+import com.mojang.serialization.Codec;
+public final class Identifier implements Comparable<Identifier> {
+    public static final Codec<Identifier> CODEC = null;
+    public static Identifier parse(String s) { throw new AssertionError(); }
+    public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+    @Override public boolean equals(Object o) { throw new AssertionError(); }
+    @Override public int hashCode() { throw new AssertionError(); }
+    @Override public int compareTo(Identifier o) { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/core/BlockPos.java".into(),
+            r#"package net.minecraft.core;
+import com.mojang.serialization.Codec;
+public class BlockPos {
+    public static final Codec<BlockPos> CODEC = null;
+    public BlockPos(int x, int y, int z) { throw new AssertionError(); }
+    public int getX() { throw new AssertionError(); }
+    public int getY() { throw new AssertionError(); }
+    public int getZ() { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+    @Override public boolean equals(Object o) { throw new AssertionError(); }
+    @Override public int hashCode() { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/util/ExtraCodecs.java".into(),
+            r#"package net.minecraft.util;
+import com.mojang.serialization.Codec;
+public class ExtraCodecs {
+    public static final Codec<Integer> NON_NEGATIVE_INT = null;
+    public static final Codec<Integer> POSITIVE_INT = null;
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/world/item/ItemStackTemplate.java".into(),
+            r#"package net.minecraft.world.item;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+public record ItemStackTemplate() {
+    public static final Codec<ItemStackTemplate> CODEC = null;
+    public static final MapCodec<ItemStackTemplate> MAP_CODEC = null;
+}"#
+            .into(),
+        ),
+    ];
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "r10-t1-dfu", &dfu_cp, &api_files);
+    let mut mod_cp = vec![api_classes];
+    mod_cp.extend(dfu_cp.iter().cloned());
+
+    let exact_jar = build_mod_jar_with_cp(
+        &s.dir.join("r10-t1-dfu"),
+        "r10_t1_exact",
+        &mod_cp,
+        "fabric",
+        "probe/T1Exact.java",
+        r#"package probe;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.Lifecycle;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
+import net.minecraft.core.BlockPos;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.ExtraCodecs;
+
+public class T1Exact {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+
+    public void onInitialize() {
+        // 1. Identifier.CODEC: real DFU Codec$1, exact toString, stable Lifecycle, combinators, parse & encode.
+        Codec<Identifier> idCodec = Identifier.CODEC;
+        check("com.mojang.serialization.Codec$1".equals(idCodec.getClass().getName()),
+            "Identifier.CODEC class=" + idCodec.getClass().getName());
+        check("String[comapFlatMapped]".equals(idCodec.toString()),
+            "Identifier.CODEC toString=" + idCodec.toString());
+        check(idCodec.equals(Identifier.CODEC), "Identifier.CODEC reflexive");
+        check(idCodec.fieldOf("id") != null && idCodec.listOf() != null, "Identifier.CODEC combinators");
+
+        DataResult<Identifier> parsedId = idCodec.parse(JsonOps.INSTANCE, new JsonPrimitive("minecraft:stone"));
+        check(parsedId.lifecycle() == Lifecycle.stable(), "Identifier.CODEC lifecycle=" + parsedId.lifecycle());
+        Identifier stone = parsedId.getOrThrow();
+        check(stone.getClass() == Identifier.class, "parsed Identifier exact class=" + stone.getClass());
+        check("minecraft:stone".equals(stone.toString()), "parsed Identifier toString=" + stone);
+        DataResult<JsonElement> encId = idCodec.encodeStart(JsonOps.INSTANCE, stone);
+        check("minecraft:stone".equals(encId.getOrThrow().getAsString()), "encoded Identifier=" + encId);
+
+        DataResult<Identifier> badPath = idCodec.parse(JsonOps.INSTANCE, new JsonPrimitive("minecraft:Bad"));
+        check(badPath.isError(), "bad path must error");
+        check(
+            "Not a valid resource location: minecraft:Bad Non [a-z0-9/._-] character in path of location: minecraft:Bad"
+                .equals(badPath.error().orElseThrow().message()),
+            "bad path msg=" + badPath.error().orElseThrow().message()
+        );
+        DataResult<Identifier> badNs = idCodec.parse(JsonOps.INSTANCE, new JsonPrimitive("Bad:stone"));
+        check(
+            "Not a valid resource location: Bad:stone Non [a-z0-9_.-] character in namespace of identifier: Bad:stone"
+                .equals(badNs.error().orElseThrow().message()),
+            "bad ns msg=" + badNs.error().orElseThrow().message()
+        );
+
+        // 2. BlockPos.CODEC: real DFU Codec$1, exact toString, valid + short + long partial parse, encode.
+        Codec<BlockPos> posCodec = BlockPos.CODEC;
+        check("com.mojang.serialization.Codec$1".equals(posCodec.getClass().getName()),
+            "BlockPos.CODEC class=" + posCodec.getClass().getName());
+        check("IntStream[comapFlatMapped]".equals(posCodec.toString()),
+            "BlockPos.CODEC toString=" + posCodec.toString());
+        JsonArray arr3 = new JsonArray();
+        arr3.add(1); arr3.add(-2); arr3.add(3);
+        DataResult<BlockPos> parsedPos = posCodec.parse(JsonOps.INSTANCE, arr3);
+        check(parsedPos.lifecycle() == Lifecycle.stable(), "BlockPos.CODEC lifecycle=" + parsedPos.lifecycle());
+        BlockPos pos = parsedPos.getOrThrow();
+        check(pos.getX() == 1 && pos.getY() == -2 && pos.getZ() == 3, "parsed BlockPos coords");
+        JsonArray encodedPos = posCodec.encodeStart(JsonOps.INSTANCE, pos).getOrThrow().getAsJsonArray();
+        check(encodedPos.size() == 3 && encodedPos.get(0).getAsInt() == 1
+            && encodedPos.get(1).getAsInt() == -2 && encodedPos.get(2).getAsInt() == 3,
+            "encoded BlockPos=" + encodedPos);
+
+        JsonArray arr2 = new JsonArray();
+        arr2.add(1); arr2.add(2);
+        DataResult<BlockPos> shortPos = posCodec.parse(JsonOps.INSTANCE, arr2);
+        check(shortPos.isError() && "Input is not a list of 3 ints".equals(shortPos.error().orElseThrow().message())
+            && shortPos.resultOrPartial().isEmpty(), "short BlockPos error=" + shortPos);
+
+        JsonArray arr4 = new JsonArray();
+        arr4.add(7); arr4.add(8); arr4.add(9); arr4.add(10);
+        DataResult<BlockPos> longPos = posCodec.parse(JsonOps.INSTANCE, arr4);
+        check(longPos.isError() && "Input is not a list of 3 ints".equals(longPos.error().orElseThrow().message()),
+            "long BlockPos error=" + longPos);
+        BlockPos partial = longPos.resultOrPartial().orElseThrow();
+        check(partial.getX() == 7 && partial.getY() == 8 && partial.getZ() == 9, "long BlockPos partial");
+
+        // 3. ExtraCodecs.NON_NEGATIVE_INT / POSITIVE_INT: real DFU Codec$2 + exact messages.
+        Codec<Integer> nonNeg = ExtraCodecs.NON_NEGATIVE_INT;
+        Codec<Integer> posInt = ExtraCodecs.POSITIVE_INT;
+        check("com.mojang.serialization.Codec$2".equals(nonNeg.getClass().getName()), "NON_NEGATIVE_INT class");
+        check("Int[flatXmapped]".equals(nonNeg.toString()), "NON_NEGATIVE_INT toString=" + nonNeg);
+        check(nonNeg.parse(JsonOps.INSTANCE, new JsonPrimitive(0)).getOrThrow() == 0, "nonNeg(0)");
+        check("Value must be non-negative: -1".equals(
+            nonNeg.parse(JsonOps.INSTANCE, new JsonPrimitive(-1)).error().orElseThrow().message()),
+            "nonNeg(-1) msg");
+        check("com.mojang.serialization.Codec$2".equals(posInt.getClass().getName()), "POSITIVE_INT class");
+        check(posInt.parse(JsonOps.INSTANCE, new JsonPrimitive(1)).getOrThrow() == 1, "posInt(1)");
+        check("Value must be positive: 0".equals(
+            posInt.parse(JsonOps.INSTANCE, new JsonPrimitive(0)).error().orElseThrow().message()),
+            "posInt(0) msg");
+
+        // 4. Static DFU Codec.* fields match real parent static singletons by identity.
+        check(Codec.STRING == Codec.STRING && "String".equals(Codec.STRING.toString()), "Codec.STRING");
+
+        // 5. Session GC pinning under -Xmx64m without System.gc().
+        int idHash = System.identityHashCode(idCodec);
+        int posHash = System.identityHashCode(posCodec);
+        int nnHash = System.identityHashCode(nonNeg);
+        WeakReference<Object> idRef = new WeakReference<>(idCodec);
+        WeakReference<Object> posRef = new WeakReference<>(posCodec);
+        WeakReference<Object> nnRef = new WeakReference<>(nonNeg);
+        idCodec = null; posCodec = null; nonNeg = null; posInt = null;
+
+        WeakReference<Object> control = new WeakReference<>(new byte[1024 * 1024]);
+        List<byte[]> junk = new ArrayList<>();
+        for (int round = 0; round < 12 && control.get() != null; round++) {
+            junk.clear();
+            try {
+                for (int i = 0; i < 220 && control.get() != null; i++) {
+                    junk.add(new byte[256 * 1024]);
+                }
+            } catch (OutOfMemoryError ignored) {
+                junk.clear();
+            }
+        }
+        junk.clear();
+        check(control.get() == null, "allocation pressure must trigger real GC");
+        check(System.identityHashCode(Identifier.CODEC) == idHash && idRef.get() == Identifier.CODEC,
+            "Identifier.CODEC identity survived GC");
+        check(System.identityHashCode(BlockPos.CODEC) == posHash && posRef.get() == BlockPos.CODEC,
+            "BlockPos.CODEC identity survived GC");
+        check(System.identityHashCode(ExtraCodecs.NON_NEGATIVE_INT) == nnHash && nnRef.get() == ExtraCodecs.NON_NEGATIVE_INT,
+            "ExtraCodecs.NON_NEGATIVE_INT identity survived GC");
+    }
+}"#,
+    );
+
+    let logging_rt = s.dir.join("r10-t1-dfu/logging-rt");
+    fs::create_dir_all(&logging_rt).unwrap();
+    let logging_sources: Vec<PathBuf> =
+        walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt/logging/impl"))
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "java"))
+            .collect();
+    let mut log_cp = vec![s.dir.join("runtime")];
+    log_cp.extend(dfu_cp.iter().cloned());
+    let log_cp_str = log_cp
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp", &log_cp_str, "-d"])
+        .arg(&logging_rt)
+        .args(&logging_sources));
+
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims_jar.clone()];
+    run_cp.extend(dfu_cp.iter().cloned());
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off -Xmx64m",
+        &exact_jar,
+    );
+    assert_eq!(hs["failed"], serde_json::json!([]), "T1 exact failed: {hs}");
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "T1 exact DFU static codecs counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+    assert!(
+        hs["bridge_refusals"].as_array().unwrap().is_empty(),
+        "T1 exact expected zero bridge refusals: {hs}"
+    );
+
+    // Part B: unmodeled ItemStackTemplate.CODEC must remain an honest counted #705 placeholder.
+    let unmodeled_jar = build_mod_jar_with_cp(
+        &s.dir.join("r10-t1-dfu"),
+        "r10_t1_unmodeled",
+        &mod_cp,
+        "fabric",
+        "probe/T1Unmodeled.java",
+        r#"package probe;
+import net.minecraft.world.item.ItemStackTemplate;
+public class T1Unmodeled {
+    public void onInitialize() {
+        Object list = ItemStackTemplate.CODEC.listOf();
+        if (list != null) throw new IllegalStateException("must refuse placeholder before here");
+    }
+}"#,
+    );
+    let hs_un = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &unmodeled_jar,
+    );
+    assert!(
+        !hs_un["failed"].as_array().unwrap().is_empty(),
+        "unmodeled ItemStackTemplate.CODEC must refuse on use: {hs_un}"
+    );
+    assert!(
+        hotspot_counts(&hs_un)
+            .iter()
+            .any(|c| c.0.contains("ItemStackTemplate#CODEC")),
+        "unmodeled ItemStackTemplate.CODEC must be counted: {:?}\nhs={hs_un}",
+        hotspot_counts(&hs_un)
+    );
+}
+
+/// R10 Target 2: `HostKind::NeoForgeModInfo` materializes as the exact FML 12.0.12
+/// `net/neoforged/fml/loading/moddiscovery/ModInfo` shim (implementing `IModInfo` and
+/// `IConfigurable`), session-pinned under `-Xmx64m` GC pressure, with 0 counts on both HotSpot
+/// and the interpreter.
+#[test]
+fn r10_t2_neoforge_mod_info_exact_shim_and_pinning() {
+    let s = surface();
+    let api_files = vec![
+        (
+            "net/neoforged/fml/common/Mod.java".into(),
+            "package net.neoforged.fml.common; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Mod { String value(); }".into(),
+        ),
+        (
+            "net/neoforged/neoforgespi/language/IConfigurable.java".into(),
+            "package net.neoforged.neoforgespi.language; public interface IConfigurable {}".into(),
+        ),
+        (
+            "net/neoforged/neoforgespi/language/IModInfo.java".into(),
+            r#"package net.neoforged.neoforgespi.language;
+public interface IModInfo extends IConfigurable {
+    String getModId();
+    String getDisplayName();
+}"#
+            .into(),
+        ),
+        (
+            "net/neoforged/fml/loading/moddiscovery/ModInfo.java".into(),
+            r#"package net.neoforged.fml.loading.moddiscovery;
+import net.neoforged.neoforgespi.language.IConfigurable;
+import net.neoforged.neoforgespi.language.IModInfo;
+public class ModInfo implements IModInfo, IConfigurable {
+    public String getModId() { throw new AssertionError(); }
+    public String getDisplayName() { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/neoforged/fml/ModContainer.java".into(),
+            r#"package net.neoforged.fml;
+import net.neoforged.neoforgespi.language.IModInfo;
+public abstract class ModContainer {
+    public abstract IModInfo getModInfo();
+}"#
+            .into(),
+        ),
+        (
+            "net/neoforged/fml/ModList.java".into(),
+            r#"package net.neoforged.fml;
+import java.util.Optional;
+public class ModList {
+    public static ModList get() { throw new AssertionError(); }
+    public Optional<? extends ModContainer> getModContainerById(String modId) { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+    ];
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "r10-t2-modinfo", &[], &api_files);
+    let jar = build_mod_jar_with_cp(
+        &s.dir.join("r10-t2-modinfo"),
+        "r10_t2_mod",
+        &[api_classes],
+        "neoforge",
+        "probe/T2Mod.java",
+        r#"package probe;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
+import net.neoforged.fml.ModList;
+import net.neoforged.fml.common.Mod;
+import net.neoforged.fml.loading.moddiscovery.ModInfo;
+import net.neoforged.neoforgespi.language.IConfigurable;
+import net.neoforged.neoforgespi.language.IModInfo;
+
+@Mod("r10_t2_mod")
+public class T2Mod {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+
+    public T2Mod() {
+        IModInfo info = ModList.get().getModContainerById("r10_t2_mod").orElseThrow().getModInfo();
+        check(info.getClass() == ModInfo.class,
+            "ModInfo exact class expected, got " + info.getClass().getName());
+        check(info instanceof IModInfo, "instanceof IModInfo");
+        check(info instanceof IConfigurable, "instanceof IConfigurable");
+        check("r10_t2_mod".equals(info.getModId()), "getModId=" + info.getModId());
+        IModInfo again = ModList.get().getModContainerById("r10_t2_mod").orElseThrow().getModInfo();
+        check(info == again, "canonical ModInfo identity");
+        check(info.equals(again) && info.hashCode() == again.hashCode(), "identity equals/hashCode");
+
+        int hash = System.identityHashCode(info);
+        WeakReference<Object> ref = new WeakReference<>(info);
+        info = null;
+        again = null;
+        WeakReference<Object> control = new WeakReference<>(new byte[1024 * 1024]);
+        List<byte[]> junk = new ArrayList<>();
+        for (int round = 0; round < 12 && control.get() != null; round++) {
+            junk.clear();
+            try {
+                for (int i = 0; i < 220 && control.get() != null; i++) {
+                    junk.add(new byte[256 * 1024]);
+                }
+            } catch (OutOfMemoryError ignored) {
+                junk.clear();
+            }
+        }
+        junk.clear();
+        check(control.get() == null, "allocation pressure must trigger real GC");
+        IModInfo post = ModList.get().getModContainerById("r10_t2_mod").orElseThrow().getModInfo();
+        check(System.identityHashCode(post) == hash && ref.get() == post,
+            "ModInfo identity survived GC");
+    }
+}"#,
+    );
+
+    let hs = run_hotspot_full(
+        s,
+        "neoforge",
+        &facts,
+        &[s.dir.join("runtime"), shims_jar],
+        "-Ddecaf.rewrite.cache=off -Xmx64m",
+        &jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "T2 ModInfo failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "T2 ModInfo counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+    assert!(
+        hs["bridge_refusals"].as_array().unwrap().is_empty(),
+        "T2 ModInfo expected zero bridge refusals: {hs}"
+    );
+}
+
+/// R10 Target 3: `Holder$Reference` (under `sealed interface Holder permits Holder.Direct, Holder.Reference`)
+/// and `final record SoundEvent` both materialize as exact shims under `ShimGen --full` (preserving
+/// `PermittedSubclasses` and `ACC_FINAL`), with exact pinning (static `SoundEvents.*` and bound
+/// `Registry.registerForHolder` pinned; dynamic `SoundEvent` and standalone `Holder$Reference`
+/// collectable) and 0 counts.
+#[test]
+fn r10_t3_holder_reference_and_final_sound_event_exact_shims() {
+    let s = surface();
+    let api_files = vec![
+        (
+            "net/minecraft/resources/Identifier.java".into(),
+            r#"package net.minecraft.resources;
+public final class Identifier implements Comparable<Identifier> {
+    public static Identifier withDefaultNamespace(String path) { throw new AssertionError(); }
+    public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+    @Override public boolean equals(Object o) { throw new AssertionError(); }
+    @Override public int hashCode() { throw new AssertionError(); }
+    @Override public int compareTo(Identifier o) { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/resources/ResourceKey.java".into(),
+            r#"package net.minecraft.resources;
+public class ResourceKey<T> {
+    public static <T> ResourceKey<T> create(ResourceKey<?> reg, Identifier loc) { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/core/registries/Registries.java".into(),
+            r#"package net.minecraft.core.registries;
+import net.minecraft.resources.ResourceKey;
+public class Registries {
+    public static final ResourceKey<?> SOUND_EVENT = null;
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/sounds/SoundEvent.java".into(),
+            r#"package net.minecraft.sounds;
+import java.util.Optional;
+import net.minecraft.resources.Identifier;
+public record SoundEvent(Identifier location, Optional<Float> fixedRange) {
+    public static SoundEvent createVariableRangeEvent(Identifier loc) { throw new AssertionError(); }
+    public static SoundEvent createFixedRangeEvent(Identifier loc, float range) { throw new AssertionError(); }
+    public float getRange(float volume) { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/sounds/SoundEvents.java".into(),
+            r#"package net.minecraft.sounds;
+public class SoundEvents {
+    public static final SoundEvent STONE_BREAK = null;
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/core/HolderOwner.java".into(),
+            "package net.minecraft.core; public interface HolderOwner<T> {}".into(),
+        ),
+        (
+            "net/minecraft/core/Holder.java".into(),
+            r#"package net.minecraft.core;
+import java.util.Optional;
+import net.minecraft.resources.ResourceKey;
+public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
+    T value();
+    boolean isBound();
+    Optional<ResourceKey<T>> unwrapKey();
+    record Direct<T>(T value) implements Holder<T> {
+        @Override public boolean isBound() { throw new AssertionError(); }
+        @Override public Optional<ResourceKey<T>> unwrapKey() { throw new AssertionError(); }
+    }
+    non-sealed class Reference<T> implements Holder<T> {
+        public static <T> Reference<T> createStandAlone(HolderOwner<T> owner, ResourceKey<T> key) {
+            throw new AssertionError();
+        }
+        @Override public T value() { throw new AssertionError(); }
+        @Override public boolean isBound() { throw new AssertionError(); }
+        @Override public Optional<ResourceKey<T>> unwrapKey() { throw new AssertionError(); }
+        public ResourceKey<T> key() { throw new AssertionError(); }
+        @Override public String toString() { throw new AssertionError(); }
+    }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/world/entity/ai/attributes/Attribute.java".into(),
+            "package net.minecraft.world.entity.ai.attributes; public class Attribute {}".into(),
+        ),
+        (
+            "net/minecraft/world/entity/ai/attributes/Attributes.java".into(),
+            r#"package net.minecraft.world.entity.ai.attributes;
+import net.minecraft.core.Holder;
+public class Attributes {
+    public static final Holder<Attribute> MAX_HEALTH = null;
+}"#
+            .into(),
+        ),
+    ];
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "r10-t3-holder-sound", &[], &api_files);
+    let jar = build_mod_jar_with_cp(
+        &s.dir.join("r10-t3-holder-sound"),
+        "r10_t3_mod",
+        &[api_classes],
+        "fabric",
+        "probe/T3Mod.java",
+        r#"package probe;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.world.entity.ai.attributes.Attribute;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+
+public class T3Mod {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+
+    public void onInitialize() {
+        check(Modifier.isFinal(SoundEvent.class.getModifiers()),
+            "R10 T3: test shim SoundEvent MUST be final (ShimGen --full)");
+        check(Holder.class.isSealed(),
+            "R10 T3: test shim Holder MUST be sealed (ShimGen --full)");
+
+        // 1. SoundEvent static singleton vs dynamic instance.
+        SoundEvent staticSound = SoundEvents.STONE_BREAK;
+        check(staticSound.getClass() == SoundEvent.class,
+            "SoundEvents.STONE_BREAK exact class=" + staticSound.getClass().getName());
+        check("minecraft:block.stone.break".equals(staticSound.location().toString()),
+            "staticSound.location=" + staticSound.location());
+        check(staticSound.fixedRange().isEmpty(), "staticSound fixedRange empty");
+        check(staticSound.getRange(1.0f) == 16.0f, "staticSound getRange(1.0f)");
+
+        SoundEvent dynSound = SoundEvent.createVariableRangeEvent(
+            Identifier.withDefaultNamespace("block.stone.break"));
+        check(dynSound.getClass() == SoundEvent.class, "dynSound exact class");
+        check(staticSound != dynSound, "static != dynamic SoundEvent");
+        check(staticSound.equals(dynSound) && dynSound.equals(staticSound), "symmetric SoundEvent equals");
+        check(staticSound.hashCode() == dynSound.hashCode(), "matching SoundEvent hashCode");
+        check(staticSound.toString().equals(dynSound.toString()), "matching SoundEvent toString");
+
+        SoundEvent fixedSound = SoundEvent.createFixedRangeEvent(
+            Identifier.fromNamespaceAndPath("demo", "bell"), 24.0f);
+        check(fixedSound.getClass() == SoundEvent.class, "fixedSound exact class");
+        check(fixedSound.getRange(0.5f) == 24.0f, "fixedSound getRange");
+
+        // 2. Holder$Reference: game-owned static (Attributes.MAX_HEALTH) vs standalone (createStandAlone).
+        Holder<Attribute> bound = Attributes.MAX_HEALTH;
+        check(bound.getClass() == Holder.Reference.class,
+            "game-owned Holder$Reference exact class=" + bound.getClass().getName());
+        check(bound instanceof Holder, "bound instanceof Holder");
+        check(bound instanceof Holder.Reference, "bound instanceof Holder$Reference");
+        check(bound.isBound(), "bound.isBound()");
+        check(bound.unwrapKey().isPresent(), "bound.unwrapKey() present");
+        int boundHash = System.identityHashCode(bound);
+
+        ResourceKey<SoundEvent> standKey = ResourceKey.create(
+            Registries.SOUND_EVENT, Identifier.fromNamespaceAndPath("demo", "standalone"));
+        Holder.Reference<SoundEvent> standalone = Holder.Reference.createStandAlone(null, standKey);
+        check(standalone.getClass() == Holder.Reference.class,
+            "standalone Holder$Reference exact class=" + standalone.getClass().getName());
+        check(!standalone.isBound(), "!standalone.isBound()");
+        check(standalone.key().equals(standKey), "standalone.key()");
+
+        // 3. GC pinning: static SoundEvent and bound Holder$Reference survive GC; dynamic SoundEvent
+        //    and standalone Holder$Reference remain collectable.
+        int staticSoundHash = System.identityHashCode(staticSound);
+        WeakReference<Object> staticSoundRef = new WeakReference<>(staticSound);
+        WeakReference<Object> dynSoundRef = new WeakReference<>(dynSound);
+        WeakReference<Object> boundRef = new WeakReference<>(bound);
+        WeakReference<Object> standaloneRef = new WeakReference<>(standalone);
+        staticSound = null;
+        dynSound = null;
+        bound = null;
+        standalone = null;
+
+        WeakReference<Object> control = new WeakReference<>(new byte[1024 * 1024]);
+        List<byte[]> junk = new ArrayList<>();
+        for (int round = 0; round < 12
+                && (control.get() != null || dynSoundRef.get() != null || standaloneRef.get() != null);
+                round++) {
+            junk.clear();
+            try {
+                for (int i = 0; i < 220 && control.get() != null; i++) {
+                    junk.add(new byte[256 * 1024]);
+                }
+            } catch (OutOfMemoryError ignored) {
+                junk.clear();
+            }
+        }
+        junk.clear();
+        check(control.get() == null, "allocation pressure must trigger real GC");
+        check(dynSoundRef.get() == null, "dynamic SoundEvent must remain collectable");
+        check(standaloneRef.get() == null, "standalone Holder$Reference must remain collectable");
+        check(System.identityHashCode(SoundEvents.STONE_BREAK) == staticSoundHash
+                && staticSoundRef.get() == SoundEvents.STONE_BREAK,
+            "SoundEvents.STONE_BREAK identity survived GC");
+        check(System.identityHashCode(Attributes.MAX_HEALTH) == boundHash
+                && boundRef.get() == Attributes.MAX_HEALTH,
+            "game-owned Holder$Reference identity survived GC");
+    }
+}"#,
+    );
+
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &[s.dir.join("runtime"), shims_jar],
+        "-Ddecaf.rewrite.cache=off -Xmx64m",
+        &jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "T3 Holder/SoundEvent failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "T3 Holder/SoundEvent counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+    assert!(
+        hs["bridge_refusals"].as_array().unwrap().is_empty(),
+        "T3 Holder/SoundEvent expected zero bridge refusals: {hs}"
+    );
+}
+
+/// R10 Target 4: Curios-pattern `ModConfigSpec.Builder#configure(Function)` runs the mod's Java
+/// `Function` on HotSpot, builds an exact `ModConfigSpec` shim, and returns a real parent-loader
+/// `org.apache.commons.lang3.tuple.ImmutablePair` (0 counts, exact `ModConfigSpec.class`, exact
+/// `ImmutablePair.class`, `registerConfig` succeeds, unbalanced `push` throws `IllegalStateException`,
+/// `configure(null)` throws `NullPointerException`, and `ModConfigSpec` instances remain unpinned).
+#[test]
+fn r10_t4_curios_mod_config_spec_configure_real_immutable_pair() {
+    let Some(libs) = real_libs_dir() else {
+        return;
+    };
+    let s = surface();
+    let lang3_cp = vec![libs.join("commons-lang3-3.20.0.jar")];
+    let api_files = vec![
+        (
+            "net/neoforged/fml/common/Mod.java".into(),
+            "package net.neoforged.fml.common; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Mod { String value(); }".into(),
+        ),
+        (
+            "net/neoforged/fml/config/IConfigSpec.java".into(),
+            "package net.neoforged.fml.config; public interface IConfigSpec {}".into(),
+        ),
+        (
+            "net/neoforged/fml/config/ModConfig.java".into(),
+            r#"package net.neoforged.fml.config;
+public class ModConfig {
+    public enum Type { COMMON, CLIENT, SERVER, STARTUP }
+}"#
+            .into(),
+        ),
+        (
+            "net/neoforged/fml/ModContainer.java".into(),
+            r#"package net.neoforged.fml;
+import net.neoforged.fml.config.IConfigSpec;
+import net.neoforged.fml.config.ModConfig;
+public abstract class ModContainer {
+    public void registerConfig(ModConfig.Type type, IConfigSpec spec) { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/neoforged/neoforge/common/ModConfigSpec.java".into(),
+            r#"package net.neoforged.neoforge.common;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
+import java.util.function.IntSupplier;
+import java.util.function.Supplier;
+import net.neoforged.fml.config.IConfigSpec;
+import org.apache.commons.lang3.tuple.Pair;
+public class ModConfigSpec implements IConfigSpec {
+    public static class ConfigValue<T> implements Supplier<T> {
+        @Override public T get() { throw new AssertionError(); }
+        public T getDefault() { throw new AssertionError(); }
+    }
+    public static class BooleanValue extends ConfigValue<Boolean> implements BooleanSupplier {
+        @Override public boolean getAsBoolean() { throw new AssertionError(); }
+    }
+    public static class IntValue extends ConfigValue<Integer> implements IntSupplier {
+        @Override public int getAsInt() { throw new AssertionError(); }
+    }
+    public static class Builder {
+        public Builder() {}
+        public Builder comment(String... comments) { throw new AssertionError(); }
+        public Builder push(String path) { throw new AssertionError(); }
+        public Builder pop() { throw new AssertionError(); }
+        public BooleanValue define(String path, boolean defaultValue) { throw new AssertionError(); }
+        public IntValue defineInRange(String path, int defaultValue, int min, int max) { throw new AssertionError(); }
+        public ModConfigSpec build() { throw new AssertionError(); }
+        public <T> Pair<T, ModConfigSpec> configure(Function<Builder, T> consumer) { throw new AssertionError(); }
+    }
+}"#
+            .into(),
+        ),
+    ];
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "r10-t4-curios-pair", &lang3_cp, &api_files);
+    let mut mod_cp = vec![api_classes];
+    mod_cp.extend(lang3_cp.iter().cloned());
+
+    let jar = build_mod_jar_with_cp(
+        &s.dir.join("r10-t4-curios-pair"),
+        "r10_t4_mod",
+        &mod_cp,
+        "neoforge",
+        "probe/T4Mod.java",
+        r#"package probe;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
+import net.neoforged.fml.ModContainer;
+import net.neoforged.fml.common.Mod;
+import net.neoforged.fml.config.IConfigSpec;
+import net.neoforged.fml.config.ModConfig;
+import net.neoforged.neoforge.common.ModConfigSpec;
+import org.apache.commons.lang3.tuple.ImmutablePair;
+import org.apache.commons.lang3.tuple.Pair;
+
+@Mod("r10_t4_mod")
+public class T4Mod {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+
+    public static final class ClientConfig {
+        public final ModConfigSpec.BooleanValue enableButton;
+        public final ModConfigSpec.IntValue buttonX;
+
+        public ClientConfig(ModConfigSpec.Builder builder) {
+            builder.comment("Client settings").push("client");
+            this.enableButton = builder.define("enableButton", true);
+            this.buttonX = builder.defineInRange("buttonX", 26, -100, 100);
+            builder.pop();
+        }
+    }
+
+    public T4Mod(ModContainer container) {
+        Pair<ClientConfig, ModConfigSpec> pair = new ModConfigSpec.Builder().configure(ClientConfig::new);
+        check(pair.getClass() == ImmutablePair.class,
+            "configure() must return exact ImmutablePair.class, got " + pair.getClass().getName());
+        ClientConfig cfg = pair.getLeft();
+        ModConfigSpec spec = pair.getRight();
+        check(cfg.getClass() == ClientConfig.class, "left exact class ClientConfig");
+        check(cfg.enableButton != null && cfg.enableButton.getDefault(), "enableButton default true");
+        check(cfg.buttonX != null && cfg.buttonX.getDefault() == 26, "buttonX default 26");
+        check(spec.getClass() == ModConfigSpec.class,
+            "right must be exact ModConfigSpec.class, got " + spec.getClass().getName());
+        check(spec instanceof IConfigSpec, "spec instanceof IConfigSpec");
+
+        // Real ImmutablePair semantics: value equality, hashCode, unmodifiable setValue.
+        Pair<ClientConfig, ModConfigSpec> same = Pair.of(cfg, spec);
+        check(pair.equals(same) && same.equals(pair), "ImmutablePair symmetric equals");
+        check(pair.hashCode() == same.hashCode(), "ImmutablePair hashCode");
+        boolean threwUnsupported = false;
+        try {
+            pair.setValue(null);
+        } catch (UnsupportedOperationException expected) {
+            threwUnsupported = true;
+        }
+        check(threwUnsupported, "ImmutablePair.setValue must throw UnsupportedOperationException");
+
+        // Registering the spec with ModContainer must succeed with 0 counts.
+        container.registerConfig(ModConfig.Type.CLIENT, spec);
+
+        // Error parity: dangling comment fails build(); configure(null) throws NPE.
+        boolean threwIse = false;
+        try {
+            ModConfigSpec.Builder bad = new ModConfigSpec.Builder();
+            bad.comment("dangling");
+            bad.build();
+        } catch (IllegalStateException expected) {
+            threwIse = true;
+        }
+        check(threwIse, "dangling comment + build must throw IllegalStateException");
+
+        boolean threwNpe = false;
+        try {
+            new ModConfigSpec.Builder().configure(null);
+        } catch (NullPointerException expected) {
+            threwNpe = true;
+        }
+        check(threwNpe, "configure(null) must throw NullPointerException");
+
+        // ModConfigSpec from build() is freshly allocated and NOT pinned across GC.
+        WeakReference<Object> specRef = new WeakReference<>(new ModConfigSpec.Builder().build());
+        WeakReference<Object> control = new WeakReference<>(new byte[1024 * 1024]);
+        List<byte[]> junk = new ArrayList<>();
+        for (int round = 0; round < 12 && (control.get() != null || specRef.get() != null); round++) {
+            junk.clear();
+            try {
+                for (int i = 0; i < 220 && control.get() != null; i++) {
+                    junk.add(new byte[256 * 1024]);
+                }
+            } catch (OutOfMemoryError ignored) {
+                junk.clear();
+            }
+        }
+        junk.clear();
+        check(control.get() == null, "allocation pressure must trigger real GC");
+        check(specRef.get() == null, "unreferenced ModConfigSpec must remain collectable");
+    }
+}"#,
+    );
+
+    let mut run_cp = vec![s.dir.join("runtime"), shims_jar];
+    run_cp.extend(lang3_cp.iter().cloned());
+    let hs = run_hotspot_full(
+        s,
+        "neoforge",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off -Xmx64m",
+        &jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "T4 Curios Pair failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "T4 Curios Pair counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+    assert!(
+        hs["bridge_refusals"].as_array().unwrap().is_empty(),
+        "T4 Curios Pair expected zero bridge refusals: {hs}"
     );
 }
 

@@ -1855,14 +1855,71 @@ impl State {
             .map(|_| exact)
     }
 
+    /// Whether `handle` is an exact parent-loader DFU static `final` `Codec` constant that
+    /// `decaf.rt.DfuCodecs.build` can materialize identically to MC 26.3 / DFU in this session.
+    fn is_exact_dfu_codec(&mut self, env: &mut JNIEnv, handle: &HostRef) -> Result<bool, Fail> {
+        let Some((owner, name)) = hotspot_api::dfu_codec_static_constant(handle) else {
+            return Ok(false);
+        };
+        let allowed = matches!(
+            (owner.as_str(), name.as_str()),
+            ("net/minecraft/resources/Identifier", "CODEC")
+                | ("net/minecraft/core/BlockPos", "CODEC")
+                | (
+                    "net/minecraft/util/ExtraCodecs",
+                    "NON_NEGATIVE_INT" | "POSITIVE_INT"
+                )
+                | (
+                    "com/mojang/serialization/Codec",
+                    "BOOL"
+                        | "BYTE"
+                        | "SHORT"
+                        | "INT"
+                        | "LONG"
+                        | "FLOAT"
+                        | "DOUBLE"
+                        | "STRING"
+                        | "BYTE_BUFFER"
+                        | "INT_STREAM"
+                        | "LONG_STREAM"
+                        | "PASSTHROUGH"
+                        | "EMPTY"
+                )
+        );
+        if !allowed {
+            return Ok(false);
+        }
+        let j_owner = env.new_string(&owner)?;
+        let j_name = env.new_string(&name)?;
+        let available = env
+            .call_static_method(
+                "decaf/rt/DfuCodecs",
+                "isAvailable",
+                "(Ljava/lang/String;Ljava/lang/String;)Z",
+                &[JValue::Object(&j_owner), JValue::Object(&j_name)],
+            )?
+            .z()?;
+        env.delete_local_ref(j_owner)?;
+        env.delete_local_ref(j_name)?;
+        Ok(available)
+    }
+
     /// Exact-class-or-placeholder downgrade shared by both `boxed_answer` and `lanes.rs`:
     /// any handle in a touched game-model family whose exact runtime class is unknown,
-    /// missing from `facts`, or not in `is_verified_exact_shim` is counted at the producing
-    /// member and becomes a #705 placeholder rather than an `UnknownClassCarrier`.
-    fn downgrade_unshimmed_answer(&mut self, route: &Route, answer: Value) -> Result<Value, Fail> {
+    /// missing from `facts`, or not in `is_verified_exact_shim` (and not an exact parent-loader
+    /// DFU codec constant) is counted at the producing member and becomes a #705 placeholder
+    /// rather than an `UnknownClassCarrier`.
+    fn downgrade_unshimmed_answer(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        answer: Value,
+    ) -> Result<Value, Fail> {
         if let Value::Host(handle) = &answer
             && requires_exact_shim(handle.kind())
             && self.exact_shim_class(handle).is_none()
+            && !(matches!(handle.kind(), HostKind::DfuCodec | HostKind::OpaqueCodec)
+                && self.is_exact_dfu_codec(env, handle)?)
         {
             self.backend
                 .session()
@@ -2450,6 +2507,69 @@ impl State {
                     }
                 }
             }
+            HostKind::DfuCodec | HostKind::OpaqueCodec => {
+                let Some((owner, name)) = hotspot_api::dfu_codec_static_constant(handle) else {
+                    return Ok(None);
+                };
+                let j_owner = env.new_string(&owner)?;
+                let j_name = env.new_string(&name)?;
+                let res = self.upcall(
+                    env,
+                    Upcall::BuildDfuCodec,
+                    &[
+                        JValue::Object(&j_owner).as_jni(),
+                        JValue::Object(&j_name).as_jni(),
+                    ],
+                );
+                env.delete_local_ref(j_owner)?;
+                env.delete_local_ref(j_name)?;
+                match res? {
+                    Answer::Object(o) => o,
+                    Answer::Long(_) => return Err(Fail::Jni),
+                }
+            }
+            HostKind::JarObject
+                if handle
+                    .key()
+                    .starts_with("org/apache/commons/lang3/tuple/ImmutablePair#") =>
+            {
+                let Some((left, right)) = self.backend.commons_immutable_pair_parts(handle.key())
+                else {
+                    return Ok(None);
+                };
+                let pair_cls = match env.find_class("org/apache/commons/lang3/tuple/ImmutablePair")
+                {
+                    Ok(cls) => cls,
+                    Err(_) => {
+                        let _ = env.exception_clear();
+                        return Ok(None);
+                    }
+                };
+                if handle.key() == "org/apache/commons/lang3/tuple/ImmutablePair#nullPair" {
+                    let obj = env
+                        .call_static_method(
+                            &pair_cls,
+                            "nullPair",
+                            "()Lorg/apache/commons/lang3/tuple/ImmutablePair;",
+                            &[],
+                        )?
+                        .l()?;
+                    env.delete_local_ref(pair_cls)?;
+                    obj
+                } else {
+                    let left_obj = self.encode_value(env, left, "Ljava/lang/Object;")?;
+                    let right_obj = self.encode_value(env, right, "Ljava/lang/Object;")?;
+                    let obj = env.new_object(
+                        &pair_cls,
+                        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                        &[JValue::Object(&left_obj), JValue::Object(&right_obj)],
+                    )?;
+                    env.delete_local_ref(left_obj)?;
+                    env.delete_local_ref(right_obj)?;
+                    env.delete_local_ref(pair_cls)?;
+                    obj
+                }
+            }
             _ => return Ok(None),
         };
         Ok((!object.is_null()).then_some(object))
@@ -2529,6 +2649,20 @@ impl State {
             }
             _ => None,
         };
+        if route.configure_spec {
+            if let Some(call) = receiver.as_ref().and_then(placeholder_call) {
+                return Err(Fail::Placeholder(call));
+            }
+            let args = args.ok_or_else(|| Fail::Refuse("missing configure consumer".into()))?;
+            if env.get_array_length(args)? != 1 {
+                return Err(Fail::Refuse("configure expects one consumer".into()));
+            }
+            let consumer = env.get_object_array_element(args, 0)?;
+            let builder = env.new_local_ref(recv)?;
+            return Ok(Produced::ConfigureSpec(ConfigureSpec::new(
+                builder, consumer,
+            )));
+        }
         if route.shape_union {
             let args = args.ok_or_else(|| Fail::Refuse("missing shape operands".into()))?;
             if env.get_array_length(args)? != 2 {
@@ -2554,7 +2688,7 @@ impl State {
             .backend
             .dispatch(&route, receiver.as_ref(), &args, &arrays)?;
         let answer = self.count_unshimmed_loader(&route, answer)?;
-        let answer = self.downgrade_unshimmed_answer(&route, answer)?;
+        let answer = self.downgrade_unshimmed_answer(env, &route, answer)?;
         // Only a constructor and a route whose model keeps an argument need the
         // operands' handle IDs. Finding them is a reverse-index lookup per
         // operand, which every other call would pay for nothing.
@@ -2736,6 +2870,7 @@ enum Upcall {
     EmptyMap,
     EmptyList,
     Provides,
+    BuildDfuCodec,
 }
 
 impl Upcall {
@@ -2798,6 +2933,11 @@ impl Upcall {
                 "decaf/rt/Carriers",
                 "make",
                 "(Ljava/lang/String;Z[Ljava/lang/String;[ZZ)Ljava/lang/Object;",
+            ),
+            Self::BuildDfuCodec => (
+                "decaf/rt/DfuCodecs",
+                "build",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
             ),
         }
     }
@@ -2913,6 +3053,13 @@ impl Backend {
 
     fn session(&mut self) -> &mut HostSession {
         self.session.as_mut().expect("open model session")
+    }
+
+    fn commons_immutable_pair_parts(&mut self, marker: &str) -> Option<(Value, Value)> {
+        self.session
+            .as_mut()?
+            .enter()
+            .commons_immutable_pair_parts(marker)
     }
 
     /// The host between model calls: the session's own reference, lent on.
@@ -3322,6 +3469,9 @@ pub(crate) enum Produced<'l> {
         route: i32,
     },
     Imc(ImcRead<'l>),
+    /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
+    /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
+    ConfigureSpec(ConfigureSpec<'l>),
     /// An interned `String` constant's text (`Route::interned_string`): encoded by
     /// `String#intern`, so it is the JVM's one canonical object for that text.
     Interned(String),
@@ -3349,6 +3499,63 @@ fn produced<'l>(route: &Route, id: i32, receiver: Option<i64>, answer: Value) ->
             route: id,
         },
         (_, _, answer) => Produced::Value(answer, Arc::clone(&route.result)),
+    }
+}
+
+/// A `ModConfigSpec.Builder#configure(Function)` call: matches NeoForge 26.3.0.101's bytecode
+/// (`T o = consumer.apply(this); return Pair.of(o, this.build());`) on HotSpot so the mod's own
+/// Java callback constructs its real config object on HotSpot rather than inside the interpreter.
+pub(crate) struct ConfigureSpec<'l> {
+    builder: JObject<'l>,
+    consumer: JObject<'l>,
+}
+
+impl<'l> ConfigureSpec<'l> {
+    pub(crate) fn new(builder: JObject<'l>, consumer: JObject<'l>) -> Self {
+        Self { builder, consumer }
+    }
+
+    fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
+        if self.consumer.is_null() {
+            return Err(null_receiver());
+        }
+        let pair_cls = match env.find_class("org/apache/commons/lang3/tuple/Pair") {
+            Ok(cls) => cls,
+            Err(_) => {
+                let _ = env.exception_clear();
+                return Err(Fail::Refuse(
+                    "org/apache/commons/lang3/tuple/Pair unavailable".into(),
+                ));
+            }
+        };
+        let left = env
+            .call_method(
+                &self.consumer,
+                "apply",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                &[JValue::Object(&self.builder)],
+            )?
+            .l()?;
+        let spec = env
+            .call_method(
+                &self.builder,
+                "build",
+                "()Lnet/neoforged/neoforge/common/ModConfigSpec;",
+                &[],
+            )?
+            .l()?;
+        let pair = env
+            .call_static_method(
+                &pair_cls,
+                "of",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Lorg/apache/commons/lang3/tuple/Pair;",
+                &[JValue::Object(&left), JValue::Object(&spec)],
+            )?
+            .l()?;
+        env.delete_local_ref(left)?;
+        env.delete_local_ref(spec)?;
+        env.delete_local_ref(pair_cls)?;
+        Ok(pair)
     }
 }
 
@@ -3480,6 +3687,15 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::ConfigureSpec(cfg)) => {
+                return match cfg.run(env) {
+                    Ok(pair) => pair.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Err(fail) => {
                 native_failure(env, fail, site);
                 return std::ptr::null_mut();
@@ -3588,6 +3804,8 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
             | HostKind::DfuEither
+            | HostKind::NeoForgeModInfo
+            | HostKind::RegistryHolder
     )
 }
 
@@ -3700,6 +3918,13 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
         ),
         why: "final record, 0 interfaces; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
     },
+    ExactShimEntry {
+        class: "net/minecraft/sounds/SoundEvent",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned iff SoundEvents.<NAME> static final singleton (#static key); dynamic createVariableRangeEvent/createFixedRangeEvent/new SoundEvent are unpinned",
+        ),
+        why: "final record, 0 interfaces; toString/equals/hashCode are shim bridge stubs in 70d9b323f/{fabric,neoforge} (not ObjectMethods)",
+    },
 ];
 
 /// Whether every handle of `kind` is kept for the session: the loader's own per-run objects,
@@ -3760,6 +3985,27 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "pinned on NeoForge only: reachable from static AtomicReference FMLLoader.current",
         ),
         why: "final, super=Object, ifaces=[AutoCloseable] (0 default methods); inherits Object toString/equals/hashCode in NeoForge 26.3.0.101",
+    },
+    ExactShimEntry {
+        class: "net/neoforged/fml/loading/moddiscovery/ModInfo",
+        pin: PinPolicy::Always(
+            "pinned: reachable from ModContainer.modInfo / ModList.mods in FML 12.0.12 for JVM lifetime",
+        ),
+        why: "FML 12.0.12 concrete IModInfo impl; super=Object, ifaces=[IModInfo, IConfigurable] (both shims, 0 non-shim defaults); toString is shim bridge stub in 70d9b323f/neoforge, equals/hashCode are Object's",
+    },
+    ExactShimEntry {
+        class: "net/neoforged/neoforge/common/ModConfigSpec",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "not pinned: freshly allocated per ModConfigSpec.Builder.build()/configure() call",
+        ),
+        why: "NeoForge 26.3.0.101 ModConfigSpec; super=Object, ifaces=[IConfigSpec] (shim, 0 non-shim defaults); inherits Object toString/equals/hashCode",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/core/Holder$Reference",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned iff game_owned (vanilla BuiltInRegistries / Attributes static finals) or bound (registered in BuiltInRegistries); standalone/intrusive unbound holders are unpinned",
+        ),
+        why: "super=Object, ifaces=[Holder] (+ IHolderExtension/IWithData on NeoForge, all shims, 0 non-shim defaults); toString is shim bridge stub in 70d9b323f/{fabric,neoforge}; Fabric inherits Object equals/hashCode matching vanilla 26.3, NeoForge overrides equals/hashCode as shim bridge stubs",
     },
     ExactShimEntry {
         class: "net/minecraft/resources/ResourceKey",
@@ -5199,7 +5445,8 @@ mod lock_tests {
     #[test]
     fn b2_exact_shim_allowlist_covers_stream_codec_op_and_rejects_unverified() {
         use horizon_native_java::HostKind;
-        // B2: StreamCodecOperation and ResourceKey require exact shims just like OpaqueCodec/StreamCodec/Registry/FabricVersion.
+        // B2: StreamCodecOperation, ResourceKey, NeoForgeModInfo, and RegistryHolder require
+        // exact shims just like OpaqueCodec/StreamCodec/Registry/FabricVersion.
         for kind in [
             HostKind::OpaqueCodec,
             HostKind::StreamCodec,
@@ -5207,6 +5454,8 @@ mod lock_tests {
             HostKind::Registry,
             HostKind::ResourceKey,
             HostKind::FabricVersion,
+            HostKind::NeoForgeModInfo,
+            HostKind::RegistryHolder,
         ] {
             assert!(
                 super::requires_exact_shim(kind),
@@ -5216,6 +5465,10 @@ mod lock_tests {
         // Explicit verified exact-shim allow-list admits only audited classes.
         for verified in [
             "net/neoforged/fml/loading/FMLLoader",
+            "net/neoforged/fml/loading/moddiscovery/ModInfo",
+            "net/neoforged/neoforge/common/ModConfigSpec",
+            "net/minecraft/sounds/SoundEvent",
+            "net/minecraft/core/Holder$Reference",
             "net/fabricmc/loader/impl/util/version/SemanticVersionImpl",
             "net/minecraft/network/codec/ByteBufCodecs$11",
             "net/minecraft/network/codec/ByteBufCodecs$20",
@@ -5273,6 +5526,7 @@ mod lock_tests {
             "net/minecraft/network/codec/StreamCodec$01",
             "net/minecraft/network/codec/StreamCodec$0",
             "net/minecraft/network/codec/StreamCodec$21",
+            "net/minecraft/world/level/storage/LevelResource",
             "net/minecraft/core/SomeUnverifiedRegistry",
         ] {
             assert!(

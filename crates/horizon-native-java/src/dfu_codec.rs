@@ -554,6 +554,24 @@ pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
         .then(|| constant(&r.descriptor[1..r.descriptor.len() - 1], &r.owner, &r.name))
 }
 
+/// If `handle` is a static `final` `DfuCodec` constant produced by [`static_field`], returns
+/// `(owner, field_name)`. Derived codecs (e.g. `fieldOf`, `listOf`, `xmap`) return `None`.
+pub(crate) fn static_constant_parts(handle: &HostRef) -> Option<(String, String)> {
+    if handle.kind() != HostKind::DfuCodec {
+        return None;
+    }
+    let values = handle.values()?;
+    match values.as_slice() {
+        [
+            Value::Ref(Some(tag)),
+            Value::Ref(Some(_declared)),
+            Value::Ref(Some(owner)),
+            Value::Ref(Some(name)),
+        ] if tag == CONSTANT => Some((owner.clone(), name.clone())),
+        _ => None,
+    }
+}
+
 fn field_name(args: &[Value]) -> Result<String, String> {
     let Some(Value::Ref(Some(name))) = args.first() else {
         return Err("DFU codec field name is not a String".into());

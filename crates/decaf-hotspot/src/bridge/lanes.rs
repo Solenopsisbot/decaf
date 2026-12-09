@@ -174,6 +174,31 @@ macro_rules! lane {
                     }
                     s.shape_union(env, &route, &first, array)?
                 } else {
+                    if route.configure_spec {
+                        let &[consumer_id] = args.as_slice() else {
+                            return Err(Fail::Refuse("configure expects one consumer".into()));
+                        };
+                        if recv == 0 {
+                            return Err(super::null_receiver());
+                        }
+                        if let Some(call) =
+                            value(&s.handles, b'L', recv).ok().as_ref().and_then(super::placeholder_call)
+                        {
+                            return Err(Fail::Placeholder(call));
+                        }
+                        let builder = object_for_id(env, recv)?;
+                        if builder.is_null() {
+                            return Err(Fail::Refuse("stale ModConfigSpec$Builder handle".into()));
+                        }
+                        let consumer = if consumer_id == 0 {
+                            jni::objects::JObject::null()
+                        } else {
+                            object_for_id(env, consumer_id)?
+                        };
+                        return Ok(Produced::ConfigureSpec(super::ConfigureSpec::new(
+                            builder, consumer,
+                        )));
+                    }
                     if route.imc_read {
                         // The arguments arrive as handles; an IMC read needs
                         // their values to find the queue and the predicate.
@@ -190,7 +215,7 @@ macro_rules! lane {
                     // As on the boxed path: a loader metadata/origin or game-model answer with no
                     // exact shim class crosses as a counted placeholder.
                     let answer = s.count_unshimmed_loader(&route, answer)?;
-                    let answer = s.downgrade_unshimmed_answer(&route, answer)?;
+                    let answer = s.downgrade_unshimmed_answer(env, &route, answer)?;
                     if route.is_constructor {
                         s.install_constructor(&route, recv, &answer)?;
                     }
