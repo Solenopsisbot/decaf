@@ -27,6 +27,11 @@ fn permission_class(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `handle` is one of NeoForge `PermissionTypes`'s four `public static final` singletons.
+pub(crate) fn is_static_permission_type(handle: &HostRef) -> bool {
+    handle.kind() == HostKind::NeoForgePermissionType && permission_class(handle.key()).is_some()
+}
+
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
     let (kind, key) = match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
         (MAP_COLOR, name, "Lnet/minecraft/world/level/material/MapColor;") => {

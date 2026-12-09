@@ -183,6 +183,24 @@ pub(crate) const RANGED_ATTRIBUTE_METHODS: Methods = Methods {
     compare_to: None,
 };
 
+pub(crate) fn is_static_tag_key(key_registry: &str, key_location: &str, location: &str) -> bool {
+    if key_registry != "minecraft:root" || key_location != "minecraft:entity_type" {
+        return false;
+    }
+    let Some(path) = location.strip_prefix("minecraft:") else {
+        return false;
+    };
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
+    {
+        return false;
+    }
+    ENTITY_TYPE_TAG_NAMES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(path))
+}
+
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
     if r.owner == ENTITY_TYPE_TAGS
         && r.descriptor == format!("L{};", TAG_KEY)

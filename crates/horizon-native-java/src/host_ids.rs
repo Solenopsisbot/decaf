@@ -234,6 +234,19 @@ pub(crate) fn is_tag_key(value: &Value) -> bool {
     matches!(value, Value::Host(handle) if handle.kind() == HostKind::TagKey)
 }
 
+/// The `(registry_key_registry, registry_key_location, location)` ids of a named `TagKey`.
+pub(crate) fn tag_key_parts(value: &Value) -> Option<(String, String, String)> {
+    match pair(value)? {
+        (HostKind::TagKey, Pair::Named(ids)) => match <[String; 3]>::try_from(ids) {
+            Ok([key_registry, key_location, location]) => {
+                Some((key_registry, key_location, location))
+            }
+            Err(_) => None,
+        },
+        _ => None,
+    }
+}
+
 /// A `ResourceKey`'s `identifier()` or a `TagKey`'s `location()`: the id of
 /// a named key, or the location argument an unnamed one was made from.
 pub(crate) fn key_location(value: &Value) -> Option<Value> {

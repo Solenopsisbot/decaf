@@ -18337,54 +18337,17 @@ fn resource_key_identifier(value: &Value) -> Option<(String, String)> {
     (!namespace.is_empty() && !path.is_empty()).then(|| (namespace.to_owned(), path.to_owned()))
 }
 
-/// Registry handles commonly read during Fabric/NeoForge bootstrap.
-///
-/// `Registries` holds the resource keys and `BuiltInRegistries` the registry
-/// objects, but both expose the same field names and both are identified by
-/// the same registry id here. This is a lookup table only: no class is loaded
-/// and no game registry is inspected.
-const REGISTRY_STATICS: &[(&str, &str)] = &[
-    ("REGISTRY", "minecraft:root"),
-    ("ITEM", "minecraft:item"),
-    ("BLOCK", "minecraft:block"),
-    ("ENTITY_TYPE", "minecraft:entity_type"),
-    ("MOB_EFFECT", "minecraft:mob_effect"),
-    ("RECIPE_SERIALIZER", "minecraft:recipe_serializer"),
-    ("RECIPE_TYPE", "minecraft:recipe_type"),
-    ("DATA_COMPONENT_TYPE", "minecraft:data_component_type"),
-    ("ATTACHMENT_TYPE", "minecraft:attachment_type"),
-    ("MENU", "minecraft:menu"),
-    ("BLOCK_ENTITY_TYPE", "minecraft:block_entity_type"),
-    ("SOUND_EVENT", "minecraft:sound_event"),
-    ("PARTICLE_TYPE", "minecraft:particle_type"),
-    ("FLUID", "minecraft:fluid"),
-    ("BIOME", "minecraft:biome"),
-    ("CREATIVE_MODE_TAB", "minecraft:creative_mode_tab"),
-    ("ENCHANTMENT", "minecraft:enchantment"),
-    ("ARMOR_MATERIAL", "minecraft:armor_material"),
-];
-
 /// `Block` or a vanilla subclass of it (`FenceBlock`, `piston/PistonBaseBlock`), exactly, from the
 /// captured 26.3 class table, whose constructor a mod's block reaches through `super(...)`.
 fn is_vanilla_block_class(owner: &str) -> bool {
     vanilla_block_state_definers::is_block_class(owner)
 }
 
-/// Stable registry id for a `Registries`/`BuiltInRegistries` static field.
+/// Exact 26.3 registry id for a `Registries`/`BuiltInRegistries` static field, delegating
+/// directly to `vanilla_registries::registry_id` (156 `Registries` fields, 95 `BuiltInRegistries`
+/// fields; non-26.3 names stay counted).
 fn registry_static_id(owner: &str, field: &str) -> Option<&'static str> {
-    if !matches!(
-        owner,
-        "net/minecraft/core/registries/Registries"
-            | "net/minecraft/core/registries/BuiltInRegistries"
-    ) {
-        return None;
-    }
-    REGISTRY_STATICS
-        .iter()
-        .find_map(|(name, id)| (*name == field).then_some(*id))
-        // Every other vanilla registry field answers its own id too, so a
-        // wrapper over `BuiltInRegistries.FLUID` is not a null registry.
-        .or_else(|| vanilla_registries::registry_id(owner, field))
+    vanilla_registries::registry_id(owner, field)
 }
 
 fn stable_hash(value: &str) -> i32 {

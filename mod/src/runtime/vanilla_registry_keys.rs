@@ -44,8 +44,8 @@ fn captured(name: &str) -> Option<&'static str> {
 /// field in vanilla 26.3 (`Registries.*`, `Enchantments.*`, `CreativeModeTabs.*`,
 /// `DamageTypes.*`, `Level.OVERWORLD/NETHER/END`) or, on NeoForge only, `NeoForgeRegistries$Keys.*`.
 ///
-/// Built directly from the authoritative static-field tables (never `REGISTRY_STATICS` or
-/// heuristics), so a dynamic `ResourceKey.create` matching any static field interns to the same
+/// Built directly from the authoritative 26.3 static-field tables (never heuristics),
+/// so a dynamic `ResourceKey.create` matching any static field interns to the same
 /// pinned object, while every other `ResourceKey` remains weak as in real `ResourceKey.VALUES`.
 pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: bool) -> bool {
     match registry {

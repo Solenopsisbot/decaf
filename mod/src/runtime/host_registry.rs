@@ -958,6 +958,17 @@ impl crate::runtime::StdHost {
     /// (`ResourceKey.create(...)` for non-static keys in `ResourceKey.VALUES`, `opaque_codec`,
     /// `particle_unit_codec`, unregistered `AttachmentType.builder().build()`, freshly allocated
     /// `StreamCodec` factory results, and NeoForge-only statics on Fabric) return `false`.
+    ///
+    /// **Static-field boundary (NB2):** Real Minecraft 26.3 declares 2,923 static `ResourceKey`
+    /// fields across ~100 classes (`Biomes`, `BlockIds`, `ItemIds`, `EntityTypeIds`,
+    /// `BuiltInLootTables`, `BuiltinDimensionTypes`, etc.), plus 4 NeoForge-only static
+    /// `ResourceKey` fields (`NeoForgeMod.POISON_DAMAGE`, `PipelineModifier.MODIFIERS_KEY`, and
+    /// two private `ROOT_REGISTRY_KEY` fields). Reading any unmodeled static field directly via
+    /// `get_static` stays counted. A dynamic `ResourceKey.create(...)` for an unmodeled static
+    /// key's id is unpinned (matching real MC whenever the declaring class has not been
+    /// initialized yet, and differing only if real bootstrap already ran `<clinit>` on that
+    /// class). The same boundary applies to unmodeled static `TagKey` classes (e.g. `BlockTags`,
+    /// `ItemTags`) whose fields are not in `vanilla_values::ENTITY_TYPE_TAG_NAMES`.
     pub fn is_strongly_reachable_handle(&self, handle: &HostRef) -> bool {
         let neoforge = self.neoforge_game_classes.unwrap_or(false);
         match handle.kind() {
@@ -992,6 +1003,30 @@ impl crate::runtime::StdHost {
             HostKind::AttachmentType => {
                 neoforge && self.neoforge_attachments.is_registered(handle.key())
             }
+            // Static `CommonComponents.EMPTY` (`MutableComponent` singleton); dynamic components
+            // created by `Component.literal`/`translatable`/`empty` are NOT pinned.
+            HostKind::Component => crate::runtime::vanilla_static::is_static_component(handle),
+            // NeoForge `PermissionTypes.{BOOLEAN,INTEGER,STRING,COMPONENT}` static final singletons
+            // (NeoForge only).
+            HostKind::NeoForgePermissionType => {
+                neoforge && crate::runtime::bootstrap_constants::is_static_permission_type(handle)
+            }
+            // Fabric API static final `Identifier` constants (`Event.DEFAULT_PHASE`,
+            // `ResourceReloaderKeys$Server.FUNCTIONS`, `ServerMessageDecoratorEvent.{CONTENT,STYLING}_PHASE`,
+            // `RecipeSynchronization.RECIPE_SYNC_EVENT_PHASE`) on Fabric only. Dynamic
+            // `HostKind::Identifier` handles are never pinned.
+            HostKind::FabricStaticIdentifier => !neoforge,
+            // Exact `public static final TagKey` fields (`EntityTypeTags.*` in `vanilla_values.rs`).
+            // Because `TagKey.create` interns through `TagKey.VALUES`, a dynamic `create` equal
+            // to any static field shares the same handle and is also pinned.
+            HostKind::TagKey => crate::runtime::host_ids::tag_key_parts(&Value::Host(handle.clone()))
+                .is_some_and(|(key_registry, key_location, location)| {
+                    crate::runtime::vanilla_values::is_static_tag_key(
+                        &key_registry,
+                        &key_location,
+                        &location,
+                    )
+                }),
             _ => false,
         }
     }
@@ -1118,6 +1153,124 @@ mod tests {
             "Lnet/minecraft/resources/ResourceKey;",
         ));
         assert_eq!(fabric.unknown_host_call_count(), before + 1);
+
+        // 6. R8 B1: Registries.BIOME answers exact MC 26.3 `minecraft:worldgen/biome` and is
+        //    pinned; non-26.3 legacy REGISTRY_STATICS names are counted.
+        let biome = fabric
+            .get_static(&method(
+                "net/minecraft/core/registries/Registries",
+                "BIOME",
+                "Lnet/minecraft/resources/ResourceKey;",
+            ))
+            .unwrap();
+        assert_eq!(
+            crate::runtime::host_ids::resource_key_parts(&biome),
+            Some(("minecraft:root".into(), "minecraft:worldgen/biome".into()))
+        );
+        let Value::Host(biome_h) = biome else {
+            panic!("expected host ResourceKey for Registries.BIOME");
+        };
+        assert!(fabric.is_strongly_reachable_handle(&biome_h));
+        assert!(neoforge.is_strongly_reachable_handle(&biome_h));
+        for (owner, name, desc) in [
+            (
+                "net/minecraft/core/registries/Registries",
+                "REGISTRY",
+                "Lnet/minecraft/resources/ResourceKey;",
+            ),
+            (
+                "net/minecraft/core/registries/Registries",
+                "ATTACHMENT_TYPE",
+                "Lnet/minecraft/resources/ResourceKey;",
+            ),
+            (
+                "net/minecraft/core/registries/Registries",
+                "ARMOR_MATERIAL",
+                "Lnet/minecraft/resources/ResourceKey;",
+            ),
+            (
+                "net/minecraft/core/registries/BuiltInRegistries",
+                "REGISTRY",
+                "Lnet/minecraft/core/Registry;",
+            ),
+        ] {
+            let before = fabric.unknown_host_call_count();
+            let _ = fabric.get_static(&method(owner, name, desc));
+            assert_eq!(
+                fabric.unknown_host_call_count(),
+                before + 1,
+                "{owner}.{name} must be counted (not in 26.3)"
+            );
+        }
+
+        // 7. R8 NB1: ValueObject static final singletons (CommonComponents.EMPTY,
+        //    PermissionTypes.*, FabricStaticIdentifier, EntityTypeTags.*) are pinned iff
+        //    they are real static final fields on the active loader; dynamic siblings are not.
+        let Value::Host(empty_comp) = fabric
+            .get_static(&method(
+                "net/minecraft/network/chat/CommonComponents",
+                "EMPTY",
+                "Lnet/minecraft/network/chat/Component;",
+            ))
+            .unwrap()
+        else {
+            panic!("expected CommonComponents.EMPTY handle");
+        };
+        assert!(fabric.is_strongly_reachable_handle(&empty_comp));
+        assert!(neoforge.is_strongly_reachable_handle(&empty_comp));
+        let Value::Host(dyn_comp) = crate::runtime::host_component::literal("") else {
+            panic!();
+        };
+        assert!(!fabric.is_strongly_reachable_handle(&dyn_comp));
+        assert!(!neoforge.is_strongly_reachable_handle(&dyn_comp));
+
+        for perm_name in ["BOOLEAN", "INTEGER", "STRING", "COMPONENT"] {
+            let Value::Host(perm_h) = fabric
+                .get_static(&method(
+                    "net/neoforged/neoforge/server/permission/nodes/PermissionTypes",
+                    perm_name,
+                    "Lnet/neoforged/neoforge/server/permission/nodes/PermissionType;",
+                ))
+                .unwrap()
+            else {
+                panic!("expected PermissionTypes.{perm_name} handle");
+            };
+            assert!(neoforge.is_strongly_reachable_handle(&perm_h));
+            assert!(!fabric.is_strongly_reachable_handle(&perm_h));
+        }
+
+        let Value::Host(static_id) = crate::runtime::host_ids::static_identifier("fabric:default") else {
+            panic!();
+        };
+        assert!(fabric.is_strongly_reachable_handle(&static_id));
+        assert!(!neoforge.is_strongly_reachable_handle(&static_id));
+        let Value::Host(dyn_id) = crate::runtime::host_ids::identifier("fabric", "default") else {
+            panic!();
+        };
+        assert!(!fabric.is_strongly_reachable_handle(&dyn_id));
+        assert!(!neoforge.is_strongly_reachable_handle(&dyn_id));
+
+        let Value::Host(arrows_tag) = fabric
+            .get_static(&method(
+                "net/minecraft/tags/EntityTypeTags",
+                "ARROWS",
+                "Lnet/minecraft/tags/TagKey;",
+            ))
+            .unwrap()
+        else {
+            panic!("expected EntityTypeTags.ARROWS handle");
+        };
+        assert!(fabric.is_strongly_reachable_handle(&arrows_tag));
+        assert!(neoforge.is_strongly_reachable_handle(&arrows_tag));
+        let Value::Host(custom_tag) = crate::runtime::host_ids::tag_key(
+            &crate::runtime::host_ids::registry_key_of("minecraft:entity_type"),
+            &crate::runtime::host_ids::identifier("demo", "custom"),
+            Some("demo:custom".into()),
+        ) else {
+            panic!();
+        };
+        assert!(!fabric.is_strongly_reachable_handle(&custom_tag));
+        assert!(!neoforge.is_strongly_reachable_handle(&custom_tag));
     }
 
     /// `DeferredRegister.create(Registries.ITEM, "demo").register(name, ..)`.
