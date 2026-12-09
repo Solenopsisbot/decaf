@@ -149,11 +149,29 @@ public final class Boundary {
     }
 
     private static native String[] jdkDataClasses();
+    private static native String[] lineSourceClasses();
     private static native int optionAllowed(String owner, String name, String desc, String option);
 
     /** The shared JDK-data classes, read once the natives are registered. */
     private static final class JdkData {
         static final java.util.Set<String> CLASSES = java.util.Set.of(jdkDataClasses());
+    }
+
+    /** Fileio round 11c: the shared line-source classes, read once the natives are registered. */
+    private static final class LineSources {
+        static final java.util.Set<String> CLASSES = java.util.Set.of(lineSourceClasses());
+    }
+
+    /**
+     * Fileio round 11c: whether {@code value}'s runtime class is exactly one of
+     * {@code io_epoch::FILES_WRITE_LINE_SOURCES}, defined by the boot loader: a JDK list that
+     * iterating runs no other object's code for and cannot make throw. Only the class is read.
+     */
+    static boolean lineSource(Object value) {
+        if (value == null) return false;
+        Class<?> type = value.getClass();
+        return type.getClassLoader() == null && !type.isHidden()
+                && LineSources.CLASSES.contains(type.getName());
     }
 
     private static int tierOf(Object value, int depth) {

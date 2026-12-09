@@ -125,6 +125,32 @@ pub const JDK_DATA_CLASSES: &[&str] = &[
     "java/nio/file/StandardWatchEventKinds$StdWatchEventKind",
 ];
 
+/// Fileio round 11c: the collections `Files.write(Path, Iterable, [Charset,] OpenOption...)`
+/// (ferrite-core's config save) is answered for, by exact class. JDK 25 opens and truncates the
+/// file first, then iterates the operand, so the model may read the lines ahead of the open only
+/// where iterating changes nothing and cannot throw: a JDK list whose iterator walks its own
+/// array or nodes in index order, runs no other object's code, and checks no outer list's
+/// modification count. A view, a wrapper (`Collections.unmodifiable*`, `synchronized*`,
+/// `checked*`: each runs the wrapped collection's iterator, which may be a mod's), a `subList`
+/// (its iterator throws `ConcurrentModificationException` once the parent changed), a
+/// hash-ordered or identity-ordered set (`Set.of`, `HashSet`, `ConcurrentHashMap`'s key sets,
+/// `IdentityHashMap`'s), a library collection (Guava's) and a jar's own class are all counted,
+/// and nothing is iterated. `LinkedHashSet` is left out too: the interpreter makes
+/// `ConcurrentHashMap.newKeySet()` one, so its class does not prove insertion order there.
+///
+/// Both runtimes read this one list: the interpreter for a plain collection row of that class
+/// (`Host::line_source_values`), decaf-hotspot through the `Boundary.lineSourceClasses` native
+/// (`Models.lines`). JDK 25's class names, internal form.
+pub const FILES_WRITE_LINE_SOURCES: &[&str] = &[
+    "java/util/ArrayList",
+    "java/util/LinkedList",
+    "java/util/Arrays$ArrayList",
+    "java/util/ImmutableCollections$List12",
+    "java/util/ImmutableCollections$ListN",
+    "java/util/Collections$SingletonList",
+    "java/util/Collections$EmptyList",
+];
+
 /// Whether internal class name `class` is exactly one of [`JDK_DATA_CLASSES`].
 pub fn is_jdk_data_class(class: &str) -> bool {
     JDK_DATA_CLASSES.contains(&class)

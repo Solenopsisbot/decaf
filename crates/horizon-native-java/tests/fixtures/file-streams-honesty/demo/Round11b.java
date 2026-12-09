@@ -5,7 +5,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 
 /**
- * Fileio round 11b: the review of round 11's reader retirement and raw-stream writes. Each `b…`
+ * Fileio round 11b: the review of round 11's reader retirement and raw-stream writes (and
+ * round 11c's `Files.write(Path, Iterable, ..)` line sources). Each `b…`
  * body is one reproducer; `main` prints JDK 25's answer for each as `name=answer`
  * (java25-round11b.txt). Run from an empty folder. The Gson and `JsonParser` reads of a retired
  * reader are `Round11bGson` (compiled against signature-only Gson copies).
@@ -192,6 +193,74 @@ public class Round11b {
   public static String nullWriteRange() { return show(Round11b::bNullWriteRange); }
   public static String refusedOpenKeepsReader() { return show(Round11b::bRefusedOpenKeepsReader); }
   public static String closeRetiredReader() { return show(Round11b::bCloseRetiredReader); }
+  // --- Round 11c: `Files.write(Path, Iterable, ..)` answers only the JDK lists of
+  // `FILES_WRITE_LINE_SOURCES`, whose order is their own and whose iteration runs no mod code.
+  // Exact: every listed list kind, written one after another over one file.
+  static Object cListKinds() throws IOException {
+    Path p = file("lk.txt", "old");
+    StringBuilder out = new StringBuilder();
+    var linked = new java.util.LinkedList<String>();
+    linked.add("l1");
+    linked.add("l2");
+    for (Iterable<String> lines : java.util.List.<Iterable<String>>of(linked,
+        java.util.Arrays.asList("a1", "a2"), java.util.Collections.singletonList("s1"),
+        java.util.List.of("n1", "n2", "n3"), java.util.Collections.<String>emptyList())) {
+      Files.write(p, lines);
+      out.append(shown(p)).append('/');
+    }
+    return out;
+  }
+  // Counted: hash- and identity-ordered sets, whatever wraps them (JDK 25's order is the
+  // table's), and a stale `subList` (JDK 25: `READ`'s refusal, before any iteration).
+  static Object cWrappedSetOf() throws IOException {
+    Files.write(file("ws1.txt", ""), java.util.Collections.unmodifiableSet(java.util.Set.of("a", "b", "c")));
+    return "wrote";
+  }
+  static Object cSynchronizedSetOf() throws IOException {
+    Files.write(file("ws2.txt", ""), java.util.Collections.synchronizedSet(java.util.Set.of("a", "b", "c")));
+    return "wrote";
+  }
+  static Object cNewKeySet() throws IOException {
+    var keys = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+    keys.add("pear");
+    keys.add("b");
+    keys.add("apple");
+    Files.write(file("ks1.txt", ""), keys);
+    return "wrote";
+  }
+  static Object cMapKeySet() throws IOException {
+    var map = new java.util.concurrent.ConcurrentHashMap<String, Integer>();
+    map.put("pear", 1);
+    map.put("b", 2);
+    map.put("apple", 3);
+    Files.write(file("ks2.txt", ""), map.keySet());
+    return "wrote";
+  }
+  static Object cIdentitySet() throws IOException {
+    var map = new java.util.IdentityHashMap<String, Integer>();
+    map.put("a", 1);
+    map.put("b", 2);
+    map.put("c", 3);
+    Files.write(file("is.txt", ""), map.keySet());
+    return "wrote";
+  }
+  static Object cStaleSubList() throws IOException {
+    var list = new java.util.ArrayList<String>();
+    list.add("a");
+    var sub = list.subList(0, 1);
+    list.add("b");
+    try { Files.write(file("sl.txt", ""), sub, StandardOpenOption.READ); return "wrote"; }
+    catch (IllegalArgumentException e) { return e.getClass().getName() + ":" + e.getMessage(); }
+  }
+
+  public static String listKinds() { return show(Round11b::cListKinds); }
+  public static String wrappedSetOf() { return show(Round11b::cWrappedSetOf); }
+  public static String synchronizedSetOf() { return show(Round11b::cSynchronizedSetOf); }
+  public static String newKeySet() { return show(Round11b::cNewKeySet); }
+  public static String mapKeySet() { return show(Round11b::cMapKeySet); }
+  public static String identitySet() { return show(Round11b::cIdentitySet); }
+  public static String staleSubList() { return show(Round11b::cStaleSubList); }
+
   public static String atomicAcrossMissing() { return show(Round11b::bAtomicAcrossMissing); }
 
   // --- NB1: two invocations on one host. The first opens and closes a writer; the second holds
@@ -213,7 +282,8 @@ public class Round11b {
         "refusedOpenKeepsReader", "closeRetiredReader", "atomicAcrossMissing", "closedWriter",
         "readerThenWriterAfterClosedWriter", "writeLines", "writeLinesCharset", "writeLinesEmpty",
         "writeLinesBuilder", "writeLinesEnum", "writeLinesLatin", "writeLinesAppend", "writeLinesOverLeakedReader",
-        "writeStringOverLeakedReader", "readerAfterWholeWrite", "refusedWriteKeepsReader"}) {
+        "writeStringOverLeakedReader", "readerAfterWholeWrite", "refusedWriteKeepsReader",
+        "listKinds", "staleSubList"}) {
       System.out.println(name + "=" + Round11b.class.getMethod(name).invoke(null));
     }
   }

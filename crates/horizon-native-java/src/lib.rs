@@ -147,7 +147,7 @@ mod interface_mixins;
 mod io_epoch;
 mod io_text;
 pub use interface_mixins::MixinInterfacePlan;
-pub use io_epoch::{JDK_DATA_CLASSES, OperandTier, option_allowed};
+pub use io_epoch::{FILES_WRITE_LINE_SOURCES, JDK_DATA_CLASSES, OperandTier, option_allowed};
 mod bootstrap_constants;
 mod host_array;
 mod host_attachment;
@@ -3328,6 +3328,14 @@ pub trait Host {
     /// through the generic `Host` boundary, so the table is exposed here
     /// rather than only on [`StdHost`].
     fn mutable_collection_values(&self, _value: &Value) -> Option<Vec<Value>> {
+        None
+    }
+
+    /// Fileio round 11c: the elements of `value` when it is a collection of its own (no view,
+    /// wrapper, view copy or `subList`) whose class is exactly one of
+    /// [`io_epoch::FILES_WRITE_LINE_SOURCES`], in the order JDK 25 iterates it. `None` counts
+    /// `Files.write(Path, Iterable, ..)` (`Runtime::io_files_write_lines`).
+    fn line_source_values(&self, _value: &Value) -> Option<Vec<Value>> {
         None
     }
 
@@ -10041,6 +10049,39 @@ impl Host for StdHost {
 
     fn mutable_collection_values(&self, value: &Value) -> Option<Vec<Value>> {
         self.mutable_values(value)
+    }
+
+    fn line_source_values(&self, value: &Value) -> Option<Vec<Value>> {
+        // A `String` spelling a key is no collection, and a Guava table, a `SetFromMap` or an
+        // `nCopies` list has a class of its own off the list anyway.
+        if jar_object::spells_key(value)
+            || self.guava_tables.collection_values(value).is_some()
+            || self.repeated_collection(value).is_some()
+        {
+            return None;
+        }
+        let marker = expect_ref(value)?.as_str();
+        let class = jar_object::marker_class(marker)?;
+        if !io_epoch::FILES_WRITE_LINE_SOURCES.contains(&class) {
+            return None;
+        }
+        // Only the row itself: never a view over another collection (synchronized,
+        // unmodifiable, reversed, `SetFromMap`), a map view's copy (`values()` is a list row
+        // here), or a `subList` (live or detached), whatever class it is filed under. An own
+        // immutable row (`List.of`) is `Some(None)` in `unmodifiable_collections`.
+        if self.synchronized_target(marker) != marker
+            || matches!(self.unmodifiable_collections.get(marker), Some(Some(_)))
+            || self.reversed_views.contains_key(marker)
+            || self.set_from_map_views.contains_key(marker)
+            || self.set_from_map_values(marker).is_some()
+            || self.view_copies.contains_key(marker)
+            || self.sub_lists.contains_key(marker)
+            || self.detached_sub_lists.contains(marker)
+            || self.sub_list_class_names.contains_key(marker)
+        {
+            return None;
+        }
+        self.mutable_collections.get(marker).cloned()
     }
 
     fn may_contain_unknown_values(&self, value: &Value) -> bool {
@@ -36316,7 +36357,7 @@ impl<H: Host> Runtime<'_, H> {
         let lines = args
             .get(1)
             .filter(|_| utf8)
-            .and_then(|lines| self.host.mutable_collection_values(lines))
+            .and_then(|lines| self.host.line_source_values(lines))
             .and_then(|items| {
                 let mut text = String::new();
                 for item in &items {

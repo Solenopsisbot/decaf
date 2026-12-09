@@ -1928,6 +1928,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.mutable_collection_values(value)
     }
 
+    fn line_source_values(&self, value: &Value) -> Option<Vec<Value>> {
+        self.inner.line_source_values(value)
+    }
+
     fn holds_collection(&self, value: &Value) -> bool {
         self.inner.holds_collection(value)
     }

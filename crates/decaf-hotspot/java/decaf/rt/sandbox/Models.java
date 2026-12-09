@@ -166,17 +166,21 @@ final class Models {
             String text = pathText(path);
             String payload = null;
             int options = 0;
+            boolean writeLines = name.equals("write") && desc.startsWith("(Ljava/nio/file/Path;Ljava/lang/Iterable;");
             for (int i = 1; i < args.length; i++) {
                 Object arg = args[i];
-                if (arg instanceof CharSequence s) payload = s.toString();
-                else if (arg instanceof byte[] bytes) payload = Base64.getEncoder().encodeToString(bytes);
-                else if (i == 1 && name.equals("write") && desc.startsWith("(Ljava/nio/file/Path;Ljava/lang/Iterable;")) {
-                    // Fileio round 11b (ferrite-core's config save): the lines (operand 1 only;
-                    // the charset and the option array follow) go to the model as the text JDK
-                    // 25 writes (`lines`), or the call is counted.
-                    payload = arg instanceof Iterable<?> lines ? lines(lines) : null;
+                if (i == 1 && writeLines) {
+                    // Fileio round 11b (ferrite-core's config save), 11c: operand 1 of
+                    // `write(Path, Iterable, ..)`, by descriptor before any `instanceof` (a mod's
+                    // class may be both a `CharSequence` and an `Iterable`). JDK 25 opens and
+                    // truncates the file first and iterates after, so the lines are read here
+                    // only from a listed JDK list (`Boundary.lineSource`), whose iteration runs
+                    // no other code and cannot throw; anything else is counted un-iterated.
+                    payload = lines(arg);
                     if (payload == null) return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
                 }
+                else if (arg instanceof CharSequence s) payload = s.toString();
+                else if (arg instanceof byte[] bytes) payload = Base64.getEncoder().encodeToString(bytes);
                 else if (arg == StandardCharsets.UTF_8) continue;
                 else if (arg instanceof java.nio.charset.Charset) {
                     // Another charset is not modelled: counted, answering the counted call's
@@ -252,17 +256,19 @@ final class Models {
      * Fileio round 11b: the text JDK 25's {@code Files.write(Path, Iterable, [Charset,] ..)}
      * writes for {@code lines}: each element's {@code String.valueOf} and
      * {@code System.lineSeparator()} ({@code \n}: the sandbox is Linux), or {@code null} (the
-     * call is counted) where the model's answer could differ: an {@code Iterable} that is not a
-     * JDK class (iterating it runs a mod's or a library's code), an element that is neither a
+     * call is counted) where the model's answer could differ: an operand that is not exactly one
+     * of the listed JDK lists ({@code Boundary.lineSource}, round 11c: a wrapper or a view may
+     * run a mod's iterator, a {@code subList}'s may throw, a set's order is the JVM's hash or
+     * identity order), never iterated then, an element that is neither a
      * {@code String} nor {@code null} (another {@code CharSequence}, or the JDK's
      * {@code checkcast} failing), or a lone surrogate (JDK 25's UTF-8 encoder reports it after
      * the open truncated the file). The interpreter answers the same lines on the same terms
      * ({@code Runtime::io_files_write_lines}, through {@code VfsCalls.writeLines}).
      */
-    private static String lines(Iterable<?> lines) {
-        if (lines.getClass().getClassLoader() != null) return null;
+    private static String lines(Object operand) {
+        if (!Boundary.lineSource(operand)) return null;
         StringBuilder text = new StringBuilder();
-        for (Object line : lines) {
+        for (Object line : (Iterable<?>) operand) {
             if (line != null && !(line instanceof String)) return null;
             String s = String.valueOf(line);
             for (int i = 0; i < s.length(); i++) {

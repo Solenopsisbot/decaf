@@ -17,3 +17,5 @@ writeLinesOverLeakedReader=# c|a = false|
 writeStringOverLeakedReader=111/new
 readerAfterWholeWrite=111/101
 refusedWriteKeepsReader=97/java.lang.IllegalArgumentException:READ not allowed/98
+listKinds=l1|l2|/a1|a2|/s1|/n1|n2|n3|//
+staleSubList=java.lang.IllegalArgumentException:READ not allowed

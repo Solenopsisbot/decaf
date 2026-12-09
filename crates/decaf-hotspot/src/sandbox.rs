@@ -67,6 +67,13 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "()[Ljava/lang/String;".into(),
                 fn_ptr: jdk_data_classes as *mut c_void,
             },
+            // Fileio round 11c: the collections `Files.write(Path, Iterable, ..)` is answered for
+            // (`horizon_native_java::FILES_WRITE_LINE_SOURCES`), read by `Models.lines`.
+            NativeMethod {
+                name: "lineSourceClasses".into(),
+                sig: "()[Ljava/lang/String;".into(),
+                fn_ptr: line_source_classes as *mut c_void,
+            },
             NativeMethod {
                 name: "optionAllowed".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"
@@ -96,6 +103,26 @@ extern "system" fn jdk_data_classes<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> j
     native::boundary(&mut env, std::ptr::null_mut(), |env| {
         (|| -> jni::errors::Result<jobject> {
             let names = horizon_native_java::JDK_DATA_CLASSES;
+            let array =
+                env.new_object_array(names.len() as i32, "java/lang/String", JObject::null())?;
+            for (index, name) in names.iter().enumerate() {
+                let text = env.new_string(name.replace('/', "."))?;
+                env.set_object_array_element(&array, index as i32, &text)?;
+                env.delete_local_ref(text)?;
+            }
+            Ok(array.into_raw())
+        })()
+        .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+/// `Boundary.lineSourceClasses`: [`horizon_native_java::FILES_WRITE_LINE_SOURCES`] as binary
+/// names (`java.util.ImmutableCollections$ListN`), the one list both runtimes answer
+/// `Files.write(Path, Iterable, ..)` for.
+extern "system" fn line_source_classes<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> jobject {
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        (|| -> jni::errors::Result<jobject> {
+            let names = horizon_native_java::FILES_WRITE_LINE_SOURCES;
             let array =
                 env.new_object_array(names.len() as i32, "java/lang/String", JObject::null())?;
             for (index, name) in names.iter().enumerate() {
@@ -1661,6 +1688,8 @@ mod tests {
             ("channelClass", 1),
             // Review round 3: a counted `String`, `int` or `MethodHandle` has no placeholder.
             ("bulkReadRange", 1),
+            // Fileio round 11c: the retired reader's counted `read()` (an `int`).
+            ("r11cReaderAfterWholeWrite", 1),
             ("bulkReadClosedRange", 1),
             ("bulkReadClosedZero", 1),
             ("r3Copy", 2),
@@ -2402,6 +2431,78 @@ mod tests {
                 "wrote",
                 &[("java/io/OutputStream#write([B)V", 1)],
                 Some(&[("java/io/OutputStream#write([B)V", 1)]),
+            ),
+            // Fileio round 11c: `Files.write(Path, Iterable, ..)` answers only the JDK lists of
+            // `FILES_WRITE_LINE_SOURCES` (the same list in the interpreter), and counts the rest
+            // without iterating them: a wrapper over a mod's list, a stale `subList`, hash- and
+            // identity-ordered sets, a mod's `CharSequence` that is also an `Iterable`. A whole-file
+            // write retires the reader it went past (NB1); one JDK 25 refuses keeps it. A counted
+            // call answers its placeholder (FileProbe's comments give JDK 25's answers).
+            ("r11cListKinds", "l1|l2|a1|a2|s1|[]", &[], Some(&[])),
+            (
+                "r11cModWrapper",
+                "opened|false",
+                &[(
+                    "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                    1,
+                )],
+                Some(&[
+                    (
+                        "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                    (
+                        "java/util/Collections#unmodifiableList(Ljava/util/List;)Ljava/util/List;",
+                        1,
+                    ),
+                ]),
+            ),
+            (
+                "r11cStaleSubList",
+                "opened",
+                &[(
+                    "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                    1,
+                )],
+                Some(&[(
+                    "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                    1,
+                )]),
+            ),
+            (
+                "r11cSets",
+                "opened|opened|opened",
+                &[(
+                    "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                    3,
+                )],
+                None,
+            ),
+            (
+                "r11cBoth",
+                "opened",
+                &[(
+                    "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                    1,
+                )],
+                Some(&[(
+                    "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                    1,
+                )]),
+            ),
+            (
+                "r11cReaderAfterWholeWrite",
+                "THROWS decaf.rt.Refused: java/io/FileInputStream#read()I: unknown value from counted host call java/io/FileInputStream#read()I was used",
+                &[("java/io/FileInputStream#read()I", 1)],
+                // The interpreter refuses too (an `Err`, never compared equal here); its count
+                // is `round11b_reader_after_a_whole_file_write_counts`.
+                None,
+            ),
+            (
+                "r11cRefusedWriteKeepsReader",
+                "97|java.lang.IllegalArgumentException: READ not allowed|98",
+                &[],
+                Some(&[]),
             ),
             // Fileio round 11 (JDK 25 in FileProbe's comments): listings with no order to
             // choose, a write-open over a reader never closed, and night-config's explicit

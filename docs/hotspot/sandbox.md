@@ -228,13 +228,31 @@ apply the same rules, and anything they do not answer under them is counted.
    writes each element's `String.valueOf` and `\n` (JDK 25's `System.lineSeparator()` on
    Linux) through a UTF-8 `BufferedWriter`, after the open its options make
    (`newOutputStream`'s: only the default create-or-truncate open is answered). It is answered
-   for a JDK collection of `String`s and `null`s (written `"null"`) under UTF-8, and counted
-   otherwise, the file unknown from then on (JDK 25 truncated it before the first element): a
-   jar or library `Iterable` (its iterator is not the JDK's), any other element (another
-   `CharSequence`, or a non-`CharSequence` the JDK's `checkcast` rejects), a lone surrogate
-   (the encoder throws), another charset. HotSpot's `Models` sends the lines' text to the
-   interpreter's same `Files.write` (`VfsCalls.writeLines`). Round 4 counted every such call (it
-   had stored an empty file). **`IO_ANSWER_WRITES`** (`lib.rs`) is the switch: off, every create, write,
+   under UTF-8 for `String`s and `null`s (written `"null"`) held by exactly one of the JDK lists
+   of **`io_epoch::FILES_WRITE_LINE_SOURCES`** (round 11c): `ArrayList`, `LinkedList`,
+   `Arrays$ArrayList`, `ImmutableCollections$List12`/`ListN`, `Collections$SingletonList` and
+   `EmptyList`. Each iterates its own array or nodes in index order, runs no other object's
+   code and cannot throw while nothing else runs, so reading the lines before the open (as the
+   model does) shows the same sequence JDK 25 shows reading them after it. Both runtimes read
+   the one list: the interpreter's `Host::line_source_values` (only the row itself, never a
+   view, a wrapper, a `subList` or a map view's copy, whatever class it is filed under) and
+   HotSpot's `Boundary.lineSource` (the exact runtime class, defined by the boot loader,
+   through the `lineSourceClasses` native). Everything else is counted without being iterated,
+   the file unknown from then on (JDK 25 truncated it before the first element): a wrapper,
+   view or `subList` (its iteration may run a mod's code or throw
+   `ConcurrentModificationException`, which JDK 25 does only after the open and its option
+   checks), a hash- or identity-ordered set (`Set.of`, `HashSet`, `ConcurrentHashMap` key
+   sets, `IdentityHashMap` sets: JDK 25's order is the table's), a `LinkedHashSet` (its order
+   is exact, but the interpreter files `ConcurrentHashMap.newKeySet()` under that class too),
+   Guava's collections (on both
+   runtimes), a jar or library `Iterable`, a mod's class that is both a `CharSequence` and an
+   `Iterable` (`write(Path, Iterable, ..)` is told from `writeString(Path, CharSequence, ..)` by
+   its descriptor, never by `instanceof`), any other element (another `CharSequence`, or a
+   non-`CharSequence` the JDK's `checkcast` rejects), a lone surrogate (the encoder throws),
+   another charset. HotSpot's `Models` sends the lines' text to the interpreter's same
+   `Files.write` (`VfsCalls.writeLines`). Round 4 counted every such call (it had stored an
+   empty file); round 11b answered any JDK `Iterable` (any collection row in the interpreter),
+   iterated before the open. **`IO_ANSWER_WRITES`** (`lib.rs`) is the switch: off, every create, write,
    move, delete and open for writing is counted on both runtimes, and the model answers reads
    only.
 4. **One stream, nothing else.** While any stream is open on a file (a reader or writer of

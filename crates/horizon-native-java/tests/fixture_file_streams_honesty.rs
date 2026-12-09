@@ -2125,3 +2125,31 @@ fn round11b_files_write_lines_off_the_model_count() {
         round11b_counts("demo/Round11b", probe, write);
     }
 }
+
+/// Round 11c: `Files.write(Path, Iterable, ..)` answers exactly every JDK list of
+/// `FILES_WRITE_LINE_SOURCES` (`LinkedList`, `Arrays.asList`, `singletonList`, `List.of` with
+/// three elements, `emptyList`), one after another over one file.
+#[test]
+fn round11c_files_write_listed_lists_are_exact() {
+    round11b_exact(&["listKinds"]);
+}
+
+/// Round 11c (B1): any other `Iterable` is counted, never iterated. Round 11b wrote every
+/// collection row with its own values: a wrapper over `Set.of` and `ConcurrentHashMap` key sets
+/// in insertion order (JDK 25: the hash table's order), an `IdentityHashMap` key set in
+/// insertion order (JDK 25: identity hashes, which differ run to run). A stale `subList` is counted too (JDK 25
+/// refuses `READ` before it iterates).
+#[test]
+fn round11c_files_write_other_iterables_count() {
+    let write = "java/nio/file/Files#write(Ljava/nio/file/Path;Ljava/lang/Iterable;";
+    for probe in [
+        "wrappedSetOf",
+        "synchronizedSetOf",
+        "newKeySet",
+        "mapKeySet",
+        "identitySet",
+        "staleSubList",
+    ] {
+        round11b_counts("demo/Round11b", probe, write);
+    }
+}

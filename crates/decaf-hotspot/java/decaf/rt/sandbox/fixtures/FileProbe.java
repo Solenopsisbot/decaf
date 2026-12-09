@@ -1007,6 +1007,105 @@ public final class FileProbe {
         return Files.readString(p).replace("\n", "|");
     }
 
+    // --- Fileio round 11c: `Files.write(Path, Iterable, ..)` answers only the listed JDK lists ---
+
+    /** A mod's list: records whether anything iterated it. */
+    public static final class ModLines extends java.util.AbstractList<String> {
+        static boolean iterated;
+        @Override public String get(int index) { iterated = true; return "m"; }
+        @Override public int size() { iterated = true; return 1; }
+    }
+
+    /** A mod's class that is both a {@code CharSequence} and an {@code Iterable}. */
+    public static final class Both implements CharSequence, Iterable<String> {
+        @Override public int length() { return 2; }
+        @Override public char charAt(int index) { return "ab".charAt(index); }
+        @Override public CharSequence subSequence(int start, int end) { return "ab".subSequence(start, end); }
+        @Override public String toString() { return "ab"; }
+        @Override public java.util.Iterator<String> iterator() { return java.util.List.of("x").iterator(); }
+    }
+
+    /** Exact on both sides: every listed list (JDK 25: "l1|l2|a1|a2|s1|[]"). */
+    public static String r11cListKinds() throws Exception {
+        Path p = Path.of("config/h6-fs-r11c-kinds.txt");
+        StringBuilder out = new StringBuilder();
+        for (Iterable<String> lines : java.util.List.<Iterable<String>>of(
+                new java.util.LinkedList<>(java.util.List.of("l1", "l2")), Arrays.asList("a1", "a2"),
+                java.util.Collections.singletonList("s1"), java.util.Collections.<String>emptyList())) {
+            Files.write(p, lines);
+            out.append(Files.readString(p));
+        }
+        String text = out.toString();
+        return text.isEmpty() ? "[]" : text.replace("\n", "|") + "[]";
+    }
+
+    /**
+     * Counted, never iterated: a JDK wrapper over a mod's list. JDK 25 refuses {@code READ}
+     * when it opens the file, before it iterates, so the mod's code never runs; a model that
+     * iterated first would run it. Answers whether it was iterated (JDK 25: "READ not
+     * allowed|false"; the counted call's placeholder answers "opened|false").
+     */
+    public static String r11cModWrapper() throws Exception {
+        ModLines.iterated = false;
+        String write = opened(() -> Files.write(Path.of("config/h6-fs-r11c-mod.txt"),
+                java.util.Collections.unmodifiableList(new ModLines()), StandardOpenOption.READ));
+        return write + "|" + ModLines.iterated;
+    }
+
+    /**
+     * Counted, never iterated: a stale {@code subList} (JDK 25: the {@code READ} option's
+     * {@code IllegalArgumentException} before any iteration, "opened" as counted; the model
+     * would throw the iterator's {@code ConcurrentModificationException}).
+     */
+    public static String r11cStaleSubList() throws Exception {
+        var list = new java.util.ArrayList<>(java.util.List.of("a"));
+        var sub = list.subList(0, 1);
+        list.add("b");
+        return opened(() -> Files.write(Path.of("config/h6-fs-r11c-sub.txt"), sub, StandardOpenOption.READ));
+    }
+
+    /** Counted: hash- or identity-ordered sets, whatever wraps them. */
+    public static String r11cSets() throws Exception {
+        var keys = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+        keys.addAll(java.util.List.of("pear", "b", "apple", "a"));
+        var identity = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<String, Boolean>());
+        identity.addAll(java.util.List.of("a", "b", "c"));
+        Path p = Path.of("config/h6-fs-r11c-sets.txt");
+        return opened(() -> Files.write(p, java.util.Collections.unmodifiableSet(java.util.Set.of("a", "b")))) + "|"
+                + opened(() -> Files.write(p, keys)) + "|" + opened(() -> Files.write(p, identity));
+    }
+
+    /** Counted: a mod's {@code CharSequence} that is also an {@code Iterable} (JDK 25 writes "x"). */
+    public static String r11cBoth() throws Exception {
+        return opened(() -> Files.write(Path.of("config/h6-fs-r11c-both.txt"), new Both()));
+    }
+
+    /**
+     * NB1 on HotSpot: the reader a whole-file write went past is retired, so its next read is
+     * counted (JDK 25 reads the new file's second byte, 101, and answers "read"; a counted
+     * {@code int} has no placeholder, so the probe is refused there), and a whole-file write JDK 25 refuses before
+     * it opens the file ({@code READ}) leaves the reader exact (JDK 25: "97|98").
+     */
+    public static String r11cReaderAfterWholeWrite() throws Exception {
+        Path p = Path.of("config/h6-fs-r11c-retired.txt");
+        Files.writeString(p, "old");
+        var in = new FileInputStream(p.toFile());
+        in.read();
+        Files.write(p, java.util.List.of("new"));
+        in.read();
+        return "read";
+    }
+
+    public static String r11cRefusedWriteKeepsReader() throws Exception {
+        Path p = Path.of("config/h6-fs-r11c-kept.txt");
+        Files.writeString(p, "ab");
+        try (var in = new FileInputStream(p.toFile())) {
+            int first = in.read();
+            String refused = opened(() -> Files.write(p, java.util.List.of("x"), StandardOpenOption.READ));
+            return first + "|" + refused + "|" + in.read();
+        }
+    }
+
     private static String nullFailure(NullPointerException e) {
         return e.getMessage() + " @" + e.getStackTrace()[0].getClassName();
     }
