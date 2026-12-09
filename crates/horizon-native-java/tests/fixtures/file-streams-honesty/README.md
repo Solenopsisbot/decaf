@@ -53,3 +53,12 @@ writer's byte array, a `Scanner` over a directory). Each prints `probe=answer`, 
 rm -rf hon8 && mkdir -p config && printf abc > r8.txt
 "$J/javac" --release 21 demo/Round8.java && "$J/java" -cp . demo.Round8
 ```
+
+`Round9.java` is review round 9 (JDK constructors no model answers, `null` files and the
+in-memory constructors, modelled arms with wrong answers, counted primitives that still
+answered, an in-memory sink under a counted wrapper). Each prints `probe=answer`, the lines of
+`java25-round9.txt`, captured on JDK 25.0.5 under `unshare -rn` from an empty folder.
+```sh
+rm -rf hon9
+"$J/javac" --release 21 demo/Round9.java && "$J/java" -cp . demo.Round9
+```

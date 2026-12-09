@@ -3881,3 +3881,109 @@ mod lock_tests {
         assert_eq!(state.poison_count(), 1);
     }
 }
+
+#[cfg(test)]
+mod door_host_epoch_tests {
+    //! Review round 8 (non-blocking 6): the `Door::Host` epoch in [`Backend::dispatch`] has a
+    //! test of its own, so a refactor of the bridge cannot drop it unseen. No JVM: a
+    //! static-field route is answered by the host directly, which is all the door needs.
+    //! `Items.NO_SUCH_ITEM` is no 26.3 item, so the host counts it (an absent `Items` field is
+    //! a real `NoSuchFieldError` path).
+    use super::*;
+    use horizon_native_java::hotspot_api::Access;
+
+    const OUTPUT: &str = "java/io/FileOutputStream";
+    const INPUT: &str = "java/io/FileInputStream";
+    const FILE: &str = "config/door-host.bin";
+
+    fn member(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    /// A bridge over one static-field route (a game field no model holds, so the host
+    /// counts it), with `config/door-host.bin` written through the model.
+    fn state() -> State {
+        let route = RouteSpec {
+            kind: RouteKind::StaticField,
+            member: member(
+                "net/minecraft/world/item/Items",
+                "NO_SUCH_ITEM",
+                "Lnet/minecraft/world/item/Item;",
+            ),
+        };
+        let mut state = State::new(StdHost::new(), Facts::default())
+            .with_routes([route])
+            .unwrap();
+        state
+            .backend
+            .with_host_io(|host| {
+                let (paths, files, bytes, mut dirs) = host.persistent_io_state();
+                dirs.insert("/horizon/game/config".to_owned());
+                host.store_persistent_io_state(paths, files, bytes, dirs)
+            })
+            .unwrap()
+            .unwrap();
+        let mut ctx = state.backend.model_context();
+        let out = ctx.allocate(OUTPUT).unwrap();
+        ctx.retain(&out);
+        for (name, descriptor, args) in [
+            (
+                "<init>",
+                "(Ljava/lang/String;)V",
+                vec![Value::Ref(Some(FILE.into()))],
+            ),
+            ("write", "(I)V", vec![Value::Int(7)]),
+            ("close", "()V", vec![]),
+        ] {
+            let access = if name == "<init>" {
+                Access::Constructor
+            } else {
+                Access::Virtual
+            };
+            ctx.call_member(access, member(OUTPUT, name, descriptor), Some(&out), &args)
+                .unwrap();
+        }
+        ctx.forget_stream(&out);
+        assert_eq!(state.backend.host().unknown_host_call_count(), 0);
+        state
+    }
+
+    /// How many counts opening the file adds.
+    fn open_counts(state: &mut State) -> usize {
+        let before = state.backend.host().unknown_host_call_count();
+        let mut ctx = state.backend.model_context();
+        let stream = ctx.allocate(INPUT).unwrap();
+        ctx.retain(&stream);
+        let _ = ctx.call_member(
+            Access::Constructor,
+            member(INPUT, "<init>", "(Ljava/lang/String;)V"),
+            Some(&stream),
+            &[Value::Ref(Some(FILE.into()))],
+        );
+        state.backend.host().unknown_host_call_count() - before
+    }
+
+    #[test]
+    fn a_file_the_model_wrote_opens_uncounted() {
+        let mut state = state();
+        assert_eq!(open_counts(&mut state), 0);
+    }
+
+    #[test]
+    fn a_counted_host_door_call_sets_the_io_epoch() {
+        let mut state = state();
+        let route = Arc::clone(state.route(0).unwrap());
+        let before = state.backend.host().unknown_host_call_count();
+        let _ = state.backend.dispatch(&route, None, &[], &[]);
+        assert_eq!(
+            state.backend.host().unknown_host_call_count(),
+            before + 1,
+            "the host counted the static field"
+        );
+        assert_eq!(open_counts(&mut state), 1, "the epoch counts the open");
+    }
+}

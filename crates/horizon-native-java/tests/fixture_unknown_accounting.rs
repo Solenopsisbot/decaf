@@ -125,8 +125,9 @@ fn an_abstract_call_on_a_host_object_is_a_counted_unknown() {
     assert_eq!(count(&host, "demo/Bodiless$Api#answer()I"), 1);
 }
 
-/// An instance call on a host object no model answers is counted; the
-/// constructor that made the object is not (its marker is the object).
+/// An instance call on a host object no model answers is counted, and since review round 9
+/// (B1) so is the constructor that made it: a JDK constructor no model answers ran code the
+/// host never saw.
 #[test]
 fn an_unmodelled_host_instance_call_is_counted() {
     let jar = NativeJar::from_path(&build_fixture(
@@ -152,8 +153,8 @@ public final class Checksum {
         .unwrap();
     assert_eq!(count(&host, "java/util/zip/Adler32#update(I)V"), 2);
     assert_eq!(count(&host, "java/util/zip/Adler32#getValue()J"), 1);
-    assert_eq!(count(&host, "java/util/zip/Adler32#<init>()V"), 0);
-    assert_eq!(host.unknown_host_call_count(), 3);
+    assert_eq!(count(&host, "java/util/zip/Adler32#<init>()V"), 1);
+    assert_eq!(host.unknown_host_call_count(), 4);
 }
 
 /// The unknown-call table counts every distinct method, not the first 64.

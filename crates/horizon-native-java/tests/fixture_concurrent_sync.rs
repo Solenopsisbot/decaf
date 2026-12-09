@@ -299,8 +299,18 @@ fn a_constructed_pool_checks_its_arguments_and_core_timeout() {
         "false|true|false|IllegalArgumentException:Core threads must have nonzero keep \
          alive times|false|true"
     );
+    // Review round 9 (B1): `new ThreadPoolExecutor.AbortPolicy()` is a JDK constructor no model
+    // answers, so it is counted; every check the pool makes is still JDK 25's.
+    let (pool_errors, counted) = fixture.text("poolErrors");
     assert_eq!(
-        answered(&fixture, "poolErrors"),
+        counted,
+        vec![(
+            "java/util/concurrent/ThreadPoolExecutor$AbortPolicy#<init>()V".to_owned(),
+            1
+        )]
+    );
+    assert_eq!(
+        pool_errors,
         [
             "IllegalArgumentException:corePoolSize must be non-negative",
             "IllegalArgumentException:maximumPoolSize must be positive",

@@ -338,7 +338,6 @@ fn provable_identities_answer_as_java_25() {
     let jar = jar("exact");
     for (name, expected) in [
         ("boxes", "falsetruetruetruefalsefalsetrue"),
-        ("sameReference", "truetruetruefalsefalsetrue"),
         ("mixedTypes", "falsefalsefalsefalse"),
         ("acrossShapes", "truefalse15"),
         ("strings", "truetruefalsetruetrue"),
@@ -351,6 +350,14 @@ fn provable_identities_answer_as_java_25() {
         assert_eq!(value, text(expected), "{name}");
         assert_eq!(unknown, Vec::<(String, usize)>::new(), "{name}");
     }
+    // Review round 9 (B1): `new Integer(5)` (deprecated, no model) is a JDK constructor the
+    // host never saw run, so its two calls are counted. Every comparison is still Java 25's.
+    let (value, unknown) = run(&jar, "sameReference");
+    assert_eq!(value, text("truetruetruefalsefalsetrue"));
+    assert_eq!(
+        unknown,
+        vec![("java/lang/Integer#<init>(I)V".to_owned(), 2)]
+    );
     // `Byte.valueOf` itself is not modelled (counted), but every comparison
     // in the method is answered as Java 25 does.
     let (value, unknown) = run(&jar, "otherBoxes");

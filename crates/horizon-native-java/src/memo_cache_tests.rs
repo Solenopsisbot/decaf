@@ -313,7 +313,6 @@ fn with_test_runtime<R>(
         string_builder_capacities: Default::default(),
         string_readers: Default::default(),
         reader_positions_unknown: Default::default(),
-        io_reader_errors: Default::default(),
         scanners: Default::default(),
         io_stream_paths: Default::default(),
         io_stream_wraps: Default::default(),

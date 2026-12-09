@@ -17842,16 +17842,19 @@ impl Host for StdHost {
                     }
                     return Ok(Value::Ref(Some(value_text(receiver))));
                 }
-                // A constructor the host does not model still leaves the
-                // object `new` made (its marker); what the object then does is
-                // a call of its own and is counted there. `super()` into
-                // `Object.<init>` and friends is the common case.
+                // Review round 9 (B1): a JDK constructor no model above answered ran
+                // code the host never saw. `GZIPInputStream(fis)` reads its header from
+                // `fis`, `ObjectOutputStream(fos)` writes one, `Formatter(file)` truncates
+                // the file, `RandomAccessFile(f, "rw")` creates it, and each checks its
+                // operands (`null`, a size <= 0) with its own exception. This answered all of
+                // them with a clean `void`, so nothing downstream (the stream registry, the
+                // file epoch) knew they ran. Every one is counted now; the counted
+                // constructor's usual effects (`io_counted_call`: the wrapped stream
+                // poisoned, the epoch set) follow from the count. `Object()` and `Record()`,
+                // the empty base constructors, stay answered (`jdk_constructor_counts`). A
+                // constructor a model answers exactly is answered before this point.
                 if r.name == "<init>" {
-                    if matches!(
-                        r.owner.as_str(),
-                        "java/util/concurrent/atomic/AtomicReference"
-                            | "java/util/concurrent/atomic/AtomicReferenceArray"
-                    ) {
+                    if jdk_constructor_counts(r) {
                         return self.unknown_host_call(r);
                     }
                     return Ok(Value::Void);
@@ -27961,7 +27964,6 @@ impl NativeJar {
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -28249,7 +28251,6 @@ impl NativeJar {
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -28396,7 +28397,6 @@ impl NativeJar {
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -28657,7 +28657,6 @@ impl NativeJar {
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -30938,7 +30937,6 @@ struct Runtime<'a, H: Host> {
     /// `Gson.fromJson(Reader, Class)`, keyed by the reader's marker.
     string_readers: BTreeMap<String, String>,
     reader_positions_unknown: BTreeSet<String>,
-    io_reader_errors: BTreeMap<String, usize>,
     scanners: BTreeMap<String, scanner_model::ScannerState>,
     io_stream_paths: BTreeMap<String, String>,
     /// Wrapper stream marker -> the stream it wraps (round 4, rule 4): a `BufferedReader` over a
@@ -33423,6 +33421,12 @@ impl<H: Host> Runtime<'_, H> {
             }
         }
         self.post_dispatch_counted_taint(r, false, true, receiver, args, &Value::Void);
+        // Review round 9 (B4.2): this path answers without `finish_invoke_dispatch`, so it
+        // applies the same gate: a counted primitive on a stream (a mod's `FilterInputStream`
+        // read into an opaque buffer) is refused, never a `0` a read loop spins on.
+        if self.io_refuses_counted_primitive(r, receiver) {
+            return Err(NativeError::UnknownValueUsed { call: r.clone() });
+        }
         if return_desc(&r.descriptor) != "V" {
             stack.push(if return_desc(&r.descriptor).starts_with(['L', '[']) {
                 unknown_value(r)
@@ -36637,6 +36641,10 @@ impl<H: Host> Runtime<'_, H> {
             // A host stream (a jar resource) the model read from or wrapped already.
             || self.io_touched_streams.contains(marker)
             || self.io_stream_wraps.values().any(|wrapped| wrapped == marker)
+            // Review round 9 (NB1): an in-memory sink (`ByteArrayOutputStream`,
+            // `StringWriter`), whose only row is its `mem:` writer. A counted wrapper
+            // (`new DataOutputStream(baos)`) writes into it where the model cannot see.
+            || self.io_writers.contains_key(&format!("mem:{marker}"))
     }
 
     /// Review round 6 (R5-H5): whether wrapping `inner` leaves a chain the model cannot follow.
@@ -37699,12 +37707,6 @@ impl<H: Host> Runtime<'_, H> {
         };
         self.io_paths.insert(marker.to_owned(), path.to_owned());
         self.string_readers.insert(marker.to_owned(), text);
-        if r.owner == "java/nio/file/Files"
-            && let Some(bytes) = self.io_file_bytes.get(path)
-            && let Some(length) = Self::io_reader_malformed_utf8_len(bytes)
-        {
-            self.io_reader_errors.insert(marker.to_owned(), length);
-        }
         self.io_register_stream(marker, path);
         Ok(())
     }
@@ -37777,14 +37779,8 @@ impl<H: Host> Runtime<'_, H> {
                 expect_ref(receiver).or_else(|| host_service::stream_marker(receiver))
             })
             .cloned();
-        // Review round 8 (F1, F2): one allow-list for every text constructor below.
-        if r.name == "<init>"
-            && receiver_marker.is_some()
-            && io_text::TEXT_CONSTRUCTORS.contains(&r.owner.as_str())
-            && !self.io_text_constructor_allowed(r, args)
-        {
-            return self.host.unknown_operand_call(r).map(Some);
-        }
+        // Review round 8 (F1, F2): every text constructor below passed the one allow-list
+        // (`io_text.rs`) at the head of the dispatch chain (`io_text_constructor_gate`).
         match r.owner.as_str() {
             "java/util/Scanner" => {
                 let Some(marker) = receiver_marker else {
@@ -38311,6 +38307,28 @@ impl<H: Host> Runtime<'_, H> {
                         {
                             return self.host.unknown_operand_call(r).map(Some);
                         }
+                        // Review round 9 (B3.1): the model writes a `String`'s own text. Any other
+                        // `CharSequence` (a `StringBuilder`, a counted string) is an object whose
+                        // marker is not its text: counted. So is an `APPEND` under a charset other
+                        // than UTF-8, or onto bytes that are not valid UTF-8: the model's text of
+                        // the file is its UTF-8 reading, which re-encoding would not give back.
+                        let plain_text = args.get(1).is_some_and(|value| {
+                            matches!(value, Value::Ref(Some(_)))
+                                && jar_object::object_key(value).is_none()
+                        });
+                        let utf8_append = !append
+                            // `(Path, CharSequence, Charset, OpenOption[])`: the charset is
+                            // the third of four.
+                            || ((args.len() < 4
+                                || expect_ref(&args[2]).is_some_and(|cs| cs == "charset/UTF-8"))
+                                && self
+                                .io_file_bytes
+                                .get(&path)
+                                .is_none_or(|bytes| std::str::from_utf8(bytes).is_ok()));
+                        if !plain_text || !utf8_append {
+                            self.io_mark_file_unknown(&path);
+                            return self.host.unknown_operand_call(r).map(Some);
+                        }
                         let text = args
                             .get(1)
                             .map(|value| expect_string(value).to_owned())
@@ -38418,6 +38436,20 @@ impl<H: Host> Runtime<'_, H> {
                             }
                         }
                     }
+                    // Review round 9 (B3.2): bytes that are not valid UTF-8 are counted at
+                    // open, as `FileReader`'s are (`io_text.rs`). JDK 25's reader decodes
+                    // through an 8192-byte buffer, so where its `MalformedInputException`
+                    // lands (and what `ready`, `skip(0)` or a `readLine` before the bad byte
+                    // answer) is no single answer the model gives for the reader.
+                    ("newBufferedReader", descriptor)
+                        if descriptor.starts_with("(Ljava/nio/file/Path;")
+                            && self
+                                .io_file_bytes
+                                .get(&path)
+                                .is_some_and(|bytes| std::str::from_utf8(bytes).is_err()) =>
+                    {
+                        return self.host.unknown_operand_call(r).map(Some);
+                    }
                     ("newBufferedReader", descriptor)
                         if descriptor.starts_with("(Ljava/nio/file/Path;") =>
                     {
@@ -38515,7 +38547,10 @@ impl<H: Host> Runtime<'_, H> {
                                 self.io_open_writer(&marker, Some(path), true)?;
                             }
                         }
-                        path => self.io_open_writer(&marker, path, !appending)?,
+                        // Review round 9 (B2): a name or file the model cannot resolve (the
+                        // allow-list already counted `null`) is no file it opens: counted,
+                        // never a dummy in-memory sink.
+                        _ => return self.host.unknown_operand_call(r).map(Some),
                     }
                 }
                 self.io_set_writer_charset(&marker, args);
@@ -38685,9 +38720,6 @@ impl<H: Host> Runtime<'_, H> {
                 let Some(text) = self.string_readers.remove(reader) else {
                     return Ok(None);
                 };
-                if let Some(length) = self.io_reader_errors.remove(reader) {
-                    self.io_reader_errors.insert(marker.clone(), length);
-                }
                 let reader = reader.clone();
                 self.io_link_wrapper(&marker, &reader);
                 self.string_readers.insert(marker, text);
@@ -38817,6 +38849,32 @@ impl<H: Host> Runtime<'_, H> {
                         message: Some(closed_text.into()),
                         frame: None,
                     });
+                }
+                // Review round 9 (B3.4): a `null` text past the encoders above is each class's
+                // own answer (`StringWriter` appends "null", `BufferedWriter` and `PrintWriter`
+                // throw NPEs naming their own locals): counted, never an empty write.
+                if r.name == "write"
+                    && r.descriptor.starts_with("(Ljava/lang/String;")
+                    && matches!(args.first(), Some(Value::Ref(None)) | None)
+                {
+                    return self.io_count_sink_write(r, &marker).map(Some);
+                }
+                // Review round 9 (B3.3): a byte stream's byte writes are exact only on a file
+                // stream the model writes at its own position (`FileOutputStream`, a
+                // `Files.newOutputStream` stream). An in-memory sink (`ByteArrayOutputStream`)
+                // or a `PrintStream` keeps text, which raw bytes (a byte >= 0x80, a mix of
+                // `print` and `write`) do not survive: counted.
+                let raw_file_stream = jar_object::key_class(&marker)
+                    == Some("java/io/FileOutputStream")
+                    || open_options::is_nio_stream(self, &marker);
+                let byte_stream =
+                    r.owner.ends_with("OutputStream") || r.owner == "java/io/PrintStream";
+                if byte_stream
+                    && r.name == "write"
+                    && matches!(r.descriptor.as_str(), "([B)V" | "([BII)V")
+                    && !raw_file_stream
+                {
+                    return self.io_count_sink_write(r, &marker).map(Some);
                 }
                 Ok(Some(match (r.name.as_str(), r.descriptor.as_str()) {
                     ("write", "(Ljava/lang/String;)V") => {
@@ -38990,15 +39048,28 @@ impl<H: Host> Runtime<'_, H> {
                             None => self.io_count_sink_write(r, &marker)?,
                         }
                     }
-                    ("write", "(I)V") => {
-                        let code = args
-                            .first()
-                            .map(|v| expect_int(r, v))
-                            .transpose()?
-                            .unwrap_or(0);
-                        let text = char::from_u32(code as u32).unwrap_or('\u{fffd}');
-                        self.io_write(&marker, &text.to_string())?;
+                    // Review round 9 (B3.3): a byte stream's `write(int)` writes `(byte) b`. The
+                    // model's text holds it only as ASCII; a byte >= 0x80 is no character of
+                    // the sink's text: counted.
+                    ("write", "(I)V") if byte_stream => {
+                        let code = expect_int(r, StdHost::argument(r, args, 0)?)? as u8;
+                        if code >= 0x80 {
+                            return self.io_count_sink_write(r, &marker).map(Some);
+                        }
+                        self.io_write(&marker, &char::from(code).to_string())?;
                         Value::Void
+                    }
+                    // A writer's `write(int)` writes `(char) c`, the low 16 bits; a lone
+                    // surrogate is no character the model's text holds.
+                    ("write", "(I)V") => {
+                        let code = expect_int(r, StdHost::argument(r, args, 0)?)? as u16;
+                        match char::from_u32(u32::from(code)) {
+                            Some(unit) => {
+                                self.io_write(&marker, &unit.to_string())?;
+                                Value::Void
+                            }
+                            None => self.io_count_sink_write(r, &marker)?,
+                        }
                     }
                     ("write", "(CC)V") => {
                         let high = args
@@ -39521,11 +39592,6 @@ impl<H: Host> Runtime<'_, H> {
                         message: Some("Stream closed".into()),
                         frame: None,
                     });
-                }
-                if r.name != "close"
-                    && let Some(length) = self.io_reader_errors.get(&marker)
-                {
-                    return Err(Self::io_malformed_error(*length));
                 }
                 Ok(Some(match (r.name.as_str(), r.descriptor.as_str()) {
                     ("read", "()I") => match self.string_readers.get_mut(&marker) {
@@ -40073,6 +40139,16 @@ impl<H: Host> Runtime<'_, H> {
         ) else {
             return Ok(None);
         };
+        // Review round 9 (B3.5): `load` reads from where the stream stands. A closed stream
+        // (JDK 25: `IOException: Stream Closed`), one on a counted chain, or one whose
+        // position the model lost is counted, never re-read from its start.
+        if self.io_closed.contains(reader)
+            || self.io_chain_counted(reader)
+            || self.io_counted_streams.contains(reader)
+            || self.reader_positions_unknown.contains(reader)
+        {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         let text = if r.descriptor == "(Ljava/io/InputStream;)V" {
             // A stream `Files.newInputStream`/`FileInputStream` opened over a file the
             // invocation wrote: `io_open_reader` recorded its path. `load(InputStream)`
@@ -40080,6 +40156,16 @@ impl<H: Host> Runtime<'_, H> {
             let Some(path) = self.io_stream_paths.get(reader).cloned() else {
                 return Ok(None);
             };
+            // Only an untouched stream: one read already (its text no longer the whole
+            // file's) would have `load` start past its first bytes.
+            if self.string_readers.get(reader) != self.io_files.get(&path)
+                || self
+                    .io_stream_positions
+                    .get(reader)
+                    .is_some_and(|at| *at > 0)
+            {
+                return self.host.unknown_operand_call(r).map(Some);
+            }
             let Some(bytes) = self.io_file_bytes.get(&path) else {
                 return Ok(None);
             };
@@ -43739,6 +43825,14 @@ impl<H: Host> Runtime<'_, H> {
             dispatched =
                 invoke_or_catch!(at, self.io_unknown_file_gate(&r, receiver.as_ref(), &args));
         }
+        // Review round 9 (B2): the text and in-memory stream constructors' one allow-list
+        // (`io_text.rs`), before any arm that answers one.
+        if dispatched.is_none() && !jar_body {
+            dispatched = invoke_or_catch!(
+                at,
+                self.io_text_constructor_gate(&r, receiver.as_ref(), &args)
+            );
+        }
         // SetFromMap inherits AbstractSet.equals. Handle it at
         // the runtime boundary so an argument whose class is a
         // jar implementation of Set is checked through its own
@@ -47061,6 +47155,25 @@ fn return_desc(desc: &str) -> &str {
 
 /// The value type a host call answers: a method descriptor's return or a bare
 /// field descriptor, the same shape [`Value::default_for`] accepts.
+/// Review round 9 (B1): whether a constructor `r` that reaches `StdHost`'s fallback (no model
+/// answered it) is counted: any constructor of a class in the JDK's own packages, except the
+/// two base constructors whose JDK 25 bodies are empty, `Object()` and `Record()` (every
+/// record's `super()`; `protected Record() {}`). Those leave nothing the host has not seen.
+/// Counting `Record()` was measured in round 9: it is ~90% of what this rule newly counts on
+/// the 70-jar board and the 200-mod real pack, and its count bumps the identity epoch, so it
+/// would turn every exact answer after a record's construction into a count. A jar's or the
+/// game's class is not the JDK's and keeps the uncounted `void`: its constructor body, if it
+/// has one, ran as bytecode before the host saw the call.
+fn jdk_constructor_counts(r: &MethodRef) -> bool {
+    let base = r.descriptor == "()V"
+        && matches!(r.owner.as_str(), "java/lang/Object" | "java/lang/Record");
+    let owner = r.owner.as_str();
+    !base
+        && ["java/", "javax/", "jdk/", "sun/"]
+            .iter()
+            .any(|prefix| owner.starts_with(prefix))
+}
+
 fn result_descriptor(desc: &str) -> &str {
     if desc.contains('(') {
         return_desc(desc)
@@ -51556,7 +51669,6 @@ mod tests {
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -51649,7 +51761,6 @@ mod tests {
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -59134,7 +59245,6 @@ mandatory = true
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -59376,7 +59486,6 @@ mandatory = true
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -59586,7 +59695,6 @@ mandatory = true
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -59975,7 +60083,6 @@ mandatory = true
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -60305,7 +60412,6 @@ mandatory = true
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -65782,7 +65888,6 @@ mandatory = true
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -65862,7 +65967,6 @@ mandatory = true
 
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),
@@ -66189,7 +66293,6 @@ mandatory = true
             string_builder_capacities: BTreeMap::new(),
             string_readers: BTreeMap::new(),
             reader_positions_unknown: BTreeSet::new(),
-            io_reader_errors: BTreeMap::new(),
             scanners: BTreeMap::new(),
             io_stream_paths: BTreeMap::new(),
             io_stream_wraps: BTreeMap::new(),

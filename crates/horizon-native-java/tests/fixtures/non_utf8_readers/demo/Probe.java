@@ -6,12 +6,17 @@ public final class Probe {
  public static String rows(){StringBuilder b=new StringBuilder(); for(String n: List.of("readString","readAllLines","buffered","fileReader","inputReader","string","bytes","input")){b.append(n).append('=');for(int i=0;i<CASES.length;i++){if(i>0)b.append(',');b.append(one(n,i));}b.append('\n');}return b.toString();}
  // Review round 8: a FileReader / InputStreamReader over bytes that are not valid UTF-8 is
  // counted at construction, so `rows()` (the Java 25 capture) can no longer run whole under
- // Decaf. `answered()` is the same capture minus the malformed reader cells: the six kinds
- // that still answer, then the one valid case (index 8) of each counted kind.
- static final List<String> ANSWERED=List.of("readString","readAllLines","buffered","string","bytes","input");
- public static String answered(){StringBuilder b=new StringBuilder(); for(String n: ANSWERED){b.append(n).append('=');for(int i=0;i<CASES.length;i++){if(i>0)b.append(',');b.append(one(n,i));}b.append('\n');} for(String n: List.of("fileReader","inputReader")) b.append(n).append('=').append(one(n,CASES.length-1)).append('\n'); return b.toString();}
+ // Decaf. Review round 9 counts `Files.newBufferedReader(Path)` over them at open too.
+ // `answered()` is the same capture minus the malformed reader cells: the five kinds that
+ // still answer, then the one valid case (index 8) of each counted kind.
+ static final List<String> ANSWERED=List.of("readString","readAllLines","string","bytes","input");
+ static final List<String> COUNTED=List.of("buffered","fileReader","inputReader");
+ public static String answered(){StringBuilder b=new StringBuilder(); for(String n: ANSWERED){b.append(n).append('=');for(int i=0;i<CASES.length;i++){if(i>0)b.append(',');b.append(one(n,i));}b.append('\n');} for(String n: COUNTED) b.append(n).append('=').append(one(n,CASES.length-1)).append('\n'); return b.toString();}
  // Opens every malformed reader cell and drops the answer: under Decaf each is counted.
- public static String malformedReaders(){for(String n: List.of("fileReader","inputReader")) for(int i=0;i<CASES.length-1;i++) one(n,i); return "ok";}
+ // `Files.newBufferedReader` is counted at open and returns no reader to read from, so its
+ // cells are only opened (reading the counted result would be a refusal, by design).
+ static void open(int i){try{Path p=Path.of("nu-buffered-"+i); Files.write(p,CASES[i]); Files.newBufferedReader(p);}catch(Throwable ignored){}}
+ public static String malformedReaders(){for(String n: COUNTED) for(int i=0;i<CASES.length-1;i++){if(n.equals("buffered")) open(i); else one(n,i);} return "ok";}
  public static String counted() throws Exception{
   Path p=Path.of("nu-counted");
   Files.write(p,new byte[]{(byte)0xC3,(byte)0x28});

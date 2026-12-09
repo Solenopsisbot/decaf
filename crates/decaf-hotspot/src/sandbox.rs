@@ -2524,6 +2524,70 @@ mod tests {
         assert!(leaked.is_empty(), "host files: {leaked:?}");
     }
 
+    /// Review round 9 (B1): probes where the interpreter counts one JDK constructor no
+    /// interpreter model answers (often a mod subclass's `super(..)`), which HotSpot runs for
+    /// real. The answers are the same and so is every other count.
+    const B1_CONSTRUCTORS: &[(&str, &str)] = &[
+        ("timerTaskSub", "java/util/TimerTask#<init>()V"),
+        (
+            "covariantViaJdk",
+            "java/net/URLConnection#<init>(Ljava/net/URL;)V",
+        ),
+        (
+            "overrideBelowModOwner",
+            "java/net/URLConnection#<init>(Ljava/net/URL;)V",
+        ),
+        ("abstractViaMod", "java/io/InputStream#<init>()V"),
+        (
+            "modServiceCtor",
+            "java/util/concurrent/AbstractExecutorService#<init>()V",
+        ),
+        ("socket", "java/net/Socket#<init>()V"),
+        (
+            "process",
+            "java/lang/ProcessBuilder#<init>([Ljava/lang/String;)V",
+        ),
+        (
+            "customConnection",
+            "java/net/URLConnection#<init>(Ljava/net/URL;)V",
+        ),
+        (
+            "recursiveTaskHelper",
+            "java/util/concurrent/RecursiveTask#<init>()V",
+        ),
+        (
+            "connectionOverride",
+            "java/net/URLConnection#<init>(Ljava/net/URL;)V",
+        ),
+        ("randomSubclassOwn", "java/util/Random#<init>()V"),
+        ("unseeded", "java/util/Random#<init>()V"),
+        (
+            "reflectedProcess",
+            "java/lang/ProcessBuilder#<init>([Ljava/lang/String;)V",
+        ),
+        (
+            "defaultImageWrite",
+            "java/awt/image/BufferedImage#<init>(III)V",
+        ),
+    ];
+
+    /// HotSpot's counts as the interpreter should see them: sorted, plus the probe's
+    /// [`B1_CONSTRUCTORS`] entry.
+    fn with_b1_constructor(method: &str, counts: &[(String, usize)]) -> Vec<(String, usize)> {
+        let mut counts = counts.to_vec();
+        if let Some((_, constructor)) = B1_CONSTRUCTORS.iter().find(|(m, _)| *m == method) {
+            counts.push(((*constructor).to_owned(), 1));
+        }
+        counts.sort();
+        counts
+    }
+
+    fn sorted(counts: &[(String, usize)]) -> Vec<(String, usize)> {
+        let mut counts = counts.to_vec();
+        counts.sort();
+        counts
+    }
+
     #[test]
     fn mod_boundary_matches_interpreter_and_blocks_privileged_calls() {
         if std::env::var_os("DECAF_H6_TEST_CHILD").is_none() {
@@ -2724,6 +2788,10 @@ mod tests {
                 "uncheckedIo" => Some("java.io.IOException: u"),
                 "hexFormat" => Some("0a0b"),
                 "crc32" => Some("1438416925"),
+                // Review round 9 (B1): the anonymous subclass's `super()` is `ThreadLocal()`,
+                // a JDK constructor no interpreter model answers, so the interpreter counts it;
+                // HotSpot runs the real (audited) constructor.
+                "threadLocalSub" => Some("y"),
                 _ => None,
             };
             let grade = if let Some(answer) = exact_answer {
@@ -2750,7 +2818,12 @@ mod tests {
                     equal,
                     "{method}: HotSpot {actual:?}, interpreter {baseline:?}"
                 );
-                assert_eq!(hotspot_counts, interpreter_counts, "{method}");
+                // Review round 9 (B1): see `B1_CONSTRUCTORS`.
+                assert_eq!(
+                    sorted(&interpreter_counts),
+                    with_b1_constructor(method, &hotspot_counts),
+                    "{method}"
+                );
                 "same"
             };
             assert!(refusals.is_empty(), "{method}: {refusals:?}");
@@ -3134,9 +3207,13 @@ mod tests {
                 assert_eq!(actual, Ok(Some("0".into())));
                 assert_eq!(hotspot_counts, [("java/util/Date#<init>()V".into(), 1)]);
                 assert!(matches!(reference, Ok(Value::Ref(Some(value))) if value == "0"));
+                // Review round 9 (B1): the interpreter counts the unmodelled `Date()` too.
                 assert_eq!(
                     interpreter_counts,
-                    [("java/util/Date#getTime()J".into(), 1)]
+                    [
+                        ("java/util/Date#<init>()V".into(), 1),
+                        ("java/util/Date#getTime()J".into(), 1)
+                    ]
                 );
                 assert!(refusals.is_empty());
                 continue;
@@ -3154,7 +3231,7 @@ mod tests {
                 if actual != Err(format!("decaf.rt.Refused: {}", refused_at(call)))
                     || refusals != [refused_at(call)]
                     || !matches!(&reference, Ok(Value::Ref(Some(text))) if text == expected)
-                    || hotspot_counts != interpreter_counts
+                    || sorted(&interpreter_counts) != with_b1_constructor(method, &hotspot_counts)
                     || hotspot_counts != [(call.to_owned(), 1)]
                 {
                     differences.push(format!("{method} (HotSpot refuses {call} at return): HotSpot {actual:?}, calls {hotspot_counts:?}, refusals {refusals:?}. Interpreter {reference:?}, calls {interpreter_counts:?}"));
@@ -3197,7 +3274,7 @@ mod tests {
                 // Where HotSpot refuses at an earlier call of the chain, the
                 // interpreter goes on to the call it refuses, which it counts: the
                 // operand count of `String.valueOf`, or `HttpClient#send`.
-                let mut expected_counts = hotspot_counts.clone();
+                let mut expected_counts = with_b1_constructor(method, &hotspot_counts);
                 if hotspot_refuses.is_some_and(|call| call != refused_by) {
                     expected_counts.push((refused_by.to_owned(), 1));
                     expected_counts.sort();
@@ -3215,7 +3292,7 @@ mod tests {
             if actual != Ok(Some(expected.into()))
                 || !matches!(&reference, Ok(Value::Ref(Some(text))) if text == expected)
                 || !refusals.is_empty()
-                || hotspot_counts != interpreter_counts
+                || sorted(&interpreter_counts) != with_b1_constructor(method, &hotspot_counts)
             {
                 differences.push(format!("{method}: HotSpot {actual:?}, calls {hotspot_counts:?}, refusals {refusals:?}. Interpreter {reference:?}, calls {interpreter_counts:?}"));
             }
@@ -3250,8 +3327,16 @@ mod tests {
                 "{method}: {actual:?}"
             );
             assert_eq!(bridge::with(|s| s.refusals.len()), before + 1, "{method}");
-            assert!(
-                delta(&baseline_before, interpreter.unknown_host_calls()).is_empty(),
+            // Review round 9 (B1): the interpreter no longer answers `new Timer()` silently;
+            // an unmodelled JDK constructor is counted (HotSpot refuses it outright).
+            let interpreter_counted: &[(String, usize)] = if method == "timer" {
+                &[("java/util/Timer#<init>()V".to_owned(), 1)]
+            } else {
+                &[]
+            };
+            assert_eq!(
+                delta(&baseline_before, interpreter.unknown_host_calls()),
+                interpreter_counted,
                 "{method}"
             );
             match method {

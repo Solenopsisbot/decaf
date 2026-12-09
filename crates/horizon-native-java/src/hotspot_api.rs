@@ -541,7 +541,6 @@ impl Runtime<'_, StdHost> {
 struct StreamTables {
     string_readers: BTreeMap<String, String>,
     reader_positions_unknown: BTreeSet<String>,
-    io_reader_errors: BTreeMap<String, usize>,
     io_stream_paths: BTreeMap<String, String>,
     io_stream_wraps: BTreeMap<String, String>,
     io_counted_streams: BTreeSet<String>,
@@ -561,7 +560,6 @@ macro_rules! stream_tables {
         $m!(
             string_readers,
             reader_positions_unknown,
-            io_reader_errors,
             io_stream_paths,
             io_stream_wraps,
             io_counted_streams,
@@ -642,7 +640,6 @@ impl Runtime<'_, StdHost> {
         let sink = format!("mem:{marker}");
         self.string_readers.remove(marker);
         self.reader_positions_unknown.remove(marker);
-        self.io_reader_errors.remove(marker);
         self.io_stream_paths.remove(marker);
         // Its link to what it wraps (a wrapped stream outlives its wrapper: the wrapper holds it).
         self.io_stream_wraps.remove(marker);

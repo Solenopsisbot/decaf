@@ -1752,13 +1752,27 @@ impl<H: Host> Runtime<'_, H> {
             name: r.name.clone(),
             descriptor: r.descriptor.clone(),
         };
-        if let Some(value) = self.invoke_io(&inner, Some(&wrapped), args, class, method)? {
-            return Ok(Some(value));
+        // Review round 9 (B4.1): the forwarded call is counted under `InputStream`, not under
+        // this filter's own member, so the dispatch gate (which compares this call's own
+        // counter) cannot see it. A counted primitive answer is refused here instead, as
+        // `io_count_filter_call` does: `0`/`false` is no byte or flag Java read.
+        let counted_before = self.host.counted_unknown_calls();
+        let value = match self.invoke_io(&inner, Some(&wrapped), args, class, method)? {
+            Some(value) => value,
+            None => match self.invoke_byte_streams(&inner, Some(&wrapped), args)? {
+                Some(value) => value,
+                None => self.host.invoke_instance(&inner, &wrapped, args)?,
+            },
+        };
+        if self.host.counted_unknown_calls() != counted_before
+            && matches!(
+                crate::result_descriptor(&r.descriptor).as_bytes().first(),
+                Some(b'I' | b'J' | b'Z' | b'B' | b'S' | b'C' | b'F' | b'D')
+            )
+        {
+            return Err(NativeError::UnknownValueUsed { call: inner });
         }
-        if let Some(value) = self.invoke_byte_streams(&inner, Some(&wrapped), args)? {
-            return Ok(Some(value));
-        }
-        self.host.invoke_instance(&inner, &wrapped, args).map(Some)
+        Ok(Some(value))
     }
 
     /// Count a filter-stream call the model does not answer (review round 7). A `void` result

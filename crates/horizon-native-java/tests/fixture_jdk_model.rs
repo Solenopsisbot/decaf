@@ -561,8 +561,13 @@ impl Fixture {
     }
 
     fn text(&self, method: &str) -> String {
+        self.text_counted(method).0
+    }
+
+    /// The probe's text and the host calls it counted.
+    fn text_counted(&self, method: &str) -> (String, Vec<(String, usize)>) {
         let mut host = self.jar.seed_host(StdHost::new());
-        match self
+        let text = match self
             .jar
             .invoke_method_with_args(
                 "demo/Probe",
@@ -576,7 +581,8 @@ impl Fixture {
         {
             Value::Ref(Some(text)) => text,
             other => panic!("{method} did not return a string: {other:?}"),
-        }
+        };
+        (text, host.unknown_host_calls())
     }
 }
 
@@ -591,8 +597,17 @@ fn class_typed_calls_reach_interface_defaults_and_receiver_overrides() {
 #[test]
 fn a_jar_reader_subclass_runs_its_own_read() {
     // The call site is `java/io/Reader.read()`; the JVM selects the override.
+    // Review round 9 (B1): the subclass's `super()` is `java.io.Reader()`, a JDK constructor no
+    // model answers, so it is counted; the mod's own object is not poisoned by it, so its
+    // overridden `read` still answers.
     let fixture = Fixture::build("reader");
-    assert_eq!(fixture.text("readerSubclass"), "abc");
+    assert_eq!(
+        fixture.text_counted("readerSubclass"),
+        (
+            "abc".to_owned(),
+            vec![("java/io/Reader#<init>()V".to_owned(), 1)]
+        )
+    );
 }
 
 #[test]

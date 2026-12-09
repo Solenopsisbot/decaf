@@ -17,9 +17,17 @@ use crate::{NativeJar, StdHost, Value};
 
 enum Outcome {
     Exact(&'static str),
+    /// JDK 25's exact text, reached after one counted call (`method`, `count` times) and no
+    /// other: review round 9 (B1) counts JDK constructors no model answers (including a mod
+    /// subclass's `super(...)` into one), while the identity methods on the object still
+    /// answer as Java does. Every row using it was `Exact` with no count before round 9.
+    ExactAfter(&'static str, &'static str, usize),
     Counted,
 }
 use Outcome::*;
+
+const CRC: &str = "java/util/zip/CRC32#<init>()V";
+const ADLER: &str = "java/util/zip/Adler32#<init>()V";
 
 fn java_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -112,22 +120,25 @@ fn jdk_objects_answer_as_java_25_or_count() {
         ("random_concat", Counted),
         ("random_contains", Exact(r#"false"#)),
         ("random_objects", Exact(r#"false"#)),
-        ("crc_equals", Exact(r#"false"#)),
-        ("crc_same", Exact(r#"truetrue"#)),
-        ("crc_other", Exact(r#"falsefalse"#)),
+        // Review round 9 (B1): `new CRC32()` and `new Adler32()` are JDK constructors no model
+        // answers, so every row that builds one counts each construction; the identity answers
+        // are still JDK 25's (a candidate to model later, as a pure value holder).
+        ("crc_equals", ExactAfter(r#"false"#, CRC, 2)),
+        ("crc_same", ExactAfter(r#"truetrue"#, CRC, 1)),
+        ("crc_other", ExactAfter(r#"falsefalse"#, CRC, 2)),
         ("crc_hash", Counted),
         ("crc_text", Counted),
         ("crc_concat", Counted),
-        ("crc_contains", Exact(r#"false"#)),
-        ("crc_objects", Exact(r#"false"#)),
-        ("adler_equals", Exact(r#"false"#)),
-        ("adler_same", Exact(r#"truetrue"#)),
-        ("adler_other", Exact(r#"falsefalse"#)),
+        ("crc_contains", ExactAfter(r#"false"#, CRC, 2)),
+        ("crc_objects", ExactAfter(r#"false"#, CRC, 2)),
+        ("adler_equals", ExactAfter(r#"false"#, ADLER, 2)),
+        ("adler_same", ExactAfter(r#"truetrue"#, ADLER, 1)),
+        ("adler_other", ExactAfter(r#"falsefalse"#, ADLER, 2)),
         ("adler_hash", Counted),
         ("adler_text", Counted),
         ("adler_concat", Counted),
-        ("adler_contains", Exact(r#"false"#)),
-        ("adler_objects", Exact(r#"false"#)),
+        ("adler_contains", ExactAfter(r#"false"#, ADLER, 2)),
+        ("adler_objects", ExactAfter(r#"false"#, ADLER, 2)),
         // `StringBuilder`: its own `toString` (modelled) and `compareTo` (counted); `Object.equals`.
         ("builder_equals", Exact(r#"false"#)),
         ("builder_same", Exact(r#"truetrue"#)),
@@ -147,31 +158,136 @@ fn jdk_objects_answer_as_java_25_or_count() {
         ("atomic_concat", Counted),
         ("atomic_contains", Exact(r#"false"#)),
         ("atomic_objects", Exact(r#"false"#)),
-        ("lock_equals", Exact(r#"false"#)),
-        ("lock_same", Exact(r#"truetrue"#)),
-        ("lock_other", Exact(r#"falsefalse"#)),
+        (
+            "lock_equals",
+            ExactAfter(
+                r#"false"#,
+                "java/util/concurrent/locks/ReentrantLock#<init>()V",
+                2,
+            ),
+        ),
+        (
+            "lock_same",
+            ExactAfter(
+                r#"truetrue"#,
+                "java/util/concurrent/locks/ReentrantLock#<init>()V",
+                1,
+            ),
+        ),
+        (
+            "lock_other",
+            ExactAfter(
+                r#"falsefalse"#,
+                "java/util/concurrent/locks/ReentrantLock#<init>()V",
+                2,
+            ),
+        ),
         ("lock_hash", Counted),
         ("lock_text", Counted),
         ("lock_concat", Counted),
-        ("lock_contains", Exact(r#"false"#)),
-        ("lock_objects", Exact(r#"false"#)),
-        ("joiner_equals", Exact(r#"false"#)),
-        ("joiner_same", Exact(r#"truetrue"#)),
-        ("joiner_other", Exact(r#"falsefalse"#)),
+        (
+            "lock_contains",
+            ExactAfter(
+                r#"false"#,
+                "java/util/concurrent/locks/ReentrantLock#<init>()V",
+                2,
+            ),
+        ),
+        (
+            "lock_objects",
+            ExactAfter(
+                r#"false"#,
+                "java/util/concurrent/locks/ReentrantLock#<init>()V",
+                2,
+            ),
+        ),
+        (
+            "joiner_equals",
+            ExactAfter(
+                r#"false"#,
+                "java/util/StringJoiner#<init>(Ljava/lang/CharSequence;)V",
+                2,
+            ),
+        ),
+        (
+            "joiner_same",
+            ExactAfter(
+                r#"truetrue"#,
+                "java/util/StringJoiner#<init>(Ljava/lang/CharSequence;)V",
+                1,
+            ),
+        ),
+        (
+            "joiner_other",
+            ExactAfter(
+                r#"falsefalse"#,
+                "java/util/StringJoiner#<init>(Ljava/lang/CharSequence;)V",
+                2,
+            ),
+        ),
         ("joiner_hash", Counted),
         ("joiner_text", Counted),
         ("joiner_concat", Counted),
-        ("joiner_contains", Exact(r#"false"#)),
-        ("joiner_objects", Exact(r#"false"#)),
+        (
+            "joiner_contains",
+            ExactAfter(
+                r#"false"#,
+                "java/util/StringJoiner#<init>(Ljava/lang/CharSequence;)V",
+                2,
+            ),
+        ),
+        (
+            "joiner_objects",
+            ExactAfter(
+                r#"false"#,
+                "java/util/StringJoiner#<init>(Ljava/lang/CharSequence;)V",
+                2,
+            ),
+        ),
         // `ZipEntry`: own `hashCode` and `toString`, `Object.equals`.
-        ("zipEntry_equals", Exact(r#"false"#)),
-        ("zipEntry_same", Exact(r#"truetrue"#)),
-        ("zipEntry_other", Exact(r#"falsefalse"#)),
+        (
+            "zipEntry_equals",
+            ExactAfter(
+                r#"false"#,
+                "java/util/zip/ZipEntry#<init>(Ljava/lang/String;)V",
+                2,
+            ),
+        ),
+        (
+            "zipEntry_same",
+            ExactAfter(
+                r#"truetrue"#,
+                "java/util/zip/ZipEntry#<init>(Ljava/lang/String;)V",
+                1,
+            ),
+        ),
+        (
+            "zipEntry_other",
+            ExactAfter(
+                r#"falsefalse"#,
+                "java/util/zip/ZipEntry#<init>(Ljava/lang/String;)V",
+                2,
+            ),
+        ),
         ("zipEntry_hash", Counted),
         ("zipEntry_text", Counted),
         ("zipEntry_concat", Counted),
-        ("zipEntry_contains", Exact(r#"false"#)),
-        ("zipEntry_objects", Exact(r#"false"#)),
+        (
+            "zipEntry_contains",
+            ExactAfter(
+                r#"false"#,
+                "java/util/zip/ZipEntry#<init>(Ljava/lang/String;)V",
+                2,
+            ),
+        ),
+        (
+            "zipEntry_objects",
+            ExactAfter(
+                r#"false"#,
+                "java/util/zip/ZipEntry#<init>(Ljava/lang/String;)V",
+                2,
+            ),
+        ),
         // BigDecimal bounded slice answers its direct value operations; the other JDK value types remain counted. BigDecimal same-object identity is exact, while jar subclass rows stay counted.
         ("decimal_equals", Exact(r#"true"#)),
         ("decimal_same", Exact(r#"truetrue"#)),
@@ -183,7 +299,14 @@ fn jdk_objects_answer_as_java_25_or_count() {
         ("decimal_objects", Counted),
         ("decimal_compare", Counted),
         ("integer_equals", Counted),
-        ("integer_same", Exact(r#"truetrue"#)),
+        (
+            "integer_same",
+            ExactAfter(
+                r#"truetrue"#,
+                "java/math/BigInteger#<init>(Ljava/lang/String;)V",
+                1,
+            ),
+        ),
         ("integer_other", Counted),
         ("integer_hash", Counted),
         ("integer_text", Counted),
@@ -192,7 +315,10 @@ fn jdk_objects_answer_as_java_25_or_count() {
         ("integer_objects", Counted),
         ("integer_compare", Counted),
         ("date_equals", Counted),
-        ("date_same", Exact(r#"truetrue"#)),
+        (
+            "date_same",
+            ExactAfter(r#"truetrue"#, "java/util/Date#<init>(J)V", 1),
+        ),
         ("date_other", Counted),
         ("date_hash", Counted),
         ("date_text", Counted),
@@ -201,7 +327,10 @@ fn jdk_objects_answer_as_java_25_or_count() {
         ("date_objects", Counted),
         ("date_compare", Counted),
         ("bits_equals", Counted),
-        ("bits_same", Exact(r#"truetrue"#)),
+        (
+            "bits_same",
+            ExactAfter(r#"truetrue"#, "java/util/BitSet#<init>()V", 1),
+        ),
         ("bits_other", Counted),
         ("bits_hash", Counted),
         ("bits_text", Counted),
@@ -209,7 +338,14 @@ fn jdk_objects_answer_as_java_25_or_count() {
         ("bits_contains", Counted),
         ("bits_objects", Counted),
         ("format_equals", Counted),
-        ("format_same", Exact(r#"truetrue"#)),
+        (
+            "format_same",
+            ExactAfter(
+                r#"truetrue"#,
+                "java/text/DecimalFormat#<init>(Ljava/lang/String;)V",
+                1,
+            ),
+        ),
         ("format_other", Counted),
         ("format_hash", Counted),
         ("format_text", Counted),
@@ -234,14 +370,49 @@ fn jdk_objects_answer_as_java_25_or_count() {
         ("entry_contains", Exact(r#"true"#)),
         ("entry_objects", Exact(r#"true"#)),
         // `DoubleAdder`: own `toString` (not modelled: counted), `Object.equals`.
-        ("adder_equals", Exact(r#"false"#)),
-        ("adder_same", Exact(r#"truetrue"#)),
-        ("adder_other", Exact(r#"falsefalse"#)),
+        (
+            "adder_equals",
+            ExactAfter(
+                r#"false"#,
+                "java/util/concurrent/atomic/DoubleAdder#<init>()V",
+                2,
+            ),
+        ),
+        (
+            "adder_same",
+            ExactAfter(
+                r#"truetrue"#,
+                "java/util/concurrent/atomic/DoubleAdder#<init>()V",
+                1,
+            ),
+        ),
+        (
+            "adder_other",
+            ExactAfter(
+                r#"falsefalse"#,
+                "java/util/concurrent/atomic/DoubleAdder#<init>()V",
+                2,
+            ),
+        ),
         ("adder_hash", Counted),
         ("adder_text", Counted),
         ("adder_concat", Counted),
-        ("adder_contains", Exact(r#"false"#)),
-        ("adder_objects", Exact(r#"false"#)),
+        (
+            "adder_contains",
+            ExactAfter(
+                r#"false"#,
+                "java/util/concurrent/atomic/DoubleAdder#<init>()V",
+                2,
+            ),
+        ),
+        (
+            "adder_objects",
+            ExactAfter(
+                r#"false"#,
+                "java/util/concurrent/atomic/DoubleAdder#<init>()V",
+                2,
+            ),
+        ),
         // `Exception`: `Throwable.toString` (modelled), `Object.equals`.
         ("exception_equals", Exact(r#"false"#)),
         ("exception_same", Exact(r#"truetrue"#)),
@@ -259,28 +430,99 @@ fn jdk_objects_answer_as_java_25_or_count() {
             ),
         ),
         ("sorted_decimal", Counted),
-        ("sub_random_equals", Exact(r#"falsefalse"#)),
+        (
+            "sub_random_equals",
+            ExactAfter(r#"falsefalse"#, "java/util/Random#<init>()V", 4),
+        ),
         ("sub_decimal_equals", Counted),
         ("sub_decimal_objects", Counted),
         ("as_object_equals", Exact(r#"true"#)),
         ("set_objects", Exact(r#"true"#)),
         ("set_equals", Exact(r#"true"#)),
         // Jar classes extending JDK classes outside the full rows (`Handler`, `EventObject`, `InheritableThreadLocal`, `RecursiveTask`): the `object` rows show `Object.equals`, so identity; `hashCode` an identity hash.
-        ("handler_equals", Exact(r#"false"#)),
-        ("handler_self", Exact(r#"truetruetrue"#)),
-        ("handler_objects", Exact(r#"falsefalse"#)),
+        (
+            "handler_equals",
+            ExactAfter(r#"false"#, "java/util/logging/Handler#<init>()V", 2),
+        ),
+        (
+            "handler_self",
+            ExactAfter(r#"truetruetrue"#, "java/util/logging/Handler#<init>()V", 1),
+        ),
+        (
+            "handler_objects",
+            ExactAfter(r#"falsefalse"#, "java/util/logging/Handler#<init>()V", 4),
+        ),
         ("handler_hash", Counted),
-        ("event_equals", Exact(r#"false"#)),
-        ("event_self", Exact(r#"truetruetrue"#)),
-        ("event_objects", Exact(r#"falsefalse"#)),
+        (
+            "event_equals",
+            ExactAfter(
+                r#"false"#,
+                "java/util/EventObject#<init>(Ljava/lang/Object;)V",
+                2,
+            ),
+        ),
+        (
+            "event_self",
+            ExactAfter(
+                r#"truetruetrue"#,
+                "java/util/EventObject#<init>(Ljava/lang/Object;)V",
+                1,
+            ),
+        ),
+        (
+            "event_objects",
+            ExactAfter(
+                r#"falsefalse"#,
+                "java/util/EventObject#<init>(Ljava/lang/Object;)V",
+                4,
+            ),
+        ),
         ("event_hash", Counted),
-        ("inheritable_equals", Exact(r#"false"#)),
-        ("inheritable_self", Exact(r#"truetruetrue"#)),
-        ("inheritable_objects", Exact(r#"falsefalse"#)),
+        (
+            "inheritable_equals",
+            ExactAfter(r#"false"#, "java/lang/InheritableThreadLocal#<init>()V", 2),
+        ),
+        (
+            "inheritable_self",
+            ExactAfter(
+                r#"truetruetrue"#,
+                "java/lang/InheritableThreadLocal#<init>()V",
+                1,
+            ),
+        ),
+        (
+            "inheritable_objects",
+            ExactAfter(
+                r#"falsefalse"#,
+                "java/lang/InheritableThreadLocal#<init>()V",
+                4,
+            ),
+        ),
         ("inheritable_hash", Counted),
-        ("task_equals", Exact(r#"false"#)),
-        ("task_self", Exact(r#"truetruetrue"#)),
-        ("task_objects", Exact(r#"falsefalse"#)),
+        (
+            "task_equals",
+            ExactAfter(
+                r#"false"#,
+                "java/util/concurrent/RecursiveTask#<init>()V",
+                2,
+            ),
+        ),
+        (
+            "task_self",
+            ExactAfter(
+                r#"truetruetrue"#,
+                "java/util/concurrent/RecursiveTask#<init>()V",
+                1,
+            ),
+        ),
+        (
+            "task_objects",
+            ExactAfter(
+                r#"falsefalse"#,
+                "java/util/concurrent/RecursiveTask#<init>()V",
+                4,
+            ),
+        ),
         ("task_hash", Counted),
     ];
     let mut failures = Vec::new();
@@ -300,6 +542,10 @@ fn jdk_objects_answer_as_java_25_or_count() {
         let ok = match outcome {
             Exact(expected) => {
                 answer.as_ref() == Ok(&Value::Ref(Some((*expected).into()))) && unknown.is_empty()
+            }
+            ExactAfter(expected, call, count) => {
+                answer.as_ref() == Ok(&Value::Ref(Some((*expected).into())))
+                    && unknown == [((*call).to_owned(), *count)]
             }
             Counted => !unknown.is_empty(),
         };

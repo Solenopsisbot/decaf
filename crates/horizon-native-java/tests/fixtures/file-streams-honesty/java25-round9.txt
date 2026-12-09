@@ -1,0 +1,47 @@
+oosFile=bytes[4]:ac,ed,00,05
+oosBaos=bytes[4]:ac,ed,00,05
+gzipOutFile=bytes[10]:1f,8b,08,00,00,00,00,00,00,ff
+gzipInFis=java.util.zip.ZipException:Not in GZIP format
+formatterFile=[]
+rafCreate=true
+scannerBadCharset=java.lang.IllegalArgumentException:java.nio.charset.UnsupportedCharsetException: NO_SUCH
+scannerPath=java.nio.file.NoSuchFileException:hon9/no-such.txt
+lnrNull=java.lang.NullPointerException:null
+lnrZero=java.lang.IllegalArgumentException:Buffer size <= 0
+pushbackZero=java.lang.IllegalArgumentException:size <= 0
+bosZero=java.lang.IllegalArgumentException:Buffer size <= 0
+charArrayNeg=java.lang.IllegalArgumentException:Negative initial size: -1
+fisFdNull=java.lang.NullPointerException:null
+fosFdNull=java.lang.NullPointerException:null
+pwStringNull=java.lang.NullPointerException:Cannot invoke "java.io.File.isInvalid()" because "file" is null
+pwFileNull=java.lang.NullPointerException:Cannot invoke "java.io.File.isInvalid()" because "file" is null
+pwStringNullCs=java.lang.NullPointerException:null
+swNeg=java.lang.IllegalArgumentException:Negative buffer size
+baosNeg=java.lang.IllegalArgumentException:Negative initial size: -1
+srNull=java.lang.NullPointerException:null
+baisNegOff=java.lang.ArrayIndexOutOfBoundsException:Index -1 out of bounds for length 3
+baisPastEnd=-7
+baisNegLen=-5
+baisSlice=20,0,-1
+swSized=hi
+srRead=113
+wsBuilder=hello
+wsAppendUtf16=bytes[4]:00,61,00,62
+nbrReady=true
+nbrSkip0=0
+nbrPrefix=aaaaa
+baosWriteArr=bytes[2]:41,42
+baosWrite80=bytes[1]:80
+psWrite80=bytes[1]:80
+psMix=bytes[3]:68,69,41
+bwNullStr=java.lang.NullPointerException:Cannot invoke "String.length()" because "str" is null
+swNullStr=null
+propsClosed=java.io.IOException:Stream Closed
+propsPartial=v
+baosWriteAscii=bytes[1]:41
+propsFresh=v
+wsAppendUtf8=ab
+dataMarkSupported=true
+plainFilterOpaque=3
+tokenizerLoop=1
+dosBaos=4

@@ -371,6 +371,45 @@ call before the interpreter sees it.
     model's behalf (`HostContext::record_unknown_host_call`) or a host-direct bridge call
     (`Door::Host`) that counted sets the file epoch unless it is file-inert, as the
     interpreter's own counted calls do.
+  - **Unmodelled JDK constructors are counted (review round 9).** `StdHost`'s fallback used to
+    answer every constructor no model handled with a clean `void`, so `new
+    GZIPInputStream(fis)` (which reads its header from `fis`), `new ObjectOutputStream(fos)`
+    (which writes one), `new Formatter(file)` (which truncates the file), `new
+    RandomAccessFile(f, "rw")` (which creates it), and every constructor's own operand checks
+    (`null`, a size <= 0) ran with no count, no poisoned stream and no epoch. Now every
+    constructor of a `java/`, `javax/`, `jdk/` or `sun/` class that reaches the fallback is
+    counted, with the usual effects (the stream it wraps poisoned, the epoch set). The two
+    empty base constructors, `Object()` and `Record()` (every record's `super()`), stay
+    answered: they leave nothing the host has not seen, and counting `Record()` would have
+    turned every answer after a record's construction into a count (~90% of what the rule
+    newly counted on the board and the real pack). HotSpot has no such fallback for mod
+    bytecode: a JDK constructor there runs for real when `Audited` passes it, and is refused
+    otherwise. The interpreted model session HotSpot runs reaches the same `StdHost`
+    fallback, so the rule applies to it too. A mod subclass's `super(..)` into a JDK stream
+    constructor (`class TextReader extends Reader`) is counted but does not poison the object:
+    it is the mod's, and its overrides are its own code. Where the interpreter counts such a
+    constructor and HotSpot runs it for real, the sandbox parity test lists the probe and its
+    one extra count in `B1_CONSTRUCTORS`; the answers and every other count still match.
+  - **The allow-list covers the in-memory constructors (review round 9).** The text-constructor
+    check runs once at the head of the dispatch chain (`io_text_constructor_gate`), and also
+    decides `StringWriter`, `ByteArrayOutputStream`, `StringReader` and
+    `ByteArrayInputStream`: a size that is not negative, a string that is not `null`, an
+    array the model holds, and a slice that starts inside the array with a length that is not
+    negative. A file named by `null` (`new PrintWriter((String) null)`) is counted, never a
+    dummy in-memory sink.
+  - **Modelled arms that cannot be exact are counted (review round 9).** `Files.writeString` of
+    a `CharSequence` that is not a `String`, or an `APPEND` under a charset other than UTF-8 or
+    onto bytes that are not valid UTF-8; `Files.newBufferedReader` over bytes that are not
+    valid UTF-8 (at open, as `FileReader`; JDK 25's 8192-byte buffer decides where its
+    exception lands); a byte above 0x7f or a byte array into a `ByteArrayOutputStream` or
+    `PrintStream` (their sinks keep text); a `null` string written to any writer but the two
+    encoders (each class answers its own way); `Properties.load` from a closed, counted or
+    already-read stream.
+  - **Every counted stream primitive is refused (review round 9).** Also on a JDK filter's
+    forwarded call (counted under `InputStream`), on the opaque-argument path (a mod's filter
+    reading into an opaque buffer), and on `StreamTokenizer.nextToken`. An in-memory sink
+    (`ByteArrayOutputStream`, `StringWriter`) is a stream the model follows, so a counted
+    wrapper around one poisons it.
   - `FileWriter` checks in the JDK's order: a negative length, then a null string (the JDK's
     helpful NPE text), then the range (`StringIndexOutOfBoundsException("Range [1, 11) out of
     bounds for length 3")`), then closed (`"Stream closed"`, lower case, unlike

@@ -1442,3 +1442,231 @@ fn round8_latin1_byte_array_and_scanner_directory_count() {
     round8_counts("baosLatin", "java/io/ByteArrayOutputStream#toByteArray()[B");
     round8_counts("scannerDir", "java/util/Scanner#<init>(Ljava/io/File;)V");
 }
+
+const ROUND9: &str = include_str!("fixtures/file-streams-honesty/demo/Round9.java");
+const ROUND9_ORACLE: &str = include_str!("fixtures/file-streams-honesty/java25-round9.txt");
+
+/// Review round 8's findings (round 9): run `demo.Round9.probe()` on a fresh host. Its text
+/// ("refused: ..." when Decaf refuses a counted value's use) and every counted call.
+fn round9(probe: &str) -> (String, Vec<(String, usize)>) {
+    let f =
+        javac_fixture::Fixture::build("file-streams-honesty-9", &[("demo/Round9.java", ROUND9)]);
+    let mut host = f.jar.seed_host(StdHost::new());
+    let text = match f.jar.invoke_method_with_args(
+        "demo/Round9",
+        probe,
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    ) {
+        Ok(value) => text(value),
+        Err(error) => format!("refused: {error}"),
+    };
+    (text, host.unknown_host_calls())
+}
+
+/// JDK 25's answer for `name` (java25-round9.txt).
+fn round9_oracle(name: &str) -> &'static str {
+    ROUND9_ORACLE
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no oracle line for {name}"))
+}
+
+/// Assert `probe` counted `call` (a prefix), and that whatever it answered is not JDK 25's
+/// answer given silently: the finding was a clean run on a wrong answer.
+fn round9_counts(probe: &str, call: &str) {
+    let (text, counted) = round9(probe);
+    assert!(times(&counted, call) >= 1, "{probe}: {text} {counted:?}");
+}
+
+/// Assert `probe` answers JDK 25's text with nothing counted (an allow-listed shape).
+fn round9_exact(probe: &str) {
+    let (text, counted) = round9(probe);
+    assert_eq!(text, round9_oracle(probe), "{probe}: {counted:?}");
+    assert_eq!(counted, vec![], "{probe}");
+}
+
+/// B1: a JDK constructor no model answers is counted (round 8: `StdHost`'s fallback answered
+/// each with a clean `void` and no count). The counted constructor's effects follow: the
+/// stream a counted `GZIPInputStream` wraps is poisoned (its `read` is counted), and a counted
+/// `Formatter(File)` or `RandomAccessFile(File, "rw")` sets the epoch (the file call after it
+/// is counted). JDK 25 answers each differently (java25-round9.txt).
+#[test]
+fn round9_jdk_constructors_no_model_answers_count() {
+    for (probe, call) in [
+        ("oosFile", "java/io/ObjectOutputStream#<init>("),
+        ("oosBaos", "java/io/ObjectOutputStream#<init>("),
+        ("gzipOutFile", "java/util/zip/GZIPOutputStream#<init>("),
+        ("gzipInFis", "java/util/zip/GZIPInputStream#<init>("),
+        (
+            "formatterFile",
+            "java/util/Formatter#<init>(Ljava/io/File;)V",
+        ),
+        ("rafCreate", "java/io/RandomAccessFile#<init>("),
+        (
+            "scannerBadCharset",
+            "java/util/Scanner#<init>(Ljava/io/InputStream;Ljava/lang/String;)V",
+        ),
+        (
+            "scannerPath",
+            "java/util/Scanner#<init>(Ljava/nio/file/Path;)V",
+        ),
+        (
+            "lnrNull",
+            "java/io/LineNumberReader#<init>(Ljava/io/Reader;)V",
+        ),
+        (
+            "lnrZero",
+            "java/io/LineNumberReader#<init>(Ljava/io/Reader;I)V",
+        ),
+        (
+            "pushbackZero",
+            "java/io/PushbackReader#<init>(Ljava/io/Reader;I)V",
+        ),
+        (
+            "bosZero",
+            "java/io/BufferedOutputStream#<init>(Ljava/io/OutputStream;I)V",
+        ),
+        ("charArrayNeg", "java/io/CharArrayWriter#<init>(I)V"),
+        (
+            "fisFdNull",
+            "java/io/FileInputStream#<init>(Ljava/io/FileDescriptor;)V",
+        ),
+        (
+            "fosFdNull",
+            "java/io/FileOutputStream#<init>(Ljava/io/FileDescriptor;)V",
+        ),
+    ] {
+        assert!(!round9_oracle(probe).is_empty());
+        round9_counts(probe, call);
+    }
+    round9_counts("gzipInFis", "java/io/FileInputStream#read()I");
+    round9_counts("formatterFile", "java/nio/file/Files#readString(");
+    round9_counts("rafCreate", "java/nio/file/Files#exists(");
+}
+
+/// B2: the allow-list (`io_text.rs`) takes no `null` file, and now gates the in-memory
+/// constructors too: a negative size, a `null` string, a `ByteArrayInputStream` slice that
+/// starts outside its array or has a negative length (JDK 25: NPE, IAE, AIOOBE, `available()`
+/// -7 and -5; round 8: opened, "hi", 0, -1, 10, 0, 0, uncounted).
+#[test]
+fn round9_constructors_outside_the_allow_list_count() {
+    for (probe, call) in [
+        (
+            "pwStringNull",
+            "java/io/PrintWriter#<init>(Ljava/lang/String;)V",
+        ),
+        ("pwFileNull", "java/io/PrintWriter#<init>(Ljava/io/File;)V"),
+        (
+            "pwStringNullCs",
+            "java/io/PrintWriter#<init>(Ljava/lang/String;Ljava/nio/charset/Charset;)V",
+        ),
+        ("swNeg", "java/io/StringWriter#<init>(I)V"),
+        ("baosNeg", "java/io/ByteArrayOutputStream#<init>(I)V"),
+        ("srNull", "java/io/StringReader#<init>(Ljava/lang/String;)V"),
+        ("baisNegOff", "java/io/ByteArrayInputStream#<init>([BII)V"),
+        ("baisPastEnd", "java/io/ByteArrayInputStream#<init>([BII)V"),
+        ("baisNegLen", "java/io/ByteArrayInputStream#<init>([BII)V"),
+    ] {
+        assert!(!round9_oracle(probe).is_empty());
+        round9_counts(probe, call);
+    }
+}
+
+/// B2's allow-listed shapes still answer JDK 25's text, uncounted: a slice inside its array, a
+/// sized `StringWriter`, a `StringReader` over a string.
+#[test]
+fn round9_allow_listed_memory_constructors_answer() {
+    for probe in ["baisSlice", "swSized", "srRead"] {
+        round9_exact(probe);
+    }
+}
+
+/// B3: modelled arms that answered wrongly, uncounted, in round 8 now count: `writeString` of
+/// a `StringBuilder` (wrote its marker) and an `APPEND` under UTF-16BE (re-encoded the lossy
+/// text); `Files.newBufferedReader` over malformed UTF-8 (threw from every method, where JDK 25
+/// answers `ready`, `skip(0)` and the lines before the bad byte); raw bytes into a
+/// `ByteArrayOutputStream` or a `PrintStream` (dropped, or written as UTF-8 text); a `null`
+/// string into a `BufferedWriter` or `StringWriter` (an empty write); `Properties.load` from a
+/// closed or partly read stream (read the whole file again).
+#[test]
+fn round9_modelled_arms_with_wrong_answers_count() {
+    for (probe, call) in [
+        (
+            "wsBuilder",
+            "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[",
+        ),
+        (
+            "wsAppendUtf16",
+            "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;",
+        ),
+        ("nbrReady", "java/nio/file/Files#newBufferedReader("),
+        ("nbrSkip0", "java/nio/file/Files#newBufferedReader("),
+        ("nbrPrefix", "java/nio/file/Files#newBufferedReader("),
+        ("baosWriteArr", "java/io/ByteArrayOutputStream#write([BII)V"),
+        ("baosWrite80", "java/io/ByteArrayOutputStream#write(I)V"),
+        ("psWrite80", "java/io/PrintStream#write(I)V"),
+        ("psMix", "java/io/PrintStream#write([BII)V"),
+        (
+            "bwNullStr",
+            "java/io/BufferedWriter#write(Ljava/lang/String;)V",
+        ),
+        (
+            "swNullStr",
+            "java/io/StringWriter#write(Ljava/lang/String;)V",
+        ),
+        (
+            "propsClosed",
+            "java/util/Properties#load(Ljava/io/InputStream;)V",
+        ),
+        (
+            "propsPartial",
+            "java/util/Properties#load(Ljava/io/InputStream;)V",
+        ),
+    ] {
+        assert!(!round9_oracle(probe).is_empty());
+        round9_counts(probe, call);
+    }
+}
+
+/// B3's exact neighbours still answer JDK 25's text, uncounted: an ASCII byte into a
+/// `ByteArrayOutputStream`, `Properties.load` from a fresh stream, a UTF-8 `APPEND`.
+#[test]
+fn round9_modelled_arms_keep_their_exact_answers() {
+    for probe in ["baosWriteAscii", "propsFresh", "wsAppendUtf8"] {
+        round9_exact(probe);
+    }
+}
+
+/// B4: three counted primitives that still answered `0`/`false` are refused: a JDK filter's
+/// forwarded `markSupported` (counted under `InputStream`, which the gate's own counter did
+/// not see), a mod filter's `read` into an opaque buffer (the opaque-argument path), and
+/// `StreamTokenizer.nextToken` (JDK 25: true, 3, 1; round 8: false, a loop to its cap, 0 ten
+/// times). Each is counted once: no loop spins on it.
+#[test]
+fn round9_counted_stream_primitives_refuse() {
+    for (probe, call) in [
+        ("dataMarkSupported", "java/io/InputStream#markSupported()Z"),
+        ("plainFilterOpaque", "demo/Round9$PlainFilter#read([B)I"),
+        ("tokenizerLoop", "java/io/StreamTokenizer#nextToken()I"),
+    ] {
+        assert!(!round9_oracle(probe).is_empty());
+        let (text, counted) = round9(probe);
+        assert!(
+            text.starts_with(&format!(
+                "refused: unknown value from counted host call {call} was used"
+            )),
+            "{probe}: {text} {counted:?}"
+        );
+        assert_eq!(times(&counted, call), 1, "{probe}: {counted:?}");
+    }
+}
+
+/// Non-blocking 1: an in-memory sink a counted wrapper writes into is poisoned: its `size`
+/// is counted (JDK 25: 4; round 8: 0, answered).
+#[test]
+fn round9_in_memory_sink_under_a_counted_wrapper_counts() {
+    round9_counts("dosBaos", "java/io/ByteArrayOutputStream#size()I");
+}

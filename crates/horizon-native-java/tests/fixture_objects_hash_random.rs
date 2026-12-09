@@ -37,7 +37,15 @@ fn normal_rows() {
 fn unseeded_is_counted() {
     let (a, u) = invoke(&fixture(), "unseededRandom");
     assert_eq!(a, "0");
-    assert_eq!(u, vec![("java/util/Random#nextInt(I)I".into(), 1)]);
+    // Review round 9 (B1): `new Random()` (seeded from the clock) is a JDK constructor no model
+    // answers, so it is counted too.
+    assert_eq!(
+        u,
+        vec![
+            ("java/util/Random#<init>()V".into(), 1),
+            ("java/util/Random#nextInt(I)I".into(), 1)
+        ]
+    );
 }
 #[test]
 fn ranged_random_is_counted() {

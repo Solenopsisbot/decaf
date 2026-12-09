@@ -19,3 +19,7 @@ Review round 8 counts a FileReader / InputStreamReader over bytes that are not v
 construction, so the test runs `answered()` (the capture minus those cells; the test derives
 the expected text from `java25.txt`) and pins the counts with `malformedReaders()`. `rows()` is
 unchanged and is still what the capture recipe above prints.
+
+Review round 9 counts `Files.newBufferedReader(Path)` over bytes that are not valid UTF-8 at
+open as well (it used to answer by recording the decode error and throwing it on the first
+read), so `buffered` joins the counted kinds in `answered()` and `malformedReaders()`.

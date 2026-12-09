@@ -408,7 +408,12 @@ pub(crate) fn read_only_file_member(owner: &str, name: &str) -> bool {
 /// takes all of `java.util.zip` (`Adler32`, `CRC32` and `Deflater` are no streams).
 fn stream_type(class: &str) -> bool {
     class.starts_with("java/nio/channels/")
-        || matches!(class, "java/util/Scanner" | "java/io/RandomAccessFile")
+        // Review round 9 (B4.3): `StreamTokenizer.nextToken` reads its reader like a stream
+        // (`while (st.nextToken() != TT_EOF)` spins on a counted `0`).
+        || matches!(
+            class,
+            "java/util/Scanner" | "java/io/RandomAccessFile" | "java/io/StreamTokenizer"
+        )
         || ((class.starts_with("java/io/")
             || class.starts_with("java/util/zip/")
             || class.starts_with("java/util/jar/"))
@@ -767,7 +772,13 @@ impl<H: Host> Runtime<'_, H> {
             && stream_class(&r.owner)
             && let Some(marker) = receiver.and_then(expect_ref)
         {
-            self.io_counted_streams.insert(marker.clone());
+            // Review round 9 (B1): a mod's subclass reaches a JDK stream constructor through its
+            // own `super(..)` (`class TextReader extends Reader`). The object is the mod's, and
+            // its overrides are its own code: it is no stream the model lost. Only an object of
+            // a JDK class is.
+            if !self.io_mod_class_marker(marker) {
+                self.io_counted_streams.insert(marker.clone());
+            }
             // Review round 6 (R5-H5): a stream the model follows, handed to a counted stream
             // constructor (`GZIPInputStream(fis)`), feeds a wrapper Java reads ahead through:
             // it and its file are no longer the model's.
