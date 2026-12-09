@@ -3435,6 +3435,8 @@ mod tests {
             "fabric_aliases",
             "fabric_origins",
             "fabric_exact",
+            // realpack-r7: the serial of the last exact `findPath`/`getPath` answer.
+            "fabric_exact_paths",
             "fabric_resolution_errors",
             "real_fabric_selection",
             "loaded_nested_hashes",
