@@ -1334,6 +1334,62 @@ DIVERGENT 37, INTERPRETER_CENSUS_BUG 1, UNSTABLE 0.
 | `IntProviders#codec` in worldweaver's `CherryFoliagePlacerMixin` | bclib, betterend, betternether, worldweaver | gamemodels |
 | Reflection or module access into a library: `Field#setAccessible`, `MethodHandles#privateLookupIn`, `Module#addReads` | c2me, do-a-barrel-roll, axiom, subtle-effects, servercore | refused by design: no exact answer |
 
+#### On `06595eef6` (realpack-r5b)
+
+*Branch `hotspot-realpack-r5`, code commit `8860f8649`: realpack-r5 plus the fixes from its review, below. Same
+agentbox host class, same pinned jars and shims, 2026-12-10, untimed. `hotspot` has not moved (`06595eef6`), so the
+r5 files above are the "before". Raw results: `verdicts-r5b.json`, `greedy-r5b.json`,
+`vanilla/verdicts-settled-r5b.json`, `vanilla/greedy-settled-r5b.json`, `vanilla/report-settled-r5b.json`.*
+
+**What changed** ([fabric.md](fabric.md), "`getEntrypointContainers`"; [sandbox.md](sandbox.md), "Logging"):
+- `getEntrypoint()` builds every instance with `getDeclaredConstructor().newInstance()` from another package and loader,
+  a lifecycle stage type's included, so 0.20.1's access checks apply. Every failure refuses (a class or constructor that
+  is not public, a constructor that throws, a null type).
+- The rows `Entrypoints` reads carry the adapter the declaration names. `"kotlin"` and every other non-default
+  adapter refuse.
+- Both queries return `Collections.emptyList()` for a key no mod declares, a null key included. `getEntrypoints` now
+  goes through the same `getOrCreate` steps for any requested type. Before, it refused every type but the stage
+  interface.
+- A container is a bare object of the production `EntrypointContainerImpl` shim, not a JDK proxy, and the mod
+  loader rewrites calls to its three methods.
+- The custom-values map answers `get`/`containsKey` only for a `String` or `null` key, and a built-in's map is the
+  JDK's `Collections.emptyMap()`.
+- The root JUL handler's `ErrorManager` reports to the contained stderr. The loader instance is pinned for the session.
+
+| | realpack-r5 | realpack-r5b |
+|---|---:|---:|
+| settled 198: clean / hollow / partial / refused | 25 / 21 / 99 / 16 | 25 / 21 / 99 / 16 |
+| settled 198: largest greedy-bootable subset | 172 | **172** (same set) |
+| 200-pack: verdicts clean / hollow / partial / refused / no-entrypoint | 25 / 21 / 101 / 31 / 22 | 25 / 21 / 101 / 31 / 22 |
+| 200-pack: entrypoints / failed / counted (sum over per-mod runs) | 225 / 122 / 787 | 225 / **116** / 787 |
+| 200-pack: greedy subset | 174 | **174** (same set) |
+| one launch of the 174 kept: entrypoints / failed / counted / bridge refusals | 182 / 114 / 625 / 41 | 182 / **108** / 625 / **35** |
+
+**No verdict moved; two mods get further.**
+- cardinal-components-api goes from 7 failed entrypoints to 1. Its component plugins are found through
+  `getEntrypointContainers`. The one left is `StaticItemComponentPlugin::INSTANCE`, a field value the lifecycle does
+  not model; earlier failures used to hide it.
+- libjf gets past `getEntrypoints(libjf:coprocess, CoProcess)`, which used to refuse its non-stage type, and now stops
+  on a counted `V1ModMetadata#getProvides()`.
+- rechiseled's first stop reads the same with a different detail.
+
+The single launch of all 198 is unchanged (refused at selection, 229 entrypoints declared, 56 counted). Its
+resolve-only step printed `unparsable` in this run; that was not investigated.
+
+**The parity board** on `8860f8649` is identical to realpack-r5's: MATCH 11, HOTSPOT_UNVERIFIED 8, HOTSPOT_WORSE 5,
+NOT_REACHED 8, DIVERGENT 37, INTERPRETER_CENSUS_BUG 1, UNSTABLE 0.
+
+**Review items not done** (realpack-r5 review, non-blocking):
+- NB4: a call on a `net.fabricmc.loader.FabricLoader`-typed receiver (`INVOKEVIRTUAL`, legacy
+  `FabricLoader.INSTANCE.getEntrypointContainers`) is not rewritten. It reaches the host, whose `getEntrypoint()` is
+  counted.
+- NB6: `V1ModMetadata#getCustomValue(null)` and `containsCustomValue(null)` stay counted.
+- NB7: `hostContainers` is keyed per query, not per loader object. The rewrite replaces every interface call,
+  whatever the receiver, so a mod's own `FabricLoader` implementation passed to it would share the cached host lists
+  with the real loader.
+- NB2's clearing of per-launch state in `Entrypoints.open` has no test. `decaf-hotspot` runs one launch per process
+  (`main.rs`), and no harness runs two Fabric launches in one JVM.
+
 ### Reproduce
 
 ```
