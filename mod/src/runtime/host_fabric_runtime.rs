@@ -246,6 +246,10 @@ pub(crate) fn payload_type_and_codec() -> Value {
     ))
 }
 
+pub(crate) fn payload_type_and_codec_class(_key: &str) -> &str {
+    PAYLOAD_TYPE_AND_CODEC
+}
+
 fn type_and_codec_instance_of(_: &str, wanted: &str, _: &dyn ClassHierarchy) -> Option<bool> {
     Some(matches!(
         wanted,

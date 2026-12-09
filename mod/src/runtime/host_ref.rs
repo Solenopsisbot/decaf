@@ -2340,7 +2340,7 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::PayloadTypeAndCodec,
         tag: "ptac",
-        class: ClassRule::Fixed(crate::runtime::host_fabric_runtime::PAYLOAD_TYPE_AND_CODEC),
+        class: ClassRule::FromKey(crate::runtime::host_fabric_runtime::payload_type_and_codec_class),
         // Every register/registerLarge call allocates a fresh serial: one serial, one object.
         canonical: always_canonical,
         methods: &crate::runtime::host_fabric_runtime::PAYLOAD_TYPE_AND_CODEC_METHODS,
