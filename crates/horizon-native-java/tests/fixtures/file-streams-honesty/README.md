@@ -44,3 +44,12 @@ rm -rf hon7 && mkdir -p config mods
 "$J/javac" --release 21 demo/Round7.java R7Default.java
 "$J/java" -cp . demo.Round7 && "$J/java" -cp . R7Default
 ```
+
+`Round8.java` is review round 8 (Reader/Writer constructor shapes outside the allow-list,
+malformed UTF-8 readers, counted read loops, a counted reader over a jar resource, a Latin-1
+writer's byte array, a `Scanner` over a directory). Each prints `probe=answer`, the lines of
+`java25-round8.txt`; `r8.txt` ("abc") must be on the class path.
+```sh
+rm -rf hon8 && mkdir -p config && printf abc > r8.txt
+"$J/javac" --release 21 demo/Round8.java && "$J/java" -cp . demo.Round8
+```

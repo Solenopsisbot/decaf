@@ -340,6 +340,37 @@ call before the interpreter sees it.
     from the OS. So is an unseeded path outside the modelled directories.
   - A `FileReader` with a charset other than UTF-8 is counted. After `close`, `read`, `ready`
     and `skip` throw `IOException("Stream closed")`.
+  - **Text constructors, by allow-list (review round 8).** In the interpreter one check
+    (`io_text.rs`, `Runtime::io_text_constructor_allowed`) decides every `FileReader`,
+    `InputStreamReader`, `BufferedReader`, `FileWriter`, `PrintWriter`, `OutputStreamWriter`,
+    `BufferedWriter` and `PrintStream` constructor before its model runs, and counts every
+    shape it does not list: only the owner's listed descriptors; a buffer size above zero; a
+    charset that is a `Charset` object (never a name, an encoder or `null`), exactly UTF-8 for
+    a reader and one the writer model encodes exactly for a writer, or the model's own UTF-8
+    `CharsetDecoder`; a wrapped writer or stream that is a model sink of the JDK's own class
+    (never `null` or a mod's `Writer`, whose `write` a model sink would never call); a wrapped
+    reader or stream that the model holds the text of; and, for every reader, bytes that are
+    valid UTF-8. The model reads malformed bytes one replacement character per byte, where
+    JDK 25 replaces each malformed sequence (`F0 90 80 61` is two characters in Java), so a
+    reader over them is counted. Valid UTF-8, a literal U+FFFD included, decodes the same under
+    every error action and is answered. The source is checked without being read, so a
+    counted reader leaves a jar resource undrained. A new constructor or charset entry point
+    is counted until it is listed. The `Files` readers take their charset through the same
+    rule. A `ByteArrayOutputStream`'s bytes, or size, under a writer charset other than UTF-8
+    are counted (its sink keeps text), and so is a `Scanner` over a directory (the OS's
+    `FileNotFoundException` text).
+  - **Counted primitives are refused (review round 8).** A counted stream or reader call with
+    a primitive result (`read`, `skip`, `available`, `ready`, `transferTo`, `readInt`), on a
+    stream class, on `DataInput`/`ObjectInput`/`Readable`, or on a receiver whose class (or a
+    mod subclass's JDK base) is a stream class, is refused where every dispatched answer
+    converges (`finish_invoke_dispatch`), as HotSpot's `FileStreams.call` refuses it: the
+    host's neutral `0` passed for a byte count Java never gave, and `while ((n = in.read(b))
+    != -1)` spun on it. Counted `Files` predicates (`exists`) still answer `false`; they are
+    counted, and no loop waits on them.
+  - **Every counted call sets the epoch (review round 8).** A call HotSpot counts on the
+    model's behalf (`HostContext::record_unknown_host_call`) or a host-direct bridge call
+    (`Door::Host`) that counted sets the file epoch unless it is file-inert, as the
+    interpreter's own counted calls do.
   - `FileWriter` checks in the JDK's order: a negative length, then a null string (the JDK's
     helpful NPE text), then the range (`StringIndexOutOfBoundsException("Range [1, 11) out of
     bounds for length 3")`), then closed (`"Stream closed"`, lower case, unlike

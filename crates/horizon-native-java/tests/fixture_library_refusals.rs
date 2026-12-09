@@ -867,6 +867,9 @@ impl Host for Tracing {
     fn resource_stream_bytes(&mut self, marker: &str, limit: Option<usize>) -> Option<Vec<u8>> {
         Host::resource_stream_bytes(&mut self.inner, marker, limit)
     }
+    fn resource_stream_peek(&self, marker: &str) -> Option<Vec<u8>> {
+        Host::resource_stream_peek(&self.inner, marker)
+    }
     fn note_content_builder(&mut self, event: ContentBuilderEvent) {
         Host::note_content_builder(&mut self.inner, event)
     }

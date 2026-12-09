@@ -144,6 +144,7 @@ mod heap;
 mod hook_shapes;
 mod interface_mixins;
 mod io_epoch;
+mod io_text;
 pub use interface_mixins::MixinInterfacePlan;
 pub use io_epoch::{JDK_DATA_CLASSES, OperandTier, option_allowed};
 mod bootstrap_constants;
@@ -3764,6 +3765,14 @@ pub trait Host {
     /// read through this query, which drains the bytes a `read` call would
     /// consume. A host that keeps no stream table keeps the default.
     fn resource_stream_text(&mut self, _marker: &str) -> Option<String> {
+        None
+    }
+
+    /// The bytes [`Self::resource_stream_text`] would drain from a bounded input-stream
+    /// marker the host holds, without consuming them (review round 7: a reader constructor
+    /// checks its source before it decides to answer or count). A host that keeps no stream
+    /// table keeps the default.
+    fn resource_stream_peek(&self, _marker: &str) -> Option<Vec<u8>> {
         None
     }
 
@@ -10658,6 +10667,11 @@ impl Host for StdHost {
             "java/util/Collections$SingletonList",
             vec![path_value(path)],
         ))
+    }
+
+    fn resource_stream_peek(&self, marker: &str) -> Option<Vec<u8>> {
+        let (bytes, index) = self.resource_streams.get(marker)?;
+        Some(bytes[(*index).min(bytes.len())..].to_vec())
     }
 
     fn resource_stream_text(&mut self, marker: &str) -> Option<String> {
@@ -36171,6 +36185,16 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// The sink a modelled writer marker appends into.
+    /// Review round 7 (non-blocking 3): whether the in-memory sink `marker` writes into
+    /// holds text a writer encodes with a charset other than UTF-8 (an `OutputStreamWriter`
+    /// over a `ByteArrayOutputStream` with `ISO_8859_1`). The sink keeps text, so its bytes
+    /// are only its UTF-8 reading: a byte view of it is counted.
+    fn io_sink_not_utf8(&self, marker: &str) -> bool {
+        self.io_sink_key(marker)
+            .and_then(|key| self.io_writer_charsets.get(&key))
+            .is_some_and(|charset| charset != "UTF-8")
+    }
+
     fn io_sink_key(&self, marker: &str) -> Option<String> {
         if let Some(key) = self.io_writer_sinks.get(marker) {
             return Some(key.clone());
@@ -37563,11 +37587,11 @@ impl<H: Host> Runtime<'_, H> {
         descriptor: &str,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
+        // Review round 8: the one charset rule (`io_text::io_charset_allowed`), for a reader.
         if descriptor.contains("Ljava/nio/charset/Charset;")
-            && !matches!(
-                args.get(1),
-                Some(Value::Ref(Some(charset))) if charset == "charset/UTF-8"
-            )
+            && !args
+                .get(1)
+                .is_some_and(|charset| self.io_charset_allowed(charset, true))
         {
             return self.host.unknown_operand_call(r).map(Some);
         }
@@ -37710,6 +37734,14 @@ impl<H: Host> Runtime<'_, H> {
                 expect_ref(receiver).or_else(|| host_service::stream_marker(receiver))
             })
             .cloned();
+        // Review round 8 (F1, F2): one allow-list for every text constructor below.
+        if r.name == "<init>"
+            && receiver_marker.is_some()
+            && io_text::TEXT_CONSTRUCTORS.contains(&r.owner.as_str())
+            && !self.io_text_constructor_allowed(r, args)
+        {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         match r.owner.as_str() {
             "java/util/Scanner" => {
                 let Some(marker) = receiver_marker else {
@@ -37741,6 +37773,12 @@ impl<H: Host> Runtime<'_, H> {
                             return Ok(None);
                         };
                         let key = host_path::sandbox_canonical(&path);
+                        // Review round 7 (non-blocking 4): a directory has an (empty) entry in
+                        // `io_file_bytes`, and JDK 25's `FileNotFoundException` for it carries
+                        // the OS's text ("(Is a directory)" on Linux): counted.
+                        if self.file_kind(&key) == file_attributes::FileKind::Directory {
+                            return self.host.unknown_operand_call(r).map(Some);
+                        }
                         let Some(bytes) = self.io_file_bytes.get(&key) else {
                             // `FileInputStream` names the `File`'s path as written, not the
                             // absolute path (review round 3: the probe's relative path).
@@ -38550,11 +38588,9 @@ impl<H: Host> Runtime<'_, H> {
                 let Some(path) = args.first().and_then(|value| self.io_path_of(value)) else {
                     return Ok(None);
                 };
-                // The reader decodes UTF-8 only: another charset is counted, never decoded
-                // as UTF-8 (`FileReader(f, ISO_8859_1)` reads 0xE9 as 233, not U+FFFD).
-                if let Some(counted) = self.io_reject_non_utf8_charset(r, &r.descriptor, args)? {
-                    return Ok(Some(counted));
-                }
+                // The reader decodes UTF-8 only, and only valid UTF-8: another charset, or a
+                // file whose bytes are not UTF-8, was counted before this arm
+                // (`io_text::io_text_constructor_allowed`).
                 if let Some(counted) = self.io_open_for_read_checks(r, &path)? {
                     return Ok(Some(counted));
                 }
@@ -38581,36 +38617,11 @@ impl<H: Host> Runtime<'_, H> {
                     // stream (#257's review); any other operand is not ours.
                     None => return null_reader_operand(args),
                 };
-                // Review round 7 (B5): the reader decodes UTF-8 only. A `Charset` other than
-                // UTF-8 is counted, as for `FileReader`; so is a charset *name* or a
-                // `CharsetDecoder` (JDK 25 resolves the name, and the decoder may be a mod's).
-                // The default charset is UTF-8 on JDK 18+ (JEP 400).
-                //
-                // The model's own UTF-8 `CharsetDecoder` (`charset_decoder.rs`, night-config's
-                // parser) is answered while the text decoded cleanly: then its error actions
-                // never act. Text holding a U+FFFD may be a malformed byte the model replaced
-                // where a `REPORT` decoder throws `MalformedInputException`, so it is counted.
-                let model_utf8_decoder = r.descriptor
-                    == "(Ljava/io/InputStream;Ljava/nio/charset/CharsetDecoder;)V"
-                    && args
-                        .get(1)
-                        .and_then(expect_ref)
-                        .is_some_and(|decoder| decoder.starts_with("charset-decoder/UTF-8/"))
-                    && !text.contains('\u{FFFD}')
-                    && !args
-                        .first()
-                        .and_then(expect_ref)
-                        .is_some_and(|stream| self.io_reader_errors.contains_key(stream));
-                if r.descriptor != "(Ljava/io/InputStream;)V" && !model_utf8_decoder {
-                    if r.descriptor != "(Ljava/io/InputStream;Ljava/nio/charset/Charset;)V" {
-                        return self.host.unknown_operand_call(r).map(Some);
-                    }
-                    if let Some(counted) =
-                        self.io_reject_non_utf8_charset(r, &r.descriptor, args)?
-                    {
-                        return Ok(Some(counted));
-                    }
-                }
+                // Review rounds 7 and 8 (B5, F1, F2): the descriptor, the charset or decoder
+                // and the source's bytes were checked before this arm
+                // (`io_text::io_text_constructor_allowed`), so the stream above is read only
+                // once the reader is answered (non-blocking 2: a counted reader leaves a jar
+                // resource undrained).
                 if let Some(stream) = args.first().and_then(expect_ref).cloned() {
                     self.io_link_wrapper(&marker, &stream);
                 }
@@ -39058,13 +39069,13 @@ impl<H: Host> Runtime<'_, H> {
                         Value::Ref(Some(self.io_sink_text(&marker)))
                     }
                     ("toByteArray", "()[B") => {
-                        if self.counted_io_sink(&marker) {
+                        if self.counted_io_sink(&marker) || self.io_sink_not_utf8(&marker) {
                             return self.counted_unknown(r).map(Some);
                         }
                         self.io_bytes_array(self.io_sink_text(&marker).into_bytes())
                     }
                     ("size", "()I") => {
-                        if self.counted_io_sink(&marker) {
+                        if self.counted_io_sink(&marker) || self.io_sink_not_utf8(&marker) {
                             return self.counted_unknown(r).map(Some);
                         }
                         Value::Int(self.io_sink_text(&marker).len() as i32)
@@ -44903,6 +44914,15 @@ impl<H: Host> Runtime<'_, H> {
             );
         }
         self.invalidate_static_graph_after_known_call(unknown_before, args);
+        // Review round 7 (F3): a counted stream or reader call with a primitive result
+        // (`read`, `skip`, `available`, `ready`, `transferTo`, `readInt`) has no placeholder:
+        // the host's neutral `0` would pass for a byte count Java never gave, and
+        // `while ((n = in.read(b)) != -1)` spins on it. It is refused here, where every
+        // dispatched answer converges (the file gate, the filter and stream models, a mod
+        // subclass's JDK body), as HotSpot's `FileStreams.call` refuses it.
+        if !jar_body && method_counted && self.io_refuses_counted_primitive(r, taint_receiver) {
+            return Err(NativeError::UnknownValueUsed { call: r.clone() });
+        }
         let value = self.mark_counted_dispatch_result(r, jar_body, unknown_before, value);
         let value = self.materialize_host_value(value);
         // No JDK or library API answers a `null` Optional: a host

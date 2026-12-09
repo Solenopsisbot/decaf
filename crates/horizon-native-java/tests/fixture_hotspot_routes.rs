@@ -468,3 +468,167 @@ fn file_streams_stay_open_across_collection_points() {
         "{published:?}"
     );
 }
+
+/// Review round 7 (F4, F5): a session seeded with the game's config directory and two files
+/// written through the session's own `FileOutputStream`s (`p` holds `p`, `other` holds `o`).
+mod round8_streams {
+    use super::*;
+    use horizon_native_java::Host;
+    use horizon_native_java::hotspot_api::{HostContext, HostSession};
+
+    pub(super) const P: &str = "config/r8-p.bin";
+    pub(super) const OTHER: &str = "config/r8-other.bin";
+    const OUTPUT: &str = "java/io/FileOutputStream";
+    const INPUT: &str = "java/io/FileInputStream";
+
+    fn member(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    pub(super) fn session() -> HostSession {
+        let mut session = HostSession::new(
+            NativeJar::default(),
+            StdHost::new(),
+            Arc::new(Routes::default()),
+        );
+        session
+            .with_host_io(|host| {
+                let (paths, files, bytes, mut dirs) = host.persistent_io_state();
+                dirs.insert("/horizon/game/config".to_owned());
+                host.store_persistent_io_state(paths, files, bytes, dirs)
+            })
+            .unwrap()
+            .unwrap();
+        {
+            let mut ctx = session.enter();
+            for (path, byte) in [(P, 112), (OTHER, 111)] {
+                let out = ctx.allocate(OUTPUT).unwrap();
+                ctx.retain(&out);
+                ctx.call_member(
+                    Access::Constructor,
+                    member(OUTPUT, "<init>", "(Ljava/lang/String;)V"),
+                    Some(&out),
+                    &[Value::Ref(Some(path.into()))],
+                )
+                .unwrap();
+                ctx.call_member(
+                    Access::Virtual,
+                    member(OUTPUT, "write", "(I)V"),
+                    Some(&out),
+                    &[Value::Int(byte)],
+                )
+                .unwrap();
+                ctx.call_member(
+                    Access::Virtual,
+                    member(OUTPUT, "close", "()V"),
+                    Some(&out),
+                    &[],
+                )
+                .unwrap();
+                ctx.forget_stream(&out);
+            }
+            assert_eq!(ctx.host().unknown_host_call_count(), 0);
+        }
+        session
+    }
+
+    /// A `FileInputStream` over `path`, constructed in `ctx`: `(stream, counts the open added)`.
+    pub(super) fn open(ctx: &mut HostContext<'_, '_>, path: &str) -> (Value, usize) {
+        let before = ctx.host().unknown_host_call_count();
+        let stream = ctx.allocate(INPUT).unwrap();
+        ctx.retain(&stream);
+        let _ = ctx.call_member(
+            Access::Constructor,
+            member(INPUT, "<init>", "(Ljava/lang/String;)V"),
+            Some(&stream),
+            &[Value::Ref(Some(path.into()))],
+        );
+        let added = ctx.host().unknown_host_call_count() - before;
+        (stream, added)
+    }
+
+    pub(super) fn read(ctx: &mut HostContext<'_, '_>, stream: &Value) -> Value {
+        ctx.call_member(
+            Access::Virtual,
+            member(INPUT, "read", "()I"),
+            Some(stream),
+            &[],
+        )
+        .unwrap()
+    }
+}
+
+/// Review round 7 (F4, B8): a reader Java collects before it was closed (`forget_stream`, as
+/// the sandbox does when the stand-in's phantom reference is enqueued) leaves its file unknown:
+/// a later open of it is counted, exactly as while the reader was open (rule 4), so the answer
+/// does not depend on when the collector runs. Its sibling still answers. No epoch is involved.
+/// Round 6 closed the collected reader and answered the reopen ("p" again).
+#[test]
+fn a_reader_collected_open_leaves_its_file_unknown_and_its_sibling_answered() {
+    use round8_streams::*;
+    let mut session = session();
+    let mut ctx = session.enter();
+    let (leaked, added) = open(&mut ctx, P);
+    assert_eq!(added, 0);
+    assert_eq!(read(&mut ctx, &leaked), Value::Int(112));
+    ctx.forget_stream(&leaked);
+    let (_, added) = open(&mut ctx, P);
+    assert_eq!(
+        added, 1,
+        "the reopen of the collected reader's file is counted"
+    );
+    let (other, added) = open(&mut ctx, OTHER);
+    assert_eq!(added, 0, "the sibling file still answers");
+    assert_eq!(read(&mut ctx, &other), Value::Int(111));
+}
+
+/// Review round 7 (F4, B8): a stand-in whose constructor was counted registers no open file
+/// (`register_counted_stream`), so whether a later call naming its file is counted does not
+/// wait for Java to collect it: the sandbox marks the file unknown when it counts the open,
+/// before and after the stand-in is collected. Round 6 registered the file as open, and
+/// forgetting the stand-in closed it and answered the reopen.
+#[test]
+fn a_counted_stand_in_registers_no_open_file() {
+    use round8_streams::*;
+    let mut session = session();
+    let mut ctx = session.enter();
+    let stand_in = ctx.allocate("java/io/FileInputStream").unwrap();
+    ctx.retain(&stand_in);
+    ctx.register_counted_stream(&stand_in);
+    let Value::Host(handle) = &stand_in else {
+        panic!("{stand_in:?}")
+    };
+    assert_eq!(ctx.stream_file_of(handle.key()), None);
+    let file = ctx.stream_file(Some(&Value::Ref(Some(P.into())))).unwrap();
+    ctx.mark_file_unknown(&file);
+    let (_, added) = open(&mut ctx, P);
+    assert_eq!(added, 1, "open while the stand-in is live");
+    ctx.forget_stream(&stand_in);
+    let (_, added) = open(&mut ctx, P);
+    assert_eq!(added, 1, "open after the stand-in was collected");
+    let (other, added) = open(&mut ctx, OTHER);
+    assert_eq!(added, 0);
+    assert_eq!(read(&mut ctx, &other), Value::Int(111));
+}
+
+/// Review round 7 (F5): a call HotSpot counts on the model's behalf
+/// (`record_unknown_host_call`, the bridge's metadata downgrade) sets the io epoch like any
+/// counted call that is not file-inert: a later open of a known file is counted.
+#[test]
+fn a_recorded_unknown_host_call_sets_the_io_epoch() {
+    use round8_streams::*;
+    let mut session = session();
+    let mut ctx = session.enter();
+    ctx.record_unknown_host_call(&MethodRef {
+        owner: "net/fabricmc/loader/api/ModContainer".into(),
+        name: "getRootPaths".into(),
+        descriptor: "()Ljava/util/List;".into(),
+    })
+    .unwrap();
+    let (_, added) = open(&mut ctx, OTHER);
+    assert_eq!(added, 1, "the epoch counts the open");
+}

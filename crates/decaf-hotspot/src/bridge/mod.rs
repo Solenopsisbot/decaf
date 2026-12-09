@@ -2523,9 +2523,8 @@ impl Backend {
             return Err(Fail::Placeholder(call));
         }
         let r = &route.member;
-        let before = route
-            .reference_result()
-            .then(|| self.host().unknown_host_call_count());
+        let counted_before = self.host().unknown_host_call_count();
+        let before = route.reference_result().then_some(counted_before);
         let (door, result) = match route.kind {
             RouteKind::StaticField => (Door::Host, self.static_field(r)),
             RouteKind::InstanceField => {
@@ -2538,6 +2537,15 @@ impl Backend {
             }
             _ => self.invoke(route, receiver, args, arrays),
         };
+        // Review round 7 (F5, non-blocking 6): a call the host answered directly (not
+        // through the model session, whose runtime notes its own counted calls) that counted
+        // something sets the io epoch, as every counted call does unless it is file-inert.
+        // HotSpot's operands, so the tier is `Other`.
+        if matches!(door, Door::Host) && self.host().unknown_host_call_count() != counted_before {
+            self.session()
+                .enter()
+                .note_counted_call(r, horizon_native_java::OperandTier::Other);
+        }
         // #705, step for step as the interpreter's `finish_host_call`. A value that is
         // already a placeholder keeps its own call. It crosses to Java as a placeholder
         // object that refuses every use (`State::encode_placeholder`).

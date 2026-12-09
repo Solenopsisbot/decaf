@@ -8,6 +8,19 @@ use horizon_native_java::{StdHost, Value};
 const PROBE: &str = include_str!("fixtures/file-streams-honesty/demo/Probe.java");
 const ORACLE: &str = include_str!("fixtures/file-streams-honesty/java25.txt");
 
+/// An invocation's text, or `refused: <call>` when Decaf refused the use of a counted value
+/// (review round 8, F3: a counted stream call's primitive result is refused, which ends the
+/// invocation). Any other error is a test failure.
+fn answer(result: Result<Value, horizon_native_java::NativeError>) -> String {
+    match result {
+        Ok(value) => text(value),
+        Err(horizon_native_java::NativeError::UnknownValueUsed { call }) => {
+            format!("refused: {}#{}{}", call.owner, call.name, call.descriptor)
+        }
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
 fn text(value: Value) -> String {
     match value {
         Value::Ref(Some(text)) => text,
@@ -30,10 +43,14 @@ fn sections(
         .iter()
         .map(|name| {
             host.reset_file_marks_for_test();
-            text(
-                jar.invoke_method_with_args(class, name, "()Ljava/lang/String;", None, &[], host)
-                    .unwrap(),
-            )
+            answer(jar.invoke_method_with_args(
+                class,
+                name,
+                "()Ljava/lang/String;",
+                None,
+                &[],
+                host,
+            ))
         })
         .collect::<Vec<_>>()
         .join("|")
@@ -188,9 +205,11 @@ fn round2_answers_as_java25_or_counts() {
         &mut host,
     );
     // Every counted call returns normally (its placeholder), where JDK 25 answers or throws.
+    // Review round 8 (F3): #2's counted `FileReader.read()` is refused, its `int` unknown.
     assert_eq!(
         counted,
-        "ok,ok|ok|ok,ok|ok,ok,ok,ok|ok,ok,ok|ok,ok|ok,ok,ok,ok|ok,ok|ok|ok|ok"
+        "ok,ok|refused: java/io/FileReader#read()I|ok,ok|ok,ok,ok,ok|ok,ok,ok|ok,ok|ok,ok,ok,ok\
+         |ok,ok|ok|ok|ok"
     );
     // Each counted call, and each later read of a file a counted call left unknown.
     let expected: Vec<(String, usize)> = [
@@ -314,9 +333,10 @@ fn round3_answers_as_java25_or_counts() {
     // counted (rule 3: no write onto an unknown target); JDK 25 reads back "known". H5's
     // `READ` option check (JDK 25: `IllegalArgumentException: READ not allowed`) is counted
     // too: the lone surrogate before it set the epoch, after which every file call counts.
+    // Review round 8 (F3): H6r's counted `FileReader.read()` is refused, its `int` unknown.
     assert_eq!(
         counted,
-        "ok,ok,ok,ok|ok,ok,ok|ok,ok|ok,ok,ok,ok,ok,ok\
+        "ok,ok,ok,ok|ok,ok,ok|refused: java/io/FileReader#read()I|ok,ok,ok,ok,ok,ok\
          |ok,ok,ok,ok|ok,ok,ok,ok"
     );
     let expected: Vec<(String, usize)> = [
@@ -649,18 +669,14 @@ fn round5(ticks: &[&str]) -> (Vec<String>, Vec<(String, usize)>) {
     let texts = ticks
         .iter()
         .map(|name| {
-            text(
-                f.jar
-                    .invoke_method_with_args(
-                        "demo/Round5",
-                        name,
-                        "()Ljava/lang/String;",
-                        None,
-                        &[],
-                        &mut host,
-                    )
-                    .unwrap(),
-            )
+            answer(f.jar.invoke_method_with_args(
+                "demo/Round5",
+                name,
+                "()Ljava/lang/String;",
+                None,
+                &[],
+                &mut host,
+            ))
         })
         .collect();
     (texts, host.unknown_host_calls())
@@ -756,15 +772,12 @@ fn round5_lazy_file_streams_count() {
 /// counted too.
 #[test]
 fn round5_wrapper_chains_answer_only_from_the_outside() {
+    // Review round 8 (F3): the counted read under the closed wrapper is refused (its `int`
+    // is unknown), which ends the probe before the file's read.
     let (texts, counted) = round5(&["readerChain"]);
-    assert_eq!(texts, vec!["ok,ok"]);
+    assert_eq!(texts, vec!["refused: java/io/FileInputStream#read()I"]);
     assert_eq!(
         times(&counted, "java/io/FileInputStream#read("),
-        1,
-        "{counted:?}"
-    );
-    assert_eq!(
-        times(&counted, "java/nio/file/Files#readString("),
         1,
         "{counted:?}"
     );
@@ -831,18 +844,14 @@ fn round6(ticks: &[&str]) -> (Vec<String>, Vec<(String, usize)>) {
     let texts = ticks
         .iter()
         .map(|name| {
-            text(
-                f.jar
-                    .invoke_method_with_args(
-                        "demo/Round6",
-                        name,
-                        "()Ljava/lang/String;",
-                        None,
-                        &[],
-                        &mut host,
-                    )
-                    .unwrap(),
-            )
+            answer(f.jar.invoke_method_with_args(
+                "demo/Round6",
+                name,
+                "()Ljava/lang/String;",
+                None,
+                &[],
+                &mut host,
+            ))
         })
         .collect();
     (texts, host.unknown_host_calls())
@@ -877,25 +886,26 @@ fn round6_delete_on_close_counts_and_sets_the_epoch() {
 /// 97, 98, 100, answered).
 #[test]
 fn round6_filter_streams_over_files_count() {
+    // Review round 8 (F3): the counted filter's read is refused, before the file's read.
     round6_counts(
         "filterEpoch",
-        "ok,ok",
+        "refused: java/io/BufferedInputStream#read()I",
         &[
             ("java/io/BufferedInputStream#<init>(", 1),
-            ("java/nio/file/Files#readString(", 1),
+            ("java/io/BufferedInputStream#read(", 1),
         ],
     );
     round6_counts(
         "dataFilter",
-        "ok",
+        "refused: java/io/DataInputStream#read()I",
         &[("java/io/DataInputStream#<init>(", 1)],
     );
     round6_counts(
         "filterInner",
-        "ok,ok,ok",
+        "refused: java/io/BufferedInputStream#read()I",
         &[
             ("java/io/BufferedInputStream#<init>(", 1),
-            ("java/io/FileInputStream#read(", 1),
+            ("java/io/BufferedInputStream#read(", 1),
         ],
     );
 }
@@ -938,8 +948,22 @@ fn round6_closed_filter_counts() {
 /// its override wrote counts (JDK 25: "evil"; round 5: "old", answered).
 #[test]
 fn round6_stream_subclasses_count_and_set_the_epoch() {
-    for probe in ["evilSkip", "evilRead", "evilReader"] {
-        round6_counts(probe, "ok,ok", &[("java/nio/file/Files#readString(", 1)]);
+    round6_counts(
+        "evilSkip",
+        "ok,ok",
+        &[("java/nio/file/Files#readString(", 1)],
+    );
+    // Review round 8 (F3): a counted read's `int` through the mod's subclass is refused,
+    // which ends the probe before the file's read.
+    for (probe, refused) in [
+        ("evilRead", "refused: demo/Round6$EvilRead#"),
+        ("evilReader", "refused: demo/Round6$EvilReader#"),
+    ] {
+        let (texts, counted) = round6(&[probe]);
+        assert!(
+            texts[0].starts_with(refused),
+            "{probe}: {texts:?} {counted:?}"
+        );
     }
     let (_, counted) = round6(&["evilSkip"]);
     assert_eq!(
@@ -960,12 +984,13 @@ fn round6_stream_subclasses_count_and_set_the_epoch() {
 /// "Stream closed" and "one"; "Stream Closed"; 'h' then 'e').
 #[test]
 fn round6_wrappers_need_an_open_untouched_unwrapped_stream() {
+    // Review round 8 (F3): the first counted read is refused, its `int` unknown.
     round6_counts(
         "twoReaders",
-        "ok,ok",
+        "refused: java/io/InputStreamReader#read()I",
         &[
             ("java/io/InputStreamReader#<init>(", 1),
-            ("java/io/InputStreamReader#read(", 2),
+            ("java/io/InputStreamReader#read(", 1),
         ],
     );
     round6_counts(
@@ -978,7 +1003,7 @@ fn round6_wrappers_need_an_open_untouched_unwrapped_stream() {
     );
     round6_counts(
         "wrapClosedReader",
-        "ok",
+        "refused: java/io/InputStreamReader#read()I",
         &[("java/io/InputStreamReader#<init>(", 1)],
     );
     round6_counts(
@@ -991,7 +1016,7 @@ fn round6_wrappers_need_an_open_untouched_unwrapped_stream() {
     );
     round6_counts(
         "wrapRead",
-        "ok,ok",
+        "refused: java/io/InputStreamReader#read()I",
         &[("java/io/InputStreamReader#<init>(", 1)],
     );
 }
@@ -1107,13 +1132,14 @@ fn round7_default_package_subclasses_count() {
             ("java/nio/file/Files#readString(", 1),
         ],
     );
+    // Review round 8 (F3): the counted read's `int` is refused before the file's read.
     round7_counts(
         "R7Default",
         "evilReader",
-        "ok",
+        "refused: unknown value from counted host call R7Default$EvilReader#read([C)I",
         &[
             ("java/io/StringReader#<init>(", 1),
-            ("java/nio/file/Files#readString(", 1),
+            ("java/io/StringReader#read(", 1),
         ],
     );
     round7_counts(
@@ -1146,18 +1172,27 @@ fn round7_jar_filters_count() {
 
 /// B4: a JDK filter over `null` or with a size `<= 0` is counted at its constructor (JDK 25:
 /// `IllegalArgumentException`, "Stream closed", or `DataInputStream`'s NPE at the read). The
-/// read after it is counted with the stream (its result is not used here).
+/// read after it is counted and refused (review round 7, F3): its `int` has no placeholder.
 #[test]
 fn round7_jdk_filter_checks_count() {
-    for (probe, ctor) in [
-        ("bufferedZero", "java/io/BufferedInputStream#<init>("),
-        ("pushbackZero", "java/io/PushbackInputStream#<init>("),
-        ("bufferedNull", "java/io/BufferedInputStream#<init>("),
-        ("pushbackNull", "java/io/PushbackInputStream#<init>("),
-        ("dataNull", "java/io/DataInputStream#<init>("),
+    let refused = "refused: unknown value from counted host call";
+    for (probe, ctor, answer) in [
+        ("bufferedZero", "java/io/BufferedInputStream#<init>(", "ok"),
+        ("pushbackZero", "java/io/PushbackInputStream#<init>(", "ok"),
+        (
+            "bufferedNull",
+            "java/io/BufferedInputStream#<init>(",
+            refused,
+        ),
+        (
+            "pushbackNull",
+            "java/io/PushbackInputStream#<init>(",
+            refused,
+        ),
+        ("dataNull", "java/io/DataInputStream#<init>(", refused),
     ] {
         assert!(round7_oracle(probe).starts_with("java."), "{probe}");
-        round7_counts("demo/Round7", probe, "ok", &[(ctor, 1)]);
+        round7_counts("demo/Round7", probe, answer, &[(ctor, 1)]);
     }
 }
 
@@ -1167,10 +1202,12 @@ fn round7_jdk_filter_checks_count() {
 fn round7_input_stream_reader_charsets_count() {
     assert_eq!(round7_oracle("readerCharset"), "233");
     assert_eq!(round7_oracle("readerName"), "233");
+    // Review round 8 (F3): the counted reader's read is refused, its `int` unknown.
+    let refused = "refused: unknown value from counted host call java/io/InputStreamReader#read()I";
     round7_counts(
         "demo/Round7",
         "readerCharset",
-        "ok",
+        refused,
         &[(
             "java/io/InputStreamReader#<init>(Ljava/io/InputStream;Ljava/nio/charset/Charset;)V",
             1,
@@ -1179,7 +1216,7 @@ fn round7_input_stream_reader_charsets_count() {
     round7_counts(
         "demo/Round7",
         "readerName",
-        "ok",
+        refused,
         &[(
             "java/io/InputStreamReader#<init>(Ljava/io/InputStream;Ljava/lang/String;)V",
             1,
@@ -1249,4 +1286,159 @@ fn round7_channel_stream_class_counts() {
         counted.iter().any(|(call, _)| call.contains("#getClass(")),
         "{counted:?}"
     );
+}
+
+const ROUND8: &str = include_str!("fixtures/file-streams-honesty/demo/Round8.java");
+const ROUND8_ORACLE: &str = include_str!("fixtures/file-streams-honesty/java25-round8.txt");
+
+/// Review round 7's findings (round 8): run `demo.Round8.probe()` on a fresh host, from a jar
+/// holding `r8.txt` ("abc"). Its text ("refused: ..." when Decaf refuses a counted value's
+/// use) and every counted call.
+fn round8(probe: &str) -> (String, Vec<(String, usize)>) {
+    let f = javac_fixture::Fixture::build_with_lib(
+        "file-streams-honesty-8",
+        &[("demo/Round8.java", ROUND8)],
+        &[("r8.txt", b"abc")],
+    );
+    let mut host = f.jar.seed_host(StdHost::new());
+    let text = match f.jar.invoke_method_with_args(
+        "demo/Round8",
+        probe,
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    ) {
+        Ok(value) => text(value),
+        Err(error) => format!("refused: {error}"),
+    };
+    (text, host.unknown_host_calls())
+}
+
+/// JDK 25's answer for `name` (java25-round8.txt).
+fn round8_oracle(name: &str) -> &'static str {
+    ROUND8_ORACLE
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no oracle line for {name}"))
+}
+
+/// Assert `probe` counted `call` (a prefix) and did not give JDK 25's answer silently.
+fn round8_counts(probe: &str, call: &str) {
+    let (text, counted) = round8(probe);
+    assert!(times(&counted, call) >= 1, "{probe}: {text} {counted:?}");
+}
+
+/// F1: every Reader/Writer constructor shape outside the allow-list (`io_text.rs`) is counted:
+/// a buffer size of 0, a `null` or mod's writer or stream, a charset name, an encoder, a `null`
+/// charset (JDK 25: IAE "Buffer size <= 0", NPE, "hello" through the mod's own `write`, one
+/// Latin-1 byte, NPE "charset"; round 7: answered "abc", a silent `mem:` sink, two UTF-8 bytes).
+#[test]
+fn round8_text_constructors_outside_the_allow_list_count() {
+    for (probe, call) in [
+        (
+            "brZero",
+            "java/io/BufferedReader#<init>(Ljava/io/Reader;I)V",
+        ),
+        (
+            "bwZero",
+            "java/io/BufferedWriter#<init>(Ljava/io/Writer;I)V",
+        ),
+        ("bwNull", "java/io/BufferedWriter#<init>(Ljava/io/Writer;)V"),
+        (
+            "oswNull",
+            "java/io/OutputStreamWriter#<init>(Ljava/io/OutputStream;)V",
+        ),
+        ("bwMod", "java/io/BufferedWriter#<init>(Ljava/io/Writer;)V"),
+        ("pwMod", "java/io/PrintWriter#<init>(Ljava/io/Writer;)V"),
+        (
+            "oswMod",
+            "java/io/OutputStreamWriter#<init>(Ljava/io/OutputStream;)V",
+        ),
+        (
+            "oswName",
+            "java/io/OutputStreamWriter#<init>(Ljava/io/OutputStream;Ljava/lang/String;)V",
+        ),
+        (
+            "pwName",
+            "java/io/PrintWriter#<init>(Ljava/lang/String;Ljava/lang/String;)V",
+        ),
+        (
+            "oswEncoder",
+            "java/io/OutputStreamWriter#<init>(Ljava/io/OutputStream;Ljava/nio/charset/CharsetEncoder;)V",
+        ),
+        (
+            "pwCharsetNull",
+            "java/io/PrintWriter#<init>(Ljava/io/File;Ljava/nio/charset/Charset;)V",
+        ),
+    ] {
+        assert!(!round8_oracle(probe).is_empty());
+        round8_counts(probe, call);
+    }
+}
+
+/// F2: a reader over bytes that are not valid UTF-8 is counted (JDK 25's decoder replaces each
+/// malformed *sequence*: "2:fffd,61", "1:fffd"; round 7 replaced each byte, "4:..." and
+/// "3:...", answered). A strict decoder over them is counted too (JDK 25:
+/// `MalformedInputException`).
+#[test]
+fn round8_malformed_utf8_readers_count() {
+    for (probe, call) in [
+        ("fileReaderMalformed", "java/io/FileReader#<init>("),
+        ("readerUtf8Malformed", "java/io/InputStreamReader#<init>("),
+        ("fileReaderSurrogate", "java/io/FileReader#<init>("),
+        ("decoderMalformed", "java/io/InputStreamReader#<init>("),
+    ] {
+        assert!(!round8_oracle(probe).is_empty());
+        round8_counts(probe, call);
+    }
+}
+
+/// Non-blocking 1: valid UTF-8 holding a literal U+FFFD, through the model's strict UTF-8
+/// decoder, is answered exactly (round 7 counted it on the U+FFFD).
+#[test]
+fn round8_strict_decoder_over_a_literal_replacement_character_answers() {
+    let (text, counted) = round8("decoderLiteralFffd");
+    assert_eq!(text, round8_oracle("decoderLiteralFffd"), "{counted:?}");
+    assert_eq!(counted, vec![]);
+}
+
+/// F3: a counted stream read's `int` is refused, not answered `0`: a jar filter read through
+/// `InputStream`, and a JDK filter whose constructor was counted (JDK 25: 8 and 2; round 7:
+/// `0` forever, a loop that never ends).
+#[test]
+fn round8_counted_stream_reads_refuse_their_primitive() {
+    for (probe, read) in [
+        ("modFilterLoop", "java/io/InputStream#read([BII)I"),
+        ("countedFilterLoop", "java/io/InputStream#read([B)I"),
+    ] {
+        assert!(!round8_oracle(probe).is_empty());
+        let (text, counted) = round8(probe);
+        assert!(
+            text.starts_with(&format!(
+                "refused: unknown value from counted host call {read} was used"
+            )),
+            "{probe}: {text} {counted:?}"
+        );
+        assert_eq!(times(&counted, read), 1, "{probe}: {counted:?}");
+    }
+}
+
+/// Non-blocking 2: a counted reader leaves the jar resource it would have read undrained (JDK
+/// 25: the next read is 'a', 97; round 7 drained it before counting, -1).
+#[test]
+fn round8_counted_reader_leaves_its_resource_undrained() {
+    let (text, counted) = round8("resourceUndrained");
+    assert_eq!(text, round8_oracle("resourceUndrained"), "{counted:?}");
+    assert_eq!(times(&counted, "java/io/InputStreamReader#<init>("), 1);
+}
+
+/// Non-blocking 3 and 4: the bytes of a Latin-1 writer's byte array (counted already by the
+/// wrapper-chain rule, round 5: the array stream is wrapped; `io_sink_not_utf8` is a second
+/// guard), and a `Scanner` over a directory, are counted (JDK 25: 1, and `FileNotFoundException` with the OS's text; round
+/// 7: two UTF-8 bytes, and an empty scanner).
+#[test]
+fn round8_latin1_byte_array_and_scanner_directory_count() {
+    round8_counts("baosLatin", "java/io/ByteArrayOutputStream#toByteArray()[B");
+    round8_counts("scannerDir", "java/util/Scanner#<init>(Ljava/io/File;)V");
 }

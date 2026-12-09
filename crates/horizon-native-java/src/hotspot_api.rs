@@ -1491,7 +1491,12 @@ impl HostContext<'_, '_> {
         self.guarded(|cx| {
             let _ = cx.runtime.host.unknown_host_call(r)?;
             Ok(())
-        })
+        })?;
+        // Review round 7 (F5): a counted call sets the io epoch unless it is file-inert, as
+        // every other counted call does (`note_counted_call`). The operands are HotSpot's, so
+        // the tier is `Other`.
+        self.note_counted_call(r, crate::OperandTier::Other);
+        Ok(())
     }
 
     /// Invoke a prebound member. A constructor accepts either an already

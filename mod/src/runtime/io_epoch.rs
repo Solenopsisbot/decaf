@@ -403,6 +403,20 @@ pub(crate) fn read_only_file_member(owner: &str, name: &str) -> bool {
 /// later call on such a stream is counted (`io_unknown_file_gate`, step 0). This is
 /// bookkeeping for the stream registry only; whether the call sets the epoch is the
 /// allow-list's question.
+/// Review round 8 (F3): a JDK class that is itself a stream, reader, writer, channel or
+/// scanner, whose counted primitive results are refused. Narrower than [`stream_class`], which
+/// takes all of `java.util.zip` (`Adler32`, `CRC32` and `Deflater` are no streams).
+fn stream_type(class: &str) -> bool {
+    class.starts_with("java/nio/channels/")
+        || matches!(class, "java/util/Scanner" | "java/io/RandomAccessFile")
+        || ((class.starts_with("java/io/")
+            || class.starts_with("java/util/zip/")
+            || class.starts_with("java/util/jar/"))
+            && ["Stream", "Reader", "Writer"]
+                .iter()
+                .any(|kind| class.ends_with(kind)))
+}
+
 pub(crate) fn stream_class(class: &str) -> bool {
     class.starts_with("java/nio/channels/")
         || class.starts_with("java/util/zip/")
@@ -643,6 +657,42 @@ impl<H: Host> Runtime<'_, H> {
                 | "java/io/Reader"
                 | "java/io/Writer"
         )
+    }
+
+    /// Review round 7 (F3): whether a counted call is a stream or reader call whose primitive
+    /// result must be refused rather than answered with the host's neutral `0`/`false`. A
+    /// stream call is one declared on a stream class ([`stream_class`]) or on the interfaces
+    /// streams answer through (`DataInput`, `ObjectInput`, `Readable`), or one whose receiver
+    /// is an object of a stream class, or a mod's subclass of one (called through its own
+    /// class's name).
+    pub(crate) fn io_refuses_counted_primitive(
+        &self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+    ) -> bool {
+        let result = crate::runtime::result_descriptor(&r.descriptor);
+        if result == "V" || result.starts_with(['L', '[']) {
+            return false;
+        }
+        let Some(receiver) = receiver else {
+            return false;
+        };
+        if stream_type(&r.owner)
+            || matches!(
+                r.owner.as_str(),
+                "java/io/DataInput" | "java/io/ObjectInput" | "java/lang/Readable"
+            )
+        {
+            return true;
+        }
+        jar_object::object_key(receiver)
+            .and_then(jar_object::key_class)
+            .is_some_and(|class| {
+                stream_type(class)
+                    || self
+                        .io_jdk_base(class)
+                        .is_some_and(|base| stream_type(&base))
+            })
     }
 
     /// Review round 6 (R5-H1): whether every option `r` takes in `args` is on

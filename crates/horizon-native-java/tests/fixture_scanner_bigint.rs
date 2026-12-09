@@ -21,8 +21,10 @@ fn malformed_utf8_is_counted() {
     let f = javac_fixture::Fixture::build("scanner_bigint", &[("demo/Probe.java", PROBE)]);
     let mut host = f.jar.seed_host(horizon_native_java::StdHost::new());
     // Java answers `|bad:false:NoSuchElementException:No line found`; Decaf leaves the
-    // strict decoder's malformed-input stop unknown, so the text is not Java's and only
-    // the count is pinned: both reads after the malformed input are counted.
+    // strict decoder's malformed-input stop unknown. Since review round 8 a counted
+    // primitive on a stream or reader is refused at the gate rather than answered as a
+    // made-up `false`, so `hasNextLine` is counted once and the call stops there:
+    // `nextLine` is never reached.
     let result = f.jar.invoke_method(
         "demo/Probe",
         "malformed",
@@ -31,21 +33,25 @@ fn malformed_utf8_is_counted() {
         &mut host,
     );
     assert!(
-        matches!(result, Ok(horizon_native_java::Value::Host(ref handle)) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
-            || matches!(
-                result,
-                Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
-            ),
+        matches!(
+            result,
+            Err(horizon_native_java::NativeError::UnknownValueUsed { ref call })
+                if call.owner == "java/util/Scanner" && call.name == "hasNextLine"
+        ),
         "{result:?}"
     );
-    for call in [
-        "java/util/Scanner#hasNextLine()Z",
-        "java/util/Scanner#nextLine()Ljava/lang/String;",
-    ] {
-        assert!(
-            host.unknown_host_calls().contains(&(call.into(), 1)),
-            "{:?}",
-            host.unknown_host_calls()
-        );
-    }
+    assert!(
+        host.unknown_host_calls()
+            .contains(&("java/util/Scanner#hasNextLine()Z".into(), 1)),
+        "{:?}",
+        host.unknown_host_calls()
+    );
+    assert!(
+        !host
+            .unknown_host_calls()
+            .iter()
+            .any(|(call, _)| call.starts_with("java/util/Scanner#nextLine")),
+        "{:?}",
+        host.unknown_host_calls()
+    );
 }

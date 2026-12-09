@@ -22,38 +22,53 @@ fn fileoutputstream_close_matches_java25() {
         x => format!("{x:?}"),
     };
     assert_eq!(got, ORACLE.trim_end());
-    let counted = f
-        .jar
-        .invoke_method_with_args(
+    // Each of `counted`'s rows on its own, the model's unknown marks reset before each (the
+    // epoch a counted row sets would otherwise count the next row's open). JDK 25 answers
+    // every row; Decaf counts each. Review round 8 (F3): a counted `long` (`skip`,
+    // `transferTo`) is refused where it is used (here, boxed by the lambda), which ends the
+    // invocation; a counted `byte[]` or `void` row runs on.
+    let skip = "java/io/InputStream#skip(J)J";
+    let transfer = "java/io/InputStream#transferTo(Ljava/io/OutputStream;)J";
+    for (row, call, refused) in [
+        (0, skip, true),
+        (1, "java/io/InputStream#readAllBytes()[B", false),
+        (2, "java/io/InputStream#readNBytes(I)[B", false),
+        (3, skip, true),
+        (4, transfer, true),
+        (5, skip, true),
+        (6, "java/io/FileOutputStream#<init>(Ljava/io/File;)V", false),
+    ] {
+        h.reset_file_marks_for_test();
+        let before = h
+            .unknown_host_calls()
+            .into_iter()
+            .find(|(c, _)| c == call)
+            .map_or(0, |(_, n)| n);
+        let result = f.jar.invoke_method_with_args(
             "demo/Probe",
-            "countedRows",
-            "()Ljava/lang/String;",
+            "countedRow",
+            "(I)Ljava/lang/String;",
             None,
-            &[],
+            &[horizon_native_java::Value::Int(row)],
             &mut h,
-        )
-        .unwrap();
-    assert_eq!(
-        h.unknown_host_calls(),
-        vec![
-            // Round 4, the epoch: the first counted read (`skip` on the closed stream) makes
-            // every later file call count, so the second open, and its stream's `close`, are
-            // counted too (JDK 25 opens and closes it).
-            ("java/io/FileInputStream#<init>(Ljava/io/File;)V".into(), 1),
-            ("java/io/FileOutputStream#<init>(Ljava/io/File;)V".into(), 1),
-            ("java/io/FileOutputStream#close()V".into(), 1),
-            ("java/io/InputStream#close()V".into(), 1),
-            ("java/io/InputStream#readAllBytes()[B".into(), 1),
-            ("java/io/InputStream#readNBytes(I)[B".into(), 1),
-            ("java/io/InputStream#skip(J)J".into(), 3),
-            (
-                "java/io/InputStream#transferTo(Ljava/io/OutputStream;)J".into(),
-                1
-            ),
-        ]
-    );
-    assert_eq!(
-        counted,
-        horizon_native_java::Value::Ref(Some("ok|ok|ok|ok|ok|ok|ok".into()))
-    );
+        );
+        let after = h
+            .unknown_host_calls()
+            .into_iter()
+            .find(|(c, _)| c == call)
+            .map_or(0, |(_, n)| n);
+        assert_eq!(after, before + 1, "row {row}: {call} counted once");
+        match result {
+            Err(horizon_native_java::NativeError::UnknownValueUsed { call: used }) if refused => {
+                assert_eq!(
+                    format!("{}#{}{}", used.owner, used.name, used.descriptor),
+                    call
+                )
+            }
+            Ok(horizon_native_java::Value::Ref(Some(text))) if !refused => {
+                assert_eq!(text, "ok", "row {row}")
+            }
+            other => panic!("row {row}: {other:?}"),
+        }
+    }
 }

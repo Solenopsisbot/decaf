@@ -14,3 +14,8 @@ the runtime counts a path outside its modelled roots (`/horizon/game`, `config`,
 capture names no path, so it stands as it was.
 
 Review round 5 dropped the `lines` row: `Files.lines` is lazy in JDK 25 and is always counted now.
+
+Review round 8 counts a FileReader / InputStreamReader over bytes that are not valid UTF-8 at
+construction, so the test runs `answered()` (the capture minus those cells; the test derives
+the expected text from `java25.txt`) and pins the counts with `malformedReaders()`. `rows()` is
+unchanged and is still what the capture recipe above prints.

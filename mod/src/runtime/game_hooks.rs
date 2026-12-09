@@ -1957,6 +1957,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.resource_stream_text(marker)
     }
 
+    fn resource_stream_peek(&self, marker: &str) -> Option<Vec<u8>> {
+        self.inner.resource_stream_peek(marker)
+    }
+
     fn linked_class_table(&self) -> Option<&Arc<LinkedClassTable>> {
         self.inner.linked_class_table()
     }

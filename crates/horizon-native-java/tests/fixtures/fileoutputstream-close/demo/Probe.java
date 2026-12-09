@@ -68,5 +68,22 @@ public class Probe {
       return counted(f);
     } catch(Exception x){return "ERR:"+x;}
   }
+  /** One of `counted`'s rows on its own (review round 8: a counted `long` is refused where
+   *  it is used, which ends the invocation, so each row runs as its own). */
+  public static String countedRow(int row) {
+    try {
+      Path p=Path.of("fos-scratch").resolve("x.bin");
+      InputStream in=open(p,false); in.close();
+      switch (row) {
+        case 0: return err(()->in.skip(1));
+        case 1: return err(()->in.readAllBytes());
+        case 2: return err(()->in.readNBytes(1));
+        case 3: return err(()->in.skip(-1));
+        case 4: return err(()->in.transferTo(new ByteArrayOutputStream()));
+        case 5: { InputStream live=open(p,false); String s=err(()->live.skip(-1)); live.close(); return s; }
+        default: return err(()->new FileOutputStream(p.resolveSibling("no-such-dir").resolve("x.bin").toFile()).close());
+      }
+    } catch(Exception x){return "ERR:"+x;}
+  }
   public static void main(String[] a){System.out.println(rows());}
 }

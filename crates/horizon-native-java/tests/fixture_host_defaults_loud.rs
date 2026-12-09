@@ -141,7 +141,10 @@ fn a_reader_over_a_stream_no_host_holds_is_not_empty() {
             "(Ljava/io/InputStream;)I",
             &[stream]
         ),
-        "java/io/InputStreamReader#read()I"
+        // Round 8: the text-constructor allow-list only takes a source the model can read
+        // (a held resource stream whose bytes are valid UTF-8). A stream no host holds is
+        // not one, so the constructor itself is the first count, before any read.
+        "java/io/InputStreamReader#<init>(Ljava/io/InputStream;)V"
     );
 }
 

@@ -1,0 +1,21 @@
+brZero=java.lang.IllegalArgumentException:Buffer size <= 0
+bwZero=java.lang.IllegalArgumentException:Buffer size <= 0
+bwNull=java.lang.NullPointerException:null
+oswNull=java.lang.NullPointerException:null
+bwMod=hello
+pwMod=hello
+oswMod=5
+oswName=1
+pwName=1
+oswEncoder=1
+pwCharsetNull=java.lang.NullPointerException:charset
+fileReaderMalformed=2:fffd,61
+readerUtf8Malformed=2:fffd,61
+fileReaderSurrogate=1:fffd
+decoderLiteralFffd=2:fffd,61
+decoderMalformed=java.nio.charset.MalformedInputException:Input length = 1
+modFilterLoop=8
+countedFilterLoop=2
+resourceUndrained=97
+baosLatin=1
+scannerDir=java.io.FileNotFoundException:hon8/scan-dir (Is a directory)
