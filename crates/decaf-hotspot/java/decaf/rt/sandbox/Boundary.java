@@ -653,6 +653,19 @@ public final class Boundary {
                 // (a mod subclass's constructor window) is refused; `addHandler` checks its argument.
                 JulErrors.require(owner.equals("java/util/logging/Logger") ? args[1] : receiver,
                         owner + "#" + name + desc);
+            } else if (owner.equals("java/nio/file/FileSystem")) {
+                // realpack-r7: only a jar root's file system answers (`JarRoots`); any other's
+                // member is counted, as the COUNT plan it had before.
+                if (!JarRoots.ownsFileSystem(receiver)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+            } else if (owner.equals("java/nio/file/DirectoryStream")) {
+                // realpack-r7: only a stream the JDK opened over a jar root (`JarRoots`). A
+                // mod's own `DirectoryStream` never gets here (its own method is selected), and
+                // any other JDK stream comes from a counted call, so this is a backstop.
+                if (!JarRoots.ownsStream(receiver)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
             } else if (FileStreams.modelledClass(owner) != null) {
                 // H6 ("File streams"): only a modelled stream answers, from its overrides.
                 if (!isStatic && !FileStreams.modelled(receiver)) return counted(owner, name, desc, result);

@@ -623,7 +623,9 @@ public class Counted implements DedicatedServerModInitializer {
         var loader = FabricLoader.getInstance();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getVersion();
         kept = loader.getModContainer("minecraft").get().getMetadata().getContact();
-        kept = loader.getModContainer("modmeta_full").get().getRootPaths();
+        // realpack-r7: a jar mod's roots are answered (`tests/fabric_roots.rs`); a built-in's
+        // are counted.
+        kept = loader.getModContainer("minecraft").get().getRootPaths();
         kept = loader.getModContainer("fabricloader").get().getOrigin();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
         // realpack-r5: a value the document has is a `CustomValueImpl` HotSpot does not build.

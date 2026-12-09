@@ -574,9 +574,14 @@ fn nested_origin(nested: &super::real::Nested) -> Option<FabricExactOrigin> {
 /// provider of the run: Fabric names a parent *candidate's* id, and a parent that is one of the
 /// loader's builtins is a case Decaf has not checked. Without a placeable origin the metadata
 /// stays exact and `getOrigin` is counted (realpack-r5).
+///
+/// realpack-r7: `jars` (indexed like `providers`) is the file each one's root is opened over
+/// (`FabricExactMod::jar`): a root jar's real path, a nested jar's private copy of Fabric's own
+/// extracted copy. `None` leaves the container's path members counted.
 fn exact_fabric_mods(
     providers: &[Cow<'_, NativeJar>],
     origins: &[Option<FabricExactOrigin>],
+    jars: &[Option<String>],
 ) -> BTreeMap<String, FabricExactMod> {
     let ids: BTreeSet<&str> = providers
         .iter()
@@ -584,7 +589,7 @@ fn exact_fabric_mods(
         .collect();
     let mut exact = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    for (jar, origin) in providers.iter().zip(origins) {
+    for ((jar, origin), file) in providers.iter().zip(origins).zip(jars) {
         let Some(id) = jar.fabric_id.as_deref() else {
             continue;
         };
@@ -604,7 +609,7 @@ fn exact_fabric_mods(
             !matches!(origin, FabricExactOrigin::Nested { parent, .. } if !ids.contains(parent.as_str()))
         });
         if let Some(found) = jar.fabric_exact_mod(origin) {
-            exact.insert(id.to_owned(), found);
+            exact.insert(id.to_owned(), found.with_jar(file.clone()));
         }
     }
     // The loader's own mod: its metadata is the 0.20.1 jar's own document (exact), its origin
@@ -666,6 +671,14 @@ fn resolve(
     // Decaf can place exactly (`exact_fabric_mods`). Indexed like `providers`.
     let mut exact_origins: Vec<Option<FabricExactOrigin>> =
         root_paths.iter().map(|path| root_origin(path)).collect();
+    // realpack-r7: the file Fabric opens as each one's root (`ModContainerImpl.obtainRootPath`
+    // over the code source path): a root jar's real path, as `ModDiscoverer` takes it
+    // (`LoaderUtil.normalizeExistingPath`), so the zip file system's `toString()` is the
+    // game's own. Indexed like `providers`; `None` for a nested jar (below).
+    let mut exact_jars: Vec<Option<String>> = root_paths
+        .iter()
+        .map(|path| Some(fs::canonicalize(path).ok()?.to_str()?.to_owned()))
+        .collect();
     // The nested jars it selected, from Fabric's own extracted copies. The loader's own
     // MixinExtras is a builtin and not here; any other MixinExtras provider refuses below.
     for nested in &selection.nested {
@@ -689,6 +702,14 @@ fn resolve(
         origins.push(nested.origin.clone());
         providers.push(Cow::Owned(jar));
         exact_origins.push(nested_origin(nested));
+        // A nested jar's root is a zip file system over Fabric's extracted copy,
+        // `<gameDir>/.fabric/processedMods/<id>-<version>-<hash>.jar`, and that path is what
+        // the file system's `toString()` shows. A mod reaches `toString()` through
+        // `Object#toString` (javac's owner for it: `FileSystem` declares none), string
+        // concatenation or a logger, none of which the sandbox can count, and Decaf's copy is
+        // in a temporary folder of its own, not the game's. So a nested jar has no exact root:
+        // its root members stay counted (docs/hotspot/fabric.md, "Mod roots").
+        exact_jars.push(None);
     }
     drop(selection);
     steps.mark("nested");
@@ -776,7 +797,7 @@ fn resolve(
     // Only with an exact shim for every class it hands out (`loader/exact.rs`); without one
     // the run keeps the interpreter's loader model.
     if loader_exact {
-        host.set_exact_fabric_mods(exact_fabric_mods(&providers, &exact_origins));
+        host.set_exact_fabric_mods(exact_fabric_mods(&providers, &exact_origins, &exact_jars));
     }
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
@@ -1203,7 +1224,8 @@ mod tests {
             None,
             None,
         ];
-        let exact = exact_fabric_mods(&providers, &origins);
+        let jars = [Some("/pa.jar".to_owned()), None, None, None, None];
+        let exact = exact_fabric_mods(&providers, &origins, &jars);
         assert_eq!(
             exact.keys().map(String::as_str).collect::<Vec<_>>(),
             ["fabricloader", "leaf", "mixinextras", "orphan", "pa"]
@@ -1213,6 +1235,11 @@ mod tests {
         assert_eq!(exact["orphan"].origin, None);
         assert_eq!(exact["leaf"].document["custom"], json!({"k":1}));
         assert_eq!(exact["mixinextras"].document["version"], "0.5.5");
+        // realpack-r7: a provider's jar is kept; the loader's own mods have none.
+        assert_eq!(exact["pa"].jar.as_deref(), Some("/pa.jar"));
+        assert_eq!(exact["leaf"].jar, None);
+        assert_eq!(exact["fabricloader"].jar, None);
+        assert_eq!(exact["mixinextras"].jar, None);
     }
 
     /// A class file with no members, padded by one large pool string so its jar entry is

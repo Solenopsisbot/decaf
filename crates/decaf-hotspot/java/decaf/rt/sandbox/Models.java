@@ -59,7 +59,7 @@ final class Models {
 
     private Models() {}
 
-    static Object invoke(ClassLoader loader, String owner, String name, String desc, Object[] args) throws ClassNotFoundException {
+    static Object invoke(ClassLoader loader, String owner, String name, String desc, Object[] args) throws Throwable {
         if (name.equals("printStackTrace")) {
             ((Throwable) args[0]).printStackTrace(Boundary.console(true));
             return null;
@@ -145,6 +145,23 @@ final class Models {
             if (!plainText(path)) return counted("java/io/File", name, desc, Boundary.operandTier("java/io/File", name, desc, args));
             if (name.equals("list") || name.equals("listFiles")) return listing(file, path, name, desc, args);
             return Boundary.model("java/io/File", name, desc, new String[] { path });
+        }
+        // realpack-r7 (docs/hotspot/fabric.md, "Mod roots"): a call whose every path is a jar
+        // mod's root or a path under it (a read-only JDK zip file system over the mod's jar,
+        // `JarRoots`) is the JDK's own: it reads the jar's bytes and reaches
+        // nothing else, writes throw `ReadOnlyFileSystemException`, and the file model and its
+        // epoch never see it. `probeContentType` is not: the JDK asks the host's installed type
+        // detectors (`/etc/mime.types`), so it is counted below as before.
+        if ((owner.equals("java/nio/file/Files") || owner.equals("java/nio/file/Path"))
+                && !name.equals("probeContentType") && JarRoots.onlyOurs(args)) {
+            return JarRoots.call(owner, name, desc, args);
+        }
+        if (owner.equals("java/nio/file/Path") && name.equals("getFileSystem")) {
+            return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
+        }
+        if (owner.equals("java/nio/file/Files") && !Policy.nioModel(name)) {
+            // Counted, exactly as the COUNT plan this member had before realpack-r7.
+            return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
         }
         if (owner.equals("java/nio/file/Files")) {
             // H6 ("File streams" in docs/hotspot/sandbox.md): the stream factories answer from

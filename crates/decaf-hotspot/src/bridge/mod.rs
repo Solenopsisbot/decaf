@@ -2431,6 +2431,36 @@ impl State {
                     Answer::Long(_) => return Err(Fail::Jni),
                 }
             }
+            // realpack-r7: a jar mod's root, or a lookup on it (`fabric_exact.rs`,
+            // `FabricExactRoot`): real JDK zip file system paths over the jar Fabric opens,
+            // opened read-only inside this JVM by `decaf/rt/sandbox/JarRoots.java`, which keeps
+            // one list per mod as `ModContainerImpl.roots` does.
+            HostKind::FabricExactRoot => {
+                let Some(root) = horizon_native_java::fabric_exact_root(handle) else {
+                    return Err(Fail::Refuse(format!("{handle:?}: not a root handle")));
+                };
+                let mut texts = Vec::new();
+                for text in [
+                    Some(root.member.as_str()),
+                    Some(root.id.as_str()),
+                    Some(root.jar.as_str()),
+                    root.name.as_deref(),
+                ] {
+                    texts.push(match text {
+                        Some(text) => JObject::from(env.new_string(text)?),
+                        None => JObject::null(),
+                    });
+                }
+                let args: Vec<_> = texts.iter().map(|t| JValue::Object(t).as_jni()).collect();
+                let res = self.upcall(env, Upcall::JarRoots, &args);
+                for text in texts {
+                    env.delete_local_ref(text)?;
+                }
+                match res? {
+                    Answer::Object(o) => o,
+                    Answer::Long(_) => return Err(Fail::Jni),
+                }
+            }
             HostKind::Optional => {
                 if handle.key().is_empty() {
                     match self.upcall(env, Upcall::OptionalEmpty, &[])? {
@@ -2736,6 +2766,7 @@ enum Upcall {
     EmptyMap,
     EmptyList,
     Provides,
+    JarRoots,
 }
 
 impl Upcall {
@@ -2788,6 +2819,11 @@ impl Upcall {
                 "decaf/rt/fabric/Provides",
                 "of",
                 "([Ljava/lang/String;)Ljava/util/Collection;",
+            ),
+            Self::JarRoots => (
+                "decaf/rt/sandbox/JarRoots",
+                "answer",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
             ),
             Self::OptionalOf => (
                 "java/util/Optional",

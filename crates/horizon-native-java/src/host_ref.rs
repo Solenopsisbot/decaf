@@ -393,6 +393,11 @@ pub enum HostKind {
     /// values the mod id of an exact `V1ModMetadata` and then its `provides` strings, or none for
     /// the shared `Collections.emptyList()` a built-in's `BuiltinModMetadata` answers.
     FabricExactProvides,
+    /// HotSpot's exact answer to a jar mod's `getRootPaths`, `getRootPath`, `findPath` or `getPath`
+    /// (`fabric_exact.rs`, realpack-r7): values the member, the mod id, the jar Fabric opens and,
+    /// for the two lookups, the name asked and a serial. The bridge answers it with real JDK zip
+    /// file system paths over that jar.
+    FabricExactRoot,
     /// A Fabric metadata `Person`: key the mod id and JSON pointer.
     FabricPerson,
     /// A Fabric `ContactInformation`: key the mod id and JSON pointer, or no
@@ -2099,6 +2104,17 @@ const KINDS: &[KindInfo] = &[
         },
         // `V1ModMetadata.provides`, a final field: one collection per metadata. The built-ins
         // share `Collections.EMPTY_LIST`.
+        canonical: always_canonical,
+        methods: &crate::fabric_exact::PROVIDES_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactRoot,
+        tag: "fxrt",
+        // JDK objects (`Collections$SingletonList`, `jdk.nio.zipfs.ZipPath`, `Optional`) that
+        // HotSpot's bridge builds itself, never a shim.
+        class: ClassRule::Unknown {
+            declared: crate::fabric_exact::root_types,
+        },
         canonical: always_canonical,
         methods: &crate::fabric_exact::PROVIDES_METHODS,
     },

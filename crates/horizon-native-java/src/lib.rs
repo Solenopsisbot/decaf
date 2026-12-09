@@ -102,7 +102,8 @@ mod fabric_builtin_pack;
 mod fabric_creative_tab;
 mod fabric_exact;
 pub use fabric_exact::{
-    FabricExactMod, FabricExactOrigin, fabric_exact_provides, fabric_version_display_class,
+    FabricExactMod, FabricExactOrigin, FabricExactRoot, fabric_exact_provides, fabric_exact_root,
+    fabric_version_display_class,
 };
 mod fabric_json;
 pub use fabric_json::fabric_mod_json;
@@ -4628,6 +4629,9 @@ pub struct StdHost {
     /// The HotSpot launcher's exact Fabric Loader 0.20.1 containers (`fabric_exact.rs`). `None`
     /// on the interpreter, whose answers stay those of `fabric_mods.rs` and `mod_origin.rs`.
     fabric_exact: Option<BTreeMap<String, FabricExactMod>>,
+    /// realpack-r7: a serial for each exact `findPath`/`getPath` answer, so that two calls are two
+    /// handles, as Fabric's `Optional.of(path)` and `root.resolve(..)` are two objects.
+    fabric_exact_paths: u64,
     environment_type: String,
     /// The game version a caller seeded for `ModList` and `DetectedVersion`.
     /// `None` keeps both questions unanswered instead of inventing a release.
@@ -5164,6 +5168,7 @@ impl StdHost {
             loaded_nested_hashes: BTreeSet::new(),
             fabric_origins: BTreeMap::new(),
             fabric_exact: None,
+            fabric_exact_paths: 0,
             environment_type: "CLIENT".into(),
             game_version: None,
             development_environment: false,
@@ -45677,7 +45682,11 @@ impl<H: Host> Runtime<'_, H> {
                 if !is_unknown_value(&value)
                     && !jar_body
                     && return_desc(&r.descriptor) == "Ljava/util/Optional;"
-                    && !is_optional(&value) =>
+                    && !is_optional(&value)
+                    // realpack-r7: an exact `findPath` answer is the JDK's own `Optional`
+                    // (the bridge builds it), so wrapping it would hand the mod an
+                    // `Optional` of an `Optional`.
+                    && !fabric_exact::is_root_optional(&value) =>
             {
                 optional_wrap(value)
             }

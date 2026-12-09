@@ -1,0 +1,150 @@
+roots_probe roots.class = java.util.Collections$SingletonList
+roots_probe roots.size = 1
+roots_probe roots.same = true
+roots_probe root.same = true
+roots_probe root.class = jdk.nio.zipfs.ZipPath
+roots_probe root.toString = /
+roots_probe root.getRoot = /
+roots_probe root.isAbsolute = true
+roots_probe root.getFileName = null
+roots_probe root.getNameCount = 0
+roots_probe fs.class = jdk.nio.zipfs.ZipFileSystem
+roots_probe fs.same = true
+roots_probe fs.separator = /
+roots_probe fs.isReadOnly = true
+roots_probe fs.isOpen = true
+roots_probe fs.rootDirectories = [/=true]
+roots_probe fs.getPath = assets/roots
+roots_probe findPath(fabric.mod.json) = jdk.nio.zipfs.ZipPath /fabric.mod.json
+roots_probe findPath(fabric.mod.json).again = equals=true same=false
+roots_probe getPath(fabric.mod.json) = jdk.nio.zipfs.ZipPath /fabric.mod.json
+roots_probe findPath(assets/roots/lang/en_us.json) = jdk.nio.zipfs.ZipPath /assets/roots/lang/en_us.json
+roots_probe findPath(assets/roots/lang/en_us.json).again = equals=true same=false
+roots_probe getPath(assets/roots/lang/en_us.json) = jdk.nio.zipfs.ZipPath /assets/roots/lang/en_us.json
+roots_probe findPath(assets) = jdk.nio.zipfs.ZipPath /assets
+roots_probe findPath(assets).again = equals=true same=false
+roots_probe getPath(assets) = jdk.nio.zipfs.ZipPath /assets
+roots_probe findPath(assets/) = jdk.nio.zipfs.ZipPath /assets
+roots_probe findPath(assets/).again = equals=true same=false
+roots_probe getPath(assets/) = jdk.nio.zipfs.ZipPath /assets
+roots_probe findPath() = jdk.nio.zipfs.ZipPath /
+roots_probe findPath().again = equals=true same=false
+roots_probe getPath() = jdk.nio.zipfs.ZipPath /
+roots_probe findPath(missing.txt) = empty
+roots_probe findPath(missing.txt).again = equals=true same=true
+roots_probe getPath(missing.txt) = jdk.nio.zipfs.ZipPath /missing.txt
+roots_probe findPath(../fabric.mod.json) = jdk.nio.zipfs.ZipPath /../fabric.mod.json
+roots_probe findPath(../fabric.mod.json).again = equals=true same=false
+roots_probe getPath(../fabric.mod.json) = jdk.nio.zipfs.ZipPath /../fabric.mod.json
+roots_probe findPath(/fabric.mod.json) = jdk.nio.zipfs.ZipPath /fabric.mod.json
+roots_probe findPath(/fabric.mod.json).again = equals=true same=false
+roots_probe getPath(/fabric.mod.json) = jdk.nio.zipfs.ZipPath /fabric.mod.json
+roots_probe findPath(assets//roots) = jdk.nio.zipfs.ZipPath /assets/roots
+roots_probe findPath(assets//roots).again = equals=true same=false
+roots_probe getPath(assets//roots) = jdk.nio.zipfs.ZipPath /assets/roots
+roots_probe findPath(./assets) = jdk.nio.zipfs.ZipPath /./assets
+roots_probe findPath(./assets).again = equals=true same=false
+roots_probe getPath(./assets) = jdk.nio.zipfs.ZipPath /./assets
+roots_probe readString = {"schemaVersion":1,"id":"roots_probe","version":"1.0.0","entrypoints":{"main":["probe.Probe"],"server":["probe.Counted"]},"jars":[{"file":"META-INF/jars/rootslib.jar"}]}
+roots_probe readAllBytes = 29
+roots_probe readAllLines = [{,   "roots.hello": "Hello", }]
+roots_probe size = 29
+roots_probe exists = true false
+roots_probe notExists = true
+roots_probe isDirectory = true false
+roots_probe isRegularFile = true false
+roots_probe isReadable = true
+roots_probe isSymbolicLink = false
+roots_probe newInputStream = 29
+roots_probe newBufferedReader = {
+roots_probe lines = 3
+roots_probe list = [/assets/roots/lang, /assets/roots/textures]
+roots_probe walk = [/assets, /assets/roots, /assets/roots/lang, /assets/roots/lang/en_us.json, /assets/roots/textures, /assets/roots/textures/x.png]
+roots_probe newDirectoryStream = [lang, textures]
+roots_probe toAbsolutePath = /fabric.mod.json
+roots_probe toRealPath = /fabric.mod.json
+roots_probe writeString = java.nio.file.ReadOnlyFileSystemException: null
+roots_probe createFile = java.nio.file.ReadOnlyFileSystemException: null
+roots_probe createDirectories = java.nio.file.ReadOnlyFileSystemException: null
+roots_probe newOutputStream = java.nio.file.ReadOnlyFileSystemException: null
+roots_probe delete = java.nio.file.ReadOnlyFileSystemException: null
+roots_probe copy = java.nio.file.ReadOnlyFileSystemException: null
+roots_probe move = java.nio.file.ReadOnlyFileSystemException: null
+roots_probe readString.absent = java.nio.file.NoSuchFileException: /absent.txt
+roots_probe toFile = java.lang.UnsupportedOperationException: null
+roots_probe outside = /etc/hostname exists=false
+roots_lib roots.class = java.util.Collections$SingletonList
+roots_lib roots.size = 1
+roots_lib roots.same = true
+roots_lib root.same = true
+roots_lib root.class = jdk.nio.zipfs.ZipPath
+roots_lib root.toString = /
+roots_lib root.getRoot = /
+roots_lib root.isAbsolute = true
+roots_lib root.getFileName = null
+roots_lib root.getNameCount = 0
+roots_lib fs.class = jdk.nio.zipfs.ZipFileSystem
+roots_lib fs.same = true
+roots_lib fs.separator = /
+roots_lib fs.isReadOnly = true
+roots_lib fs.isOpen = true
+roots_lib fs.rootDirectories = [/=true]
+roots_lib fs.getPath = assets/roots
+roots_lib findPath(fabric.mod.json) = jdk.nio.zipfs.ZipPath /fabric.mod.json
+roots_lib findPath(fabric.mod.json).again = equals=true same=false
+roots_lib getPath(fabric.mod.json) = jdk.nio.zipfs.ZipPath /fabric.mod.json
+roots_lib findPath(assets/roots/lang/en_us.json) = jdk.nio.zipfs.ZipPath /assets/roots/lang/en_us.json
+roots_lib findPath(assets/roots/lang/en_us.json).again = equals=true same=false
+roots_lib getPath(assets/roots/lang/en_us.json) = jdk.nio.zipfs.ZipPath /assets/roots/lang/en_us.json
+roots_lib findPath(assets) = jdk.nio.zipfs.ZipPath /assets
+roots_lib findPath(assets).again = equals=true same=false
+roots_lib getPath(assets) = jdk.nio.zipfs.ZipPath /assets
+roots_lib findPath(assets/) = jdk.nio.zipfs.ZipPath /assets
+roots_lib findPath(assets/).again = equals=true same=false
+roots_lib getPath(assets/) = jdk.nio.zipfs.ZipPath /assets
+roots_lib findPath() = jdk.nio.zipfs.ZipPath /
+roots_lib findPath().again = equals=true same=false
+roots_lib getPath() = jdk.nio.zipfs.ZipPath /
+roots_lib findPath(missing.txt) = empty
+roots_lib findPath(missing.txt).again = equals=true same=true
+roots_lib getPath(missing.txt) = jdk.nio.zipfs.ZipPath /missing.txt
+roots_lib findPath(../fabric.mod.json) = jdk.nio.zipfs.ZipPath /../fabric.mod.json
+roots_lib findPath(../fabric.mod.json).again = equals=true same=false
+roots_lib getPath(../fabric.mod.json) = jdk.nio.zipfs.ZipPath /../fabric.mod.json
+roots_lib findPath(/fabric.mod.json) = jdk.nio.zipfs.ZipPath /fabric.mod.json
+roots_lib findPath(/fabric.mod.json).again = equals=true same=false
+roots_lib getPath(/fabric.mod.json) = jdk.nio.zipfs.ZipPath /fabric.mod.json
+roots_lib findPath(assets//roots) = jdk.nio.zipfs.ZipPath /assets/roots
+roots_lib findPath(assets//roots).again = equals=true same=false
+roots_lib getPath(assets//roots) = jdk.nio.zipfs.ZipPath /assets/roots
+roots_lib findPath(./assets) = jdk.nio.zipfs.ZipPath /./assets
+roots_lib findPath(./assets).again = equals=true same=false
+roots_lib getPath(./assets) = jdk.nio.zipfs.ZipPath /./assets
+roots_lib readString = {"schemaVersion":1,"id":"roots_lib","version":"1.0.0"}
+roots_lib readAllBytes = 20
+roots_lib readAllLines = [{"roots.lib": "Lib"}]
+roots_lib size = 20
+roots_lib exists = true false
+roots_lib notExists = true
+roots_lib isDirectory = true false
+roots_lib isRegularFile = true false
+roots_lib isReadable = true
+roots_lib isSymbolicLink = false
+roots_lib newInputStream = 20
+roots_lib newBufferedReader = {"roots.lib": "Lib"}
+roots_lib lines = 1
+roots_lib list = [/assets/roots/lang]
+roots_lib walk = [/assets, /assets/roots, /assets/roots/lang, /assets/roots/lang/en_us.json]
+roots_lib newDirectoryStream = [lang]
+roots_lib toAbsolutePath = /fabric.mod.json
+roots_lib toRealPath = /fabric.mod.json
+roots_lib writeString = java.nio.file.ReadOnlyFileSystemException: null
+roots_lib createFile = java.nio.file.ReadOnlyFileSystemException: null
+roots_lib createDirectories = java.nio.file.ReadOnlyFileSystemException: null
+roots_lib newOutputStream = java.nio.file.ReadOnlyFileSystemException: null
+roots_lib delete = java.nio.file.ReadOnlyFileSystemException: null
+roots_lib copy = java.nio.file.ReadOnlyFileSystemException: null
+roots_lib move = java.nio.file.ReadOnlyFileSystemException: null
+roots_lib readString.absent = java.nio.file.NoSuchFileException: /absent.txt
+roots_lib toFile = java.lang.UnsupportedOperationException: null
+roots_lib outside = /etc/hostname exists=false
