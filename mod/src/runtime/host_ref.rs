@@ -385,6 +385,10 @@ pub enum HostKind {
     FabricExactMetadata,
     /// HotSpot's exact `ModOriginImpl`: key the mod id, the kind and its two texts.
     FabricExactOrigin,
+    /// HotSpot's exact `ModMetadata#getCustomValues()` map (`fabric_exact.rs`): key the mod id
+    /// of an exact `V1ModMetadata`, or [`crate::runtime::fabric_exact::EMPTY_CUSTOM_VALUES`] for the
+    /// shared `Collections.emptyMap()` a built-in's `BuiltinModMetadata` answers.
+    FabricExactCustomValues,
     /// A Fabric metadata `Person`: key the mod id and JSON pointer.
     FabricPerson,
     /// A Fabric `ContactInformation`: key the mod id and JSON pointer, or no
@@ -2067,6 +2071,19 @@ const KINDS: &[KindInfo] = &[
         // `ModContainerImpl.origin`: one per container.
         canonical: always_canonical,
         methods: &crate::runtime::fabric_exact::ORIGIN_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactCustomValues,
+        tag: "fxcv",
+        // A JDK class (`Collections$UnmodifiableMap`, or `Collections$EmptyMap` for a
+        // built-in), never a shim: it crosses as a carrier of `Map`.
+        class: ClassRule::Unknown {
+            declared: crate::runtime::fabric_exact::custom_values_types,
+        },
+        // `V1ModMetadata.customValues`, a final field: one map per metadata. The built-ins share
+        // `Collections.EMPTY_MAP`.
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_exact::CUSTOM_VALUES_METHODS,
     },
     KindInfo {
         kind: HostKind::FabricPerson,

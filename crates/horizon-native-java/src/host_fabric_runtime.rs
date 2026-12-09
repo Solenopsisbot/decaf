@@ -51,7 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::host_ref::{
     ClassHierarchy, ClassSide, HostKind, HostRef, Methods, Nested, instance_of_class,
 };
-use crate::{NativeError, Value};
+use crate::{MethodRef, NativeError, Value};
 
 pub(crate) const PAYLOAD_TYPE_AND_CODEC: &str =
     "net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec";
@@ -100,6 +100,18 @@ fn single(value: &Value, kind: HostKind) -> Option<String> {
 /// `FabricLoader.getInstance()`.
 pub(crate) fn loader() -> Value {
     Value::Host(HostRef::new(HostKind::FabricLoaderInstance, ""))
+}
+
+/// `INSTANCE` of the legacy `net.fabricmc.loader.FabricLoader`: the loader [`loader`] answers
+/// (its `<clinit>` stores `FabricLoaderImpl.InitHelper.get()`, as `FabricLoaderImpl`'s does,
+/// Fabric Loader 0.20.1 bytecode). `None` for any other field, `FabricLoaderImpl.INSTANCE`
+/// included: that class is final, so the loader's carrier (a subclass of the abstract legacy
+/// class) is never an instance of it, and the field stays counted.
+pub(crate) fn loader_static_field(r: &MethodRef) -> Option<Value> {
+    (r.owner == "net/fabricmc/loader/FabricLoader"
+        && r.name == "INSTANCE"
+        && r.descriptor == "Lnet/fabricmc/loader/FabricLoader;")
+        .then(loader)
 }
 
 /// `FabricLoader.getMappingResolver()`.
@@ -418,6 +430,55 @@ pub(crate) const ENV_TYPE_METHODS: Methods = Methods {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// realpack-r5: the legacy `FabricLoader.INSTANCE` and `FabricLoaderImpl.INSTANCE` are the
+    /// one loader `getInstance()` answers, read through the host's `get_static` with nothing
+    /// counted; a field of another name or type is not answered here.
+    #[test]
+    fn legacy_instance_fields_are_the_loader() {
+        use crate::Host;
+        let field = |owner: &str, name: &str, descriptor: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let mut host = crate::StdHost::default();
+        let Value::Host(answer) = host
+            .get_static(&field(
+                "net/fabricmc/loader/FabricLoader",
+                "INSTANCE",
+                "Lnet/fabricmc/loader/FabricLoader;",
+            ))
+            .unwrap()
+        else {
+            panic!("legacy INSTANCE")
+        };
+        let Value::Host(instance) = loader() else {
+            unreachable!()
+        };
+        assert_eq!(answer.same_object(&instance), Some(true));
+        assert_eq!(host.unknown_host_call_count(), 0);
+        for r in [
+            field(
+                "net/fabricmc/loader/FabricLoader",
+                "INSTANCE",
+                "Lnet/fabricmc/loader/impl/FabricLoaderImpl;",
+            ),
+            field(
+                "net/fabricmc/loader/FabricLoader",
+                "OTHER",
+                "Lnet/fabricmc/loader/FabricLoader;",
+            ),
+            // Final in the loader: no carrier of the loader handle is one (stays counted).
+            field(
+                "net/fabricmc/loader/impl/FabricLoaderImpl",
+                "INSTANCE",
+                "Lnet/fabricmc/loader/impl/FabricLoaderImpl;",
+            ),
+        ] {
+            assert_eq!(loader_static_field(&r), None, "{r:?}");
+        }
+    }
 
     /// Class names and mod ids (jar text) with every separator a layer uses
     /// read back as themselves and never alias: the old

@@ -51,6 +51,10 @@
 //! | `V1ModMetadata` | `getDescription` | `description`, or `""` when absent |
 //! | `V1ModMetadata` | `getEnvironment` | `*` or absent `UNIVERSAL`, `client`, `server` |
 //! | `V1ModMetadata` | `containsCustomValue`, `containsCustomElement` | `custom` has the key |
+//! | `V1ModMetadata` | `getCustomValue` of a key `custom` lacks | `null` |
+//! | `V1ModMetadata` | `getCustomValues` | the map handle below, one per metadata |
+//! | `BuiltinMetadataWrapper` | `containsCustomValue`, `getCustomValue`, `getCustomValues` | `false`, `null`, the shared empty map |
+//! | the `getCustomValues` map | `get`, `containsKey` of a `String` key it lacks, or `null`; `size`, `isEmpty` | |
 //! | `V1ModMetadata` | `getVersion` | the version handle, only where its class is exact |
 //! | `BuiltinMetadataWrapper`, id-only `V1ModMetadata` | `getId` | the container's id |
 //! | `ModOriginImpl` | `getKind`, `toString` | |
@@ -60,8 +64,24 @@
 //! the shim object: `V1ModMetadata` and `ModOriginImpl` override none of them but
 //! `ModOriginImpl.toString`, which is above.
 //!
+//! **Custom values** (realpack-r5). `V1ModMetadataParser` reads `custom` into a `HashMap`, and
+//! `V1ModMetadata`'s constructor keeps `Collections.unmodifiableMap(customValues)` in a final
+//! field, which `getCustomValues()` returns (bytecode, 0.20.1); `AbstractModMetadata`'s
+//! `getCustomValue(key)` is `getCustomValues().get(key)` and `containsCustomValue(key)` its
+//! `containsKey(key)`. A `BuiltinMetadataWrapper` forwards all three to its `BuiltinModMetadata`,
+//! whose answers are constants: `false`, `null` and `Collections.emptyMap()` (one shared object,
+//! `Collections.EMPTY_MAP`). So a key the document's `custom` lacks is answered (`null`), and the
+//! map is answered as an object of its own, kept per metadata: `get` and `containsKey` of a
+//! `String` (or `null`) key it lacks, `size` and `isEmpty`. A present value is a
+//! `CustomValueImpl$…` this module does not build, so `getCustomValue` and `get` of a key the
+//! document has are counted, and so is every other member of the map: iteration (a `HashMap`'s
+//! order), `toString`, `hashCode`, `equals` of another object, and a key of another class (whose
+//! own `equals` `HashMap.get` would call). The map crosses as a carrier of `Map`, so its
+//! `getClass()` is the carrier's, not `Collections$UnmodifiableMap`: the residual every host
+//! collection has (`docs/hotspot/bridge.md`, F3).
+//!
 //! **Counted**: every other member (authors, contributors, contact, license, provides,
-//! dependencies, custom values, icon paths, `getPaths`), each of which hands out an object of a
+//! dependencies, present custom values, icon paths, `getPaths`), each of which hands out an object of a
 //! loader class this module does not model (`SimplePerson`, `ContactInformationImpl`,
 //! `CustomValueImpl$…`, `ModDependencyImpl`, the loader's own lists), and the members that throw
 //! on the origin's kind (`getPaths` on `NESTED`, the parent accessors on `PATH`). A metadata
@@ -167,6 +187,43 @@ const FABRIC_LOADER_0_20_1: &str = r#"{
 }
 "#;
 
+/// MixinExtras 0.5.5's `fabric.mod.json` (MIT), verbatim from the
+/// `META-INF/jars/mixinextras-fabric-0.5.5.jar` that `fabric-loader-0.20.1.jar` nests: the
+/// document its `mixinextras` container's `V1ModMetadata` is parsed from.
+/// `crates/decaf-hotspot/tests/fabric_modmeta.rs` reads the same file out of the real jar and
+/// checks every answer against the real loader's.
+const MIXINEXTRAS_0_5_5: &str = r#"{
+  "schemaVersion": 1,
+  "id": "mixinextras",
+  "provides": [
+    "com_github_llamalad7_mixinextras"
+  ],
+  "version": "0.5.5",
+  "name": "MixinExtras",
+  "description": "Companion library to Mixin with lots of features to improve the compatibility and concision of your mixins!",
+  "authors": [
+    "LlamaLad7"
+  ],
+  "contact": {
+    "homepage": "https://github.com/LlamaLad7/MixinExtras",
+    "sources": "https://github.com/LlamaLad7/MixinExtras"
+  },
+  "license": "MIT",
+  "environment": "*",
+  "mixins": [
+    "mixinextras.init.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.14.25"
+  },
+  "custom": {
+    "modmenu": {
+      "badges": [ "library" ]
+    }
+  }
+}
+"#;
+
 impl FabricExactMod {
     /// The mod read from its jar's `fabric.mod.json` bytes, or `None`. Those bytes are read by
     /// Decaf's one `fabric.mod.json` reader ([`crate::fabric_json::fabric_mod_json`]), the
@@ -177,7 +234,14 @@ impl FabricExactMod {
     /// - another `id` than the container's;
     /// - a `version` that is missing, not a string, or empty: `VersionParser.parse` throws on
     ///   it ("Version must be a non-empty string!") and Fabric does not load the mod.
-    pub fn from_bytes(id: &str, bytes: &[u8], origin: FabricExactOrigin) -> Option<Self> {
+    ///
+    /// `origin` is `None` where the document is certain but the origin is not (realpack-r5: a
+    /// Jar-in-Jar copy with two surviving parents): the metadata is exact, `getOrigin` counted.
+    pub fn from_bytes(
+        id: &str,
+        bytes: &[u8],
+        origin: impl Into<Option<FabricExactOrigin>>,
+    ) -> Option<Self> {
         let document = crate::fabric_json::fabric_mod_json(bytes).ok()?;
         let fields = document.as_object()?;
         (fields.get("id")?.as_str()? == id
@@ -185,9 +249,9 @@ impl FabricExactMod {
                 .get("version")?
                 .as_str()
                 .is_some_and(|v| !v.is_empty()))
-        .then_some(Self {
+        .then(|| Self {
             document,
-            origin: Some(origin),
+            origin: origin.into(),
         })
     }
 
@@ -198,6 +262,20 @@ impl FabricExactMod {
         Self {
             document: crate::fabric_json::fabric_mod_json_text(FABRIC_LOADER_0_20_1)
                 .expect("Fabric Loader 0.20.1's fabric.mod.json parses"),
+            origin: None,
+        }
+    }
+
+    /// The loader's nested `mixinextras` mod (realpack-r5): its metadata is exact, from the
+    /// document of the MixinExtras 0.5.5 jar Fabric Loader 0.20.1 nests. A launch in which
+    /// Fabric would select another MixinExtras is refused before the JVM starts
+    /// (`docs/hotspot/mixin.md`, the builtin MixinExtras row), so in every launch that runs,
+    /// Fabric's `mixinextras` container holds this document. Its origin (a `NESTED` origin under
+    /// the loader, whose discovery Decaf does not replay) stays counted.
+    pub fn mixinextras() -> Self {
+        Self {
+            document: crate::fabric_json::fabric_mod_json_text(MIXINEXTRAS_0_5_5)
+                .expect("MixinExtras 0.5.5's fabric.mod.json parses"),
             origin: None,
         }
     }
@@ -212,7 +290,10 @@ impl NativeJar {
     /// duplicated root key, the B4 case) refuses the launch there. So `from_bytes`'s refusal
     /// of such a document is not reached from a launch; it stays because this is a public entry
     /// that cannot assume its caller loaded the jar that way, and its unit test pins it.
-    pub fn fabric_exact_mod(&self, origin: FabricExactOrigin) -> Option<FabricExactMod> {
+    pub fn fabric_exact_mod(
+        &self,
+        origin: impl Into<Option<FabricExactOrigin>>,
+    ) -> Option<FabricExactMod> {
         let id = self.fabric_id.as_deref()?;
         let bytes = self.resource_bytes.get("fabric.mod.json")?;
         FabricExactMod::from_bytes(id, &bytes.transient(), origin)
@@ -274,6 +355,56 @@ pub(crate) fn origin_class(_: &str) -> &'static str {
     MOD_ORIGIN_IMPL
 }
 
+/// What a `getCustomValues()` map handle is declared as: it crosses as a carrier of `Map`.
+pub(crate) fn custom_values_types(_: &str) -> &'static [&'static str] {
+    &["java/util/Map"]
+}
+
+/// The map `V1ModMetadata.getCustomValues()` returns for mod `id`: one per metadata, as the
+/// field is.
+fn custom_values(id: &str) -> Value {
+    Value::Host(HostRef::of_values(
+        HostKind::FabricExactCustomValues,
+        &[text(id)],
+    ))
+}
+
+/// `Collections.emptyMap()`, which every `BuiltinModMetadata.getCustomValues()` returns: one
+/// shared object (`Collections.EMPTY_MAP`), so it has no values.
+fn empty_custom_values() -> Value {
+    Value::Host(HostRef::of_values(HostKind::FabricExactCustomValues, &[]))
+}
+
+/// A custom-values map handle's mod id, `Some(None)` for the shared empty map, `None` for any
+/// other value.
+fn custom_values_id(value: &Value) -> Option<Option<String>> {
+    match strings(value, HostKind::FabricExactCustomValues)?.as_slice() {
+        [] => Some(None),
+        [id] => Some(Some(id.clone())),
+        _ => None,
+    }
+}
+
+/// `equals` on the map: `Collections$UnmodifiableMap.equals` is `o == this || m.equals(o)`, and
+/// `EmptyMap`'s is `AbstractMap`'s, which compares contents. Only the same object is answered.
+fn custom_values_equals(
+    handle: &HostRef,
+    other: &Value,
+    _: &mut dyn Nested,
+) -> Result<Option<bool>, NativeError> {
+    Ok(match other {
+        Value::Host(other) if handle.same_object(other) == Some(true) => Some(true),
+        _ => None,
+    })
+}
+
+/// The map's `toString` and `hashCode` read its contents (present values, in `HashMap` order):
+/// counted.
+pub(crate) const CUSTOM_VALUES_METHODS: Methods = Methods {
+    equals: custom_values_equals,
+    ..loader::OBJECT_METHODS
+};
+
 fn text(value: &str) -> Value {
     Value::Ref(Some(value.to_owned()))
 }
@@ -303,6 +434,12 @@ pub(crate) fn metadata(id: &str, builtin: bool) -> Value {
         vec![text(id)]
     };
     Value::Host(HostRef::of_values(HostKind::FabricExactMetadata, &values))
+}
+
+/// Whether a metadata handle is a `BuiltinMetadataWrapper` (the `builtin` tag of [`metadata`]).
+fn metadata_is_builtin(value: &Value) -> bool {
+    strings(value, HostKind::FabricExactMetadata)
+        .is_some_and(|parts| parts.get(1).map(String::as_str) == Some(BUILTIN_TAG))
 }
 
 fn metadata_id(value: &Value) -> Option<String> {
@@ -404,10 +541,14 @@ impl StdHost {
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
         if let Some(id) = metadata_id(receiver) {
-            return Some(self.exact_metadata_call(r, &id, args));
+            let builtin = metadata_is_builtin(receiver);
+            return Some(self.exact_metadata_call(r, &id, builtin, args));
         }
         if let Some(parts) = origin_parts(receiver) {
             return Some(self.exact_origin_call(r, parts));
+        }
+        if let Some(id) = custom_values_id(receiver) {
+            return Some(self.exact_custom_values_call(r, id.as_deref(), args));
         }
         if !self.fabric_exact_mode() || !CONTAINER_OWNERS.contains(&r.owner.as_str()) {
             return None;
@@ -469,6 +610,7 @@ impl StdHost {
         &mut self,
         r: &MethodRef,
         id: &str,
+        builtin: bool,
         args: &[Value],
     ) -> Result<Value, NativeError> {
         if !METADATA_OWNERS.contains(&r.owner.as_str()) {
@@ -476,9 +618,23 @@ impl StdHost {
         }
         let Some(document) = self.exact_mod(id).map(|exact| exact.document.clone()) else {
             // A container that is not exact: `getId` is its id (`V1ModMetadata.getId`, or the
-            // wrapped `BuiltinModMetadata`'s), and every other member is counted.
+            // wrapped `BuiltinModMetadata`'s), and every other member is counted, but for a
+            // built-in's custom values, which are `BuiltinModMetadata` constants.
             return match (r.name.as_str(), r.descriptor.as_str(), args) {
                 ("getId", "()Ljava/lang/String;", []) => Ok(text(id)),
+                ("containsCustomValue" | "containsCustomElement", "(Ljava/lang/String;)Z", [_])
+                    if builtin =>
+                {
+                    Ok(Value::Int(0))
+                }
+                (
+                    "getCustomValue" | "getCustomElement",
+                    "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;",
+                    [_],
+                ) if builtin => Ok(Value::Ref(None)),
+                ("getCustomValues", "()Ljava/util/Map;", []) if builtin => {
+                    Ok(empty_custom_values())
+                }
                 _ => self.unknown_host_call(r),
             };
         };
@@ -531,9 +687,91 @@ impl StdHost {
                 }
                 Some(_) => None,
             },
+            // `getCustomValues().get(key)`: `null` for a key `custom` lacks. A present value is a
+            // `CustomValueImpl$…` this module does not build (counted).
+            (
+                "getCustomValue" | "getCustomElement",
+                "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;",
+                [Value::Ref(Some(key))],
+            ) => match field("custom") {
+                None => Some(Value::Ref(None)),
+                Some(serde_json::Value::Object(custom)) if !custom.contains_key(key) => {
+                    Some(Value::Ref(None))
+                }
+                Some(_) => None,
+            },
+            ("getCustomValues", "()Ljava/util/Map;", []) => match field("custom") {
+                None | Some(serde_json::Value::Object(_)) => Some(custom_values(id)),
+                Some(_) => None,
+            },
             ("getVersion", "()Lnet/fabricmc/loader/api/Version;", []) => field("version")
                 .and_then(|v| v.as_str())
                 .and_then(|text| exact_version(id, text)),
+            _ => None,
+        };
+        match answer {
+            Some(value) => Ok(value),
+            None => self.unknown_host_call(r),
+        }
+    }
+
+    /// A call on a `getCustomValues()` map (module docs): `id` is the exact mod's, `None` the
+    /// built-ins' shared empty map. Only the absent keys and the size are answered.
+    fn exact_custom_values_call(
+        &mut self,
+        r: &MethodRef,
+        id: Option<&str>,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        // The keys `custom` holds, or `None` where Decaf has no exact document for `id`.
+        let keys: Option<Vec<String>> = match id {
+            None => Some(Vec::new()),
+            Some(id) => self
+                .exact_mod(id)
+                .and_then(|exact| match exact.document.get("custom") {
+                    None => Some(Vec::new()),
+                    Some(serde_json::Value::Object(custom)) => {
+                        Some(custom.keys().cloned().collect())
+                    }
+                    Some(_) => None,
+                }),
+        };
+        let answer = match (
+            keys,
+            r.owner.as_str(),
+            r.name.as_str(),
+            r.descriptor.as_str(),
+            args,
+        ) {
+            (Some(keys), "java/util/Map", "size", "()I", []) => {
+                i32::try_from(keys.len()).ok().map(Value::Int)
+            }
+            (Some(keys), "java/util/Map", "isEmpty", "()Z", []) => {
+                Some(Value::Int(i32::from(keys.is_empty())))
+            }
+            // A `String` key (or `null`, which no `HashMap` of these holds): `HashMap` compares it
+            // with `String.equals`. A key of another class would run that class's own `equals`.
+            (
+                Some(keys),
+                "java/util/Map",
+                name @ ("get" | "containsKey"),
+                "(Ljava/lang/Object;)Ljava/lang/Object;" | "(Ljava/lang/Object;)Z",
+                [key @ Value::Ref(_)],
+            ) if crate::jar_object::object_class(key).is_none() => {
+                let present = match key {
+                    Value::Ref(Some(key)) => keys.iter().any(|k| k == key),
+                    _ => false,
+                };
+                match (name, present) {
+                    ("get", false) if r.descriptor.ends_with("Ljava/lang/Object;") => {
+                        Some(Value::Ref(None))
+                    }
+                    ("containsKey", _) if r.descriptor.ends_with(")Z") => {
+                        Some(Value::Int(i32::from(present)))
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         };
         match answer {
@@ -614,6 +852,15 @@ mod tests {
             name: name.into(),
             descriptor: descriptor.into(),
         }
+    }
+
+    /// The call is answered and counted once.
+    fn counted_once(host: &mut StdHost, receiver: &Value, r: MethodRef, args: &[Value]) {
+        let before = host.unknown_host_call_count();
+        host.fabric_exact_instance(&r, receiver, args)
+            .unwrap()
+            .unwrap();
+        assert_eq!(host.unknown_host_call_count(), before + 1, "{r:?}");
     }
 
     fn host() -> StdHost {
@@ -936,7 +1183,7 @@ mod tests {
             ("getLicense", "()Ljava/util/Collection;"),
             ("getProvides", "()Ljava/util/Collection;"),
             ("getDependencies", "()Ljava/util/Collection;"),
-            ("getCustomValues", "()Ljava/util/Map;"),
+            // `a` is in `modmeta_full`'s `custom`: a present value is counted.
             (
                 "getCustomValue",
                 "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;",
@@ -1150,6 +1397,200 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(host.unknown_host_call_count(), 1);
+    }
+
+    /// realpack-r5: `getCustomValue` of a key the document's `custom` lacks is `null`, a present
+    /// one is counted; `getCustomValues()` is one map per metadata (and one shared
+    /// `Collections.emptyMap()` for every built-in), whose `size`, `isEmpty`, and absent-key
+    /// `get`/`containsKey` are answered, and everything else counted.
+    #[test]
+    fn custom_values_answer_absent_keys_and_count_present_ones() {
+        const CV: &str = "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;";
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::from([(
+            "mixinextras".to_owned(),
+            FabricExactMod::mixinextras(),
+        )]));
+        let m = metadata("mixinextras", false);
+        let get = |host: &mut StdHost, receiver: &Value, r: MethodRef, args: &[Value]| {
+            let before = host.unknown_host_call_count();
+            let value = host
+                .fabric_exact_instance(&r, receiver, args)
+                .unwrap()
+                .unwrap();
+            assert_eq!(host.unknown_host_call_count(), before, "{r:?}");
+            value
+        };
+        let key = |k: &str| Value::Ref(Some(k.to_owned()));
+        for missing in ["missing", "", "Modmenu"] {
+            assert_eq!(
+                get(
+                    &mut host,
+                    &m,
+                    call(V1_MOD_METADATA, "getCustomValue", CV),
+                    &[key(missing)]
+                ),
+                Value::Ref(None)
+            );
+        }
+        assert_eq!(
+            get(
+                &mut host,
+                &m,
+                call(
+                    V1_MOD_METADATA,
+                    "containsCustomValue",
+                    "(Ljava/lang/String;)Z"
+                ),
+                &[key("modmenu")]
+            ),
+            Value::Int(1)
+        );
+        counted_once(
+            &mut host,
+            &m,
+            call(V1_MOD_METADATA, "getCustomValue", CV),
+            &[key("modmenu")],
+        );
+        let values = get(
+            &mut host,
+            &m,
+            call(V1_MOD_METADATA, "getCustomValues", "()Ljava/util/Map;"),
+            &[],
+        );
+        let again = get(
+            &mut host,
+            &m,
+            call(V1_MOD_METADATA, "getCustomValues", "()Ljava/util/Map;"),
+            &[],
+        );
+        let (Value::Host(a), Value::Host(b)) = (&values, &again) else {
+            panic!("{values:?}")
+        };
+        assert_eq!(a.same_object(b), Some(true));
+        let map = |name: &str, descriptor: &str| call("java/util/Map", name, descriptor);
+        assert_eq!(
+            get(&mut host, &values, map("size", "()I"), &[]),
+            Value::Int(1)
+        );
+        assert_eq!(
+            get(&mut host, &values, map("isEmpty", "()Z"), &[]),
+            Value::Int(0)
+        );
+        assert_eq!(
+            get(
+                &mut host,
+                &values,
+                map("containsKey", "(Ljava/lang/Object;)Z"),
+                &[key("modmenu")]
+            ),
+            Value::Int(1)
+        );
+        assert_eq!(
+            get(
+                &mut host,
+                &values,
+                map("containsKey", "(Ljava/lang/Object;)Z"),
+                &[Value::Ref(None)]
+            ),
+            Value::Int(0)
+        );
+        assert_eq!(
+            get(
+                &mut host,
+                &values,
+                map("get", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+                &[key("missing")]
+            ),
+            Value::Ref(None)
+        );
+        counted_once(
+            &mut host,
+            &values,
+            map("get", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+            &[key("modmenu")],
+        );
+        counted_once(
+            &mut host,
+            &values,
+            map("entrySet", "()Ljava/util/Set;"),
+            &[],
+        );
+        counted_once(&mut host, &values, map("keySet", "()Ljava/util/Set;"), &[]);
+
+        // The built-ins: `BuiltinModMetadata` constants, one shared empty map.
+        let java = metadata("java", true);
+        let minecraft = metadata("minecraft", true);
+        assert_eq!(
+            get(
+                &mut host,
+                &java,
+                call(BUILTIN_METADATA_WRAPPER, "getCustomValue", CV),
+                &[key("x")]
+            ),
+            Value::Ref(None)
+        );
+        assert_eq!(
+            get(
+                &mut host,
+                &java,
+                call(
+                    BUILTIN_METADATA_WRAPPER,
+                    "containsCustomValue",
+                    "(Ljava/lang/String;)Z"
+                ),
+                &[key("x")]
+            ),
+            Value::Int(0)
+        );
+        let empty = |host: &mut StdHost, m: &Value| {
+            get(
+                host,
+                m,
+                call(
+                    BUILTIN_METADATA_WRAPPER,
+                    "getCustomValues",
+                    "()Ljava/util/Map;",
+                ),
+                &[],
+            )
+        };
+        let (Value::Host(java_map), Value::Host(minecraft_map)) =
+            (empty(&mut host, &java), empty(&mut host, &minecraft))
+        else {
+            panic!()
+        };
+        assert_eq!(java_map.same_object(&minecraft_map), Some(true));
+        assert_eq!(a.same_object(&java_map), Some(false));
+        let java_map = Value::Host(java_map);
+        assert_eq!(
+            get(&mut host, &java_map, map("size", "()I"), &[]),
+            Value::Int(0)
+        );
+        assert_eq!(
+            get(&mut host, &java_map, map("isEmpty", "()Z"), &[]),
+            Value::Int(1)
+        );
+        // A metadata that is neither exact nor a built-in answers only `getId`.
+        counted_once(
+            &mut host,
+            &metadata("fabric-api-base", false),
+            call(V1_MOD_METADATA, "getCustomValues", "()Ljava/util/Map;"),
+            &[],
+        );
+    }
+
+    /// The loader's nested MixinExtras 0.5.5 answers from its own document.
+    #[test]
+    fn the_loaders_mixinextras_is_exact() {
+        let exact = FabricExactMod::mixinextras();
+        assert_eq!(exact.document["id"], "mixinextras");
+        assert_eq!(exact.document["version"], "0.5.5");
+        assert_eq!(
+            exact.document["provides"][0],
+            "com_github_llamalad7_mixinextras"
+        );
+        assert!(exact.origin.is_none());
     }
 
     /// A document Fabric reads as something else is never handed over. The bytes go through

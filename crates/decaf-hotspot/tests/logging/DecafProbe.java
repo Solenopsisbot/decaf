@@ -17,6 +17,22 @@ public class DecafProbe {
     }
 
     /**
+     * realpack-r5: {@code System.getLogger(name)} is the JDK's own answer for a mod's module (no
+     * {@code System.LoggerFinder} provider is on the game's class path): a fresh wrapper of the
+     * {@code java.util.logging} logger of that name, at the root's {@code INFO}. Its records reach
+     * the trusted root handler, never the process's stdout or stderr.
+     */
+    public static void jpl() {
+        System.Logger a = System.getLogger("probe.jpl");
+        System.Logger b = System.getLogger("probe.jpl");
+        a.log(System.Logger.Level.INFO, "decaf-probe-token jpl info");
+        a.log(System.Logger.Level.WARNING, "decaf-probe-token jpl {0}", "warning");
+        b.log(System.Logger.Level.ERROR, "decaf-probe-token jpl error", new IllegalStateException("x"));
+        out(a.getClass().getName() + "/" + a.getName() + "/" + a.isLoggable(System.Logger.Level.INFO) + "/"
+                + a.isLoggable(System.Logger.Level.DEBUG) + "/" + (a == b) + "/" + (a.getClass() == b.getClass()));
+    }
+
+    /**
      * The game-state members count, and none of them runs: the registry keeps its markers and
      * the configuration its levels.
      */

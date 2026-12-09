@@ -291,8 +291,17 @@ final class FabricClassLoader extends ModClassLoader {
             MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
 
     private static boolean entrypointQuery(CodeElement element) {
+        return entrypointQuery(element, "getEntrypoints");
+    }
+
+    /** realpack-r5: a mod's {@code getEntrypointContainers(String, Class)}, answered by {@code Entrypoints}. */
+    private static boolean containerQuery(CodeElement element) {
+        return entrypointQuery(element, "getEntrypointContainers");
+    }
+
+    private static boolean entrypointQuery(CodeElement element, String name) {
         return element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEINTERFACE
-                && call.name().equalsString("getEntrypoints")
+                && call.name().equalsString(name)
                 && call.owner().asInternalName().equals("net/fabricmc/loader/api/FabricLoader")
                 && call.type().equalsString("(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
     }
@@ -302,7 +311,7 @@ final class FabricClassLoader extends ModClassLoader {
     // ModClassLoader's single-pass scan to avoid scanning every method's bytecode twice.
     @Override
     protected boolean needsCustomRewrite(CodeElement element) {
-        return entrypointQuery(element);
+        return entrypointQuery(element) || containerQuery(element);
     }
 
     @Override
@@ -310,6 +319,8 @@ final class FabricClassLoader extends ModClassLoader {
             Rewrite.Pass sandboxPass) {
         if (entrypointQuery(element)) {
             code.invokestatic(ENTRYPOINTS, "getEntrypoints", GET_ENTRYPOINTS_DESC);
+        } else if (containerQuery(element)) {
+            code.invokestatic(ENTRYPOINTS, "getEntrypointContainers", GET_ENTRYPOINTS_DESC);
         } else {
             super.rewrite(code, element, source, siteOffset, sandboxPass);
         }

@@ -314,6 +314,46 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
         "{loader_lines}"
     );
 
+    // realpack-r5: the loader's nested MixinExtras 0.5.5, from the document inside the real
+    // jar's `META-INF/jars/mixinextras-fabric-0.5.5.jar` (the one `fabric_exact.rs` embeds).
+    // Its origin is a `NESTED` one HotSpot counts, so its lines are left out too.
+    let mixinextras_json = work.0.join("mixinextras.json");
+    {
+        let mut archive = zip::ZipArchive::new(fs::File::open(&inputs.loader).unwrap()).unwrap();
+        let mut nested = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive
+                .by_name("META-INF/jars/mixinextras-fabric-0.5.5.jar")
+                .unwrap(),
+            &mut nested,
+        )
+        .unwrap();
+        let mut nested = zip::ZipArchive::new(std::io::Cursor::new(nested)).unwrap();
+        let mut document = Vec::new();
+        std::io::Read::read_to_end(
+            &mut nested.by_name("fabric.mod.json").unwrap(),
+            &mut document,
+        )
+        .unwrap();
+        fs::write(&mixinextras_json, document).unwrap();
+    }
+    let mixinextras_lines: String = run_oracle(vec![
+        "plain".into(),
+        "mixinextras".into(),
+        mixinextras_json.to_str().unwrap().into(),
+        loader.into(),
+    ])
+    .lines()
+    .filter(|line| !line.contains(" origin."))
+    .map(|line| format!("{line}\n"))
+    .collect();
+    assert!(
+        mixinextras_lines.contains("mixinextras meta.name = MixinExtras\n")
+            && mixinextras_lines.contains("mixinextras customValues.size = 1\n")
+            && mixinextras_lines.contains("mixinextras meta.getCustomValue(missing) = null\n"),
+        "{mixinextras_lines}"
+    );
+
     // Why the two extra cases are not exact: Fabric re-spells `2026.01.05`, and merges the two
     // `custom` objects (serde would keep only the last; Decaf refuses the document, below).
     let extra = run_oracle(
@@ -351,6 +391,7 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
     let expected: String = oracle
         .lines()
         .chain(loader_lines.lines())
+        .chain(mixinextras_lines.lines())
         .filter(|line| !line.starts_with("client ") && !line.contains(" version."))
         .map(|line| format!("{}\n", line.replace("MODS", mods.to_str().unwrap())))
         .collect();
@@ -415,6 +456,31 @@ public class Probe implements ModInitializer {{
         }}
         if (n == 0) throw new AssertionError("no main entrypoint");
     }}
+    /// realpack-r5: `getEntrypointContainers` of a custom key (MixinSquared's loop, Do a Barrel
+    /// Roll): Fabric Loader 0.20.1's `EntrypointStorage`, a new list and new containers per
+    /// call, one instance per declaration and requested type (`NewEntry.getOrCreate`), built
+    /// by `DefaultLanguageAdapter.create` on first `getEntrypoint()`.
+    static void containers() {{
+        var loader = FabricLoader.getInstance();
+        var cs = loader.getEntrypointContainers("modmeta_custom", java.util.function.Supplier.class);
+        if (cs.size() != 2 || Custom.made != 0) throw new AssertionError("containers " + cs.size() + " " + Custom.made);
+        var c = cs.get(0);
+        if (c.getProvider() != loader.getModContainer("modmeta_full").get()) throw new AssertionError("provider");
+        Object e = c.getEntrypoint();
+        if (!(e instanceof Custom) || e != c.getEntrypoint() || Custom.made != 1) throw new AssertionError("instance");
+        var again = loader.getEntrypointContainers("modmeta_custom", java.util.function.Supplier.class);
+        if (again == cs || again.get(0) == c || again.get(0).getEntrypoint() != e || Custom.made != 1)
+            throw new AssertionError("one instance per entry and type");
+        if (!c.equals(c) || c.equals(again.get(0)) || c.hashCode() != System.identityHashCode(c))
+            throw new AssertionError("container identity");
+        if (cs.get(1).getEntrypoint() == e || Custom.made != 2) throw new AssertionError("a repeated declaration");
+        var seen = new java.util.ArrayList<Object>();
+        loader.getEntrypointContainers("modmeta_custom", Runnable.class).forEach(r -> seen.add(r.getEntrypoint()));
+        if (seen.size() != 2 || seen.get(0) == e || seen.get(0) == seen.get(1) || Custom.made != 4)
+            throw new AssertionError("another type is another instance");
+        if (!loader.getEntrypointContainers("modmeta_none", Runnable.class).isEmpty())
+            throw new AssertionError("a key no mod declares");
+    }}
     @Override public void onInitialize() {{
         identity();
         provider();
@@ -425,6 +491,7 @@ public class Probe implements ModInitializer {{
             actual.append(Lines.render(c[0], FabricLoader.getInstance().getModContainer(c[1]).get(), false));
         }}
         actual.append(Lines.render("loader", FabricLoader.getInstance().getModContainer("fabricloader").get(), false, false));
+        actual.append(Lines.render("mixinextras", FabricLoader.getInstance().getModContainer("mixinextras").get(), false, false));
         if (!actual.toString().equals(EXPECTED)) throw new AssertionError(actual.toString());
         // Every container answers its metadata's class and id, as Servux's
         // `StringUtils.getModVersion` needs when it loops `getAllMods()`. `java` and
@@ -443,6 +510,27 @@ public class Probe implements ModInitializer {{
             if (c[1].endsWith("BuiltinMetadataWrapper") && meta.getId() != c[0])
                 throw new AssertionError(c[0] + ": getId() is not the interned literal");
         }}
+        containers();
+        // realpack-r5: the legacy `net.fabricmc.loader.FabricLoader.INSTANCE` is the loader
+        // `getInstance()` returns (its `<clinit>` stores `FabricLoaderImpl.InitHelper.get()`),
+        // and answers through it. (`FabricLoaderImpl.INSTANCE` stays counted: a final class no
+        // carrier of the loader can be.)
+        @SuppressWarnings("deprecation")
+        net.fabricmc.loader.FabricLoader legacy = net.fabricmc.loader.FabricLoader.INSTANCE;
+        if (legacy != FabricLoader.getInstance()
+                || legacy.isDevelopmentEnvironment()
+                || !legacy.isModLoaded("modmeta_full"))
+            throw new AssertionError("legacy FabricLoader.INSTANCE");
+        // A built-in's custom values are `BuiltinModMetadata` constants (0.20.1 bytecode): no
+        // value, and `Collections.emptyMap()`, one object shared by every built-in.
+        var javaMeta = FabricLoader.getInstance().getModContainer("java").get().getMetadata();
+        var minecraftMeta = FabricLoader.getInstance().getModContainer("minecraft").get().getMetadata();
+        if (javaMeta.getCustomValue("modmenu") != null || javaMeta.containsCustomValue("modmenu")
+                || javaMeta.getCustomValues() != minecraftMeta.getCustomValues()
+                || javaMeta.getCustomValues().size() != 0 || !minecraftMeta.getCustomValues().isEmpty()
+                || javaMeta.getCustomValues().get("modmenu") != null
+                || javaMeta.getCustomValues() == FabricLoader.getInstance().getModContainer("modmeta_full").get().getMetadata().getCustomValues())
+            throw new AssertionError("built-in custom values");
         // `V1ModMetadata.getType()` is `ldc "fabric"` in 0.20.1: the interned literal.
         if (FabricLoader.getInstance().getModContainer("modmeta_full").get().getMetadata().getType() != "fabric")
             throw new AssertionError("getType() is not the interned literal");
@@ -454,6 +542,13 @@ public class Probe implements ModInitializer {{
     }}
 }}"#
         ),
+    )
+    .unwrap();
+    fs::write(
+        src.join("Custom.java"),
+        "package probe;\npublic class Custom implements java.util.function.Supplier<String>, Runnable {\n    \
+         public static int made;\n    public Custom() { made++; }\n    \
+         @Override public String get() { return \"custom\"; }\n    @Override public void run() {}\n}\n",
     )
     .unwrap();
     fs::write(
@@ -470,6 +565,9 @@ public class Counted implements DedicatedServerModInitializer {
         kept = loader.getModContainer("modmeta_full").get().getRootPaths();
         kept = loader.getModContainer("fabricloader").get().getOrigin();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
+        // realpack-r5: a value the document has is a `CustomValueImpl` HotSpot does not build.
+        kept = loader.getModContainer("modmeta_full").get().getMetadata().getCustomValue("modmenu");
+        kept = loader.getModContainer("modmeta_full").get().getMetadata().getCustomValues().get("modmenu");
         // A counted `String` cannot be a placeholder: the call throws once counted.
         try {
             kept = loader.getModContainer("modmeta_zeros").get().toString();
@@ -487,6 +585,7 @@ public class Counted implements DedicatedServerModInitializer {
             src.join("Lines.java"),
             src.join("Probe.java"),
             src.join("Counted.java"),
+            src.join("Custom.java"),
         ],
         &classes,
     );
@@ -494,11 +593,12 @@ public class Counted implements DedicatedServerModInitializer {
         ("fabric.mod.json", case("full.json")),
         ("META-INF/jars/lib-0.3.0.jar", nested),
     ];
-    for class in ["Lines", "Probe", "Counted"] {
+    for class in ["Lines", "Probe", "Counted", "Custom"] {
         entries.push((
             match class {
                 "Lines" => "probe/Lines.class",
                 "Probe" => "probe/Probe.class",
+                "Custom" => "probe/Custom.class",
                 _ => "probe/Counted.class",
             },
             fs::read(classes.join(format!("probe/{class}.class"))).unwrap(),
@@ -557,6 +657,15 @@ public class Counted implements DedicatedServerModInitializer {
             ),
             (
                 "net/fabricmc/loader/impl/ModContainerImpl#toString()Ljava/lang/String;".to_owned(),
+                1
+            ),
+            (
+                "net/fabricmc/loader/impl/metadata/AbstractModMetadata#getCustomValue(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;"
+                    .to_owned(),
+                1
+            ),
+            (
+                "java/util/Map#get(Ljava/lang/Object;)Ljava/lang/Object;".to_owned(),
                 1
             ),
         ]),

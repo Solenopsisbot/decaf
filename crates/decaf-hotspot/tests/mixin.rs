@@ -3912,6 +3912,7 @@ fn logging_probe(
             "main":["probe.DecafProbe::rows"],
             "client":["probe.DecafProbe::rows"],
             "loud":["probe.DecafProbe::loud"],
+            "jpl":["probe.DecafProbe::jpl"],
             "counted":["probe.DecafProbe::counted"],
             "steal": attack("steal"),
             "status": attack("status"),
@@ -4068,6 +4069,36 @@ fn a_mods_logging_prints_nothing() {
         !stderr.contains("StatusLogger") && !stderr.contains("SLF4J"),
         "{stderr}"
     );
+    assert_eq!(files_under(&cwd), Vec::<String>::new(), "{report}");
+}
+
+/// realpack-r5: `System.getLogger(name)` runs as the JDK runs it for the game's mods. With no
+/// `System.LoggerFinder` provider on the class path (none of Minecraft 26.3's libraries ships
+/// one, and mods are not on the system class loader), the default finder wraps the
+/// `java.util.logging` logger of that name: `LoggingProviderImpl$JULWrapper`, a new wrapper per
+/// call, `INFO` and above loggable. The records go to the trusted root handler, so nothing
+/// reaches the process's stdout or stderr, and nothing is counted.
+#[test]
+fn system_get_logger_is_the_jdks_and_prints_nothing() {
+    let work = work("logging-jpl");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let jar = logging_probe(&rt, &extra, "jpl.jar", vec![]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let (report, stdout, stderr) = rt.launch_output(&cwd, &[&jar], "jpl", &extra);
+    assert_eq!(
+        observed(&report),
+        "sun.util.logging.internal.LoggingProviderImpl$JULWrapper/probe.jpl/true/false/false/true",
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    assert!(!stdout.contains("decaf-probe-token"), "{stdout}");
+    assert!(!stderr.contains("decaf-probe-token"), "{stderr}");
     assert_eq!(files_under(&cwd), Vec::<String>::new(), "{report}");
 }
 
@@ -4320,6 +4351,9 @@ fn logging_state_members_are_gated() {
         "PASS org/slf4j/Logger#info(Ljava/lang/String;)V",
         "PASS org/apache/logging/log4j/LogManager#getLogger(Ljava/lang/String;)Lorg/apache/logging/log4j/Logger;",
         "MODEL org/slf4j/MarkerFactory#getMarker(Ljava/lang/String;)Lorg/slf4j/Marker;",
+        // realpack-r5: the JDK's `System.Logger` for the mod's module; the bundle overload counts.
+        "PASS java/lang/System#getLogger(Ljava/lang/String;)Ljava/lang/System$Logger;",
+        "COUNT java/lang/System#getLogger(Ljava/lang/String;Ljava/util/ResourceBundle;)Ljava/lang/System$Logger;",
         // Minecraft's LogUtils: getLogger() is answered from the call site (MojangLogging);
         // the rest reads or changes the game's logging state, or is not modeled, and counts.
         "MODEL com/mojang/logging/LogUtils#getLogger()Lorg/slf4j/Logger;",

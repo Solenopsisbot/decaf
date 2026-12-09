@@ -2,8 +2,13 @@ package decaf.rt.fabric;
 
 import decaf.rt.Driver;
 import decaf.rt.Bridge;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -15,18 +20,28 @@ import java.lang.reflect.Modifier;
 public final class Entrypoints {
     private Entrypoints() {}
 
-    private record Declaration(String kind, String className, String method, String adapter) {}
+    /** One entrypoint declaration: its key, value parts, adapter and the declaring mod's id. */
+    private record Declaration(String kind, String className, String method, String adapter, String provider) {}
     private static Declaration[] declarations;
     private static Object[] instances;
+    /**
+     * realpack-r5: the instances a container's {@code getEntrypoint()} built for a type other
+     * than the slot's stage interface, per slot ({@code EntrypointStorage$NewEntry.instanceMap}:
+     * one per requested {@code Class}). The stage interface's instance is {@link #instances}.
+     */
+    private static Map<Class<?>, Object>[] typed;
 
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
             String[] rows) throws Exception {
-        declarations = new Declaration[rows.length / 4];
+        declarations = new Declaration[rows.length / 5];
         instances = new Object[declarations.length];
+        @SuppressWarnings("unchecked")
+        Map<Class<?>, Object>[] maps = new Map[declarations.length];
+        typed = maps;
         for (int i = 0; i < declarations.length; i++) {
-            int n = 4 * i;
-            declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3]);
+            int n = 5 * i;
+            declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3], rows[n + 4]);
         }
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);
@@ -88,6 +103,154 @@ public final class Entrypoints {
             result.add(instance(i, MethodHandles.privateLookupIn(cls, MethodHandles.lookup()), cls));
         }
         return result;
+    }
+
+    /** The host's container lists, by {@code List.of(kind, type)}: see {@link #getEntrypointContainers}. */
+    private static final Map<List<Object>, List<?>> hostContainers = new HashMap<>();
+
+    /**
+     * realpack-r5: {@code FabricLoader.getEntrypointContainers(kind, type)} as a mod calls it
+     * ({@code FabricClassLoader} rewrites the call here). The host answers the list (Fabric
+     * Loader 0.20.1's {@code EntrypointStorage}: the key's entries in mod-id order, then
+     * declaration order, a new list each call, the shared empty list for a key no mod
+     * declares); each container is then paired with its declaration, so that its
+     * {@code getEntrypoint()} builds the instance in this JVM as Fabric's does
+     * ({@link #entrypoint}). {@code getProvider()} and {@code getDefinition()} are the host
+     * container's answers. The list is a new {@code ArrayList}, as Fabric's is; each container
+     * is a new object with {@code Object}'s identity {@code equals} and {@code hashCode}, as
+     * {@code EntrypointContainerImpl} is (its class is a proxy, not that class: the residual
+     * every host-modelled loader object has, docs/hotspot/fabric.md). A pairing Decaf cannot
+     * show (another count, another provider) refuses.
+     */
+    public static List<?> getEntrypointContainers(Object loader, String kind, Class<?> type) throws Throwable {
+        Objects.requireNonNull(loader);
+        Class<?> api = Class.forName("net.fabricmc.loader.api.FabricLoader", false, Driver.loader);
+        Class<?> containerType = Class.forName("net.fabricmc.loader.api.entrypoint.EntrypointContainer", false,
+                Driver.loader);
+        // The host's containers cross once per key and type: they are never canonical, so a
+        // second crossing of an equal handle would alias one host object onto two (the bridge
+        // refuses that). Their facts are fixed; this call's list and containers stay new.
+        List<?> host;
+        synchronized (hostContainers) {
+            host = hostContainers.get(List.of(kind, type));
+            if (host == null) {
+                host = (List<?>) call(api.getMethod("getEntrypointContainers", String.class, Class.class), loader,
+                        kind, type);
+                // Fabric's shared empty list is canonical: it crosses as itself every call.
+                if (host.isEmpty()) return host;
+                // Copied by iteration: `List.copyOf` would ask the host list for `toArray()`.
+                var copy = new ArrayList<Object>();
+                for (Object container : host) copy.add(container);
+                host = copy;
+                hostContainers.put(List.of(kind, type), host);
+            }
+        }
+        var slots = new ArrayList<Integer>();
+        for (int i = 0; i < declarations.length; i++) {
+            if (declarations[i].kind.equals(kind)) slots.add(i);
+        }
+        if (slots.size() != host.size()) {
+            throw Bridge.refuse("getEntrypointContainers(" + kind + "): " + host.size() + " containers, "
+                    + slots.size() + " declarations");
+        }
+        Method getProvider = containerType.getMethod("getProvider");
+        Method getMetadata = Class.forName("net.fabricmc.loader.api.ModContainer", false, Driver.loader)
+                .getMethod("getMetadata");
+        Method getId = Class.forName("net.fabricmc.loader.api.metadata.ModMetadata", false, Driver.loader)
+                .getMethod("getId");
+        var result = new ArrayList<Object>(host.size());
+        int i = 0;
+        for (Object container : host) {
+            int slot = slots.get(i++);
+            Object id = call(getId, call(getMetadata, call(getProvider, container)));
+            if (!declarations[slot].provider.equals(id)) {
+                throw Bridge.refuse("getEntrypointContainers(" + kind + "): container of " + id + " at the declaration of "
+                        + declarations[slot].provider);
+            }
+            result.add(Proxy.newProxyInstance(containerType.getClassLoader(), new Class<?>[] {containerType},
+                    new Container(container, slot, type)));
+        }
+        return result;
+    }
+
+    /** One container of {@link #getEntrypointContainers}: the host's, with this JVM's instance. */
+    private record Container(Object host, int slot, Class<?> type) implements InvocationHandler {
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            int n = args == null ? 0 : args.length;
+            switch (method.getName()) {
+                case "getEntrypoint":
+                    if (n == 0) return entrypoint(slot, type);
+                    break;
+                case "equals":
+                    if (n == 1 && method.getParameterTypes()[0] == Object.class) return proxy == args[0];
+                    break;
+                case "hashCode":
+                    if (n == 0) return System.identityHashCode(proxy);
+                    break;
+                case "toString":
+                    // `Object.toString` names `EntrypointContainerImpl`, which this object is not.
+                    if (n == 0) throw Bridge.refuse("net/fabricmc/loader/impl/entrypoint/EntrypointContainerImpl#toString()");
+                    break;
+                default:
+                    break;
+            }
+            return call(method, host, args);
+        }
+    }
+
+    /** {@code method} on {@code receiver}, with what it throws rethrown as itself. */
+    private static Object call(Method method, Object receiver, Object... args) throws Throwable {
+        try {
+            return method.invoke(receiver, args);
+        } catch (InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
+
+    /**
+     * {@code EntrypointContainerImpl.getEntrypoint()}: {@code EntrypointStorage$NewEntry.getOrCreate(type)},
+     * one instance per entry and requested type, built by {@code DefaultLanguageAdapter.create}
+     * (Fabric Loader 0.20.1 bytecode): {@code Class.forName(name, true, target loader)}, then for
+     * a class-only value {@code type.isAssignableFrom(c)} and {@code c.getDeclaredConstructor().newInstance()}.
+     * The stage interface of a lifecycle key shares the lifecycle's instance. Allow-list: another
+     * adapter, a {@code Class::member} value, a class outside the mod set, and every failure
+     * (Fabric's {@code EntrypointException}, which Decaf does not build) refuse.
+     */
+    private static synchronized Object entrypoint(int slot, Class<?> type) throws Throwable {
+        var row = declarations[slot];
+        String where = "getEntrypoint() of " + row.kind + " " + row.className
+                + (row.method.isEmpty() ? "" : "::" + row.method);
+        if (!row.adapter.isEmpty() && !row.adapter.equals("default")) {
+            throw Bridge.refuse(where + ": language adapter " + row.adapter);
+        }
+        if (!row.method.isEmpty()) throw Bridge.refuse(where + ": a member value");
+        boolean stage = type.getName().equals(stageInterface(row.kind));
+        Object made = stage ? instances[slot] : typed[slot] == null ? null : typed[slot].get(type);
+        if (made != null) return made;
+        Class<?> cls;
+        try {
+            cls = Class.forName(row.className, true, Driver.loader);
+        } catch (Throwable t) {
+            throw Bridge.refuse(where + ": " + Driver.describe(t));
+        }
+        if (cls.getClassLoader() != Driver.loader) {
+            throw Bridge.refuse(where + ": entrypoint class outside the selected mod set");
+        }
+        if (!type.isAssignableFrom(cls)) {
+            throw Bridge.refuse(where + ": Class " + cls.getName() + " cannot be cast to " + type.getName() + "!");
+        }
+        if (stage) {
+            return instance(slot, MethodHandles.privateLookupIn(cls, MethodHandles.lookup()), cls);
+        }
+        try {
+            made = cls.getDeclaredConstructor().newInstance();
+        } catch (Throwable t) {
+            throw Bridge.refuse(where + ": " + Driver.describe(t));
+        }
+        if (typed[slot] == null) typed[slot] = new HashMap<>();
+        typed[slot].put(type, made);
+        return made;
     }
 
     // Bind the optional H6 hook in the trusted runtime loader. Only its absence

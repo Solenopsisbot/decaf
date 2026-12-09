@@ -109,6 +109,13 @@ final class Policy {
                 case "exit", "setProperty", "clearProperty", "setProperties", "gc",
                         "runFinalization" -> Action.COUNT;
                 case "arraycopy", "identityHashCode" -> Action.PASS;
+                // realpack-r5: the JDK's own answer, run in the mod's frame (the caller's module
+                // picks the logger). No `System.LoggerFinder` provider is on the game's class
+                // path, so it is the default finder's `java.util.logging` logger, whose output
+                // reaches the trusted root handler (docs/hotspot/sandbox.md, "Logging"). The
+                // `ResourceBundle` overload loads a bundle: counted.
+                case "getLogger" -> type.equals("(Ljava/lang/String;)Ljava/lang/System$Logger;")
+                        ? Action.PASS : Action.COUNT;
                 default -> Action.COUNT;
             };
             case "java/lang/Boolean", "java/lang/Integer", "java/lang/Long" -> switch (name) {

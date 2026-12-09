@@ -92,6 +92,14 @@ and installs one root handler. Its output is `Boundary.console(true)`, the host 
 never the process's own stderr. The JVM options reject inherited `java.util.logging.*` system
 properties, so no mod or environment can select another configuration file or class.
 
+`System.getLogger(String)` passes too (realpack-r5). The JDK answers it in the mod's own frame, so
+the caller's module picks the logger, as it does for a mod on the real server. No library of
+Minecraft 26.3 ships a `System.LoggerFinder` provider, and mods are not on the system class loader,
+so the default finder serves it: `LoggingProviderImpl$JULWrapper` over the `java.util.logging`
+logger of that name, a new wrapper per call. Its records reach the root handler above, never the
+process's stderr (`tests/mixin.rs`, `system_get_logger_is_the_jdks_and_prints_nothing`).
+`System.getLogger(String, ResourceBundle)` counts, because it loads a bundle.
+
 | `java.util.logging` member | Behavior |
 |---|---|
 | `Logger`, except the two rows below | Pass. |

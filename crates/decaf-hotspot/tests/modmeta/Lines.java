@@ -44,6 +44,25 @@ public final class Lines {
         for (String key : CUSTOM) {
             line(out, name, "meta.containsCustomValue(" + key + ")", String.valueOf(meta.containsCustomValue(key)));
         }
+        // realpack-r5: a value the document has is a `CustomValueImpl` HotSpot counts, so only
+        // the absent keys' `getCustomValue` and `get` are rendered.
+        for (String key : CUSTOM) {
+            if (!meta.containsCustomValue(key)) {
+                line(out, name, "meta.getCustomValue(" + key + ")", String.valueOf(meta.getCustomValue(key)));
+            }
+        }
+        java.util.Map<String, ?> values = meta.getCustomValues();
+        line(out, name, "customValues.same", String.valueOf(values == meta.getCustomValues()));
+        line(out, name, "customValues.size", String.valueOf(values.size()));
+        line(out, name, "customValues.isEmpty", String.valueOf(values.isEmpty()));
+        for (String key : CUSTOM) {
+            boolean present = values.containsKey(key);
+            line(out, name, "customValues.containsKey(" + key + ")", String.valueOf(present));
+            if (!present) {
+                line(out, name, "customValues.get(" + key + ")", String.valueOf(values.get(key)));
+            }
+        }
+        line(out, name, "customValues.containsKey(null)", String.valueOf(values.containsKey(null)));
         if (withOrigin) {
             ModOrigin origin = container.getOrigin();
             line(out, name, "origin.class", origin.getClass().getName());

@@ -565,12 +565,13 @@ fn nested_origin(nested: &super::real::Nested) -> Option<FabricExactOrigin> {
     }
 }
 
-/// The containers whose metadata and origin HotSpot answers exactly (`fabric_exact.rs` in
+/// The containers whose metadata HotSpot answers exactly (`fabric_exact.rs` in
 /// horizon-native-java, `docs/hotspot/fabric.md`, "ModContainer metadata"): each provider with a
-/// placeable origin, a strict schema-1 `fabric.mod.json` and an id that is not the loader's own.
-/// A nested origin's parent must itself be a provider of the run: Fabric names a parent
-/// *candidate's* id, and a parent that is one of the loader's builtins is a case Decaf has not
-/// checked.
+/// strict schema-1 `fabric.mod.json` and an id that is not the loader's own, met once. Its
+/// origin is exact too where Decaf can place it. A nested origin's parent must itself be a
+/// provider of the run: Fabric names a parent *candidate's* id, and a parent that is one of the
+/// loader's builtins is a case Decaf has not checked. Without a placeable origin the metadata
+/// stays exact and `getOrigin` is counted (realpack-r5).
 fn exact_fabric_mods(
     providers: &[Cow<'_, NativeJar>],
     origins: &[Option<FabricExactOrigin>],
@@ -593,14 +594,13 @@ fn exact_fabric_mods(
         if LOADER_BUILTIN_IDS.contains(&id) {
             continue;
         }
-        let Some(origin) = origin.clone() else {
-            continue;
-        };
-        if let FabricExactOrigin::Nested { parent, .. } = &origin
-            && !ids.contains(parent.as_str())
-        {
-            continue;
-        }
+        // realpack-r5: the jar is the one Fabric selected (a root as given, a nested jar from
+        // Fabric's own extracted copy), so its document is certain even where its origin is not
+        // (two surviving parents, a parent that is no provider, a path that does not resolve).
+        // Such a container's metadata is exact and its `getOrigin` counted.
+        let origin = origin.clone().filter(|origin| {
+            !matches!(origin, FabricExactOrigin::Nested { parent, .. } if !ids.contains(parent.as_str()))
+        });
         if let Some(found) = jar.fabric_exact_mod(origin) {
             exact.insert(id.to_owned(), found);
         }
@@ -609,6 +609,14 @@ fn exact_fabric_mods(
     // counted. A jar of the run claiming the id is the resolver's case, not answered here.
     if !seen.contains("fabricloader") {
         exact.insert("fabricloader".to_owned(), FabricExactMod::fabric_loader());
+    }
+    // The loader's nested MixinExtras (realpack-r5): `real::parse` refuses every selection in
+    // which Fabric's `mixinextras` is not the loader's own 0.5.5 (`builtin` line), so in a
+    // launch that runs its metadata is that jar's document (exact), its origin counted. A
+    // provider of the run claiming the id never reaches here: `mixin::mixinextras_matches`
+    // refuses it.
+    if !seen.contains("mixinextras") {
+        exact.insert("mixinextras".to_owned(), FabricExactMod::mixinextras());
     }
     exact
 }
@@ -780,13 +788,16 @@ fn resolve(
             {
                 slots_by_stage.insert(
                     (*i, kind.as_str(), ordinal),
-                    (query_entries.len() / 4) as i32,
+                    (query_entries.len() / 5) as i32,
                 );
+                // `Entrypoints.open`'s rows: key, class, member, adapter and the declaring
+                // mod's id (which pairs a host container with its row, realpack-r5).
                 query_entries.extend([
                     kind.clone(),
                     entry.class,
                     entry.method.unwrap_or_default(),
                     entry.adapter.unwrap_or_default(),
+                    provider.fabric_id.clone().unwrap_or_default(),
                 ]);
             }
         }
@@ -1102,6 +1113,51 @@ mod tests {
             zip.write_all(data).unwrap();
         }
         zip.finish().unwrap().into_inner()
+    }
+
+    /// realpack-r5: a provider's metadata is exact wherever Decaf holds its document, origin or
+    /// not. A Jar-in-Jar copy with two surviving parents (no origin) and one whose parent is no
+    /// provider keep exact metadata with `getOrigin` counted; a placeable origin stays exact; the
+    /// loader's `fabricloader` and nested `mixinextras` are exact from their own documents; a
+    /// duplicate id is left out (a jar claiming a builtin id never parses: `NativeJar` refuses it).
+    #[test]
+    fn a_provider_without_a_placeable_origin_keeps_exact_metadata() {
+        let jar = |id: &str| {
+            NativeJar::from_bytes(&archive(
+                json!({"schemaVersion":1,"id":id,"version":"1.0.0","custom":{"k":1}}),
+                &[],
+            ))
+            .unwrap()
+        };
+        let jars = [
+            jar("pa"),
+            jar("leaf"),
+            jar("orphan"),
+            jar("dup"),
+            jar("dup"),
+        ];
+        let providers: Vec<Cow<'_, NativeJar>> = jars.iter().map(Cow::Borrowed).collect();
+        let nested = |parent: &str| FabricExactOrigin::Nested {
+            parent: parent.to_owned(),
+            entry: Some("META-INF/jars/x.jar".to_owned()),
+        };
+        let origins = [
+            Some(FabricExactOrigin::Path("/pa.jar".to_owned())),
+            None,
+            Some(nested("absent")),
+            None,
+            None,
+        ];
+        let exact = exact_fabric_mods(&providers, &origins);
+        assert_eq!(
+            exact.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["fabricloader", "leaf", "mixinextras", "orphan", "pa"]
+        );
+        assert_eq!(exact["pa"].origin, origins[0]);
+        assert_eq!(exact["leaf"].origin, None);
+        assert_eq!(exact["orphan"].origin, None);
+        assert_eq!(exact["leaf"].document["custom"], json!({"k":1}));
+        assert_eq!(exact["mixinextras"].document["version"], "0.5.5");
     }
 
     /// A class file with no members, padded by one large pool string so its jar entry is

@@ -10966,6 +10966,13 @@ impl Host for StdHost {
         {
             return Ok(menu_models::empty_stack());
         }
+        // The legacy `net.fabricmc.loader.FabricLoader.INSTANCE` (realpack-r5): Fabric Loader
+        // 0.20.1's `<clinit>` stores `FabricLoaderImpl.InitHelper.get()`, the one loader
+        // `FabricLoader.getInstance()` returns, so both are the same object.
+        // `FabricLoaderImpl.INSTANCE` stays counted (see `loader_static_field`).
+        if let Some(value) = host_fabric_runtime::loader_static_field(r) {
+            return Ok(value);
+        }
         if r.owner == "net/minecraft/world/inventory/ContainerLevelAccess"
             && r.name == "NULL"
             && r.descriptor == "Lnet/minecraft/world/inventory/ContainerLevelAccess;"

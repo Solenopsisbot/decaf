@@ -1037,6 +1037,11 @@ impl State {
         if self.loader_exact && crate::loader::exact::is_loader_singleton_kind(handle.kind()) {
             return true;
         }
+        // A metadata's `getCustomValues()` map lives in a final field of the metadata, which is
+        // kept for the session: so is the map (realpack-r5). It crosses as a carrier of `Map`.
+        if self.loader_exact && handle.kind() == HostKind::FabricExactCustomValues {
+            return true;
+        }
         if let Some(exact) = handle.class()
             && let Some(entry) = exact_shim_entry(exact)
         {
