@@ -1683,6 +1683,16 @@ greedy run keeps **177**: Dungeons and Taverns as well, which stopped at "missin
 dropped the document (see [With the real resolver](#with-the-real-resolver)). Nothing else moved; `greedy-meta32.json`
 is that run.
 
+On `1035d0de5` (the slf4j binding answering the game's Log4j) the same run keeps **178**: Lithium as well. On
+`fb1acc3ca` (gamemodels r2) it keeps **179**: ModernFix (mvus) as well. With realpack-r4's fix (a config plugin may
+register a Mixin transformer extension; see [On `fb1acc3ca`](#on-fb1acc3ca-realpack-r4)) it keeps **181**: Spark and Not
+Enough Crashes as well, nothing lost (`greedy-r4.json`; the same again on `889a45c73`, base and fix). The 19 left are the same 19 as the settled set's, in the same
+clusters. One launch of the 181 kept boots (`booted: true`, `ran-partial`): 188 entrypoints, 118 failed, 845 counted
+host calls, 49 bridge refusals (the base's 179: 186, 115, 842, 43). Verdicts (`verdicts-r4.json`), from
+`verdicts-real-resolver.json` → `1035d0de5` → `fb1acc3ca` → realpack-r4: clean 19 → 28 → 24 → 24, hollow 16 → 20 → 20 →
+21, partial 103 → 92 → 97 → 98, refused 41 → 38 → 37 → 35, no-entrypoint 21 → 22 → 22 → 22; entrypoints 213 → 215 → 216 →
+218, failed 125 → 111 → 117 → 118, counted 459 → 788 → 800 → 802.
+
 Verdicts, before → after: clean 19 → 19, hollow 16 → 16, partial 100 → 103, refused 52 → 41, no-entrypoint 13 → 21.
 Entrypoints 182 → 213, failed 115 → 125, counted 384 → 459; the extra entrypoints, failures and counts are Fabric API's
 own, which now run in every launch that holds it. The 11 moved verdicts:
@@ -1753,7 +1763,8 @@ those 200 jars, so there was no fair 200-mod baseline. The real pack ([Real pack
 
 ### Bottom line
 
-*Update 2026-12-09: with the real resolver and the jar-reader fix, Decaf boots the whole settled set; see
+*Update 2026-12-09: with the real resolver and the jar-reader fix, Decaf resolves the whole settled set, but the one
+launch of all 198 is still refused at Mixin config selection; the largest subset that boots is 179 (realpack-r4). See
 [With the real resolver](#with-the-real-resolver). The numbers in this subsection are from `fca5aff28`.*
 
 **Real Fabric boots 198 of the 200 real mods. Decaf cannot boot that pack at all** (it refuses the whole set at resolve), and the
@@ -2005,15 +2016,18 @@ document and dropped it. Every earlier real-pack run that reports dungeons-and-t
 fixed the document is kept. Its size stays bounded: the declared size must be at most 4 MiB, the zip reader fails past the
 declared size, and a name appears once.
 
-**The settled set now boots, in one launch.** All 198 mods load and their entrypoints run; the report's verdict is `refused` because one bridge refusal was
-recorded:
+**The settled set resolves, but the one launch does not boot.** *Corrected in realpack-r4:* this paragraph first said
+all 198 mods load and their entrypoints run. That was wrong. The report has `booted: false`: Mixin config selection was
+refused, so no entrypoint ran. Its 229 is the number of entrypoints the pack *declares*, not the number that ran. The
+launch, for the record:
 
-| Entrypoints run | Failed | Counted host calls | Bridge refusals | Total ms | RSS after entrypoints MiB | Peak RSS MiB |
+| Entrypoints declared | Failed | Counted host calls | Bridge refusals | Total ms | RSS after entrypoints MiB | Peak RSS MiB |
 |---:|---:|---:|---:|---:|---:|---:|
-| 229 | 2 | 44 | 1 | 8,013 | 294.0 | 439.3 |
+| 229 (none ran) | 2 | 44 | 1 | 8,013 | 294.0 | 439.3 |
 
-- The two failures: worldweaver's `CherryFoliagePlacerMixin` used a counted `IntProviders#codec`, and one Mixin config
-  plugin used a counted slf4j logger. The refusal is `MethodHandles#privateLookupIn`.
+- The two failures are what stopped it. Worldweaver's `CherryFoliagePlacerMixin` used a counted `IntProviders#codec`,
+  and Mixin config selection was refused on a config plugin's counted slf4j logger. The refusal is
+  `MethodHandles#privateLookupIn`.
 - Time and RSS are from one untimed agentbox launch; do not compare them with the cytonic tables above.
 
 **Per-mod verdicts** (each mod with its required dependencies, minus the dependencies alone; same grouping as the table above):
@@ -2037,6 +2051,60 @@ from refused to no-entrypoint (it has no entrypoint).
 trade-cycling and worldedit; none lost. The 23 that cannot be in a pack that boots: 16 stop at Mixin config selection (for
 example axiom, c2me, ferrite-core, lithium, spark, vmp-fabric), 4 at worldweaver's Mixin (bclib, betterend, betternether,
 worldweaver), and 3 go with a refused dependency (rechiseled, respackopts, snow-real-magic).
+
+#### On `fb1acc3ca` (realpack-r4)
+
+*Branch `hotspot-realpack-r4`: `hotspot` at `fb1acc3ca` (fileio r9; the slf4j binding answering slf4j and `LogUtils`
+with the game's real Log4j; gamemodels r2's exact game-object models and exact-shim allow-list) plus one fix, below.
+Same agentbox host class, same pinned jars and shims, 2026-12-09, untimed. "Base" is `fb1acc3ca` alone, measured the
+same day; the `1035d0de5` column is the same run on the base before gamemodels r2. Both sides were run again on
+`889a45c73` (fileio r10), the branch's final base: every verdict, count, first stop and greedy set is identical, base and
+fix alike, so fileio r10 moved nothing here. Raw results, from that run: `vanilla/verdicts-settled-r4.json`,
+`vanilla/greedy-settled-r4.json`, `vanilla/report-settled-r4.json`.*
+
+**The bases answered two clusters.** On `1035d0de5` the config plugins that stopped on a counted slf4j `getLogger` get
+the game's real logger: Lithium is kept (175 → 176) and eleven more verdicts are clean (16 → 27). On `fb1acc3ca`
+gamemodels r2 answers `Version` exactly, so ModernFix (mvus) gets past selection (176 → 177); three clean mods now
+read partial on newly counted game-model calls. The plugins of four mods (Spark, Not Enough Crashes, c2me, Do a Barrel
+Roll) then stopped on the next call: `MixinEnvironment#getActiveTransformer()`, which `LibraryPolicy` counted.
+
+**The fix: a config plugin may register a transformer extension.** That is the pack's one use of Mixin's transformer:
+`onLoad` takes the active transformer, checks it is an `IMixinTransformer` whose registry is `Extensions`, and adds an
+`IExtension`. `getActiveTransformer()`, `IMixinTransformer#getExtensions()` and `Extensions#add(IExtension)` now pass,
+by exact owner, name and descriptor. Each answers the real object. Decaf runs sponge-mixin 0.17.5, the build Fabric
+Loader 0.20.1 ships, and its transformer makes itself the active one as on Knot. `MixinProcessor.select` runs the
+plugins' `onLoad` before `Extensions.select` in both. Every other member of the transformer and of the registry still
+counts ([mixin.md](mixin.md), "The sandbox around Mixin"). The interpreter's own copy of `onLoad` still counts the call
+once: its host calls are seen twice, and it has no transformer to answer. So Spark reads as hollow, not clean.
+
+| Settled 198 | `77554f63b` + meta32 | `1035d0de5` | `fb1acc3ca` | realpack-r4 |
+|---|---:|---:|---:|---:|
+| clean | 16 | 27 | 24 | 24 |
+| hollow | 21 | 20 | 20 | 21 |
+| partial | 100 | 91 | 95 | 96 |
+| refused | 24 | 23 | 22 | **20** |
+| no entrypoint | 34 | 34 | 34 | 34 |
+| client-only | 3 | 3 | 3 | 3 |
+| **largest greedy-bootable subset** | 175 | 176 | 177 | **179** |
+
+Spark (refused → hollow) and Not Enough Crashes (refused → partial; its entrypoint then fails on its own null
+`NecPlatform.instance()`) are kept now, and nothing is lost. c2me and Do a Barrel Roll get past the transformer and stop
+further on, in MixinSquared: c2me on `Field#setAccessible` into Mixin's internals, which Decaf refuses (`setAccessible`
+needs a mod class), Do a Barrel Roll on a counted `EntrypointContainer#getEntrypoint()`.
+
+**The one launch of all 198 still does not boot** (`booted: false`). Selection now stops at kiwi's config plugin (kiwi
+alone stops the same way) on a counted `File#listFiles(FileFilter)`, and worldweaver's Mixin still fails as before.
+229 entrypoints are declared and none ran.
+
+**The 19 that cannot be in a pack that boots**, ranked by how many each cluster would unblock:
+
+| Cluster | Mods | Whose |
+|---|---|---|
+| Fabric Loader API models: `getCustomValue(s)` (`CustomValue`), the legacy `net.fabricmc.loader.FabricLoader.INSTANCE`, `EntrypointContainer#getEntrypoint` | ferrite-core, vmp-fabric, supermartijn642s-core-lib, rechiseled (needs supermartijn642s-core-lib), do-a-barrel-roll | unowned since gamemodels r2 merged; each needs a new exact model of the loader's objects, not a policy change |
+| `IntProviders#codec` in worldweaver's `CherryFoliagePlacerMixin` | bclib, betterend, betternether, worldweaver | gamemodels (codec carriers, the next round) |
+| JDK file I/O in a config plugin: `File#listFiles`, `Files#newInputStream` | kiwi, packet-fixer, zfastnoise, snow-real-magic (needs kiwi) | fileio (`hotspot-fileio-r10`) |
+| Reflection or module access into a library: `Field#setAccessible`, `MethodHandles#privateLookupIn`, `Module#addReads` | c2me, axiom, subtle-effects, servercore | refused by design: no exact answer |
+| `System.getLogger` | libjf, respackopts (needs libjf) | not fixed: the server's `System.LoggerFinder` answer is not modelled yet |
 
 ### Reproduce
 
