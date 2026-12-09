@@ -2528,6 +2528,7 @@ mod tests {
     /// interpreter model answers (often a mod subclass's `super(..)`), which HotSpot runs for
     /// real. The answers are the same and so is every other count.
     const B1_CONSTRUCTORS: &[(&str, &str)] = &[
+        ("threadLocalSub", "java/lang/ThreadLocal#<init>()V"),
         ("timerTaskSub", "java/util/TimerTask#<init>()V"),
         (
             "covariantViaJdk",
@@ -2788,10 +2789,6 @@ mod tests {
                 "uncheckedIo" => Some("java.io.IOException: u"),
                 "hexFormat" => Some("0a0b"),
                 "crc32" => Some("1438416925"),
-                // Review round 9 (B1): the anonymous subclass's `super()` is `ThreadLocal()`,
-                // a JDK constructor no interpreter model answers, so the interpreter counts it;
-                // HotSpot runs the real (audited) constructor.
-                "threadLocalSub" => Some("y"),
                 _ => None,
             };
             let grade = if let Some(answer) = exact_answer {

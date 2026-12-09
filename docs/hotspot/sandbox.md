@@ -390,6 +390,18 @@ call before the interpreter sees it.
     it is the mod's, and its overrides are its own code. Where the interpreter counts such a
     constructor and HotSpot runs it for real, the sandbox parity test lists the probe and its
     one extra count in `B1_CONSTRUCTORS`; the answers and every other count still match.
+  - **Round 10 follow-ups.** The interpreter's JDK packages are `Policy.jdk`'s own list
+    (`horizon_native_java::JDK_PACKAGE_PREFIXES`; `crates/decaf-hotspot/tests/jdk_packages.rs`
+    parses `Policy.jdk` and fails if the two differ), so a constructor in `com/sun/` (not
+    `com/sun/jna/`), `org/xml/sax/`, `org/w3c/dom/`, `org/ietf/jgss/`, `org/jcp/xml/dsig/` or
+    `netscape/javascript/` is counted too. A `ByteArrayInputStream` slice whose
+    `offset + length` overflows an `int` is counted (JDK 25 wraps it: `count` goes negative,
+    `read()` is -1, `readAllBytes()` an `OutOfMemoryError`), and its zero-length `read` at the
+    end is -1, as in JDK 25. A `Properties` is a collection from its construction, so
+    `getProperty` after a counted `load` is counted; `load(InputStream)` leaves the stream at
+    its end. `IOUtils.toString` honours its charset: UTF-8 (or `null`, the default) over
+    valid UTF-8, or an ASCII-compatible charset over ASCII bytes, answers; anything else is
+    counted.
   - **The allow-list covers the in-memory constructors (review round 9).** The text-constructor
     check runs once at the head of the dispatch chain (`io_text_constructor_gate`), and also
     decides `StringWriter`, `ByteArrayOutputStream`, `StringReader` and

@@ -767,6 +767,88 @@ public final class Main {
     );
 }
 
+/// Review round 10 (NB7): `IOUtils.toString(stream, charset)` honours its charset. UTF-8 (the
+/// constant, a `Charset.forName` name for it, or `null`, the platform default) answers the
+/// resource's text, and so does an ASCII-compatible charset over ASCII bytes; any other
+/// charset, or one that would decode the bytes differently, is counted (round 9 decoded UTF-8
+/// for every caller: `ISO_8859_1` over "héllo" answered "héllo", JDK 25 "hÃ©llo").
+#[test]
+fn io_utils_to_string_honours_its_charset() {
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "org/apache/commons/io/IOUtils.java",
+        "package org.apache.commons.io;\npublic final class IOUtils {\n  public static String toString(java.io.InputStream s, java.nio.charset.Charset c) { return null; }\n  public static String toString(java.io.InputStream s, String c) { return null; }\n}\n",
+    );
+    sources.insert(
+        "demo/Main.java",
+        r#"package demo;
+import java.io.InputStream;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import org.apache.commons.io.IOUtils;
+public final class Main {
+    static InputStream open(String name) {
+        return Main.class.getClassLoader().getResourceAsStream("assets/demo/" + name);
+    }
+    public static void exact() throws Exception {
+        Probe.check("utf8", "héllo".equals(IOUtils.toString(open("accent.txt"), StandardCharsets.UTF_8)));
+        Probe.check("utf8Name", "héllo".equals(IOUtils.toString(open("accent.txt"), "utf8")));
+        Probe.check("default", "héllo".equals(IOUtils.toString(open("accent.txt"), (Charset) null)));
+        Probe.check("latin1Ascii", "plain".equals(IOUtils.toString(open("plain.txt"), StandardCharsets.ISO_8859_1)));
+    }
+    public static void counted() throws Exception {
+        IOUtils.toString(open("accent.txt"), StandardCharsets.ISO_8859_1);
+        IOUtils.toString(open("accent.txt"), StandardCharsets.US_ASCII);
+        IOUtils.toString(open("plain.txt"), "Shift_JIS");
+        Probe.check("ran", true);
+    }
+}
+"#,
+    );
+    let jar = NativeJar::from_path(&build_jar(
+        "io-utils-charset",
+        sources,
+        &[
+            ("assets/demo/accent.txt", "héllo"),
+            ("assets/demo/plain.txt", "plain"),
+        ],
+        &["org/apache/commons/io/IOUtils.class"],
+    ))
+    .unwrap();
+    // Every counted call but the probe's own `check` (how this harness records its checks).
+    let counted = |host: &StdHost| {
+        host.unknown_host_calls()
+            .into_iter()
+            .filter(|(call, _)| !call.starts_with("demo/Probe#"))
+            .collect::<Vec<_>>()
+    };
+    let mut host = jar.seed_host(StdHost::new());
+    jar.execute("demo.Main", Some("exact"), "main", &mut host)
+        .unwrap();
+    assert_eq!(
+        checks(&host),
+        all_true(&["default", "latin1Ascii", "utf8", "utf8Name"])
+    );
+    assert_eq!(counted(&host), vec![]);
+    let mut host = jar.seed_host(StdHost::new());
+    jar.execute("demo.Main", Some("counted"), "main", &mut host)
+        .unwrap();
+    assert_eq!(checks(&host), all_true(&["ran"]));
+    assert_eq!(
+        counted(&host),
+        vec![
+            (
+                "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;Ljava/lang/String;)Ljava/lang/String;".to_owned(),
+                1
+            ),
+            (
+                "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;Ljava/nio/charset/Charset;)Ljava/lang/String;".to_owned(),
+                2
+            ),
+        ]
+    );
+}
+
 /// Deferred registration: a `Supplier` captures a `Function` and an id, and the
 /// function itself wraps another one (Collector's Album's
 /// `PlatformItemRegistry.registerItem`). Every layer must hand back the object

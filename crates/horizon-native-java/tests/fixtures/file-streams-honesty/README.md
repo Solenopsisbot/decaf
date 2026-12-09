@@ -62,3 +62,13 @@ answered, an in-memory sink under a counted wrapper). Each prints `probe=answer`
 rm -rf hon9
 "$J/javac" --release 21 demo/Round9.java && "$J/java" -cp . demo.Round9
 ```
+
+`Round10.java` is review round 10 (a `ByteArrayInputStream` slice whose `offset + length`
+wraps, zero-length reads at a stream's end, `getProperty` after a counted `load`, a stream
+`Properties.load` read to its end, constructors in the JDK's packages past `sun/`). Each prints
+`probe=answer`, the lines of `java25-round10.txt`, captured on JDK 25.0.4.1 under `unshare -rn`
+from an empty folder.
+```sh
+rm -rf hon10
+"$J/javac" --release 21 demo/Round10.java && "$J/java" -cp . demo.Round10
+```

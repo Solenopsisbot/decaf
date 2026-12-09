@@ -1906,9 +1906,29 @@ impl<H: Host> Runtime<'_, H> {
             let (offset, count) = match r.descriptor.as_str() {
                 "([B)V" => (0, length),
                 "([BII)V" => {
-                    let offset = args.get(1).and_then(boxed_integer).unwrap_or(0).max(0) as usize;
-                    let count = args.get(2).and_then(boxed_integer).unwrap_or(0).max(0) as usize;
-                    (offset.min(length), offset.saturating_add(count).min(length))
+                    // JDK 25: `pos = offset; count = Math.min(offset + length, buf.length)`.
+                    // Review round 10 (NB2): only the shapes the allow-list passes reach here
+                    // (`0 <= offset <= buf.length`, `length >= 0`, no `int` overflow); any
+                    // other leaves the constructor to the counted fallback, never a clamped
+                    // or saturated slice.
+                    let (Some(offset), Some(count)) = (
+                        args.get(1).and_then(boxed_integer),
+                        args.get(2).and_then(boxed_integer),
+                    ) else {
+                        return Ok(None);
+                    };
+                    let (Ok(start), Some(end)) =
+                        (usize::try_from(offset), offset.checked_add(count))
+                    else {
+                        return Ok(None);
+                    };
+                    let Ok(end) = usize::try_from(end) else {
+                        return Ok(None);
+                    };
+                    if start > length || count < 0 {
+                        return Ok(None);
+                    }
+                    (start, end.min(length))
                 }
                 _ => return Ok(None),
             };
@@ -2046,8 +2066,22 @@ impl<H: Host> Runtime<'_, H> {
                     }
                     (offset as usize, length as usize)
                 };
+                // Review round 10 (NB2): JDK 25's `ByteArrayInputStream.read(b, off, len)` checks
+                // `pos >= count` (-1) before `len <= 0` (0), so a zero-length read at the end is
+                // -1. `InputStream`'s own (a host resource stream) answers 0.
+                let at_end = array_stream.is_some() && {
+                    let pos = match self.fields.get(&field("pos", "I")) {
+                        Some(Value::Int(pos)) => *pos,
+                        _ => 0,
+                    };
+                    let count = match self.fields.get(&field("count", "I")) {
+                        Some(Value::Int(count)) => *count,
+                        _ => 0,
+                    };
+                    pos >= count
+                };
                 if length == 0 {
-                    Value::Int(0)
+                    Value::Int(if at_end { -1 } else { 0 })
                 } else {
                     let Some(bytes) = take(self, Some(length)) else {
                         return Ok(None);

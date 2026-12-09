@@ -713,10 +713,7 @@ impl<H: Host> Runtime<'_, H> {
                 break;
             }
             // Any other JDK or platform class may read its contents.
-            if ["java/", "javax/", "jdk/", "sun/"]
-                .iter()
-                .any(|prefix| current.starts_with(prefix))
-            {
+            if crate::is_jdk_owner(&current) {
                 return false;
             }
             let Some(file) = self.class(&current) else {

@@ -12377,8 +12377,9 @@ impl Host for StdHost {
                 Ok(Value::Int(i32::from(flags & bit != 0)))
             }
             // commons-io ships with the game too; `IOUtils.toString(stream,
-            // charset)` drains a bundled resource stream the host opened (the
-            // text is decoded as UTF-8, the charset every caller passes).
+            // charset)` drains a bundled resource stream the host opened. Review round 10
+            // (NB7): it honours the charset operand (below) instead of decoding UTF-8 for
+            // every caller.
             (
                 "org/apache/commons/io/IOUtils",
                 "toString",
@@ -12392,6 +12393,39 @@ impl Host for StdHost {
                         frame: None,
                     });
                 };
+                // What the charset operand decodes: UTF-8 (the `StandardCharsets` constant,
+                // one of `Charset.forName`'s names for it in any case, or `null`, which
+                // commons-io reads as the platform default, UTF-8 since Java 18), or an
+                // ASCII-compatible charset that decodes ASCII bytes alike. Anything else
+                // (another charset, a mod's `Charset`, an unknown name) is counted.
+                let charset = Self::argument(r, args, 1)?;
+                let by_name = !r.descriptor.contains("Charset;)");
+                let decodes = match charset {
+                    Value::Ref(None) => Some(true),
+                    Value::Ref(Some(name)) if by_name => match name.to_ascii_lowercase().as_str() {
+                        "utf-8" | "utf8" | "unicode-1-1-utf-8" => Some(true),
+                        "us-ascii" | "iso-8859-1" => Some(false),
+                        _ => None,
+                    },
+                    Value::Ref(Some(name)) => match name.as_str() {
+                        "charset/UTF-8" => Some(true),
+                        "charset/US-ASCII" | "charset/ISO-8859-1" => Some(false),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                // The model decodes UTF-8 only: malformed bytes are counted (commons-io
+                // replaces them as the JDK's decoder does, not as Rust's), and an
+                // ASCII-compatible charset answers only over ASCII bytes.
+                let bytes = self.resource_stream_peek(&marker);
+                let exact = match (decodes, &bytes) {
+                    (Some(true), Some(bytes)) => std::str::from_utf8(bytes).is_ok(),
+                    (Some(false), Some(bytes)) => bytes.is_ascii(),
+                    _ => false,
+                };
+                if !exact {
+                    return self.unknown_host_call(r);
+                }
                 match self.resource_stream_text(&marker) {
                     Some(text) => Ok(Value::Ref(Some(text))),
                     None => self.unknown_host_call(r),
@@ -14317,6 +14351,17 @@ impl Host for StdHost {
                 return Ok(Value::Void);
             }
             if r.owner == "java/util/Properties" {
+                // Review round 10 (NB1): a `Properties` is a collection the host holds from its
+                // construction, as every other collection constructor below registers its row.
+                // A counted `load` then marks it uncertain (`taint_counted_reachable`), so a later
+                // `getProperty` is counted and answers a refusing placeholder, never `null`.
+                if r.name == "<init>"
+                    && matches!(r.descriptor.as_str(), "()V" | "(Ljava/util/Properties;)V")
+                {
+                    self.mutable_collections
+                        .entry(marker.to_owned())
+                        .or_default();
+                }
                 if r.name == "<init>" && r.descriptor == "(Ljava/util/Properties;)V" {
                     if let Ok(defaults) = Self::argument(r, args, 0)
                         && let Some(defaults) = expect_ref(defaults)
@@ -40175,8 +40220,12 @@ impl<H: Host> Runtime<'_, H> {
                 return Ok(None);
             };
             let text = bytes.iter().map(|b| char::from(*b)).collect::<String>();
-            // Consumed: a later read sees the end of the stream.
+            let end = bytes.len();
+            // Consumed: a later read sees the end of the stream. Review round 10 (NB5): the
+            // byte position too, which `read`/`available`/`skip` on the file stream go by, so
+            // `fis.read()` after `load(fis)` is -1 as in JDK 25.
             self.string_readers.insert(reader.to_owned(), String::new());
+            self.io_stream_positions.insert(reader.to_owned(), end);
             text
         } else {
             let Some(text) = self.string_readers.remove(reader) else {
@@ -47158,8 +47207,6 @@ fn return_desc(desc: &str) -> &str {
     desc.rsplit_once(')').map_or("V", |(_, ret)| ret)
 }
 
-/// The value type a host call answers: a method descriptor's return or a bare
-/// field descriptor, the same shape [`Value::default_for`] accepts.
 /// Review round 9 (B1): whether a constructor `r` that reaches `StdHost`'s fallback (no model
 /// answered it) is counted: any constructor of a class in the JDK's own packages, except the
 /// two base constructors whose JDK 25 bodies are empty, `Object()` and `Record()` (every
@@ -47172,13 +47219,43 @@ fn return_desc(desc: &str) -> &str {
 fn jdk_constructor_counts(r: &MethodRef) -> bool {
     let base = r.descriptor == "()V"
         && matches!(r.owner.as_str(), "java/lang/Object" | "java/lang/Record");
-    let owner = r.owner.as_str();
-    !base
-        && ["java/", "javax/", "jdk/", "sun/"]
+    !base && is_jdk_owner(&r.owner)
+}
+
+/// The JDK's own packages: the one list HotSpot's sandbox policy (`Policy.jdk` in
+/// `crates/decaf-hotspot/java/decaf/rt/sandbox/Policy.java`) also draws the JDK's boundary
+/// with. `crates/decaf-hotspot/tests/jdk_packages.rs` parses `Policy.jdk` and fails unless both
+/// lists are the same (review round 10, NB3: the interpreter's copy had lost everything past
+/// `sun/`).
+pub const JDK_PACKAGE_PREFIXES: &[&str] = &[
+    "java/",
+    "javax/",
+    "jdk/",
+    "sun/",
+    "com/sun/",
+    "org/xml/sax/",
+    "org/w3c/dom/",
+    "org/ietf/jgss/",
+    "org/jcp/xml/dsig/",
+    "netscape/javascript/",
+];
+
+/// Packages under [`JDK_PACKAGE_PREFIXES`] that are not the JDK's: JNA (`com/sun/jna/`) is a
+/// game library.
+pub const NOT_JDK_PACKAGE_PREFIXES: &[&str] = &["com/sun/jna/"];
+
+/// Whether `owner` (an internal class name) is a class of the JDK's own packages.
+pub fn is_jdk_owner(owner: &str) -> bool {
+    JDK_PACKAGE_PREFIXES
+        .iter()
+        .any(|prefix| owner.starts_with(prefix))
+        && !NOT_JDK_PACKAGE_PREFIXES
             .iter()
             .any(|prefix| owner.starts_with(prefix))
 }
 
+/// The value type a host call answers: a method descriptor's return or a bare
+/// field descriptor, the same shape [`Value::default_for`] accepts.
 fn result_descriptor(desc: &str) -> &str {
     if desc.contains('(') {
         return_desc(desc)

@@ -1,0 +1,12 @@
+baisOverflowRead=-1
+baisOverflowAvailable=2147483647
+baisOverflowSkip=10/-1
+baisNoOverflow=20/1
+baisZeroAtEnd=-1
+baisZeroAfterDrain=-1
+baisZeroMid=0
+propsGetAfterCounted=null
+propsGetFresh=v/null
+propsLoadThenRead=v/-1/0
+comSunCtor=r:u
+saxCtor=sys

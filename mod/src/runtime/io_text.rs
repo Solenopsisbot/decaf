@@ -197,7 +197,11 @@ impl<H: Host> Runtime<'_, H> {
     /// [`MEMORY_CONSTRUCTORS`]' shapes (the descriptor already matched [`shapes`]): a size is
     /// not negative, a string is not `null`, an array is one the model holds, and a
     /// `ByteArrayInputStream` slice starts inside its array with a length that is not
-    /// negative.
+    /// negative and an end that fits an `int`. Review round 10 (NB2): JDK 25 computes
+    /// `count = Math.min(offset + length, buf.length)` with a wrapping `iadd`, so
+    /// `(buf, 2, Integer.MAX_VALUE)` leaves `count` negative: `read()` is -1, `available()`
+    /// 2147483647 and `readAllBytes()` an `OutOfMemoryError`. That state is counted, not
+    /// modelled.
     fn io_memory_constructor_allowed(&self, r: &MethodRef, args: &[Value]) -> bool {
         match (r.owner.as_str(), args) {
             (_, []) => true,
@@ -212,7 +216,9 @@ impl<H: Host> Runtime<'_, H> {
                 match rest {
                     [] => true,
                     [Value::Int(offset), Value::Int(count)] => {
-                        usize::try_from(*offset).is_ok_and(|offset| offset <= length) && *count >= 0
+                        usize::try_from(*offset).is_ok_and(|offset| offset <= length)
+                            && *count >= 0
+                            && offset.checked_add(*count).is_some()
                     }
                     _ => false,
                 }

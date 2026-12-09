@@ -1670,3 +1670,103 @@ fn round9_counted_stream_primitives_refuse() {
 fn round9_in_memory_sink_under_a_counted_wrapper_counts() {
     round9_counts("dosBaos", "java/io/ByteArrayOutputStream#size()I");
 }
+
+const ROUND10: &str = include_str!("fixtures/file-streams-honesty/demo/Round10.java");
+const ROUND10_ORACLE: &str = include_str!("fixtures/file-streams-honesty/java25-round10.txt");
+
+/// Review round 9's follow-ups (round 10): run `demo.Round10.probe()` on a fresh host. Its text
+/// ("refused: ..." when Decaf refuses a counted value's use) and every counted call.
+fn round10(probe: &str) -> (String, Vec<(String, usize)>) {
+    let f =
+        javac_fixture::Fixture::build("file-streams-honesty-10", &[("demo/Round10.java", ROUND10)]);
+    let mut host = f.jar.seed_host(StdHost::new());
+    let text = match f.jar.invoke_method_with_args(
+        "demo/Round10",
+        probe,
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    ) {
+        Ok(value) => text(value),
+        Err(error) => format!("refused: {error}"),
+    };
+    (text, host.unknown_host_calls())
+}
+
+/// JDK 25's answer for `name` (java25-round10.txt).
+fn round10_oracle(name: &str) -> &'static str {
+    ROUND10_ORACLE
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no oracle line for {name}"))
+}
+
+/// Assert `probe` answers JDK 25's text with nothing counted.
+fn round10_exact(probe: &str) {
+    let (text, counted) = round10(probe);
+    assert_eq!(text, round10_oracle(probe), "{probe}: {counted:?}");
+    assert_eq!(counted, vec![], "{probe}");
+}
+
+/// Assert `probe` counted `call` (a prefix) at least once.
+fn round10_counts(probe: &str, call: &str) {
+    let (text, counted) = round10(probe);
+    assert!(times(&counted, call) >= 1, "{probe}: {text} {counted:?}");
+}
+
+/// NB2: `new ByteArrayInputStream(buf, 2, Integer.MAX_VALUE)`. JDK 25's `offset + length` is a
+/// wrapping `iadd`, so `count` goes negative (`read()` -1, `available()` 2147483647). Round 9
+/// saturated the sum and answered `30` with nothing counted; the constructor is counted now.
+#[test]
+fn round10_bais_overflowing_slice_counts() {
+    for probe in [
+        "baisOverflowRead",
+        "baisOverflowAvailable",
+        "baisOverflowSkip",
+    ] {
+        round10_counts(probe, "java/io/ByteArrayInputStream#<init>([BII)V");
+    }
+}
+
+/// NB2's audit: a slice whose end fits an `int` still answers, and a zero-length
+/// `read(b, off, 0)` at the end is JDK 25's -1 (`pos >= count` is checked before `len <= 0`;
+/// round 9 answered 0), and 0 before the end.
+#[test]
+fn round10_bais_slices_and_zero_length_reads_are_exact() {
+    for probe in [
+        "baisNoOverflow",
+        "baisZeroAtEnd",
+        "baisZeroAfterDrain",
+        "baisZeroMid",
+    ] {
+        round10_exact(probe);
+    }
+}
+
+/// NB1: after a counted `Properties.load` (a closed stream), `getProperty` is counted too (it
+/// answered a clean `null`: the `Properties` was no collection the taint could reach). A fresh
+/// `load` still answers exactly.
+#[test]
+fn round10_get_property_after_a_counted_load_counts() {
+    round10_counts(
+        "propsGetAfterCounted",
+        "java/util/Properties#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+    );
+    round10_exact("propsGetFresh");
+}
+
+/// NB5: `Properties.load(fis)` reads the file to its end, so `fis.read()` after it is -1 and
+/// `available()` 0 (round 9 read the file again from byte 0).
+#[test]
+fn round10_load_leaves_the_stream_at_its_end() {
+    round10_exact("propsLoadThenRead");
+}
+
+/// NB3: the JDK's packages past `sun/` (`Policy.jdk`'s list): an unmodelled constructor of
+/// `com.sun.net.httpserver` or `org.xml.sax` is counted (round 9 answered it `void`).
+#[test]
+fn round10_jdk_packages_past_sun_count_their_constructors() {
+    round10_counts("comSunCtor", "com/sun/net/httpserver/HttpPrincipal#<init>");
+    round10_counts("saxCtor", "org/xml/sax/InputSource#<init>");
+}
