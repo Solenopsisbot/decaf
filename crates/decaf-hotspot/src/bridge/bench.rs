@@ -1944,7 +1944,7 @@ public final class B4B5Scanner {
                     + " finalAdmitted=" + finalAdmitted + " finalRejected=" + finalRejected);
         }
     }
-}
+} // B4B5Scanner: not a bare closing brace (vendor_hotspot ends a test module there)
 "##,
         ));
 
