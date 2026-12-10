@@ -8375,8 +8375,14 @@ impl StdHost {
                 .cloned()
         };
         let new_id = recorded_id(&payload_type)?;
+        // Defensive: Fabric's duplicate check sees only registered types (rows with a codec;
+        // a `registerGlobalReceiver`-only row is not in `PayloadTypeRegistryImpl`'s map). This
+        // path never records a registration with an unrecorded id, so such a row is not
+        // expected; if one exists its id is unknown and the duplicate answer is too.
         let same_direction_unrecorded = self.payload_registrations.iter().any(|row| {
-            row.direction == direction && recorded_id(&row.payload_type).is_none()
+            row.direction == direction
+                && !matches!(row.codec, Value::Ref(None))
+                && recorded_id(&row.payload_type).is_none()
         });
         if same_direction_unrecorded {
             return None;
