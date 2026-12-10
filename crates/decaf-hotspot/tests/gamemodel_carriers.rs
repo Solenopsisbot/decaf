@@ -946,6 +946,7 @@ fn hotspot(s: &Surface, jar: &Path) -> Value {
         .current_dir(&s.dir)
         .args(["run", "--kind", "main", "--facts"])
         .arg(&s.facts)
+        .env("DECAF_SPIKE_FACTS", "1")
         .args(["--cp", "runtime:shims:libs"])
         .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off");
     let output = command.arg(jar).output().unwrap();
@@ -1968,6 +1969,7 @@ fn neoforge_hotspot(s: &Surface, jar: &Path) -> Value {
         .current_dir(&s.dir)
         .args(["run", "--kind", "neoforge", "--facts"])
         .arg(&s.facts)
+        .env("DECAF_SPIKE_FACTS", "1")
         .args(["--cp", "runtime:shims:libs"])
         .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off");
     let output = command.arg(jar).output().unwrap();
@@ -2376,6 +2378,7 @@ fn neoforge_hotspot_opts(s: &Surface, jar: &Path, jvm_opts: &str) -> Value {
         .current_dir(&s.dir)
         .args(["run", "--kind", "neoforge", "--facts"])
         .arg(&s.facts)
+        .env("DECAF_SPIKE_FACTS", "1")
         .args(["--cp", "runtime:shims:libs"])
         .env("DECAF_JVM_OPTS", jvm_opts);
     let output = command.arg(jar).output().unwrap();
@@ -2807,6 +2810,7 @@ fn r7_b1_exact_static_resource_keys_and_fabric_collectability() {
     cmd.current_dir(&s.dir)
         .args(["run", "--kind", "main", "--facts"])
         .arg(&s.facts)
+        .env("DECAF_SPIKE_FACTS", "1")
         .args(["--cp", "runtime:shims:libs"])
         .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off -Xmx64m")
         .arg(&fabric_jar);

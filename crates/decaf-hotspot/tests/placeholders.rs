@@ -875,6 +875,7 @@ fn hotspot(work: &Path, jar: &Path, jvm: &[&str]) -> Value {
         .current_dir(work)
         .args(["run", "--kind", "main", "--facts"])
         .arg(root.join("tests/placeholders/facts.txt"))
+        .env("DECAF_SPIKE_FACTS", "1")
         .args(["--cp", "runtime:shims"]);
     if !jvm.is_empty() {
         command.env("DECAF_JVM_OPTS", jvm.join(" "));

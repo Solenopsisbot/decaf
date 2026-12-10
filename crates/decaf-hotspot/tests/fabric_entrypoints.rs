@@ -141,6 +141,7 @@ fn launch(rt: &Runtime, jars: &[&Path], stage: &str, census: bool) -> Value {
         .arg(&rt.classes)
         .arg("--facts")
         .arg(&rt.facts)
+        .env("DECAF_SPIKE_FACTS", "1")
         .args(jars);
     if census {
         command.arg("--facts-json");
@@ -757,6 +758,58 @@ fn a_missing_dependency_refuses_with_its_stage_and_reason() {
     assert_eq!(census["reason"], "no server entrypoint", "{census}");
 }
 
+/// Realpack-r13: a facts file without the `# decaf-shims 1 <digest>` header is spike mode,
+/// which rewrites every shim field to a `$g$` getter, listed or not. It loads only with the
+/// explicit opt-in (`DECAF_SPIKE_FACTS=1`, which every other launch in this file sets for its
+/// empty facts file). Without it the loader refuses at load, naming the file and the opt-in,
+/// instead of a launch that later stops on `NoSuchMethodError` (`fabric_runes`, r11 and r12).
+#[test]
+fn headerless_facts_load_only_with_the_spike_opt_in() {
+    let work = work("spike-opt-in");
+    let rt = runtime(&work);
+    let plain = work.0.join("plain.jar");
+    fs::write(
+        &plain,
+        jar(
+            json!({"schemaVersion":1,"id":"plain","version":"1","entrypoints":{"main":["Nothing"]}}),
+            vec![],
+        ),
+    )
+    .unwrap();
+    // Opted in: the launch gets past the loader and runs (its one entrypoint class is missing).
+    let census = launch(&rt, &[&plain], "main", true);
+    assert_eq!(census["stage"], Value::Null, "{census}");
+
+    // The same launch without the opt-in.
+    let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .env("TMPDIR", &rt.tmp)
+        .env_remove("DECAF_SPIKE_FACTS")
+        .args(["run", "--kind", "main", "--cp"])
+        .arg(&rt.classes)
+        .arg("--facts")
+        .arg(&rt.facts)
+        .arg(&plain)
+        .arg("--facts-json")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("has no '# decaf-shims 1 <digest>' header")
+            && text.contains("DECAF_SPIKE_FACTS=1")
+            && text.contains(&rt.facts.display().to_string()),
+        "{text}"
+    );
+    let report = serde_json::from_slice::<Value>(&out.stdout).ok();
+    assert!(
+        !out.status.success() || report.is_some_and(|r| r["verdict"] == "refused"),
+        "a headerless facts file without the opt-in must not launch: {text}"
+    );
+}
+
 /// One census launch (`--facts-json`) with `DECAF_LAZY_JARS` set to `lazy`, answering the
 /// report, whether or not the launch succeeded.
 fn census_with(rt: &Runtime, jars: &[&Path], stage: &str, lazy: &str) -> Value {
@@ -767,6 +820,7 @@ fn census_with(rt: &Runtime, jars: &[&Path], stage: &str, lazy: &str) -> Value {
         .arg(&rt.classes)
         .arg("--facts")
         .arg(&rt.facts)
+        .env("DECAF_SPIKE_FACTS", "1")
         .args(jars)
         .arg("--facts-json")
         .output()
@@ -879,6 +933,7 @@ fn launch_changing(
         .arg(&rt.classes)
         .arg("--facts")
         .arg(&rt.facts)
+        .env("DECAF_SPIKE_FACTS", "1")
         .args(jars)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

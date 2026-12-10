@@ -555,6 +555,38 @@ impl<H: Host> Runtime<'_, H> {
         {
             return OperandTier::JdkData;
         }
+        // Realpack-r13: a shared empty array (`<class>#empty`, matched by its key's suffix).
+        // In the interpreter that key is never a mod's own allocation: every `new X[n]`,
+        // `new LinkOption[0]` for an empty varargs call included, gets its own `<class>#N` key
+        // (already JDK data through `owned_array` below). `#empty` is the stand-in for the array
+        // an unmodelled or counted call returned (`host_array`, `neutral_unmodelled_result`),
+        // which may stand for a non-empty one. decaf-hotspot's file model also passes it for
+        // every option array a `Files` member takes (`sandbox.rs` `file()`), because HotSpot
+        // sends option arrays as text.
+        //
+        // JDK data is sound for it because the tier feeds only the epoch (`io_counted_call`,
+        // HotSpot's `note_counted_values`), and only through `file_inert_tier`, whose members
+        // all only read. So the question is whether an inert read-only member, given this
+        // stand-in, could miss a file change. It cannot:
+        // - A stand-in from a counted call that is not file-inert: that call already set the
+        //   epoch when it was counted.
+        // - A stand-in from an inert producer (the pure value classes, read-only file members,
+        //   input-stream and `Scanner` reads): those return only arrays of pure or JDK-data
+        //   values.
+        // - HotSpot's option stand-in: `Models.vfs`/`FileStreams` refuse any option that is
+        //   not a JDK constant, and `Boundary.optionsAllowed` makes a mod's option array Other
+        //   on HotSpot's own count, so it stands only for JDK constants.
+        // Whoever widens `file_inert_tier` (say, to a member that returns mod objects in an
+        // array) must re-check the second case.
+        //
+        // Without this, every counted `Files.exists(path)` outside the modelled roots
+        // (modernfix's `~/.minecraft/global/modernfix-global-mixins.properties`) was tier Other.
+        // It set the file epoch inside the model's own run, and the mark leaked back to
+        // HotSpot, where it counted every later config read during Mixin selection
+        // (docs/hotspot/scale.md, realpack-r13).
+        if host_array::array_key(value).is_some_and(host_array::is_shared_empty) {
+            return OperandTier::JdkData;
+        }
         if receiver
             && let Some(marker) = host_service::stream_marker(value)
                 .map(String::as_str)
@@ -910,5 +942,65 @@ mod tests {
         assert!(!counted_call_sets_epoch(&read, OperandTier::JdkData));
         assert!(counted_call_sets_epoch(&read, OperandTier::Other));
         assert_eq!(OperandTier::from_wire(7), OperandTier::Other);
+    }
+
+    /// Realpack-r13: decaf-hotspot's file model answers `Files.exists(path, LinkOption...)`
+    /// with a host `Path` and the shared empty `LinkOption[]`. Counted (the path is outside
+    /// the modelled roots), the call is file-inert and must not set the epoch; a writing
+    /// member given the very same operands still must.
+    #[test]
+    fn shared_empty_option_array_is_jdk_data_for_the_epoch() {
+        let exists = member(
+            "java/nio/file/Files",
+            "exists",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        );
+        let delete = member(
+            "java/nio/file/Files",
+            "deleteIfExists",
+            "(Ljava/nio/file/Path;)Z",
+        );
+        let path = Value::Host(HostRef::new(
+            HostKind::Path,
+            "/horizon/home/.minecraft/global/modernfix-global-mixins.properties",
+        ));
+        let empty = Value::Host(HostRef::new(
+            HostKind::UnknownArray,
+            "[Ljava/nio/file/LinkOption;#empty",
+        ));
+        NativeJar::default()
+            .with_persistent_runtime(&mut StdHost::new(), &[], |rt| {
+                let args = [path.clone(), empty.clone()];
+                assert_eq!(rt.io_call_tier(&exists, None, &args), OperandTier::JdkData);
+                rt.io_counted_call(&exists, None, &args);
+                assert!(
+                    !rt.io_file_unknown("/"),
+                    "a counted Files.exists set the file epoch"
+                );
+                // A non-inert counted call with a shared empty array still sets it.
+                let createdirs = member(
+                    "java/nio/file/Files",
+                    "createDirectories",
+                    "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+                );
+                let attrs = Value::Host(HostRef::new(
+                    HostKind::UnknownArray,
+                    "[Ljava/nio/file/attribute/FileAttribute;#empty",
+                ));
+                rt.io_counted_call(&createdirs, None, &[path.clone(), attrs]);
+                assert!(rt.io_file_unknown("/"), "a counted createDirectories set no epoch");
+                Ok(Value::Void)
+            })
+            .unwrap();
+        NativeJar::default()
+            .with_persistent_runtime(&mut StdHost::new(), &[], |rt| {
+                rt.io_counted_call(&delete, None, std::slice::from_ref(&path));
+                assert!(
+                    rt.io_file_unknown("/"),
+                    "a counted deleteIfExists set no epoch"
+                );
+                Ok(Value::Void)
+            })
+            .unwrap();
     }
 }

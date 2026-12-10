@@ -204,11 +204,40 @@ public class ModClassLoader extends URLClassLoader {
             fullFields = new ShimFields(this, parent, inputs, shimIndex);
             return;
         }
+        // Realpack-r13: spike mode only on request. Without the header this loader rewrites
+        // every static field of a shim class to a `$g$` getter, listed or not, and the spike
+        // shim jar has no getter for unlisted fields: a launch over a release shim jar, or
+        // over a facts file that is not the one its shim jar was generated from, then stops
+        // on NoSuchMethodError far from the cause (fabric_runes, realpack-r11 and r12).
+        if (!spikeFactsOptedIn()) {
+            throw new IOException(factsPath + " has no '# decaf-shims 1 <digest>' header, so it would load in"
+                    + " spike mode (every shim field rewritten to a $g$ getter). Use a pinned shim release's"
+                    + " facts.txt, or set " + SPIKE_FACTS_ENV + "=1 (or -D" + SPIKE_FACTS_PROPERTY + "=1) for the spike's"
+                    + " own facts and fixtures.");
+        }
         fullFields = null;
         shims = parsed == null ? new HashMap<>() : parsed;
         } finally {
             Scale.end(Scale.LOADER);
         }
+    }
+
+    /**
+     * The opt-in for spike mode (realpack-r13): a facts file without the
+     * {@code # decaf-shims 1 <digest>} header loads only when this environment variable is
+     * {@code 1}, or, for a caller that embeds the JVM in its own process and cannot change
+     * its environment safely (the in-process unit tests), the system property
+     * {@link #SPIKE_FACTS_PROPERTY} is. The spike's own facts ({@code facts/fabric.txt},
+     * {@code facts/neoforge.txt}, the shim jars {@code scripts/build.sh} generates from them)
+     * and the tests' synthetic facts set it; nothing else should.
+     */
+    static final String SPIKE_FACTS_ENV = "DECAF_SPIKE_FACTS";
+
+    /** The same opt-in as {@link #SPIKE_FACTS_ENV}, as a system property. */
+    static final String SPIKE_FACTS_PROPERTY = "decaf.spike.facts";
+
+    private static boolean spikeFactsOptedIn() {
+        return "1".equals(System.getenv(SPIKE_FACTS_ENV)) || "1".equals(System.getProperty(SPIKE_FACTS_PROPERTY));
     }
 
     private static String readFullSurfaceDigest(Path path) throws IOException {

@@ -6,6 +6,8 @@ if [[ ${1:-} = --vm-profiles ]]; then
   exec bash crates/decaf-hotspot/scripts/runtime/measure.sh "$@"
 fi
 . crates/decaf-hotspot/scripts/build.sh
+# The spike's facts files (facts/*.txt) have no shim-release header: opt in to spike mode (realpack-r13).
+export DECAF_SPIKE_FACTS=1
 R=scratch/results/measure2; rm -rf $R; mkdir -p $R/gc $R/aot
 ALL=$R/all.jsonl
 FF=$SPIKE/facts/fabric.txt; NF=$SPIKE/facts/neoforge.txt

@@ -123,6 +123,7 @@ fn launch_with_hook(
         .env_remove("DECAF_FACTS_CACHE")
         .args(["run", "--kind", "fabric", "--facts"])
         .arg(&inputs.facts)
+        .env("DECAF_SPIKE_FACTS", "1")
         .arg("--cp")
         .arg(&inputs.cp)
         .arg(jar)

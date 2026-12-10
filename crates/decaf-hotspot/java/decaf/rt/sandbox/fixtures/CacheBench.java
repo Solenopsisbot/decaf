@@ -10,6 +10,12 @@ import java.util.jar.JarFile;
 
 /** Measures a single eager transform pass in a fresh JVM, with a fresh mod loader. */
 public final class CacheBench {
+    // Realpack-r13: this fixture's loaders read an empty, headerless facts file, which is
+    // spike mode; it opts in (ModClassLoader.SPIKE_FACTS_PROPERTY).
+    static {
+        System.setProperty("decaf.spike.facts", "1");
+    }
+
     public static void main(String[] args) throws Throwable {
         var input = new ArrayList<byte[]>();
         var names = new ArrayList<URL>();

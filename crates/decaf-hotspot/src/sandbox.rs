@@ -1929,6 +1929,35 @@ mod tests {
             ),
             ("wrappedText", "alpha=1|beta=2|null", &[], Some(&[])),
             ("writerAndReader", "héllobcd!", &[], Some(&[])),
+            // Realpack-r13: a leading `./` on the file a stream constructor opens.
+            ("leadingDot", "false|true|false|a=b", &[], Some(&[])),
+            // Realpack-r13 review (B1): past PATH_MAX the `./` is not read away: counted.
+            (
+                "longDot",
+                "4055|4115|opened|opened",
+                &[
+                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
+                ],
+                Some(&[
+                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
+                ]),
+            ),
+            // Realpack-r13: a counted `Files.exists` outside the roots (the shared empty
+            // `LinkOption[]` the model passes is JDK data) sets no epoch.
+            (
+                "outsideExists",
+                "a=b",
+                &[(
+                    "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                    1,
+                )],
+                Some(&[(
+                    "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                    1,
+                )]),
+            ),
             ("readerChars", "xtrue", &[], Some(&[])),
             ("channelOutput", "a=1\nb", &[], Some(&[])),
             ("channelInput", "chan-1", &[], Some(&[])),
@@ -2810,6 +2839,8 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("DECAF_H6_TEST_CHILD", "1")
+                // The probe's facts file is the spike's headerless format (realpack-r13).
+                .env("DECAF_SPIKE_FACTS", "1")
                 .output()
                 .unwrap();
             assert!(

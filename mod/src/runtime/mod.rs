@@ -38041,12 +38041,20 @@ impl<H: Host> Runtime<'_, H> {
                     r.owner.as_str(),
                     "java/io/FileInputStream" | "java/io/FileReader" | "java/util/Scanner"
                 ));
+        // Realpack-r13: a leading `./` is the working directory, so for a member whose answer
+        // cannot carry the path's spelling it names the same file as the path without it.
+        let spelling_blind = file_spelling_blind_member(&r.owner, &r.name);
         let mut unanswerable = false;
         for entry in entries.iter().filter(|entry| !entry.stream) {
-            unanswerable |= !if below_missing {
-                self.io_path_answerable_below_missing(&entry.raw)
+            let raw = if spelling_blind {
+                strip_leading_dot_segments(&entry.raw)
             } else {
-                self.io_path_answerable(&entry.raw)
+                entry.raw.as_str()
+            };
+            unanswerable |= !if below_missing {
+                self.io_path_answerable_below_missing(raw)
+            } else {
+                self.io_path_answerable(raw)
             };
         }
         if unanswerable {
@@ -38363,7 +38371,10 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// Whether `value` is an array with no elements: one this invocation owns, or a shared
-    /// empty array (`<class>#empty`, javac's `new OpenOption[0]` for an empty varargs call).
+    /// empty array (`<class>#empty`). That key is never a mod's own allocation (javac's
+    /// `new OpenOption[0]` for an empty varargs call is an owned `<class>#N`). It is the
+    /// stand-in for an unmodelled or counted call's array result, or decaf-hotspot's file
+    /// model's option array (see `io_operand_tier` for why that is safe).
     pub(crate) fn io_empty_array(&self, value: &Value) -> bool {
         host_array::array_key(value).is_some_and(host_array::is_shared_empty)
             || self
@@ -51929,6 +51940,80 @@ pub fn dispatch_payload_frame_with(
     // entrypoint built (a handler map, a config) and what earlier frames left.
     jar.invoke_persistent(&target, receiver, &args, host, &ExecutionBudget::UNBOUNDED)?;
     Ok(true)
+}
+
+/// Realpack-r13: file members whose answer cannot depend on how a path is spelled, only on
+/// the file it resolves to: the stream constructors that open a file (below), and members
+/// that return a `boolean` and throw no exception that carries the path's text: `File`'s `exists`, `isDirectory`, `isFile`, `mkdir` and `mkdirs` (no checked
+/// exception; `SecurityException` needs a security manager), and `Files`' `exists`,
+/// `notExists`, `isDirectory` and `isRegularFile` (an `IOException` is caught and answered
+/// `false`). For these, and only these, rule 2 reads the path with its leading `./` segments
+/// removed ([`strip_leading_dot_segments`]). Members that return or report the path
+/// (`getCanonicalPath`, `toRealPath`, `createDirectories`, `size`, the reads that throw
+/// `NoSuchFileException(path)`) keep the full rule: their answer would have to keep the
+/// `./` spelling, which the model does not.
+fn file_spelling_blind_member(owner: &str, name: &str) -> bool {
+    // The stream constructors that open the file they name (a `String` or `File`): the model
+    // keys every stream by the canonical path, and a failed open, read
+    // (`io_open_for_read_checks`) or write, is counted, never thrown, so no answer carries
+    // the path's text. (`Scanner(File)`, whose model builds the message from it, is not
+    // listed.)
+    if name == "<init>"
+        && matches!(
+            owner,
+            "java/io/FileInputStream"
+                | "java/io/FileReader"
+                | "java/io/FileOutputStream"
+                | "java/io/FileWriter"
+                | "java/io/PrintWriter"
+        )
+    {
+        return true;
+    }
+    match owner {
+        "java/io/File" => matches!(
+            name,
+            "exists" | "isDirectory" | "isFile" | "mkdir" | "mkdirs"
+        ),
+        "java/nio/file/Files" => {
+            matches!(
+                name,
+                "exists" | "notExists" | "isDirectory" | "isRegularFile"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// `raw` without its leading `./` segments (`./config` and `././config` are `config`). Only a
+/// leading `.` is dropped: it is the working directory, which is always a directory, so the
+/// kernel resolves the rest exactly as without it. An inner or trailing `.` is not dropped
+/// (`file/.` fails with `ENOTDIR` where `file` exists), nor is a `./` followed by another
+/// `/` (`.//config`, whose empty segment rule 2 counts), nor `..`.
+///
+/// Realpack-r13 review (B1): the kernel checks the string Java hands it, as written, before it
+/// resolves anything, so nothing may be read away from a text it would refuse on its own. Of
+/// those checks, stripping can hide only the length one: Linux fails a path string of 4096
+/// bytes or more with `ENAMETOOLONG` (`File name too long`), however many `./` it holds. A
+/// text over PATH_MAX is returned whole, so rule 2 sees its `.` segments and counts the call.
+/// The other checks on the raw string survive the strip: a NUL byte (or the `U+FFFD` the model
+/// refuses with it) is still in the rest, and each removed segment is `.`, one byte, so no
+/// component longer than NAME_MAX (255) can be among them.
+pub(crate) fn strip_leading_dot_segments(raw: &str) -> &str {
+    // `Runtime::io_path_rule`'s PATH_MAX: the longest path string Linux accepts, in bytes
+    // (Java encodes the text as UTF-8; `str::len` is that byte count).
+    const PATH_MAX: usize = 4095;
+    if raw.len() > PATH_MAX {
+        return raw;
+    }
+    let mut rest = raw;
+    while let Some(after) = rest.strip_prefix("./") {
+        if after.is_empty() || after.starts_with('/') {
+            break;
+        }
+        rest = after;
+    }
+    rest
 }
 
 #[cfg(test)]

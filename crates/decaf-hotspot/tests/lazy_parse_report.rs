@@ -199,6 +199,7 @@ fn launch_changing(
         .env("TMPDIR", tmp)
         .args(["run", "--kind", "fabric", "--facts"])
         .arg(&inputs.facts)
+        .env("DECAF_SPIKE_FACTS", "1")
         .arg("--cp")
         .arg(&inputs.cp)
         .arg(jar)

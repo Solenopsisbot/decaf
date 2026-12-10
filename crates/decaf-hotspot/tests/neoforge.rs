@@ -207,6 +207,7 @@ fn neoforge_lifecycle_matches_the_interpreter() {
             .current_dir(work)
             .args(["run", "--kind", "main", "--facts"])
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/neoforge/facts.txt"))
+            .env("DECAF_SPIKE_FACTS", "1")
             .args(["--cp", "runtime:shims", "fabric.jar"]),
     );
     let native_fabric = report(
@@ -310,6 +311,7 @@ fn hotspot_report(hotspot: &Path, work: &Path, extra: &[&str], jar: &str) -> Val
         .current_dir(work)
         .args(["run", "--kind", "neoforge", "--facts"])
         .arg(root.join("tests/neoforge/facts.txt"))
+        .env("DECAF_SPIKE_FACTS", "1")
         .args(["--cp", "runtime:shims"])
         .args(extra)
         .arg(jar);
@@ -324,6 +326,7 @@ fn facts(hotspot: &Path, work: &Path, jar: &str) -> Value {
             .current_dir(work)
             .args(["run", "--kind", "neoforge", "--facts-json", "--facts"])
             .arg(root.join("tests/neoforge/facts.txt"))
+            .env("DECAF_SPIKE_FACTS", "1")
             .args(["--cp", "runtime:shims"])
             .arg(jar),
     )
@@ -491,6 +494,7 @@ fn neoforge_mods_log_through_fmls_configuration() {
                 .current_dir(work)
                 .args(["run", "--kind", kind, "--facts"])
                 .arg(root.join("tests/neoforge/facts.txt"))
+                .env("DECAF_SPIKE_FACTS", "1")
                 .args(["--cp", &format!("runtime:logging-impl:shims:{jars_cp}")])
                 .arg("logprobe.jar"),
         );

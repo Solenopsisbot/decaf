@@ -193,7 +193,19 @@ marked unknown in the default model, so calls on them are counted. See
      `java.io.File`, `URI`, `UnixPath`, `ZipPath`, `FileTime`, the Unix attribute snapshots
      and owner, the Linux watch service, its keys and events), and arrays of these or of
      primitives. The list is the one source both runtimes read (HotSpot through the
-     `jdkDataClasses` native); neither decides from a loader or a package. A subclass, a
+     `jdkDataClasses` native); neither decides from a loader or a package. The interpreter's
+     shared empty array (`<class>#empty`, matched by its key) is JDK data too (realpack-r13).
+     It is never a mod's own allocation (every `new X[n]` gets its own `<class>#N` key). It is
+     the stand-in for an unmodelled or counted call's array result, which may stand for a
+     non-empty array, and HotSpot's file model passes one for every option array a `Files`
+     member takes. That is sound because the tier matters only for the read-only members of
+     the allow-list. A stand-in from a counted call that is not inert already set the epoch.
+     The inert producers return only arrays of pure or JDK-data values. HotSpot's option
+     stand-in is only ever JDK constants (`Models`/`FileStreams` refuse any other option, and
+     `Boundary.optionsAllowed` makes a mod's option array Other). Widening the allow-list to a
+     member that returns mod objects in an array means re-checking this (`io_operand_tier`).
+     Before r13 it was Other, so a counted `Files.exists` outside the roots set the epoch
+     inside the model's own run, and that mark leaked back to HotSpot. A subclass, a
      `Proxy`, a hidden class or a mod's class is Other, and so is a *receiver* of that kind:
      a mod's subclass of `FileInputStream`, `StringReader` or `File` counts every call (the
      interpreter also counts a mod object passed where a `File` is taken). As a receiver of a
@@ -223,7 +235,18 @@ marked unknown in the default model, so calls on them are counted. See
    absolute below a modelled root (`/horizon/game`, `/horizon/game/config`,
    `/horizon/game/mods`; realpack-r11 retired `/horizon/config` and
    `/horizon/defaultconfigs`, and realpack-r12 `/horizon/mods`, which no loader hands out); has no `.` or `..` segment (a leading `./` included) and no
-   empty one; holds no NUL and no lone surrogate (counted in `Models` before the text leaves
+   empty one, except that a leading `./` (realpack-r13) is read away for the members whose
+   answer cannot carry the path's spelling (`File`'s `exists`, `isDirectory`, `isFile`, `mkdir`,
+   `mkdirs`; `Files`' `exists`, `notExists`, `isDirectory`, `isRegularFile`: booleans, no
+   exception with the path's text; and the `FileInputStream`, `FileReader`, `FileOutputStream`,
+   `FileWriter` and `PrintWriter` constructors that open a named file: every stream is keyed
+   by the canonical path, and a failed open, read or write, is counted in both runtimes, never
+   thrown with the path's text). A leading `.` is the working directory, the game folder,
+   so those name the same file. The strip never applies to a text over 4095 bytes (review
+   B1): Linux refuses such a path string with `ENAMETOOLONG` however many `./` it holds, so it
+   keeps its `.` segments and is counted. The kernel's other checks on the raw string survive
+   the strip (a NUL stays in the rest; each removed segment is one byte). Everything that returns or reports the path, and an inner or
+   trailing `.`, keeps the rule (`fixture_file_leading_dot`); holds no NUL and no lone surrogate (counted in `Models` before the text leaves
    Java); has no segment over 255 UTF-8 bytes and is at most 4095 bytes; and every directory
    above it is an existing directory the model knows (the loader folders and the game folder's
    own `config` and `mods` always are). A null or malformed path is counted, never thrown.

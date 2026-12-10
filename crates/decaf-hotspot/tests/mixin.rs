@@ -289,6 +289,7 @@ impl Runtime {
             .arg(class_path(parent))
             .arg("--facts")
             .arg(&self.facts)
+            .env("DECAF_SPIKE_FACTS", "1")
             .args(jars)
             .output()
             .unwrap();
