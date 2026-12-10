@@ -104,6 +104,14 @@ public class ModClassLoader extends URLClassLoader {
     };
     /** Scale-2: package to jars, so a lookup asks only the jars that can answer (null: off). */
     private final JarIndex index;
+    /**
+     * realpack-r16 ({@link decaf.rt.sandbox.AsyncFiles}): for each class it watches that this
+     * loader defined from a jar resource, the SHA-256 of the resource's bytes, or
+     * {@link #WOVEN} when Mixin changed them.
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, String> sourceDigests =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final String WOVEN = "woven";
     public int cacheHits;
     public int transformed;
     public long transformNanos;
@@ -333,6 +341,16 @@ public class ModClassLoader extends URLClassLoader {
         }
     }
 
+    /**
+     * realpack-r16: the SHA-256 of the jar bytes this loader defined {@code binaryName} from,
+     * when {@link decaf.rt.sandbox.AsyncFiles} watches it and Mixin left it unchanged; else null
+     * (not watched, not defined here, generated, or woven).
+     */
+    public String sourceDigest(String binaryName) {
+        String digest = sourceDigests.get(binaryName);
+        return digest == null || digest.equals(WOVEN) ? null : digest;
+    }
+
     /** Open a jar resource through this loader's own {@link JarIndex} pool, falling back to {@link ClassInputs#open}. */
     public InputStream openResource(URL url) throws IOException {
         JarIndex idx = this.index;
@@ -388,6 +406,9 @@ public class ModClassLoader extends URLClassLoader {
             woven = weave(name, bytes);
         } finally {
             Scale.end(Scale.WEAVE);
+        }
+        if (decaf.rt.sandbox.AsyncFiles.watched(name)) {
+            sourceDigests.put(name, woven != bytes ? WOVEN : decaf.rt.sandbox.AsyncFiles.digest(bytes));
         }
         if (woven != bytes) {
             String internal = name.replace('.', '/');

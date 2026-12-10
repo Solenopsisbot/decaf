@@ -1423,3 +1423,493 @@ public class Main {{
         "{census}"
     );
 }
+
+/// The nightconfig classes of `DECAF_NIGHTCONFIG_JAR` (Iceberg 1.4.3.1, which ships
+/// nightconfig 3.6.5 unshaded), byte for byte, or None when it is unset.
+fn nightconfig_classes() -> Option<Vec<(String, Vec<u8>)>> {
+    let Some(path) = std::env::var_os("DECAF_NIGHTCONFIG_JAR") else {
+        eprintln!("skipped: DECAF_NIGHTCONFIG_JAR is unset");
+        return None;
+    };
+    let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+    let mut classes = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.starts_with("com/electronwill/nightconfig/") && name.ends_with(".class") {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+            classes.push((name, bytes));
+        }
+    }
+    assert!(
+        classes
+            .iter()
+            .any(|(name, _)| name.ends_with("WriteAsyncFileConfig$WriteCompletedHandler.class")),
+        "no nightconfig 3.6 in DECAF_NIGHTCONFIG_JAR"
+    );
+    Some(classes)
+}
+
+/// Realpack-r16 (docs/hotspot/sandbox.md, "Asynchronous file writes"): nightconfig 3.6's
+/// `WriteAsyncFileConfig.save` writes through `AsynchronousFileChannel`, as zfastnoise's Mixin
+/// plugin does through zconfig. `open` answers a stand-in over the file model, the bytes reach
+/// the model at `write`, and nightconfig's own completion handler is deferred until the calling
+/// thread holds nothing it needs: never inside the caller's `synchronized (channelGuard)`.
+///
+/// The expected answers come from the same class on the plain JDK first (the suite runs under
+/// `unshare -rn`): `open`'s two option sets (a missing file created, contents kept, truncated),
+/// a missing parent, a directory and a file as the parent, `size`, `close` twice, `size` after `close`, and
+/// nightconfig's REPLACE and APPEND saves read back. The last line is the ordering: inside the
+/// block, after `save`, the caller still sees the channel `save` opened, and swaps the field for
+/// another channel; the handler, which runs after the block, closes that one. A handler run
+/// inline (before `write` returns) would see neither.
+#[test]
+fn nightconfig_async_save_defers_its_handler_past_the_callers_lock() {
+    let Some(nightconfig) = nightconfig_classes() else {
+        return;
+    };
+    let work = work("async-files");
+    let rt = runtime(&work);
+    let lib = work.0.join("nightconfig");
+    for (name, bytes) in &nightconfig {
+        let path = lib.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let answers = write(
+        &work.0.join("n/Async.java"),
+        r#"package n;
+import com.electronwill.nightconfig.core.file.CommentedFileConfig;
+import com.electronwill.nightconfig.core.io.WritingMode;
+import com.electronwill.nightconfig.toml.TomlFormat;
+import java.lang.reflect.Field;
+import java.nio.channels.AsynchronousFileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import static java.nio.file.StandardOpenOption.*;
+public class Async {
+    static String failure(Throwable e) { return e.getClass().getName() + ": " + e.getMessage(); }
+    static Field field(Object owner, String name) throws ReflectiveOperationException {
+        Field f = owner.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        return f;
+    }
+    /** The `WriteAsyncFileConfig` a `CommentedFileConfig` builder wraps. */
+    static Object inner(CommentedFileConfig c) throws ReflectiveOperationException {
+        return field(c, "fileConfig").get(c);
+    }
+    /**
+     * After `close()`: on the JDK the pool thread may still be closing the channel (it sets
+     * `currentlyWriting` false before it takes the guard). Decaf has run the handler already.
+     */
+    static void settle(Object inner) throws Exception {
+        Field channel = field(inner, "channel");
+        for (int i = 0; i < 5000 && channel.get(inner) != null; i++) Thread.sleep(1);
+    }
+    static CommentedFileConfig config(Path path, WritingMode mode) {
+        return CommentedFileConfig.builder(path, TomlFormat.instance()).writingMode(mode).build();
+    }
+    /** What `answers` has written so far, for a failure's message. */
+    public static StringBuilder partial;
+    public static String answers() throws Exception {
+        StringBuilder out = partial = new StringBuilder();
+        Path dir = Path.of("asyncfiles");
+        Files.createDirectories(dir);
+        Path raw = dir.resolve("raw.txt");
+        AsynchronousFileChannel ch = AsynchronousFileChannel.open(raw, WRITE, CREATE);
+        out.append("created size=").append(ch.size()).append(" open=").append(ch.isOpen())
+                .append(" exists=").append(Files.exists(raw)).append(" text=[").append(Files.readString(raw)).append("]\n");
+        ch.close();
+        ch.close();
+        out.append("closed twice open=").append(ch.isOpen()).append('\n');
+        try {
+            out.append("size after close=").append(ch.size()).append('\n');
+        } catch (java.io.IOException e) {
+            out.append(failure(e)).append('\n');
+        }
+        Files.writeString(raw, "hello");
+        ch = AsynchronousFileChannel.open(raw, CREATE, WRITE);
+        out.append("kept size=").append(ch.size()).append(" text=[").append(Files.readString(raw)).append("]\n");
+        ch.close();
+        ch = AsynchronousFileChannel.open(raw, TRUNCATE_EXISTING, WRITE, CREATE, WRITE);
+        out.append("truncated size=").append(ch.size()).append(" text=[").append(Files.readString(raw)).append("]\n");
+        ch.close();
+        for (Path bad : new Path[] {dir.resolve("missing/x.toml"), dir, raw.resolve("x")}) {
+            try {
+                AsynchronousFileChannel.open(bad, WRITE, CREATE).close();
+                out.append("opened ").append(bad).append('\n');
+            } catch (java.io.IOException e) {
+                out.append(failure(e)).append('\n');
+            }
+        }
+        Path toml = dir.resolve("replace.toml");
+        CommentedFileConfig c = config(toml, WritingMode.REPLACE);
+        c.set("name", "decaf");
+        c.setComment("name", " who");
+        c.set("n", 3);
+        c.save();
+        c.close();
+        settle(inner(c));
+        out.append("replace:\n").append(Files.readString(toml));
+        CommentedFileConfig d = config(toml, WritingMode.REPLACE);
+        d.load();
+        out.append("loaded name=").append((Object) d.get("name")).append(" n=").append((Object) d.get("n")).append('\n');
+        d.set("n", 4);
+        d.remove("name");
+        d.save();
+        d.close();
+        settle(inner(d));
+        out.append(Files.readString(toml));
+        Path log = dir.resolve("append.toml");
+        for (int i = 0; i < 2; i++) {
+            CommentedFileConfig a = config(log, WritingMode.APPEND);
+            a.set("round" + i, i);
+            a.save();
+            a.close();
+            settle(inner(a));
+        }
+        out.append("append:\n").append(Files.readString(log));
+        out.append(ordering(dir));
+        return out.toString();
+    }
+    static String ordering(Path dir) throws Exception {
+        CommentedFileConfig c = config(dir.resolve("order.toml"), WritingMode.REPLACE);
+        Object inner = inner(c);
+        Object guard = field(inner, "channelGuard").get(inner);
+        Field channel = field(inner, "channel");
+        c.set("k", "v");
+        AsynchronousFileChannel first, second;
+        boolean sawOpen;
+        synchronized (guard) {
+            c.save();
+            // The handler's close needs this guard: on the JDK it waits for the block.
+            first = (AsynchronousFileChannel) channel.get(inner);
+            sawOpen = first != null && first.isOpen();
+            // State the caller changes after `write`, inside the block: the handler closes
+            // whatever channel the field holds when it runs.
+            second = AsynchronousFileChannel.open(dir.resolve("other.bin"), WRITE, CREATE);
+            channel.set(inner, second);
+        }
+        c.close();
+        settle(inner);
+        String line = "order: sawOpen=" + sawOpen + " firstOpen=" + (first != null && first.isOpen())
+                + " secondOpen=" + second.isOpen() + " field=" + channel.get(inner) + "\n";
+        if (first != null) first.close();
+        return line;
+    }
+    public static void main(String[] args) throws Exception { System.out.print(answers()); }
+}"#,
+    );
+    let cp = format!("{}:{}", lib.display(), rt.fixture.display());
+    javac(&["--release", "25", "-cp", &cp], &[answers], &rt.fixture);
+    let cwd = work.0.join("oracle");
+    fs::create_dir(&cwd).unwrap();
+    let oracle = Command::new("java")
+        .current_dir(&cwd)
+        .arg("-cp")
+        .arg(&cp)
+        .arg("n.Async")
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let expected = String::from_utf8(oracle.stdout).unwrap();
+    // The JDK's own answers, not this test's guesses.
+    for line in [
+        "created size=0 open=true exists=true text=[]\n",
+        "closed twice open=false\n",
+        "java.nio.channels.ClosedChannelException: null\n",
+        "kept size=5 text=[hello]\n",
+        "truncated size=0 text=[]\n",
+        "java.nio.file.NoSuchFileException: asyncfiles/missing/x.toml\n",
+        "java.nio.file.FileSystemException: asyncfiles: Is a directory\n",
+        "java.nio.file.FileSystemException: asyncfiles/raw.txt/x: Not a directory\n",
+        "order: sawOpen=true firstOpen=true secondOpen=false field=null\n",
+    ] {
+        assert!(expected.contains(line), "{line:?} not in {expected}");
+    }
+    let main = write(
+        &work.0.join("n/Main.java"),
+        &format!(
+            r#"package n;
+import com.electronwill.nightconfig.core.file.CommentedFileConfig;
+import com.electronwill.nightconfig.core.io.WritingMode;
+import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.channels.AsynchronousFileChannel;
+import java.nio.channels.CompletionHandler;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import static java.nio.file.StandardOpenOption.*;
+public class Main {{
+    public static Object kept;
+    static Object held;
+    static Field heldChannel;
+    public static void run() throws Exception {{
+        String answers;
+        try {{
+            answers = Async.answers();
+        }} catch (Throwable t) {{
+            throw new AssertionError("after:\n" + Async.partial + "threw " + t, t);
+        }}
+        if (!answers.equals({expected:?})) throw new AssertionError(answers);
+    }}
+    /**
+     * A second save while the first is in flight: the handler would save again from the pool.
+     * That is counted and not run, so the config stays mid-write, and `close()`, which waits
+     * for the write to end, is refused instead of spinning on a counted `wait` for ever. (The
+     * count sets the file epoch, so the file is not read back here: that read is counted.)
+     */
+    public static void again() throws Exception {{
+        Path path = Path.of("asyncfiles/again.toml");
+        Files.createDirectories(path.getParent());
+        CommentedFileConfig c = Async.config(path, WritingMode.REPLACE);
+        Object inner = Async.inner(c);
+        synchronized (Async.field(inner, "channelGuard").get(inner)) {{
+            c.set("k", 1);
+            c.save();
+            c.set("k", 2);
+            c.save();
+        }}
+        c.close();
+    }}
+    /** The entrypoint ends right after `save`: its handler runs at the step's end. */
+    public static void pending() throws Exception {{
+        Path path = Path.of("asyncfiles/pending.toml");
+        Files.createDirectories(path.getParent());
+        CommentedFileConfig c = Async.config(path, WritingMode.REPLACE);
+        held = Async.inner(c);
+        heldChannel = Async.field(held, "channel");
+        c.set("k", "v");
+        c.save();
+    }}
+    public static void after() throws Exception {{
+        Object channel = heldChannel.get(held);
+        if (channel != null) throw new AssertionError("the handler had not run at the step's end: " + channel);
+    }}
+    /**
+     * A save after a counted file call (the file epoch): the open's own model steps are counted
+     * and answer placeholders, not the file, so the open is counted and answers a placeholder
+     * channel, whose first use (`size()`) refuses.
+     */
+    public static void epoch() throws Exception {{
+        Path path = Path.of("asyncfiles/epoch.toml");
+        Files.createDirectories(path.getParent());
+        // Counted, and not read-only: every later file call is counted (the epoch).
+        Files.setAttribute(path.getParent(), "posix:permissions", null);
+        CommentedFileConfig c = Async.config(path, WritingMode.REPLACE);
+        c.set("k", "v");
+        c.save();
+    }}
+    /** Members and handlers outside the model: each counted. */
+    public static void others() throws Exception {{
+        Path path = Path.of("asyncfiles/others.bin");
+        Files.createDirectories(path.getParent());
+        AsynchronousFileChannel ch = AsynchronousFileChannel.open(path, WRITE, CREATE);
+        kept = ch.write(ByteBuffer.wrap(new byte[] {{1}}), 0);
+        ch.write(ByteBuffer.wrap(new byte[] {{1}}), 0, null, new CompletionHandler<Integer, Object>() {{
+            public void completed(Integer n, Object attachment) {{ kept = n; }}
+            public void failed(Throwable e, Object attachment) {{ kept = e; }}
+        }});
+        ch.force(true);
+        ch.close();
+        kept = AsynchronousFileChannel.open(path, READ);
+    }}
+}}"#
+        ),
+    );
+    javac(&["--release", "25", "-cp", &cp], &[main], &rt.fixture);
+    let mod_jar = |file: &str, entrypoints: &[&str]| {
+        let mut files: Vec<(&str, Vec<u8>)> = ["n/Main.class", "n/Main$1.class", "n/Async.class"]
+            .into_iter()
+            .map(|name| (name, class(&rt.fixture, name)))
+            .collect();
+        files.extend(
+            nightconfig
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.clone())),
+        );
+        let path = work.0.join(file);
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":"asyncfiles","version":"1","entrypoints":{"main":entrypoints}}),
+                files,
+            ),
+        )
+        .unwrap();
+        path
+    };
+
+    // nightconfig's `FormatDetector.<clinit>` tries `Class.forName` on the formats it knows;
+    // Iceberg ships only TOML, so three loads no path supplies are counted (a
+    // `NoClassDefFoundError` the detector catches). Nothing else is.
+    let probes = |extra: Value| {
+        let mut counted = json!({
+            "com/electronwill/nightconfig/hocon/HoconFormat#<load>()V": 1,
+            "com/electronwill/nightconfig/json/JsonFormat#<load>()V": 1,
+            "com/electronwill/nightconfig/yaml/YamlFormat#<load>()V": 1,
+        });
+        counted
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        counted
+    };
+    let ran = |census: &Value| {
+        assert_eq!(census["bridge_diagnostics"], json!([]), "{census}");
+        for phase in census["phases"].as_array().unwrap() {
+            assert_eq!(phase["failures"], json!([]), "{census}");
+        }
+    };
+
+    // The oracle's answers, with nothing counted but the format probes: every `wait` and
+    // `notify` nightconfig made was answered.
+    let exact = mod_jar("exact.jar", &["n.Main::run"]);
+    let census = launch(&rt, &[&exact], "main", true);
+    ran(&census);
+    assert_eq!(census["counted_calls"], probes(json!({})), "{census}");
+
+    // The step's end runs what the entrypoint left queued, before the next one.
+    let pending = mod_jar("pending.jar", &["n.Main::pending", "n.Main::after"]);
+    let census = launch(&rt, &[&pending], "main", true);
+    ran(&census);
+    assert_eq!(census["counted_calls"], probes(json!({})), "{census}");
+
+    // A handler about to save again would run the config's writer on the pool thread, outside
+    // the allow-listed bytecode: counted and not run. The config stays mid-write, so its
+    // `close()` waits on a write that never ends: refused, not a counted `wait` spinning.
+    let again = mod_jar("again.jar", &["n.Main::again"]);
+    let census = launch(&rt, &[&again], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    assert_eq!(
+        census["counted_calls"]["com/electronwill/nightconfig/core/file/WriteAsyncFileConfig$WriteCompletedHandler#completed(Ljava/lang/Integer;Ljava/lang/Object;)V"],
+        1,
+        "{census}"
+    );
+    let failures = phase(&census, "entrypoints")["failures"]
+        .as_array()
+        .unwrap();
+    assert_eq!(failures.len(), 1, "{census}");
+    assert!(
+        failures[0]
+            .as_str()
+            .unwrap()
+            .contains("channelGuard whose deferred write was counted"),
+        "{census}"
+    );
+
+    // After the file epoch the open's model steps answer placeholders (`exists` a `false`):
+    // the open is counted, as before r16, rather than answering a missing parent from them.
+    let epoch = mod_jar("epoch.jar", &["n.Main::epoch"]);
+    let census = launch(&rt, &[&epoch], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    assert_eq!(
+        census["counted_calls"]["java/nio/channels/AsynchronousFileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/AsynchronousFileChannel;"],
+        1,
+        "{census}"
+    );
+    let failures = phase(&census, "entrypoints")["failures"]
+        .as_array()
+        .unwrap();
+    assert_eq!(failures.len(), 1, "{census}");
+    assert!(
+        failures[0].as_str().unwrap().contains(
+            "unknown value from counted host call java/nio/channels/AsynchronousFileChannel#open("
+        ),
+        "{census}"
+    );
+
+    let others = mod_jar("others.jar", &["n.Main::others"]);
+    let census = launch(&rt, &[&others], "main", true);
+    assert_eq!(
+        census["counted_calls"],
+        json!({
+            "java/nio/channels/AsynchronousFileChannel#write(Ljava/nio/ByteBuffer;J)Ljava/util/concurrent/Future;": 1,
+            "java/nio/channels/AsynchronousFileChannel#write(Ljava/nio/ByteBuffer;JLjava/lang/Object;Ljava/nio/channels/CompletionHandler;)V": 1,
+            "java/nio/channels/AsynchronousFileChannel#force(Z)V": 1,
+            "java/nio/channels/AsynchronousFileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/AsynchronousFileChannel;": 1,
+        }),
+        "{census}"
+    );
+}
+
+/// Realpack-r16: the allow-list is the bytes, not the name. Classes named as nightconfig's
+/// `WriteAsyncFileConfig` and its `WriteCompletedHandler`, with the fields the handler check
+/// reads, but compiled here: their `write` is counted and the handler never runs.
+#[test]
+fn a_handler_named_as_nightconfigs_but_not_its_bytes_is_counted() {
+    let work = work("async-files-fake");
+    let rt = runtime(&work);
+    let fake = write(
+        &work
+            .0
+            .join("com/electronwill/nightconfig/core/file/WriteAsyncFileConfig.java"),
+        r#"package com.electronwill.nightconfig.core.file;
+public final class WriteAsyncFileConfig {
+    public static Object completed;
+    final Object channelGuard = new Object();
+    final java.util.concurrent.atomic.AtomicBoolean mustWriteAgain = new java.util.concurrent.atomic.AtomicBoolean();
+    public final class WriteCompletedHandler implements java.nio.channels.CompletionHandler<Integer, Object> {
+        // Reads the outer instance, so javac keeps `this$0` (it drops an unused one), as
+        // nightconfig's handler does: the check that tells them apart is the bytes.
+        public void completed(Integer n, Object attachment) { completed = channelGuard == null ? null : n; }
+        public void failed(Throwable e, Object attachment) { completed = e; }
+    }
+}"#,
+    );
+    let main = write(
+        &work.0.join("n/Fake.java"),
+        r#"package n;
+import com.electronwill.nightconfig.core.file.WriteAsyncFileConfig;
+import java.nio.ByteBuffer;
+import java.nio.channels.AsynchronousFileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import static java.nio.file.StandardOpenOption.*;
+public class Fake {
+    public static void run() throws Exception {
+        Path path = Path.of("asyncfiles/fake.toml");
+        Files.createDirectories(path.getParent());
+        AsynchronousFileChannel ch = AsynchronousFileChannel.open(path, WRITE, CREATE);
+        ch.write(ByteBuffer.wrap(new byte[] {1}), ch.size(), null, new WriteAsyncFileConfig().new WriteCompletedHandler());
+        ch.close();
+        if (WriteAsyncFileConfig.completed != null) throw new AssertionError("ran " + WriteAsyncFileConfig.completed);
+    }
+}"#,
+    );
+    javac(&["--release", "25"], &[fake, main], &rt.fixture);
+    let files = [
+        "n/Fake.class",
+        "com/electronwill/nightconfig/core/file/WriteAsyncFileConfig.class",
+        "com/electronwill/nightconfig/core/file/WriteAsyncFileConfig$WriteCompletedHandler.class",
+    ]
+    .into_iter()
+    .map(|name| (name, class(&rt.fixture, name)))
+    .collect();
+    let path = work.0.join("fake.jar");
+    fs::write(
+        &path,
+        jar(
+            json!({"schemaVersion":1,"id":"fakeasync","version":"1","entrypoints":{"main":["n.Fake::run"]}}),
+            files,
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&path], "main", true);
+    // The fake's handler never ran (`run` throws if it did).
+    assert_eq!(
+        phase(&census, "entrypoints")["failures"],
+        json!([]),
+        "{census}"
+    );
+    assert_eq!(
+        census["counted_calls"],
+        json!({"java/nio/channels/AsynchronousFileChannel#write(Ljava/nio/ByteBuffer;JLjava/lang/Object;Ljava/nio/channels/CompletionHandler;)V": 1}),
+        "{census}"
+    );
+}

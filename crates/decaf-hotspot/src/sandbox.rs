@@ -34,6 +34,13 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "()I".into(),
                 fn_ptr: refusal_count as *mut c_void,
             },
+            // Realpack-r16: the session's counted calls so far, so `AsyncFiles` sees which of
+            // its model steps were counted (a counted model call may answer a placeholder value).
+            NativeMethod {
+                name: "countedCalls".into(),
+                sig: "()J".into(),
+                fn_ptr: counted_calls as *mut c_void,
+            },
             NativeMethod {
                 name: "logRefusal".into(),
                 sig: "(Ljava/lang/String;)V".into(),
@@ -212,6 +219,14 @@ fn with_model<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) 
 extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
     native::boundary(&mut env, 0, |env| {
         with_state(env, |s| s.raised.len() as i32).unwrap_or(0)
+    })
+}
+
+/// `Boundary.countedCalls`: the model session's counted host calls so far, or -1 when there is
+/// no session to ask (Java then treats every step as counted).
+extern "system" fn counted_calls(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
+    native::boundary(&mut env, -1, |_| {
+        bridge::try_with_model(|s| s.host().unknown_host_call_count() as i64).unwrap_or(-1)
     })
 }
 

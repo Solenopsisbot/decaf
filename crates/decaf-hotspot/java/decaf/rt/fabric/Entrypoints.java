@@ -77,6 +77,15 @@ public final class Entrypoints {
             } catch (Throwable t) {
                 // Recorded by the weaver; nothing else to do here.
             }
+            // realpack-r16: the deferred async-write handlers config selection queued
+            // (zfastnoise's plugin saves through nightconfig), before the first entrypoint.
+            if (DRAIN != null) {
+                try {
+                    DRAIN.invokeExact();
+                } catch (Throwable t) {
+                    // A handler's failure is counted inside; nothing escapes but a VM error.
+                }
+            }
         }
     }
 
@@ -431,15 +440,17 @@ public final class Entrypoints {
 
     // Bind the optional H6 hook in the trusted runtime loader. Only its absence
     // disables it. A present but broken hook is an initialization failure.
-    private static final MethodHandle BEFORE, AFTER, COUNT;
+    private static final MethodHandle BEFORE, AFTER, COUNT, DRAIN;
     static {
-        MethodHandle before = null, after = null, count = null;
+        MethodHandle before = null, after = null, count = null, drain = null;
         try {
             var boundary = Class.forName("decaf.rt.sandbox.Boundary", false, Entrypoints.class.getClassLoader());
             before = MethodHandles.publicLookup().findStatic(boundary, "refusalCount", MethodType.methodType(int.class));
             after = MethodHandles.publicLookup().findStatic(boundary, "refusalAt", MethodType.methodType(String.class,int.class));
             count = MethodHandles.publicLookup().findStatic(boundary, "countTrusted",
                     MethodType.methodType(void.class, String.class, String.class, String.class));
+            var asyncFiles = Class.forName("decaf.rt.sandbox.AsyncFiles", false, Entrypoints.class.getClassLoader());
+            drain = MethodHandles.publicLookup().findStatic(asyncFiles, "drainAtStepEnd", MethodType.methodType(void.class));
         } catch (ClassNotFoundException absent) {
             // Standalone runtime without H6.
         } catch (ReflectiveOperationException e) {
@@ -448,6 +459,7 @@ public final class Entrypoints {
         BEFORE = before;
         AFTER = after;
         COUNT = count;
+        DRAIN = drain;
     }
 
     /** The package every Fabric API module's classes live in; see {@link #hostShim}. */
@@ -483,6 +495,8 @@ public final class Entrypoints {
     public static String invoke(String binaryName, String method, int slot) throws Throwable {
         int before = BEFORE == null ? 0 : (int) BEFORE.invokeExact();
         String outcome = run(binaryName, method, slot);
+        // realpack-r16: the entrypoint's deferred async-write handlers, before its refusals are read.
+        if (DRAIN != null) DRAIN.invokeExact();
         String refusal = AFTER == null ? null : (String) AFTER.invokeExact(before);
         return refusal == null ? outcome : refusal;
     }

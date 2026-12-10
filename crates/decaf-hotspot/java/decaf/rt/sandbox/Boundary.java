@@ -241,6 +241,8 @@ public final class Boundary {
         return CONSOLES.get()[error ? 1 : 0];
     }
     public static native int refusalCount();
+    /** Realpack-r16: the session's counted host calls so far; -1 when there is no session. */
+    static native long countedCalls();
     public static native String refusalAt(int index);
     public static native void logRefusal(String message);
     /** H2: a refusal of a use the host already counted, seen by {@link #stageGuard} only. */
@@ -250,6 +252,8 @@ public final class Boundary {
     public static void stageGuard(Runnable action) {
         int before = refusalCount();
         action.run();
+        // realpack-r16: the stage's deferred async-write handlers, before its refusals are read.
+        AsyncFiles.drainAtStepEnd();
         String reason = refusalAt(before);
         if (reason != null) throw new IllegalStateException("sandbox refusal: " + reason);
     }
@@ -569,6 +573,17 @@ public final class Boundary {
             if (!isStatic && decaf.rt.Placeholders.isPlaceholder(args[0])) {
                 throw decaf.rt.Placeholders.used(args[0], owner + "#" + name + desc);
             }
+            // realpack-r16 (AsyncFiles): a deferred nightconfig write handler runs at the first
+            // mod call site where this thread holds nothing it could need; `Object.wait()` on its
+            // own guard runs it as the real wait would (released, notified), and its own
+            // `notify` on that guard, which no thread waits on, has no effect.
+            if (plan == Action.COUNT && !isStatic && owner.equals("java/lang/Object") && desc.equals("()V")) {
+                if (name.equals("wait") && AsyncFiles.waitOn(args[0])) return null;
+                if ((name.equals("notify") || name.equals("notifyAll")) && AsyncFiles.notifyFromHandler(args[0])) {
+                    return null;
+                }
+            }
+            if (AsyncFiles.any()) AsyncFiles.drainIfFree();
             return switch (plan) {
                 case COUNT -> counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
@@ -662,6 +677,9 @@ public final class Boundary {
                         || charset.getClass().getClassLoader() != null) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+            } else if (owner.equals(AsyncFiles.OWNER)) {
+                // realpack-r16: only the channel the modelled `open` answered (`AsyncFiles`).
+                return AsyncFiles.guarded(receiver, name, desc, args, result);
             } else if (owner.equals("java/nio/file/FileSystem")) {
                 // realpack-r7: only a jar root's file system answers (`JarRoots`); any other's
                 // member is counted, as the COUNT plan it had before.

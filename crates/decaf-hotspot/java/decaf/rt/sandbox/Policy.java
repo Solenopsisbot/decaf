@@ -172,6 +172,16 @@ final class Policy {
                     "java/util/concurrent/AbstractExecutorService",
                     "java/util/concurrent/ScheduledExecutorService", "java/util/concurrent/ThreadFactory" ->
                     name.equals("<init>") ? Action.PASS : Action.GUARD;
+            // realpack-r16 (AsyncFiles, docs/hotspot/sandbox.md, "Asynchronous file writes"):
+            // nightconfig 3.6's four members. `open` answers a stand-in over the file model; its
+            // `size`, `write` (the handler form only), `close` and `isOpen` run on that stand-in
+            // alone (Boundary's guard counts any other receiver). Every other member, the
+            // `Future` form of `write` and the executor form of `open` stay counted.
+            case "java/nio/channels/AsynchronousFileChannel" -> switch (name + type) {
+                case "open" + AsyncFiles.OPEN -> Action.MODEL;
+                case "size()J", "write" + AsyncFiles.WRITE, "close()V", "isOpen()Z" -> Action.GUARD;
+                default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            };
             case "java/lang/Object" -> switch (name) {
                 case "wait", "notify", "notifyAll" -> Action.COUNT;
                 default -> Action.PASS;

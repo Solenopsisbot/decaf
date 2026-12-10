@@ -92,7 +92,8 @@ public final class FileStreams {
 
     /** Whether {@code receiver} is any stand-in, a {@code Files} channel stream's included. */
     static boolean standIn(Object receiver) {
-        return modelled(receiver) || receiver instanceof ChannelOutput || receiver instanceof ChannelInput;
+        return modelled(receiver) || receiver instanceof ChannelOutput || receiver instanceof ChannelInput
+                || receiver instanceof AsyncFiles.Channel;
     }
 
     /** Whether {@code receiver} is a modelled stream, whose methods answer from the model. */
