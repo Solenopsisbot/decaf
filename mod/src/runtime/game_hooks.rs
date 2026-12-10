@@ -2122,6 +2122,14 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.store_persistent_heap(heap)
     }
 
+    fn allocation_floor(&self) -> (usize, usize) {
+        self.inner.allocation_floor()
+    }
+
+    fn raise_allocation_floor(&mut self, objects: usize, arrays: usize) {
+        self.inner.raise_allocation_floor(objects, arrays);
+    }
+
     fn object_collected(&self, key: &str) -> bool {
         self.inner.object_collected(key)
     }

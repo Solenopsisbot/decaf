@@ -1397,7 +1397,20 @@ impl HostSession {
             runtime.io_file_bytes.clone(),
             runtime.io_dirs.clone(),
         )?;
-        let result = f(runtime.host);
+        // Realpack-r14: the session holds the resident heap, so a run `f` makes over the host
+        // adopts an empty one and stores its own. Its store must not collect: the collection's
+        // roots would miss every object of this session and prune their host rows (mutable
+        // collections, iterators) and mark their numbers freed. The runs number past this
+        // session's objects through the host's allocation floor (`Host::allocation_floor`).
+        let paused = runtime.host.collections_paused;
+        runtime.host.pause_collections(true);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(runtime.host)));
+        runtime.host.pause_collections(paused);
+        let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        // What those runs stored (an object a `File` call made and answered) joins this
+        // session's heap; their keys are distinct from this session's by the floor, and this
+        // session's entries win if one were not.
+        runtime.adopt_nested_deposits();
         let (mut paths, files, file_bytes, dirs) = runtime.host.persistent_io_state();
         paths.extend(closed);
         runtime.io_paths = paths;

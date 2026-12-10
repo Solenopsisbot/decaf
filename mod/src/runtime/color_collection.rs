@@ -40,8 +40,11 @@ const COLORS: [(&str, &str, &str); 16] = [
 
 impl<H: Host> Runtime<'_, H> {
     fn color_collection(&mut self, values: Vec<Value>) -> Value {
+        // Realpack-r14: numbered from the host session's floor like every other array.
+        self.sync_allocation_floor();
         let key = format!("color-collection#{}", self.next_array);
         self.next_array += 1;
+        self.publish_allocation_floor();
         self.arrays.insert(key.clone(), values.into());
         Value::Host(HostRef::new(HostKind::ColorCollection, key))
     }

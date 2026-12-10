@@ -469,6 +469,128 @@ fn file_streams_stay_open_across_collection_points() {
     );
 }
 
+/// Realpack-r14 (docs/hotspot/scale.md, "Realpack r14"): an open model session holds the
+/// resident heap, so a run made over the host inside it (the sandbox's whole-file calls,
+/// `with_host_io`) adopts an empty heap. Before r14 that run numbered its objects from zero
+/// and took the session's `java/util/ArrayList#0..n` keys and their host rows: its
+/// `new ArrayList()` landed on a row the session had marked uncertain and was counted, and its
+/// `add`s went into the session's lists. Every allocator now numbers past the host session's
+/// allocation floor. The run's store also must not collect: its roots miss the session's
+/// objects. On JDK 25 `Nested.fill()` gives 21 and `Nested.churn()` gives 1.
+#[test]
+fn a_run_inside_an_open_session_numbers_past_its_objects() {
+    use horizon_native_java::Host;
+    use horizon_native_java::hotspot_api::HostSession;
+    let fixture = Fixture::build(
+        "hotspot_nested_numbers",
+        &[(
+            "demo/Nested.java",
+            include_str!("fixtures/hotspot_routes/Nested.java"),
+        )],
+    );
+    let list = "java/util/ArrayList";
+    let member = |name: &str, descriptor: &str| MethodRef {
+        owner: list.into(),
+        name: name.into(),
+        descriptor: descriptor.into(),
+    };
+    let key = |value: &Value| match value {
+        Value::Host(handle) => handle.key().to_owned(),
+        other => panic!("an ArrayList handle, not {other:?}"),
+    };
+    let mut session = HostSession::new(
+        NativeJar::default(),
+        StdHost::new(),
+        Arc::new(Routes::default()),
+    );
+    // The session's lists: each holds one element, the first is marked uncertain (as a
+    // counted call reaching it would), the others are certain.
+    let lists = {
+        let mut ctx = session.enter();
+        (0..3)
+            .map(|index| {
+                let held = ctx.allocate(list).unwrap();
+                ctx.retain(&held);
+                ctx.call_member(
+                    Access::Constructor,
+                    member("<init>", "()V"),
+                    Some(&held),
+                    &[],
+                )
+                .unwrap();
+                ctx.call_member(
+                    Access::Virtual,
+                    member("add", "(Ljava/lang/Object;)Z"),
+                    Some(&held),
+                    &[Value::Ref(Some(format!("outer-{index}")))],
+                )
+                .unwrap();
+                held
+            })
+            .collect::<Vec<_>>()
+    };
+    let keys = lists.iter().map(key).collect::<Vec<_>>();
+    assert!(
+        keys.iter().any(|k| k == "java/util/ArrayList#0"),
+        "{keys:?}"
+    );
+    <StdHost as Host>::mark_host_collection_uncertain(session.host_mut(), &keys[0]);
+    let counted = session.host_mut().unknown_host_call_count();
+    let collections = session.host_mut().collection_count();
+
+    let (filled, churned) = session
+        .with_host_io(|host| {
+            let fill =
+                fixture
+                    .jar
+                    .invoke_method_with_args("demo/Nested", "fill", "()I", None, &[], host);
+            let churn =
+                fixture
+                    .jar
+                    .invoke_method_with_args("demo/Nested", "churn", "()I", None, &[], host);
+            (fill, churn)
+        })
+        .unwrap();
+    assert_eq!(filled.unwrap(), Value::Int(21));
+    assert_eq!(churned.unwrap(), Value::Int(1));
+    assert_eq!(
+        session.host_mut().unknown_host_call_count(),
+        counted,
+        "the nested run took a row the session holds"
+    );
+    assert_eq!(
+        session.host_mut().collection_count(),
+        collections,
+        "a run nested in the open session collected without the session's roots"
+    );
+
+    // The session's certain lists still hold exactly their own element.
+    let mut ctx = session.enter();
+    for (index, held) in lists.iter().enumerate().skip(1) {
+        let size = ctx
+            .call_member(Access::Virtual, member("size", "()I"), Some(held), &[])
+            .unwrap();
+        assert_eq!(size, Value::Int(1), "{}", keys[index]);
+        let first = ctx
+            .call_member(
+                Access::Virtual,
+                member("get", "(I)Ljava/lang/Object;"),
+                Some(held),
+                &[Value::Int(0)],
+            )
+            .unwrap();
+        assert_eq!(
+            first,
+            Value::Ref(Some(format!("outer-{index}"))),
+            "{}",
+            keys[index]
+        );
+    }
+    assert_eq!(ctx.host().unknown_host_call_count(), counted);
+    drop(ctx);
+    session.collection_point().unwrap();
+}
+
 /// Review round 7 (F4, F5): a session seeded with the game's config directory and two files
 /// written through the session's own `FileOutputStream`s (`p` holds `p`, `other` holds `o`).
 mod round8_streams {

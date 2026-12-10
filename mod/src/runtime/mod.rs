@@ -4105,6 +4105,21 @@ pub trait Host {
         Ok(())
     }
 
+    /// Realpack-r14: the lowest object and array numbers a new allocation may take, for the
+    /// whole host session (`(objects, arrays)`). Every run on this host allocates through
+    /// it ([`Runtime::sync_allocation_floor`]), so no two objects or arrays share a key,
+    /// whichever run, model run, plugin run or game hook made them. Without it a run that
+    /// started while another held the resident heap (a model call inside an open HotSpot
+    /// session, `HostSession::with_host_io`) numbered from `#0`, onto markers the host
+    /// already kept rows and uncertain marks for. A host with no resident objects has no
+    /// floor.
+    fn allocation_floor(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    /// Raise [`Self::allocation_floor`] past numbers a run has handed out. Never lowers it.
+    fn raise_allocation_floor(&mut self, _objects: usize, _arrays: usize) {}
+
     /// Whether the resident heap collected the object `key` (`class#n`), so
     /// a read of its fields is a missed root, never its fields' defaults.
     fn object_collected(&self, _key: &str) -> bool {
@@ -4965,6 +4980,10 @@ pub struct StdHost {
     /// No collection runs (`Host::pause_collections`): a run that may be
     /// rolled back is in progress.
     collections_paused: bool,
+    /// Realpack-r14: the session-wide allocation floor (`Host::allocation_floor`), kept
+    /// outside `heap` because a running invocation takes the heap out of the host
+    /// (`take_resident_heap`) and a run nested inside it must still number past it.
+    allocation_floor: (usize, usize),
     /// Active count of ephemeral call-log scopes (`rewind_call_log` at exit):
     /// skips logging non-event calls in [`Self::record`] that would only be truncated.
     suppress_call_log_depth: usize,
@@ -5346,6 +5365,7 @@ impl StdHost {
             retained: BTreeMap::new(),
             freed_objects: heap::FreedObjects::default(),
             collections_paused: false,
+            allocation_floor: (0, 0),
             suppress_call_log_depth: 0,
             unknown_host_calls: CountedCalls::default(),
             nondeterministic: BTreeSet::new(),
@@ -18458,6 +18478,19 @@ impl Host for StdHost {
 
     fn store_persistent_heap(&mut self, heap: JavaHeap) -> Result<(), NativeError> {
         self.store_resident_heap(heap)
+    }
+
+    fn allocation_floor(&self) -> (usize, usize) {
+        // The heap's own counters while it is in the host, the floor while a run has it out.
+        (
+            self.allocation_floor.0.max(self.heap.next_object),
+            self.allocation_floor.1.max(self.heap.next_array),
+        )
+    }
+
+    fn raise_allocation_floor(&mut self, objects: usize, arrays: usize) {
+        self.allocation_floor.0 = self.allocation_floor.0.max(objects);
+        self.allocation_floor.1 = self.allocation_floor.1.max(arrays);
     }
 
     fn object_collected(&self, key: &str) -> bool {
@@ -33627,8 +33660,10 @@ impl<H: Host> Runtime<'_, H> {
     /// elements go in `arrays` under it, and its handle is
     /// [`host_array::handle`] of it, made once (`host_array.rs`).
     fn new_array(&mut self, class: &str) -> String {
+        self.sync_allocation_floor();
         let key = host_array::key(class, self.next_array as u64);
         self.next_array += 1;
+        self.publish_allocation_floor();
         key
     }
 
@@ -33829,7 +33864,8 @@ impl<H: Host> Runtime<'_, H> {
         // A `Random` a constructor reference or reflection makes is the host's model too, as one
         // `new` makes is: numbered by this allocator, so neither kind takes the other's key.
         if random_source::is_java_random(class)
-            && let Some(value) = self.host.random_new(class, &mut self.next_object)
+            && let Some(value) =
+                self.with_host_allocator(|host, next_object| host.random_new(class, next_object))
         {
             return value;
         }
@@ -33866,13 +33902,42 @@ impl<H: Host> Runtime<'_, H> {
     /// for all of them (#669). Never truncate it: after a game hook the numbers start at
     /// `1 << 40` (`game_hooks.rs`), past every `i32`.
     pub(crate) fn new_object_number(&mut self, class: &str) -> usize {
+        self.sync_allocation_floor();
         let number = self.next_object;
         if number == usize::MAX {
             self.host.note_allocation_numbers_exhausted(class);
         } else {
             self.next_object = number + 1;
         }
+        self.publish_allocation_floor();
         number
+    }
+
+    /// Realpack-r14: number on from the host session's allocation floor
+    /// ([`Host::allocation_floor`]) before allocating, so this run's next object or array
+    /// never takes a number another run on the same host handed out, including one that is
+    /// running around this one (an open HotSpot model session holds the resident heap while a
+    /// model call runs its own interpreter run).
+    pub(crate) fn sync_allocation_floor(&mut self) {
+        let (objects, arrays) = self.host.allocation_floor();
+        self.next_object = self.next_object.max(objects);
+        self.next_array = self.next_array.max(arrays);
+    }
+
+    /// Realpack-r14: reserve, for the whole host session, every number this run handed out.
+    pub(crate) fn publish_allocation_floor(&mut self) {
+        self.host
+            .raise_allocation_floor(self.next_object, self.next_array);
+    }
+
+    /// Realpack-r14: a host model that numbers new jar objects itself (`allocating_call`,
+    /// `random_new`, ...), given this run's counter synced to the session's floor and with
+    /// what it handed out reserved after.
+    fn with_host_allocator<T>(&mut self, call: impl FnOnce(&mut H, &mut usize) -> T) -> T {
+        self.sync_allocation_floor();
+        let answer = call(&mut *self.host, &mut self.next_object);
+        self.publish_allocation_floor();
+        answer
     }
 
     /// Host models cannot inspect an opaque argument. Forward it through a
@@ -34053,10 +34118,9 @@ impl<H: Host> Runtime<'_, H> {
     #[inline(never)]
     fn invoke_host_static(&mut self, r: &MethodRef, args: &[Value]) -> Result<Value, NativeError> {
         let before = self.host.counted_unknown_calls();
-        if let Some(answer) = self
-            .host
-            .allocating_call(r, None, args, &mut self.next_object)
-        {
+        if let Some(answer) = self.with_host_allocator(|host, next_object| {
+            host.allocating_call(r, None, args, next_object)
+        }) {
             return self.finish_host_call(r, before, args, answer);
         }
         let result = self.host.invoke(r, args);
@@ -34069,7 +34133,9 @@ impl<H: Host> Runtime<'_, H> {
     #[inline(never)]
     fn host_static_field(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
         let before = self.host.counted_unknown_calls();
-        if let Some(answer) = self.host.allocating_static_field(r, &mut self.next_object) {
+        if let Some(answer) = self
+            .with_host_allocator(|host, next_object| host.allocating_static_field(r, next_object))
+        {
             return self.finish_host_call(r, before, &[], answer);
         }
         let result = self.host.get_static(r);
@@ -34081,14 +34147,18 @@ impl<H: Host> Runtime<'_, H> {
     /// `invoke_frame`, whose frame `fixture_deep_recursion` bounds.
     #[inline(never)]
     fn allocate_new(&mut self, class: &str) -> Result<Value, NativeError> {
+        self.sync_allocation_floor();
         if self.next_object == usize::MAX {
             self.host.note_allocation_numbers_exhausted(class);
             return Err(Self::allocations_exhausted(class));
         }
-        Ok(match self.host.random_new(class, &mut self.next_object) {
-            Some(value) => value,
-            None => self.new_object(class),
-        })
+        Ok(
+            match self.with_host_allocator(|host, next_object| host.random_new(class, next_object))
+            {
+                Some(value) => value,
+                None => self.new_object(class),
+            },
+        )
     }
 
     /// Fail a call that starts or returns with the heap's allocation numbers exhausted
@@ -36353,10 +36423,9 @@ impl<H: Host> Runtime<'_, H> {
         // A model whose constants are jar objects numbered by the heap (`MobCategory`, #669).
         // Out of numbers, nothing is made: the frame fails where it returns
         // (`refuse_exhausted_allocations`), so no answer is given here.
-        match self
-            .host
-            .allocating_enum_values(&r.owner, &mut self.next_object)
-        {
+        match self.with_host_allocator(|host, next_object| {
+            host.allocating_enum_values(&r.owner, next_object)
+        }) {
             Some(Ok(values)) => {
                 return Some(self.new_array_value(&format!("[L{};", r.owner), values));
             }
@@ -41971,10 +42040,9 @@ impl<H: Host> Runtime<'_, H> {
         // matcher: its position is no longer known (`regex_matcher.rs`).
         regex_matcher::note_host_call(r, receiver);
         // A model whose answer is a new jar object takes its number from this heap (#669).
-        if let Some(answer) =
-            self.host
-                .allocating_call(r, Some(receiver), args, &mut self.next_object)
-        {
+        if let Some(answer) = self.with_host_allocator(|host, next_object| {
+            host.allocating_call(r, Some(receiver), args, next_object)
+        }) {
             return self
                 .finish_host_call(r, before, args, answer)
                 .map(|value| self.materialize_host_array(value));

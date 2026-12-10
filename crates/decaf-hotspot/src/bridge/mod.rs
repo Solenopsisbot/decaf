@@ -3218,7 +3218,12 @@ impl Backend {
             ..
         } = self;
         let host = session.as_mut().expect("open model session").host_mut();
-        let answer = match host.allocating_static_field(r, next_object) {
+        // Realpack-r14: number from the host session's allocation floor and reserve what this
+        // upcall handed out, so no model run, plugin run or other upcall reuses the number.
+        *next_object = (*next_object).max(host.allocation_floor().0);
+        let answer = host.allocating_static_field(r, next_object);
+        host.raise_allocation_floor(*next_object, 0);
+        let answer = match answer {
             Some(a) => a,
             None => host.get_static(r),
         };
@@ -3265,7 +3270,11 @@ impl Backend {
                 ..
             } = self;
             let host = session.as_mut().expect("open model session").host_mut();
-            if let Some(answer) = host.allocating_call(r, receiver, args, next_object) {
+            // Realpack-r14: the session's allocation floor, as `static_field`.
+            *next_object = (*next_object).max(host.allocation_floor().0);
+            let answer = host.allocating_call(r, receiver, args, next_object);
+            host.raise_allocation_floor(*next_object, 0);
+            if let Some(answer) = answer {
                 return Ok(Some(answer.map_err(native_fail)));
             }
         }

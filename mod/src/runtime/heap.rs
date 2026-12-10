@@ -325,6 +325,9 @@ impl StdHost {
     }
 
     pub(crate) fn take_resident_heap(&mut self) -> JavaHeap {
+        // Realpack-r14: the numbers this heap handed out stay reserved while a run has it out.
+        self.allocation_floor.0 = self.allocation_floor.0.max(self.heap.next_object);
+        self.allocation_floor.1 = self.allocation_floor.1.max(self.heap.next_array);
         let (live, collections) = (self.heap.live, self.heap.collections);
         let last = self.heap.last.take();
         let heap = std::mem::take(&mut self.heap);
@@ -364,6 +367,10 @@ impl StdHost {
     /// refused, so a jar's other callbacks still see their objects; the error
     /// fails the callback that grew it.
     pub(crate) fn store_resident_heap(&mut self, mut heap: JavaHeap) -> Result<(), NativeError> {
+        // Realpack-r14: the stored heap numbers on from every number the session handed out,
+        // including those of runs nested inside the one storing it (`Host::allocation_floor`).
+        heap.next_object = heap.next_object.max(self.allocation_floor.0);
+        heap.next_array = heap.next_array.max(self.allocation_floor.1);
         heap.live = self.heap.live;
         heap.collections = self.heap.collections;
         heap.last = self.heap.last.take();
@@ -2369,7 +2376,34 @@ impl<H: Host> Runtime<'_, H> {
         self.next_object = self.next_object.max(heap.next_object);
         self.next_array = self.next_array.max(heap.next_array);
         self.heap_flags |= heap.heap_flags;
+        self.sync_allocation_floor();
         true
+    }
+
+    /// Realpack-r14: take in what runs nested inside this one stored on the host while this
+    /// runtime held the resident heap (an open HotSpot session's `with_host_io`). Their keys are
+    /// distinct from this runtime's by the host's allocation floor; if one were not, this
+    /// runtime's entry wins. Costs what the nested runs stored, not this runtime's heap.
+    pub(crate) fn adopt_nested_deposits(&mut self) {
+        let Some(heap) = self.host.take_persistent_heap() else {
+            return;
+        };
+        for (key, value) in heap.fields {
+            self.fields.entry(key).or_insert(value);
+        }
+        for (key, value) in heap.arrays {
+            self.arrays.entry(key).or_insert(value);
+        }
+        for (key, value) in heap.string_builders {
+            self.string_builders.entry(key).or_insert(value);
+        }
+        for (key, value) in heap.enum_constants {
+            self.enum_constants.entry(key).or_insert(value);
+        }
+        self.next_object = self.next_object.max(heap.next_object);
+        self.next_array = self.next_array.max(heap.next_array);
+        self.heap_flags |= heap.heap_flags;
+        self.sync_allocation_floor();
     }
 
     /// Hand this invocation's objects back to the host for the next one.
