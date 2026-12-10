@@ -1342,10 +1342,8 @@ public class Encodes {
     // The JDK's own answers, not this test's guesses: an empty UTF-8 text is no bytes, UTF-16
     // writes its byte-order mark, and US-ASCII replaces what it cannot map with '?' (3f).
     assert!(expected.starts_with("0/0:|0/0:|0/0:|0/0:|"), "{expected}");
-    assert!(
-        expected.contains("|0/4:feff006b|") || expected.contains("feff006b"),
-        "{expected}"
-    );
+    // UTF-16's encoding of "key = ..." starts with the mark, then big-endian "key".
+    assert!(expected.contains(":feff006b00650079"), "{expected}");
     assert!(expected.contains("683f6c6c6f203f203f"), "{expected}");
     let main = write(
         &work.0.join("n/Main.java"),

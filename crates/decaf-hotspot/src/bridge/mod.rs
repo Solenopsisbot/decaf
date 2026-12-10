@@ -5587,6 +5587,63 @@ mod lock_tests {
 }
 
 #[cfg(test)]
+mod upcall_allocation_floor_tests {
+    //! r14 review M2: the bridge's own upcall counter (`Backend::next_object`, for host models
+    //! that number jar objects on an upcall: `Vec2.ZERO`) numbers from the model session's
+    //! allocation floor and reserves what it hands out. No JVM: a `getstatic` the host answers.
+    use super::*;
+
+    /// The number of a jar object's handle (`class#n`).
+    fn number(value: &Value) -> usize {
+        let Value::Host(handle) = value else {
+            panic!("a jar object: {value:?}");
+        };
+        let (_, n) = handle.key().rsplit_once('#').expect("a numbered key");
+        n.parse().expect("a number")
+    }
+
+    #[test]
+    fn an_upcall_numbers_past_the_sessions_objects_and_the_session_past_it() {
+        let zero = MethodRef {
+            owner: "net/minecraft/world/phys/Vec2".into(),
+            name: "ZERO".into(),
+            descriptor: "Lnet/minecraft/world/phys/Vec2;".into(),
+        };
+        let mut state = State::new(StdHost::new(), Facts::default())
+            .with_routes([RouteSpec {
+                kind: RouteKind::StaticField,
+                member: zero.clone(),
+            }])
+            .unwrap();
+        // The session numbers a few objects first, past the upcall counter's start (1).
+        let last = {
+            let mut ctx = state.backend.model_context();
+            let mut last = 0;
+            for _ in 0..4 {
+                let object = ctx.allocate("java/lang/Object").unwrap();
+                ctx.retain(&object);
+                last = number(&object);
+            }
+            last
+        };
+        let vec2 = state.backend.static_field(&zero).unwrap();
+        assert!(
+            number(&vec2) > last,
+            "the upcall's Vec2 #{} numbers past the session's #{last}",
+            number(&vec2)
+        );
+        let mut ctx = state.backend.model_context();
+        let after = ctx.allocate("java/lang/Object").unwrap();
+        assert!(
+            number(&after) > number(&vec2),
+            "the session's next object #{} numbers past the upcall's #{}",
+            number(&after),
+            number(&vec2)
+        );
+    }
+}
+
+#[cfg(test)]
 mod door_host_epoch_tests {
     //! Review round 8 (non-blocking 6): the `Door::Host` epoch in [`Backend::dispatch`] has a
     //! test of its own, so a refactor of the bridge cannot drop it unseen. No JVM: a
