@@ -77,8 +77,13 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
     // bundle-api registers its component and predicate types exactly, then stops on a game
     // value Decaf counts. Runes stops on the sound-event registry, also counted, before it
     // registers anything. Both are refusals that name the counted call, never a wrong answer.
-    // Until 2026-12-08 the test expected Runes' 15 registrations too: the counted-placeholder
-    // refusal (bisected in docs/hotspot/scale.md, realpack-r11) took those, not the resolver.
+    // History (bisected in realpack-r11, docs/hotspot/scale.md): the test last passed on
+    // 940334306. d575d19aa (the session bridge, 2026-12-04) refused bundle-api's use of a
+    // counted `ContainerComponentManipulators#ALL_MANIPULATORS`, which Runes' 15 registrations
+    // survived. Nobody saw it: build.sh exported no DECAF_FABRIC_CP until 85a18a560, so the test
+    // skipped, and no gate set RUNES_JAR after that. 716c02855 (the real resolver) then refused
+    // the launch outright for want of `fabric-api`. With Fabric API in the launch, Runes'
+    // registrations are lost as well, to the counted sound-event registry.
     let rows: Vec<_> = report["registrations"]
         .as_array()
         .unwrap()
