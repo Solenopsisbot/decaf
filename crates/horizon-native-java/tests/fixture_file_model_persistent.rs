@@ -273,14 +273,24 @@ fn persistent_file_state_has_entry_and_byte_bounds() {
         files.insert(format!("file-{index}"), String::new());
     }
     let error = host
-        .store_persistent_io_state(BTreeMap::new(), files, BTreeMap::new(), BTreeSet::new())
+        .store_persistent_io_state(
+            BTreeMap::new(),
+            files.into(),
+            BTreeMap::new().into(),
+            BTreeSet::new().into(),
+        )
         .unwrap_err();
     assert!(error.to_string().contains("entries=4097"));
 
     let mut files = BTreeMap::new();
     files.insert("large".into(), "x".repeat(16 * 1024 * 1024 + 1));
     let error = host
-        .store_persistent_io_state(BTreeMap::new(), files, BTreeMap::new(), BTreeSet::new())
+        .store_persistent_io_state(
+            BTreeMap::new(),
+            files.into(),
+            BTreeMap::new().into(),
+            BTreeSet::new().into(),
+        )
         .unwrap_err();
     assert!(error.to_string().contains("bytes="));
 }

@@ -507,6 +507,29 @@ call before the interpreter sees it.
     mutable collections; its sentinel also covered its arrays, mutable map entries and
     multimaps. Each of those it deposits, or that a deposited value names, gets a per-key
     uncertain mark instead, so a collection the session builds later stays certain.
+  - **No nested run writes a session object** (realpack r15). The only caller is
+    `Boundary.model`'s file branch (`sandbox::model_answer`), and every operand it passes is a
+    Java `String`'s text: a path, a payload, option bits. The helpers make fresh handles from
+    those texts (`Path`, `File`, `#empty` option arrays). The runtime they run in starts from
+    an empty heap, because the session holds the resident one. Their code is the interpreter's
+    own `Files`/`File`/`Path` models and the sandbox's `VfsCalls`, and neither reads a jar
+    static or a host collection that could hand them a session object. A host collection the
+    session owns lives on the shared `StdHost` and would change in place, with no row to lose.
+    So no row a nested run deposits can name an object the session numbered.
+  - **If that ever changes**, a deposited row under a floor-numbered marker below the floor,
+    whose value differs from the session's, is a nested write to a session object.
+    `adopt_nested_deposits` does not take it in, because the nested run saw none of the
+    object's other rows. It is not dropped silently either:
+    - a collection, array, map entry or multimap it names turns uncertain, so the session's
+      later reads of it count;
+    - the launch counts one call, `decaf/HostSession#withHostIo(nested write to a session
+      object)V`, since a scalar field has no uncertain state.
+
+    Every pack launch would then show that call, and the byte-for-byte comparison of verdicts
+    and greedy results in every round would catch it. Test:
+    `a_nested_write_to_a_session_object_is_counted_not_lost`. Markers with counters of their
+    own (`#entry<n>`, `kotlin-lazy|…`) cannot be placed by the floor; nested rows of those
+    are still dropped, as every deposit was before r14.
 - **What stays counted or refused, and why.**
   - A mod subclass of a modelled class (`class Sub extends FileOutputStream`) reaches the JDK
     constructor through `super(…)`, which no stand-in can replace: refused, as before.

@@ -38,6 +38,7 @@ mod array_deque;
 mod builder_settings;
 mod class_bytes;
 mod compact_linked;
+pub mod cow_io;
 mod interner;
 mod jar_bytes;
 mod jar_classes;
@@ -4068,15 +4069,15 @@ pub trait Host {
         &self,
     ) -> (
         BTreeMap<String, String>,
-        BTreeMap<String, String>,
-        BTreeMap<String, Vec<u8>>,
-        BTreeSet<String>,
+        cow_io::IoFiles,
+        cow_io::IoFileBytes,
+        cow_io::IoDirs,
     ) {
         (
             BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeSet::new(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
         )
     }
 
@@ -4085,9 +4086,9 @@ pub trait Host {
     fn store_persistent_io_state(
         &mut self,
         _paths: BTreeMap<String, String>,
-        _files: BTreeMap<String, String>,
-        _file_bytes: BTreeMap<String, Vec<u8>>,
-        _dirs: BTreeSet<String>,
+        _files: cow_io::IoFiles,
+        _file_bytes: cow_io::IoFileBytes,
+        _dirs: cow_io::IoDirs,
     ) -> Result<(), NativeError> {
         Ok(())
     }
@@ -4542,9 +4543,9 @@ pub struct UnknownCallsMark {
 #[derive(Clone, Debug, Default)]
 pub struct FilesSnapshot {
     paths: BTreeMap<String, String>,
-    files: BTreeMap<String, String>,
-    file_bytes: BTreeMap<String, Vec<u8>>,
-    dirs: BTreeSet<String>,
+    files: cow_io::IoFiles,
+    file_bytes: cow_io::IoFileBytes,
+    dirs: cow_io::IoDirs,
 }
 
 /// Deterministic, game-independent mappings for the small standard-library
@@ -4703,9 +4704,9 @@ pub struct StdHost {
     /// Per-jar virtual file state. These tables belong to the host rather than
     /// a single Runtime, so callbacks in one jar run share their namespace.
     io_paths: BTreeMap<String, String>,
-    io_files: BTreeMap<String, String>,
-    io_file_bytes: BTreeMap<String, Vec<u8>>,
-    io_dirs: BTreeSet<String>,
+    io_files: cow_io::IoFiles,
+    io_file_bytes: cow_io::IoFileBytes,
+    io_dirs: cow_io::IoDirs,
     registrations: Vec<RegistryEntry>,
     /// Registry keys (`registry/id`) whose declaration was inferred from the
     /// builder calls a registration's value carries. An explicit adapter may
@@ -5262,9 +5263,9 @@ impl StdHost {
             posted_events: Default::default(),
             console_out: String::new(),
             io_paths: BTreeMap::new(),
-            io_files: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
-            io_dirs: BTreeSet::new(),
+            io_files: Default::default(),
+            io_file_bytes: Default::default(),
+            io_dirs: Default::default(),
             registrations: Vec::new(),
             inferred_declarations: BTreeSet::new(),
             content_builders: Default::default(),
@@ -18497,9 +18498,9 @@ impl Host for StdHost {
         &self,
     ) -> (
         BTreeMap<String, String>,
-        BTreeMap<String, String>,
-        BTreeMap<String, Vec<u8>>,
-        BTreeSet<String>,
+        cow_io::IoFiles,
+        cow_io::IoFileBytes,
+        cow_io::IoDirs,
     ) {
         (
             self.io_paths.clone(),
@@ -18512,10 +18513,19 @@ impl Host for StdHost {
     fn store_persistent_io_state(
         &mut self,
         paths: BTreeMap<String, String>,
-        files: BTreeMap<String, String>,
-        file_bytes: BTreeMap<String, Vec<u8>>,
-        dirs: BTreeSet<String>,
+        files: cow_io::IoFiles,
+        file_bytes: cow_io::IoFileBytes,
+        dirs: cow_io::IoDirs,
     ) -> Result<(), NativeError> {
+        // Realpack-r15: the very tables this host holds (a nested run that wrote no file, a
+        // session handing back what it took) were checked when they came in.
+        let unchanged = files.same_table(&self.io_files)
+            && file_bytes.same_table(&self.io_file_bytes)
+            && dirs.same_table(&self.io_dirs);
+        if unchanged {
+            self.io_paths = paths;
+            return Ok(());
+        }
         let entries = files.len()
             + dirs
                 .iter()
@@ -31814,19 +31824,19 @@ struct Runtime<'a, H: Host> {
     /// Charset-independent bytes committed for each virtual file. Text is
     /// retained separately for the reader model; File.length() uses these
     /// bytes, as the JDK does.
-    io_file_bytes: BTreeMap<String, Vec<u8>>,
+    io_file_bytes: cow_io::IoFileBytes,
     /// The virtual file each `java.io.File`, stream, reader or writer marker
     /// names, keyed by the marker.
     io_paths: BTreeMap<String, String>,
     /// Files this invocation wrote, keyed by their path text. The native path
     /// never touches the host filesystem: a bootstrap that saves defaults and
     /// reads them back sees these bytes and nothing else.
-    io_files: BTreeMap<String, String>,
+    io_files: cow_io::IoFiles,
     /// The directories this invocation made (`createDirectory`,
     /// `createDirectories`, `File.mkdir`/`mkdirs`), by path text. They also
     /// sit in `io_files` as empty entries; this set tells them from empty
     /// files (`file_attributes.rs`).
-    io_dirs: BTreeSet<String>,
+    io_dirs: cow_io::IoDirs,
     /// The run's watch services and keys, fed by the file model's changes
     /// (`watch_service.rs`).
     watch: watch_service::WatchState,
@@ -53091,10 +53101,10 @@ mod tests {
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
+            io_file_bytes: Default::default(),
             io_paths: BTreeMap::new(),
-            io_files: BTreeMap::new(),
-            io_dirs: BTreeSet::new(),
+            io_files: Default::default(),
+            io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
@@ -53184,10 +53194,10 @@ mod tests {
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
+            io_file_bytes: Default::default(),
             io_paths: BTreeMap::new(),
-            io_files: BTreeMap::new(),
-            io_dirs: BTreeSet::new(),
+            io_files: Default::default(),
+            io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
@@ -60691,10 +60701,10 @@ mandatory = true
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
+            io_file_bytes: Default::default(),
             io_paths: BTreeMap::new(),
-            io_files: BTreeMap::new(),
-            io_dirs: BTreeSet::new(),
+            io_files: Default::default(),
+            io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
@@ -60933,10 +60943,10 @@ mandatory = true
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
+            io_file_bytes: Default::default(),
             io_paths: BTreeMap::new(),
-            io_files: BTreeMap::new(),
-            io_dirs: BTreeSet::new(),
+            io_files: Default::default(),
+            io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
@@ -61143,10 +61153,10 @@ mandatory = true
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
+            io_file_bytes: Default::default(),
             io_paths: BTreeMap::new(),
-            io_files: BTreeMap::new(),
-            io_dirs: BTreeSet::new(),
+            io_files: Default::default(),
+            io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
@@ -61532,10 +61542,10 @@ mandatory = true
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
+            io_file_bytes: Default::default(),
             io_paths: BTreeMap::new(),
-            io_files: BTreeMap::new(),
-            io_dirs: BTreeSet::new(),
+            io_files: Default::default(),
+            io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
@@ -61862,10 +61872,10 @@ mandatory = true
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
+            io_file_bytes: Default::default(),
             io_paths: BTreeMap::new(),
-            io_files: BTreeMap::new(),
-            io_dirs: BTreeSet::new(),
+            io_files: Default::default(),
+            io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
@@ -67428,10 +67438,10 @@ mandatory = true
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
+            io_file_bytes: Default::default(),
             io_paths: BTreeMap::new(),
-            io_files: BTreeMap::new(),
-            io_dirs: BTreeSet::new(),
+            io_files: Default::default(),
+            io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
@@ -67508,10 +67518,10 @@ mandatory = true
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
+            io_file_bytes: Default::default(),
             io_paths: BTreeMap::new(),
-            io_files: BTreeMap::new(),
-            io_dirs: BTreeSet::new(),
+            io_files: Default::default(),
+            io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
@@ -67835,10 +67845,10 @@ mandatory = true
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
+            io_file_bytes: Default::default(),
             io_paths: BTreeMap::new(),
-            io_files: BTreeMap::new(),
-            io_dirs: BTreeSet::new(),
+            io_files: Default::default(),
+            io_dirs: Default::default(),
             watch: watch_service::WatchState::default(),
             annotations: BTreeMap::new(),
             next_annotation: 0,
