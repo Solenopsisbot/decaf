@@ -189,7 +189,10 @@ final class Models {
                 return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
             }
         }
-        if (owner.equals("java/nio/file/Path") && (name.equals("getFileSystem") || name.equals("toUri"))) {
+        // A default path's `toUri` needs no clause here: the model counts it itself (file-inert,
+        // `io_epoch.rs`) and answers the same counted placeholder; `fabric_roots` pins both
+        // (realpack-r9 measured the clause it replaced as having no effect).
+        if (owner.equals("java/nio/file/Path") && name.equals("getFileSystem")) {
             return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
         }
         if (owner.equals("java/nio/file/Files") && !Policy.nioModel(name)) {

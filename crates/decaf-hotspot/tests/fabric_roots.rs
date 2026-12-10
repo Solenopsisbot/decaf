@@ -479,6 +479,7 @@ public class Probe implements ModInitializer {{
                 files("probeContentType(Ljava/nio/file/Path;)Ljava/lang/String;"),
                 1
             ),
+            (files("isExecutable(Ljava/nio/file/Path;)Z"), 1),
             // realpack-r9: times, attributes and attribute-passing walks over a jar path.
             (
                 files(
@@ -569,8 +570,9 @@ public class Probe implements ModInitializer {{
             "Files#newDirectoryStream(Ljava/nio/file/Path;)Ljava/nio/file/DirectoryStream;",
         ),
         ("list_files_mods", "java/io/File#listFiles()[Ljava/io/File;"),
-        // `Path#toUri` of a default path stays counted (realpack-r8, `Models`); it is
-        // file-inert, so the game-folder file the op then writes and reads is answered.
+        // `Path#toUri` of a default path stays counted (the file model counts it), with the
+        // counted placeholder; it is file-inert, so the game-folder file the op then writes and
+        // reads is answered.
         ("touri_default", "java/nio/file/Path#toUri()Ljava/net/URI;"),
     ];
     for (op, key) in ops {
@@ -596,6 +598,17 @@ public class Probe implements ModInitializer {{
             "{op}: {report}"
         );
         assert!(!report.to_string().contains("OPS-FAILED"), "{op}: {report}");
+        if *op == "touri_default" {
+            // The counted call answers the counted placeholder (a `URI` is final, so using it
+            // refuses), never the default model's answer for a path.
+            let refusals = report["bridge_refusals"].to_string();
+            assert!(
+                refusals.contains(
+                    "java/nio/file/Path#toUri()Ljava/net/URI;: unknown value from counted host call"
+                ),
+                "{report}"
+            );
+        }
         fs::remove_file(&marker).unwrap();
     }
 
@@ -695,6 +708,9 @@ public class Counted implements DedicatedServerModInitializer {
         keep(() -> Path.of("x").toUri());
         // Over a jar path too: the JDK would ask the host's type detectors.
         keep(() -> Files.probeContentType(root.resolve("assets/roots/textures/x.png")));
+        // realpack-r9: a `Files` member off the jar allow-list that the default model would take
+        // (`Policy.nioModel`): counted for naming a jar path, not refused as a non-default path.
+        keep(() -> Files.isExecutable(json));
         // realpack-r9: times and attributes of a jar path are this host's clock and zone.
         keep(() -> Files.getLastModifiedTime(root));
         keep(() -> Files.readAttributes(json, java.nio.file.attribute.BasicFileAttributes.class));
@@ -767,7 +783,7 @@ final class Ops {
             case "stream_mods" -> Counted.keep(() -> Files.newDirectoryStream(mods));
             case "list_files_mods" -> Counted.keep(() -> new File("/horizon/mods").listFiles());
             case "touri_default" -> {
-                Counted.keep(() -> Path.of("touri.txt").toUri());
+                Counted.keep(() -> String.valueOf(Path.of("touri.txt").toUri()));
                 try {
                     Files.writeString(Path.of("touri.txt"), "a");
                     if (!Files.readString(Path.of("touri.txt")).equals("a")) throw new AssertionError("OPS-FAILED read");
