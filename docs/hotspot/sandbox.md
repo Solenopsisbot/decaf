@@ -193,7 +193,12 @@ marked unknown in the default model, so calls on them are counted. See
      `java.io.File`, `URI`, `UnixPath`, `ZipPath`, `FileTime`, the Unix attribute snapshots
      and owner, the Linux watch service, its keys and events), and arrays of these or of
      primitives. The list is the one source both runtimes read (HotSpot through the
-     `jdkDataClasses` native); neither decides from a loader or a package. A subclass, a
+     `jdkDataClasses` native); neither decides from a loader or a package. The interpreter's
+     shared empty array (`<class>#empty`) is JDK data too (realpack-r13). It has no elements,
+     and an array has no behaviour a mod can override. HotSpot's file model passes one for
+     every option array a `Files` member takes. Before r13 it was Other, so a counted
+     `Files.exists` outside the roots set the epoch inside the model's own run, and that mark
+     leaked back to HotSpot. A subclass, a
      `Proxy`, a hidden class or a mod's class is Other, and so is a *receiver* of that kind:
      a mod's subclass of `FileInputStream`, `StringReader` or `File` counts every call (the
      interpreter also counts a mod object passed where a `File` is taken). As a receiver of a

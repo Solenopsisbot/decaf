@@ -1770,6 +1770,74 @@ call happened".
   `NoSuchMethodError`s.
 - `/horizon/game/defaultconfigs` is still answered as missing unless the run makes it; no oracle.
 
+#### On `48a5aaa7c` (realpack-r13)
+
+*Branch `hotspot-realpack-r13`, cut from `201d09e57` and rebased onto `48a5aaa7c` (gamemodels r15 merged). Same agentbox
+host class, same pinned jars and shims, 2026-12-10, untimed. The "before" is a fresh same-day run on `48a5aaa7c` (a
+`git archive` of it). Raw results: `verdicts-r13.json`, `greedy-r13.json`, `vanilla/verdicts-settled-r13.json`,
+`vanilla/greedy-settled-r13.json`, `vanilla/report-settled-r13.json`. Apart from the differences below, the verdicts
+and greedy files are equal to the `48a5aaa7c` run's. The settled report differs from it only in timing, RSS and
+process fields.*
+
+**What changed:**
+- **Spike facts need an explicit opt-in** ([shims.md](shims.md)). A facts file without the `# decaf-shims 1 <digest>`
+  header now fails at load unless `DECAF_SPIKE_FACTS=1` (or `-Ddecaf.spike.facts=1`) is set. It used to switch silently
+  to spike mode, which is how `fabric_runes` got its r11 `NoSuchMethodError`s. The tests and scripts still on
+  `facts/fabric.txt` (the spike's own fixtures) set the opt-in. `headerless_facts_load_only_with_the_spike_opt_in` pins it.
+- **A leading `./` is the game folder** for the file members whose answer cannot depend on how a path is spelled
+  ([sandbox.md](sandbox.md), rule 2). These are the stream constructors that open a file, `File`'s
+  `exists`/`isDirectory`/`isFile`/`mkdir`/`mkdirs`, and `Files`' `exists`/`notExists`/`isDirectory`/`isRegularFile`.
+  lithium and modernfix spell their config folder `./config`, and rule 2 counted every such call, with `mkdirs` and
+  `FileWriter` setting the file epoch.
+- **The shared empty option array is JDK data** ([sandbox.md](sandbox.md), the epoch). HotSpot's file model passes
+  `<class>#empty` for a `Files` member's option array. The interpreter rated it Other, so modernfix's counted
+  `Files.exists` of `~/.minecraft/global/modernfix-global-mixins.properties` (outside the roots, so correctly counted) set
+  the epoch inside the model's own run. That mark leaked back to HotSpot.
+
+| | `48a5aaa7c` | realpack-r13 |
+|---|---:|---:|
+| settled 198: clean / hollow / partial / refused / no-entrypoint | 24 / 26 / 98 / 28 / 22 | the same |
+| settled 198: entrypoints / failed / counted | 225 / 111 / 1025 | 225 / 111 / 1016 |
+| settled 198: greedy subset | 183 | 183 (same set) |
+| 200-pack: clean / hollow / partial / refused / no-entrypoint | 24 / 26 / 100 / 28 / 22 | the same |
+| 200-pack: entrypoints / failed / counted | 228 / 113 / 1028 | 228 / 113 / 1019 |
+| 200-pack: greedy subset | 185 | 185 (same set) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 111 / 978 / 40 | 194 / 111 / 972 / 40 |
+| parity board classes (3 runs) | MATCH 11, UNVERIFIED 9, WORSE 5, NOT_REACHED 7, DIVERGENT 37, CENSUS_BUG 1 | the same, every stop |
+
+Counted calls drop for lithium (12 → 6) and modernfix (28 → 25). No verdict moves; the only other per-mod differences
+are `ModClassLoader` line numbers in three stack-trace stops. One greedy stop text changes: zfastnoise, below.
+
+**The r12 epoch chain was a misreading.** `DECAF_EPOCH_TRACE` records the first epoch setter in the *process*.
+horizon-native-java's Mixin plugin planning (`mixin_plugins.rs`) runs every plugin's `onLoad` in the interpreter
+before HotSpot starts, rolls its state back, and sets and logs epochs of its own. So the r12 setters
+(`MixinService#getService`, `Mixins#registerErrorHandlerClass`, `MixinEnvironment#getActiveTransformer`) came from those
+planning sessions, not from the HotSpot launch that refused the trio. Tracing every counted call HotSpot notes, in order,
+gives the real chain in the launch of the r12 kept set plus one trio mod:
+1. lithium and modernfix: `new File("./config").mkdirs()`. Rule 2 counted the `./` spelling. Fixed (leading `./`).
+2. lithium: `new FileWriter(new File("./config/lithium.properties"))`. Same cause, through HotSpot's stream constructor.
+   Fixed.
+3. modernfix: `Files.exists` outside the roots, the epoch leaking from the model's run. Fixed (shared empty array).
+
+None of the three is Mixin's API, so no Mixin allow-list entry is needed. With all three fixed:
+- **packet-fixer** passes selection on top of the full kept set (`ran-partial`). Greedy still drops it, because greedy
+  tries it with only the 42 mods kept so far. In that launch the first setter is ferritecore's
+  `Files.write(path, lines)`: inside the model's own `VfsCalls.writeLines` run the interpreter counts `new ArrayList<>()`
+  and `List.add`, so the write is counted and sets the epoch. The `r11bWriteLines` sandbox probe, the same call in a fresh
+  session, is answered, so this depends on session state not yet found. Stopped here.
+- **distanthorizons** stops on a link that cannot be justified. Its `FabricMixinPlugin` builds a `DhLogger`, whose
+  `<clinit>` hands a Runnable to a fresh single-thread `ThreadPoolExecutor` (`TICKER_THREAD.execute`). By the bytecode,
+  that Runnable loops forever, sleeping a second at a time and resetting each logger's per-second counter.
+  `ThreadPoolExecutor#execute` with a mod Runnable is Other and sets the epoch. Calling it file-inert would need an
+  effect analysis of the Runnable, not an allow-list entry. Stopped here.
+- **zfastnoise** now passes the epoch and stops elsewhere: a counted `Charset#encode(CharBuffer)`, whose value Mixin
+  selection uses. It is reached from zconfig's nightconfig `CommentedFileConfig` load/save; the exact call site in the
+  nightconfig format jar is not pinned. That is an unmodelled member on HotSpot, not the epoch.
+
+**Not done.**
+- The packet-fixer and DH stops above.
+- `Charset#encode(CharBuffer)` is not modelled on HotSpot.
+
 ### Reproduce
 
 ```
