@@ -223,7 +223,15 @@ marked unknown in the default model, so calls on them are counted. See
    absolute below a modelled root (`/horizon/game`, `/horizon/game/config`,
    `/horizon/game/mods`; realpack-r11 retired `/horizon/config` and
    `/horizon/defaultconfigs`, and realpack-r12 `/horizon/mods`, which no loader hands out); has no `.` or `..` segment (a leading `./` included) and no
-   empty one; holds no NUL and no lone surrogate (counted in `Models` before the text leaves
+   empty one, except that a leading `./` (realpack-r13) is read away for the members whose
+   answer cannot carry the path's spelling (`File`'s `exists`, `isDirectory`, `isFile`, `mkdir`,
+   `mkdirs`; `Files`' `exists`, `notExists`, `isDirectory`, `isRegularFile`: booleans, no
+   exception with the path's text; and the `FileInputStream`, `FileReader`, `FileOutputStream`,
+   `FileWriter` and `PrintWriter` constructors that open a named file: every stream is keyed
+   by the canonical path, a failed write open is counted, and a failed read open's message is
+   built from the path as written, `./` included, as the JDK's is). A leading `.` is the working directory, the game folder,
+   so those name the same file. Everything that returns or reports the path, and an inner or
+   trailing `.`, keeps the rule (`fixture_file_leading_dot`); holds no NUL and no lone surrogate (counted in `Models` before the text leaves
    Java); has no segment over 255 UTF-8 bytes and is at most 4095 bytes; and every directory
    above it is an existing directory the model knows (the loader folders and the game folder's
    own `config` and `mods` always are). A null or malformed path is counted, never thrown.

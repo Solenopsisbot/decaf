@@ -1929,6 +1929,8 @@ mod tests {
             ),
             ("wrappedText", "alpha=1|beta=2|null", &[], Some(&[])),
             ("writerAndReader", "héllobcd!", &[], Some(&[])),
+            // Realpack-r13: a leading `./` on the file a stream constructor opens.
+            ("leadingDot", "false|true|false|a=b", &[], Some(&[])),
             ("readerChars", "xtrue", &[], Some(&[])),
             ("channelOutput", "a=1\nb", &[], Some(&[])),
             ("channelInput", "chan-1", &[], Some(&[])),

@@ -112,6 +112,25 @@ public final class FileProbe {
         }
     }
 
+    /**
+     * Realpack-r13: lithium's Mixin plugin, first in every launch, writes its default config
+     * through a leading {@code ./}: {@code exists}, the parent's {@code exists}/{@code mkdirs},
+     * then a {@code FileWriter} over the {@code File}. A leading {@code ./} is the game folder.
+     */
+    public static String leadingDot() throws Exception {
+        File file = new File("./config/h6-fs-leading-dot.properties");
+        boolean existed = file.exists();
+        File dir = file.getParentFile();
+        boolean dirExisted = dir.exists();
+        boolean made = dir.mkdirs();
+        try (var writer = new FileWriter(file)) {
+            writer.write("a=b\n");
+        }
+        try (var reader = new BufferedReader(new FileReader("./config/h6-fs-leading-dot.properties"))) {
+            return existed + "|" + dirExisted + "|" + made + "|" + reader.readLine();
+        }
+    }
+
     public static String readerChars() throws Exception {
         Files.writeString(Path.of("config/h6-fs-chars.txt"), "xyz");
         try (var reader = new FileReader("config/h6-fs-chars.txt")) {

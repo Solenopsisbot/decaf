@@ -37676,12 +37676,20 @@ impl<H: Host> Runtime<'_, H> {
                     r.owner.as_str(),
                     "java/io/FileInputStream" | "java/io/FileReader" | "java/util/Scanner"
                 ));
+        // Realpack-r13: a leading `./` is the working directory, so for a member whose answer
+        // cannot carry the path's spelling it names the same file as the path without it.
+        let spelling_blind = file_spelling_blind_member(&r.owner, &r.name);
         let mut unanswerable = false;
         for entry in entries.iter().filter(|entry| !entry.stream) {
-            unanswerable |= !if below_missing {
-                self.io_path_answerable_below_missing(&entry.raw)
+            let raw = if spelling_blind {
+                strip_leading_dot_segments(&entry.raw)
             } else {
-                self.io_path_answerable(&entry.raw)
+                entry.raw.as_str()
+            };
+            unanswerable |= !if below_missing {
+                self.io_path_answerable_below_missing(raw)
+            } else {
+                self.io_path_answerable(raw)
             };
         }
         if unanswerable {
@@ -68087,6 +68095,64 @@ mandatory = true
             );
         }
     }
+}
+
+/// Realpack-r13: file members whose answer cannot depend on how a path is spelled, only on
+/// the file it resolves to: the stream constructors that open a file (below), and members
+/// that return a `boolean` and throw no exception that carries the path's text: `File`'s `exists`, `isDirectory`, `isFile`, `mkdir` and `mkdirs` (no checked
+/// exception; `SecurityException` needs a security manager), and `Files`' `exists`,
+/// `notExists`, `isDirectory` and `isRegularFile` (an `IOException` is caught and answered
+/// `false`). For these, and only these, rule 2 reads the path with its leading `./` segments
+/// removed ([`strip_leading_dot_segments`]). Members that return or report the path
+/// (`getCanonicalPath`, `toRealPath`, `createDirectories`, `size`, the reads that throw
+/// `NoSuchFileException(path)`) keep the full rule: their answer would have to keep the
+/// `./` spelling, which the model does not.
+fn file_spelling_blind_member(owner: &str, name: &str) -> bool {
+    // The stream constructors that open the file they name (a `String` or `File`): the model
+    // keys every stream by the canonical path, a failed write open is counted, never thrown,
+    // and a failed read open's `FileNotFoundException` text is built from the path as Java
+    // holds it (`io_path_raw`), `./` and all, as `File.getPath()` keeps it in the JDK.
+    if name == "<init>"
+        && matches!(
+            owner,
+            "java/io/FileInputStream"
+                | "java/io/FileReader"
+                | "java/io/FileOutputStream"
+                | "java/io/FileWriter"
+                | "java/io/PrintWriter"
+        )
+    {
+        return true;
+    }
+    match owner {
+        "java/io/File" => matches!(
+            name,
+            "exists" | "isDirectory" | "isFile" | "mkdir" | "mkdirs"
+        ),
+        "java/nio/file/Files" => {
+            matches!(
+                name,
+                "exists" | "notExists" | "isDirectory" | "isRegularFile"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// `raw` without its leading `./` segments (`./config` and `././config` are `config`). Only a
+/// leading `.` is dropped: it is the working directory, which is always a directory, so the
+/// kernel resolves the rest exactly as without it. An inner or trailing `.` is not dropped
+/// (`file/.` fails with `ENOTDIR` where `file` exists), nor is a `./` followed by another
+/// `/` (`.//config`, whose empty segment rule 2 counts), nor `..`.
+pub(crate) fn strip_leading_dot_segments(raw: &str) -> &str {
+    let mut rest = raw;
+    while let Some(after) = rest.strip_prefix("./") {
+        if after.is_empty() || after.starts_with('/') {
+            break;
+        }
+        rest = after;
+    }
+    rest
 }
 
 // Data files the runtime embeds, as the Rust source a Sunrise package carries (tools/vendor.py).

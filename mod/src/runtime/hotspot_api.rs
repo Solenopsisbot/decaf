@@ -752,13 +752,22 @@ impl HostContext<'_, '_> {
     /// The file `path` names in the model, canonical, when the model answers for that path
     /// (review round 3, `Runtime::io_path_answerable`: no NUL, no `..` or inner `.`, inside the
     /// modelled roots, no regular file above it). `None` counts the call.
-    fn stream_path(&mut self, value: Option<&Value>) -> Option<String> {
+    ///
+    /// `constructor`: a stream constructor that names its file. Its leading `./` is read
+    /// away (realpack-r13, `file_spelling_blind_member`): the stream is keyed by the
+    /// canonical path, and a failed open is counted here, never thrown with the path's text.
+    fn stream_path(&mut self, value: Option<&Value>, constructor: bool) -> Option<String> {
         let value = match value? {
             Value::Ref(None) => return None,
             value => value,
         };
         let raw = self.runtime.io_path_raw(value)?.to_owned();
-        if !self.runtime.io_path_answerable(&raw) {
+        let raw = if constructor {
+            crate::runtime::strip_leading_dot_segments(&raw)
+        } else {
+            raw.as_str()
+        };
+        if !self.runtime.io_path_answerable(raw) {
             return None;
         }
         self.runtime.io_path_of(value)
@@ -904,7 +913,7 @@ impl HostContext<'_, '_> {
         let owner = m.owner.as_str();
         let desc = m.descriptor.as_str();
         if constructor {
-            let path = self.stream_path(args.first());
+            let path = self.stream_path(args.first(), true);
             let charset_ok = |index: usize| matches!(args.get(index), Some(Value::Ref(Some(marker))) if marker == UTF8_MARKER);
             let flag = |index: usize| int_operand(args, index).is_some_and(|flag| flag != 0);
             let named =
@@ -972,7 +981,7 @@ impl HostContext<'_, '_> {
             // no options, or a set the model's create-or-truncate open answers exactly
             // (`CREATE` and `TRUNCATE_EXISTING`, with any of `WRITE`, `SYNC`, `DSYNC`,
             // `SPARSE`: Sound Physics' configs). Anything else is counted.
-            let path = self.stream_path(args.first());
+            let path = self.stream_path(args.first(), false);
             let default_open = args
                 .get(1)
                 .is_some_and(|options| self.runtime.io_empty_array(options));
