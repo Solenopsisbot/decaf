@@ -80,5 +80,15 @@ public final class RootsOracle {
         var nestedContainer = (net.fabricmc.loader.api.ModContainer) containerClass.getConstructor(cand)
                 .newInstance(nestedCandidate);
         System.out.print(RootLines.render(args[3], nestedContainer));
+
+        // realpack-r10: the real loader's folders with the game at /horizon/game. The launcher
+        // hands `setGameDir` the game provider's launch directory (`setGameProvider`).
+        Class<?> loaderClass = Class.forName("net.fabricmc.loader.impl.FabricLoaderImpl");
+        Object realLoader = loaderClass.getField("INSTANCE").get(null);
+        Method setGameDir = loaderClass.getDeclaredMethod("setGameDir", Path.class);
+        setGameDir.setAccessible(true);
+        setGameDir.invoke(realLoader, install.resolve("horizon/game"));
+        var api = (net.fabricmc.loader.api.FabricLoader) realLoader;
+        System.out.print(RootLines.folders(api.getGameDir(), api.getConfigDir()));
     }
 }

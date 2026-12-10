@@ -26,8 +26,13 @@ public final class Driver {
 
     public static ModClassLoader loader;
 
-    /** One mod set's loader: the jar plus its extracted nested jars. */
+    /**
+     * One mod set's loader: the jar plus its extracted nested jars. The launch start of every
+     * launch but Fabric's ({@code Entrypoints.open}, which resets the same way): a NeoForge launch
+     * after a Fabric one in the same JVM closes that launch's jar file systems (realpack-r10, F6).
+     */
     public static void open(String[] jars, String facts) throws Exception {
+        decaf.rt.sandbox.JarRoots.reset();
         loader = new ModClassLoader(jars, facts, Driver.class.getClassLoader());
         // As Knot and FML do: ServiceLoader.load(Class) and friends read the context loader.
         Thread.currentThread().setContextClassLoader(loader);

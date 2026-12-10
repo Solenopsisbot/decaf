@@ -92,17 +92,18 @@ public final class RootLines {
             try (Stream<String> lines = Files.lines(lang)) {
                 line(out, name, "lines", String.valueOf(lines.count()));
             }
+            // Unsorted (realpack-r10, F2): the order is part of what a mod is answered, and the
+            // oracle runs the same JDK over the same central directory.
             try (Stream<Path> list = Files.list(assets.resolve("roots"))) {
-                line(out, name, "list", list.map(Path::toString).sorted().collect(Collectors.toList()).toString());
+                line(out, name, "list", list.map(Path::toString).collect(Collectors.toList()).toString());
             }
             try (Stream<Path> walk = Files.walk(assets)) {
-                line(out, name, "walk", walk.map(Path::toString).sorted().collect(Collectors.toList()).toString());
+                line(out, name, "walk", walk.map(Path::toString).collect(Collectors.toList()).toString());
             }
             List<String> entries = new ArrayList<>();
             try (DirectoryStream<Path> stream = Files.newDirectoryStream(assets.resolve("roots"))) {
                 for (Path entry : stream) entries.add(entry.getFileName().toString());
             }
-            entries.sort(null);
             line(out, name, "newDirectoryStream", entries.toString());
             line(out, name, "toAbsolutePath", json.toAbsolutePath().toString());
             line(out, name, "toRealPath", json.toRealPath().toString());
@@ -139,6 +140,18 @@ public final class RootLines {
         } catch (Exception e) {
             return e.getClass().getName() + ": " + e.getMessage();
         }
+    }
+
+    /**
+     * realpack-r10: the loader's own folders, as {@code FabricLoader} answers them, with the game
+     * at {@code /horizon/game}. 0.20.1's {@code setGameDir} makes the config folder
+     * {@code gameDir.resolve("config")}, so it is always {@code <gameDir>/config}.
+     */
+    static String folders(java.nio.file.Path gameDir, java.nio.file.Path configDir) {
+        StringBuilder out = new StringBuilder();
+        line(out, "loader", "gameDir", String.valueOf(gameDir));
+        line(out, "loader", "configDir", String.valueOf(configDir));
+        return out.toString();
     }
 
     static void line(StringBuilder out, String name, String key, String value) {

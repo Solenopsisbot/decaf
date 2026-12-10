@@ -172,6 +172,27 @@ fn counted(report: &Value) -> BTreeMap<String, u64> {
         .collect()
 }
 
+/// The ASM jars (`asm-*.jar`) of class path `cp`, a `dir/*` entry listed out.
+fn asm_jars(cp: &str) -> Vec<String> {
+    let mut jars = Vec::new();
+    for entry in cp.split(':').filter(|entry| !entry.is_empty()) {
+        let files: Vec<PathBuf> = match entry.strip_suffix("/*") {
+            Some(dir) => fs::read_dir(dir)
+                .map(|dir| dir.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default(),
+            None => vec![PathBuf::from(entry)],
+        };
+        for file in files {
+            let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("asm") && name.ends_with(".jar") {
+                jars.push(file.to_str().unwrap().to_owned());
+            }
+        }
+    }
+    jars.sort();
+    jars
+}
+
 /// A Fabric Loader log line: `[hh:mm:ss] [LEVEL] ...`.
 fn is_loader_log(line: &str) -> bool {
     let b = line.as_bytes();
@@ -185,14 +206,20 @@ const PROBE_FILE: &str = "roots probe café 100%.jar";
 const PROBE_JSON: &str = r#"{"schemaVersion":1,"id":"roots_probe","version":"1.0.0","entrypoints":{"main":["probe.Probe"],"server":["probe.Counted"]},"jars":[{"file":"META-INF/jars/rootslib.jar"}]}"#;
 const LIB_JSON: &str = r#"{"schemaVersion":1,"id":"roots_lib","version":"1.0.0"}"#;
 
-/// The probe's `assets/` entries, which the oracle's jar holds too.
+/// The probe's `assets/` entries, which the oracle's jar holds too, in the same order. The
+/// order is deliberately not sorted (realpack-r10, F2): zipfs lists siblings in an order of its
+/// own (reverse central-directory order), which `RootLines` renders unsorted.
 fn probe_assets() -> Vec<(&'static str, Vec<u8>)> {
     vec![
+        ("assets/roots/zeta.txt", b"z".to_vec()),
         (
             "assets/roots/lang/en_us.json",
             b"{\n  \"roots.hello\": \"Hello\"\n}\n".to_vec(),
         ),
+        ("assets/roots/alpha.txt", b"a".to_vec()),
+        ("assets/roots/mid/q.txt", b"q".to_vec()),
         ("assets/roots/textures/x.png", b"PNG".to_vec()),
+        ("assets/roots/Beta.txt", b"B".to_vec()),
     ]
 }
 
@@ -245,10 +272,15 @@ fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
         ],
         &oracle_classes,
     );
+    // realpack-r10: the loader's own `FabricLoaderImpl` needs ASM, which Fabric Loader declares
+    // as a dependency and every real game has on its class path. Only the ASM jars of the test's
+    // class path are added.
+    let asm = asm_jars(&inputs.cp).join(":");
+    assert!(!asm.is_empty(), "no ASM jar on {}", inputs.cp);
     let oracle = Command::new("java")
         .arg("-Dstdout.encoding=UTF-8")
         .arg("-cp")
-        .arg(format!("{}:{loader}", oracle_classes.display()))
+        .arg(format!("{}:{loader}:{asm}", oracle_classes.display()))
         .env("LC_ALL", "C.UTF-8")
         .arg("RootsOracle")
         .arg(&install)
@@ -293,6 +325,10 @@ fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
         )
             && oracle.contains(
                 "roots_lib fs.toString = /horizon/game/.fabric/processedMods/roots_lib-1.0.0-"
+            )
+            // realpack-r10: the config folder is always `<gameDir>/config` in 0.20.1.
+            && oracle.ends_with(
+                "loader gameDir = /horizon/game\nloader configDir = /horizon/game/config\n"
             ),
         "{oracle}"
     );
@@ -337,7 +373,8 @@ public class Probe implements ModInitializer {{
         var loader = FabricLoader.getInstance();
         var container = loader.getModContainer("roots_probe").get();
         var lib = loader.getModContainer("roots_lib").get();
-        String seen = RootLines.render("roots_probe", container) + RootLines.render("roots_lib", lib);
+        String seen = RootLines.render("roots_probe", container) + RootLines.render("roots_lib", lib)
+                + RootLines.folders(loader.getGameDir(), loader.getConfigDir());
         if (!seen.equals(EXPECTED)) {{
             throw new AssertionError("HotSpot's roots differ from the real loader's:\n" + seen);
         }}
@@ -574,7 +611,27 @@ public class Probe implements ModInitializer {{
         // counted placeholder; it is file-inert, so the game-folder file the op then writes and
         // reads is answered.
         ("touri_default", "java/nio/file/Path#toUri()Ljava/net/URI;"),
+        // realpack-r10 (F5): the presented mods folder holds exactly the launch's jars, Fabric's
+        // left-out ones too. A launch jar Fabric dropped is counted; any other name is absent,
+        // answered (an empty key).
+        (
+            "exists_dropped",
+            "Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
+        ("exists_other", ""),
     ];
+    // Every op launch also holds a client-only mod, which Fabric leaves out of a server launch.
+    // It is still one of the launch's jars, so its file is in the presented mods folder.
+    let client = mods.join("roots-client.jar");
+    fs::write(
+        &client,
+        jar(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"roots_client","version":"1.0.0","environment":"client"}"#
+                .to_vec(),
+        )]),
+    )
+    .unwrap();
     for (op, key) in ops {
         let marker = mods.join(format!("roots-op-{op}.jar"));
         fs::write(
@@ -586,7 +643,18 @@ public class Probe implements ModInitializer {{
             )]),
         )
         .unwrap();
-        let report = launch(&inputs, "server", &[probe.clone(), marker.clone()]);
+        let report = launch(
+            &inputs,
+            "server",
+            &[probe.clone(), marker.clone(), client.clone()],
+        );
+        if key.is_empty() {
+            // Answered: the presented mods folder holds exactly the launch's jars.
+            assert_eq!(counted(&report), BTreeMap::new(), "{op}: {report}");
+            assert_eq!(report["verdict"], "ran-clean", "{op}: {report}");
+            fs::remove_file(&marker).unwrap();
+            continue;
+        }
         let key = if key.starts_with("java/") {
             (*key).to_owned()
         } else {
@@ -659,7 +727,7 @@ public class Probe implements ModInitializer {{
         "exists=true;",
         size.as_str(),
         "isDirectory=true;",
-        "list=[/assets/roots/lang, /assets/roots/textures];",
+        "list=[/assets/roots/Beta.txt, /assets/roots/alpha.txt, /assets/roots/lang, /assets/roots/mid, /assets/roots/textures, /assets/roots/zeta.txt];",
     ] {
         assert!(texts[0].contains(answered), "{answered}: {}", texts[0]);
     }
@@ -779,6 +847,10 @@ final class Ops {
             case "exists_processed" -> Counted.keep(() -> Files.exists(processed));
             case "create_processed" -> Counted.keep(() -> Files.createFile(processed.resolve("new.jar")));
             case "file_exists_root" -> Counted.keep(() -> new File(origin.toString()).exists());
+            case "exists_dropped" -> Counted.keep(() -> Files.exists(mods.resolve("roots-client.jar")));
+            case "exists_other" -> {
+                if (Files.exists(mods.resolve("other.jar"))) throw new AssertionError("OPS-FAILED other.jar exists");
+            }
             case "list_mods" -> Counted.keep(() -> Files.list(mods));
             case "stream_mods" -> Counted.keep(() -> Files.newDirectoryStream(mods));
             case "list_files_mods" -> Counted.keep(() -> new File("/horizon/mods").listFiles());
@@ -908,7 +980,21 @@ public class TwoLaunches {
         } catch (ClosedFileSystemException closed) {
             old = "closed";
         }
-        System.out.println(one + " " + two + " " + old);
+        // A NeoForge launch starts at `Driver.open`, which resets first (realpack-r10, F6);
+        // without real facts the loader then fails, which is no matter here.
+        Path third = find(jar);
+        try {
+            decaf.rt.Driver.open(new String[] {jar.toString()}, dir.resolve("no-facts").toString());
+        } catch (Throwable expected) {
+        }
+        String neo;
+        try {
+            Files.readString(third);
+            neo = "open";
+        } catch (ClosedFileSystemException closed) {
+            neo = "closed";
+        }
+        System.out.println(one + " " + two + " " + old + " " + neo);
     }
 }"#,
     )
@@ -933,5 +1019,9 @@ public class TwoLaunches {
     );
     // The second launch reads the jar now at the path, and the first launch's file system
     // was closed with it (its host file handle freed).
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "one two closed\n");
+    // ... and so was the second's, at the NeoForge launch start.
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "one two closed closed\n"
+    );
 }

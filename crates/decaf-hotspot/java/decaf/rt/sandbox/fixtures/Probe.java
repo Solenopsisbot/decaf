@@ -192,6 +192,21 @@ public final class Probe {
         return "continued";
     }
 
+    /**
+     * realpack-r10 (F1): a capability probe that catches the lookup's failure. Real Java hands
+     * back the handle, so a caught `NoSuchMethodException` would be a wrong answer.
+     */
+    public static String handlesCaught() {
+        try {
+            MethodHandles.lookup().findStatic(java.nio.file.Files.class, "getLastModifiedTime",
+                    MethodType.methodType(java.nio.file.attribute.FileTime.class, java.nio.file.Path.class,
+                            java.nio.file.LinkOption[].class));
+            return "handle";
+        } catch (ReflectiveOperationException e) {
+            return "fallback " + e;
+        }
+    }
+
     public static String methodRef() {
         IntConsumer exit = System::exit;
         exit.accept(85);

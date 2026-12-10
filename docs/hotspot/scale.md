@@ -1559,8 +1559,10 @@ in them changes. Their class stays DIVERGENT, because the other stops remain: Fa
 *Branch `hotspot-realpack-r7`, code commit `9a3570e7c` (r9 on top of r8). The commits after it change only tests, remove
 a `Models` clause shown to have no effect (below), and reformat one line. Same agentbox host class, same pinned jars and
 shims, 2026-12-10, untimed. The "before" is r8's same-day results on `8eadc9750` and on `9d698b3ae`. The base did not
-move. The raw results are not committed again: apart from `Entrypoints.java` line numbers in two stack traces, they are
-field for field r8's files above.*
+move. Raw results (committed in realpack-r10): `verdicts-r9.json`, `greedy-r9.json`,
+`vanilla/verdicts-settled-r9.json`, `vanilla/greedy-settled-r9.json`, `vanilla/report-settled-r9.json`. Against the r8 files
+every field is equal except `first_stop` of `cardinal-components-api` and `rechiseled`, where only `Entrypoints.java` line
+numbers in the stack trace differ, and the greedy `kept` sets are identical.*
 
 **What changed** ([fabric.md](fabric.md), "Those files on the default file system", and the jar allow-list in "Mod
 roots"):
@@ -1613,6 +1615,47 @@ Counting `/horizon/game/.fabric` costs Fabric API nothing there. `ModProtocolIni
   away from the archive's own I/O errors.
 - The two-launch test drives `Entrypoints.resetLaunchState` from a plain JVM. A real second launch in one JVM happens
   only on the embed path, whose tests are `#[ignore]`d.
+
+#### On `42dbaf918` (realpack-r10)
+
+*Branch `hotspot-realpack-r10` cut from `42dbaf918` (`hotspot` with r7–r9 merged), code commit `cd7c2059c`. Same
+agentbox host class, same pinned jars and shims, 2026-12-10, untimed. The "before" is a fresh same-day run on
+`42dbaf918`. Raw results: `verdicts-r10.json`, `greedy-r10.json`, `vanilla/verdicts-settled-r10.json`,
+`vanilla/greedy-settled-r10.json`, `vanilla/report-settled-r10.json`. The first four are byte-identical to the
+`42dbaf918` run's. The settled report differs from it only in wall time and RSS fields.*
+
+**What changed** ([sandbox.md](sandbox.md), "Reflection and method handles"; [fabric.md](fabric.md), "Those files on
+the default file system" and "What the presented mods folder holds"):
+- `MethodHandles.Lookup#findVirtual` and `#findStatic` on a JDK member that does not pass are refused, like every other
+  lookup. They used to throw an uncounted `NoSuchMethodException`, which real Java never throws for a member that exists.
+  A mod that caught it ran clean on a wrong answer. A member that does not exist in a class that does not pass is now
+  refused too: honest, not exact.
+- Fabric's `getConfigDir()` answers `/horizon/game/config`, which is `<gameDir>/config` as real Fabric Loader 0.20.1 gives
+  it (the roots oracle now runs `FabricLoaderImpl.setGameDir` and pins both folders). Mixin config plugins ask the same
+  answer, and relative `config/` paths already resolved there, so configs are written and read back in one place.
+- Listings of jar paths are compared unsorted against the oracle, which pins the zipfs order.
+- The presented mods folder holds exactly the launch's jars, by construction. The rule is written down.
+- `JarRoots` is reset at every `Driver.open`, which covers NeoForge launches too.
+
+| | `42dbaf918` | realpack-r10 |
+|---|---:|---:|
+| settled 198: clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 99 / 28 / 22 | the same |
+| settled 198: entrypoints / failed / counted | 225 / 114 / 821 | 225 / 114 / 821 |
+| settled 198: greedy subset | 183 | 183 (same set) |
+| 200-pack: clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 101 / 28 / 22 | the same |
+| 200-pack: entrypoints / failed / counted | 228 / 116 / 824 | 228 / 116 / 824 |
+| 200-pack: greedy subset | 185 | 185 (same set) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 114 / 791 / 42 | the same, key for key |
+| parity board classes (3 runs) | MATCH 11, UNVERIFIED 8, WORSE 5, NOT_REACHED 8, DIVERGENT 37, CENSUS_BUG 1 | the same, every stop |
+
+**Nothing in either pack moves.** No mod in either pack takes a method handle to a JDK member that does not pass, so
+the F1 refusal never fires, and no stop text changes. Moving `getConfigDir()` changes no verdict either.
+
+**Not done.**
+- NeoForge's `FMLPaths.CONFIGDIR` is still `/horizon/config`. There is no NeoForge oracle to check `<gameDir>/config`
+  against.
+- `fabric_runes` (`RUNES_JAR` set) fails on `42dbaf918` and on this branch alike: "Mod 'Runes' requires any version of
+  fabric-api, which is missing". CI never sets `RUNES_JAR`, and the r8 and r9 gates did not either.
 
 ### Reproduce
 

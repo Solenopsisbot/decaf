@@ -633,11 +633,11 @@ public final class Boundary {
                     if (member.equals("getClass") && type.equals("()Ljava/lang/Class;")) {
                         return counted(owner, name, desc, result);
                     }
-                    if ((name.equals("findVirtual") || name.equals("findStatic")) &&
-                            !shim(target) && !Policy.internal(internal(target)) &&
-                            action(target, member, type) != Action.PASS) {
-                        throw new NoSuchMethodException("no such method: " + target.getName() + "." + member);
-                    }
+                    // realpack-r10 (F1): a handle to a JDK member that does not pass is refused,
+                    // like every other lookup here. `findVirtual` and `findStatic` used to throw
+                    // `NoSuchMethodException` (the interpreter's answer for `Runtime#exec`), which
+                    // real Java never throws for a member that exists: a mod that caught it ran
+                    // on a wrong answer.
                     if (action(target, member, type) != Action.PASS || shim(target)) {
                         throw Bridge.refuse(internal(target) + "#" + member + type);
                     }
