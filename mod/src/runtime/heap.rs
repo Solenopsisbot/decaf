@@ -2410,6 +2410,8 @@ impl<H: Host> Runtime<'_, H> {
         // the deposit is in (an array's element may be an array deposited after it).
         let mut covered: Vec<Value> = Vec::new();
         for (key, value) in heap.fields {
+            // A sentinel names no numbered marker, so the floor rule below drops it too; this
+            // states it, and keeps one out of the uncertain-mark branch whatever it is named.
             if key.starts_with('<') {
                 continue;
             }
