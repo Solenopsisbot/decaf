@@ -175,7 +175,7 @@ impl NativeJar {
             else {
                 continue;
             };
-            for (key, value) in builder {
+            for (key, value) in builder.iter() {
                 if let Some(kind) = key.strip_prefix(SETTING_PREFIX) {
                     work.push((index, value.clone(), kind.to_owned()));
                 }

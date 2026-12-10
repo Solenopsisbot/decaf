@@ -491,8 +491,8 @@ impl StdHost {
         }
         out.extend(self.payload_bytes.keys().map(String::as_str));
         out.extend(self.packet_types.keys().map(String::as_str));
-        // `item_property_builders` and `property_builder_ids` are traced and pruned with the
-        // builder or item that keys each row (`keyed_root_texts`), like the per-block metadata
+        // `item_property_builders` (and the `setId` key each row holds) is traced and pruned
+        // with the builder or item that keys each row (`keyed_root_texts`), like the per-block metadata
         // below (review14 R15-1: they used to be roots, so every item row lived for the host's
         // life and a fixed cap bounded them).
         // Per-block metadata (`block_property_builders`, `block_copied_properties`,
@@ -676,7 +676,12 @@ impl StdHost {
             );
         }
         // The `ResourceKey` a builder's `setId` stored (or its block/item was built with).
-        if let Some(v) = self.property_builder_ids.get(marker) {
+        if let Some(v) = self
+            .item_property_builders
+            .get(marker)
+            .or_else(|| self.block_property_builders.get(marker))
+            .and_then(|row| row.id())
+        {
             push_val(v, out);
         }
         if let Some(s) = self.state_definition_builders.get(marker) {
@@ -738,7 +743,6 @@ impl StdHost {
             .chain(self.block_property_builders.keys())
             .chain(self.block_state_properties.keys())
             .chain(self.block_copied_properties.iter())
-            .chain(self.property_builder_ids.keys())
             .chain(self.state_definition_builders.keys())
             .chain(self.block_default_states.keys())
             .chain(self.unknown_block_state_definitions.iter())
@@ -780,7 +784,6 @@ impl StdHost {
         self.block_property_builders.retain(|key, _| keep(key));
         self.block_state_properties.retain(|key, _| keep(key));
         self.block_copied_properties.retain(|key| keep(key));
-        self.property_builder_ids.retain(|key, _| keep(key));
         self.state_definition_builders.retain(|key, _| keep(key));
         self.block_default_states.retain(|key, _| keep(key));
         self.unknown_block_state_definitions.retain(|key| keep(key));
@@ -902,7 +905,7 @@ fn heap_entries(heap: &JavaHeap, host: &StdHost) -> usize {
 }
 
 /// The tables [`heap_entries`] counts, by name.
-fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 25] {
+fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 24] {
     [
         ("fields", heap.fields.len()),
         ("arrays", heap.arrays.len()),
@@ -936,7 +939,6 @@ fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize);
             "block_property_builders",
             host.block_property_builders.len(),
         ),
-        ("property_builder_ids", host.property_builder_ids.len()),
     ]
 }
 
@@ -1167,25 +1169,34 @@ fn heap_bytes(heap: &JavaHeap, host: &StdHost) -> usize {
             key.len() + block.len() + values.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
         }))
         .chain(std::iter::once(host.guava_tables.estimated_bytes()))
-        // Builder rows (review14 R15-1): each row's key and settings, and the id key a builder
-        // stored, so the resident bound also bounds what a jar's builders keep.
-        .chain(
-            host.item_property_builders
-                .iter()
-                .chain(host.block_property_builders.iter())
-                .map(|(key, settings)| key.len() + builder_settings_bytes(settings)),
-        )
-        .chain(
-            host.property_builder_ids
-                .iter()
-                .map(|(key, id)| key.len() + value_bytes(id)),
-        )
+        // Builder rows (review14 R15-1), at what they take (review15 F2).
+        .chain(std::iter::once(builder_rows_bytes(host)))
         .sum()
 }
 
-/// What one builder row's settings take: each setting's name and recorded text.
-fn builder_settings_bytes(settings: &BTreeMap<String, String>) -> usize {
-    settings.iter().map(|(k, v)| k.len() + v.len()).sum()
+/// What one builder table entry takes besides its key's text and its record: its key and `Arc`
+/// slots in a `BTreeMap` node, charged at twice their size since a node is between half and
+/// fully used (`B = 6`: 11 slots, at least 5 used outside the root).
+const BUILDER_ROW_SLOT_BYTES: usize =
+    2 * (std::mem::size_of::<String>() + std::mem::size_of::<crate::BuilderRow>());
+
+/// What the builder tables (`item_property_builders`, `block_property_builders`) take (review15
+/// F2): each entry's key text and node slots, and each distinct record once, with its id key. A
+/// block or item shares its builder's record, so the two rows of one pair hold one record.
+fn builder_rows_bytes(host: &StdHost) -> usize {
+    let mut records = FxHashSet::default();
+    host.item_property_builders
+        .iter()
+        .chain(host.block_property_builders.iter())
+        .map(|(key, row)| {
+            let record = if records.insert(std::sync::Arc::as_ptr(row)) {
+                row.heap_bytes() + row.id().map_or(0, value_bytes)
+            } else {
+                0
+            };
+            key.capacity() + BUILDER_ROW_SLOT_BYTES + record
+        })
+        .sum()
 }
 
 /// The object a cached collection's identity (`StdHost::cached_collection`:
@@ -1972,6 +1983,16 @@ impl DeadSet {
 ///
 /// Answers how many root texts the trace started from and how many collectable markers it
 /// indexed ([`CollectionStats`]).
+/// A lib test's collection with an empty Java heap: every host row no root reaches is dropped.
+#[cfg(test)]
+pub(crate) fn collect_unreached(host: &mut StdHost) {
+    let mut heap = JavaHeap {
+        next_object: 1 << 40,
+        ..Default::default()
+    };
+    collect(&mut heap, host, &[]);
+}
+
 pub(crate) fn collect(heap: &mut JavaHeap, host: &mut StdHost, extra: &[String]) -> (usize, usize) {
     let render_live = if host.render_objects.is_empty() {
         BTreeSet::new()
@@ -3327,7 +3348,6 @@ mod tests {
             "item_property_builders",
             "block_property_builders",
             "block_copied_properties",
-            "property_builder_ids",
             "block_state_properties",
             "state_definition_builders",
             "block_states",
@@ -3838,9 +3858,9 @@ mod tests {
             let dead_block = format!("demo/TempBlock#{i}");
             let builder = format!("block/properties/{i}");
             host.block_property_builders
-                .insert(builder, BTreeMap::new());
+                .insert(builder, crate::BuilderRow::default());
             host.block_property_builders
-                .insert(dead_block.clone(), BTreeMap::new());
+                .insert(dead_block.clone(), crate::BuilderRow::default());
             host.block_default_states.insert(
                 dead_block.clone(),
                 BTreeMap::from([("facing".into(), "north".into())]),
@@ -3952,29 +3972,55 @@ mod tests {
         assert!(!host.has_retained_shape_probes());
     }
 
-    /// Round 15 (review14 R15-1): the `Properties` builder rows have no fixed cap, so what bounds
-    /// them is the collector. They count toward the collection trigger (a store holding only
-    /// builder rows still collects), toward the resident bytes, and every row (item rows
-    /// included: they used to be roots) dies with the object that keys it, while a live row keeps
-    /// the component value and the `setId` key it holds.
+    /// A builder table row holding `settings` and `id`.
+    fn builder_row(settings: &[(&'static str, &str)], id: Option<Value>) -> crate::BuilderRow {
+        let mut row = crate::BuilderSettings::default();
+        for (setting, text) in settings {
+            assert!(row.insert((*setting).into(), (*text).to_owned()));
+        }
+        row.set_id(id);
+        std::sync::Arc::new(row)
+    }
+
+    /// Round 16 (review15 F2): the resident bound charges a builder row what it takes, its key,
+    /// its node slots and its record with the id, and a block or item sharing its builder's
+    /// record does not charge it twice. Review15 measured the old charge at about 1/8 of a row.
     #[test]
-    fn r15_builder_rows_trigger_collection_count_bytes_and_die_with_their_object() {
-        // Bytes: each row's key and settings, and each id row's key and key value.
+    fn r16_builder_rows_charge_their_real_bytes_and_shared_records_once() {
         let mut probe = StdHost::new();
         let base = heap_bytes(&JavaHeap::default(), &probe);
-        probe.item_property_builders.insert(
-            "k".into(),
-            BTreeMap::from([("stacksTo".into(), "16".into())]),
-        );
+        let row = builder_row(&[("stacksTo", "16")], Some(text("key")));
+        let record = row.heap_bytes() + value_bytes(&text("key"));
+        assert!(record >= 2 * std::mem::size_of::<usize>() + 48, "{record}");
         probe
-            .block_property_builders
-            .insert("bb".into(), BTreeMap::new());
-        probe.property_builder_ids.insert("k".into(), text("key"));
+            .item_property_builders
+            .insert("k".into(), std::sync::Arc::clone(&row));
+        let one = heap_bytes(&JavaHeap::default(), &probe) - base;
+        assert_eq!(one, 1 + BUILDER_ROW_SLOT_BYTES + record);
+        // The item built from it shares the record: only its key and slots are new.
+        probe.item_property_builders.insert("item".into(), row);
         assert_eq!(
             heap_bytes(&JavaHeap::default(), &probe) - base,
-            (1 + 8 + 2) + 2 + (1 + value_bytes(&text("key")))
+            one + 4 + BUILDER_ROW_SLOT_BYTES
         );
+        // A separate record with the same content is charged again.
+        probe.block_property_builders.insert(
+            "bb".into(),
+            builder_row(&[("stacksTo", "16")], Some(text("key"))),
+        );
+        assert_eq!(
+            heap_bytes(&JavaHeap::default(), &probe) - base,
+            one + 4 + BUILDER_ROW_SLOT_BYTES + 2 + BUILDER_ROW_SLOT_BYTES + record
+        );
+    }
 
+    /// Round 15 (review14 R15-1): the `Properties` builder rows have no fixed cap, so what bounds
+    /// them is the collector. They count toward the collection trigger (a store holding only
+    /// builder rows still collects) and every row (item rows included: they used to be roots)
+    /// dies with the object that keys it, while a live row keeps the component value and the
+    /// `setId` key it holds.
+    #[test]
+    fn r15_builder_rows_trigger_collection_and_die_with_their_object() {
         let mut host = StdHost::new();
         let mut heap = JavaHeap {
             next_object: 10_000,
@@ -3988,22 +4034,22 @@ mod tests {
         );
         host.item_property_builders.insert(
             live.into(),
-            BTreeMap::from([("component:demo:lore".into(), "demo/Lore#5".into())]),
+            builder_row(
+                &[("component:demo:lore", "demo/Lore#5")],
+                Some(text("demo/Key#6")),
+            ),
         );
-        host.property_builder_ids
-            .insert(live.into(), text("demo/Key#6"));
         heap.fields.insert(field("demo/Lore#5", "x"), Value::Int(1));
         heap.fields.insert(field("demo/Key#6", "x"), Value::Int(1));
         // Dead builders and the objects built from them: nothing reaches any of them. Only
         // builder rows make these entries, past the trigger's slack.
         for index in 0..COLLECT_SLACK {
-            let builder = format!("net/minecraft/world/item/Item$Properties#{}", 100 + index);
-            host.item_property_builders
-                .insert(builder.clone(), BTreeMap::new());
-            host.property_builder_ids
-                .insert(builder, text("demo/Key#6"));
+            host.item_property_builders.insert(
+                format!("net/minecraft/world/item/Item$Properties#{}", 100 + index),
+                builder_row(&[], Some(text("demo/Key#6"))),
+            );
             host.block_property_builders
-                .insert(format!("block/properties/{index}"), BTreeMap::new());
+                .insert(format!("block/properties/{index}"), builder_row(&[], None));
         }
         host.store_resident_heap(heap).unwrap();
 
