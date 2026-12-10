@@ -141,6 +141,10 @@ public final class PolicyProbe {
         counted(cs, "isSupported", "(Ljava/lang/String;)Z");
         counted(cs, "availableCharsets", "()Ljava/util/SortedMap;");
         counted(cs, "encode", "(Ljava/lang/String;)Ljava/nio/ByteBuffer;");
+        // realpack-r14: the CharBuffer overload is guarded on the receiver (Boundary).
+        if (Policy.direct(cs, "encode", "(Ljava/nio/CharBuffer;)Ljava/nio/ByteBuffer;") != Policy.Action.GUARD) {
+            throw new AssertionError(cs + "#encode(CharBuffer)");
+        }
         counted(cs, "decode", "(Ljava/nio/ByteBuffer;)Ljava/nio/CharBuffer;");
         counted(cs, "compareTo", "(Ljava/nio/charset/Charset;)I");
         for (String name : new String[] {"charset", "replacement", "replaceWith", "onMalformedInput",

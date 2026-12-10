@@ -653,6 +653,15 @@ public final class Boundary {
                 // (a mod subclass's constructor window) is refused; `addHandler` checks its argument.
                 JulErrors.require(owner.equals("java/util/logging/Logger") ? args[1] : receiver,
                         owner + "#" + name + desc);
+            } else if (owner.equals("java/nio/charset/Charset")) {
+                // realpack-r14 (Policy's `encode(CharBuffer)`): only a charset the JDK defines
+                // (the boot loader's class) answers. A backstop: a mod subclass's constructor
+                // (`Charset#<init>`) is refused, but were one to get here its encoder would be
+                // the mod's, and it is counted, as the COUNT plan it had before.
+                if (!(receiver instanceof java.nio.charset.Charset charset)
+                        || charset.getClass().getClassLoader() != null) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
             } else if (owner.equals("java/nio/file/FileSystem")) {
                 // realpack-r7: only a jar root's file system answers (`JarRoots`); any other's
                 // member is counted, as the COUNT plan it had before.

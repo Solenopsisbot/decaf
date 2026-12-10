@@ -273,6 +273,15 @@ final class Policy {
             case "java/nio/charset/Charset" -> switch (name) {
                 case "defaultCharset" -> Action.MODEL;
                 case "name", "toString", "aliases", "isRegistered" -> Action.PASS;
+                // realpack-r14 (docs/hotspot/parity.md, "Charset transcoding"): nightconfig
+                // 3.6's WriteAsyncFileConfig.save encodes its text with
+                // `charset.encode(CharBuffer.wrap(chars))`. On a JDK charset that is the JDK's
+                // own encoder over a buffer only the JDK can implement, answered as a fresh heap
+                // ByteBuffer: no host state. Boundary's GUARD passes it when the receiver's class
+                // is the JDK's and counts it on any other (a mod `Charset` subclass's coders).
+                // The `String` overload and `decode` are not listed and stay counted.
+                case "encode" -> type.equals("(Ljava/nio/CharBuffer;)Ljava/nio/ByteBuffer;")
+                        ? Action.GUARD : other(owner, name, type);
                 // hotspot-compat (docs/hotspot/parity.md, "Charset transcoding"): pure answers
                 // of the charset itself, each keyed on its exact JDK 25 descriptor
                 // (CHARSET_ANSWERS). The receiver is always a real JDK object: a counted call

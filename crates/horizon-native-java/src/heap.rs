@@ -325,6 +325,9 @@ impl StdHost {
     }
 
     pub(crate) fn take_resident_heap(&mut self) -> JavaHeap {
+        // Realpack-r14: the numbers this heap handed out stay reserved while a run has it out.
+        self.allocation_floor.0 = self.allocation_floor.0.max(self.heap.next_object);
+        self.allocation_floor.1 = self.allocation_floor.1.max(self.heap.next_array);
         let (live, collections) = (self.heap.live, self.heap.collections);
         let last = self.heap.last.take();
         let heap = std::mem::take(&mut self.heap);
@@ -364,6 +367,10 @@ impl StdHost {
     /// refused, so a jar's other callbacks still see their objects; the error
     /// fails the callback that grew it.
     pub(crate) fn store_resident_heap(&mut self, mut heap: JavaHeap) -> Result<(), NativeError> {
+        // Realpack-r14: the stored heap numbers on from every number the session handed out,
+        // including those of runs nested inside the one storing it (`Host::allocation_floor`).
+        heap.next_object = heap.next_object.max(self.allocation_floor.0);
+        heap.next_array = heap.next_array.max(self.allocation_floor.1);
         heap.live = self.heap.live;
         heap.collections = self.heap.collections;
         heap.last = self.heap.last.take();
@@ -2367,7 +2374,90 @@ impl<H: Host> Runtime<'_, H> {
         self.next_object = self.next_object.max(heap.next_object);
         self.next_array = self.next_array.max(heap.next_array);
         self.heap_flags |= heap.heap_flags;
+        self.sync_allocation_floor();
         true
+    }
+
+    /// Realpack-r14: take in what runs nested inside this one stored on the host while this
+    /// runtime held the resident heap (an open HotSpot session's `with_host_io`). `floor` is
+    /// the host's allocation floor when those runs started, `(objects, arrays)`.
+    ///
+    /// An allow-list (r14 review B1), never "everything but":
+    /// - an entry keyed by an object or array **the nested runs numbered** (at or past
+    ///   `floor`): its fields, elements, builder text or enum identity. Rows of anything else
+    ///   are dropped, as every deposit was before r14;
+    /// - a per-collection uncertain mark (`marker|#collectionUncertain`), for any marker: more
+    ///   uncertainty is never a wrong answer;
+    /// - never a `<...>` sentinel. Those describe the nested runtime's own state: a
+    ///   `STATICS_SCANNED` cache taken in would make this runtime's next counted call skip its
+    ///   own static graph (review probe P1), and `ALL_UNCERTAIN` would make every collection
+    ///   this runtime builds later uncertain (distanthorizons' greedy launch).
+    ///
+    /// A nested run whose counted-reachability walk was truncated (`ALL_UNCERTAIN`) marked the
+    /// shared host's mutable collections uncertain, but its sentinel also covered its arrays,
+    /// mutable map entries and multimaps, which have no host mark (review M1). Each one it
+    /// deposits, or that a deposited value names, gets a per-key mark here instead.
+    ///
+    /// Costs what the nested runs stored, not this runtime's heap.
+    pub(crate) fn adopt_nested_deposits(&mut self, floor: (usize, usize)) {
+        let Some(heap) = self.host.take_persistent_heap() else {
+            return;
+        };
+        let saturated = heap
+            .fields
+            .contains_key(crate::reachable_taint::ALL_UNCERTAIN);
+        // Under a saturated nested walk: every value the deposit holds or is, checked once
+        // the deposit is in (an array's element may be an array deposited after it).
+        let mut covered: Vec<Value> = Vec::new();
+        for (key, value) in heap.fields {
+            // A sentinel names no numbered marker, so the floor rule below drops it too; this
+            // states it, and keeps one out of the uncertain-mark branch whatever it is named.
+            if key.starts_with('<') {
+                continue;
+            }
+            if key.ends_with(NESTED_UNCERTAIN_SUFFIX) {
+                self.fields.entry(key).or_insert(value);
+                continue;
+            }
+            let owner = nested_row_owner(&key);
+            if !nested_owned(owner, floor) {
+                continue;
+            }
+            if saturated {
+                covered.push(crate::jar_object::stored_value(owner));
+                covered.push(value.clone());
+            }
+            self.fields.entry(key).or_insert(value);
+        }
+        for (key, value) in heap.arrays {
+            if !nested_owned(&key, floor) {
+                continue;
+            }
+            if saturated {
+                covered.extend(value.values().iter().cloned());
+                covered.push(crate::host_array::handle(key.clone()));
+            }
+            self.arrays.entry(key).or_insert(value);
+        }
+        for (key, value) in heap.string_builders {
+            if nested_owned(&key, floor) {
+                self.string_builders.entry(key).or_insert(value);
+            }
+        }
+        for (key, value) in heap.enum_constants {
+            if nested_owned(&key, floor) {
+                self.enum_constants.entry(key).or_insert(value);
+            }
+        }
+        for value in covered {
+            if self.saturation_covers(&value) {
+                self.mark_collection_uncertain(&value);
+            }
+        }
+        self.next_object = self.next_object.max(heap.next_object);
+        self.next_array = self.next_array.max(heap.next_array);
+        self.heap_flags |= heap.heap_flags;
+        self.sync_allocation_floor();
     }
 
     /// Hand this invocation's objects back to the host for the next one.
@@ -2416,6 +2506,34 @@ impl<H: Host> Runtime<'_, H> {
         };
         self.host.store_persistent_heap(heap)
     }
+}
+
+/// The suffix of a per-collection uncertain mark in a runtime's `fields`
+/// (`immutable_collections.rs`'s `uncertain_key`).
+const NESTED_UNCERTAIN_SUFFIX: &str = "|#collectionUncertain";
+
+/// The object a `fields` row belongs to: its key up to the first `|` (`Foo#3|Foo.x:I`), or the
+/// marker after a `thread-local|` prefix.
+fn nested_row_owner(key: &str) -> &str {
+    let key = key.strip_prefix("thread-local|").unwrap_or(key);
+    key.split_once('|').map_or(key, |(owner, _)| owner)
+}
+
+/// Whether `marker` (`class#n`, an array's `[I#n`, a colour collection's
+/// `color-collection#n`) was numbered at or past `floor`, `(objects, arrays)`: made by the
+/// nested runs, not this runtime. Anything not numbered so is not theirs.
+fn nested_owned(marker: &str, floor: (usize, usize)) -> bool {
+    let Some((class, number)) = marker.rsplit_once('#') else {
+        return false;
+    };
+    if class.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(number) = number.parse::<usize>() else {
+        return false;
+    };
+    let arrays = class.starts_with('[') || class == "color-collection";
+    number >= if arrays { floor.1 } else { floor.0 }
 }
 
 #[cfg(test)]
@@ -3426,6 +3544,7 @@ mod tests {
             "freed_objects",
             "freed_menu_objects",
             "collections_paused",
+            "allocation_floor",
             "threads",
             "game_event",
             "client",

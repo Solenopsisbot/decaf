@@ -3218,7 +3218,12 @@ impl Backend {
             ..
         } = self;
         let host = session.as_mut().expect("open model session").host_mut();
-        let answer = match host.allocating_static_field(r, next_object) {
+        // Realpack-r14: number from the host session's allocation floor and reserve what this
+        // upcall handed out, so no model run, plugin run or other upcall reuses the number.
+        *next_object = (*next_object).max(host.allocation_floor().0);
+        let answer = host.allocating_static_field(r, next_object);
+        host.raise_allocation_floor(*next_object, 0);
+        let answer = match answer {
             Some(a) => a,
             None => host.get_static(r),
         };
@@ -3265,7 +3270,11 @@ impl Backend {
                 ..
             } = self;
             let host = session.as_mut().expect("open model session").host_mut();
-            if let Some(answer) = host.allocating_call(r, receiver, args, next_object) {
+            // Realpack-r14: the session's allocation floor, as `static_field`.
+            *next_object = (*next_object).max(host.allocation_floor().0);
+            let answer = host.allocating_call(r, receiver, args, next_object);
+            host.raise_allocation_floor(*next_object, 0);
+            if let Some(answer) = answer {
                 return Ok(Some(answer.map_err(native_fail)));
             }
         }
@@ -5574,6 +5583,63 @@ mod lock_tests {
                 "{rejected} must NOT be in verified exact-shim allow-list"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod upcall_allocation_floor_tests {
+    //! r14 review M2: the bridge's own upcall counter (`Backend::next_object`, for host models
+    //! that number jar objects on an upcall: `Vec2.ZERO`) numbers from the model session's
+    //! allocation floor and reserves what it hands out. No JVM: a `getstatic` the host answers.
+    use super::*;
+
+    /// The number of a jar object's handle (`class#n`).
+    fn number(value: &Value) -> usize {
+        let Value::Host(handle) = value else {
+            panic!("a jar object: {value:?}");
+        };
+        let (_, n) = handle.key().rsplit_once('#').expect("a numbered key");
+        n.parse().expect("a number")
+    }
+
+    #[test]
+    fn an_upcall_numbers_past_the_sessions_objects_and_the_session_past_it() {
+        let zero = MethodRef {
+            owner: "net/minecraft/world/phys/Vec2".into(),
+            name: "ZERO".into(),
+            descriptor: "Lnet/minecraft/world/phys/Vec2;".into(),
+        };
+        let mut state = State::new(StdHost::new(), Facts::default())
+            .with_routes([RouteSpec {
+                kind: RouteKind::StaticField,
+                member: zero.clone(),
+            }])
+            .unwrap();
+        // The session numbers a few objects first, past the upcall counter's start (1).
+        let last = {
+            let mut ctx = state.backend.model_context();
+            let mut last = 0;
+            for _ in 0..4 {
+                let object = ctx.allocate("java/lang/Object").unwrap();
+                ctx.retain(&object);
+                last = number(&object);
+            }
+            last
+        };
+        let vec2 = state.backend.static_field(&zero).unwrap();
+        assert!(
+            number(&vec2) > last,
+            "the upcall's Vec2 #{} numbers past the session's #{last}",
+            number(&vec2)
+        );
+        let mut ctx = state.backend.model_context();
+        let after = ctx.allocate("java/lang/Object").unwrap();
+        assert!(
+            number(&after) > number(&vec2),
+            "the session's next object #{} numbers past the upcall's #{}",
+            number(&after),
+            number(&vec2)
+        );
     }
 }
 

@@ -1397,7 +1397,25 @@ impl HostSession {
             runtime.io_file_bytes.clone(),
             runtime.io_dirs.clone(),
         )?;
-        let result = f(runtime.host);
+        // Realpack-r14: the session holds the resident heap, so a run `f` makes over the host
+        // adopts an empty one and stores its own. Its store must not collect: the collection's
+        // roots would miss every object of this session and prune their host rows (mutable
+        // collections, iterators) and mark their numbers freed. The runs number past this
+        // session's objects through the host's allocation floor (`Host::allocation_floor`).
+        // The numbers the runs `f` makes start here: what they own (r14 review B1).
+        let (objects, arrays) = runtime.host.allocation_floor();
+        let floor = (
+            objects.max(runtime.next_object),
+            arrays.max(runtime.next_array),
+        );
+        let paused = runtime.host.collections_paused;
+        runtime.host.pause_collections(true);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(runtime.host)));
+        runtime.host.pause_collections(paused);
+        let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        // What those runs stored and own (an object a `File` call made and answered) joins
+        // this session's heap, never their sentinels ([`Runtime::adopt_nested_deposits`]).
+        runtime.adopt_nested_deposits(floor);
         let (mut paths, files, file_bytes, dirs) = runtime.host.persistent_io_state();
         paths.extend(closed);
         runtime.io_paths = paths;
@@ -2028,7 +2046,271 @@ impl HostContext<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::runtime::events::{EventContext, EventFacade, EventFiring, GameEvent};
+
+    /// Realpack-r14: what a run inside `with_host_io` stored joins the open session, except its
+    /// counted-reachability sentinel (`reachable_taint::ALL_UNCERTAIN`): it would make every
+    /// collection the session builds afterwards uncertain too (distanthorizons' greedy launch:
+    /// lithium's mod list counted after DH's counted file calls).
+    #[test]
+    fn a_nested_runs_saturation_sentinel_stays_out_of_the_session() {
+        let mut session = HostSession::new(
+            NativeJar::default(),
+            StdHost::new(),
+            Arc::new(Routes::default()),
+        );
+        session
+            .with_host_io(|host| {
+                let mut heap = host.take_resident_heap();
+                heap.fields
+                    .insert(crate::runtime::reachable_taint::ALL_UNCERTAIN.into(), Value::Int(1));
+                heap.fields
+                    .insert("demo/Box#900|demo/Box.value:I".into(), Value::Int(42));
+                host.store_resident_heap(heap)
+            })
+            .unwrap()
+            .unwrap();
+        let runtime = session.runtime.as_deref().expect("open model session");
+        assert_eq!(
+            runtime.fields.get("demo/Box#900|demo/Box.value:I"),
+            Some(&Value::Int(42)),
+            "the deposit joins the session"
+        );
+        assert!(
+            !runtime
+                .fields
+                .contains_key(crate::runtime::reachable_taint::ALL_UNCERTAIN),
+            "the nested run's sentinel stays out"
+        );
+    }
+
+    fn empty_session() -> HostSession {
+        HostSession::new(
+            NativeJar::default(),
+            StdHost::new(),
+            Arc::new(Routes::default()),
+        )
+    }
+
+    fn array_list(name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: "java/util/ArrayList".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    /// A one-element `ArrayList` the open session builds and holds.
+    fn session_list(session: &mut HostSession) -> Value {
+        let mut ctx = session.enter();
+        let list = ctx.allocate("java/util/ArrayList").unwrap();
+        ctx.retain(&list);
+        ctx.call_member(
+            Access::Constructor,
+            array_list("<init>", "()V"),
+            Some(&list),
+            &[],
+        )
+        .unwrap();
+        ctx.call_member(
+            Access::Virtual,
+            array_list("add", "(Ljava/lang/Object;)Z"),
+            Some(&list),
+            &[Value::Ref(Some("x".into()))],
+        )
+        .unwrap();
+        list
+    }
+
+    fn opaque(name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: "probe/Opaque".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    /// A counted call over an `Object[]` whose last slot is `value`, past the walk's edge bound:
+    /// the walk saturates (`ALL_UNCERTAIN`) without visiting `value`.
+    fn saturate_past<H: Host>(rt: &mut Runtime<'_, H>, value: Value) {
+        let mut outer = vec![Value::Ref(None); 5000];
+        outer.push(value);
+        let outer = rt.new_array_value("[Ljava/lang/Object;", outer);
+        rt.taint_counted_reachable(&opaque("fill", "([Ljava/lang/Object;)V"), None, &[outer]);
+        assert!(
+            rt.fields
+                .contains_key(crate::runtime::reachable_taint::ALL_UNCERTAIN),
+            "the nested walk saturated"
+        );
+    }
+
+    /// r14 review B1 (probe P1): a nested run's `STATICS_SCANNED` cache describes its own
+    /// statics, not the session's. Taken in, it made the session's next counted call skip the
+    /// session's static graph, so a list only a session static holds read as certain after an
+    /// opaque call that could have changed it. The control (no nested run) pins the walk.
+    #[test]
+    fn a_nested_runs_static_walk_does_not_stand_for_the_sessions() {
+        for nested in [false, true] {
+            let mut session = empty_session();
+            let list = session_list(&mut session);
+            {
+                let runtime = session.runtime.as_deref_mut().unwrap();
+                Arc::make_mut(&mut runtime.static_fields)
+                    .insert("probe/Holder.ROOT:Ljava/lang/Object;".into(), list.clone());
+                assert!(
+                    !runtime.collection_uncertain(&list),
+                    "a fresh list is certain"
+                );
+            }
+            if nested {
+                session
+                    .with_host_io(|host| {
+                        NativeJar::default()
+                            .with_persistent_runtime(host, &[], |rt| {
+                                rt.taint_counted_reachable(&opaque("touch", "()V"), None, &[]);
+                                Ok(Value::Void)
+                            })
+                            .unwrap();
+                    })
+                    .unwrap();
+            }
+            let runtime = session.runtime.as_deref_mut().unwrap();
+            assert!(
+                !runtime
+                    .fields
+                    .contains_key(crate::runtime::reachable_taint::STATICS_SCANNED),
+                "nested={nested}: no static-walk cache before the session's own walk"
+            );
+            runtime.taint_counted_reachable(&opaque("touch", "()V"), None, &[]);
+            assert!(
+                runtime.collection_uncertain(&list),
+                "nested={nested}: a list a session static holds is uncertain after a counted call"
+            );
+        }
+    }
+
+    /// r14 review B1: the merge is an allow-list. Rows of objects the nested runs numbered (at
+    /// or past the floor at `with_host_io` entry) and per-collection uncertain marks join; rows
+    /// of anything numbered before, and every `<...>` sentinel, including ones no code writes
+    /// yet, stay out.
+    #[test]
+    fn only_what_the_nested_runs_numbered_joins_the_session() {
+        let mut session = empty_session();
+        // The session has numbered objects 0..5 and arrays 0..3.
+        {
+            let runtime = session.runtime.as_deref_mut().unwrap();
+            runtime.next_object = runtime.next_object.max(5);
+            runtime.next_array = runtime.next_array.max(3);
+        }
+        session
+            .with_host_io(|host| {
+                let mut heap = host.take_resident_heap();
+                for (key, value) in [
+                    ("demo/Box#7|demo/Box.value:I", 42),
+                    ("demo/Box#2|demo/Box.value:I", 13),
+                    ("thread-local|demo/Box#8", 1),
+                    ("thread-local|demo/Box#4", 1),
+                    ("demo/Box#1|#collectionUncertain", 1),
+                    ("<some-later-sentinel>", 1),
+                    (crate::runtime::reachable_taint::STATICS_SCANNED, 1),
+                ] {
+                    heap.fields.insert(key.into(), Value::Int(value));
+                }
+                heap.arrays.insert(
+                    "[I#3".into(),
+                    crate::runtime::array_data::ArrayData::from(vec![Value::Int(7)]),
+                );
+                heap.arrays.insert(
+                    "[I#1".into(),
+                    crate::runtime::array_data::ArrayData::from(vec![Value::Int(9)]),
+                );
+                host.store_resident_heap(heap)
+            })
+            .unwrap()
+            .unwrap();
+        let runtime = session.runtime.as_deref().unwrap();
+        for joined in [
+            "demo/Box#7|demo/Box.value:I",
+            "thread-local|demo/Box#8",
+            "demo/Box#1|#collectionUncertain",
+        ] {
+            assert!(runtime.fields.contains_key(joined), "{joined} joins");
+        }
+        for kept_out in [
+            "demo/Box#2|demo/Box.value:I",
+            "thread-local|demo/Box#4",
+            "<some-later-sentinel>",
+            crate::runtime::reachable_taint::STATICS_SCANNED,
+        ] {
+            assert!(
+                !runtime.fields.contains_key(kept_out),
+                "{kept_out} stays out"
+            );
+        }
+        assert!(
+            runtime.arrays.contains_key("[I#3"),
+            "the nested run's array joins"
+        );
+        assert!(
+            !runtime.arrays.contains_key("[I#1"),
+            "an older array's row stays out"
+        );
+    }
+
+    /// r14 review M1 and L3 (probes P2, P2b, and lithium's shape), both directions of the
+    /// saturation sentinel's exclusion: an array and a list a saturated nested walk never
+    /// visited stay uncertain in the session, and a list the session builds afterwards stays
+    /// certain.
+    #[test]
+    fn a_saturated_nested_run_leaves_its_own_values_uncertain_and_the_sessions_certain() {
+        let mut session = empty_session();
+        let (array, list) = session
+            .with_host_io(|host| {
+                let mut made = None;
+                NativeJar::default()
+                    .with_persistent_runtime(host, &[], |rt| {
+                        let array = rt.new_array_value("[I", vec![Value::Int(7)]);
+                        let list = rt.new_object("java/util/ArrayList");
+                        rt.host
+                            .invoke_instance(&array_list("<init>", "()V"), &list, &[])
+                            .unwrap();
+                        let pair = rt.new_array_value(
+                            "[Ljava/lang/Object;",
+                            vec![array.clone(), list.clone()],
+                        );
+                        saturate_past(rt, pair);
+                        assert!(rt.collection_uncertain(&array));
+                        assert!(rt.collection_uncertain(&list));
+                        made = Some((array, list));
+                        Ok(Value::Void)
+                    })
+                    .unwrap();
+                made.unwrap()
+            })
+            .unwrap();
+        let later = session_list(&mut session);
+        let runtime = session.runtime.as_deref().unwrap();
+        let Value::Host(handle) = &array else {
+            panic!("an array handle: {array:?}");
+        };
+        assert!(
+            runtime.arrays.contains_key(handle.key()),
+            "the nested run's array joins the session"
+        );
+        assert!(
+            runtime.collection_uncertain(&array),
+            "an array the saturated walk never visited stays uncertain"
+        );
+        assert!(
+            runtime.collection_uncertain(&list),
+            "a list the saturated walk never visited stays uncertain"
+        );
+        assert!(
+            !runtime.collection_uncertain(&later),
+            "a list the session builds afterwards stays certain"
+        );
+    }
 
     fn bind(
         routes: &mut Routes,

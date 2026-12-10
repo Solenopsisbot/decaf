@@ -492,6 +492,21 @@ call before the interpreter sees it.
   adopts the host's back after, so a `FileOutputStream`'s bytes are visible to a later
   `Files.readString` and the other way round. Before this, the session's next store could put a
   stale copy back over a `Files.write`.
+  Realpack r14 added three rules for those runs (docs/hotspot/scale.md, "Realpack r14"):
+  - **Numbering.** They number their objects and arrays past every number the host session
+    has handed out, through `StdHost`'s allocation floor. Before, they started at `#0` and took
+    the session's keys and host rows.
+  - **No collection.** Collections are paused while they run. Their stores would otherwise
+    collect without the session's roots.
+  - **Their objects join the session.** The session takes in, by allow-list, the rows of
+    objects and arrays those runs numbered (past the floor when `with_host_io` began) and any
+    per-collection uncertain mark. Rows of anything older and every `<...>` sentinel stay out:
+    those describe the nested runtime, and its static-walk cache (`STATICS_SCANNED`) would make
+    the session's next counted call skip the session's own statics. A nested run whose
+    counted-reachability walk was truncated (`ALL_UNCERTAIN`) marked only the shared host's
+    mutable collections; its sentinel also covered its arrays, mutable map entries and
+    multimaps. Each of those it deposits, or that a deposited value names, gets a per-key
+    uncertain mark instead, so a collection the session builds later stays certain.
 - **What stays counted or refused, and why.**
   - A mod subclass of a modelled class (`class Sub extends FileOutputStream`) reaches the JDK
     constructor through `super(…)`, which no stand-in can replace: refused, as before.
