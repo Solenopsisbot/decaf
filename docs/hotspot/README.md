@@ -92,12 +92,19 @@ HotSpot (next wave, H2):
   (`StdHost::counted_numeric_answered`, set in `record_counted_host_call`), a setter's numeric argument is written
   unknown unless the interpreter proves it is made only of constants and of results of call sites that never
   counted in that frame (`primitive_origin.rs`; a call's result carries its numeric arguments, so
-  `getDurability(placeholder)` does not launder one). HotSpot has no such proof (the setter is called from JVM
-  bytecode), so after the first counted number every numeric builder argument is unknown there. Implicit flows
-  (a constant picked by a branch on a placeholder), numbers that go through a reference and back
-  (`Integer.valueOf(n).intValue()`, a collection; a field or array read is simply not proven) and a level-random draw counted at an unknown stream
-  position (`level_random.rs`, which counts without `record_counted_host_call`; there is no level at item
-  registration) are not followed.
+  `getDurability(placeholder)` does not launder one). `hotspot-gamemodels-r19` (review18) tightens the proof:
+  a counted `boolean` starts it too; a box at a reference parameter (`component(MAX_DAMAGE, n)`, boxed by
+  `Integer.valueOf`) needs the proof as a primitive does; a call's proven receiver and reference arguments are
+  part of its result (`Integer.valueOf(n).intValue()`, `Integer.parseInt(String.valueOf(n))`); an argument a
+  `@ModifyArg` handler replaced is never proven; and a jar body that returns a number proves its return word in
+  its own frame, so a getter, an instance getter or a lambda's capture of a field a counted call filled marks
+  the caller's call site counted. A field or array read is never proven, and neither is a jar method's return of
+  one. What the proof still cannot see is a number that goes into a host collection and comes back out, a method parameter at a
+  setter in its own frame (always unknown after the first counted number, so exact values are lost there, not
+  leaked), implicit flows (a constant picked by a branch on a placeholder), and a level-random draw counted at
+  an unknown stream position (`level_random.rs`, which counts without `record_counted_host_call`; there is no
+  level at item registration). HotSpot has no such proof (the setter is called from JVM bytecode), so after the
+  first counted number every numeric builder argument is unknown there.
 
 Status 2026-12-04: on `hotspot`, the old spike bridge still hands placeholders to Java. After #705 the interpreter
 refuses them, so on the H8 board this is now the single biggest gap: 26 jars where the interpreter refuses and HotSpot

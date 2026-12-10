@@ -266,6 +266,12 @@ impl BuilderSettings {
         self.uncarried |= kinds;
     }
 
+    /// Note that the builder set the [`uncarried`] `kinds` back to what an inferred declaration
+    /// carries (`useItemDescriptionPrefix()` restores the default description id).
+    pub(crate) fn clear_uncarried(&mut self, kinds: u32) {
+        self.uncarried &= !kinds;
+    }
+
     /// Record `setting` (replacing its earlier text); its [`facet`] is known again. Past [`MAX_BUILDER_PROPERTIES`] distinct
     /// settings a new one is dropped and this answers `false`: the record no longer holds the
     /// builder's whole chain, so the caller counts the call.
