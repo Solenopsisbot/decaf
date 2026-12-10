@@ -977,3 +977,234 @@ public final class BadMod implements ModInitializer {
         let _ = fs::remove_dir_all(root);
     });
 }
+
+/// This process's resident set, in KiB (`/proc/self/status` `VmRSS`), for the cost line the
+/// builder-row tests print. `None` where procfs is missing; nothing asserts on it.
+fn rss_kib() -> Option<u64> {
+    fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// A content mod that builds 1,200 blocks and 1,200 items, each from its own keyed builder,
+/// in one static call, then churns 1,500 unregistered items in another.
+fn many_mod() -> BTreeMap<&'static str, &'static str> {
+    sources! {
+        "demo/ManyMod.java" => r#"
+package demo;
+import net.fabricmc.api.ModInitializer;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+
+public final class ManyMod implements ModInitializer {
+    static final int COUNT = 1200;
+
+    @Override
+    public void onInitialize() {
+        ResourceKey<Registry<Block>> blocks = ResourceKey.createRegistryKey(Identifier.withDefaultNamespace("block"));
+        ResourceKey<Registry<Item>> items = ResourceKey.createRegistryKey(Identifier.withDefaultNamespace("item"));
+        for (int i = 0; i < COUNT; i++) {
+            Identifier id = Identifier.fromNamespaceAndPath("fixture", "thing_" + i);
+            Registry.register(Registries.BLOCK, id,
+                    new Block(BlockBehaviour.Properties.of().setId(ResourceKey.create(blocks, id)).strength(1.5F)));
+            Registry.register(Registries.ITEM, id,
+                    new Item(new Item.Properties().setId(ResourceKey.create(items, id)).stacksTo(16)));
+        }
+    }
+
+    public static void churnItems() {
+        ResourceKey<Registry<Item>> items = ResourceKey.createRegistryKey(Identifier.withDefaultNamespace("item"));
+        for (int i = 0; i < 1500; i++) {
+            new Item(new Item.Properties()
+                    .setId(ResourceKey.create(items, Identifier.fromNamespaceAndPath("fixture", "tmp")))
+                    .stacksTo(8));
+        }
+    }
+}
+"#,
+    }
+}
+
+/// Round 15 (review14 R15-1). The builder tables used to stop at 512 rows and only emptied when
+/// a call returned, so one static init past ~254 blocks or items had every later constructor
+/// counted. Rows are now tracked by object identity with no fixed capacity (only a documented
+/// `MAX_PROPERTY_BUILDER_ROWS` backstop far above any mod) and released with their objects: all
+/// 2,400 constructors here are answered with 0 counts, every registration is typed, and the
+/// rows a second call's 1,500 unregistered items made are gone once it returns while the
+/// registered items keep theirs. Restoring the 512 cap fails the count; making item rows roots
+/// again (as before round 15) fails the row count after the churn.
+#[test]
+fn r15_one_call_builds_1200_blocks_and_1200_items_all_answered() {
+    run_on_large_stack(r15_one_call_builds_1200_blocks_and_1200_items_body);
+}
+
+fn r15_one_call_builds_1200_blocks_and_1200_items_body() {
+    const COUNT: usize = 1200;
+    let (root, jar_path) = build_jar(
+        "many-builders",
+        &game_stubs(),
+        &many_mod(),
+        br#"{"schemaVersion":1,"id":"fixture-many","version":"1.0","entrypoints":{"main":"demo.ManyMod"}}"#,
+        None,
+    );
+    let jar = NativeJar::from_path(&jar_path).unwrap();
+    let entry = jar.discover_entrypoint("main").unwrap();
+    let mut host = jar.seed_host(StdHost::new());
+    let rss_before = rss_kib();
+    jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+        .unwrap();
+    let rss_after = rss_kib();
+
+    assert_eq!(
+        host.unknown_host_call_count(),
+        0,
+        "every keyed constructor must be answered: {:?}",
+        host.unknown_host_calls()
+    );
+    assert_eq!(host.registrations().len(), 2 * COUNT);
+    for (index, entry) in host.registrations().iter().enumerate() {
+        let expected = if index % 2 == 0 {
+            RegistryDeclaration::Block {
+                template: "minecraft:stone".into(),
+                properties: BTreeMap::from([
+                    ("explosion_resistance".into(), "1.5".into()),
+                    ("hardness".into(), "1.5".into()),
+                ]),
+                item: true,
+            }
+        } else {
+            RegistryDeclaration::Item {
+                template: "minecraft:stick".into(),
+                properties: BTreeMap::from([("max_stack_size".into(), "16".into())]),
+            }
+        };
+        assert_eq!(
+            entry.declaration.as_ref(),
+            Some(&expected),
+            "registration {index} ({}) is not typed",
+            entry.key()
+        );
+    }
+    // The call returned and the heap collected: the builders are gone, each registered block and
+    // item keeps its own row and the key it was built with.
+    let rows = host.property_builder_rows();
+    assert_eq!(rows, (COUNT, COUNT, 2 * COUNT));
+    eprintln!(
+        "r15 builder rows after {COUNT} blocks + {COUNT} items in one call: {rows:?}; \
+         RSS {rss_before:?} -> {rss_after:?} KiB"
+    );
+
+    jar.invoke_method_with_args("demo/ManyMod", "churnItems", "()V", None, &[], &mut host)
+        .unwrap();
+    assert_eq!(
+        host.unknown_host_call_count(),
+        0,
+        "{:?}",
+        host.unknown_host_calls()
+    );
+    assert_eq!(
+        host.property_builder_rows(),
+        rows,
+        "1500 unregistered items' builder and item rows must be collected with them"
+    );
+    let last_item = &host.registrations()[2 * COUNT - 1];
+    let Value::Host(handle) = &last_item.value else {
+        panic!("item value is not an object: {:?}", last_item.value);
+    };
+    assert_eq!(
+        host.item_properties(handle.key()),
+        Some(&BTreeMap::from([("stacksTo".into(), "16".into())]))
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Round 15 (review14 R15-4), end to end on the interpreter: a jar mod that forgets `setId` on a
+/// Block's and an Item's builder. MC 26.3's `BlockBehaviour.<init>` ("Block id not set") and
+/// `Item.<init>` ("Item id not set") throw NPE there, so each constructor is counted, and the
+/// registration gets no inferred declaration. Answering either constructor without the id
+/// (reverting the round-13 BL4 gating) fails this. HotSpot: `decaf-hotspot`
+/// `gamemodel_carriers::r15_bl4_forgotten_set_id_is_counted_on_hotspot_both_loaders`.
+#[test]
+fn r15_bl4_jar_mod_that_forgets_set_id_is_counted() {
+    run_on_large_stack(r15_bl4_jar_mod_that_forgets_set_id_body);
+}
+
+fn r15_bl4_jar_mod_that_forgets_set_id_body() {
+    let mod_source = sources! {
+        "demo/ForgetfulMod.java" => r#"
+package demo;
+import net.fabricmc.api.ModInitializer;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+
+public final class ForgetfulMod implements ModInitializer {
+    @Override
+    public void onInitialize() {
+        Registry.register(Registries.BLOCK, Identifier.fromNamespaceAndPath("fixture", "no_id_block"),
+                new Block(BlockBehaviour.Properties.of().strength(2.0F)));
+        Registry.register(Registries.ITEM, Identifier.fromNamespaceAndPath("fixture", "no_id_item"),
+                new Item(new Item.Properties().stacksTo(4)));
+    }
+}
+"#,
+    };
+    let (root, jar_path) = build_jar(
+        "forgetful",
+        &game_stubs(),
+        &mod_source,
+        br#"{"schemaVersion":1,"id":"fixture-forgetful","version":"1.0","entrypoints":{"main":"demo.ForgetfulMod"}}"#,
+        None,
+    );
+    let jar = NativeJar::from_path(&jar_path).unwrap();
+    let entry = jar.discover_entrypoint("main").unwrap();
+    let mut host = jar.seed_host(StdHost::new());
+    let result = jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host);
+    let mut counted = host.unknown_host_calls();
+    counted.sort();
+    assert_eq!(
+        counted,
+        vec![
+            (
+                "net/minecraft/world/item/Item#<init>(Lnet/minecraft/world/item/Item$Properties;)V"
+                    .to_owned(),
+                1
+            ),
+            (
+                "net/minecraft/world/level/block/Block#<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V"
+                    .to_owned(),
+                1
+            ),
+        ],
+        "both constructors must be counted (result: {result:?})"
+    );
+    // Whatever the run did after the counted constructors, nothing was inferred from a builder
+    // the real constructor would have thrown on.
+    assert!(
+        host.registrations()
+            .iter()
+            .all(|entry| entry.declaration.is_none()),
+        "{:?}",
+        host.registrations()
+            .iter()
+            .map(|entry| (entry.key(), entry.declaration.clone()))
+            .collect::<Vec<_>>()
+    );
+
+    let _ = fs::remove_dir_all(root);
+}

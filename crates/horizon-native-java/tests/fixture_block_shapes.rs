@@ -2706,6 +2706,8 @@ public final class Probe implements ModInitializer {
     let baseline = host.block_state_count();
     assert_eq!(baseline, 4, "expected 4 live canonical states before churn");
     let unknown_before = host.unknown_host_call_count();
+    let rows_before = host.property_builder_rows();
+    let (_, block_rows_before, _) = rows_before;
 
     fixture
         .jar
@@ -2726,25 +2728,42 @@ public final class Probe implements ModInitializer {
         "dead temporary blocks' canonical states must be collected back to baseline ({baseline})"
     );
 
-    // Round 14 NB3 (review13): pin the exact count. Every churned builder is keyed (`setId`), but
-    // the collector runs only when the call returns (`store_resident_heap`), not inside the loop.
-    // `block_property_builders` holds two rows per block (its builder and the block itself) up to
-    // `MAX_PROPERTY_BUILDERS` (512); the two live blocks built by `main` already use 4, so the
-    // first (512 - 4) / 2 = 254 temporary blocks are answered exactly and the other 1246
-    // `Block.<init>(Properties)` calls (untracked builders, their id unknown) are counted. Nothing
-    // else is counted, and `verifyAfterGc` adds nothing.
+    // Round 15 (review14 R15-1): the expectation follows the real rule, not a table size. The
+    // collector runs only when a call returns (`store_resident_heap`), so every churned block keeps
+    // two `block_property_builders` rows (its keyed builder's and its own) until the loop ends. A
+    // block is answered exactly when both rows fit under the `MAX_PROPERTY_BUILDER_ROWS` backstop
+    // (iteration `i` needs `rows_before + 2i + 1 < cap`), and counted otherwise (its builder is
+    // untracked, or its own row cannot be kept). Rows are released with their objects, so the
+    // backstop is far above any one call and all 1500 are answered with 0 counts.
+    const CHURNED: usize = 1500;
+    let room = horizon_native_java::MAX_PROPERTY_BUILDER_ROWS.saturating_sub(block_rows_before) / 2;
+    let counted = CHURNED.saturating_sub(room);
+    assert_eq!(
+        counted, 0,
+        "the backstop must not be what answers a 1500-block call"
+    );
     assert_eq!(
         host.unknown_host_call_count() - unknown_before,
-        1246,
+        counted,
         "unexpected unknown calls during churn: {:?}",
         host.unknown_host_calls()
     );
-    assert_eq!(
-        host.unknown_host_calls(),
+    let expected_calls = if counted == 0 {
+        vec![]
+    } else {
         vec![(
             "net/minecraft/world/level/block/Block#<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V".to_owned(),
-            1246
-        )],
+            counted,
+        )]
+    };
+    assert_eq!(host.unknown_host_calls(), expected_calls);
+    // And the churned rows died with their blocks. The collection that ran when the churn
+    // returned also released `main`'s two builders (nothing reaches them once their blocks are
+    // built): only LIVE_BLOCK's and the detached block's own rows and ids are left.
+    assert_eq!(
+        host.property_builder_rows(),
+        (0, 2, 2),
+        "temporary blocks' builder rows and ids must be collected with them (before: {rows_before:?})"
     );
     let unknown_before = host.unknown_host_call_count();
     let answer = fixture

@@ -4362,10 +4362,21 @@ const INFERRED_ITEM_TEMPLATE: &str = "minecraft:stick";
 /// with the declared hardness/resistance/tool flags overlaid by the content
 /// planner. Explicit metadata replaces it.
 const INFERRED_BLOCK_TEMPLATE: &str = "minecraft:stone";
-/// Property builders whose chains stay in host state. Past this, later
-/// builders are still answered but their chains are dropped, so a jar cannot
-/// grow the host without bound.
-const MAX_PROPERTY_BUILDERS: usize = 512;
+/// Backstop on the rows each builder table (`item_property_builders`, `block_property_builders`)
+/// holds at once. It is not what bounds them in practice (review14 R15-1): a row lives exactly as
+/// long as its object (the heap collector traces and prunes both tables with the builder, block
+/// or item that keys the row, `heap.rs` `keyed_table_keys`), and both tables count toward the
+/// collection trigger (`heap_entry_counts`) and the resident byte bound (`heap_bytes`,
+/// `MAX_RESIDENT_BYTES`), so between calls they hold only what the jar still reaches. The
+/// collector cannot run inside one call, so a single static initializer keeps every row it makes
+/// until it returns: a block or item built from a fresh builder takes two (the builder's and the
+/// constructed object's). This cap only stops one such call from growing the host without bound:
+/// 131,072 rows is 65,536 blocks (or items) in one call, far past any content mod measured
+/// (Runes builds well under 1,000), at roughly 100 bytes a row plus its settings, so ~15 MB at the
+/// cap. Past it nothing is dropped silently: a builder the table cannot open is untracked, so its
+/// `setId` is not recorded and its `Block`/`Item` constructor is counted, and a constructor whose
+/// object's row cannot be stored is counted rather than answered.
+pub const MAX_PROPERTY_BUILDER_ROWS: usize = 1 << 17;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StatePropertyInfo {
     field: String,
@@ -4671,23 +4682,34 @@ pub struct StdHost {
     /// Those rows are recorded opaque so the metadata merge stays the one
     /// authority for them, exactly as before inference existed.
     declared_registrations: BTreeSet<String>,
-    /// Bounded `Item.Properties` chains, keyed by the builder's receiver
-    /// marker and by the constructed item marker once `new Item(properties)`
-    /// consumes one. `Registry.register` reads the latter to infer a typed
-    /// item declaration from bytecode alone.
+    /// `Item.Properties` chains, keyed by the builder's receiver marker and by the constructed
+    /// item marker once `new Item(properties)` consumes one. `Registry.register` reads the latter
+    /// to infer a typed item declaration from bytecode alone. Keyed by object identity: each row
+    /// is traced and pruned with the object that keys it (`heap.rs`), so a builder or item the jar
+    /// no longer reaches loses its row at the next collection; see [`MAX_PROPERTY_BUILDER_ROWS`].
     item_property_builders: BTreeMap<String, BTreeMap<String, String>>,
-    /// Bounded `BlockBehaviour.Properties` chains, keyed the same way.
+    /// `BlockBehaviour.Properties` chains, keyed and released the same way.
     block_property_builders: BTreeMap<String, BTreeMap<String, String>>,
     /// Property builders / blocks created from `ofFullCopy` / `ofLegacyCopy` / `copy` whose
     /// source block's `hasCollision` is unknown (cleared if `.noCollision()` is called).
     block_copied_properties: BTreeSet<String>,
-    /// `Item$Properties` / `BlockBehaviour$Properties` builder markers whose `setId(ResourceKey)`
-    /// last stored a non-null key (MC 26.3: `putfield id`; `setId(null)` clears it; neither
-    /// `of()`, `ofLegacyCopy` nor `ofFullCopy` copies it). `Item.<init>` (`itemIdOrThrow`:
-    /// "Item id not set") and `BlockBehaviour.<init>` (`effectiveDrops`: "Block id not set")
-    /// throw NPE without one, so their constructors are answered only for a builder listed here
-    /// and counted otherwise (review13 BL4).
-    property_builders_with_id: BTreeSet<String>,
+    /// The `ResourceKey` each `Item$Properties` / `BlockBehaviour$Properties` builder's last
+    /// `setId(ResourceKey)` stored, by builder marker (MC 26.3: `putfield id`; `setId(null)`
+    /// clears it; neither `of()`, `ofLegacyCopy` nor `ofFullCopy` copies it), and the key the
+    /// `Item` / `Block` built from that builder was constructed with, by the constructed object's
+    /// marker. `Item.<init>` (`itemIdOrThrow`: "Item id not set") and `BlockBehaviour.<init>`
+    /// (`effectiveDrops`: "Block id not set") throw NPE without one, so their constructors are
+    /// answered only for a builder with a row here and counted otherwise (review13 BL4).
+    ///
+    /// The key itself is kept, not just its presence (review14 R15-2): in 26.3 the constructors
+    /// derive the item's `descriptionId` (`effectiveDescriptionId`: `Util.makeDescriptionId(
+    /// "item", id.identifier())` unless `overrideDescription`) and the block's `descriptionId` and
+    /// loot table (`effectiveDrops`: `id.identifier().withPrefix("blocks/")`) from this key, which
+    /// need not be the id the object is later registered under. Nothing reads it yet; any future
+    /// model of `getDescriptionId`, `getLootTable`/`drops`, or another value 26.3 derives from the
+    /// properties' id must read the key stored here, never the registration id. Rows are traced
+    /// (the key value is an edge of the row's object) and pruned with their object (`heap.rs`).
+    property_builder_ids: BTreeMap<String, Value>,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
     state_definition_builders: BTreeMap<String, String>,
@@ -5198,7 +5220,7 @@ impl StdHost {
             item_property_builders: BTreeMap::new(),
             block_property_builders: BTreeMap::new(),
             block_copied_properties: BTreeSet::new(),
-            property_builders_with_id: BTreeSet::new(),
+            property_builder_ids: BTreeMap::new(),
             block_state_properties: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
             block_states: BTreeMap::new(),
@@ -5517,6 +5539,18 @@ impl StdHost {
 
     pub fn unknown_host_call_count(&self) -> usize {
         self.unknown_host_calls.total()
+    }
+
+    /// The rows the `Properties` builder tables hold now: `(item, block, id)` for
+    /// `item_property_builders`, `block_property_builders` and `property_builder_ids`. A
+    /// diagnostic for tests and probes of the builder rows' lifetime
+    /// ([`MAX_PROPERTY_BUILDER_ROWS`]); nothing reads it to decide anything.
+    pub fn property_builder_rows(&self) -> (usize, usize, usize) {
+        (
+            self.item_property_builders.len(),
+            self.block_property_builders.len(),
+            self.property_builder_ids.len(),
+        )
     }
 
     /// The counted-call record as it stands, for an embedder that runs a call once to learn
@@ -8395,7 +8429,9 @@ impl StdHost {
         if duplicate {
             return Some(Err(NativeError::UncaughtException {
                 class: "java/lang/IllegalArgumentException".into(),
-                message: Some(format!("Packet type Type[id={new_id}] is already registered!")),
+                message: Some(format!(
+                    "Packet type Type[id={new_id}] is already registered!"
+                )),
                 frame: None,
             }));
         }
@@ -9339,7 +9375,8 @@ impl StdHost {
                 // Recorded so `Item.<init>`/`Block.<init>` can tell whether the real
                 // constructor's `requireNonNull(id, ".. id not set")` passes (review13 BL4).
                 if r.name == "setId"
-                    && r.descriptor.starts_with("(Lnet/minecraft/resources/ResourceKey;)")
+                    && r.descriptor
+                        .starts_with("(Lnet/minecraft/resources/ResourceKey;)")
                     && r.descriptor.ends_with(if item {
                         ITEM_PROPERTIES_DESC
                     } else {
@@ -9353,12 +9390,14 @@ impl StdHost {
                     };
                     match args.first() {
                         Some(Value::Ref(None)) | None => {
-                            self.property_builders_with_id.remove(marker);
+                            self.property_builder_ids.remove(marker);
                         }
-                        // Only a builder the host tracks (bounded by `MAX_PROPERTY_BUILDERS`);
-                        // an untracked one's constructor is counted anyway.
-                        Some(_) if tracked => {
-                            self.property_builders_with_id.insert(marker.to_owned());
+                        // Only a builder the host tracks (it has a row: every builder does, up to
+                        // the `MAX_PROPERTY_BUILDER_ROWS` backstop); an untracked one's
+                        // constructor is counted anyway.
+                        Some(key) if tracked => {
+                            self.property_builder_ids
+                                .insert(marker.to_owned(), key.clone());
                         }
                         Some(_) => {}
                     }
@@ -9412,13 +9451,18 @@ impl StdHost {
                 };
                 // `CraftingTableBlock.<init>` is `super(properties)` → `BlockBehaviour.<init>`,
                 // which throws "Block id not set" without `setId` (review13 BL4): counted.
-                if !self.property_builders_with_id.contains(builder) {
+                let Some(id) = self.property_builder_ids.get(builder).cloned() else {
                     return self.unknown_host_call(r).map(Some);
-                }
+                };
                 let Some(mut properties) = self.block_property_builders.get(builder).cloned()
                 else {
                     return Ok(None);
                 };
+                // Past the row backstop the block's row cannot be kept: counted, not answered
+                // with a chain the registration would then miss.
+                if !has_builder_row_room(&self.block_property_builders, marker) {
+                    return self.unknown_host_call(r).map(Some);
+                }
                 let copied = self.block_copied_properties.contains(builder)
                     && !properties.contains_key("noCollision");
                 // Only a vanilla `CraftingTableBlock` itself behaves as the crafting table (its
@@ -9431,16 +9475,13 @@ impl StdHost {
                 {
                     properties.insert("__template".into(), "minecraft:crafting_table".into());
                 }
-                if self.block_property_builders.contains_key(marker)
-                    || self.block_property_builders.len() < MAX_PROPERTY_BUILDERS
-                {
-                    self.block_property_builders
-                        .insert(marker.to_owned(), properties);
-                    if copied {
-                        self.block_copied_properties.insert(marker.to_owned());
-                    } else {
-                        self.block_copied_properties.remove(marker);
-                    }
+                self.block_property_builders
+                    .insert(marker.to_owned(), properties);
+                self.property_builder_ids.insert(marker.to_owned(), id);
+                if copied {
+                    self.block_copied_properties.insert(marker.to_owned());
+                } else {
+                    self.block_copied_properties.remove(marker);
                 }
                 Ok(Some(Value::Void))
             }
@@ -9462,22 +9503,23 @@ impl StdHost {
                 };
                 // `Item.<init>` throws "Item id not set" (`itemIdOrThrow`) without `setId`, after
                 // `createIntrusiveHolder` already ran (review13 BL4): counted, nothing recorded.
-                if !self.property_builders_with_id.contains(builder) {
+                let Some(id) = self.property_builder_ids.get(builder).cloned() else {
+                    return self.unknown_host_call(r).map(Some);
+                };
+                let Some(properties) = self.item_property_builders.get(builder).cloned() else {
+                    return Ok(None);
+                };
+                // Past the row backstop: counted (see `MAX_PROPERTY_BUILDER_ROWS`).
+                if !has_builder_row_room(&self.item_property_builders, marker) {
                     return self.unknown_host_call(r).map(Some);
                 }
                 if let Some(&features) = self.item_required_features.get(builder) {
                     self.item_required_features
                         .insert(marker.to_owned(), features);
                 }
-                let Some(properties) = self.item_property_builders.get(builder).cloned() else {
-                    return Ok(None);
-                };
-                if self.item_property_builders.contains_key(marker)
-                    || self.item_property_builders.len() < MAX_PROPERTY_BUILDERS
-                {
-                    self.item_property_builders
-                        .insert(marker.to_owned(), properties);
-                }
+                self.item_property_builders
+                    .insert(marker.to_owned(), properties);
+                self.property_builder_ids.insert(marker.to_owned(), id);
                 Ok(Some(Value::Void))
             }
             ITEM_CLASS | BLOCK_CLASS if r.name == "<init>" => {
@@ -9490,7 +9532,21 @@ impl StdHost {
                 // when the builder never got a non-null `setId`. `Item.<init>` has already made
                 // its intrusive holder by then. Without a recorded id: counted, nothing recorded
                 // (review13 BL4; these used to answer `void` with 0 counts).
-                if !self.property_builders_with_id.contains(builder) {
+                let Some(id) = self.property_builder_ids.get(builder).cloned() else {
+                    return self.unknown_host_call(r).map(Some);
+                };
+                let is_block = r.owner == BLOCK_CLASS;
+                let builders = if is_block {
+                    &self.block_property_builders
+                } else {
+                    &self.item_property_builders
+                };
+                let Some(properties) = builders.get(builder).cloned() else {
+                    return Ok(None);
+                };
+                // Past the row backstop the constructed object's row cannot be kept: counted
+                // (see `MAX_PROPERTY_BUILDER_ROWS`), never answered with the chain dropped.
+                if !has_builder_row_room(builders, marker) {
                     return self.unknown_host_call(r).map(Some);
                 }
                 if r.owner == ITEM_CLASS
@@ -9500,30 +9556,24 @@ impl StdHost {
                     self.item_required_features
                         .insert(marker.to_owned(), features);
                 }
-                let is_block = r.owner == BLOCK_CLASS;
-                let builders = if is_block {
-                    &mut self.block_property_builders
-                } else {
-                    &mut self.item_property_builders
-                };
-                let Some(properties) = builders.get(builder).cloned() else {
-                    return Ok(None);
-                };
                 let copied = is_block
                     && self.block_copied_properties.contains(builder)
                     && !properties.contains_key("noCollision");
-                // Hand the finished chain to the value the mod registers, so
-                // the registration's marker names it.
-                if builders.contains_key(marker) || builders.len() < MAX_PROPERTY_BUILDERS {
-                    builders.insert(marker.to_owned(), properties);
-                    if is_block {
-                        if copied {
-                            self.block_copied_properties.insert(marker.to_owned());
-                        } else {
-                            self.block_copied_properties.remove(marker);
-                        }
+                // Hand the finished chain, and the id it was built with, to the value the mod
+                // registers, so the registration's marker names them.
+                if is_block {
+                    self.block_property_builders
+                        .insert(marker.to_owned(), properties);
+                    if copied {
+                        self.block_copied_properties.insert(marker.to_owned());
+                    } else {
+                        self.block_copied_properties.remove(marker);
                     }
+                } else {
+                    self.item_property_builders
+                        .insert(marker.to_owned(), properties);
                 }
+                self.property_builder_ids.insert(marker.to_owned(), id);
                 Ok(Some(Value::Void))
             }
             _ => Ok(None),
@@ -17682,7 +17732,9 @@ impl Host for StdHost {
             // (decaf-hotspot `fabric_roots` pins it against the real loader).
             ("net/fabricmc/loader/api/FabricLoader", "getConfigDir", "()Ljava/nio/file/Path;") => {
                 static DIR: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-                Ok(DIR.get_or_init(|| path_value("/horizon/game/config")).clone())
+                Ok(DIR
+                    .get_or_init(|| path_value("/horizon/game/config"))
+                    .clone())
             }
             ("net/fabricmc/loader/api/FabricLoader", "getModsDir", "()Ljava/nio/file/Path;") => {
                 Ok(path_value("/horizon/mods"))
@@ -18639,30 +18691,36 @@ fn identifier_parse(value: &str) -> Value {
     }
 }
 
-/// The `(namespace, path)` an id argument names: an `Identifier` handle, or
-/// `namespace:path` text where an API takes the id as a string (a bare path
-/// is `minecraft`'s). A `String` spelled like the old `identifier/` marker is
-/// just that text.
-/// Whether `value` is a `com.mojang.serialization.Codec` object the host itself made and whose
-/// class is DataFixerUpper's or the game's, never a jar's: a modelled DFU codec node
-/// (`dfu_codec.rs`, declared `Codec`), the value of a real `static final` codec field
-/// (`host_codec::static_codec_field`, `Codec`/`PrimitiveCodec`), or a modelled attachment codec
-/// that is not a `MapCodec`. An opaque codec a *counted* call answered is a placeholder, not an
-/// object Java would have produced, so it is excluded, as are null and jar objects (a jar's own
-/// `Codec` class may override `fieldOf`).
+/// Whether `value` is a `com.mojang.serialization.Codec` object whose class is DataFixerUpper's
+/// or the game's (never a jar's, which may override `fieldOf`) and which the host obtained
+/// without a counted call, so answering a constructor that calls `codec.fieldOf("value")` adds
+/// no guess (review14 F2). Exactly:
+/// - a modelled DFU codec node declared `Codec` (`dfu_codec.rs`), built by modelled DFU calls;
+/// - the value of an oracle-verified `public static final Codec` game field whose read is
+///   answered uncounted (`game_codecs::static_field`: `VANILLA_DFU_CODEC_FIELDS`, and
+///   `Identifier.CODEC`). The counted library-constant `getstatic` arm (`Codec.INT`, an
+///   unmodelled loader class's `CODEC`) returns a handle of the same shape, so the field must be
+///   on that list, not merely be any `static_codec_field`;
+/// - a modelled attachment codec that is not a `MapCodec` (`host_codec::modelled_codec_key`).
+///
+/// Null, jar objects and every other opaque codec (a placeholder a counted call answered) are
+/// rejected, so their constructor is counted.
 fn is_host_dfu_codec(value: &Value) -> bool {
     const CODEC: &str = "com/mojang/serialization/Codec";
     if crate::dfu_codec::codec_type(value) == Some(CODEC) {
         return true;
     }
-    if crate::host_codec::static_codec_field(value).is_some_and(|(declared, ..)| {
-        declared == CODEC || declared == "com/mojang/serialization/codecs/PrimitiveCodec"
-    }) {
-        return true;
+    if let Some((declared, owner, name)) = crate::host_codec::static_codec_field(value) {
+        return declared == CODEC
+            && crate::game_codecs::vanilla_dfu_codec_class(&owner, &name).is_some();
     }
     crate::host_codec::modelled_codec_key(value).is_some_and(|key| !key.starts_with("map:"))
 }
 
+/// The `(namespace, path)` an id argument names: an `Identifier` handle, or
+/// `namespace:path` text where an API takes the id as a string (a bare path
+/// is `minecraft`'s). A `String` spelled like the old `identifier/` marker is
+/// just that text.
 fn identifier_parts(value: &Value) -> (&str, &str) {
     let raw = host_ids::identifier_key(value).unwrap_or_else(|| expect_string(value));
     raw.split_once(':').unwrap_or(("minecraft", raw))
@@ -19181,17 +19239,27 @@ pub(crate) fn allocation_numbers_exhausted(class: &str) -> NativeError {
 /// is what makes an otherwise opaque registration inferable: an item built
 /// from default properties is still a declaration, with no properties.
 fn open_inferred_builder(builders: &mut BTreeMap<String, BTreeMap<String, String>>, marker: &str) {
-    if builders.contains_key(marker) || builders.len() < MAX_PROPERTY_BUILDERS {
+    if has_builder_row_room(builders, marker) {
         builders.entry(marker.to_owned()).or_default();
     }
+}
+
+/// Whether a builder table can hold `marker`'s row: it already has one, or it is under the
+/// [`MAX_PROPERTY_BUILDER_ROWS`] backstop.
+fn has_builder_row_room(
+    builders: &BTreeMap<String, BTreeMap<String, String>>,
+    marker: &str,
+) -> bool {
+    builders.contains_key(marker) || builders.len() < MAX_PROPERTY_BUILDER_ROWS
 }
 
 /// Record one builder setting for declaration inference.
 ///
 /// The chain lives under the builder's own marker, so two items built from
-/// separate builders never share settings. Once [`MAX_PROPERTY_BUILDERS`]
-/// builders are tracked the setting is dropped and the registration stays
-/// opaque instead of silently borrowing another builder's chain.
+/// separate builders never share settings. Past the [`MAX_PROPERTY_BUILDER_ROWS`]
+/// backstop a builder without a row gets none: the setting is dropped and the
+/// builder stays untracked (its constructor is counted) instead of silently
+/// borrowing another builder's chain.
 fn record_inferred_property(
     builders: &mut BTreeMap<String, BTreeMap<String, String>>,
     marker: &str,
@@ -19201,7 +19269,7 @@ fn record_inferred_property(
     let Some(value) = value else {
         return;
     };
-    if !builders.contains_key(marker) && builders.len() >= MAX_PROPERTY_BUILDERS {
+    if !has_builder_row_room(builders, marker) {
         return;
     }
     let properties = builders.entry(marker.to_owned()).or_default();
@@ -67532,9 +67600,11 @@ mandatory = true
     /// codec (whose `fieldOf` may throw or run jar code), and any other owner/overload, are counted.
     #[test]
     fn r14_bl1_runes_constructors_are_exact_only_for_verified_shapes() {
-        const MANIPULATOR: &str = "net/minecraft/world/level/storage/loot/ContainerComponentManipulator";
+        const MANIPULATOR: &str =
+            "net/minecraft/world/level/storage/loot/ContainerComponentManipulator";
         const MANIPULATOR_INIT: &str = "(Lnet/minecraft/core/component/DataComponentType;Lnet/minecraft/world/item/component/ContainerComponent;)V";
-        const CONCRETE: &str = "net/minecraft/core/component/predicates/DataComponentPredicate$ConcreteType";
+        const CONCRETE: &str =
+            "net/minecraft/core/component/predicates/DataComponentPredicate$ConcreteType";
         const CODEC: &str = "com/mojang/serialization/Codec";
         let mut host = StdHost::new();
         let new_object = |owner: &str, n: usize| {
@@ -67561,8 +67631,16 @@ mandatory = true
         // `RecordCodecBuilder.create`'s node (bundle-api's predicate CODEC) and a real static
         // codec field: DFU's default `fieldOf` runs and succeeds.
         let record_codec = crate::dfu_codec::node_for_test(&mut host, "record");
-        let static_codec = host_codec::static_codec(CODEC, CODEC, "INT");
-        for (n, codec) in [(1, record_codec), (2, static_codec)] {
+        // An oracle-verified game `Codec` field, read uncounted (`game_codecs::static_field`).
+        let lore_codec = host
+            .get_static(&r14_call(
+                "net/minecraft/world/item/component/ItemLore",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ))
+            .unwrap();
+        assert!(host.unknown_host_calls().is_empty());
+        for (n, codec) in [(1, record_codec), (2, lore_codec)] {
             host.invoke_instance(
                 &r14_call(CONCRETE, "<init>", "(Lcom/mojang/serialization/Codec;)V"),
                 &new_object(CONCRETE, n),
@@ -67596,6 +67674,14 @@ mandatory = true
                 vec![host_codec::opaque_codec(CODEC)],
             ),
             (
+                // Review14 F2: the counted library-constant `getstatic` arm answers this shape
+                // (`Codec.INT`); a counted read is no proof of the codec's class.
+                "ConcreteType(Codec.INT read through the counted library-constant arm)",
+                CONCRETE,
+                "(Lcom/mojang/serialization/Codec;)V",
+                vec![host_codec::static_codec(CODEC, CODEC, "INT")],
+            ),
+            (
                 "TypeBase is abstract and runs a jar subclass's super call",
                 "net/minecraft/core/component/predicates/DataComponentPredicate$TypeBase",
                 "(Lcom/mojang/serialization/Codec;)V",
@@ -67621,6 +67707,34 @@ mandatory = true
                 "BL1: {label} must be counted"
             );
         }
+
+        // Review14 F2 end to end: `new ConcreteType(UnmodelledLoaderClass.CODEC)`. The read is
+        // counted, and so is the constructor (its `fieldOf` may be that class's override, or the
+        // field null).
+        let before = host.unknown_host_call_count();
+        let loader_codec = host
+            .get_static(&r14_call(
+                "net/fabricmc/fabric/impl/demo/Unmodelled",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ))
+            .unwrap();
+        assert_eq!(
+            host.unknown_host_call_count(),
+            before + 1,
+            "the read is counted"
+        );
+        host.invoke_instance(
+            &r14_call(CONCRETE, "<init>", "(Lcom/mojang/serialization/Codec;)V"),
+            &new_object(CONCRETE, 10),
+            &[loader_codec],
+        )
+        .unwrap();
+        assert_eq!(
+            host.unknown_host_call_count(),
+            before + 2,
+            "F2: ConcreteType(counted static read) must be counted"
+        );
     }
 
     /// Round 14 BL2: `new CustomPacketPayload.Type(null)` succeeds (MC 26.3: `Record.<init>`,
@@ -67637,17 +67751,21 @@ mandatory = true
         let init = r14_call(TYPE, "<init>", "(Lnet/minecraft/resources/Identifier;)V");
         host.invoke_instance(&init, &t_null, &[Value::Ref(None)])
             .unwrap();
-        host.invoke_instance(
-            &init,
-            &t_id,
-            &[host_ids::identifier_of_text("demo:ping")],
-        )
-        .unwrap();
-        assert_eq!(host.unknown_host_call_count(), 0, "the constructor itself is exact");
+        host.invoke_instance(&init, &t_id, &[host_ids::identifier_of_text("demo:ping")])
+            .unwrap();
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "the constructor itself is exact"
+        );
 
         assert_eq!(
-            host.invoke_instance(&r14_call(TYPE, "toString", "()Ljava/lang/String;"), &t_id, &[])
-                .unwrap(),
+            host.invoke_instance(
+                &r14_call(TYPE, "toString", "()Ljava/lang/String;"),
+                &t_id,
+                &[]
+            )
+            .unwrap(),
             Value::Ref(Some("Type[id=demo:ping]".into()))
         );
         assert_eq!(host.unknown_host_call_count(), 0);
@@ -67794,11 +67912,18 @@ mandatory = true
         let mut serial = 0usize;
         let mut object = |owner: &str| {
             serial += 1;
-            Value::Host(HostRef::new(HostKind::JarObject, format!("{owner}#{serial}")))
+            Value::Host(HostRef::new(
+                HostKind::JarObject,
+                format!("{owner}#{serial}"),
+            ))
         };
         let block_props = |host: &mut StdHost| {
             host.invoke(
-                &r14_call(BLOCK_PROPS, "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"),
+                &r14_call(
+                    BLOCK_PROPS,
+                    "of",
+                    "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+                ),
                 &[],
             )
             .unwrap()
@@ -67820,8 +67945,12 @@ mandatory = true
         host.invoke_instance(&block_init, &block, std::slice::from_ref(&with_id))
             .unwrap();
         let crafting_props = block_props(&mut host);
-        host.invoke_instance(&block_set_id, &crafting_props, std::slice::from_ref(&block_key))
-            .unwrap();
+        host.invoke_instance(
+            &block_set_id,
+            &crafting_props,
+            std::slice::from_ref(&block_key),
+        )
+        .unwrap();
         host.invoke_instance(
             &crafting_init,
             &object("net/minecraft/world/level/block/CraftingTableBlock"),
@@ -67831,11 +67960,16 @@ mandatory = true
         let item_with_id = item_props(&mut host, &object(ITEM_PROPS));
         host.invoke_instance(&item_set_id, &item_with_id, std::slice::from_ref(&item_key))
             .unwrap();
-        host.invoke_instance(&item_init, &object("demo/MyItem"), &[item_with_id])
+        let item = object("demo/MyItem");
+        host.invoke_instance(&item_init, &item, &[item_with_id])
             .unwrap();
         let block_item_props = item_props(&mut host, &object(ITEM_PROPS));
-        host.invoke_instance(&item_set_id, &block_item_props, std::slice::from_ref(&item_key))
-            .unwrap();
+        host.invoke_instance(
+            &item_set_id,
+            &block_item_props,
+            std::slice::from_ref(&item_key),
+        )
+        .unwrap();
         host.invoke_instance(
             &block_item_init,
             &object("net/minecraft/world/item/BlockItem"),
@@ -67847,6 +67981,14 @@ mandatory = true
             "BL4: constructors with an id must answer with 0 counts: {:?}",
             host.unknown_host_calls()
         );
+        // Review14 R15-2: the key itself is stored, on the builder and on what was built from
+        // it, for any future model of what 26.3 derives from it (`descriptionId`, loot table).
+        let key_of = |value: &Value| {
+            expect_ref(value).and_then(|marker| host.property_builder_ids.get(marker).cloned())
+        };
+        assert_eq!(key_of(&with_id), Some(block_key.clone()));
+        assert_eq!(key_of(&block), Some(block_key.clone()));
+        assert_eq!(key_of(&item), Some(item_key.clone()));
 
         // Without an id: counted.
         let no_id = block_props(&mut host);
@@ -67869,10 +68011,30 @@ mandatory = true
         let block_item_no_id = item_props(&mut host, &object(ITEM_PROPS));
         let crafting_no_id = block_props(&mut host);
         for (label, init, receiver, args) in [
-            ("Block(of())", &block_init, object("demo/MyBlock"), vec![no_id]),
-            ("Block(setId(null))", &block_init, object("demo/MyBlock"), vec![cleared]),
-            ("Block(ofFullCopy(b))", &block_init, object("demo/MyBlock"), vec![copied]),
-            ("Item(new Properties())", &item_init, object("demo/MyItem"), vec![item_no_id]),
+            (
+                "Block(of())",
+                &block_init,
+                object("demo/MyBlock"),
+                vec![no_id],
+            ),
+            (
+                "Block(setId(null))",
+                &block_init,
+                object("demo/MyBlock"),
+                vec![cleared],
+            ),
+            (
+                "Block(ofFullCopy(b))",
+                &block_init,
+                object("demo/MyBlock"),
+                vec![copied],
+            ),
+            (
+                "Item(new Properties())",
+                &item_init,
+                object("demo/MyItem"),
+                vec![item_no_id],
+            ),
             (
                 "BlockItem(block, new Properties())",
                 &block_item_init,

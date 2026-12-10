@@ -5445,6 +5445,176 @@ fn r12_nb3_hotspot_payload_type_registry_duplicate_throws() {
     );
 }
 
+/// Round 15 (review14 R15-4), end to end on HotSpot, both loaders: a jar mod that forgets `setId`
+/// on a Block's and an Item's builder. MC 26.3's `BlockBehaviour.<init>` ("Block id not set") and
+/// `Item.<init>` ("Item id not set") throw NPE there, so each constructor must be counted, while
+/// the same constructors on keyed builders run clean. Reverting the round-13 BL4 gating (answering
+/// the constructors without a recorded id) fails the two counted cases. Interpreter:
+/// `horizon-native-java` `fixture_typed_inference::r15_bl4_jar_mod_that_forgets_set_id_is_counted`.
+#[test]
+fn r15_bl4_forgotten_set_id_is_counted_on_hotspot_both_loaders() {
+    let s = surface();
+    let api: Vec<(String, String)> = vec![
+        (
+            "net/minecraft/resources/Identifier.java".into(),
+            r#"package net.minecraft.resources;
+public final class Identifier {
+    public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
+    public static Identifier withDefaultNamespace(String path) { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/resources/ResourceKey.java".into(),
+            r#"package net.minecraft.resources;
+import net.minecraft.core.Registry;
+public class ResourceKey<T> {
+    public static <T> ResourceKey<T> create(ResourceKey<? extends Registry<T>> registry, Identifier id) { throw new AssertionError(); }
+    public static <T> ResourceKey<Registry<T>> createRegistryKey(Identifier id) { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/core/Registry.java".into(),
+            "package net.minecraft.core; public interface Registry<T> {}".into(),
+        ),
+        (
+            "net/minecraft/world/item/Item.java".into(),
+            r#"package net.minecraft.world.item;
+import net.minecraft.resources.ResourceKey;
+public class Item {
+    public Item(Properties properties) { throw new AssertionError(); }
+    public static class Properties {
+        public Properties() { throw new AssertionError(); }
+        public Properties setId(ResourceKey<Item> id) { throw new AssertionError(); }
+        public Properties stacksTo(int count) { throw new AssertionError(); }
+    }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/world/level/block/state/BlockBehaviour.java".into(),
+            r#"package net.minecraft.world.level.block.state;
+import net.minecraft.resources.ResourceKey;
+public abstract class BlockBehaviour {
+    public BlockBehaviour(Properties properties) { throw new AssertionError(); }
+    public static class Properties {
+        public static Properties of() { throw new AssertionError(); }
+        public Properties setId(ResourceKey<?> id) { throw new AssertionError(); }
+        public Properties strength(float strength) { throw new AssertionError(); }
+    }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/world/level/block/Block.java".into(),
+            r#"package net.minecraft.world.level.block;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+public class Block extends BlockBehaviour {
+    public Block(BlockBehaviour.Properties properties) { super(properties); }
+}"#
+            .into(),
+        ),
+        (
+            "net/fabricmc/api/ModInitializer.java".into(),
+            "package net.fabricmc.api; public interface ModInitializer { void onInitialize(); }"
+                .into(),
+        ),
+        (
+            "net/neoforged/fml/common/Mod.java".into(),
+            "package net.neoforged.fml.common; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Mod { String value(); }".into(),
+        ),
+    ];
+    let (api_classes, shims_jar, facts) = build_full_shim_surface(s, "r15-bl4", &[], &api);
+    const IMPORTS: &str = "import net.minecraft.core.Registry;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockBehaviour;";
+    let run_case = |name: &str, stage: &str, body: &str| {
+        let (class_name, src) = if stage == "main" {
+            (
+                format!("probe/{name}Fab.java"),
+                format!(
+                    "package probe;\nimport net.fabricmc.api.ModInitializer;\n{IMPORTS}\npublic class {name}Fab implements ModInitializer {{\n    @Override public void onInitialize() {{\n{body}\n    }}\n}}"
+                ),
+            )
+        } else {
+            (
+                format!("probe/{name}Nf.java"),
+                format!(
+                    "package probe;\nimport net.neoforged.fml.common.Mod;\n{IMPORTS}\n@Mod(\"{id}\")\npublic class {name}Nf {{\n    public {name}Nf() {{\n{body}\n    }}\n}}",
+                    id = name.to_ascii_lowercase()
+                ),
+            )
+        };
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("r15-bl4"),
+            &format!("{}_{}", name.to_ascii_lowercase(), stage),
+            std::slice::from_ref(&api_classes),
+            if stage == "main" {
+                "fabric"
+            } else {
+                "neoforge"
+            },
+            &class_name,
+            &src,
+        );
+        run_hotspot_full(
+            s,
+            stage,
+            &facts,
+            &[s.dir.join("runtime"), shims_jar.clone()],
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    const BLOCK_INIT: &str = "net/minecraft/world/level/block/Block#<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
+    const ITEM_INIT: &str =
+        "net/minecraft/world/item/Item#<init>(Lnet/minecraft/world/item/Item$Properties;)V";
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "R15Keyed",
+            r#"
+        Identifier id = Identifier.fromNamespaceAndPath("fixture", "keyed");
+        ResourceKey<Registry<Block>> blocks = ResourceKey.createRegistryKey(Identifier.withDefaultNamespace("block"));
+        ResourceKey<Registry<Item>> items = ResourceKey.createRegistryKey(Identifier.withDefaultNamespace("item"));
+        new Block(BlockBehaviour.Properties.of().setId(ResourceKey.create(blocks, id)).strength(2.0F));
+        new Item(new Item.Properties().setId(ResourceKey.create(items, id)).stacksTo(4));"#,
+            &[],
+        ),
+        (
+            "R15NoIdBlock",
+            "        new Block(BlockBehaviour.Properties.of().strength(2.0F));",
+            &[BLOCK_INIT],
+        ),
+        (
+            "R15NoIdItem",
+            "        new Item(new Item.Properties().stacksTo(4));",
+            &[ITEM_INIT],
+        ),
+    ];
+    for (name, body, expected) in cases {
+        for stage in ["main", "neoforge"] {
+            let hs = run_case(name, stage, body);
+            let expected: Vec<(String, usize)> = expected
+                .iter()
+                .map(|call| ((*call).to_owned(), 1))
+                .collect();
+            assert_eq!(
+                hotspot_counts(&hs),
+                expected,
+                "R15 BL4 {name} [{stage}]: hs={hs}"
+            );
+            assert!(
+                hs["bridge_refusals"].as_array().unwrap().is_empty(),
+                "R15 BL4 {name} [{stage}]: nothing may be refused: {hs}"
+            );
+        }
+    }
+}
+
 fn run(command: &mut Command) {
     let output = command.output().unwrap();
     assert!(
