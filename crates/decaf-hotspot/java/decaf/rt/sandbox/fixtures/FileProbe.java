@@ -131,6 +131,20 @@ public final class FileProbe {
         }
     }
 
+    /**
+     * Realpack-r13: modernfix asks {@code Files.exists} of a file under the user's home, outside
+     * the modelled roots. The call is counted, but it only reads, so it changes no file: the
+     * config written and read back after it is still answered.
+     */
+    public static String outsideExists() throws Exception {
+        Files.exists(Path.of("/horizon/home/.minecraft/global/h6-fs-outside.properties"));
+        Path path = Path.of("config/h6-fs-outside.properties");
+        Files.writeString(path, "a=b");
+        try (var in = Files.newInputStream(path)) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
     public static String readerChars() throws Exception {
         Files.writeString(Path.of("config/h6-fs-chars.txt"), "xyz");
         try (var reader = new FileReader("config/h6-fs-chars.txt")) {

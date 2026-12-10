@@ -555,6 +555,20 @@ impl<H: Host> Runtime<'_, H> {
         {
             return OperandTier::JdkData;
         }
+        // Realpack-r13: a shared empty array (`<class>#empty`). decaf-hotspot's file model
+        // passes one for every option array a `Files` member takes (`sandbox.rs` `file()`),
+        // since HotSpot sends option arrays as text it cannot rebuild, and javac compiles an
+        // empty varargs call to the same `new LinkOption[0]`. It has no elements, and an
+        // array has no behaviour a mod could override, so a callee reads nothing from it
+        // beyond its length (0): it is JDK data, never a mod's object. Without this every
+        // counted `Files.exists(path)` outside the modelled roots (modernfix's
+        // `~/.minecraft/global/modernfix-global-mixins.properties`) was tier `Other`, set the
+        // file epoch from inside the model's own run, and the epoch leaked back to HotSpot,
+        // where it counted every later config read during Mixin selection
+        // (distanthorizons, packet-fixer, zfastnoise: docs/hotspot/fabric.md).
+        if host_array::array_key(value).is_some_and(host_array::is_shared_empty) {
+            return OperandTier::JdkData;
+        }
         if receiver
             && let Some(marker) = host_service::stream_marker(value)
                 .map(String::as_str)
@@ -910,5 +924,65 @@ mod tests {
         assert!(!counted_call_sets_epoch(&read, OperandTier::JdkData));
         assert!(counted_call_sets_epoch(&read, OperandTier::Other));
         assert_eq!(OperandTier::from_wire(7), OperandTier::Other);
+    }
+
+    /// Realpack-r13: decaf-hotspot's file model answers `Files.exists(path, LinkOption...)`
+    /// with a host `Path` and the shared empty `LinkOption[]`. Counted (the path is outside
+    /// the modelled roots), the call is file-inert and must not set the epoch; a writing
+    /// member given the very same operands still must.
+    #[test]
+    fn shared_empty_option_array_is_jdk_data_for_the_epoch() {
+        let exists = member(
+            "java/nio/file/Files",
+            "exists",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        );
+        let delete = member(
+            "java/nio/file/Files",
+            "deleteIfExists",
+            "(Ljava/nio/file/Path;)Z",
+        );
+        let path = Value::Host(HostRef::new(
+            HostKind::Path,
+            "/horizon/home/.minecraft/global/modernfix-global-mixins.properties",
+        ));
+        let empty = Value::Host(HostRef::new(
+            HostKind::UnknownArray,
+            "[Ljava/nio/file/LinkOption;#empty",
+        ));
+        NativeJar::default()
+            .with_persistent_runtime(&mut StdHost::new(), &[], |rt| {
+                let args = [path.clone(), empty.clone()];
+                assert_eq!(rt.io_call_tier(&exists, None, &args), OperandTier::JdkData);
+                rt.io_counted_call(&exists, None, &args);
+                assert!(
+                    !rt.io_file_unknown("/"),
+                    "a counted Files.exists set the file epoch"
+                );
+                // A non-inert counted call with a shared empty array still sets it.
+                let createdirs = member(
+                    "java/nio/file/Files",
+                    "createDirectories",
+                    "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+                );
+                let attrs = Value::Host(HostRef::new(
+                    HostKind::UnknownArray,
+                    "[Ljava/nio/file/attribute/FileAttribute;#empty",
+                ));
+                rt.io_counted_call(&createdirs, None, &[path.clone(), attrs]);
+                assert!(rt.io_file_unknown("/"), "a counted createDirectories set no epoch");
+                Ok(Value::Void)
+            })
+            .unwrap();
+        NativeJar::default()
+            .with_persistent_runtime(&mut StdHost::new(), &[], |rt| {
+                rt.io_counted_call(&delete, None, std::slice::from_ref(&path));
+                assert!(
+                    rt.io_file_unknown("/"),
+                    "a counted deleteIfExists set no epoch"
+                );
+                Ok(Value::Void)
+            })
+            .unwrap();
     }
 }

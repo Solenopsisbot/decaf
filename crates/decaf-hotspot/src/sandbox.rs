@@ -1931,6 +1931,20 @@ mod tests {
             ("writerAndReader", "héllobcd!", &[], Some(&[])),
             // Realpack-r13: a leading `./` on the file a stream constructor opens.
             ("leadingDot", "false|true|false|a=b", &[], Some(&[])),
+            // Realpack-r13: a counted `Files.exists` outside the roots (the shared empty
+            // `LinkOption[]` the model passes is JDK data) sets no epoch.
+            (
+                "outsideExists",
+                "a=b",
+                &[(
+                    "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                    1,
+                )],
+                Some(&[(
+                    "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                    1,
+                )]),
+            ),
             ("readerChars", "xtrue", &[], Some(&[])),
             ("channelOutput", "a=1\nb", &[], Some(&[])),
             ("channelInput", "chan-1", &[], Some(&[])),
