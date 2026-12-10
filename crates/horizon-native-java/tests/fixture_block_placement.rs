@@ -145,8 +145,12 @@ fn sources() -> Vec<(&'static str, &'static str)> {
             "package net.minecraft.core; public class BlockPos { public int getX(){return 0;} public int getY(){return 0;} public int getZ(){return 0;} }",
         ),
         (
+            "net/minecraft/world/level/block/state/BlockBehaviour.java",
+            "package net.minecraft.world.level.block.state; public abstract class BlockBehaviour { public static class Properties { public static Properties of() { return new Properties(); } } }",
+        ),
+        (
             "net/minecraft/world/level/block/Block.java",
-            "package net.minecraft.world.level.block; import net.minecraft.world.level.block.state.*; import net.minecraft.world.level.block.state.properties.*; public class Block { public BlockState defaultBlockState(){return new BlockState();} protected void createBlockStateDefinition(StateDefinition.Builder<Block,BlockState> b){} public BlockState getStateForPlacement(net.minecraft.world.item.context.BlockPlaceContext c){return null;} }",
+            "package net.minecraft.world.level.block; import net.minecraft.world.level.block.state.*; import net.minecraft.world.level.block.state.properties.*; public class Block { public Block(BlockBehaviour.Properties p){} public BlockState defaultBlockState(){return new BlockState();} protected void createBlockStateDefinition(StateDefinition.Builder<Block,BlockState> b){} public BlockState getStateForPlacement(net.minecraft.world.item.context.BlockPlaceContext c){return null;} }",
         ),
         (
             "net/minecraft/world/level/block/Blocks.java",
@@ -154,15 +158,15 @@ fn sources() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "demo/PlacementBlock.java",
-            "package demo; import net.minecraft.core.*; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; import net.minecraft.world.level.block.state.properties.*; import net.minecraft.world.item.context.*; public class PlacementBlock extends Block { public static final EnumProperty<Direction> FACING=BlockStateProperties.HORIZONTAL_FACING; @Override protected void createBlockStateDefinition(StateDefinition.Builder<Block,BlockState> b){b.add(FACING);} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { c.getHand(); if (!c.canPlace()) return null; return defaultBlockState().setValue(FACING, c.getHorizontalDirection().getOpposite()); } }",
+            "package demo; import net.minecraft.core.*; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; import net.minecraft.world.level.block.state.properties.*; import net.minecraft.world.item.context.*; public class PlacementBlock extends Block { public static final EnumProperty<Direction> FACING=BlockStateProperties.HORIZONTAL_FACING; public PlacementBlock(){super(BlockBehaviour.Properties.of());} @Override protected void createBlockStateDefinition(StateDefinition.Builder<Block,BlockState> b){b.add(FACING);} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { c.getHand(); if (!c.canPlace()) return null; return defaultBlockState().setValue(FACING, c.getHorizontalDirection().getOpposite()); } }",
         ),
         (
             "demo/StonePlacingBlock.java",
-            "package demo; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; import net.minecraft.world.item.context.*; public class StonePlacingBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return Blocks.STONE.defaultBlockState(); } }",
+            "package demo; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; import net.minecraft.world.item.context.*; public class StonePlacingBlock extends Block { public StonePlacingBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return Blocks.STONE.defaultBlockState(); } }",
         ),
         (
             "demo/UnregisteredPlacingBlock.java",
-            "package demo; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; import net.minecraft.world.item.context.*; public class UnregisteredPlacingBlock extends Block { private static final Block UNREGISTERED = new Block(); @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return UNREGISTERED.defaultBlockState(); } }",
+            "package demo; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; import net.minecraft.world.item.context.*; public class UnregisteredPlacingBlock extends Block { private static final Block UNREGISTERED = new Block(BlockBehaviour.Properties.of()); public UnregisteredPlacingBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return UNREGISTERED.defaultBlockState(); } }",
         ),
         // #635: what a placement leaves behind. `KeepingBlock` keeps its
         // context, the `Direction[]` it answered and its hand item in
@@ -175,11 +179,11 @@ fn sources() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "demo/KeepingBlock.java",
-            "package demo; import java.util.ArrayList; import java.util.List; import net.minecraft.core.Direction; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.Block; import net.minecraft.world.level.block.state.BlockState; public class KeepingBlock extends Block { public static BlockPlaceContext KEPT; public static Direction[] KEPT_DIRS; public static Object KEPT_ITEM; public static final List<BlockPlaceContext> SEEN = new ArrayList<>(); @Override public BlockState getStateForPlacement(BlockPlaceContext c) { KEPT = c; SEEN.add(c); KEPT_DIRS = c.getNearestLookingDirections(); KEPT_ITEM = c.getItemInHand(); return defaultBlockState(); } }",
+            "package demo; import java.util.ArrayList; import java.util.List; import net.minecraft.core.Direction; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.Block; import net.minecraft.world.level.block.state.BlockBehaviour; import net.minecraft.world.level.block.state.BlockState; public class KeepingBlock extends Block { public static BlockPlaceContext KEPT; public static Direction[] KEPT_DIRS; public static Object KEPT_ITEM; public static final List<BlockPlaceContext> SEEN = new ArrayList<>(); public KeepingBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { KEPT = c; SEEN.add(c); KEPT_DIRS = c.getNearestLookingDirections(); KEPT_ITEM = c.getItemInHand(); return defaultBlockState(); } }",
         ),
         (
             "demo/ThrowingBlock.java",
-            "package demo; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.Block; import net.minecraft.world.level.block.state.BlockState; public class ThrowingBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { c.getNearestLookingDirections(); throw new IllegalStateException(\"refused mid-placement\"); } }",
+            "package demo; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.Block; import net.minecraft.world.level.block.state.BlockBehaviour; import net.minecraft.world.level.block.state.BlockState; public class ThrowingBlock extends Block { public ThrowingBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { c.getNearestLookingDirections(); throw new IllegalStateException(\"refused mid-placement\"); } }",
         ),
         (
             "demo/LifetimeProbe.java",

@@ -4887,19 +4887,18 @@ public class T4Mod {
     );
 }
 
-/// R12 B2 (Fabric + NeoForge live on HotSpot with `ShimGen --full`):
-/// 1. `new ItemStackTemplate(standalone, 1, DataComponentPatch.EMPTY).item()` preserves the exact
-///    unbound standalone `Holder$Reference` (`same=true`, `!isBound()`, `is(standalone)`,
-///    `!is(Items.STONE.builtInRegistryHolder())`, `withCount(2).item() == standalone`), and
-///    `tpl.create()` throws `NullPointerException("Components not bound yet")`.
-/// 2. `new ItemStackTemplate(Holder.direct(Items.STONE), 1, DataComponentPatch.EMPTY).item()`
-///    preserves the exact `Holder$Direct` (`same=true`, `instanceof Holder.Direct`,
-///    `is(direct)`, `!is(Items.STONE.builtInRegistryHolder())`, `withCount(2).item() == direct`).
-/// 3. `new ItemStack(standalone)` throws `NullPointerException("Components not bound yet")`.
-/// 4. `new ItemStack(Holder.direct(Items.STONE))` is COUNTED (never silently returns a bound
-///    `Holder$Reference`).
+/// R13 regressions (Fabric + NeoForge live on HotSpot with `ShimGen --full`):
+/// - B1/B2: narrow main case (bound canonical `Holder$Reference` + non-null patch) succeeds on
+///   both loaders; `Holder.direct(AIR)`, `createStandAlone`, null patch, NeoForge extra
+///   `ItemStackTemplate` constructors, and `ItemStack(direct|standalone)` are all counted/refused.
+/// - Item 2 (`<init>` fallback): unmodelled game constructor (`new Vec2(1f, 2f)`) is counted/refused.
+/// - B3: cross-representation `ItemStackTemplate.equals` (`HostKind::ItemStackTemplate` vs
+///   `HostKind::JarObject`) is counted/refused, never returning `false`.
+/// - B4: 3-arg `Predicate` `PayloadTypeRegistry.register` is counted/refused on Fabric.
+/// - B5: NeoForge `DeferredHolder.equals(Holder$Reference)` is symmetric: `false` on distinct
+///   known keys, counted/refused on same key in both directions.
 #[test]
-fn r12_b2_hotspot_item_stack_template_and_stack_holder_preservation_both_loaders() {
+fn r13_b1_b2_b3_b4_b5_init_hotspot_regression_both_loaders() {
     let s = surface();
     let base_api: Vec<(String, String)> = vec![
         (
@@ -4920,11 +4919,17 @@ public class ResourceKey<T> {
             .into(),
         ),
         (
+            "net/minecraft/core/Registry.java".into(),
+            "package net.minecraft.core; public interface Registry<T> {}".into(),
+        ),
+        (
             "net/minecraft/core/registries/Registries.java".into(),
             r#"package net.minecraft.core.registries;
+import net.minecraft.core.Registry;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.Item;
 public final class Registries {
-    public static final ResourceKey<Object> ITEM = null;
+    public static final ResourceKey<Registry<Item>> ITEM = null;
 }"#
             .into(),
         ),
@@ -4954,6 +4959,7 @@ public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
         @Override public boolean isBound() { throw new AssertionError(); }
         @Override public Optional<ResourceKey<T>> unwrapKey() { throw new AssertionError(); }
         public ResourceKey<T> key() { throw new AssertionError(); }
+        @Override public boolean equals(Object other) { throw new AssertionError(); }
     }
 }"#
             .into(),
@@ -5014,12 +5020,20 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponentPatch;
 public record ItemStackTemplate(Holder<Item> item, int count, DataComponentPatch components) {
     public ItemStackTemplate(Item item) { this(item.builtInRegistryHolder(), 1, DataComponentPatch.EMPTY); }
+    public ItemStackTemplate(Item item, int count) { this(item.builtInRegistryHolder(), count, DataComponentPatch.EMPTY); }
+    public ItemStackTemplate(Item item, int count, DataComponentPatch components) { this(item.builtInRegistryHolder(), count, components); }
+    public ItemStackTemplate(Holder<Item> item) { this(item, 1, DataComponentPatch.EMPTY); }
+    public static ItemStackTemplate fromNonEmptyStack(ItemStack stack) { throw new AssertionError(); }
     public Holder<Item> typeHolder() { throw new AssertionError(); }
     public ItemStackTemplate withCount(int count) { throw new AssertionError(); }
     public boolean is(Holder<Item> holder) { throw new AssertionError(); }
     public ItemStack create() { throw new AssertionError(); }
 }"#
             .into(),
+        ),
+        (
+            "net/minecraft/world/phys/Vec2.java".into(),
+            "package net.minecraft.world.phys; public class Vec2 { public Vec2(float x, float y) {} }".into(),
         ),
         (
             "net/fabricmc/api/ModInitializer.java".into(),
@@ -5030,52 +5044,66 @@ public record ItemStackTemplate(Holder<Item> item, int count, DataComponentPatch
             "net/neoforged/fml/common/Mod.java".into(),
             "package net.neoforged.fml.common; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Mod { String value(); }".into(),
         ),
+        (
+            "net/neoforged/neoforge/registries/DeferredHolder.java".into(),
+            "package net.neoforged.neoforge.registries; import net.minecraft.core.Holder; public class DeferredHolder<R, T extends R> extends Holder.Reference<R> { public T get() { throw new AssertionError(); } }".into(),
+        ),
+        (
+            "net/neoforged/neoforge/registries/DeferredRegister.java".into(),
+            r#"package net.neoforged.neoforge.registries;
+import java.util.function.Supplier;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.ResourceKey;
+public class DeferredRegister<T> {
+    public static <T> DeferredRegister<T> create(ResourceKey<? extends Registry<T>> key, String namespace) { throw new AssertionError(); }
+    public <I extends T> DeferredHolder<T, I> register(String name, Supplier<? extends I> sup) { throw new AssertionError(); }
+}"#
+            .into(),
+        ),
+        (
+            "net/minecraft/network/protocol/common/custom/CustomPacketPayload.java".into(),
+            "package net.minecraft.network.protocol.common.custom; import net.minecraft.resources.Identifier; public interface CustomPacketPayload { record Type<T extends CustomPacketPayload>(Identifier id) {} record TypeAndCodec<B, T extends CustomPacketPayload>(Type<T> type, Object codec) {} }".into(),
+        ),
+        (
+            "net/minecraft/network/codec/StreamCodec.java".into(),
+            "package net.minecraft.network.codec; public interface StreamCodec<B, V> {}".into(),
+        ),
+        (
+            "net/minecraft/network/codec/ByteBufCodecs.java".into(),
+            "package net.minecraft.network.codec; public interface ByteBufCodecs { StreamCodec<Object, Integer> VAR_INT = null; }".into(),
+        ),
+        (
+            "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry.java".into(),
+            r#"package net.fabricmc.fabric.api.networking.v1;
+import java.util.function.Predicate;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+public interface PayloadTypeRegistry<B> {
+    static PayloadTypeRegistry<Object> serverboundPlay() { throw new AssertionError(); }
+    <T extends CustomPacketPayload> CustomPacketPayload.TypeAndCodec<B, T> register(CustomPacketPayload.Type<T> type, StreamCodec<B, T> codec);
+    <T extends CustomPacketPayload> CustomPacketPayload.TypeAndCodec<B, T> register(CustomPacketPayload.Type<T> type, StreamCodec<B, T> codec, Predicate<Object> pred);
+}"#
+            .into(),
+        ),
     ];
 
-    let probe_body = r#"
+    // 1. Main case (bound canonical Holder$Reference + non-null EMPTY patch) stays exact & clean
+    // on BOTH Fabric and NeoForge.
+    let main_body = r#"
         ResourceKey<Item> stoneKey = ResourceKey.create(
             Registries.ITEM, Identifier.withDefaultNamespace("stone"));
         Holder.Reference<Item> standalone = Holder.Reference.createStandAlone(null, stoneKey);
         Holder<Item> direct = Holder.direct(Items.STONE);
         Holder.Reference<Item> stoneBound = Items.STONE.builtInRegistryHolder();
 
-        // 1. ItemStackTemplate(standalone, 1, EMPTY) preserves exact standalone handle.
-        ItemStackTemplate tplS = new ItemStackTemplate(standalone, 1, DataComponentPatch.EMPTY);
-        Holder<Item> gotS = tplS.item();
-        check(gotS == standalone, "standalone template.item() == standalone");
-        check(tplS.typeHolder() == standalone, "standalone template.typeHolder() == standalone");
-        check(!gotS.isBound(), "standalone template.item().isBound() == false");
-        check(gotS.getClass() == Holder.Reference.class, "standalone exact class");
-        check(tplS.is(standalone), "standalone template.is(standalone)");
-        check(!tplS.is(stoneBound), "standalone template.!is(stoneBound)");
-        boolean createThrew = false;
-        try {
-            tplS.create();
-        } catch (NullPointerException e) {
-            createThrew = "Components not bound yet".equals(e.getMessage());
-        }
-        check(createThrew, "standalone template.create() must throw NPE(Components not bound yet)");
+        ItemStackTemplate tpl = new ItemStackTemplate(stoneBound, 2, DataComponentPatch.EMPTY);
+        check(tpl.item() == stoneBound, "bound template.item() == stoneBound");
+        check(tpl.typeHolder() == stoneBound, "bound template.typeHolder() == stoneBound");
+        check(tpl.count() == 2, "bound template.count() == 2");
+        check(tpl.is(stoneBound), "bound template.is(stoneBound)");
+        check(!tpl.is(standalone), "bound template.!is(standalone)");
+        check(!tpl.is(direct), "bound template.!is(direct)");
 
-        // 2. ItemStackTemplate(Holder.direct(Items.STONE), 1, EMPTY) preserves exact Direct handle.
-        ItemStackTemplate tplD = new ItemStackTemplate(direct, 1, DataComponentPatch.EMPTY);
-        Holder<Item> gotD = tplD.item();
-        check(gotD == direct, "direct template.item() == direct");
-        check(tplD.typeHolder() == direct, "direct template.typeHolder() == direct");
-        check(gotD instanceof Holder.Direct, "direct template.item() instanceof Holder$Direct");
-        check(gotD.getClass() == Holder.Direct.class, "direct exact class");
-        check(tplD.is(direct), "direct template.is(direct)");
-        check(!tplD.is(stoneBound), "direct template.!is(stoneBound)");
-
-        // 3. new ItemStack(standalone) throws NPE("Components not bound yet").
-        boolean stackThrew = false;
-        try {
-            new ItemStack(standalone);
-        } catch (NullPointerException e) {
-            stackThrew = "Components not bound yet".equals(e.getMessage());
-        }
-        check(stackThrew, "new ItemStack(standalone) must throw NPE(Components not bound yet)");
-
-        // 4. ItemStack.is(Holder) compares by identity (false for standalone/direct).
         ItemStack stoneStack = new ItemStack(Items.STONE);
         check(stoneStack.is(stoneBound), "stoneStack.is(stoneBound)");
         check(!stoneStack.is(standalone), "stoneStack.!is(standalone)");
@@ -5083,138 +5111,263 @@ public record ItemStackTemplate(Holder<Item> item, int count, DataComponentPatch
     "#;
 
     let (api_classes, shims_jar, facts) =
-        build_full_shim_surface(s, "r12-b2-holders", &[], &base_api);
+        build_full_shim_surface(s, "r13-regressions", &[], &base_api);
 
-    // Run on BOTH Fabric ("main") and NeoForge ("neoforge").
-    let fab_jar = build_mod_jar_with_cp(
-        &s.dir.join("r12-b2-holders"),
-        "r12_b2_fab",
-        std::slice::from_ref(&api_classes),
-        "fabric",
-        "probe/R12B2Fab.java",
-        &format!(
-            r#"package probe;
+    let run_case = |name: &str, stage: &str, body: &str| {
+        let (class_name, src) = if stage == "main" {
+            (
+                format!("probe/{name}Fab.java"),
+                format!(
+                    r#"package probe;
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponentPatch;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.*;
-public class R12B2Fab implements ModInitializer {{
+import net.minecraft.world.phys.Vec2;
+public class {name}Fab implements ModInitializer {{
     static void check(boolean ok, String msg) {{
         if (!ok) throw new IllegalStateException("assertion failed: " + msg);
     }}
     @Override public void onInitialize() {{
-        {probe_body}
+        {body}
     }}
 }}"#
-        ),
-    );
-    let nf_jar = build_mod_jar_with_cp(
-        &s.dir.join("r12-b2-holders"),
-        "r12_b2_nf",
-        std::slice::from_ref(&api_classes),
-        "neoforge",
-        "probe/R12B2Nf.java",
-        &format!(
-            r#"package probe;
+                ),
+            )
+        } else {
+            (
+                format!("probe/{name}Nf.java"),
+                format!(
+                    r#"package probe;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponentPatch;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.*;
+import net.minecraft.world.phys.Vec2;
 import net.neoforged.fml.common.Mod;
-@Mod("r12_b2_nf")
-public class R12B2Nf {{
+import net.neoforged.neoforge.registries.DeferredHolder;
+import net.neoforged.neoforge.registries.DeferredRegister;
+@Mod("{mod_id}")
+public class {name}Nf {{
     static void check(boolean ok, String msg) {{
         if (!ok) throw new IllegalStateException("assertion failed: " + msg);
     }}
-    public R12B2Nf() {{
-        {probe_body}
+    public {name}Nf() {{
+        {body}
     }}
-}}"#
-        ),
-    );
-    for (stage, jar) in [("main", &fab_jar), ("neoforge", &nf_jar)] {
-        let hs = run_hotspot_full(
+}}"#,
+                    mod_id = name.to_ascii_lowercase()
+                ),
+            )
+        };
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("r13-regressions"),
+            &format!("{}_{}", name.to_ascii_lowercase(), stage),
+            std::slice::from_ref(&api_classes),
+            if stage == "main" {
+                "fabric"
+            } else {
+                "neoforge"
+            },
+            &class_name,
+            &src,
+        );
+        run_hotspot_full(
             s,
             stage,
             &facts,
             &[s.dir.join("runtime"), shims_jar.clone()],
             "-Ddecaf.rewrite.cache=off",
-            jar,
-        );
+            &jar,
+        )
+    };
+
+    for stage in ["main", "neoforge"] {
+        let hs = run_case("R13Main", stage, main_body);
         assert_eq!(
             hs["failed"],
             serde_json::json!([]),
-            "R12 B2 [{stage}] failed: {hs}"
+            "R13 main [{stage}]: {hs}"
         );
         assert!(
             hotspot_counts(&hs).is_empty(),
-            "R12 B2 [{stage}] counted unexpectedly: {:?}\nhs={hs}",
+            "R13 main [{stage}] counted unexpectedly: {:?}\nhs={hs}",
             hotspot_counts(&hs)
         );
     }
 
-    // Separate probe: new ItemStack(Holder.direct(Items.STONE)) must be COUNTED (never silently
-    // return a bound Holder$Reference with 0 counts) on BOTH Fabric and NeoForge.
-    let fab_direct_jar = build_mod_jar_with_cp(
-        &s.dir.join("r12-b2-holders"),
-        "r12_b2_fab_direct",
-        std::slice::from_ref(&api_classes),
-        "fabric",
-        "probe/R12B2FabDirect.java",
-        r#"package probe;
-import net.fabricmc.api.ModInitializer;
-import net.minecraft.core.Holder;
-import net.minecraft.world.item.*;
-public class R12B2FabDirect implements ModInitializer {
-    @Override public void onInitialize() {
-        Holder<Item> direct = Holder.direct(Items.STONE);
-        ItemStack st = new ItemStack(direct);
-        if (st.getItemHolder() == Items.STONE.builtInRegistryHolder()) {
-            throw new IllegalStateException("DirectHolder corrupted to bound Reference");
+    // 2. Round 13 B1/B2, Item #2 (<init> fallback), B3 (cross-representation equals):
+    // Every one of these probes MUST be counted/refused on BOTH Fabric and NeoForge HotSpot
+    // (never silently ran-clean, never returning false for equal cross-representation templates).
+    let counted_cases: &[(&str, &str)] = &[
+        (
+            "R13B1DirectAir",
+            r#"new ItemStackTemplate(Holder.direct(Items.AIR), 1, DataComponentPatch.EMPTY);"#,
+        ),
+        (
+            "R13B1Standalone",
+            r#"
+            ResourceKey<Item> k = ResourceKey.create(Registries.ITEM, Identifier.withDefaultNamespace("stone"));
+            new ItemStackTemplate(Holder.Reference.createStandAlone(null, k), 1, DataComponentPatch.EMPTY);
+            "#,
+        ),
+        (
+            "R13B1NullPatch",
+            r#"new ItemStackTemplate(Items.STONE.builtInRegistryHolder(), 1, null);"#,
+        ),
+        (
+            "R13B1NfExtra",
+            r#"new ItemStackTemplate(Items.STONE, 2, DataComponentPatch.EMPTY);"#,
+        ),
+        (
+            "R13B2StackDirect",
+            r#"new ItemStack(Holder.direct(Items.STONE));"#,
+        ),
+        (
+            "R13B2StackStandalone",
+            r#"
+            ResourceKey<Item> k = ResourceKey.create(Registries.ITEM, Identifier.withDefaultNamespace("stone"));
+            new ItemStack(Holder.Reference.createStandAlone(null, k));
+            "#,
+        ),
+        ("R13InitFallback", r#"new Vec2(1.0f, 2.0f);"#),
+        (
+            "R13B3CrossEq",
+            r#"
+            ItemStackTemplate fromStack = ItemStackTemplate.fromNonEmptyStack(new ItemStack(Items.STONE));
+            ItemStackTemplate fromNew = new ItemStackTemplate(Items.STONE, 1);
+            if (!fromStack.equals(fromNew)) {
+                throw new IllegalStateException("B3 cross-representation equals returned false instead of counting");
+            }
+            "#,
+        ),
+    ];
+    for (name, body) in counted_cases {
+        for stage in ["main", "neoforge"] {
+            let hs = run_case(name, stage, body);
+            let counts = hotspot_counts(&hs);
+            let bridge_refusals = hs["bridge_refusals"].as_array().unwrap();
+            let failed = hs["failed"].as_array().unwrap();
+            if *name == "R13B3CrossEq" {
+                // `HostKind::ItemStackTemplate` is outside the HotSpot exact-shim allow-list,
+                // so `fromNonEmptyStack` refuses at bridge encoding (`bridge_refusals`) or, if
+                // ever added to the allow-list, `equals` counts in `unknown_host_calls`.
+                assert!(
+                    !counts.is_empty() || !bridge_refusals.is_empty(),
+                    "{name} [{stage}] MUST count or refuse at bridge, got ran-clean: {hs}"
+                );
+            } else {
+                assert!(
+                    !counts.is_empty(),
+                    "{name} [{stage}] MUST increment unknown_host_calls, got 0 counts: {hs}"
+                );
+            }
+            assert!(
+                !failed
+                    .iter()
+                    .any(|f| f.as_str().unwrap_or("").contains("assertion failed")
+                        || f.as_str().unwrap_or("").contains("B3 cross-representation")),
+                "{name} [{stage}] threw an assertion instead of counting/refusing: {hs}"
+            );
         }
     }
-}"#,
-    );
-    let nf_direct_jar = build_mod_jar_with_cp(
-        &s.dir.join("r12-b2-holders"),
-        "r12_b2_nf_direct",
-        &[api_classes],
-        "neoforge",
-        "probe/R12B2NfDirect.java",
-        r#"package probe;
-import net.minecraft.core.Holder;
-import net.minecraft.world.item.*;
-import net.neoforged.fml.common.Mod;
-@Mod("r12_b2_nf_direct")
-public class R12B2NfDirect {
-    public R12B2NfDirect() {
-        Holder<Item> direct = Holder.direct(Items.STONE);
-        ItemStack st = new ItemStack(direct);
-        if (st.getItemHolder() == Items.STONE.builtInRegistryHolder()) {
-            throw new IllegalStateException("DirectHolder corrupted to bound Reference");
-        }
-    }
-}"#,
-    );
-    for (stage, jar) in [("main", &fab_direct_jar), ("neoforge", &nf_direct_jar)] {
-        let hs = run_hotspot_full(
-            s,
-            stage,
-            &facts,
-            &[s.dir.join("runtime"), shims_jar.clone()],
-            "-Ddecaf.rewrite.cache=off",
-            jar,
+
+    // 3. Round 13 B4 (Fabric): 3-arg Predicate PayloadTypeRegistry.register must be counted.
+    {
+        let hs = run_case(
+            "R13B4Pred",
+            "main",
+            r#"
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            var t = new CustomPacketPayload.Type(Identifier.fromNamespaceAndPath("demo", "pred"));
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            PayloadTypeRegistry reg = PayloadTypeRegistry.serverboundPlay();
+            reg.register(t, ByteBufCodecs.VAR_INT, o -> true);
+            "#,
         );
-        let counts = hotspot_counts(&hs);
-        let failed = hs["failed"].as_array().unwrap();
         assert!(
-            !counts.is_empty() || !failed.is_empty(),
-            "R12 B2 [{stage}]: new ItemStack(Holder.direct(Items.STONE)) must be counted/refused, never ran-clean: {hs}"
+            !hotspot_counts(&hs).is_empty(),
+            "R13 B4 3-arg Predicate PayloadTypeRegistry.register must be counted: {hs}"
+        );
+    }
+
+    // 4. Round 13 B5 (NeoForge): DeferredHolder.equals(Holder$Reference) for same key must be
+    // counted symmetrically (never silent `false`); distinct keys stay `false` cleanly.
+    {
+        let hs_distinct = run_case(
+            "R13B5Distinct",
+            "neoforge",
+            r#"
+            DeferredRegister<Item> dr = DeferredRegister.create(Registries.ITEM, "minecraft");
+            DeferredHolder<Item, Item> dhStone = dr.register("stone", () -> Items.STONE);
+            ResourceKey<Item> dirtKey = ResourceKey.create(Registries.ITEM, Identifier.withDefaultNamespace("dirt"));
+            Holder.Reference<Item> refDirt = Holder.Reference.createStandAlone(null, dirtKey);
+            check(!dhStone.equals(refDirt), "distinct dh.equals(ref) == false");
+            check(!refDirt.equals(dhStone), "distinct ref.equals(dh) == false");
+            "#,
+        );
+        assert_eq!(
+            hs_distinct["failed"],
+            serde_json::json!([]),
+            "R13 B5 distinct: {hs_distinct}"
+        );
+        assert!(
+            hotspot_counts(&hs_distinct).is_empty(),
+            "R13 B5 distinct counted unexpectedly: {hs_distinct}"
+        );
+
+        let hs_same_lr = run_case(
+            "R13B5SameLR",
+            "neoforge",
+            r#"
+            DeferredRegister<Item> dr = DeferredRegister.create(Registries.ITEM, "minecraft");
+            DeferredHolder<Item, Item> dhStone = dr.register("stone", () -> Items.STONE);
+            ResourceKey<Item> stoneKey = ResourceKey.create(Registries.ITEM, Identifier.withDefaultNamespace("stone"));
+            Holder.Reference<Item> refStone = Holder.Reference.createStandAlone(null, stoneKey);
+            boolean unused = dhStone.equals(refStone);
+            "#,
+        );
+        assert_eq!(
+            hs_same_lr["failed"],
+            serde_json::json!([]),
+            "R13 B5 same-key dh.equals(ref) failed: {hs_same_lr}"
+        );
+        assert!(
+            hotspot_counts(&hs_same_lr)
+                .iter()
+                .any(|(k, n)| k.ends_with("#equals(Ljava/lang/Object;)Z") && *n >= 1),
+            "R13 B5 same-key dh.equals(ref) must count equals: {hs_same_lr}"
+        );
+
+        let hs_same_rl = run_case(
+            "R13B5SameRL",
+            "neoforge",
+            r#"
+            DeferredRegister<Item> dr = DeferredRegister.create(Registries.ITEM, "minecraft");
+            DeferredHolder<Item, Item> dhStone = dr.register("stone", () -> Items.STONE);
+            ResourceKey<Item> stoneKey = ResourceKey.create(Registries.ITEM, Identifier.withDefaultNamespace("stone"));
+            Holder.Reference<Item> refStone = Holder.Reference.createStandAlone(null, stoneKey);
+            boolean unused = refStone.equals(dhStone);
+            "#,
+        );
+        assert_eq!(
+            hs_same_rl["failed"],
+            serde_json::json!([]),
+            "R13 B5 same-key ref.equals(dh) failed: {hs_same_rl}"
+        );
+        assert!(
+            hotspot_counts(&hs_same_rl)
+                .iter()
+                .any(|(k, n)| k.ends_with("#equals(Ljava/lang/Object;)Z") && *n >= 1),
+            "R13 B5 same-key ref.equals(dh) must count equals: {hs_same_rl}"
         );
     }
 }

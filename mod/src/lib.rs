@@ -5452,8 +5452,12 @@ mod tests {
                 "package net.minecraft.world.entity.player; public class Player { public boolean isCreative(){return false;} }",
             ),
             (
+                "net/minecraft/world/level/block/state/BlockBehaviour.java",
+                "package net.minecraft.world.level.block.state; public abstract class BlockBehaviour { public static class Properties { public static Properties of() { return new Properties(); } } }",
+            ),
+            (
                 "net/minecraft/world/level/block/Block.java",
-                "package net.minecraft.world.level.block; import net.minecraft.world.level.block.state.BlockState; import net.minecraft.world.item.context.BlockPlaceContext; public class Block { public BlockState defaultBlockState(){return new BlockState();} public BlockState getStateForPlacement(BlockPlaceContext c){return defaultBlockState();} }",
+                "package net.minecraft.world.level.block; import net.minecraft.world.level.block.state.*; import net.minecraft.world.item.context.BlockPlaceContext; public class Block { public Block(BlockBehaviour.Properties p){} public BlockState defaultBlockState(){return new BlockState();} public BlockState getStateForPlacement(BlockPlaceContext c){return defaultBlockState();} }",
             ),
             (
                 "net/minecraft/world/level/block/Blocks.java",
@@ -5461,46 +5465,46 @@ mod tests {
             ),
             (
                 "demoprobe/StoneBlock.java",
-                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class StoneBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return Blocks.STONE.defaultBlockState(); } }",
+                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; public class StoneBlock extends Block { public StoneBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return Blocks.STONE.defaultBlockState(); } }",
             ),
             (
                 "demoprobe/UnregisteredBlock.java",
-                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class UnregisteredBlock extends Block { private static final Block UNREGISTERED = new Block(); @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return UNREGISTERED.defaultBlockState(); } }",
+                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; public class UnregisteredBlock extends Block { private static final Block UNREGISTERED = new Block(BlockBehaviour.Properties.of()); public UnregisteredBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return UNREGISTERED.defaultBlockState(); } }",
             ),
             (
                 "demoprobe/MissingEngineBlock.java",
-                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class MissingEngineBlock extends Block { public static final Block TARGET = new Block(); @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return TARGET.defaultBlockState(); } }",
+                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; public class MissingEngineBlock extends Block { public static final Block TARGET = new Block(BlockBehaviour.Properties.of()); public MissingEngineBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return TARGET.defaultBlockState(); } }",
             ),
             (
                 "demoprobe/PlayerDependentBlock.java",
-                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class PlayerDependentBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { if (c.isSecondaryUseActive()) { return Blocks.STONE.defaultBlockState(); } return defaultBlockState(); } }",
+                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; public class PlayerDependentBlock extends Block { public PlayerDependentBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { if (c.isSecondaryUseActive()) { return Blocks.STONE.defaultBlockState(); } return defaultBlockState(); } }",
             ),
             (
                 "demoprobe/RefusingBlock.java",
-                "package demoprobe; import net.minecraft.core.Direction; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class RefusingBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getClickedFace() == Direction.DOWN ? null : defaultBlockState(); } }",
+                "package demoprobe; import net.minecraft.core.Direction; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; public class RefusingBlock extends Block { public RefusingBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getClickedFace() == Direction.DOWN ? null : defaultBlockState(); } }",
             ),
             // One block per placer-dependent `BlockPlaceContext` question, each answering a
             // different vanilla block for each answer it can get (no enum `switch`, which would
             // need a synthetic `$1` class in the jar).
             (
                 "demoprobe/HorizontalBlock.java",
-                "package demoprobe; import net.minecraft.core.Direction; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class HorizontalBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { Direction d = c.getHorizontalDirection(); if (d == Direction.NORTH) return Blocks.STONE.defaultBlockState(); if (d == Direction.SOUTH) return Blocks.DIRT.defaultBlockState(); if (d == Direction.EAST) return Blocks.GRANITE.defaultBlockState(); if (d == Direction.WEST) return Blocks.DIORITE.defaultBlockState(); return null; } }",
+                "package demoprobe; import net.minecraft.core.Direction; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; public class HorizontalBlock extends Block { public HorizontalBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { Direction d = c.getHorizontalDirection(); if (d == Direction.NORTH) return Blocks.STONE.defaultBlockState(); if (d == Direction.SOUTH) return Blocks.DIRT.defaultBlockState(); if (d == Direction.EAST) return Blocks.GRANITE.defaultBlockState(); if (d == Direction.WEST) return Blocks.DIORITE.defaultBlockState(); return null; } }",
             ),
             (
                 "demoprobe/PlayerProbeBlock.java",
-                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class PlayerProbeBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getPlayer() == null ? Blocks.DIRT.defaultBlockState() : Blocks.STONE.defaultBlockState(); } }",
+                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; public class PlayerProbeBlock extends Block { public PlayerProbeBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getPlayer() == null ? Blocks.DIRT.defaultBlockState() : Blocks.STONE.defaultBlockState(); } }",
             ),
             (
                 "demoprobe/PlayerCallBlock.java",
-                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class PlayerCallBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getPlayer().isCreative() ? Blocks.STONE.defaultBlockState() : defaultBlockState(); } }",
+                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; public class PlayerCallBlock extends Block { public PlayerCallBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getPlayer().isCreative() ? Blocks.STONE.defaultBlockState() : defaultBlockState(); } }",
             ),
             (
                 "demoprobe/VerticalBlock.java",
-                "package demoprobe; import net.minecraft.core.Direction; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class VerticalBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getNearestLookingVerticalDirection() == Direction.UP ? Blocks.STONE.defaultBlockState() : Blocks.DIRT.defaultBlockState(); } }",
+                "package demoprobe; import net.minecraft.core.Direction; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; public class VerticalBlock extends Block { public VerticalBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getNearestLookingVerticalDirection() == Direction.UP ? Blocks.STONE.defaultBlockState() : Blocks.DIRT.defaultBlockState(); } }",
             ),
             (
                 "demoprobe/ReplaceBlock.java",
-                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class ReplaceBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { if (c.replacingClickedOnBlock()) return c.canPlace() ? Blocks.STONE.defaultBlockState() : Blocks.GRANITE.defaultBlockState(); return c.canPlace() ? Blocks.DIRT.defaultBlockState() : Blocks.DIORITE.defaultBlockState(); } }",
+                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; public class ReplaceBlock extends Block { public ReplaceBlock(){super(BlockBehaviour.Properties.of());} @Override public BlockState getStateForPlacement(BlockPlaceContext c) { if (c.replacingClickedOnBlock()) return c.canPlace() ? Blocks.STONE.defaultBlockState() : Blocks.GRANITE.defaultBlockState(); return c.canPlace() ? Blocks.DIRT.defaultBlockState() : Blocks.DIORITE.defaultBlockState(); } }",
             ),
             (
                 "demoprobe/Main.java",

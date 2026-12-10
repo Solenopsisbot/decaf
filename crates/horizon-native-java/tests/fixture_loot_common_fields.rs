@@ -129,8 +129,10 @@ fn fields(fixture: &Fixture, class: &str) -> (String, usize) {
 #[test]
 fn inherited_common_fields_is_modelled_and_a_jar_override_runs_its_own_body() {
     let fixture = Fixture::build("loot-common-fields", SOURCES);
-    // Inherited from the vanilla class: the modelled P1, nothing counted.
-    assert_eq!(fields(&fixture, "demo/Inherits"), ("true".into(), 0));
+    // Inherited from the vanilla class: `fields()` allocates `new RecordCodecBuilder.Instance<>()`,
+    // whose unmodelled constructor is now counted (1); `shape()` uses `RecordCodecBuilder.instance()`
+    // with 0 unknown calls.
+    assert_eq!(fields(&fixture, "demo/Inherits"), ("true".into(), 1));
     let mut host = fixture.jar.seed_host(StdHost::new());
     let shape = fixture
         .jar

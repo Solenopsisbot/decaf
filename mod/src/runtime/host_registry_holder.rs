@@ -207,10 +207,15 @@ pub(crate) fn is_bound_reference(value: &Value) -> bool {
     parts(value).is_some_and(|p| p.bound || p.game_owned)
 }
 
-/// Whether `value` is an unbound `Holder$Reference` (`createStandAlone` or
-/// `createIntrusive`), whose `components()` throws `NullPointerException("Components not bound yet")`.
-pub(crate) fn is_unbound_reference(value: &Value) -> bool {
-    intrusive_value(value).is_some() || parts(value).is_some_and(|p| !p.bound && !p.game_owned)
+/// The entry `ResourceKey` of a keyed `Holder$Reference`, or `None` for direct/intrusive holders.
+pub(crate) fn reference_entry_key(value: &Value) -> Option<Value> {
+    parts(value).map(|p| entry_key(&p))
+}
+
+/// Whether `value` is a `Holder$Direct` or an intrusive `Holder$Reference` (`keyOrNull() == null`),
+/// neither of which can equal a distinct keyed `DeferredHolder`.
+pub(crate) fn is_direct_or_intrusive(value: &Value) -> bool {
+    direct_parts(value).is_some() || intrusive_value(value).is_some()
 }
 
 /// The item id of a **bound** `minecraft:item` `Holder$Reference`, or `None` for
@@ -221,22 +226,6 @@ pub(crate) fn bound_item_holder_id(value: &Value) -> Option<String> {
         return None;
     }
     (host_ids::registry_name(&p.registry_key).as_deref() == Some("minecraft:item")).then_some(p.id)
-}
-
-/// The `(registry_name, entry_id)` of an **unbound standalone** `Holder$Reference`
-/// (`createStandAlone`). Returns `None` for bound, intrusive, or direct holders.
-pub(crate) fn standalone_parts(value: &Value) -> Option<(String, String)> {
-    let p = parts(value)?;
-    if p.bound || p.game_owned {
-        return None;
-    }
-    let reg = host_ids::registry_name(&p.registry_key)?;
-    Some((reg, p.id))
-}
-
-/// Whether `value` is a `Holder$Direct` (`Holder.direct(...)`).
-pub(crate) fn is_direct_holder(value: &Value) -> bool {
-    direct_parts(value).is_some()
 }
 
 /// A holder for an entry the 26.3 game registered before the mod runs.
@@ -944,10 +933,27 @@ fn identity_equals(
             }
             handle.same_object(other)
         }
-        // NeoForge's `DeferredHolder` (and any unknown subclass of `Holder$Reference`) can
-        // compare equal to a `Holder$Reference` on NeoForge; never answer a silent `false`.
+        // Symmetric with `host_registry::holder_equals`: distinct known keys (or direct/intrusive
+        // `Holder$Reference`) are `false` on both loaders; same-key or unknown-key comparisons
+        // against `DeferredHolder` stay counted (`None`).
+        Value::Host(other) if other.kind() == HostKind::Holder => {
+            let lhs = Value::Host(handle.clone());
+            if is_direct_or_intrusive(&lhs) {
+                return Ok(Some(false));
+            }
+            if let (Some(k1), Some(k2)) = (
+                reference_entry_key(&lhs),
+                crate::runtime::host_registry::holder_key(other),
+            ) && k1 != k2
+            {
+                return Ok(Some(false));
+            }
+            None
+        }
+        // Any unknown subclass of `Holder$Reference` can compare equal on NeoForge; never answer
+        // a silent `false`.
         Value::Host(other)
-            if matches!(other.kind(), HostKind::Holder | HostKind::JarObject)
+            if other.kind() == HostKind::JarObject
                 || other.class().is_none_or(|c| {
                     matches!(
                         c,
@@ -1738,7 +1744,7 @@ mod tests {
     }
 
     #[test]
-    fn r12_b2_item_stack_template_and_stack_preserve_unbound_and_direct_holders() {
+    fn r13_b1_b2_item_stack_template_and_stack_count_non_canonical_and_extra_overloads() {
         for loader in [
             crate::runtime::class_precedence::RunLoader::Fabric,
             crate::runtime::class_precedence::RunLoader::NeoForge,
@@ -1818,8 +1824,9 @@ mod tests {
                 Some("minecraft:stone")
             );
 
-            // 1. ItemStackTemplate(standalone, 1, EMPTY) preserves exact standalone handle.
-            let tpl_s = crate::runtime::recipe_models::random_new(
+            // 1. Narrow main case succeeds cleanly (0 unknowns): bound canonical minecraft:item
+            // Holder$Reference + non-null EMPTY patch.
+            let tpl_main = crate::runtime::recipe_models::random_new(
                 &mut host,
                 "net/minecraft/world/item/ItemStackTemplate",
             )
@@ -1830,87 +1837,42 @@ mod tests {
                     name: "<init>".into(),
                     descriptor: "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V".into(),
                 },
-                &tpl_s,
-                &[standalone.clone(), Value::Int(1), empty_patch.clone()],
+                &tpl_main,
+                &[stone_bound.clone(), Value::Int(2), empty_patch.clone()],
             )
             .unwrap();
-            let got_s = host
-                .invoke_instance(
+            assert_eq!(
+                host.invoke_instance(
                     &MethodRef {
                         owner: "net/minecraft/world/item/ItemStackTemplate".into(),
                         name: "item".into(),
                         descriptor: "()Lnet/minecraft/core/Holder;".into(),
                     },
-                    &tpl_s,
+                    &tpl_main,
+                    &[],
+                )
+                .unwrap(),
+                stone_bound
+            );
+            assert!(
+                host.unknown_host_calls().is_empty(),
+                "[{loader:?}] main case counted unexpectedly: {:?}",
+                host.unknown_host_calls()
+            );
+
+            // Bound canonical AIR or count == 0 still throws exact IllegalStateException.
+            let air_bound = host
+                .invoke_instance(
+                    &MethodRef {
+                        owner: "net/minecraft/world/item/Item".into(),
+                        name: "builtInRegistryHolder".into(),
+                        descriptor: "()Lnet/minecraft/core/Holder$Reference;".into(),
+                    },
+                    &air,
                     &[],
                 )
                 .unwrap();
-            assert_eq!(
-                got_s, standalone,
-                "[{loader:?}] template.item() must preserve standalone"
-            );
-            assert_eq!(
-                host.invoke_instance(
-                    &MethodRef {
-                        owner: HOLDER.into(),
-                        name: "isBound".into(),
-                        descriptor: "()Z".into(),
-                    },
-                    &got_s,
-                    &[],
-                )
-                .unwrap(),
-                Value::Int(0)
-            );
-            assert_eq!(
-                host.invoke_instance(
-                    &MethodRef {
-                        owner: "net/minecraft/world/item/ItemStackTemplate".into(),
-                        name: "is".into(),
-                        descriptor: "(Lnet/minecraft/core/Holder;)Z".into(),
-                    },
-                    &tpl_s,
-                    std::slice::from_ref(&standalone),
-                )
-                .unwrap(),
-                Value::Int(1)
-            );
-            assert_eq!(
-                host.invoke_instance(
-                    &MethodRef {
-                        owner: "net/minecraft/world/item/ItemStackTemplate".into(),
-                        name: "is".into(),
-                        descriptor: "(Lnet/minecraft/core/Holder;)Z".into(),
-                    },
-                    &tpl_s,
-                    std::slice::from_ref(&stone_bound),
-                )
-                .unwrap(),
-                Value::Int(0)
-            );
-            // tpl_s.create() calls standalone.components() -> NPE("Components not bound yet").
-            let create_err = host
-                .invoke_instance(
-                    &MethodRef {
-                        owner: "net/minecraft/world/item/ItemStackTemplate".into(),
-                        name: "create".into(),
-                        descriptor: "()Lnet/minecraft/world/item/ItemStack;".into(),
-                    },
-                    &tpl_s,
-                    &[],
-                )
-                .unwrap_err();
-            assert!(
-                matches!(
-                    &create_err,
-                    NativeError::UncaughtException { class, message: Some(msg), .. }
-                    if class == "java/lang/NullPointerException" && msg == "Components not bound yet"
-                ),
-                "[{loader:?}] expected NPE(Components not bound yet), got {create_err:?}"
-            );
-
-            // Standalone air is rejected with IllegalStateException("Item must be non-empty").
-            let tpl_s_air = crate::runtime::recipe_models::random_new(
+            let tpl_air = crate::runtime::recipe_models::random_new(
                 &mut host,
                 "net/minecraft/world/item/ItemStackTemplate",
             )
@@ -1922,8 +1884,8 @@ mod tests {
                         name: "<init>".into(),
                         descriptor: "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V".into(),
                     },
-                    &tpl_s_air,
-                    &[standalone_air, Value::Int(1), empty_patch.clone()],
+                    &tpl_air,
+                    &[air_bound, Value::Int(1), empty_patch.clone()],
                 )
                 .unwrap_err();
             assert!(
@@ -1932,100 +1894,10 @@ mod tests {
                     NativeError::UncaughtException { class, message: Some(msg), .. }
                     if class == "java/lang/IllegalStateException" && msg == "Item must be non-empty"
                 ),
-                "[{loader:?}] expected ISE(Item must be non-empty), got {air_err:?}"
+                "[{loader:?}] bound AIR expected ISE, got {air_err:?}"
             );
 
-            // 2. ItemStackTemplate(Holder.direct(Items.STONE), 1, EMPTY) preserves DirectHolder.
-            let tpl_d = crate::runtime::recipe_models::random_new(
-                &mut host,
-                "net/minecraft/world/item/ItemStackTemplate",
-            )
-            .unwrap();
-            host.invoke_instance(
-                &MethodRef {
-                    owner: "net/minecraft/world/item/ItemStackTemplate".into(),
-                    name: "<init>".into(),
-                    descriptor: "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V".into(),
-                },
-                &tpl_d,
-                &[direct.clone(), Value::Int(1), empty_patch.clone()],
-            )
-            .unwrap();
-            let got_d = host
-                .invoke_instance(
-                    &MethodRef {
-                        owner: "net/minecraft/world/item/ItemStackTemplate".into(),
-                        name: "item".into(),
-                        descriptor: "()Lnet/minecraft/core/Holder;".into(),
-                    },
-                    &tpl_d,
-                    &[],
-                )
-                .unwrap();
-            assert_eq!(
-                got_d, direct,
-                "[{loader:?}] template.item() must preserve DirectHolder"
-            );
-            assert!(matches!(&got_d, Value::Host(h) if h.kind() == HostKind::DirectHolder));
-
-            // Direct(AIR) with count=1 succeeds in MC 26.3 (Direct.equals(Reference) == false).
-            let tpl_d_air = crate::runtime::recipe_models::random_new(
-                &mut host,
-                "net/minecraft/world/item/ItemStackTemplate",
-            )
-            .unwrap();
-            host.invoke_instance(
-                &MethodRef {
-                    owner: "net/minecraft/world/item/ItemStackTemplate".into(),
-                    name: "<init>".into(),
-                    descriptor: "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V".into(),
-                },
-                &tpl_d_air,
-                &[direct_air.clone(), Value::Int(1), empty_patch],
-            )
-            .unwrap();
-            let got_d_air = host
-                .invoke_instance(
-                    &MethodRef {
-                        owner: "net/minecraft/world/item/ItemStackTemplate".into(),
-                        name: "item".into(),
-                        descriptor: "()Lnet/minecraft/core/Holder;".into(),
-                    },
-                    &tpl_d_air,
-                    &[],
-                )
-                .unwrap();
-            assert_eq!(got_d_air, direct_air);
-
-            // 3. new ItemStack(standalone) and new ItemStack(intrusive) throw NPE("Components not bound yet").
-            for (label, holder_arg) in [("standalone", &standalone), ("intrusive", &intrusive)] {
-                let st = crate::runtime::recipe_models::random_new(
-                    &mut host,
-                    "net/minecraft/world/item/ItemStack",
-                )
-                .unwrap();
-                let err = host
-                    .invoke_instance(
-                        &MethodRef {
-                            owner: "net/minecraft/world/item/ItemStack".into(),
-                            name: "<init>".into(),
-                            descriptor: "(Lnet/minecraft/core/Holder;)V".into(),
-                        },
-                        &st,
-                        std::slice::from_ref(holder_arg),
-                    )
-                    .unwrap_err();
-                assert!(
-                    matches!(
-                        &err,
-                        NativeError::UncaughtException { class, message: Some(msg), .. }
-                        if class == "java/lang/NullPointerException" && msg == "Components not bound yet"
-                    ),
-                    "[{loader:?}] new ItemStack({label}) expected NPE(Components not bound yet), got {err:?}"
-                );
-            }
-
-            // 4. ItemStack.is(Holder) compares by identity (false for standalone/direct).
+            // ItemStack.is(Holder) compares by identity (false for standalone/direct).
             let stone_stack =
                 crate::runtime::recipe_models::random_new(&mut host, "net/minecraft/world/item/ItemStack")
                     .unwrap();
@@ -2080,26 +1952,359 @@ mod tests {
             );
             assert!(
                 host.unknown_host_calls().is_empty(),
-                "[{loader:?}] unexpected counts before DirectHolder ItemStack test: {:?}",
+                "[{loader:?}] unexpected counts before non-canonical cases: {:?}",
                 host.unknown_host_calls()
             );
 
-            // 5. new ItemStack(direct) must be COUNTED (never silently converted to bound Reference).
-            let direct_stack =
-                crate::runtime::recipe_models::random_new(&mut host, "net/minecraft/world/item/ItemStack")
-                    .unwrap();
-            let _ = host.invoke_instance(
+            // 2. Round 13 B1/B2: direct holders (stone, AIR, null), unbound standalone/intrusive
+            // holders, null patch, null item/holder, and NeoForge's 4 extra ItemStackTemplate
+            // constructors MUST ALL BE COUNTED (no hand-written exception, no stored row).
+            let direct_null = host
+                .invoke(
+                    &MethodRef {
+                        owner: HOLDER.into(),
+                        name: "direct".into(),
+                        descriptor: "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;".into(),
+                    },
+                    &[Value::Ref(None)],
+                )
+                .unwrap();
+            let tpl_counted_cases: Vec<(&str, &str, Vec<Value>)> = vec![
+                (
+                    "direct(stone)",
+                    "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![direct.clone(), Value::Int(1), empty_patch.clone()],
+                ),
+                (
+                    "direct(AIR)",
+                    "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![direct_air.clone(), Value::Int(1), empty_patch.clone()],
+                ),
+                (
+                    "direct(null)",
+                    "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![direct_null, Value::Int(1), empty_patch.clone()],
+                ),
+                (
+                    "standalone(stone)",
+                    "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![standalone.clone(), Value::Int(1), empty_patch.clone()],
+                ),
+                (
+                    "standalone(AIR)",
+                    "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![standalone_air.clone(), Value::Int(1), empty_patch.clone()],
+                ),
+                (
+                    "intrusive(stone)",
+                    "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![intrusive.clone(), Value::Int(1), empty_patch.clone()],
+                ),
+                (
+                    "null patch (Holder,int,Patch)",
+                    "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![stone_bound.clone(), Value::Int(1), Value::Ref(None)],
+                ),
+                (
+                    "null patch (Item,Patch)",
+                    "(Lnet/minecraft/world/item/Item;Lnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![stone.clone(), Value::Ref(None)],
+                ),
+                (
+                    "null item (Item)",
+                    "(Lnet/minecraft/world/item/Item;)V",
+                    vec![Value::Ref(None)],
+                ),
+                // NeoForge's 4 extra constructors on ItemStackTemplate:
+                (
+                    "NeoForge (Item,int,Patch)",
+                    "(Lnet/minecraft/world/item/Item;ILnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![stone.clone(), Value::Int(2), empty_patch.clone()],
+                ),
+                (
+                    "NeoForge (Holder)",
+                    "(Lnet/minecraft/core/Holder;)V",
+                    vec![stone_bound.clone()],
+                ),
+                (
+                    "NeoForge (Holder,int)",
+                    "(Lnet/minecraft/core/Holder;I)V",
+                    vec![stone_bound.clone(), Value::Int(2)],
+                ),
+                (
+                    "NeoForge (Holder,Patch)",
+                    "(Lnet/minecraft/core/Holder;Lnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![stone_bound.clone(), empty_patch.clone()],
+                ),
+            ];
+            for (label, desc, args) in tpl_counted_cases {
+                let before = host.unknown_host_call_count();
+                let tpl = crate::runtime::recipe_models::random_new(
+                    &mut host,
+                    "net/minecraft/world/item/ItemStackTemplate",
+                )
+                .unwrap();
+                let res = host.invoke_instance(
+                    &MethodRef {
+                        owner: "net/minecraft/world/item/ItemStackTemplate".into(),
+                        name: "<init>".into(),
+                        descriptor: desc.into(),
+                    },
+                    &tpl,
+                    &args,
+                );
+                assert!(
+                    res.is_ok(),
+                    "[{loader:?}] ItemStackTemplate({label}) must be counted, not throw hand-written {res:?}"
+                );
+                assert_eq!(
+                    host.unknown_host_call_count(),
+                    before + 1,
+                    "[{loader:?}] ItemStackTemplate({label}) must increment unknown_host_call_count"
+                );
+                let Value::Host(h) = &tpl else {
+                    panic!("expected host handle");
+                };
+                assert!(
+                    !host.recipes.templates.contains_key(h.key()),
+                    "[{loader:?}] ItemStackTemplate({label}) must not store template state"
+                );
+            }
+
+            // 3. Round 13 B1/B2: ItemStack(Holder, ...) counts standalone, intrusive, direct,
+            // null holder, and null patch without hand-written exceptions.
+            let stack_counted_cases: Vec<(&str, &str, Vec<Value>)> = vec![
+                (
+                    "standalone",
+                    "(Lnet/minecraft/core/Holder;)V",
+                    vec![standalone.clone()],
+                ),
+                (
+                    "intrusive",
+                    "(Lnet/minecraft/core/Holder;)V",
+                    vec![intrusive.clone()],
+                ),
+                (
+                    "direct",
+                    "(Lnet/minecraft/core/Holder;)V",
+                    vec![direct.clone()],
+                ),
+                (
+                    "null holder",
+                    "(Lnet/minecraft/core/Holder;)V",
+                    vec![Value::Ref(None)],
+                ),
+                (
+                    "null patch",
+                    "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V",
+                    vec![stone_bound.clone(), Value::Int(1), Value::Ref(None)],
+                ),
+            ];
+            for (label, desc, args) in stack_counted_cases {
+                let before = host.unknown_host_call_count();
+                let st = crate::runtime::recipe_models::random_new(
+                    &mut host,
+                    "net/minecraft/world/item/ItemStack",
+                )
+                .unwrap();
+                let res = host.invoke_instance(
+                    &MethodRef {
+                        owner: "net/minecraft/world/item/ItemStack".into(),
+                        name: "<init>".into(),
+                        descriptor: desc.into(),
+                    },
+                    &st,
+                    &args,
+                );
+                assert!(
+                    res.is_ok(),
+                    "[{loader:?}] ItemStack({label}) must be counted, not throw hand-written {res:?}"
+                );
+                assert_eq!(
+                    host.unknown_host_call_count(),
+                    before + 1,
+                    "[{loader:?}] ItemStack({label}) must increment unknown_host_call_count"
+                );
+                let Value::Host(h) = &st else {
+                    panic!("expected host handle");
+                };
+                assert!(
+                    !host.recipes.stacks.contains_key(h.key()),
+                    "[{loader:?}] ItemStack({label}) must not store stack state"
+                );
+            }
+        }
+    }
+
+    /// Round 13 B5: NeoForge `DeferredHolder.equals(Holder$Reference)` must be symmetric with
+    /// `Holder$Reference.equals(DeferredHolder)`: counted on same-key (never `Some(false)`),
+    /// exact `false` on distinct known keys or direct/intrusive/non-holder values.
+    #[test]
+    fn r13_b5_deferred_holder_equals_reference_is_symmetric() {
+        let mut host = StdHost::new().with_run_loader(crate::runtime::class_precedence::RunLoader::NeoForge);
+        let item_reg = host_ids::registry_key_of("minecraft:item");
+        let stone_id = host_ids::identifier_of_text("minecraft:stone");
+        let dirt_id = host_ids::identifier_of_text("minecraft:dirt");
+        let stone_key =
+            host_ids::resource_key(&item_reg, &stone_id, Some("minecraft:stone".into()));
+        let dirt_key = host_ids::resource_key(&item_reg, &dirt_id, Some("minecraft:dirt".into()));
+
+        // Mint two distinct DeferredHolders for stone and one for dirt via DeferredRegister.
+        let dr = host
+            .invoke(
                 &MethodRef {
-                    owner: "net/minecraft/world/item/ItemStack".into(),
-                    name: "<init>".into(),
-                    descriptor: "(Lnet/minecraft/core/Holder;)V".into(),
+                    owner: "net/neoforged/neoforge/registries/DeferredRegister".into(),
+                    name: "create".into(),
+                    descriptor: "(Lnet/minecraft/resources/ResourceKey;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister;".into(),
                 },
-                &direct_stack,
-                std::slice::from_ref(&direct),
-            );
-            assert!(
-                !host.unknown_host_calls().is_empty(),
-                "[{loader:?}] new ItemStack(DirectHolder) must be counted"
+                &[item_reg.clone(), Value::Ref(Some("minecraft".into()))],
+            )
+            .unwrap();
+        let dh_stone = host
+            .invoke_instance(
+                &MethodRef {
+                    owner: "net/neoforged/neoforge/registries/DeferredRegister".into(),
+                    name: "register".into(),
+                    descriptor: "(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;".into(),
+                },
+                &dr,
+                &[Value::Ref(Some("stone".into())), Value::Ref(None)],
+            )
+            .unwrap();
+        let dh_stone_2 = host
+            .invoke_instance(
+                &MethodRef {
+                    owner: "net/neoforged/neoforge/registries/DeferredRegister".into(),
+                    name: "register".into(),
+                    descriptor: "(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;".into(),
+                },
+                &dr,
+                &[Value::Ref(Some("stone".into())), Value::Ref(None)],
+            )
+            .unwrap();
+        let dh_dirt = host
+            .invoke_instance(
+                &MethodRef {
+                    owner: "net/neoforged/neoforge/registries/DeferredRegister".into(),
+                    name: "register".into(),
+                    descriptor: "(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;".into(),
+                },
+                &dr,
+                &[Value::Ref(Some("dirt".into())), Value::Ref(None)],
+            )
+            .unwrap();
+
+        let ref_stone = host
+            .invoke(
+                &MethodRef {
+                    owner: OWNER.into(),
+                    name: "createStandAlone".into(),
+                    descriptor: "(Lnet/minecraft/core/HolderOwner;Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Holder$Reference;".into(),
+                },
+                &[Value::Ref(None), stone_key],
+            )
+            .unwrap();
+        let ref_dirt = host
+            .invoke(
+                &MethodRef {
+                    owner: OWNER.into(),
+                    name: "createStandAlone".into(),
+                    descriptor: "(Lnet/minecraft/core/HolderOwner;Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Holder$Reference;".into(),
+                },
+                &[Value::Ref(None), dirt_key],
+            )
+            .unwrap();
+        let direct_stone = host
+            .invoke(
+                &MethodRef {
+                    owner: HOLDER.into(),
+                    name: "direct".into(),
+                    descriptor: "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;".into(),
+                },
+                &[Value::Ref(Some("stone".into()))],
+            )
+            .unwrap();
+        let intrusive = host
+            .invoke(
+                &MethodRef {
+                    owner: OWNER.into(),
+                    name: "createIntrusive".into(),
+                    descriptor: "(Lnet/minecraft/core/HolderOwner;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;".into(),
+                },
+                &[Value::Ref(None), Value::Ref(Some("stone".into()))],
+            )
+            .unwrap();
+
+        let eq = MethodRef {
+            owner: "java/lang/Object".into(),
+            name: "equals".into(),
+            descriptor: "(Ljava/lang/Object;)Z".into(),
+        };
+
+        // Reflexive: true, 0 counts.
+        assert_eq!(
+            host.invoke_instance(&eq, &dh_stone, std::slice::from_ref(&dh_stone))
+                .unwrap(),
+            Value::Int(1)
+        );
+        // Distinct keys (symmetric): false, 0 counts.
+        assert_eq!(
+            host.invoke_instance(&eq, &dh_stone, std::slice::from_ref(&dh_dirt))
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            host.invoke_instance(&eq, &dh_stone, std::slice::from_ref(&ref_dirt))
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            host.invoke_instance(&eq, &ref_dirt, std::slice::from_ref(&dh_stone))
+                .unwrap(),
+            Value::Int(0)
+        );
+        // Direct / intrusive / null / non-holder (symmetric): false, 0 counts.
+        assert_eq!(
+            host.invoke_instance(&eq, &dh_stone, std::slice::from_ref(&direct_stone))
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            host.invoke_instance(&eq, &direct_stone, std::slice::from_ref(&dh_stone))
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            host.invoke_instance(&eq, &dh_stone, std::slice::from_ref(&intrusive))
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            host.invoke_instance(&eq, &intrusive, std::slice::from_ref(&dh_stone))
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            host.invoke_instance(&eq, &dh_stone, &[Value::Ref(None)])
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        // Same key across DeferredHolder <-> Holder$Reference and distinct DeferredHolder <-> DeferredHolder:
+        // MUST be counted symmetrically (never silent `false`).
+        for (label, lhs, rhs) in [
+            ("dh.equals(hRef)", &dh_stone, &ref_stone),
+            ("hRef.equals(dh)", &ref_stone, &dh_stone),
+            ("dh1.equals(dh2)", &dh_stone, &dh_stone_2),
+            ("dh2.equals(dh1)", &dh_stone_2, &dh_stone),
+        ] {
+            let before = host.unknown_host_call_count();
+            let _ = host.invoke_instance(&eq, lhs, std::slice::from_ref(rhs));
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before + 1,
+                "B5: {label} for same key must be counted symmetrically"
             );
         }
     }

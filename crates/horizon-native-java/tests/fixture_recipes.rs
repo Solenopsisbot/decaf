@@ -1230,14 +1230,20 @@ fn general_recipe_codec_matching_transmute_and_menu_match_mc263_oracle() {
                 .into()
         )))
     );
-    // Only the intentional bare `new RecipeManager().getRecipeFor()` was counted.
+    // Only the intentional bare `new RecipeManager().getRecipeFor()` was counted (both `<init>` and `getRecipeFor`).
     assert_eq!(
         host.unknown_host_calls(),
-        vec![(
-            "net/minecraft/world/item/crafting/RecipeManager#getRecipeFor()Ljava/lang/Object;"
-                .to_owned(),
-            1
-        )]
+        vec![
+            (
+                "net/minecraft/world/item/crafting/RecipeManager#<init>()V".to_owned(),
+                1
+            ),
+            (
+                "net/minecraft/world/item/crafting/RecipeManager#getRecipeFor()Ljava/lang/Object;"
+                    .to_owned(),
+                1
+            ),
+        ]
     );
 }
 

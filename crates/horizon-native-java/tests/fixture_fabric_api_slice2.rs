@@ -370,7 +370,11 @@ public final class RecordProbe {
         ))
     );
     assert_eq!(host.synced_recipe_serializers().len(), 1);
-    assert_eq!(host.unknown_host_calls(), Vec::<(String, usize)>::new());
+    // Round 13: the fixture's 3 `MapCodec` subclass allocations invoke unmodelled `MapCodec.<init>()V`.
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![("com/mojang/serialization/MapCodec#<init>()V".to_owned(), 3)]
+    );
 
     // Record toString / hashCode over codecs with unknown toString / identity hashCode stay counted.
     let mut ts_host = StdHost::new();

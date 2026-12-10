@@ -418,11 +418,60 @@ fn holder_to_string(
         .map(|key| format!("DeferredHolder{{{key}}}")))
 }
 
+/// The entry `ResourceKey` of a `HostKind::Holder` handle, when known (non-null).
+pub(crate) fn holder_key(handle: &HostRef) -> Option<Value> {
+    holder_parts(handle).and_then(|(_, _, key)| (key != Value::Ref(None)).then_some(key))
+}
+
+/// `DeferredHolder` extends `Holder$Reference` (NeoForge 26.3.0.101), which patches
+/// `Holder$Reference.equals` to compare `key()` across `Holder$Reference` subclasses,
+/// and Forge's `RegistryObject.equals` compares `name`. Symmetric with
+/// `host_registry_holder::identity_equals`: answer `false` when both sides have known
+/// distinct keys (or the other is `Holder$Direct`/intrusive), and count same-key,
+/// unknown-key, or `JarObject` comparisons.
+fn holder_equals(
+    handle: &HostRef,
+    other: &Value,
+    _: &mut dyn Nested,
+) -> Result<Option<bool>, NativeError> {
+    let Value::Host(other_h) = other else {
+        return Ok(Some(false));
+    };
+    if handle.same_object(other_h) == Some(true) {
+        return Ok(Some(true));
+    }
+    match other_h.kind() {
+        HostKind::Holder => {
+            if let (Some(k1), Some(k2)) = (holder_key(handle), holder_key(other_h))
+                && k1 != k2
+            {
+                return Ok(Some(false));
+            }
+            Ok(None)
+        }
+        HostKind::RegistryHolder => {
+            if crate::host_registry_holder::is_direct_or_intrusive(other) {
+                return Ok(Some(false));
+            }
+            if let (Some(k1), Some(k2)) = (
+                holder_key(handle),
+                crate::host_registry_holder::reference_entry_key(other),
+            ) && k1 != k2
+            {
+                return Ok(Some(false));
+            }
+            Ok(None)
+        }
+        HostKind::JarObject => Ok(None),
+        _ => Ok(handle.same_object(other_h)),
+    }
+}
+
 pub(crate) const HOLDER_METHODS: Methods = Methods {
     to_string: holder_to_string,
     // `Holder.Reference` keeps `Object.hashCode`: an identity hash.
     hash_code: |_, _| Ok(None),
-    equals: identity_equals,
+    equals: holder_equals,
     instance_of: |handle, wanted, hierarchy| {
         declared_instance_of(
             handle,

@@ -8311,20 +8311,27 @@ impl StdHost {
             return Some(Ok(host_fabric_runtime::payload_types(direction)));
         };
         let direction = host_fabric_runtime::payload_types_direction(receiver)?;
-        if !matches!(r.name.as_str(), "register" | "registerLarge") || args.len() < 2 {
-            return None;
-        }
-        // Fabric API `PayloadTypeRegistryImpl.registerLarge(..., int maxPacketSize)` validates
-        // `maxPacketSize >= 0` before calling `register(type, codec)`.
-        if r.name == "registerLarge"
-            && let Some(Value::Int(max_size)) = args.get(2)
-            && *max_size < 0
-        {
-            return Some(Err(NativeError::UncaughtException {
-                class: "java/lang/IllegalArgumentException".into(),
-                message: Some("Provided maxPacketSize needs to be positive!".into()),
-                frame: None,
-            }));
+        // Answer only the two exact overloads whose null-check, max-size, and duplicate-id
+        // validation order are verified against Fabric API 6.4.3 (`PayloadTypeRegistryImpl`).
+        // The 3-arg/4-arg `Predicate`/`IntSupplier` overloads stay counted (`None`).
+        const REGISTER_DESC: &str = "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;";
+        const REGISTER_LARGE_DESC: &str = "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;I)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;";
+        match (r.name.as_str(), r.descriptor.as_str()) {
+            ("register", REGISTER_DESC) if args.len() == 2 => {}
+            ("registerLarge", REGISTER_LARGE_DESC) if args.len() == 3 => {
+                // Fabric API `PayloadTypeRegistryImpl.registerLarge(..., int maxPacketSize)`
+                // validates `maxPacketSize >= 0` before calling `register(type, codec)`.
+                if let Some(Value::Int(max_size)) = args.get(2)
+                    && *max_size < 0
+                {
+                    return Some(Err(NativeError::UncaughtException {
+                        class: "java/lang/IllegalArgumentException".into(),
+                        message: Some("Provided maxPacketSize needs to be positive!".into()),
+                        frame: None,
+                    }));
+                }
+            }
+            _ => return None,
         }
         let (payload_type, codec) = (args[0].clone(), args[1].clone());
         if matches!(payload_type, Value::Ref(None)) {
@@ -8343,9 +8350,13 @@ impl StdHost {
         }
         // Fabric API `PayloadTypeRegistryImpl.register` rejects duplicate `type.id()` within
         // the same direction with `IllegalArgumentException("Packet type " + type + " is already registered!")`.
+        // A `Type(null)` whose recorded id has an empty path (`"minecraft:"`) stays counted.
         let new_id = expect_ref(&payload_type)
             .and_then(|marker| self.packet_types.get(marker))
             .cloned();
+        if new_id.as_deref().is_some_and(|id| id.ends_with(':')) {
+            return None;
+        }
         let duplicate = self.payload_registrations.iter().any(|row| {
             row.direction == direction
                 && !matches!(row.codec, Value::Ref(None))
@@ -13777,38 +13788,6 @@ impl Host for StdHost {
         if let Some(value) = self.registry_register(r, Some(receiver), args) {
             return Ok(value);
         }
-        if r.owner == "net/minecraft/world/level/block/CraftingTableBlock"
-            && r.name == "<init>"
-            && r.descriptor
-                == "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V"
-        {
-            let Some(builder) = args.first().and_then(expect_ref) else {
-                return Ok(Value::Void);
-            };
-            let Some(mut properties) = self.block_property_builders.get(builder).cloned() else {
-                return Ok(Value::Void);
-            };
-            let copied = self.block_copied_properties.contains(builder)
-                && !properties.contains_key("noCollision");
-            let marker = jar_object::instance_key(receiver).unwrap_or_default();
-            if jar_object::key_class(marker)
-                == Some("net/minecraft/world/level/block/CraftingTableBlock")
-            {
-                properties.insert("__template".into(), "minecraft:crafting_table".into());
-            }
-            if self.block_property_builders.contains_key(marker)
-                || self.block_property_builders.len() < MAX_PROPERTY_BUILDERS
-            {
-                self.block_property_builders
-                    .insert(marker.to_owned(), properties);
-                if copied {
-                    self.block_copied_properties.insert(marker.to_owned());
-                } else {
-                    self.block_copied_properties.remove(marker);
-                }
-            }
-            return Ok(Value::Void);
-        }
         if let Some(value) = self.item_lore_init(r, receiver, args) {
             return Ok(value);
         }
@@ -18091,19 +18070,15 @@ impl Host for StdHost {
                     }
                     return Ok(Value::Ref(Some(value_text(receiver))));
                 }
-                // Review round 9 (B1): a JDK constructor no model above answered ran
-                // code the host never saw. `GZIPInputStream(fis)` reads its header from
-                // `fis`, `ObjectOutputStream(fos)` writes one, `Formatter(file)` truncates
-                // the file, `RandomAccessFile(f, "rw")` creates it, and each checks its
-                // operands (`null`, a size <= 0) with its own exception. This answered all of
-                // them with a clean `void`, so nothing downstream (the stream registry, the
-                // file epoch) knew they ran. Every one is counted now; the counted
-                // constructor's usual effects (`io_counted_call`: the wrapped stream
-                // poisoned, the epoch set) follow from the count. `Object()` and `Record()`,
-                // the empty base constructors, stay answered (`jdk_constructor_counts`). A
-                // constructor a model answers exactly is answered before this point.
+                // Review round 9 (B1) + gamemodels round 13: any constructor that reaches
+                // `StdHost`'s fallback without a model answering it ran code the host never saw —
+                // whether JDK (`GZIPInputStream`, `Formatter`, `RandomAccessFile`), game
+                // (`ItemStackTemplate` extra overloads, `ItemStack` unknown args, unmodelled game
+                // classes), loader, or library. Returning an uncounted `void` hid constructor side
+                // effects, validation exceptions, and uninitialised state. Count every unmodelled
+                // `<init>` except the empty base constructors `Object()` and `Record()`.
                 if r.name == "<init>" {
-                    if jdk_constructor_counts(r) {
+                    if constructor_counts(r) {
                         return self.unknown_host_call(r);
                     }
                     return Ok(Value::Void);
@@ -47826,19 +47801,13 @@ fn return_desc(desc: &str) -> &str {
     desc.rsplit_once(')').map_or("V", |(_, ret)| ret)
 }
 
-/// Review round 9 (B1): whether a constructor `r` that reaches `StdHost`'s fallback (no model
-/// answered it) is counted: any constructor of a class in the JDK's own packages, except the
-/// two base constructors whose JDK 25 bodies are empty, `Object()` and `Record()` (every
-/// record's `super()`; `protected Record() {}`). Those leave nothing the host has not seen.
-/// Counting `Record()` was measured in round 9: it is ~90% of what this rule newly counts on
-/// the 70-jar board and the 200-mod real pack, and its count bumps the identity epoch, so it
-/// would turn every exact answer after a record's construction into a count. A jar's or the
-/// game's class is not the JDK's and keeps the uncounted `void`: its constructor body, if it
-/// has one, ran as bytecode before the host saw the call.
-fn jdk_constructor_counts(r: &MethodRef) -> bool {
-    let base = r.descriptor == "()V"
-        && matches!(r.owner.as_str(), "java/lang/Object" | "java/lang/Record");
-    !base && is_jdk_owner(&r.owner)
+/// Whether an unmodelled constructor `r` reaching `StdHost`'s fallback is counted: every
+/// constructor except the two empty JDK 25 base constructors `Object()` and `Record()` (every
+/// record's `super()`; `protected Record() {}`). A jar class's own constructor runs as bytecode
+/// via `dispatch_owner` and never reaches `StdHost`; any JDK, game, loader, or library
+/// constructor that reaches this fallback was not answered by a model and must be counted.
+fn constructor_counts(r: &MethodRef) -> bool {
+    !(r.descriptor == "()V" && matches!(r.owner.as_str(), "java/lang/Object" | "java/lang/Record"))
 }
 
 /// The JDK's own packages: the one list HotSpot's sandbox policy (`Policy.jdk` in
@@ -67226,5 +67195,180 @@ mandatory = true
                 "L",
             ]
         );
+    }
+
+    /// Round 13 Item 2: unmodelled game, loader, and library constructors reaching `StdHost`'s
+    /// `<init>` fallback (plus untracked `CraftingTableBlock.<init>(null)`) must be counted;
+    /// `java/lang/Object.<init>()V` and `java/lang/Record.<init>()V` stay uncounted.
+    #[test]
+    fn r13_unmodelled_game_and_loader_constructors_are_counted() {
+        let mut host = StdHost::new();
+        for owner in ["java/lang/Object", "java/lang/Record"] {
+            let obj = Value::Host(HostRef::new(HostKind::JarObject, format!("{owner}#0")));
+            host.invoke_instance(
+                &MethodRef {
+                    owner: owner.into(),
+                    name: "<init>".into(),
+                    descriptor: "()V".into(),
+                },
+                &obj,
+                &[],
+            )
+            .unwrap();
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        for (owner, desc, args) in [
+            (
+                "net/minecraft/world/phys/Vec2",
+                "(FF)V",
+                vec![Value::Float(1.0), Value::Float(2.0)],
+            ),
+            (
+                "net/minecraft/world/level/block/CraftingTableBlock",
+                "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V",
+                vec![Value::Ref(None)],
+            ),
+            ("net/fabricmc/loader/impl/UnknownHelper", "()V", vec![]),
+            ("net/neoforged/neoforge/common/UnknownHelper", "()V", vec![]),
+            ("com/mojang/serialization/MapCodec", "()V", vec![]),
+        ] {
+            let before = host.unknown_host_call_count();
+            let obj = Value::Host(HostRef::new(HostKind::JarObject, format!("{owner}#1")));
+            host.invoke_instance(
+                &MethodRef {
+                    owner: owner.into(),
+                    name: "<init>".into(),
+                    descriptor: desc.into(),
+                },
+                &obj,
+                &args,
+            )
+            .unwrap();
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before + 1,
+                "unmodelled constructor {owner}#<init>{desc} must be counted"
+            );
+        }
+    }
+
+    /// Round 13 B4: `PayloadTypeRegistry` answers only the verified 2-arg `register` and 3-arg
+    /// `registerLarge(..., int)` overloads; 3-arg/4-arg `Predicate`/`IntSupplier` overloads and
+    /// duplicate `Type(null)` are counted without hand-written exceptions.
+    #[test]
+    fn r13_b4_payload_type_registry_counts_three_and_four_arg_overloads() {
+        let mut host = StdHost::new();
+        let reg = host
+            .invoke(
+                &MethodRef {
+                    owner: "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry".into(),
+                    name: "serverboundPlay".into(),
+                    descriptor: "()Lnet/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry;"
+                        .into(),
+                },
+                &[],
+            )
+            .unwrap();
+        let id = host_ids::identifier_of_text("demo:ping");
+        let t1 = Value::Host(HostRef::new(
+            HostKind::JarObject,
+            "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type#1",
+        ));
+        host.invoke_instance(
+            &MethodRef {
+                owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type"
+                    .into(),
+                name: "<init>".into(),
+                descriptor: "(Lnet/minecraft/resources/Identifier;)V".into(),
+            },
+            &t1,
+            &[id],
+        )
+        .unwrap();
+        let codec = Value::Host(HostRef::new(HostKind::JarObject, "demo/Codec#1"));
+        let pred = Value::Host(HostRef::new(HostKind::JarObject, "demo/Pred#1"));
+
+        // Verified 2-arg register succeeds cleanly (0 unknowns).
+        host.invoke_instance(
+            &MethodRef {
+                owner: "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry".into(),
+                name: "register".into(),
+                descriptor: "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;".into(),
+            },
+            &reg,
+            &[t1.clone(), codec.clone()],
+        )
+        .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        // 3-arg and 4-arg Predicate/IntSupplier overloads MUST be counted (no hand-written throw,
+        // even with already-registered `t1` or null predicate).
+        for (name, desc, args) in [
+            (
+                "register",
+                "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Predicate;)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;",
+                vec![t1.clone(), codec.clone(), pred.clone()],
+            ),
+            (
+                "registerLarge",
+                "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;ILjava/util/function/Predicate;)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;",
+                vec![t1.clone(), codec.clone(), Value::Int(-1), pred],
+            ),
+            (
+                "registerLarge",
+                "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/IntSupplier;)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;",
+                vec![t1.clone(), codec.clone(), Value::Ref(None)],
+            ),
+        ] {
+            let before = host.unknown_host_call_count();
+            let res = host.invoke_instance(
+                &MethodRef {
+                    owner: "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry".into(),
+                    name: name.into(),
+                    descriptor: desc.into(),
+                },
+                &reg,
+                &args,
+            );
+            assert!(
+                res.is_ok(),
+                "B4: {name}{desc} must be counted, not throw {res:?}"
+            );
+            assert_eq!(host.unknown_host_call_count(), before + 1);
+        }
+
+        // Type(null) must be counted (never fabricate `Type[id=minecraft:]`).
+        let t_null = Value::Host(HostRef::new(
+            HostKind::JarObject,
+            "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type#2",
+        ));
+        host.invoke_instance(
+            &MethodRef {
+                owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type"
+                    .into(),
+                name: "<init>".into(),
+                descriptor: "(Lnet/minecraft/resources/Identifier;)V".into(),
+            },
+            &t_null,
+            &[Value::Ref(None)],
+        )
+        .unwrap();
+        let reg2 = "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;";
+        let before = host.unknown_host_call_count();
+        let res = host.invoke_instance(
+            &MethodRef {
+                owner: "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry".into(),
+                name: "register".into(),
+                descriptor: reg2.into(),
+            },
+            &reg,
+            &[t_null, codec],
+        );
+        assert!(
+            res.is_ok(),
+            "B4: Type(null) must be counted, not throw {res:?}"
+        );
+        assert_eq!(host.unknown_host_call_count(), before + 1);
     }
 }

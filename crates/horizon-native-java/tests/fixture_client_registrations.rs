@@ -127,10 +127,16 @@ fn client_registration_surfaces_keep_java25_identity_and_order() {
         fixture.text_on(&mut host, "preparable_nulls"),
         "data loader must not be null|plugin must not be null"
     );
+    // Round 13: the fixture's anonymous `MapCodec` and `StreamCodec` subclasses invoke
+    // unmodelled `<init>()V` constructors, which are now counted.
     assert_eq!(
-        host.unknown_host_call_count(),
-        0,
-        "{:?}",
-        host.unknown_host_calls()
+        host.unknown_host_calls(),
+        vec![
+            ("com/mojang/serialization/MapCodec#<init>()V".to_owned(), 1),
+            (
+                "net/minecraft/network/codec/StreamCodec#<init>()V".to_owned(),
+                1
+            ),
+        ]
     );
 }

@@ -3279,11 +3279,7 @@ fn encode_item_stack_template_map(
             "unmodelled ItemStackTemplate handle".into(),
         ));
     };
-    let Some(item_id) = tpl.item.bound_id() else {
-        return Err(DecodeError::Unmodelled(
-            "ItemStackTemplate with non-bound holder".into(),
-        ));
-    };
+    let item_id = tpl.item_id.as_str();
     if item_id == "minecraft:air" {
         return Err(DecodeError::Invalid(
             "Item must not be minecraft:air".into(),

@@ -6,7 +6,7 @@
 
 use crate::host_ref::{ClassHierarchy, HostKind, HostRef, Methods, Nested, exact_class_rules_out};
 use crate::recipe_models::{
-    ComponentPatch, DATA_COMPONENT_GETTER, ITEM_INSTANCE, TemplateData, TemplateItem, empty_patch,
+    ComponentPatch, DATA_COMPONENT_GETTER, ITEM_INSTANCE, TemplateData, empty_patch,
     holder_same_identity, is_empty_stack_handle, item_holder_for_id,
     item_stack_template_illegal_state, read_live_stack_opt, resolve_item_id, resolve_item_tag,
     stack_component_get, template_apply,
@@ -126,14 +126,6 @@ pub(crate) fn static_call(
     }
 }
 
-fn components_not_bound_npe() -> NativeError {
-    NativeError::UncaughtException {
-        class: "java/lang/NullPointerException".into(),
-        message: Some("Components not bound yet".into()),
-        frame: None,
-    }
-}
-
 fn is_template_handle(handle: &HostRef) -> bool {
     handle.kind() == HostKind::ItemStackTemplate
         || (handle.kind() == HostKind::JarObject
@@ -154,94 +146,85 @@ pub(crate) fn instance_call(
     }
     let key = handle.key().to_owned();
     if r.owner == OWNER && r.name == "<init>" {
-        if r.descriptor
-            == "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V"
-        {
-            let count = match expect_int(r, args.get(1)?) {
-                Ok(n) => n,
-                Err(e) => return Some(Err(e)),
-            };
-            // MC 26.3 bytecode checks `count == 0` before calling `item.is(Items.AIR.builtInRegistryHolder())`.
-            if count == 0 {
-                return Some(Err(item_stack_template_illegal_state(
-                    "Item must be non-empty",
-                )));
-            }
-            let item_arg = args.first()?;
-            if matches!(item_arg, Value::Ref(None)) {
-                return Some(Err(npe()));
-            }
-            let patch_arg = args.get(2)?;
-            if matches!(patch_arg, Value::Ref(None)) {
-                return Some(Err(npe()));
-            }
-            let Some(patch) = host.recipes.patch_of(patch_arg).cloned() else {
-                host.recipes.templates.remove(&key);
-                return Some(host.unknown_host_call(r));
-            };
-            let item = if let Some(item_id) =
-                crate::host_registry_holder::bound_item_holder_id(item_arg)
-            {
-                if item_id == "minecraft:air" {
-                    return Some(Err(item_stack_template_illegal_state(
-                        "Item must be non-empty",
-                    )));
-                }
-                if item_holder_for_id(host, &item_id) == *item_arg {
-                    TemplateItem::Bound(item_id)
-                } else {
-                    TemplateItem::ExactHolder(item_arg.clone())
-                }
-            } else if let Some((reg, id)) = crate::host_registry_holder::standalone_parts(item_arg)
-            {
-                // MC 26.3: `standalone.is(Items.AIR.builtInRegistryHolder())` compares `key()` only;
-                // non-air standalone holders succeed and are stored verbatim (`isBound() == false`).
-                if reg == "minecraft:item" && id == "minecraft:air" {
-                    return Some(Err(item_stack_template_illegal_state(
-                        "Item must be non-empty",
-                    )));
-                }
-                TemplateItem::ExactHolder(item_arg.clone())
-            } else if crate::host_registry_holder::is_direct_holder(item_arg) {
-                // MC 26.3: `Direct.is(AIR.builtInRegistryHolder())` is `Direct.equals(Reference)` -> false;
-                // direct holders are stored verbatim (`instanceof Holder$Direct`).
-                TemplateItem::ExactHolder(item_arg.clone())
-            } else {
-                // Intrusive unbound holders (whose `key()` throws) and unmodelled holders must be
-                // explicitly counted rather than falling through to `lib.rs`'s silent `<init>` fallback.
-                host.recipes.templates.remove(&key);
-                return Some(host.unknown_host_call(r));
-            };
-            host.recipes
-                .templates
-                .insert(key, TemplateData { item, count, patch });
-            return Some(Ok(Value::Void));
-        }
-
-        let (item_arg, count, patch) = match r.descriptor.as_str() {
-            "(Lnet/minecraft/world/item/Item;)V" => (args.first()?, 1, ComponentPatch::default()),
-            "(Lnet/minecraft/world/item/Item;I)V" => {
+        // Answer only the narrow main case: one of the 4 vanilla overloads with a known item
+        // (or canonical bound `minecraft:item` `Holder$Reference`) and a non-null modelled patch.
+        // Everything else (direct holders, unbound standalone/intrusive holders, null item/holder,
+        // null/unmodelled patch, NeoForge's 4 extra constructors, unknown overloads) returns `None`
+        // so `StdHost`'s `<init>` fallback counts it without hand-modelling exception order.
+        let (item_id, count, patch) = match r.descriptor.as_str() {
+            "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V" => {
                 let count = match expect_int(r, args.get(1)?) {
                     Ok(n) => n,
                     Err(e) => return Some(Err(e)),
                 };
-                (args.first()?, count, ComponentPatch::default())
-            }
-            "(Lnet/minecraft/world/item/Item;Lnet/minecraft/core/component/DataComponentPatch;)V" =>
-            {
-                let patch_arg = args.get(1)?;
-                if matches!(patch_arg, Value::Ref(None)) {
-                    return Some(Err(npe()));
+                let (Some(item_arg), Some(patch_arg)) = (args.first(), args.get(2)) else {
+                    host.recipes.templates.remove(&key);
+                    return None;
+                };
+                if matches!(item_arg, Value::Ref(None)) || matches!(patch_arg, Value::Ref(None)) {
+                    host.recipes.templates.remove(&key);
+                    return None;
                 }
-                let patch = host.recipes.patch_of(patch_arg)?.clone();
-                (args.first()?, 1, patch)
+                let Some(patch) = host.recipes.patch_of(patch_arg).cloned() else {
+                    host.recipes.templates.remove(&key);
+                    return None;
+                };
+                let Some(item_id) = crate::host_registry_holder::bound_item_holder_id(item_arg)
+                    .filter(|id| item_holder_for_id(host, id) == *item_arg)
+                else {
+                    host.recipes.templates.remove(&key);
+                    return None;
+                };
+                (item_id, count, patch)
             }
-            _ => return None,
+            "(Lnet/minecraft/world/item/Item;)V"
+            | "(Lnet/minecraft/world/item/Item;I)V"
+            | "(Lnet/minecraft/world/item/Item;Lnet/minecraft/core/component/DataComponentPatch;)V" =>
+            {
+                let (count, patch) = match r.descriptor.as_str() {
+                    "(Lnet/minecraft/world/item/Item;)V" => (1, ComponentPatch::default()),
+                    "(Lnet/minecraft/world/item/Item;I)V" => {
+                        let count = match expect_int(r, args.get(1)?) {
+                            Ok(n) => n,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        (count, ComponentPatch::default())
+                    }
+                    _ => {
+                        let Some(patch_arg) = args.get(1) else {
+                            host.recipes.templates.remove(&key);
+                            return None;
+                        };
+                        if matches!(patch_arg, Value::Ref(None)) {
+                            host.recipes.templates.remove(&key);
+                            return None;
+                        }
+                        let Some(patch) = host.recipes.patch_of(patch_arg).cloned() else {
+                            host.recipes.templates.remove(&key);
+                            return None;
+                        };
+                        (1, patch)
+                    }
+                };
+                let Some(item_arg) = args.first() else {
+                    host.recipes.templates.remove(&key);
+                    return None;
+                };
+                if matches!(item_arg, Value::Ref(None)) {
+                    host.recipes.templates.remove(&key);
+                    return None;
+                }
+                let Some(item_id) = resolve_item_id(host, item_arg) else {
+                    host.recipes.templates.remove(&key);
+                    return None;
+                };
+                (item_id, count, patch)
+            }
+            _ => {
+                host.recipes.templates.remove(&key);
+                return None;
+            }
         };
-        if matches!(item_arg, Value::Ref(None)) {
-            return Some(Err(npe()));
-        }
-        let item_id = resolve_item_id(host, item_arg)?;
         if count == 0 || item_id == "minecraft:air" {
             return Some(Err(item_stack_template_illegal_state(
                 "Item must be non-empty",
@@ -263,7 +246,7 @@ pub(crate) fn instance_call(
     match (r.name.as_str(), r.descriptor.as_str()) {
         ("count", "()I") => Some(Ok(Value::Int(data.count))),
         ("item" | "typeHolder", "()Lnet/minecraft/core/Holder;") => {
-            Some(Ok(data.item.holder(host)))
+            Some(Ok(item_holder_for_id(host, &data.item_id)))
         }
         ("components", "()Lnet/minecraft/core/component/DataComponentPatch;") => {
             if data.patch.is_empty() {
@@ -280,47 +263,31 @@ pub(crate) fn instance_call(
             if count == data.count {
                 return Some(Ok(receiver.clone()));
             }
-            if count == 0 || data.item.bound_id() == Some("minecraft:air") {
+            if count == 0 || data.item_id == "minecraft:air" {
                 return Some(Err(item_stack_template_illegal_state(
                     "Item must be non-empty",
                 )));
             }
             Some(Ok(host.recipes.alloc_template(TemplateData {
-                item: data.item,
+                item_id: data.item_id,
                 count,
                 patch: data.patch,
             })))
         }
-        ("create", "()Lnet/minecraft/world/item/ItemStack;") => match &data.item {
-            TemplateItem::Bound(_) => {
-                template_apply(host, &key, data.count, &ComponentPatch::default()).map(Ok)
-            }
-            TemplateItem::ExactHolder(h)
-                if crate::host_registry_holder::is_unbound_reference(h) =>
-            {
-                Some(Err(components_not_bound_npe()))
-            }
-            TemplateItem::ExactHolder(_) => None,
-        },
+        ("create", "()Lnet/minecraft/world/item/ItemStack;") => {
+            template_apply(host, &key, data.count, &ComponentPatch::default()).map(Ok)
+        }
         (
             "apply",
             "(Lnet/minecraft/core/component/DataComponentPatch;)Lnet/minecraft/world/item/ItemStack;",
-        ) => match &data.item {
-            TemplateItem::Bound(_) => {
-                let patch_arg = args.first()?;
-                if matches!(patch_arg, Value::Ref(None)) {
-                    return Some(Err(npe()));
-                }
-                let base_patch = host.recipes.patch_of(patch_arg)?.clone();
-                template_apply(host, &key, data.count, &base_patch).map(Ok)
+        ) => {
+            let patch_arg = args.first()?;
+            if matches!(patch_arg, Value::Ref(None)) {
+                return Some(Err(npe()));
             }
-            TemplateItem::ExactHolder(h)
-                if crate::host_registry_holder::is_unbound_reference(h) =>
-            {
-                Some(Err(components_not_bound_npe()))
-            }
-            TemplateItem::ExactHolder(_) => None,
-        },
+            let base_patch = host.recipes.patch_of(patch_arg)?.clone();
+            template_apply(host, &key, data.count, &base_patch).map(Ok)
+        }
         (
             "apply",
             "(ILnet/minecraft/core/component/DataComponentPatch;)Lnet/minecraft/world/item/ItemStack;",
@@ -329,113 +296,73 @@ pub(crate) fn instance_call(
                 Ok(n) => n,
                 Err(e) => return Some(Err(e)),
             };
-            match &data.item {
-                TemplateItem::Bound(_) => {
-                    let patch_arg = args.get(1)?;
-                    if matches!(patch_arg, Value::Ref(None)) {
-                        return Some(Err(npe()));
-                    }
-                    let base_patch = host.recipes.patch_of(patch_arg)?.clone();
-                    template_apply(host, &key, count, &base_patch).map(Ok)
-                }
-                TemplateItem::ExactHolder(h)
-                    if crate::host_registry_holder::is_unbound_reference(h) =>
-                {
-                    Some(Err(components_not_bound_npe()))
-                }
-                TemplateItem::ExactHolder(_) => None,
+            let patch_arg = args.get(1)?;
+            if matches!(patch_arg, Value::Ref(None)) {
+                return Some(Err(npe()));
             }
+            let base_patch = host.recipes.patch_of(patch_arg)?.clone();
+            template_apply(host, &key, count, &base_patch).map(Ok)
         }
         ("is", "(Lnet/minecraft/world/item/Item;)Z") => {
             let arg = args.first()?;
             if matches!(arg, Value::Ref(None)) {
                 return Some(Ok(Value::Int(0)));
             }
-            let my_id = data.item.bound_id()?;
             let other_id = resolve_item_id(host, arg)?;
-            Some(Ok(Value::Int(i32::from(my_id == other_id))))
+            Some(Ok(Value::Int(i32::from(data.item_id == other_id))))
         }
         ("is", "(Lnet/minecraft/core/Holder;)Z") => {
             let arg = args.first()?;
-            let my_holder = data.item.holder(host);
+            let my_holder = item_holder_for_id(host, &data.item_id);
             let same = holder_same_identity(&my_holder, arg)?;
             Some(Ok(Value::Int(i32::from(same))))
         }
         ("is", "(Lnet/minecraft/tags/TagKey;)Z") => {
-            let my_id = data.item.bound_id()?;
             let arg = args.first()?;
             let (reg, loc) = crate::recipe_models::tag_key_parts(arg)?;
             if reg != "minecraft:item" {
                 return Some(Ok(Value::Int(0)));
             }
-            let matched =
-                resolve_item_tag(host, &loc).is_some_and(|members| members.contains(my_id));
+            let matched = resolve_item_tag(host, &loc)
+                .is_some_and(|members| members.contains(data.item_id.as_str()));
             Some(Ok(Value::Int(i32::from(matched))))
         }
         ("get", "(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;") => {
-            match &data.item {
-                TemplateItem::Bound(item_id) => {
-                    let type_arg = args.first()?;
-                    if matches!(type_arg, Value::Ref(None)) {
-                        return Some(Err(npe()));
-                    }
-                    let comp_id =
-                        crate::recipe_models::resolve_data_component_type_id(host, type_arg)?;
-                    stack_component_get(host, item_id, &data.patch, &comp_id).map(Ok)
-                }
-                TemplateItem::ExactHolder(h)
-                    if crate::host_registry_holder::is_unbound_reference(h) =>
-                {
-                    Some(Err(components_not_bound_npe()))
-                }
-                TemplateItem::ExactHolder(_) => None,
+            let type_arg = args.first()?;
+            if matches!(type_arg, Value::Ref(None)) {
+                return Some(Err(npe()));
             }
+            let comp_id = crate::recipe_models::resolve_data_component_type_id(host, type_arg)?;
+            stack_component_get(host, &data.item_id, &data.patch, &comp_id).map(Ok)
         }
         // 26.3 `DataComponentGetter.getOrDefault` (default method) offsets 0-17:
         // `T v = get(type); return v != null ? v : defaultValue`.
         (
             "getOrDefault",
             "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;",
-        ) => match &data.item {
-            TemplateItem::Bound(item_id) => {
-                let type_arg = args.first()?;
-                if matches!(type_arg, Value::Ref(None)) {
-                    return Some(Err(npe()));
-                }
-                let comp_id = crate::recipe_models::resolve_data_component_type_id(host, type_arg)?;
-                let value = stack_component_get(host, item_id, &data.patch, &comp_id)?;
-                Some(Ok(if matches!(value, Value::Ref(None)) {
-                    args.get(1)?.clone()
-                } else {
-                    value
-                }))
+        ) => {
+            let type_arg = args.first()?;
+            if matches!(type_arg, Value::Ref(None)) {
+                return Some(Err(npe()));
             }
-            TemplateItem::ExactHolder(h)
-                if crate::host_registry_holder::is_unbound_reference(h) =>
-            {
-                Some(Err(components_not_bound_npe()))
-            }
-            TemplateItem::ExactHolder(_) => None,
-        },
+            let comp_id = crate::recipe_models::resolve_data_component_type_id(host, type_arg)?;
+            let value = stack_component_get(host, &data.item_id, &data.patch, &comp_id)?;
+            Some(Ok(if matches!(value, Value::Ref(None)) {
+                args.get(1)?.clone()
+            } else {
+                value
+            }))
+        }
         // 26.3 `ItemInstance.getMaxStackSize` (default method) offsets 0-19:
         // `getOrDefault(DataComponents.MAX_STACK_SIZE, 1).intValue()`.
-        ("getMaxStackSize", "()I") => match &data.item {
-            TemplateItem::Bound(item_id) => {
-                match stack_component_get(host, item_id, &data.patch, "minecraft:max_stack_size")? {
-                    Value::Ref(None) => Some(Ok(Value::Int(1))),
-                    Value::Boxed(crate::Boxed::Integer(n)) | Value::Int(n) => {
-                        Some(Ok(Value::Int(n)))
-                    }
-                    _ => None,
-                }
-            }
-            TemplateItem::ExactHolder(h)
-                if crate::host_registry_holder::is_unbound_reference(h) =>
+        ("getMaxStackSize", "()I") => {
+            match stack_component_get(host, &data.item_id, &data.patch, "minecraft:max_stack_size")?
             {
-                Some(Err(components_not_bound_npe()))
+                Value::Ref(None) => Some(Ok(Value::Int(1))),
+                Value::Boxed(crate::Boxed::Integer(n)) | Value::Int(n) => Some(Ok(Value::Int(n))),
+                _ => None,
             }
-            TemplateItem::ExactHolder(_) => None,
-        },
+        }
         _ => None,
     }
 }

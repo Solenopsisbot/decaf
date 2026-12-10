@@ -71,22 +71,44 @@ fn mod_factory_loggers_match_java25() {
     let rows = fixture.text_on(&mut host, "rows");
     let unknown = host.unknown_host_calls();
     assert_eq!(rows, JAVA25_CAPTURE, "unknown calls: {unknown:?}");
-    assert_eq!(unknown, Vec::<(String, usize)>::new());
+    // Round 13: unmodelled log4j MessageFactory constructors are now counted.
+    assert_eq!(
+        unknown,
+        vec![
+            (
+                "org/apache/logging/log4j/message/AbstractMessageFactory#<init>()V".to_owned(),
+                2
+            ),
+            (
+                "org/apache/logging/log4j/message/FormattedMessageFactory#<init>()V".to_owned(),
+                2
+            ),
+        ]
+    );
 }
 
 #[test]
 fn a_plain_factory_is_counted() {
     let fixture = fixture();
     let cases = [
-        ("plainFactory", GET_MESSAGE_FACTORY),
-        ("levelCheck", IS_DEBUG_ENABLED),
+        ("plainFactory", vec![(GET_MESSAGE_FACTORY.to_owned(), 1)]),
+        (
+            "levelCheck",
+            vec![
+                (IS_DEBUG_ENABLED.to_owned(), 1),
+                (
+                    "org/apache/logging/log4j/message/AbstractMessageFactory#<init>()V".to_owned(),
+                    1,
+                ),
+            ],
+        ),
     ];
     let captured: Vec<&str> = JAVA25_COUNTED
         .lines()
         .map(|line| line.split_once('=').expect("method=answer").0)
         .collect();
-    assert_eq!(captured, cases.map(|(method, _)| method));
-    for (method, counted) in cases {
+    assert_eq!(captured, cases.iter().map(|(m, _)| *m).collect::<Vec<_>>());
+    for (method, expected) in cases {
         let mut host = fixture.jar.seed_host(StdHost::new());
         if method == "plainFactory" {
             let error = fixture
@@ -106,10 +128,6 @@ fn a_plain_factory_is_counted() {
         } else {
             fixture.text_on(&mut host, method);
         }
-        assert_eq!(
-            host.unknown_host_calls(),
-            vec![(counted.to_owned(), 1)],
-            "{method}"
-        );
+        assert_eq!(host.unknown_host_calls(), expected, "{method}");
     }
 }

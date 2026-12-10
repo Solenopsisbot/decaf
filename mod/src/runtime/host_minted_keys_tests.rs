@@ -339,7 +339,11 @@ fn vec2_constants_are_never_born_collected() {
     assert_eq!(made, Value::Int(2048));
     let (answer, counted) = run(&jar, &mut host, "demo/Probe", "rows");
     assert_eq!(answer, oracle);
-    assert!(counted.is_empty(), "{counted:?}");
+    // Round 13: `Probe` allocates `new Vec2(0f, 0f)` whose unmodelled constructor is now counted.
+    assert_eq!(
+        counted,
+        vec![("net/minecraft/world/phys/Vec2#<init>(FF)V".to_owned(), 1)]
+    );
 }
 
 /// A model-layer builder's and layer's keys (handles of their own kinds, numbered by the model)

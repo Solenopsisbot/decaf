@@ -211,10 +211,14 @@ fn observed_registration_holders_match_java25_oracle() {
     let fixture = fixture("registered-holders");
     let mut host = fixture.jar.seed_host(StdHost::new());
     assert_eq!(fixture.text_on(&mut host, "effect"), captured_rows()[0]);
-    assert!(
-        host.unknown_host_calls().is_empty(),
-        "{:?}",
-        host.unknown_host_calls()
+    // Round 13: `CustomEffect` invokes unmodelled `super(MobEffectCategory, int)` on `MobEffect`.
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![(
+            "net/minecraft/world/effect/MobEffect#<init>(Lnet/minecraft/world/effect/MobEffectCategory;I)V"
+                .to_owned(),
+            1
+        )]
     );
     let mut host = fixture.jar.seed_host(StdHost::new());
     assert_eq!(fixture.text_on(&mut host, "attribute"), captured_rows()[1]);

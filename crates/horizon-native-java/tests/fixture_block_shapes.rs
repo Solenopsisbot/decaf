@@ -2695,7 +2695,6 @@ public final class Probe implements ModInitializer {
     let baseline = host.block_state_count();
     assert_eq!(baseline, 4, "expected 4 live canonical states before churn");
 
-    let unknown_before = host.unknown_host_call_count();
     fixture
         .jar
         .invoke_method_with_args(
@@ -2715,6 +2714,17 @@ public final class Probe implements ModInitializer {
         "dead temporary blocks' canonical states must be collected back to baseline ({baseline})"
     );
 
+    // Round 13: `churnTemporaryBlocks` allocates 1500 `BlockBehaviour.Properties.of()` builders,
+    // exceeding `MAX_PROPERTY_BUILDERS` (256), so the excess `Block.<init>(Properties)` calls
+    // are now counted; verify that only that constructor was counted and `verifyAfterGc` adds 0.
+    assert!(
+        host.unknown_host_calls().iter().all(|(call, _)| {
+            call == "net/minecraft/world/level/block/Block#<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V"
+        }),
+        "unexpected unknown calls during churn: {:?}",
+        host.unknown_host_calls()
+    );
+    let unknown_before_verify = host.unknown_host_call_count();
     let answer = fixture
         .jar
         .invoke_method_with_args(
@@ -2726,7 +2736,7 @@ public final class Probe implements ModInitializer {
             &mut host,
         )
         .unwrap();
-    assert_eq!(host.unknown_host_call_count(), unknown_before);
+    assert_eq!(host.unknown_host_call_count(), unknown_before_verify);
     assert_eq!(answer, Value::Ref(Some("true|EAST|true".to_owned())));
 }
 
