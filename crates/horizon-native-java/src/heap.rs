@@ -2486,6 +2486,17 @@ impl<H: Host> Runtime<'_, H> {
         // row is no newer copy of the object) and the session's copy is stale: a collection,
         // array, entry or multimap becomes uncertain, so its later reads count, and the
         // launch counts the write itself, since a scalar field has no uncertain state.
+        //
+        // Not a complete tripwire (r15 review L1, L2; sandbox.md, "The fallback is not a
+        // complete tripwire"):
+        // - It sees only these four heap tables. A nested write to class statics, unnumbered
+        //   rows (`#entry<n>`, `kotlin-lazy|…`), the session's `File` path rows or runtime-side
+        //   tables outside `JavaHeap` (`hash_tables`, `red_black_trees`, views) is still lost
+        //   silently; only the no-path argument covers those.
+        // - The one count lands on the file call in flight, not on a later read of a stale
+        //   scalar, which is answered uncounted, so per-mod verdicts credit it to the mod whose
+        //   call was running. Should the no-path argument weaken, refuse or poison the session
+        //   object instead.
         if !session_writes.is_empty() {
             for value in session_writes.values() {
                 if self.saturation_covers(value) {
