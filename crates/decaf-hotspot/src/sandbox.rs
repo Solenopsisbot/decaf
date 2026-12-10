@@ -3652,17 +3652,30 @@ mod tests {
         assert!(failure.is_err());
         assert!(crate::java_error(&mut env).contains("sandbox refusal: H5 loader refusal"));
         assert_eq!(bridge::with(|s| s.refusals.len()), before + 1);
+        // realpack-r10 (F1): a handle to a JDK member that does not pass is refused. The
+        // interpreter still throws `NoSuchMethodException` for this one (it is frozen), an answer
+        // real Java never gives for a member that exists, so HotSpot no longer matches it.
+        let before = bridge::with(|s| s.refusals.len());
         let actual = hotspot(&mut env, &class, "handles").unwrap_err();
         assert!(
-            actual.contains(
-                "java.lang.NoSuchMethodException: no such method: java.lang.Runtime.exec"
-            ),
+            actual.contains("java/lang/Runtime#exec([Ljava/lang/String;)Ljava/lang/Process;"),
             "{actual}"
         );
+        assert!(!actual.contains("NoSuchMethodException"), "{actual}");
+        assert_eq!(bridge::with(|s| s.refusals.len()), before + 1);
         assert!(matches!(
             jar.invoke_method_with_args(CLASS, "handles", DESC, None, &[], &mut interpreter),
             Err(NativeError::UncaughtException { class, .. }) if class == "java/lang/NoSuchMethodException"
         ));
+        // The same for a modelled member, with the mod catching the lookup's failure: the
+        // refusal is no `ReflectiveOperationException`, so no fallback runs on a wrong answer.
+        let before = bridge::with(|s| s.refusals.len());
+        let actual = hotspot(&mut env, &class, "handlesCaught").unwrap_err();
+        assert!(
+            actual.contains("java/nio/file/Files#getLastModifiedTime("),
+            "{actual}"
+        );
+        assert_eq!(bridge::with(|s| s.refusals.len()), before + 1);
         for (method, member) in [
             ("refuseBeansConstructor", "java/beans/Expression#<init>"),
             ("refuseFileHandler", "java/util/logging/FileHandler#<init>"),

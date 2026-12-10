@@ -190,9 +190,13 @@ the VFS), with mods in `/horizon/mods` (`getModsDir`). In that install the real 
 `/horizon/mods/<file>.jar` and a Jar-in-Jar mod at `/horizon/game/.fabric/processedMods/<id>-<version>-<hash>.jar`, and those
 are the texts the jar's paths print on HotSpot. The host path of the file Decaf actually reads never reaches mod code.
 `/horizon/mods` rather than `/horizon/game/mods`: Decaf's `getModsDir` already answers `/horizon/mods`, which the real loader
-prints when `fabric.modsFolder` is set to it, so root jars and the mods folder agree. One older inconsistency stays: Decaf's
-`getConfigDir` is `/horizon/config`, which 0.20.1 cannot produce with the game at `/horizon/game` (it is always
-`<gameDir>/config`). That is outside this round and unchanged.
+prints when `fabric.modsFolder` is set to it, so root jars and the mods folder agree. Since realpack-r10 `getConfigDir`
+is `/horizon/game/config`. 0.20.1's `FabricLoaderImpl.setGameDir` makes it `gameDir.resolve("config")`, and
+`fabric_roots`' oracle runs that real code with the game at `/horizon/game` and pins the text. It was `/horizon/config`
+before, a folder 0.20.1 cannot produce, and different from the one a mod's relative `config/` path names
+(`/horizon/game/config`, which the file model already held). A config a mod writes through either is now one file, and
+the Mixin config plugins read the same answer (they ask the same `FabricLoader`). NeoForge's `FMLPaths.CONFIGDIR` is still
+`/horizon/config`; no oracle covers NeoForge's paths, and it is a separate launch.
 
 **Those files on the default file system (realpack-r9).** The real install holds `/horizon/mods/<file>.jar` and the
 `/horizon/game/.fabric` tree; Decaf's file model holds neither. Before r9 a mod that turned a printed path back into a
@@ -205,7 +209,25 @@ because the marks sit under `/horizon/mods` and `/horizon/game`, a listing of ei
 `newDirectoryStream`, `File#list`, `#listFiles`) is counted too. Part of that listing lie predates r8: `getModsDir` has
 handed mods `/horizon/mods` since before the presented install. `Files.list` (lazy, always counted) and
 `newDirectoryStream` (outside the model) were already counted, but `File#list` and `#listFiles` were answered from the
-model, which holds none of the launch's jars (read from the code; not run with the marks reverted). `/horizon/mods` itself is
+model, which holds none of the launch's jars (read from the code; not run with the marks reverted).
+
+**What the presented mods folder holds (realpack-r10).** By definition, the presented `/horizon/mods` holds exactly the
+launch's jars: every jar handed to the launch, including those Fabric then leaves out (a client-only mod in a server
+launch), and nothing else. The definition is enforced by construction. Decaf never reads a host folder for this:
+`decaf-hotspot` takes its launch list from its caller, and the per-name marks (`presented_unknown_paths`) and the
+listing rule (counted, because the marks lie below the folder) both come from that one list. Under it:
+- a launch jar's name is counted, because the file exists in the real install and the model does not hold it;
+- any other name is absent, answered (`Files.exists("/horizon/mods/other.jar")` is `false`), and a mod's own write
+  there is modelled like any other file in the game folder.
+
+A caller that builds the launch from a real folder must hand every file of that folder in the launch (or present a
+different folder). Leaving out a `.jar.disabled`, a non-Fabric jar or any other file would make the "absent" answer
+wrong without counting it. The bench (`hotspot_realpack_bench.py`) launches each
+measured set as its own install. The mod's engine launches the `.jar` files of `config/horizon_java/java-mods/` as one
+pack; that folder is Horizon's, not the presented install, so its other files are in no folder a mod is shown.
+`fabric_roots` pins both halves: a dropped client-only jar in the launch is counted, another name is answered absent.
+Counting every name instead would start the file model's epoch on a mod's `exists(getModsDir())`, and every later file
+call in the launch would be counted with it, for no wrong answer found. `/horizon/mods` itself is
 not marked: its own existence and type are answered as before. Nothing is made exact: the files' sizes and bytes would have to be
 served from Decaf's copies, which this round does not oracle-check.
 

@@ -17554,9 +17554,13 @@ impl Host for StdHost {
                 static DIR: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
                 Ok(DIR.get_or_init(|| path_value("/horizon/game")).clone())
             }
+            // realpack-r10: Fabric Loader 0.20.1 makes the config folder `gameDir.resolve("config")`
+            // (`FabricLoaderImpl.setGameDir`), so with the game at `/horizon/game` it is
+            // `/horizon/game/config`, the same folder a mod's relative `config/` path names
+            // (decaf-hotspot `fabric_roots` pins it against the real loader).
             ("net/fabricmc/loader/api/FabricLoader", "getConfigDir", "()Ljava/nio/file/Path;") => {
                 static DIR: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-                Ok(DIR.get_or_init(|| path_value("/horizon/config")).clone())
+                Ok(DIR.get_or_init(|| path_value("/horizon/game/config")).clone())
             }
             ("net/fabricmc/loader/api/FabricLoader", "getModsDir", "()Ljava/nio/file/Path;") => {
                 Ok(path_value("/horizon/mods"))

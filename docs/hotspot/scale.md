@@ -1559,8 +1559,10 @@ in them changes. Their class stays DIVERGENT, because the other stops remain: Fa
 *Branch `hotspot-realpack-r7`, code commit `9a3570e7c` (r9 on top of r8). The commits after it change only tests, remove
 a `Models` clause shown to have no effect (below), and reformat one line. Same agentbox host class, same pinned jars and
 shims, 2026-12-10, untimed. The "before" is r8's same-day results on `8eadc9750` and on `9d698b3ae`. The base did not
-move. The raw results are not committed again: apart from `Entrypoints.java` line numbers in two stack traces, they are
-field for field r8's files above.*
+move. Raw results (committed in realpack-r10): `verdicts-r9.json`, `greedy-r9.json`,
+`vanilla/verdicts-settled-r9.json`, `vanilla/greedy-settled-r9.json`, `vanilla/report-settled-r9.json`. Against the r8 files
+every field is equal except `first_stop` of `cardinal-components-api` and `rechiseled`, where only `Entrypoints.java` line
+numbers in the stack trace differ, and the greedy `kept` sets are identical.*
 
 **What changed** ([fabric.md](fabric.md), "Those files on the default file system", and the jar allow-list in "Mod
 roots"):
