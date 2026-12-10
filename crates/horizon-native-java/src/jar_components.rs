@@ -57,6 +57,13 @@ pub struct JarComponentType {
 /// The builder setting `Item.Properties.component(type, value)` records when `type` is a
 /// `DataComponentType` the interpreter built (a jar's own type), as `(key, value)`; `None` for any
 /// other call (a vanilla type is a game handle, handled with the item's other settings).
+/// Whether `value` is a data component type the jar built (`new DataComponentType` / its
+/// builder), whose settings this module records.
+pub(crate) fn is_jar_component_type(value: &Value) -> bool {
+    jar_object::instance_key(value)
+        .is_some_and(|key| jar_object::key_class(key) == Some(COMPONENT_TYPE))
+}
+
 pub(crate) fn component_setting(
     method: &str,
     descriptor: &str,
@@ -139,6 +146,11 @@ pub(crate) fn recorded_item_default(
         .rev()
         .find(|entry| entry.registry == "minecraft:item" && entry.id == item_id)?;
     let builder = host.item_property_builders.get(expect_ref(&item.value)?)?;
+    // A record an unmodelled setter or a delayed jar component left unknown holds no value the
+    // item is known to have: the game's prototype, or a count, answers instead (review16 R1).
+    if builder.unknown(crate::builder_settings::facet::JAR_COMPONENTS) {
+        return None;
+    }
     let kind =
         host.registrations.iter().rev().find(|entry| {
             entry.registry == "minecraft:data_component_type" && entry.id == component

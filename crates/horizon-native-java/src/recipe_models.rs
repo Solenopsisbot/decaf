@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::builder_settings::{BuilderSettings, facet};
 use crate::host_ref::{ClassHierarchy, HostKind, HostRef, Methods, Nested, exact_class_rules_out};
 use crate::{
     Boxed, Host, MethodRef, NativeError, Runtime, StdHost, Value, expect_int, expect_ref,
@@ -1008,48 +1009,66 @@ pub(crate) fn resolve_data_component_type_id(host: &StdHost, value: &Value) -> O
     None
 }
 
-fn base_max_stack_size(host: &StdHost, item_id: &str) -> Option<i32> {
-    if let Some(size) = vanilla_item_data::vanilla_max_stack_size(item_id) {
-        return Some(size);
-    }
+/// The builder record of the jar item `item_id`: `None` when no jar registered it, `Some(None)`
+/// when one did but its `Item$Properties` chain left no record (the item's constructor was counted,
+/// review15 F1 / review16 R3), else the record its settings answer from.
+fn jar_item_record<'a>(host: &'a StdHost, item_id: &str) -> Option<Option<&'a BuilderSettings>> {
     let entry = host
         .registrations()
         .iter()
         .rev()
         .find(|entry| entry.registry == "minecraft:item" && entry.id == item_id)?;
-    let marker = expect_ref(&entry.value)?;
-    if let Some(props) = host.item_properties_for_marker(marker) {
-        if let Some(raw) = props.get("stacksTo") {
-            return raw.parse::<i32>().ok();
-        }
-        if props.contains_key("durability") {
-            return Some(1);
-        }
-        return Some(64);
+    Some(expect_ref(&entry.value).and_then(|marker| host.item_properties_for_marker(marker)))
+}
+
+/// The jar item's record when it knows every value in `facets` and holds components 26.3
+/// accepts; `None` (the caller counts) otherwise. An unmodelled setter, a value the host could
+/// not read, or no record at all leaves the settings unknown, so a default would be a guess
+/// (review16 R1/R2).
+fn known_jar_item_record<'a>(
+    host: &'a StdHost,
+    item_id: &str,
+    facets: u32,
+) -> Option<&'a BuilderSettings> {
+    let row = jar_item_record(host, item_id)??;
+    (!row.unknown(facets) && crate::item_components_invalid(row) == Some(false)).then_some(row)
+}
+
+fn base_max_stack_size(host: &StdHost, item_id: &str) -> Option<i32> {
+    if let Some(size) = vanilla_item_data::vanilla_max_stack_size(item_id) {
+        return Some(size);
     }
-    // No recorded chain: the item's constructor was counted (its builder had no row or no id,
-    // review15 F1), so its stack size is not known either.
-    None
+    let props = known_jar_item_record(host, item_id, facet::MAX_STACK_SIZE)?;
+    // `Item$Properties.<init>` adds `COMMON_ITEM_COMPONENTS` (`MAX_STACK_SIZE` 64); `stacksTo`
+    // and `durability` (which writes 1) overwrite it, and the record keeps the last write.
+    match props.get("stacksTo") {
+        Some(raw) => raw.parse::<i32>().ok(),
+        None => Some(64),
+    }
 }
 
 fn base_max_damage(host: &StdHost, item_id: &str) -> Option<Option<i32>> {
     if let Some(dmg) = vanilla_item_data::vanilla_max_damage(item_id) {
         return Some(dmg);
     }
-    let entry = host
-        .registrations()
-        .iter()
-        .rev()
-        .find(|entry| entry.registry == "minecraft:item" && entry.id == item_id)?;
-    let marker = expect_ref(&entry.value)?;
-    if let Some(props) = host.item_properties_for_marker(marker) {
-        if let Some(raw) = props.get("durability") {
-            return raw.parse::<i32>().ok().map(Some);
-        }
-        return Some(None);
+    let props = known_jar_item_record(host, item_id, facet::MAX_DAMAGE)?;
+    match props.get("durability") {
+        Some(raw) => raw.parse::<i32>().ok().map(Some),
+        None => Some(None),
     }
-    // No recorded chain: counted, as `base_max_stack_size`.
-    None
+}
+
+/// The jar item's `DAMAGE` prototype: `durability` writes 0, `component(DAMAGE, n)` writes n.
+fn base_damage(host: &StdHost, item_id: &str) -> Option<Option<i32>> {
+    if vanilla_item_data::is_vanilla_item(item_id) {
+        // Vanilla 26.3 items with durability hold `DAMAGE` 0 (`durability` writes it).
+        return vanilla_item_data::vanilla_max_damage(item_id).map(|max| max.map(|_| 0));
+    }
+    let props = known_jar_item_record(host, item_id, facet::DAMAGE)?;
+    match props.get("damage") {
+        Some(raw) => raw.parse::<i32>().ok().map(Some),
+        None => Some(None),
+    }
 }
 
 /// Exact prototype value of `comp_id` on `item_id`, or `None` when the prototype value is not
@@ -1075,6 +1094,16 @@ pub(crate) fn prototype_component(
     {
         return Some(value.clone());
     }
+    // A jar item answers the defaults below only from a record that knows the component: an
+    // item with no record (its constructor was counted), one an unmodelled setter or a copy left
+    // unknown, or one whose components 26.3 rejects is counted, not defaulted (review16 R1/R2).
+    if !vanilla_item_data::is_vanilla_item(item_id) {
+        let needed = match facet::of_component(comp_id) {
+            0 => facet::JAR_COMPONENTS,
+            known => known,
+        };
+        known_jar_item_record(host, item_id, needed)?;
+    }
     match comp_id {
         "minecraft:max_stack_size" => {
             base_max_stack_size(host, item_id).map(|n| Some(Value::Boxed(Boxed::Integer(n))))
@@ -1084,7 +1113,7 @@ pub(crate) fn prototype_component(
             base_max_damage(host, item_id).map(|opt| opt.map(|d| Value::Boxed(Boxed::Integer(d))))
         }
         "minecraft:damage" => {
-            base_max_damage(host, item_id).map(|opt| opt.map(|_| Value::Boxed(Boxed::Integer(0))))
+            base_damage(host, item_id).map(|opt| opt.map(|d| Value::Boxed(Boxed::Integer(d))))
         }
         // `DataComponents.COMMON_ITEM_COMPONENTS` sets `TOOLTIP_DISPLAY` to `TooltipDisplay.DEFAULT`
         // across vanilla 26.3 items.
@@ -4252,9 +4281,33 @@ mod tests {
             value: Value::Ref(Some("demo/MyItem#1".into())),
             declaration: None,
         });
+        // A mod-registered component type, which defaults to absent on a known record.
+        host.registrations.push(crate::RegistryEntry {
+            registry: "minecraft:data_component_type".into(),
+            id: "demo:charge".into(),
+            value: Value::Ref(Some("demo/Charge#1".into())),
+            declaration: None,
+        });
         let patch = ComponentPatch::default();
         assert_eq!(max_stack_size_for_item(&host, "demo:thing", &patch), None);
         assert_eq!(base_max_damage(&host, "demo:thing"), None);
+        // Round 17 (review16 R2): the other defaults are not known without a record either (they
+        // used to answer repair cost 0, the default tooltip display, no custom name/data and no
+        // mod component).
+        for component in [
+            "minecraft:repair_cost",
+            "minecraft:tooltip_display",
+            "minecraft:custom_name",
+            "minecraft:custom_data",
+            "minecraft:unbreakable",
+            "demo:charge",
+        ] {
+            assert_eq!(
+                prototype_component(&host, "demo:thing", component),
+                None,
+                "{component}"
+            );
+        }
         // With its chain recorded (default properties): answered.
         host.item_property_builders
             .insert("demo/MyItem#1".into(), crate::BuilderRow::default());
@@ -4263,6 +4316,18 @@ mod tests {
             Some(64)
         );
         assert_eq!(base_max_damage(&host, "demo:thing"), Some(None));
+        assert_eq!(
+            prototype_component(&host, "demo:thing", "minecraft:repair_cost"),
+            Some(Some(Value::Boxed(Boxed::Integer(0))))
+        );
+        assert_eq!(
+            prototype_component(&host, "demo:thing", "minecraft:custom_name"),
+            Some(None)
+        );
+        assert_eq!(
+            prototype_component(&host, "demo:thing", "demo:charge"),
+            Some(None)
+        );
     }
 
     #[test]

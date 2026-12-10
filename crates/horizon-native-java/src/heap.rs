@@ -495,7 +495,7 @@ impl StdHost {
         // with the builder or item that keys each row (`keyed_root_texts`), like the per-block metadata
         // below (review14 R15-1: they used to be roots, so every item row lived for the host's
         // life and a fixed cap bounded them).
-        // Per-block metadata (`block_property_builders`, `block_copied_properties`,
+        // Per-block metadata (`block_property_builders`,
         // `block_state_properties`, `state_definition_builders`, `block_default_states`,
         // `unknown_block_state_definitions`) and canonical `block_states` are traced and
         // pruned with their owning block object rather than becoming GC roots.
@@ -742,7 +742,6 @@ impl StdHost {
             .chain(self.item_property_builders.keys())
             .chain(self.block_property_builders.keys())
             .chain(self.block_state_properties.keys())
-            .chain(self.block_copied_properties.iter())
             .chain(self.state_definition_builders.keys())
             .chain(self.block_default_states.keys())
             .chain(self.unknown_block_state_definitions.iter())
@@ -783,7 +782,6 @@ impl StdHost {
         self.item_property_builders.retain(|key, _| keep(key));
         self.block_property_builders.retain(|key, _| keep(key));
         self.block_state_properties.retain(|key, _| keep(key));
-        self.block_copied_properties.retain(|key| keep(key));
         self.state_definition_builders.retain(|key, _| keep(key));
         self.block_default_states.retain(|key, _| keep(key));
         self.unknown_block_state_definitions.retain(|key| keep(key));
@@ -3347,7 +3345,6 @@ mod tests {
             "content_builders",
             "item_property_builders",
             "block_property_builders",
-            "block_copied_properties",
             "block_state_properties",
             "state_definition_builders",
             "block_states",

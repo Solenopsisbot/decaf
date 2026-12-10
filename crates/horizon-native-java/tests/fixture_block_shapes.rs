@@ -1148,8 +1148,14 @@ public final class Probe implements ModInitializer {
         })
     );
 
+    // A full copy's `destroyTime`, `explosionResistance`, … are its source's, which the host
+    // cannot read: the block is not declared at all (counted at registration, review16 R1), so it
+    // exports no shapes either.
+    assert!(
+        !exported.contains_key("fixture:copied_props_shaped"),
+        "a full copy's settings are unknown: no declaration"
+    );
     for refused in [
-        "fixture:copied_props_shaped",
         "fixture:pos_getter",
         "fixture:pos_equals",
         "fixture:pos_ref_eq",

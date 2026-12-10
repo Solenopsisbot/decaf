@@ -10,6 +10,13 @@
 //! it; a builder that changes after it built something copies its settings first
 //! ([`Arc::make_mut`]), so the object keeps exactly what its constructor read, as the game's
 //! constructor reads the builder once.
+//!
+//! Review16 R1: a record also says which of the values the host answers from it it does not
+//! know ([`facet`]): a setter the host does not model, a component written with a value it cannot
+//! read, a `ToolMaterial` or `ArmorMaterial` whose durability it does not hold, or the fields
+//! `ofLegacyCopy` / `ofFullCopy` copied from a block the host cannot read. A reader that needs
+//! such a facet counts instead of answering the default. A known write later clears it, as the
+//! game's last write wins.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -24,6 +31,98 @@ pub(crate) const MAX_BUILDER_PROPERTIES: usize = 16;
 /// One builder table row (`StdHost::item_property_builders` / `block_property_builders`).
 pub(crate) type BuilderRow = Arc<BuilderSettings>;
 
+/// What the host answers from a record, one bit each (review16 R1). Item facets are the data
+/// components `recipe_models::prototype_component` answers for a jar item, and what its
+/// declaration carries; block facets are the `BlockBehaviour$Properties` fields the collision
+/// reader and the declaration read. [`ALL`](facet::ALL) is a setter the host does not model: it
+/// may have written any of them.
+pub(crate) mod facet {
+    pub(crate) const MAX_STACK_SIZE: u32 = 1 << 0;
+    pub(crate) const MAX_DAMAGE: u32 = 1 << 1;
+    pub(crate) const DAMAGE: u32 = 1 << 2;
+    pub(crate) const REPAIR_COST: u32 = 1 << 3;
+    pub(crate) const TOOLTIP_DISPLAY: u32 = 1 << 4;
+    pub(crate) const CUSTOM_NAME: u32 = 1 << 5;
+    pub(crate) const CUSTOM_DATA: u32 = 1 << 6;
+    pub(crate) const CUSTOM_MODEL_DATA: u32 = 1 << 7;
+    pub(crate) const UNBREAKABLE: u32 = 1 << 8;
+    pub(crate) const PROFILE: u32 = 1 << 9;
+    pub(crate) const RARITY: u32 = 1 << 10;
+    pub(crate) const LORE: u32 = 1 << 11;
+    /// Any data component type the jar built (`jar_components.rs`).
+    pub(crate) const JAR_COMPONENTS: u32 = 1 << 12;
+    /// `Item$Properties.craftingRemainingItem`.
+    pub(crate) const CRAFT_REMAINDER: u32 = 1 << 13;
+    pub(crate) const COLLISION: u32 = 1 << 16;
+    pub(crate) const OCCLUSION: u32 = 1 << 17;
+    pub(crate) const DESTROY_TIME: u32 = 1 << 18;
+    pub(crate) const EXPLOSION_RESISTANCE: u32 = 1 << 19;
+    pub(crate) const FRICTION: u32 = 1 << 20;
+    pub(crate) const SPEED_FACTOR: u32 = 1 << 21;
+    pub(crate) const JUMP_FACTOR: u32 = 1 << 22;
+    pub(crate) const RANDOM_TICKS: u32 = 1 << 23;
+    pub(crate) const REQUIRES_TOOL: u32 = 1 << 24;
+    pub(crate) const ALL: u32 = u32::MAX;
+
+    /// The fields MC 26.3 `ofLegacyCopy` copies from its source block that a reader reads
+    /// (javap `putfield`: `destroyTime`, `explosionResistance`, `hasCollision`,
+    /// `isRandomlyTicking`, `friction`, `speedFactor`, `canOcclude`,
+    /// `requiresCorrectToolForDrops`; the rest, `soundType`, `mapColor`, `lightEmission`, …,
+    /// nothing here reads).
+    pub(crate) const LEGACY_COPY: u32 = COLLISION
+        | OCCLUSION
+        | DESTROY_TIME
+        | EXPLOSION_RESISTANCE
+        | FRICTION
+        | SPEED_FACTOR
+        | RANDOM_TICKS
+        | REQUIRES_TOOL;
+    /// `ofFullCopy`: `ofLegacyCopy`, then `jumpFactor` and fields nothing here reads.
+    pub(crate) const FULL_COPY: u32 = LEGACY_COPY | JUMP_FACTOR;
+
+    /// The facet a recorded setting holds: written with a known value, it is known again.
+    pub(crate) fn of_setting(setting: &str) -> u32 {
+        match setting {
+            "stacksTo" => MAX_STACK_SIZE,
+            "durability" => MAX_DAMAGE,
+            "damage" => DAMAGE,
+            "rarity" => RARITY,
+            "component:minecraft:lore" => LORE,
+            "craftingRemainingItem" => CRAFT_REMAINDER,
+            "noCollision" => COLLISION,
+            "noOcclusion" => OCCLUSION,
+            "destroyTime" => DESTROY_TIME,
+            "explosionResistance" => EXPLOSION_RESISTANCE,
+            "friction" => FRICTION,
+            "speedFactor" => SPEED_FACTOR,
+            "jumpFactor" => JUMP_FACTOR,
+            "randomTicks" => RANDOM_TICKS,
+            "requiresCorrectToolForDrops" => REQUIRES_TOOL,
+            // A jar component type's own setting: the other jar types stay as they are.
+            _ => 0,
+        }
+    }
+
+    /// The facet a vanilla data component id is, `0` for one no reader answers.
+    pub(crate) fn of_component(id: &str) -> u32 {
+        match id {
+            "minecraft:max_stack_size" => MAX_STACK_SIZE,
+            "minecraft:max_damage" => MAX_DAMAGE,
+            "minecraft:damage" => DAMAGE,
+            "minecraft:repair_cost" => REPAIR_COST,
+            "minecraft:tooltip_display" => TOOLTIP_DISPLAY,
+            "minecraft:custom_name" => CUSTOM_NAME,
+            "minecraft:custom_data" => CUSTOM_DATA,
+            "minecraft:custom_model_data" => CUSTOM_MODEL_DATA,
+            "minecraft:unbreakable" => UNBREAKABLE,
+            "minecraft:profile" => PROFILE,
+            "minecraft:rarity" => RARITY,
+            "minecraft:lore" => LORE,
+            _ => 0,
+        }
+    }
+}
+
 /// A builder's recorded settings and id. Compared by content.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct BuilderSettings {
@@ -36,6 +135,8 @@ pub(crate) struct BuilderSettings {
     /// `setId(null)` clears it). On an object's row: the key its constructor read. See
     /// `StdHost::item_property_builders` for what a future model must read here.
     id: Option<Value>,
+    /// The [`facet`]s whose value the host does not know.
+    unknown: u32,
 }
 
 impl BuilderSettings {
@@ -55,11 +156,22 @@ impl BuilderSettings {
             .map(|(setting, text)| (setting.as_ref(), text))
     }
 
-    /// Record `setting` (replacing its earlier text). Past [`MAX_BUILDER_PROPERTIES`] distinct
+    /// Whether any of `facets` is unknown.
+    pub(crate) fn unknown(&self, facets: u32) -> bool {
+        self.unknown & facets != 0
+    }
+
+    /// Mark `facets` unknown: written with values the host does not know.
+    pub(crate) fn mark_unknown(&mut self, facets: u32) {
+        self.unknown |= facets;
+    }
+
+    /// Record `setting` (replacing its earlier text); its [`facet`] is known again. Past [`MAX_BUILDER_PROPERTIES`] distinct
     /// settings a new one is dropped and this answers `false`: the record no longer holds the
     /// builder's whole chain, so the caller counts the call.
     #[must_use]
     pub(crate) fn insert(&mut self, setting: Cow<'static, str>, text: String) -> bool {
+        let known = facet::of_setting(&setting);
         match self.find(&setting) {
             Ok(index) => self.entries[index].1 = text,
             Err(index) if self.entries.len() < MAX_BUILDER_PROPERTIES => {
@@ -69,6 +181,7 @@ impl BuilderSettings {
             }
             Err(_) => return false,
         }
+        self.unknown &= !known;
         true
     }
 
