@@ -5281,47 +5281,37 @@ public class {name}Nf {{
     }
 
     // Round 14 NB4: `R13B3CrossEq` above never reaches `equals` (`fromNonEmptyStack` is refused
-    // at the bridge). Two cases that do, on both loaders, with nothing refused first:
-    // - `R14B3JarEq`: two templates the mod constructs are both HotSpot `JarObject`s; the host
-    //   models no `equals` for a jar-object receiver, so the call is counted by the unmodelled
-    //   instance-call fallback (review13's `RvJarTplEq` probe).
-    // - `R14B3HostEq`: `withCount` answers a host-built `ItemStackTemplate` handle; its
-    //   `equals(JarObject template)` is the arm B3 counts (`may_be_jar_representation`). With B3
-    //   reverted the host answers `false` with 0 counts and this case fails.
-    for (case, body) in [
-        (
+    // at the bridge). On HotSpot every `ItemStackTemplate` a mod holds is one it constructed, a
+    // `JarObject`: a host-built template handle cannot cross the bridge at all (`withCount`'s
+    // answer is refused "no shim class", tried in round 14), so B3's typed-handle arm
+    // (`may_be_jar_representation`) is unreachable here and stays covered by the interpreter's
+    // `r13_b3_host_and_runtime_equals_count_same_class_jar_object`. What HotSpot can reach is
+    // review13's `RvJarTplEq`: `equals` between two jar-built templates. The host models no
+    // `equals` for a jar-object template receiver, so the unmodelled instance-call fallback
+    // must count it on both loaders, with nothing refused first; answering it uncounted (the
+    // round-14 revert proof answers it by identity) fails this.
+    for stage in ["main", "neoforge"] {
+        let hs = run_case(
             "R14B3JarEq",
+            stage,
             r#"
             ItemStackTemplate a = new ItemStackTemplate(Items.STONE, 1);
             ItemStackTemplate b = new ItemStackTemplate(Items.STONE, 1);
             boolean same = a.equals(b);
             check(same || !same, "equals returned");
             "#,
-        ),
-        (
-            "R14B3HostEq",
-            r#"
-            ItemStackTemplate built = new ItemStackTemplate(Items.STONE, 1).withCount(3);
-            ItemStackTemplate jar = new ItemStackTemplate(Items.STONE, 3);
-            boolean same = built.equals(jar);
-            check(same || !same, "equals returned");
-            "#,
-        ),
-    ] {
-        for stage in ["main", "neoforge"] {
-            let hs = run_case(case, stage, body);
-            let counts = hotspot_counts(&hs);
-            assert!(
-                hs["bridge_refusals"].as_array().unwrap().is_empty(),
-                "R14 NB4 {case} [{stage}]: nothing may be refused before `equals`: {hs}"
-            );
-            assert!(
-                counts
-                    .iter()
-                    .any(|(call, _)| call.contains("ItemStackTemplate#equals(Ljava/lang/Object;)Z")),
-                "R14 NB4 {case} [{stage}]: ItemStackTemplate.equals must be counted, got {counts:?}\nhs={hs}"
-            );
-        }
+        );
+        let counts = hotspot_counts(&hs);
+        assert!(
+            hs["bridge_refusals"].as_array().unwrap().is_empty(),
+            "R14 NB4 [{stage}]: nothing may be refused before `equals`: {hs}"
+        );
+        assert!(
+            counts
+                .iter()
+                .any(|(call, _)| call.contains("ItemStackTemplate#equals(Ljava/lang/Object;)Z")),
+            "R14 NB4 [{stage}]: JarObject-vs-JarObject ItemStackTemplate.equals must be counted, got {counts:?}\nhs={hs}"
+        );
     }
 
     // 3. Round 13 B4 (Fabric): 3-arg Predicate PayloadTypeRegistry.register must be counted.
