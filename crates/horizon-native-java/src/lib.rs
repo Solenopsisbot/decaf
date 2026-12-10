@@ -8395,7 +8395,9 @@ impl StdHost {
         if duplicate {
             return Some(Err(NativeError::UncaughtException {
                 class: "java/lang/IllegalArgumentException".into(),
-                message: Some(format!("Packet type Type[id={new_id}] is already registered!")),
+                message: Some(format!(
+                    "Packet type Type[id={new_id}] is already registered!"
+                )),
                 frame: None,
             }));
         }
@@ -9339,7 +9341,8 @@ impl StdHost {
                 // Recorded so `Item.<init>`/`Block.<init>` can tell whether the real
                 // constructor's `requireNonNull(id, ".. id not set")` passes (review13 BL4).
                 if r.name == "setId"
-                    && r.descriptor.starts_with("(Lnet/minecraft/resources/ResourceKey;)")
+                    && r.descriptor
+                        .starts_with("(Lnet/minecraft/resources/ResourceKey;)")
                     && r.descriptor.ends_with(if item {
                         ITEM_PROPERTIES_DESC
                     } else {
@@ -67534,9 +67537,11 @@ mandatory = true
     /// codec (whose `fieldOf` may throw or run jar code), and any other owner/overload, are counted.
     #[test]
     fn r14_bl1_runes_constructors_are_exact_only_for_verified_shapes() {
-        const MANIPULATOR: &str = "net/minecraft/world/level/storage/loot/ContainerComponentManipulator";
+        const MANIPULATOR: &str =
+            "net/minecraft/world/level/storage/loot/ContainerComponentManipulator";
         const MANIPULATOR_INIT: &str = "(Lnet/minecraft/core/component/DataComponentType;Lnet/minecraft/world/item/component/ContainerComponent;)V";
-        const CONCRETE: &str = "net/minecraft/core/component/predicates/DataComponentPredicate$ConcreteType";
+        const CONCRETE: &str =
+            "net/minecraft/core/component/predicates/DataComponentPredicate$ConcreteType";
         const CODEC: &str = "com/mojang/serialization/Codec";
         let mut host = StdHost::new();
         let new_object = |owner: &str, n: usize| {
@@ -67639,17 +67644,21 @@ mandatory = true
         let init = r14_call(TYPE, "<init>", "(Lnet/minecraft/resources/Identifier;)V");
         host.invoke_instance(&init, &t_null, &[Value::Ref(None)])
             .unwrap();
-        host.invoke_instance(
-            &init,
-            &t_id,
-            &[host_ids::identifier_of_text("demo:ping")],
-        )
-        .unwrap();
-        assert_eq!(host.unknown_host_call_count(), 0, "the constructor itself is exact");
+        host.invoke_instance(&init, &t_id, &[host_ids::identifier_of_text("demo:ping")])
+            .unwrap();
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "the constructor itself is exact"
+        );
 
         assert_eq!(
-            host.invoke_instance(&r14_call(TYPE, "toString", "()Ljava/lang/String;"), &t_id, &[])
-                .unwrap(),
+            host.invoke_instance(
+                &r14_call(TYPE, "toString", "()Ljava/lang/String;"),
+                &t_id,
+                &[]
+            )
+            .unwrap(),
             Value::Ref(Some("Type[id=demo:ping]".into()))
         );
         assert_eq!(host.unknown_host_call_count(), 0);
@@ -67796,11 +67805,18 @@ mandatory = true
         let mut serial = 0usize;
         let mut object = |owner: &str| {
             serial += 1;
-            Value::Host(HostRef::new(HostKind::JarObject, format!("{owner}#{serial}")))
+            Value::Host(HostRef::new(
+                HostKind::JarObject,
+                format!("{owner}#{serial}"),
+            ))
         };
         let block_props = |host: &mut StdHost| {
             host.invoke(
-                &r14_call(BLOCK_PROPS, "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"),
+                &r14_call(
+                    BLOCK_PROPS,
+                    "of",
+                    "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+                ),
                 &[],
             )
             .unwrap()
@@ -67822,8 +67838,12 @@ mandatory = true
         host.invoke_instance(&block_init, &block, std::slice::from_ref(&with_id))
             .unwrap();
         let crafting_props = block_props(&mut host);
-        host.invoke_instance(&block_set_id, &crafting_props, std::slice::from_ref(&block_key))
-            .unwrap();
+        host.invoke_instance(
+            &block_set_id,
+            &crafting_props,
+            std::slice::from_ref(&block_key),
+        )
+        .unwrap();
         host.invoke_instance(
             &crafting_init,
             &object("net/minecraft/world/level/block/CraftingTableBlock"),
@@ -67836,8 +67856,12 @@ mandatory = true
         host.invoke_instance(&item_init, &object("demo/MyItem"), &[item_with_id])
             .unwrap();
         let block_item_props = item_props(&mut host, &object(ITEM_PROPS));
-        host.invoke_instance(&item_set_id, &block_item_props, std::slice::from_ref(&item_key))
-            .unwrap();
+        host.invoke_instance(
+            &item_set_id,
+            &block_item_props,
+            std::slice::from_ref(&item_key),
+        )
+        .unwrap();
         host.invoke_instance(
             &block_item_init,
             &object("net/minecraft/world/item/BlockItem"),
@@ -67871,10 +67895,30 @@ mandatory = true
         let block_item_no_id = item_props(&mut host, &object(ITEM_PROPS));
         let crafting_no_id = block_props(&mut host);
         for (label, init, receiver, args) in [
-            ("Block(of())", &block_init, object("demo/MyBlock"), vec![no_id]),
-            ("Block(setId(null))", &block_init, object("demo/MyBlock"), vec![cleared]),
-            ("Block(ofFullCopy(b))", &block_init, object("demo/MyBlock"), vec![copied]),
-            ("Item(new Properties())", &item_init, object("demo/MyItem"), vec![item_no_id]),
+            (
+                "Block(of())",
+                &block_init,
+                object("demo/MyBlock"),
+                vec![no_id],
+            ),
+            (
+                "Block(setId(null))",
+                &block_init,
+                object("demo/MyBlock"),
+                vec![cleared],
+            ),
+            (
+                "Block(ofFullCopy(b))",
+                &block_init,
+                object("demo/MyBlock"),
+                vec![copied],
+            ),
+            (
+                "Item(new Properties())",
+                &item_init,
+                object("demo/MyItem"),
+                vec![item_no_id],
+            ),
             (
                 "BlockItem(block, new Properties())",
                 &block_item_init,
