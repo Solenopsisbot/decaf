@@ -80,6 +80,26 @@ public final class LoaderProbe {
             + net.minecraft.DetectedVersion.tryDetectVersion().name() + "|"
             + (fromReflection == Dist.DEDICATED_SERVER);
     }
+
+    /// realpack-r11: a config written below `CONFIGDIR` reads back there, and the folder is
+    /// one the file model knows. Java 25 in a game folder prints
+    /// `/horizon/game/config/probe-r11.toml|a = 1|true`.
+    public static String configRoundTrip() throws Exception {
+        java.nio.file.Path file = FMLPaths.CONFIGDIR.get().resolve("probe-r11.toml");
+        java.nio.file.Files.writeString(file, "a = 1");
+        return file + "|" + java.nio.file.Files.readString(file) + "|"
+            + java.nio.file.Files.isDirectory(FMLPaths.CONFIGDIR.get());
+    }
+
+    /// The config folder before realpack-r11. No loader hands it out, so a mod naming it
+    /// invented the path, like `/horizon/x`.
+    public static String retiredConfig() {
+        return "" + java.nio.file.Files.exists(java.nio.file.Path.of("/horizon/config/probe-r11.toml"));
+    }
+
+    public static String unknownRoot() {
+        return "" + java.nio.file.Files.exists(java.nio.file.Path.of("/horizon/x/probe-r11.toml"));
+    }
 }
 "#;
 
@@ -153,11 +173,11 @@ fn source_built_loader_probe_reads_host_side_paths_and_version() {
     };
     assert_eq!(
         run("SERVER", Some("26.3")),
-        "true|false|true|true|/horizon/config|/horizon/game|26.3|no-bus|true|26.3|true"
+        "true|false|true|true|/horizon/game/config|/horizon/game|26.3|no-bus|true|26.3|true"
     );
     assert_eq!(
         run("CLIENT", Some("26.3")),
-        "false|true|false|false|/horizon/config|/horizon/game|26.3|no-bus|true|26.3|false"
+        "false|true|false|false|/horizon/game/config|/horizon/game|26.3|no-bus|true|26.3|false"
     );
     // With no seeded version the host has no release to report: the container
     // is absent, so `Optional.get` throws instead of inventing one.
@@ -175,6 +195,37 @@ fn source_built_loader_probe_reads_host_side_paths_and_version() {
         format!("{error}").contains("NoSuchElementException"),
         "an unseeded game version must surface as the empty Optional: {error}"
     );
+
+    // realpack-r11: FML gives `CONFIGDIR` as `<gameDir>/config` (src/neoforge_loader.rs), and
+    // what a mod writes there reads back there, answered, nothing counted.
+    let fresh = |method: &str| {
+        let mut host = jar.seed_host(
+            StdHost::new()
+                .with_environment_type("SERVER")
+                .with_game_version("26.3"),
+        );
+        let answer = jar.invoke_method(
+            "demo.LoaderProbe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        (answer, host.unknown_host_calls())
+    };
+    let (answer, counted) = fresh("configRoundTrip");
+    assert_eq!(
+        answer.unwrap(),
+        Value::Ref(Some(
+            "/horizon/game/config/probe-r11.toml|a = 1|true".into()
+        ))
+    );
+    assert_eq!(counted, vec![], "a config round trip is answered");
+    // The retired `/horizon/config` gets what an invented `/horizon/x` gets: counted.
+    let (_, retired) = fresh("retiredConfig");
+    let (_, unknown) = fresh("unknownRoot");
+    assert!(!retired.is_empty(), "/horizon/config is no loader folder");
+    assert_eq!(retired, unknown);
 
     let _ = fs::remove_dir_all(root);
 }

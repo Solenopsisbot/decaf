@@ -107,7 +107,7 @@ const CASES: &[(&str, Outcome)] = &[
     (
         "fPathApis",
         Exact(
-            r#"path:/horizon/config|false|path:/horizon/config/x|config|path:/horizon|falsefalse|/horizon/path:/x|path:/a/b|path:/a/b|false"#,
+            r#"path:/horizon/game/config|false|path:/horizon/game/config/x|config|path:/horizon/game|falsefalse|/horizon/path:/x|path:/a/b|path:/a/b|false"#,
         ),
     ),
     (
@@ -249,7 +249,9 @@ const CASES: &[(&str, Outcome)] = &[
     ),
     (
         "xFileFromPath",
-        Exact(r#"/horizon/config|config|/horizon|-400671308|/horizon/config/x.json|true"#),
+        Exact(
+            r#"/horizon/game/config|config|/horizon/game|1639022957|/horizon/game/config/x.json|true"#,
+        ),
     ),
     ("xFileList", Counted),
     // Review round 7 (B7): JDK 25's bare NPE for a null path or child.

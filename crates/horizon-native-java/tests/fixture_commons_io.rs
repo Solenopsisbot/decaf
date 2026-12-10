@@ -36,17 +36,18 @@ public final class IoProbe {
     public static String run() throws IOException {
         // Round 4: the strict path rule answers a write only below a known directory
         // (commons-io creates missing parents itself; the model counts that write).
-        new File("/horizon/config/demo").mkdirs();
-        File config = new File("/horizon/config/demo/toggles.json");
+        // realpack-r11: the config folder both loaders hand out is `/horizon/game/config`.
+        new File("/horizon/game/config/demo").mkdirs();
+        File config = new File("/horizon/game/config/demo/toggles.json");
         FileUtils.write(config, "{\"minecraft:dirt\":true}");
         String readBack = FileUtils.readFileToString(config);
         // The `Charset` overload resourcefulconfig saves a `.jsonc` with.
-        File jsonc = new File("/horizon/config/demo/settings.jsonc");
+        File jsonc = new File("/horizon/game/config/demo/settings.jsonc");
         FileUtils.write(jsonc, "{\"a\":1}", java.nio.charset.StandardCharsets.UTF_8);
         readBack += "|" + FileUtils.readFileToString(jsonc);
         String missing;
         try {
-            FileUtils.readFileToString(new File("/horizon/config/demo/absent.json"));
+            FileUtils.readFileToString(new File("/horizon/game/config/demo/absent.json"));
             missing = "no-throw";
         } catch (IOException error) {
             missing = "missing";
@@ -58,15 +59,15 @@ public final class IoProbe {
     /// two need a builder's contents and ISO-8859-1's bytes, which the
     /// virtual table does not keep: counted. ASCII text reads alike.
     public static String counted() throws IOException {
-        new File("/horizon/config/demo").mkdirs();
+        new File("/horizon/game/config/demo").mkdirs();
         // Round 4: the answered ASCII round trip runs first. A counted write sets the epoch
         // (docs/hotspot/sandbox.md, "Files"), after which every file call is counted.
-        File ascii = new File("/horizon/config/demo/ascii.txt");
+        File ascii = new File("/horizon/game/config/demo/ascii.txt");
         FileUtils.write(ascii, "plain", java.nio.charset.StandardCharsets.ISO_8859_1);
         String plain = FileUtils.readFileToString(ascii, java.nio.charset.StandardCharsets.UTF_8);
-        File builder = new File("/horizon/config/demo/builder.txt");
+        File builder = new File("/horizon/game/config/demo/builder.txt");
         FileUtils.write(builder, new StringBuilder("sb-text"), java.nio.charset.StandardCharsets.UTF_8);
-        File latin = new File("/horizon/config/demo/latin.txt");
+        File latin = new File("/horizon/game/config/demo/latin.txt");
         FileUtils.write(latin, "h\u00e9llo", java.nio.charset.StandardCharsets.ISO_8859_1);
         return plain;
     }

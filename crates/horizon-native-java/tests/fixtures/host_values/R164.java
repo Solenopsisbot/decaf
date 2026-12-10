@@ -62,8 +62,8 @@ public final class R164 {
   /** Strings handed to path APIs are paths named by that text, not a host path. */
   public static String fPathApis() {
     try {
-      Path a = Path.of("path:/horizon/config");
-      Path b = Paths.get("path:/horizon/config", "x");
+      Path a = Path.of("path:/horizon/game/config");
+      Path b = Paths.get("path:/horizon/game/config", "x");
       return a + "|" + a.isAbsolute() + "|" + b + "|" + a.getFileName() + "|" + a.getParent() + "|" + Files.exists(a)
           + Files.isDirectory(a) + "|" + Path.of("/horizon").resolve("path:/x") + "|" + new File("path:/a/b") + "|"
           + new File("path:/a", "b").getPath() + "|" + new File("path:/a/b").toPath().isAbsolute();
@@ -439,8 +439,8 @@ public final class R164 {
   public static String xFileNullChild() { try { return "" + new File("a", (String) null); } catch (Throwable e) { return ex(e); } }
   public static String xFileStrParentNonNorm() { return new File("a//", "//b//").getPath() + "|" + new File("", "/").getPath() + "|" + new File("/", "/").getPath(); }
   public static String xFileFromPath() {
-    File f = Path.of("/horizon/config").toFile();
-    return f + "|" + f.getName() + "|" + f.getParent() + "|" + f.hashCode() + "|" + new File(f, "x.json") + "|" + f.equals(new File("/horizon/config/"));
+    File f = Path.of("/horizon/game/config").toFile();
+    return f + "|" + f.getName() + "|" + f.getParent() + "|" + f.hashCode() + "|" + new File(f, "x.json") + "|" + f.equals(new File("/horizon/game/config/"));
   }
 
   // ---------- round 3 ----------

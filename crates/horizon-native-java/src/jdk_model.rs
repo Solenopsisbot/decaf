@@ -2004,14 +2004,18 @@ mod tests {
         );
         let cases = [
             (
-                "/horizon/config",
+                "/horizon/game/config",
                 "defaultconfigs",
-                "/horizon/defaultconfigs",
+                "/horizon/game/defaultconfigs",
             ),
-            ("/horizon/config/a.json", "b.json", "/horizon/config/b.json"),
+            (
+                "/horizon/game/config/a.json",
+                "b.json",
+                "/horizon/game/config/b.json",
+            ),
             ("config", "other", "other"),
             ("/top", "x", "/x"),
-            ("/horizon/config", "/abs", "/abs"),
+            ("/horizon/game/config", "/abs", "/abs"),
         ];
         for (path, other, expected) in cases {
             let path = crate::path_value(path);

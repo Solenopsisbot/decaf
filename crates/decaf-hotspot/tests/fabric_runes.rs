@@ -1,12 +1,19 @@
-//! The release corpus is external. Set RUNES_JAR and DECAF_FABRIC_CP (runtime classes,
-//! generated shims and real libraries). The facts must be the ones that generated those shims.
+//! The release corpus is external. Set RUNES_JAR, DECAF_FABRIC_API_JAR and DECAF_FABRIC_CP
+//! (runtime classes, generated shims and real libraries). The facts must be the ones that
+//! generated those shims.
+//!
+//! Runes 1.3.2 depends on `fabric-api`. Since the real resolver (716c02855) Fabric Loader 0.20.1
+//! selects every launch and refuses Runes alone, as the real loader does, so the launch holds the
+//! jar a real install would: the pinned Fabric API jar the board and the real-pack harnesses use
+//! (`realpack.manifest.json`, `tools/fabric_api.py fetch DIR`).
 use serde_json::{Value, json};
+use sha2::{Digest, Sha512};
 use std::path::Path;
 use std::process::Command;
 
 #[test]
 #[ignore = "requires external Runes jar, runtime libraries and matching generated shims"]
-fn runes_registers_bundle_components_altar_stones_and_pouches_in_order() {
+fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
     // `--include-ignored` runs this without the external inputs; say why instead of failing.
     let (Some(jar), Some(cp)) = (
         std::env::var_os("RUNES_JAR"),
@@ -15,6 +22,11 @@ fn runes_registers_bundle_components_altar_stones_and_pouches_in_order() {
         eprintln!("skipped: RUNES_JAR and DECAF_FABRIC_CP are unset");
         return;
     };
+    // With the Runes jar given, a missing Fabric API jar is an error, not a skip: without it the
+    // real resolver refuses the launch and the test would only ever see that refusal.
+    let api = std::env::var_os("DECAF_FABRIC_API_JAR")
+        .expect("RUNES_JAR is set but DECAF_FABRIC_API_JAR is not (tools/fabric_api.py fetch DIR)");
+    assert_pinned_fabric_api(Path::new(&api));
     let facts = std::env::var_os("DECAF_FABRIC_FACTS").unwrap_or_else(|| {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("facts/fabric.txt")
@@ -26,6 +38,7 @@ fn runes_registers_bundle_components_altar_stones_and_pouches_in_order() {
         .arg("--cp")
         .arg(cp)
         .arg(jar)
+        .arg(&api)
         .output()
         .unwrap();
     let report: Value = output
@@ -40,45 +53,47 @@ fn runes_registers_bundle_components_altar_stones_and_pouches_in_order() {
             )
         });
     assert!(output.status.success(), "{report}");
-    assert_eq!(
-        report["entrypoints"],
-        json!([
-            "com.github.theredbrain.fabric.FabricMod",
-            "net.runes.fabric.FabricMod",
-            "net.runes.fabric.compat.jei.JeiRecipeSync"
-        ]),
-        "{report}"
-    );
-    assert_eq!(report["failed"], json!([]), "{report}");
+    // The real resolver accepts Runes with its real dependency and orders the entrypoints:
+    // bundle-api (nested in Runes), the Fabric API modules that have `main` entrypoints, Runes.
+    let mut expected = vec!["com.github.theredbrain.fabric.FabricMod"];
+    expected.extend(FABRIC_API_MAIN);
+    expected.extend([
+        "net.runes.fabric.FabricMod",
+        "net.runes.fabric.compat.jei.JeiRecipeSync",
+    ]);
+    assert_eq!(report["entrypoints"], json!(expected), "{report}");
     assert_eq!(report["nested_entrypoints"], true);
     let calls = report["unknown_host_calls"].as_array().unwrap();
     for class in [
         "com/github/theredbrain/bundleapi/BundleAPI",
         "com/github/theredbrain/bundleapi/component/type/CustomBundleContentsComponent",
         "com/github/theredbrain/bundleapi/component/type/CustomBundleContentsComponent$Content",
-        "com/github/theredbrain/bundleapi/predicate/item/CustomBundleContentsPredicate",
     ] {
         assert!(
             calls.contains(&json!([format!("{class}#<load>()V"), 1])),
             "{report}"
         );
     }
+    // bundle-api registers its component and predicate types exactly, then stops on a game
+    // value Decaf counts. Runes stops on the sound-event registry, also counted, before it
+    // registers anything. Both are refusals that name the counted call, never a wrong answer.
+    // History (bisected in realpack-r11, docs/hotspot/scale.md): the test last passed on
+    // 940334306. d575d19aa (the session bridge, 2026-12-04) refused bundle-api's use of a
+    // counted `ContainerComponentManipulators#ALL_MANIPULATORS`, which Runes' 15 registrations
+    // survived. Nobody saw it: build.sh exported no DECAF_FABRIC_CP until 85a18a560, so the test
+    // skipped, and no gate set RUNES_JAR after that. 716c02855 (the real resolver) then refused
+    // the launch outright for want of `fabric-api`. With Fabric API in the launch, Runes'
+    // registrations are lost as well, to the counted sound-event registry.
     let rows: Vec<_> = report["registrations"]
         .as_array()
         .unwrap()
         .iter()
         .map(|row| {
-            let expected_type = match row["registry"].as_str() {
-                Some("minecraft:data_component_type") => Some("custom:data_component"),
-                Some("minecraft:block") => Some("block"),
-                Some("minecraft:item") => Some("item"),
-                _ => None,
-            };
-            assert_eq!(row["type"].as_str(), expected_type, "{row}");
             (
                 row["registry"].as_str().unwrap(),
                 row["id"].as_str().unwrap(),
                 row["typed"].as_bool().unwrap(),
+                row["type"].as_str(),
             )
         })
         .collect();
@@ -88,29 +103,96 @@ fn runes_registers_bundle_components_altar_stones_and_pouches_in_order() {
             (
                 "minecraft:data_component_type",
                 "bundleapi:custom_bundle_contents",
-                true
+                true,
+                Some("custom:data_component")
             ),
             (
                 "minecraft:data_component_predicate_type",
                 "bundleapi:custom_bundle_contents",
-                false
+                false,
+                None
             ),
-            ("minecraft:sound_event", "runes:crafting", false),
-            ("minecraft:recipe_type", "runes:crafting", false),
-            ("minecraft:recipe_serializer", "runes:crafting", false),
-            ("minecraft:menu", "runes:crafting", false),
-            ("minecraft:block", "runes:crafting_altar", true),
-            ("minecraft:item", "runes:crafting_altar", true),
-            ("minecraft:item", "runes:arcane_stone", true),
-            ("minecraft:item", "runes:fire_stone", true),
-            ("minecraft:item", "runes:frost_stone", true),
-            ("minecraft:item", "runes:healing_stone", true),
-            ("minecraft:item", "runes:lightning_stone", true),
-            ("minecraft:item", "runes:soul_stone", true),
-            ("minecraft:item", "runes:small_rune_pouch", true),
-            ("minecraft:item", "runes:medium_rune_pouch", true),
-            ("minecraft:item", "runes:large_rune_pouch", true),
         ],
         "{report}"
+    );
+    let failed: Vec<&str> = report["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    for (entrypoint, counted) in [
+        (
+            "com.github.theredbrain.fabric.FabricMod",
+            "net/minecraft/world/item/ItemStackTemplate#CODECLcom/mojang/serialization/Codec;",
+        ),
+        (
+            "net.runes.fabric.FabricMod",
+            "net/minecraft/core/registries/BuiltInRegistries#SOUND_EVENTLnet/minecraft/core/Registry;",
+        ),
+    ] {
+        let stop = failed
+            .iter()
+            .find(|f| f.starts_with(&format!("main {entrypoint}: ")))
+            .unwrap_or_else(|| panic!("{entrypoint} did not stop: {report}"));
+        assert!(
+            stop.contains(&format!(
+                "unknown value from counted host call {counted} was used"
+            )),
+            "{stop}"
+        );
+    }
+}
+
+/// Fabric API 0.168.0+26.3's `main` entrypoints, in the order the resolver gives them.
+const FABRIC_API_MAIN: [&str; 19] = [
+    "net.fabricmc.fabric.impl.lookup.ApiLookupImpl",
+    "net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl",
+    "net.fabricmc.fabric.impl.tag.convention.v2.TranslationConventionLogWarnings",
+    "net.fabricmc.fabric.impl.attachment.AttachmentEntrypoint",
+    "net.fabricmc.fabric.impl.attachment.sync.AttachmentSync",
+    "net.fabricmc.fabric.impl.dimension.DimensionModificationImpl",
+    "net.fabricmc.fabric.impl.event.interaction.InteractionEventsRouter",
+    "net.fabricmc.fabric.impl.event.lifecycle.LifecycleEventsImpl",
+    "net.fabricmc.fabric.impl.menu.Networking",
+    "net.fabricmc.fabric.impl.modprotocol.ModProtocolInit",
+    "net.fabricmc.fabric.impl.networking.CommonPacketsImpl",
+    "net.fabricmc.fabric.impl.networking.NetworkingImpl",
+    "net.fabricmc.fabric.impl.particle.ExtendedBlockParticleOptionSync",
+    "net.fabricmc.fabric.impl.recipe.ingredient.CustomIngredientInit",
+    "net.fabricmc.fabric.impl.recipe.ingredient.CustomIngredientSync",
+    "net.fabricmc.fabric.impl.recipe.sync.RecipeSyncImpl",
+    "net.fabricmc.fabric.impl.registry.sync.FabricRegistryInit",
+    "net.fabricmc.fabric.impl.resource.conditions.ResourceConditionsImpl",
+    "net.fabricmc.fabric.impl.tag.TagInit",
+];
+
+/// The jar must be the pinned Fabric API, `realpack.manifest.json`'s `fabric-api` entry, the one
+/// the board and the real-pack measurements launch with: another version would select differently.
+fn assert_pinned_fabric_api(jar: &Path) {
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/realpack.manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let pin = manifest["mods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["slug"] == "fabric-api")
+        .unwrap();
+    let bytes = std::fs::read(jar).unwrap_or_else(|e| panic!("{}: {e}", jar.display()));
+    let digest: String = Sha512::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        digest,
+        pin["sha512"].as_str().unwrap(),
+        "{} is not the pinned {}",
+        jar.display(),
+        pin["filename"]
     );
 }

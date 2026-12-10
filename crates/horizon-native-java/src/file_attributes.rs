@@ -18,9 +18,8 @@
 //! * a directory when the run made it, when it is the working directory
 //!   (`""`, `"."`), when it is the parent (at any depth) of a file or
 //!   directory the model holds, or when it is one of the folders the
-//!   loader hands out (`/horizon/game`, `/horizon/config`, `/horizon/mods`,
-//!   `/horizon/defaultconfigs`) or one of their parents: a game always has
-//!   those;
+//!   loader hands out (`/horizon/game`, `/horizon/game/config`, `/horizon/mods`)
+//!   or one of their parents: a game always has those;
 //! * a regular file when the run wrote it, or when it is a resource the host
 //!   was seeded with (what `Files.exists` already answers);
 //! * missing otherwise. The model's filesystem holds nothing else
@@ -72,13 +71,18 @@ const DIRECTORY_FIELD: &str = "#isDirectory";
 /// which every game folder a loader runs in holds (round 4: the strict path rule,
 /// `Runtime::io_path_answerable`, answers only below a directory the model knows, and a
 /// mod's `Path.of("config", "mymod.json")` resolves against the game folder).
+///
+/// realpack-r11: `/horizon/config` is not one. Both loaders now answer `<gameDir>/config`
+/// (Fabric's `getConfigDir` since realpack-r10, NeoForge's `FMLPaths.CONFIGDIR` since r11), so
+/// nothing hands it out, and a mod that reaches it invented the path: it gets what any other
+/// unknown path outside the modelled roots gets (`/horizon/x`: counted, never answered).
+/// `/horizon/defaultconfigs` went with it: it was only ever the old config folder's sibling
+/// (`CONFIGDIR.resolveSibling("defaultconfigs")`), which is now `/horizon/game/defaultconfigs`.
 const LOADER_DIRECTORIES: &[&str] = &[
     "/horizon/game",
     "/horizon/game/config",
     "/horizon/game/mods",
-    "/horizon/config",
     "/horizon/mods",
-    "/horizon/defaultconfigs",
 ];
 
 /// Whether canonical `path` is one of [`LOADER_DIRECTORIES`] or below one: the part of the
@@ -441,5 +445,37 @@ impl<H: Host> Runtime<'_, H> {
             }
             _ => return Ok(None),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::within_modelled_roots;
+
+    /// realpack-r11: no loader hands out `/horizon/config` or `/horizon/defaultconfigs` any
+    /// more, so they are what `/horizon/x` is: outside the modelled roots. The config folder
+    /// both loaders answer, `/horizon/game/config`, stays modelled.
+    #[test]
+    fn retired_loader_folders_are_unknown_paths() {
+        for path in [
+            "/horizon/config",
+            "/horizon/config/mymod.toml",
+            "/horizon/defaultconfigs",
+            "/horizon/defaultconfigs/mymod-server.toml",
+        ] {
+            assert_eq!(
+                within_modelled_roots(path),
+                within_modelled_roots("/horizon/x"),
+                "{path}"
+            );
+            assert!(!within_modelled_roots(path), "{path}");
+        }
+        for path in [
+            "/horizon/game/config",
+            "/horizon/game/config/mymod.toml",
+            "/horizon/mods",
+        ] {
+            assert!(within_modelled_roots(path), "{path}");
+        }
     }
 }
