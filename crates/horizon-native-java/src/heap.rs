@@ -2381,12 +2381,22 @@ impl<H: Host> Runtime<'_, H> {
     /// Realpack-r14: take in what runs nested inside this one stored on the host while this
     /// runtime held the resident heap (an open HotSpot session's `with_host_io`). Their keys are
     /// distinct from this runtime's by the host's allocation floor; if one were not, this
-    /// runtime's entry wins. Costs what the nested runs stored, not this runtime's heap.
+    /// runtime's entry wins. Costs what the nested runs stored, not this runtime's heap. A
+    /// nested run's counted-reachability sentinel is not taken in (see the loop).
     pub(crate) fn adopt_nested_deposits(&mut self) {
         let Some(heap) = self.host.take_persistent_heap() else {
             return;
         };
         for (key, value) in heap.fields {
+            // A nested run's saturation sentinel stays its own. Its truncated walk already
+            // marked every host collection uncertain on the shared host
+            // (`mark_all_host_collections_uncertain`), this session's included. Taken in here,
+            // the sentinel would make every collection the session ever builds after it
+            // uncertain (realpack-r14: lithium's mod list once distanthorizons' counted file
+            // calls ran), which no run before r14 did: their deposits were dropped.
+            if key == crate::reachable_taint::ALL_UNCERTAIN {
+                continue;
+            }
             self.fields.entry(key).or_insert(value);
         }
         for (key, value) in heap.arrays {

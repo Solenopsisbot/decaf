@@ -2041,7 +2041,45 @@ impl HostContext<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::runtime::events::{EventContext, EventFacade, EventFiring, GameEvent};
+
+    /// Realpack-r14: what a run inside `with_host_io` stored joins the open session, except its
+    /// counted-reachability sentinel (`reachable_taint::ALL_UNCERTAIN`). That run's truncated walk
+    /// already marked the host's collections; the sentinel would make every collection the
+    /// session builds afterwards uncertain too (distanthorizons' greedy launch: lithium's mod
+    /// list counted after DH's counted file calls).
+    #[test]
+    fn a_nested_runs_saturation_sentinel_stays_out_of_the_session() {
+        let mut session = HostSession::new(
+            NativeJar::default(),
+            StdHost::new(),
+            Arc::new(Routes::default()),
+        );
+        session
+            .with_host_io(|host| {
+                let mut heap = host.take_resident_heap();
+                heap.fields
+                    .insert(crate::runtime::reachable_taint::ALL_UNCERTAIN.into(), Value::Int(1));
+                heap.fields
+                    .insert("demo/Box#900|demo/Box.value:I".into(), Value::Int(42));
+                host.store_resident_heap(heap)
+            })
+            .unwrap()
+            .unwrap();
+        let runtime = session.runtime.as_deref().expect("open model session");
+        assert_eq!(
+            runtime.fields.get("demo/Box#900|demo/Box.value:I"),
+            Some(&Value::Int(42)),
+            "the deposit joins the session"
+        );
+        assert!(
+            !runtime
+                .fields
+                .contains_key(crate::runtime::reachable_taint::ALL_UNCERTAIN),
+            "the nested run's sentinel stays out"
+        );
+    }
 
     fn bind(
         routes: &mut Routes,
