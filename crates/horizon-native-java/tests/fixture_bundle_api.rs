@@ -1398,15 +1398,19 @@ fn runes_jar_has_zero_bundle_api_unknowns() {
                     );
                 }
             }
+            // Round 18 (review17 F5): the rune crafting altar's `BlockItem` sets
+            // `useBlockDescriptionPrefix()`, which its inferred declaration cannot carry: counted once.
+            const DESCRIPTION: &str = "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's description id";
             for (call, count) in host.unknown_host_calls() {
-                assert_eq!(
-                    call, "Block#getStateForPlacement (placement hook)",
+                assert!(
+                    call == "Block#getStateForPlacement (placement hook)"
+                        || (call == DESCRIPTION && count == 1),
                     "unexpected non-placement unknown call: {call} (x{count})"
                 );
             }
             assert!(
-                host.unknown_host_call_count() <= 1,
-                "expected at most the 1 placement-hook unknown, got {}: {:?}",
+                host.unknown_host_call_count() <= 2,
+                "expected at most the 1 placement-hook unknown and the declaration, got {}: {:?}",
                 host.unknown_host_call_count(),
                 host.unknown_host_calls()
             );

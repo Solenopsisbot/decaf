@@ -3729,6 +3729,12 @@ mod tests {
             // Active depth of ephemeral call-log scopes (`rewind_call_log` at exit).
             "suppress_call_log_depth",
             "call_context",
+            // Review17 rule (a) (`primitive_origin.rs`): a flag, a method reference with an
+            // argument mask, and (frame id, pc) pairs.
+            "counted_numeric_answered",
+            "clean_primitive_args",
+            "counted_sites",
+            "counted_sites_overflowed",
         ];
         let debug = format!("{:#?}", StdHost::new());
         let fields: BTreeSet<&str> = debug
