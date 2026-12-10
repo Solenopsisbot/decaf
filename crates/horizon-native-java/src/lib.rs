@@ -102,7 +102,7 @@ mod fabric_builtin_pack;
 mod fabric_creative_tab;
 mod fabric_exact;
 pub use fabric_exact::{
-    FabricExactMod, FabricExactOrigin, FabricExactRoot, fabric_exact_provides, fabric_exact_root,
+    FabricExactJar, FabricExactMod, FabricExactOrigin, FabricExactRoot, fabric_exact_provides, fabric_exact_root,
     fabric_version_display_class,
 };
 mod fabric_json;

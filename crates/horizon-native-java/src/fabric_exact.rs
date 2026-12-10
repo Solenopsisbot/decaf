@@ -158,13 +158,25 @@ pub enum FabricExactOrigin {
 pub struct FabricExactMod {
     pub document: serde_json::Value,
     pub origin: Option<FabricExactOrigin>,
-    /// realpack-r7: the host file holding the very bytes Fabric Loader 0.20.1 opens as this
-    /// mod's root (`ModContainerImpl.obtainRootPath`: a read-only zip file system over its one
-    /// code source path), or `None` where Decaf has no such file (the loader's own mods). For a
-    /// root jar it is the jar's real path; for a nested jar, Decaf's private copy of Fabric's own
-    /// extracted copy (`ModCandidateImpl.copyToDir`). HotSpot's bridge opens a JDK zip file
-    /// system over it for `getRootPaths` and the lookups built on it ([`FabricExactRoot`]).
-    pub jar: Option<String>,
+    /// realpack-r7/r8: the jar Fabric Loader 0.20.1 opens as this mod's root
+    /// (`ModContainerImpl.obtainRootPath`: a read-only zip file system over its one code source
+    /// path), or `None` where Decaf has no such file (the loader's own mods, the built-ins).
+    /// HotSpot's bridge opens a JDK zip file system over it for `getRootPaths` and the lookups
+    /// built on it ([`FabricExactRoot`]).
+    pub jar: Option<FabricExactJar>,
+}
+
+/// realpack-r8: a mod jar as Decaf holds it and as the game would show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FabricExactJar {
+    /// The host file with the jar's bytes: a root jar's real path, or Decaf's private copy of
+    /// Fabric's own extracted copy of a nested jar. Only Decaf's sandbox reads it; no mod sees it.
+    pub file: String,
+    /// The path 0.20.1 would open in the install Decaf presents (`getGameDir()` is
+    /// `/horizon/game`, `getModsDir()` `/horizon/mods`): `/horizon/mods/<file name>` for a root
+    /// jar, `/horizon/game/.fabric/processedMods/<Fabric's file name>` for a nested one. The zip
+    /// file system's `toString()`, every `toUri()` under it and a root's origin print this.
+    pub shown: String,
 }
 
 /// Fabric Loader 0.20.1's own `fabric.mod.json` (Apache-2.0), verbatim from
@@ -266,8 +278,8 @@ impl FabricExactMod {
         })
     }
 
-    /// This mod with `jar` as the file its root is opened over ([`Self::jar`]).
-    pub fn with_jar(self, jar: impl Into<Option<String>>) -> Self {
+    /// This mod with `jar` as the jar its root is opened over ([`Self::jar`]).
+    pub fn with_jar(self, jar: impl Into<Option<FabricExactJar>>) -> Self {
         Self {
             jar: jar.into(),
             ..self
@@ -481,7 +493,7 @@ pub struct FabricExactRoot {
     pub member: String,
     pub id: String,
     /// [`FabricExactMod::jar`].
-    pub jar: String,
+    pub jar: FabricExactJar,
     /// The name a `findPath` or `getPath` asks for (never `null`: that call is counted).
     pub name: Option<String>,
 }
@@ -511,8 +523,8 @@ pub(crate) fn is_root_optional(value: &Value) -> bool {
 /// number no other answer of the run shares: each call is its own object, as each of Fabric's is
 /// (`Optional.of(path)` of a new `root.resolve(..)`). `getRootPaths` and `getRootPath` are the
 /// container's one list and its one element, which the bridge keeps per mod.
-fn root(member: &str, id: &str, jar: &str, lookup: Option<(&str, u64)>) -> Value {
-    let mut values = vec![text(member), text(id), text(jar)];
+fn root(member: &str, id: &str, jar: &FabricExactJar, lookup: Option<(&str, u64)>) -> Value {
+    let mut values = vec![text(member), text(id), text(&jar.file), text(&jar.shown)];
     if let Some((name, serial)) = lookup {
         values.push(text(name));
         values.push(text(&serial.to_string()));
@@ -524,19 +536,25 @@ fn root(member: &str, id: &str, jar: &str, lookup: Option<(&str, u64)>) -> Value
 pub fn fabric_exact_root(handle: &HostRef) -> Option<FabricExactRoot> {
     let values = strings(&Value::Host(handle.clone()), HostKind::FabricExactRoot)?;
     match values.as_slice() {
-        [member, id, jar] if member == "getRootPaths" || member == "getRootPath" => {
+        [member, id, file, shown] if member == "getRootPaths" || member == "getRootPath" => {
             Some(FabricExactRoot {
                 member: member.clone(),
                 id: id.clone(),
-                jar: jar.clone(),
+                jar: FabricExactJar {
+                    file: file.clone(),
+                    shown: shown.clone(),
+                },
                 name: None,
             })
         }
-        [member, id, jar, name, _serial] if member == "findPath" || member == "getPath" => {
+        [member, id, file, shown, name, _serial] if member == "findPath" || member == "getPath" => {
             Some(FabricExactRoot {
                 member: member.clone(),
                 id: id.clone(),
-                jar: jar.clone(),
+                jar: FabricExactJar {
+                    file: file.clone(),
+                    shown: shown.clone(),
+                },
                 name: Some(name.clone()),
             })
         }
@@ -1793,6 +1811,14 @@ mod tests {
     /// realpack-r7: a jar mod's container answers its root members with a root handle the
     /// bridge opens over the jar Fabric opens; a mod without a jar, a built-in, a container that
     /// is not exact, `getCodeSourcePaths` and a `null` name stay counted.
+    /// `modmeta_full`'s jar: the host file Decaf reads, and where the game shows it.
+    fn full_jar() -> FabricExactJar {
+        FabricExactJar {
+            file: "/srv/decaf/full.jar".into(),
+            shown: "/horizon/mods/full.jar".into(),
+        }
+    }
+
     #[test]
     fn root_members_of_a_jar_mod_are_root_handles() {
         let mut host = StdHost::default();
@@ -1800,7 +1826,7 @@ mod tests {
             (
                 "modmeta_full".to_owned(),
                 exact(FULL, FabricExactOrigin::Path("/srv/mods/full.jar".into()))
-                    .with_jar("/srv/mods/full.jar".to_owned()),
+                    .with_jar(full_jar()),
             ),
             (
                 "modmeta_min".to_owned(),
@@ -1831,7 +1857,7 @@ mod tests {
         let full = |member: &str, name: Option<&str>| FabricExactRoot {
             member: member.into(),
             id: "modmeta_full".into(),
-            jar: "/srv/mods/full.jar".into(),
+            jar: full_jar(),
             name: name.map(str::to_owned),
         };
         let name = [Value::Ref(Some("assets/x.json".into()))];
@@ -1979,12 +2005,7 @@ mod tests {
             ("findPath", "java/util/Optional"),
             ("getPath", "java/nio/file/Path"),
         ] {
-            let value = root(
-                member,
-                "findPath",
-                "/getRootPaths.jar",
-                Some(("findPath", 1)),
-            );
+            let value = root(member, "findPath", &full_jar(), Some(("findPath", 1)));
             let Value::Host(handle) = value else {
                 unreachable!()
             };

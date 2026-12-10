@@ -2431,10 +2431,11 @@ impl State {
                     Answer::Long(_) => return Err(Fail::Jni),
                 }
             }
-            // realpack-r7: a jar mod's root, or a lookup on it (`fabric_exact.rs`,
+            // realpack-r7/r8: a jar mod's root, or a lookup on it (`fabric_exact.rs`,
             // `FabricExactRoot`): real JDK zip file system paths over the jar Fabric opens,
             // opened read-only inside this JVM by `decaf/rt/sandbox/JarRoots.java`, which keeps
-            // one list per mod as `ModContainerImpl.roots` does.
+            // one list per mod as `ModContainerImpl.roots` does. The zip file sits on a
+            // `JarFiles` path that prints where the presented install keeps the jar.
             HostKind::FabricExactRoot => {
                 let Some(root) = horizon_native_java::fabric_exact_root(handle) else {
                     return Err(Fail::Refuse(format!("{handle:?}: not a root handle")));
@@ -2443,7 +2444,8 @@ impl State {
                 for text in [
                     Some(root.member.as_str()),
                     Some(root.id.as_str()),
-                    Some(root.jar.as_str()),
+                    Some(root.jar.file.as_str()),
+                    Some(root.jar.shown.as_str()),
                     root.name.as_deref(),
                 ] {
                     texts.push(match text {
@@ -2823,7 +2825,7 @@ impl Upcall {
             Self::JarRoots => (
                 "decaf/rt/sandbox/JarRoots",
                 "answer",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
             ),
             Self::OptionalOf => (
                 "java/util/Optional",

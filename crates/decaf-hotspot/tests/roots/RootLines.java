@@ -12,14 +12,20 @@ import java.util.stream.Stream;
 import net.fabricmc.loader.api.ModContainer;
 
 /**
- * realpack-r7: the lines both sides print for a jar mod's roots (docs/hotspot/fabric.md, "Mod
+ * realpack-r7/r8: the lines both sides print for a jar mod's roots (docs/hotspot/fabric.md, "Mod
  * roots"). The oracle (`RootsOracle.java`, real Fabric Loader 0.20.1) and the probe mod
- * (`tests/fabric_roots.rs`) share this file verbatim. Nothing printed names a host path: those
- * members (`Path#toUri`, the file system's `toString`) are counted on HotSpot and checked there.
+ * (`tests/fabric_roots.rs`) share this file verbatim. realpack-r8: the lines include the text
+ * that names the jar (the file system's `toString`, `Path#toUri`), which must be the path the
+ * real loader shows in the install Decaf presents (`/horizon/mods/...`, or
+ * `/horizon/game/.fabric/processedMods/...` for a Jar-in-Jar mod). The oracle runs in a copy of
+ * that install under a host directory and sets {@link #STRIP} to it; HotSpot leaves it empty.
  * Only the jar's `fabric.mod.json` and `assets/` are read, so the oracle may run over a jar that
  * holds those and not the probe's classes.
  */
 public final class RootLines {
+    /** The host directory standing for the install's `/`, cut out of every line (oracle only). */
+    static String STRIP = "";
+
     /** Names asked of `findPath` and `getPath`. */
     static final String[] NAMES = {"fabric.mod.json", "assets/roots/lang/en_us.json", "assets", "assets/",
             "", "missing.txt", "../fabric.mod.json", "/fabric.mod.json", "assets//roots", "./assets"};
@@ -48,6 +54,11 @@ public final class RootLines {
         for (Path dir : fs.getRootDirectories()) dirs.add(dir + "=" + (dir.equals(root)));
         line(out, name, "fs.rootDirectories", dirs.toString());
         line(out, name, "fs.getPath", fs.getPath("assets", "roots").toString());
+        // The text that names the jar: the archive's path in the install, as zipfs prints it.
+        line(out, name, "fs.toString", String.valueOf(fs));
+        line(out, name, "fs.concat", "" + fs);
+        line(out, name, "root.toUri", root.toUri().toString());
+        line(out, name, "root.toUri.ascii", root.toUri().toASCIIString());
         for (String asked : NAMES) {
             Optional<Path> found = container.findPath(asked);
             line(out, name, "findPath(" + asked + ")",
@@ -95,6 +106,8 @@ public final class RootLines {
             line(out, name, "newDirectoryStream", entries.toString());
             line(out, name, "toAbsolutePath", json.toAbsolutePath().toString());
             line(out, name, "toRealPath", json.toRealPath().toString());
+            line(out, name, "toUri", json.toUri().toString());
+            line(out, name, "lang.toUri", lang.toUri().toString());
         } catch (java.io.IOException e) {
             throw new java.io.UncheckedIOException(e);
         }
@@ -129,6 +142,7 @@ public final class RootLines {
     }
 
     static void line(StringBuilder out, String name, String key, String value) {
+        if (!STRIP.isEmpty()) value = value.replace(STRIP, "");
         out.append(name).append(' ').append(key).append(" = ").append(value).append('\n');
     }
 }

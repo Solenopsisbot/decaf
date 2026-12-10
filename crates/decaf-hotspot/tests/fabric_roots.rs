@@ -1,25 +1,33 @@
-//! realpack-r7: a jar mod's roots on HotSpot against the real Fabric Loader 0.20.1
-//! (`docs/hotspot/fabric.md`, "Mod roots").
+//! realpack-r7/r8: a jar mod's roots on HotSpot against the real Fabric Loader 0.20.1
+//! (`docs/hotspot/fabric.md`, "Mod roots"), in the install Decaf presents: the game at
+//! `/horizon/game`, mods in `/horizon/mods`.
 //!
-//! 1. `tests/roots/RootsOracle.java` builds, with the real loader's own classes, the container
-//!    Fabric builds for a jar mod and renders its roots with `tests/roots/RootLines.java`:
-//!    `getRootPaths`, `getRootPath`, the file system, `findPath` and `getPath` of a list of
+//! 1. `tests/roots/RootsOracle.java` builds, with the real loader's own classes, the containers
+//!    Fabric builds for a jar in `/horizon/mods` and for its Jar-in-Jar mod (extracted, as Fabric
+//!    does, to `/horizon/game/.fabric/processedMods/<Fabric's name>`), in a copy of that install
+//!    under a host directory it then cuts out of every line. It renders each container's roots
+//!    with `tests/roots/RootLines.java`: `getRootPaths`, `getRootPath`, the file system and its
+//!    text (`toString`, concatenation), `Path#toUri`, `findPath` and `getPath` of a list of
 //!    names, and the JDK's `Files` calls over what they answer, reads and (refused) writes. Its
 //!    output must be `tests/roots/expected.txt`, which pins what the loader and the JDK say.
-//! 2. A probe mod renders the same lines on HotSpot for itself and throws if they differ, and
-//!    checks that its root's file system prints (`String.valueOf`, concatenation) as the jar's
-//!    real path, the text the game shows. The launch must be `ran-clean` with nothing counted.
-//! 3. `probe.Counted` takes what stays counted: `Path#toUri` (left counted though a root jar's
-//!    URI is the game's own), the file system's `provider`, a built-in's `findPath`, the
-//!    Jar-in-Jar mod's `findPath` (Fabric's copy of it lives under the game folder, which Decaf
-//!    does not have), a `null` name, a `Files` call that leaves the archive (a copy to a default
-//!    file-system path), a default path's `getFileSystem` and `Files.probeContentType` (the
-//!    host's type detectors). The launch must count exactly those; the mod's own directory
-//!    stream runs its own code, uncounted.
+//! 2. A probe mod renders the same lines on HotSpot for itself and its nested mod and throws if
+//!    they differ. It also gathers the text of every channel that could name a mod jar without
+//!    being counted (the lines above, its origin's `toString`, a `getResource` URL, an
+//!    exception message, `toRealPath`/`toAbsolutePath`, its class loader's `toString`, the game
+//!    folders) and throws if any holds a host path (the test's work folder, the temp folder,
+//!    Decaf's private archive copies). The launch must be `ran-clean` with nothing counted.
+//! 3. `probe.Counted` takes what stays counted: the file system's `provider`, `getFileStore`
+//!    over a jar path, `Class#getProtectionDomain` (its `CodeSource` location is a host path),
+//!    the origin's `getPaths`, a built-in's `findPath`, a `null` name, a `Files` call that
+//!    leaves the archive (a copy to a default file-system path), a default path's
+//!    `getFileSystem` and `Files.probeContentType` (the host's type detectors). The launch must
+//!    count exactly those; the mod's own directory stream runs its own code, uncounted.
 //!
-//! The oracle reads only the jar's `fabric.mod.json` and `assets/`, so it runs over a jar holding
-//! those alone (the probe's classes embed its output). It renders the nested jar's bytes as a
-//! root jar too, pinning the same zip file system facts for a second document.
+//! The oracle reads only the jar's `fabric.mod.json`, `assets/` and the nested jar, so it runs
+//! over a jar holding those alone (the probe's classes embed its output); the nested jar's
+//! bytes, and so Fabric's name for its copy, are the same in both.
+//!
+//! `DECAF_ROOTS_ORACLE_OUT=<file>` writes the oracle's output there (to refresh the pin).
 //!
 //! Inputs as `tests/fabric_modmeta.rs` (skipped without them, failed with
 //! `DECAF_REQUIRE_MODMETA=1`): `DECAF_FABRIC_LOADER_JAR`, `DECAF_MODMETA_SHIMS`,
@@ -175,7 +183,8 @@ fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
     let mods = fs::canonicalize(&mods).unwrap();
     let loader = inputs.loader.to_str().unwrap();
 
-    // The nested mod, and the oracle's copy of the probe: its document and `assets/` only.
+    // The nested mod, and the oracle's copy of the probe (its document, `assets/` and the
+    // nested jar only) where the presented install keeps it.
     let lib = jar(&[
         ("fabric.mod.json", LIB_JSON.as_bytes().to_vec()),
         (
@@ -183,10 +192,23 @@ fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
             br#"{"roots.lib": "Lib"}"#.to_vec(),
         ),
     ]);
-    let mut twin = vec![("fabric.mod.json", PROBE_JSON.as_bytes().to_vec())];
+    let install = work.0.join("install");
+    fs::create_dir_all(install.join("horizon/mods")).unwrap();
+    let install = fs::canonicalize(&install).unwrap();
+    // The oracle cuts this folder out of `URI` text too: nothing in it may need quoting.
+    assert!(
+        install
+            .to_str()
+            .unwrap()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(&b))
+    );
+    let mut twin = vec![
+        ("fabric.mod.json", PROBE_JSON.as_bytes().to_vec()),
+        ("META-INF/jars/rootslib.jar", lib.clone()),
+    ];
     twin.extend(probe_assets());
-    fs::write(work.0.join("twin.jar"), jar(&twin)).unwrap();
-    fs::write(work.0.join("lib.jar"), &lib).unwrap();
+    fs::write(install.join("horizon/mods/roots-probe.jar"), jar(&twin)).unwrap();
 
     // 1. The real loader's answers, pinned.
     let oracle_classes = work.0.join("oracle");
@@ -203,7 +225,13 @@ fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
         .arg("-cp")
         .arg(format!("{}:{loader}", oracle_classes.display()))
         .arg("RootsOracle")
-        .args(["roots_probe", "twin.jar", "roots_lib", "lib.jar"])
+        .arg(&install)
+        .args([
+            "roots_probe",
+            "roots-probe.jar",
+            "roots_lib",
+            "META-INF/jars/rootslib.jar",
+        ])
         .current_dir(&work.0)
         .output()
         .unwrap();
@@ -218,23 +246,36 @@ fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
         .filter(|line| !is_loader_log(line))
         .map(|line| format!("{line}\n"))
         .collect();
+    // To refresh `expected.txt` after a deliberate change: the oracle's output, as printed.
+    if let Some(out) = std::env::var_os("DECAF_ROOTS_ORACLE_OUT") {
+        fs::write(out, &oracle).unwrap();
+    }
     assert_eq!(
         oracle,
         fs::read_to_string(Path::new(ROOTS).join("expected.txt")).unwrap(),
         "the real loader no longer prints tests/roots/expected.txt"
     );
-    // The oracle opens the nested jar's bytes as a root jar too (the same zip file system
-    // facts); HotSpot answers only the root jar's, so the probe compares those lines.
-    let probe_expected: String = oracle
-        .lines()
-        .filter(|line| line.starts_with("roots_probe "))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    assert!(!probe_expected.is_empty());
-    // The probe jar's real path: what its zip file system's `toString()` must be.
-    let jar_text = mods.join("roots-probe.jar").to_str().unwrap().to_owned();
+    assert!(
+        oracle.contains("roots_probe fs.toString = /horizon/mods/roots-probe.jar\n")
+            && oracle.contains(
+                "roots_lib fs.toString = /horizon/game/.fabric/processedMods/roots_lib-1.0.0-"
+            ),
+        "{oracle}"
+    );
 
-    // 2. The probe: HotSpot's lines must be the oracle's.
+    // 2. The probe: HotSpot's lines must be the oracle's, and no channel may name a host path.
+    let hosts: Vec<String> = [
+        work.0.to_str().unwrap().to_owned(),
+        fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        std::env::temp_dir().to_str().unwrap().to_owned(),
+        "decaf-fabric-".to_owned(),
+    ]
+    .into_iter()
+    .collect();
     let src = work.0.join("src/probe");
     fs::create_dir_all(&src).unwrap();
     fs::write(
@@ -251,32 +292,68 @@ fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
             r#"package probe;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 public class Probe implements ModInitializer {{
-    static final String EXPECTED = {probe_expected:?};
-    static final String JAR = {jar_text:?};
+    static final String EXPECTED = {oracle:?};
+    static final String[] HOSTS = {{{hosts}}};
     @Override public void onInitialize() {{
         var loader = FabricLoader.getInstance();
         var container = loader.getModContainer("roots_probe").get();
-        String seen = RootLines.render("roots_probe", container);
+        var lib = loader.getModContainer("roots_lib").get();
+        String seen = RootLines.render("roots_probe", container) + RootLines.render("roots_lib", lib);
         if (!seen.equals(EXPECTED)) {{
             throw new AssertionError("HotSpot's roots differ from the real loader's:\n" + seen);
         }}
-        // The file system's `toString()` (`Object#toString` to javac, so never counted) is the
-        // jar's real path, as `ModDiscoverer` hands it to Fabric: the game's own text.
-        String fs = String.valueOf(container.getRootPath().getFileSystem());
-        if (!fs.equals(JAR) || !fs.equals("" + container.getRootPath().getFileSystem())) {{
-            throw new AssertionError(fs);
+        // Every uncounted channel that could name a mod jar: none may hold a host path.
+        List<String> texts = new ArrayList<>();
+        texts.add(seen);
+        try {{
+            for (var mod : List.of(container, lib)) {{
+                Path root = mod.getRootPath();
+                Path json = mod.findPath("fabric.mod.json").get();
+                texts.add(String.valueOf(root.getFileSystem()));
+                texts.add(root.toUri().toString());
+                texts.add(json.toUri().toString());
+                texts.add(json.toRealPath().toString());
+                texts.add(json.toAbsolutePath().toString());
+                try {{ Files.readString(root.resolve("absent")); }} catch (java.io.IOException e) {{ texts.add(String.valueOf(e)); }}
+                try {{ Files.writeString(json, "x"); }} catch (RuntimeException | java.io.IOException e) {{ texts.add(String.valueOf(e)); }}
+            }}
+        }} catch (java.io.IOException e) {{
+            throw new java.io.UncheckedIOException(e);
+        }}
+        texts.add(container.getOrigin().toString());
+        if (!container.getOrigin().toString().equals("/horizon/mods/roots-probe.jar")) {{
+            throw new AssertionError(container.getOrigin().toString());
+        }}
+        texts.add(String.valueOf(Probe.class.getResource("/fabric.mod.json")));
+        texts.add(String.valueOf(Probe.class.getClassLoader().getResource("fabric.mod.json")));
+        texts.add(String.valueOf(Probe.class.getClassLoader()));
+        texts.add(String.valueOf(loader.getGameDir()));
+        texts.add(String.valueOf(loader.getConfigDir()));
+        for (StackTraceElement frame : new Throwable().getStackTrace()) texts.add(String.valueOf(frame));
+        for (String text : texts) {{
+            for (String host : HOSTS) {{
+                if (text.contains(host)) throw new AssertionError("a host path reaches the mod: " + text);
+            }}
         }}
         // Fabric API's `ModProtocolInit` (`LocalizedComponents`) and libjf read a resource so.
         try {{
-            String lang = java.nio.file.Files.readString(
-                    loader.getModContainer("roots_probe").get().findPath("assets/roots/lang/en_us.json").get());
-            if (!lang.contains("roots.hello")) throw new AssertionError(lang);
+            String lang = Files.readString(lib.findPath("assets/roots/lang/en_us.json").get());
+            if (!lang.contains("roots.lib")) throw new AssertionError(lang);
         }} catch (java.io.IOException e) {{
             throw new java.io.UncheckedIOException(e);
         }}
     }}
-}}"#
+}}"#,
+            hosts = hosts
+                .iter()
+                .map(|h| format!("{h:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     )
     .unwrap();
@@ -294,12 +371,13 @@ public class Counted implements DedicatedServerModInitializer {
         var container = loader.getModContainer("roots_probe").get();
         Path root = container.getRootPath();
         // Each counted call whose answer cannot be a placeholder (a final class) throws once
-        // counted, so each is caught.
-        try { kept = root.toUri(); } catch (Throwable counted) { kept = counted; }
-        // A nested jar's container: its root is Fabric's copy under the game folder, which
-        // Decaf does not have, so every root member is counted.
-        try { kept = loader.getModContainer("roots_lib").get().findPath("fabric.mod.json"); } catch (Throwable counted) { kept = counted; }
+        // counted, so each is caught. Each of the first four would hand out a host path or
+        // object: the provider (whose file systems are keyed by host paths), the archive's
+        // file store (a host volume), the code source location, the origin's paths.
         try { kept = root.getFileSystem().provider(); } catch (Throwable counted) { kept = counted; }
+        try { kept = Files.getFileStore(root.resolve("fabric.mod.json")); } catch (Throwable counted) { kept = counted; }
+        try { kept = Counted.class.getProtectionDomain(); } catch (Throwable counted) { kept = counted; }
+        try { kept = container.getOrigin().getPaths(); } catch (Throwable counted) { kept = counted; }
         try { kept = loader.getModContainer("minecraft").get().findPath("x"); } catch (Throwable counted) { kept = counted; }
         try { kept = container.findPath(null); } catch (Throwable counted) { kept = counted; }
         try {
@@ -350,7 +428,7 @@ public class Counted implements DedicatedServerModInitializer {
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
 
     // 3. What stays counted, each once. A container's `findPath` is counted under the member
-    // its shim stub names, three times (the built-in, the nested jar's, the `null` name).
+    // its shim stub names, twice (the built-in's, the `null` name).
     let report = launch(&inputs, "server", std::slice::from_ref(&probe));
     let mut counts = counted(&report);
     let find: u64 = counts
@@ -358,15 +436,30 @@ public class Counted implements DedicatedServerModInitializer {
         .filter(|(key, _)| key.ends_with("#findPath(Ljava/lang/String;)Ljava/util/Optional;"))
         .map(|(_, n)| n)
         .sum();
-    assert_eq!(find, 3, "{report}");
+    assert_eq!(find, 2, "{report}");
     counts.retain(|key, _| !key.ends_with("#findPath(Ljava/lang/String;)Ljava/util/Optional;"));
+    let paths: u64 = counts
+        .iter()
+        .filter(|(key, _)| key.ends_with("#getPaths()Ljava/util/List;"))
+        .map(|(_, n)| n)
+        .sum();
+    assert_eq!(paths, 1, "{report}");
+    counts.retain(|key, _| !key.ends_with("#getPaths()Ljava/util/List;"));
     assert_eq!(
         counts,
         BTreeMap::from([
-            ("java/nio/file/Path#toUri()Ljava/net/URI;".to_owned(), 1),
             (
                 "java/nio/file/FileSystem#provider()Ljava/nio/file/spi/FileSystemProvider;"
                     .to_owned(),
+                1
+            ),
+            (
+                "java/nio/file/Files#getFileStore(Ljava/nio/file/Path;)Ljava/nio/file/FileStore;"
+                    .to_owned(),
+                1
+            ),
+            (
+                "java/lang/Class#getProtectionDomain()Ljava/security/ProtectionDomain;".to_owned(),
                 1
             ),
             (

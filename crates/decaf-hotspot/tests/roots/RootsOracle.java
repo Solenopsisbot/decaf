@@ -5,21 +5,30 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
- * realpack-r7: the real Fabric Loader 0.20.1's roots for jar mods, rendered by
- * {@link RootLines}. Run with only fabric-loader-0.20.1.jar on the class path, under
- * `unshare -rn`.
+ * realpack-r7/r8: the real Fabric Loader 0.20.1's roots for a jar mod and its Jar-in-Jar mod,
+ * rendered by {@link RootLines}, in the install Decaf presents. Run with only
+ * fabric-loader-0.20.1.jar on the class path, under `unshare -rn`.
  *
- * <p>Arguments: pairs of {@code NAME JAR}. Each builds the container Fabric builds for a jar in
- * the mods folder: {@code createPlain} over the jar's real path, its metadata parsed from the
- * jar's own {@code fabric.mod.json}. A nested jar's container differs only in its origin: its
- * code source path is Fabric's extracted copy of the same bytes ({@code ModCandidateImpl.copyToDir},
- * {@code FabricLoaderImpl.setup}), and {@code ModContainerImpl.obtainRootPaths} reads nothing
- * else, so the test passes a file holding the nested jar's bytes.
+ * <p>Arguments: {@code INSTALL ROOT_NAME ROOT_FILE NESTED_NAME NESTED_ENTRY}. {@code INSTALL}
+ * stands for the file system root of that install: the test has written the root jar to
+ * {@code INSTALL/horizon/mods/ROOT_FILE}, where Decaf's {@code getModsDir} says it is. The
+ * oracle builds the container Fabric builds for it ({@code createPlain} over its real path,
+ * metadata parsed from its own {@code fabric.mod.json}). For the jar nested at
+ * {@code NESTED_ENTRY} it does what {@code ModDiscoverer}, {@code ModCandidateImpl.copyToDir}
+ * and {@code FabricLoaderImpl.setup} do: hash the entry ({@code ModCandidateImpl.hash}), name
+ * it ({@code createNested(...).getDefaultFileName()}), copy its bytes to
+ * {@code INSTALL/horizon/game/.fabric/processedMods/<that name>} and build the container over
+ * the copy. {@link RootLines#STRIP} is set to {@code INSTALL}, so every line prints what the
+ * loader would print with the install at {@code /}.
  */
 public final class RootsOracle {
     public static void main(String[] args) throws Throwable {
+        Path install = Path.of(args[0]).toRealPath();
+        RootLines.STRIP = install.toString();
         Class<?> parser = Class.forName("net.fabricmc.loader.impl.metadata.ModMetadataParser");
         Class<?> vo = Class.forName("net.fabricmc.loader.impl.metadata.VersionOverrides");
         Class<?> dov = Class.forName("net.fabricmc.loader.impl.metadata.DependencyOverrides");
@@ -32,17 +41,44 @@ public final class RootsOracle {
         Object depOverrides = dov.getConstructor(Path.class).newInstance(Path.of("/nonexistent-decaf-oracle-config"));
         Method createPlain = cand.getDeclaredMethod("createPlain", List.class, lmm, boolean.class, Collection.class);
         createPlain.setAccessible(true);
-        for (int i = 0; i < args.length; i += 2) {
-            Path jar = Path.of(args[i + 1]).toRealPath();
-            byte[] json;
-            try (var zip = new java.util.zip.ZipFile(jar.toFile())) {
-                json = zip.getInputStream(zip.getEntry("fabric.mod.json")).readAllBytes();
-            }
-            Object meta = parse.invoke(null, new ByteArrayInputStream(json), args[i], new ArrayList<String>(),
-                    versionOverrides, depOverrides, false);
-            Object candidate = createPlain.invoke(null, List.of(jar), meta, false, List.of());
-            var container = (net.fabricmc.loader.api.ModContainer) containerClass.getConstructor(cand).newInstance(candidate);
-            System.out.print(RootLines.render(args[i], container));
+        Method createNested = cand.getDeclaredMethod("createNested", String.class, long.class, lmm, boolean.class,
+                Collection.class);
+        createNested.setAccessible(true);
+        Method hash = cand.getDeclaredMethod("hash", ZipEntry.class);
+        hash.setAccessible(true);
+        Method defaultName = cand.getDeclaredMethod("getDefaultFileName");
+        defaultName.setAccessible(true);
+
+        Path jar = install.resolve("horizon/mods").resolve(args[2]).toRealPath();
+        byte[] json;
+        byte[] nested;
+        long nestedHash;
+        try (var zip = new ZipFile(jar.toFile())) {
+            json = zip.getInputStream(zip.getEntry("fabric.mod.json")).readAllBytes();
+            ZipEntry entry = zip.getEntry(args[4]);
+            nested = zip.getInputStream(entry).readAllBytes();
+            nestedHash = (long) hash.invoke(null, entry);
         }
+        Object meta = parse.invoke(null, new ByteArrayInputStream(json), args[1], new ArrayList<String>(),
+                versionOverrides, depOverrides, false);
+        Object candidate = createPlain.invoke(null, List.of(jar), meta, false, List.of());
+        var container = (net.fabricmc.loader.api.ModContainer) containerClass.getConstructor(cand).newInstance(candidate);
+        System.out.print(RootLines.render(args[1], container));
+
+        byte[] nestedJson;
+        try (var zip = new java.util.zip.ZipInputStream(new ByteArrayInputStream(nested))) {
+            ZipEntry entry;
+            while (!(entry = zip.getNextEntry()).getName().equals("fabric.mod.json")) { }
+            nestedJson = zip.readAllBytes();
+        }
+        Object nestedMeta = parse.invoke(null, new ByteArrayInputStream(nestedJson), args[3],
+                new ArrayList<String>(), versionOverrides, depOverrides, false);
+        Object named = createNested.invoke(null, "/" + args[4], nestedHash, nestedMeta, false, List.of());
+        Path processed = Files.createDirectories(install.resolve("horizon/game/.fabric/processedMods"));
+        Path copy = Files.write(processed.resolve((String) defaultName.invoke(named)), nested);
+        Object nestedCandidate = createPlain.invoke(null, List.of(copy.toRealPath()), nestedMeta, false, List.of());
+        var nestedContainer = (net.fabricmc.loader.api.ModContainer) containerClass.getConstructor(cand)
+                .newInstance(nestedCandidate);
+        System.out.print(RootLines.render(args[3], nestedContainer));
     }
 }

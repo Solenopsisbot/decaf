@@ -192,6 +192,9 @@ final class Policy {
                 if (name.equals("toAbsolutePath") || name.equals("toRealPath")) yield Action.MODEL;
                 // realpack-r7: a jar root's file system is answered (`Models`); any other counted.
                 if (name.equals("getFileSystem") && owner.equals("java/nio/file/Path")) yield Action.MODEL;
+                // realpack-r8: a jar root's path answers with the presented install's URI
+                // (`Models`, `JarFiles`); any other path's is counted, as before.
+                if (name.equals("toUri") && owner.equals("java/nio/file/Path")) yield Action.MODEL;
                 yield pathLexical(name) ? Action.PASS : Action.COUNT;
             }
             // realpack-r7: on a jar root's file system (`JarRoots.ownsFileSystem`) its lexical
@@ -246,6 +249,10 @@ final class Policy {
             };
             case "java/lang/Class" -> switch (name) {
                 case "getResource", "getResourceAsStream" -> Action.MODEL;
+                // realpack-r8: the domain's code source is the jar Decaf's class loader read
+                // (a host URL), and its `toString` prints it with no call of the mod's to count
+                // (concatenation, a logger). Fabric's would name the presented install's jar.
+                case "getProtectionDomain" -> Action.COUNT;
                 case "newInstance" -> Action.GUARD;
                 case "forName" -> Action.MODEL;
                 case "getName", "getSimpleName", "getCanonicalName", "getPackageName", "getClassLoader",

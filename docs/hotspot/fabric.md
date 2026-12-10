@@ -144,10 +144,10 @@ In short:
 | `getVersion` | exact only once the version crosses as `SemanticVersionImpl` (`hotspot-gamemodels-r2`); counted until then |
 | authors, contributors, contact, license, dependencies, a custom value the document has (`CustomValueImpl$…`), icon path, `getPaths` | counted (each returns a loader class Decaf does not model) |
 | a member that throws on real Fabric for the origin's kind | counted |
-| `getRootPaths`, `getRootPath`, `findPath`, `getPath` of an exact root-jar mod | exact since realpack-r7: real JDK zip file system paths over the same jar, see "Mod roots" below |
-| those four on a Jar-in-Jar mod, the loader's own mods and the built-ins (`fabricloader`, `mixinextras`, `java`, `minecraft`), on a container that is not exact, and with a `null` name; `#getCodeSourcePaths` everywhere | counted (Decaf has no file Fabric would open for them; the code source paths are host paths) |
+| `getRootPaths`, `getRootPath`, `findPath`, `getPath` of an exact jar mod | exact since realpack-r7 (root jars) and realpack-r8 (Jar-in-Jar mods): real JDK zip file system paths over the same jar, printing its path in the presented install; see "Mod roots" below |
+| those four on the loader's own mods and the built-ins (`fabricloader`, `mixinextras`, `java`, `minecraft`), on a container that is not exact, and with a `null` name; `#getCodeSourcePaths` everywhere | counted (see "Mod roots": no certain install path for the built-ins; the code source paths are default-file-system paths) |
 
-A mod is exact only when Decaf holds the same document and the same jar real Fabric would: a jar-sourced `fabric.mod.json` that Decaf's one reader (`fabric_json`, "Reading fabric.mod.json") takes, whose id is the provider's, met once in the run, with a `version` that is a non-empty string (Fabric throws on a missing, non-string or `""` one). That reader refuses a V0 or later schema and a key written twice outside the root's `custom` (Fabric merges two `custom` objects, where a JSON parser keeps the last), and reads the leniencies it models (a raw control character, a BOM before a document read once, `\'`) as the value Fabric's reader builds. A command-line jar has a `PATH` origin over its real path, which is what `ModDiscoverer` takes (`LoaderUtil.normalizeExistingPath`, `toRealPath()`) for a mods-folder jar and for `fabric.addMods` alike. This is a judgement call: a pack installed elsewhere prints its own path, and Decaf prints the path of the jar it opened. A Jar-in-Jar archive has a `NESTED` origin over its one parent's id and its zip entry name, both from the real resolver's answer ("The real resolver"): the parents that survived selection and the candidate's `getLocalPath()`. `ModResolver.resolve` takes every candidate it left out of its children's `getParentMods()` (bytecode offsets 1006-1143), which is the set `ModContainerImpl` names the first of, so a nested jar whose other parent Fabric dropped is exact. An archive with two surviving parents is left out, because Fabric's parent set is a hash set and its first element is not fixed. The entry name needs more than one surviving parent (review round 4). `ModDiscoverer` scans jars on a `ForkJoinPool` and keeps one candidate per nested jar's bytes (`computeNestedMods`' `nestedCache`, keyed by `ModCandidateImpl.hash`, the entry's CRC-32 and size), so `getLocalPath()` is the entry name of whichever parent a thread scanned first, a parent that resolution later drops included, and nothing updates it. The reviewer's case: `pa` nests `leaf` at `from-pa.jar`, a dropped `pb 1.0.0` nests the same bytes at `from-pb.jar`, and Fabric answered `from-pb.jar` in 4 of 6 runs. `RealResolver` snapshots every candidate's parents before `ModResolver.resolve`, reads each one's declared `jars` entries, and calls the name certain only when every parent nests those bytes under exactly that one name. Otherwise `getParentSubLocation` and the origin's `toString` are counted, while `getParentModId` and `getKind` are still answered (the surviving parent does not depend on the race). `fabric_modmeta`'s `a_nested_entry_fabric_picks_by_a_race_is_counted` launches both shapes. The loader's own `fabricloader` mod is exact as well: its metadata is the 0.20.1 jar's own `fabric.mod.json`, verbatim (JamLib's `Platform.getModLoader` reads its id, name and version). Its origin, a `PATH` over the real loader jar, is counted. Since realpack-r5 so is the loader's nested `mixinextras`: its metadata is the document of the `mixinextras-fabric-0.5.5.jar` the loader nests, verbatim. In every launch that runs, Fabric's `mixinextras` is that copy, because `real::parse` refuses a selection whose MixinExtras is not the loader's own 0.5.5 ([mixin.md](mixin.md)). Its `NESTED` origin is counted. The test reads the document out of the real jar and compares every line with the real loader's. A provider whose origin Decaf cannot place keeps exact metadata since realpack-r5, and only its `getOrigin` is counted. That covers a Jar-in-Jar copy with two surviving parents, one whose parent is no provider of the run, and a root whose path does not resolve. Its jar is the one Fabric selected: a root as given, a nested jar from Fabric's own extracted copy. So its document is certain even where its origin is not. Mods that loop `getAllMods()` reading one custom key from every mod (FerriteCore's `ferritecore:disabled_options`, VMP's `vmp:incompatibleConfig`) need every container's metadata. The other built-ins (`java`, `minecraft`), the Fabric API modules the host provides and a duplicate id keep their container but are not exact. A selected jar whose document `fabric_json` refuses never gets that far: `loader::fabric::resolve` reads every selected jar through it and refuses the launch at `load` (the modmeta test's `dup.json`, two root `custom` objects that Fabric merges, is one). `getOrigin` on one of them is counted. `getMetadata` on one is an id-only handle when its class is certain: `BuiltinMetadataWrapper` for `java` and `minecraft` (`ModCandidateImpl.createBuiltin`), `V1ModMetadata` for a schema-1 document. Only `getId` is answered on it; anything else is counted. A mod that loops `getAllMods()` calling `getMetadata().getId()` needs no more, and Servux's `StringUtils.getModVersion` does exactly that. Without the id-only handle, the parity board showed servux stopping one call earlier, at the first built-in, instead of at its own `getVersion`.
+A mod is exact only when Decaf holds the same document and the same jar real Fabric would: a jar-sourced `fabric.mod.json` that Decaf's one reader (`fabric_json`, "Reading fabric.mod.json") takes, whose id is the provider's, met once in the run, with a `version` that is a non-empty string (Fabric throws on a missing, non-string or `""` one). That reader refuses a V0 or later schema and a key written twice outside the root's `custom` (Fabric merges two `custom` objects, where a JSON parser keeps the last), and reads the leniencies it models (a raw control character, a BOM before a document read once, `\'`) as the value Fabric's reader builds. A command-line jar has a `PATH` origin whose text is the jar's path in the install Decaf presents, `/horizon/mods/<file>` (realpack-r8; it was the host's real path before): `ModDiscoverer` takes a mods-folder jar's real path (`LoaderUtil.normalizeExistingPath`, `toRealPath()`), and in that install that is where the jar lies. See "Mod roots". A Jar-in-Jar archive has a `NESTED` origin over its one parent's id and its zip entry name, both from the real resolver's answer ("The real resolver"): the parents that survived selection and the candidate's `getLocalPath()`. `ModResolver.resolve` takes every candidate it left out of its children's `getParentMods()` (bytecode offsets 1006-1143), which is the set `ModContainerImpl` names the first of, so a nested jar whose other parent Fabric dropped is exact. An archive with two surviving parents is left out, because Fabric's parent set is a hash set and its first element is not fixed. The entry name needs more than one surviving parent (review round 4). `ModDiscoverer` scans jars on a `ForkJoinPool` and keeps one candidate per nested jar's bytes (`computeNestedMods`' `nestedCache`, keyed by `ModCandidateImpl.hash`, the entry's CRC-32 and size), so `getLocalPath()` is the entry name of whichever parent a thread scanned first, a parent that resolution later drops included, and nothing updates it. The reviewer's case: `pa` nests `leaf` at `from-pa.jar`, a dropped `pb 1.0.0` nests the same bytes at `from-pb.jar`, and Fabric answered `from-pb.jar` in 4 of 6 runs. `RealResolver` snapshots every candidate's parents before `ModResolver.resolve`, reads each one's declared `jars` entries, and calls the name certain only when every parent nests those bytes under exactly that one name. Otherwise `getParentSubLocation` and the origin's `toString` are counted, while `getParentModId` and `getKind` are still answered (the surviving parent does not depend on the race). `fabric_modmeta`'s `a_nested_entry_fabric_picks_by_a_race_is_counted` launches both shapes. The loader's own `fabricloader` mod is exact as well: its metadata is the 0.20.1 jar's own `fabric.mod.json`, verbatim (JamLib's `Platform.getModLoader` reads its id, name and version). Its origin, a `PATH` over the real loader jar, is counted. Since realpack-r5 so is the loader's nested `mixinextras`: its metadata is the document of the `mixinextras-fabric-0.5.5.jar` the loader nests, verbatim. In every launch that runs, Fabric's `mixinextras` is that copy, because `real::parse` refuses a selection whose MixinExtras is not the loader's own 0.5.5 ([mixin.md](mixin.md)). Its `NESTED` origin is counted. The test reads the document out of the real jar and compares every line with the real loader's. A provider whose origin Decaf cannot place keeps exact metadata since realpack-r5, and only its `getOrigin` is counted. That covers a Jar-in-Jar copy with two surviving parents, one whose parent is no provider of the run, and a root whose path does not resolve. Its jar is the one Fabric selected: a root as given, a nested jar from Fabric's own extracted copy. So its document is certain even where its origin is not. Mods that loop `getAllMods()` reading one custom key from every mod (FerriteCore's `ferritecore:disabled_options`, VMP's `vmp:incompatibleConfig`) need every container's metadata. The other built-ins (`java`, `minecraft`), the Fabric API modules the host provides and a duplicate id keep their container but are not exact. A selected jar whose document `fabric_json` refuses never gets that far: `loader::fabric::resolve` reads every selected jar through it and refuses the launch at `load` (the modmeta test's `dup.json`, two root `custom` objects that Fabric merges, is one). `getOrigin` on one of them is counted. `getMetadata` on one is an id-only handle when its class is certain: `BuiltinMetadataWrapper` for `java` and `minecraft` (`ModCandidateImpl.createBuiltin`), `V1ModMetadata` for a schema-1 document. Only `getId` is answered on it; anything else is counted. A mod that loops `getAllMods()` calling `getMetadata().getId()` needs no more, and Servux's `StringUtils.getModVersion` does exactly that. Without the id-only handle, the parity board showed servux stopping one call earlier, at the first built-in, instead of at its own `getVersion`.
 
 `crates/decaf-hotspot/tests/fabric_modmeta.rs` pins the answers against the real loader. `tests/modmeta/Oracle.java` builds containers with Fabric Loader 0.20.1's own `ModMetadataParser`, `ModCandidateImpl` and `ModContainerImpl` (plain and nested). Its output must equal `tests/modmeta/expected.txt`, and a probe mod must see the same lines on HotSpot. Set `DECAF_FABRIC_LOADER_JAR`, `DECAF_MODMETA_SHIMS` (the production `fabric` shim release) and `DECAF_FABRIC_CP` to run it, and `DECAF_REQUIRE_MODMETA=1` to make a missing input fail. Run it under `unshare -rn`. One identity residual remains: real Fabric shares one `""` across every mod without a description, and the bridge does not.
 
@@ -182,52 +182,90 @@ An oracle over the real loader shows, for a jar mod (`tests/roots/expected.txt`)
 - a missing entry reads as `NoSuchFileException: /absent.txt`, and `toFile` throws `UnsupportedOperationException`;
 - nothing resolves outside the archive: `../../../etc/hostname` normalizes to `/etc/hostname` inside it, which does not
   exist;
-- only `Path#toUri` (`jar:file:///<host path>!/...`) and the file system's `toString` (the host path) show where the jar
-  lies.
+- only `Path#toUri` (`jar:file:///<archive path>!/...`) and the file system's `toString` (the archive path) show where the
+  jar lies.
 
-On HotSpot, `fabric_exact.rs` (horizon-native-java) answers the four members as a `FabricExactRoot` handle for an exact
-root-jar mod, over the jar's real path (`FabricExactMod::jar`; `LoaderUtil.normalizeExistingPath`, as for its origin).
+**The presented install (realpack-r8).** Decaf tells mods the game is installed at `/horizon/game` (`getGameDir`, `user.dir`,
+the VFS), with mods in `/horizon/mods` (`getModsDir`). In that install the real loader would open a root jar at
+`/horizon/mods/<file>.jar` and a Jar-in-Jar mod at `/horizon/game/.fabric/processedMods/<id>-<version>-<hash>.jar`, and those
+are the texts the jar's paths print on HotSpot. The host path of the file Decaf actually reads never reaches mod code.
+`/horizon/mods` rather than `/horizon/game/mods`: Decaf's `getModsDir` already answers `/horizon/mods`, which the real loader
+prints when `fabric.modsFolder` is set to it, so root jars and the mods folder agree. One older inconsistency stays: Decaf's
+`getConfigDir` is `/horizon/config`, which 0.20.1 cannot produce with the game at `/horizon/game` (it is always
+`<gameDir>/config`). That is outside this round and unchanged.
 
-The file system's `toString()` decides which mods those are. It prints the path the file system was opened over, and a mod
-cannot be stopped from reading it: `FileSystem` declares no `toString`, so javac compiles `fs.toString()` as
-`Object#toString`, and string concatenation, `String.valueOf` and a logger's `{}` reach it with no call site of the mod's at
-all. Over a root jar that text is the game's own: Fabric opens the jar's real path, and so does Decaf. A Jar-in-Jar mod's
-file system names Fabric's copy, `<gameDir>/.fabric/processedMods/<id>-<version>-<hash>.jar`. Decaf extracts with
-Fabric's own `copyToDir`, so the file name is the same, but into a temporary folder of its own, and it has no game
-folder to put it in. So a Jar-in-Jar mod's roots stay counted until Decaf answers for the game folder. That is the
-follow-up that would answer the nested Fabric API modules many packs bundle.
+`fabric_exact.rs` (horizon-native-java) answers the four members as a `FabricExactRoot` handle for every exact jar mod, root
+or nested, carrying two paths (`FabricExactJar`): `file`, the jar Decaf reads (a root jar's real path, a nested jar's private
+copy of Fabric's own extraction), and `shown`, its path in the install. A root jar is `/horizon/mods/` plus its launch file
+name (two root jars with one file name, or a path that does not resolve, leave the mod's roots counted). A nested jar is
+`/horizon/game/.fabric/processedMods/` plus the name Fabric's own `copyToDir` gave the copy `RealResolver` made, which is
+`ModCandidateImpl.getDefaultFileName()`: id, sanitized version and the mixed CRC-32/size hash. A root jar's `PATH` origin
+prints `shown` too (`ModOrigin#toString`), as the modmeta test now checks.
 
-The bridge answers the handle with `decaf/rt/sandbox/JarRoots.java`, which does what the loader does, inside the sandbox JVM.
-It opens the same read-only zip file system over that file, keeps one list per mod, and runs `findPath` and `getPath` as 0.20.1
-does. So a mod gets real `ZipPath`s.
+The bridge answers the handle with `decaf/rt/sandbox/JarRoots.java`, which does what the loader does, inside the sandbox JVM:
+it opens the JDK's own read-only zip file system (`accessMode=readOnly`), keeps one list per mod, and runs `findPath` and
+`getPath` as 0.20.1 does, so a mod gets real `ZipPath`s. The zip file system is opened not over a host path but over a
+`JarFiles` path: a one-file read-only file system (`decaf/rt/sandbox/JarFiles.java`) whose only path prints `shown`,
+answers `Path.of(shown).toUri()` as its URI, and is its own absolute and real path. Its provider opens the host file for
+reading and refuses every change (`ReadOnlyFileSystemException`, `AccessDeniedException` for write access); its attributes are
+the host file's. The JDK's zipfs keeps that path as its archive path, so everything zipfs prints from it prints the install's
+path. The oracle compares the text, byte for byte, with what the real loader prints over a real file at that path (spaces and
+non-ASCII names were checked by hand too, including `toASCIIString`).
 
-The sandbox lets the JDK's own code run on them and on nothing else:
+Every channel that could hand a mod a host path for a mod jar:
+
+| Channel | On HotSpot |
+|---|---|
+| zip file system `toString` (also through `String.valueOf`, concatenation, loggers) | fixed: the install's path |
+| `Path#toUri` of a root or entry, and its `toASCIIString` | fixed: `jar:file:///horizon/...!/...`, exact; answered by the JDK since r8 (was counted) |
+| `ZipPath#toAbsolutePath`, `#toRealPath` | exact as before: paths inside the archive (`/fabric.mod.json`) |
+| exception messages (`NoSuchFileException`, `ReadOnlyFileSystemException`, ...) from the archive | exact: entry paths inside the archive, or nothing |
+| `FileSystem#provider` | counted: the zipfs provider's open file systems are keyed by archive real paths |
+| `Files.getFileStore` over a jar path | counted: zipfs's store asks the default file system for the archive's volume |
+| `ModOrigin#toString` of a root jar | fixed: `/horizon/mods/<file>` |
+| `ModOrigin#getPaths`, `ModContainer#getCodeSourcePaths` | counted: they hand out default-file-system `Path`s the VFS does not hold |
+| `Class#getProtectionDomain` (and so `CodeSource#getLocation`) | counted since r8 (was passed): its `toString` reaches the location with no countable call |
+| `Class#getResource`, `ClassLoader#getResource` URLs | out of scope, no host path: the sandbox's `decaf-resource:` URLs, whose text names the resource, not a jar. Not exact either (the real game prints `jar:file:...!/name`); pre-existing |
+| `URLClassLoader#getURLs`, `#findResource` | counted (the `java/net` default) |
+| class loader `toString`, stack trace frames | no host path (the loader class and an identity hash; frames name classes and source files). The class loader's class name differs from real Fabric's `KnotClassLoader`, which predates this round |
+| `getGameDir`, `getConfigDir`, `getModsDir` | the `/horizon` texts above |
+
+The built-ins stay counted:
+- `java`: the real loader's root is the `java.home` directory, a host path that would be honest only if Decaf's sandbox JVM
+  were the game's JVM. It is not: the host model answers `java.version` `21.0.0` and no `java.home`, so answering the root
+  with the sandbox's own `java.home` (a JDK 25) would contradict what the same mod reads elsewhere. Not exact, so counted.
+- `minecraft` and `fabricloader`: their roots are the game jars and the loader jar wherever the launcher keeps them
+  (`libraries/...`, `versions/<v>/<v>.jar`, or a launcher's own layout). Decaf presents no such files and no layout is
+  certain, so they stay counted rather than invent paths.
+
+The sandbox lets the JDK's own code run on these paths and on nothing else:
 - every `Files` member is modelled (`Policy`). One whose path operands are all paths of a file system `JarRoots` opened
   (`JarRoots.onlyOurs`; `ZipPath` is a final JDK class, so asking runs no mod code) is called as the JDK's own. Reads answer
   the jar's bytes. Changes throw `ReadOnlyFileSystemException`. Exceptions reach the mod unchanged.
 - such a call never touches the file model or its epoch, and the jar's contents cannot change;
-- `Path#toAbsolutePath`, `#toRealPath` and `#getFileSystem` on such a path are the JDK's too;
+- `Path#toAbsolutePath`, `#toRealPath`, `#toUri` and `#getFileSystem` on such a path are the JDK's too;
 - the file system's lexical members (`getSeparator`, `getRootDirectories`, `getPath`, `isOpen`, `isReadOnly`) run on it, and so
   do the members of a `DirectoryStream` that `Files.newDirectoryStream` opened over it (`iterator`, `close`, `forEach`,
   `spliterator`).
 
 Everything else stays counted:
-- `Path#toUri` (`jar:file:///<real path>!/...`). Over a root jar it is the game's own URI, as `toString` is, but it is a call
-  Decaf can count, so it stays counted;
-- `provider` (it opens archives), `close`, and `getCodeSourcePaths` (host paths);
+- `provider`, `close`, `Files.getFileStore` and `getCodeSourcePaths`, as above;
 - `Files.probeContentType`, even over a jar path: the JDK asks the host's installed type detectors (`/etc/mime.types`);
 - a `Files` call that also names a default-file-system path (a copy out of the jar), which keeps the file model's rule. A
   `Files` member outside the model's list (`walk`, `size`, `newDirectoryStream`, …) over any other path is counted as before;
-- a Jar-in-Jar mod's, a built-in's or the loader's roots;
+- a built-in's, the loader's own nested `mixinextras`' roots, and those of a mod that is not exact;
 - `getClass()` called through a `Path`-typed receiver (`invokeinterface Path.getClass`), as on any path before realpack-r7:
   the `Path` policy passes only its lexical members. Called through `Object` it is the JVM's own and answers
   `jdk.nio.zipfs.ZipPath`;
 - a `null` name, or one holding a NUL or U+FFFD: Fabric throws for those, and a lone surrogate cannot cross the bridge intact.
 
-`tests/fabric_roots.rs` renders `tests/roots/RootLines.java` through the real loader (`RootsOracle.java`) and on HotSpot, for a
-root jar (the oracle also renders the nested jar's bytes as a root jar). The lines must be equal, the file system must print
-the jar's real path, and the launch must be `ran-clean` with nothing counted. A second entrypoint makes each counted call above
-once, the Jar-in-Jar mod's `findPath` included, and checks the counts.
+`tests/fabric_roots.rs` writes the probe's document, assets and nested jar to a copy of the install under a host folder
+(`<install>/horizon/mods/roots-probe.jar`). `RootsOracle.java` builds the real loader's containers for it and for its
+Jar-in-Jar mod, extracted under `<install>/horizon/game/.fabric/processedMods/` with Fabric's own name, and renders
+`tests/roots/RootLines.java` with the host folder cut out. On HotSpot the probe renders the same lines for both mods, and they
+must be equal. It then gathers the text of every uncounted channel in the table and fails if any holds the test's folder, the
+temp folder or Decaf's private copies (`decaf-fabric-`). The launch must be `ran-clean` with nothing counted. A second
+entrypoint makes each counted call above once and checks the counts.
 
 ## Per-jar comparison
 

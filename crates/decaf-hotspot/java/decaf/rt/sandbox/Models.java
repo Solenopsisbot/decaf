@@ -151,12 +151,16 @@ final class Models {
         // `JarRoots`) is the JDK's own: it reads the jar's bytes and reaches
         // nothing else, writes throw `ReadOnlyFileSystemException`, and the file model and its
         // epoch never see it. `probeContentType` is not: the JDK asks the host's installed type
-        // detectors (`/etc/mime.types`), so it is counted below as before.
+        // detectors (`/etc/mime.types`), so it is counted below as before. Nor is
+        // `getFileStore` (realpack-r8): the zip file store's space figures look the archive's
+        // name up on the host's own file system. `Path#toUri` is the JDK's since realpack-r8:
+        // the archive part of a zip path's URI is the presented install's (`JarFiles`).
         if ((owner.equals("java/nio/file/Files") || owner.equals("java/nio/file/Path"))
-                && !name.equals("probeContentType") && JarRoots.onlyOurs(args)) {
+                && !name.equals("probeContentType") && !name.equals("getFileStore")
+                && JarRoots.onlyOurs(args)) {
             return JarRoots.call(owner, name, desc, args);
         }
-        if (owner.equals("java/nio/file/Path") && name.equals("getFileSystem")) {
+        if (owner.equals("java/nio/file/Path") && (name.equals("getFileSystem") || name.equals("toUri"))) {
             return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
         }
         if (owner.equals("java/nio/file/Files") && !Policy.nioModel(name)) {

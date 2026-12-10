@@ -5,11 +5,8 @@ import java.io.IOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileSystem;
-import java.nio.file.FileSystemAlreadyExistsException;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -34,15 +31,17 @@ import java.util.WeakHashMap;
  * list's element; {@code findPath} is {@code ModContainer}'s default (resolve the name, separator
  * swapped, under each root, and answer the first that {@code Files.exists}); {@code getPath} is
  * {@code findPath}, else the name resolved under the first root. This class does exactly that,
- * inside the sandbox JVM, over the file the launcher names (the real jar, or Decaf's private copy
- * of Fabric's extracted copy of a nested jar: the same bytes). So a mod's root and the paths
+ * inside the sandbox JVM, over the bytes of the file the launcher names (the real jar, or Decaf's
+ * private copy of Fabric's extracted copy of a nested jar), presented at the path the game's own
+ * install would use ({@link JarFiles}, realpack-r8). So a mod's root and the paths
  * under it are {@code jdk.nio.zipfs.ZipPath}s of a read-only {@code ZipFileSystem}, and every
  * {@code Files} call over them only (the sandbox's {@code Models} asks {@link #ours}) runs the
  * JDK's own code over those bytes: reads answer the jar's contents, writes throw {@code
  * ReadOnlyFileSystemException}, as in the real game. Nothing here reaches another file: a zip
- * path names an entry of its archive, never a host file ({@code toFile} throws), and the members
- * that would show or leave the archive ({@code Path#toUri}, the file system's {@code toString},
- * {@code provider} and {@code close}) stay counted by the sandbox policy.
+ * path names an entry of its archive, never a host file ({@code toFile} throws). What names the
+ * archive itself ({@code Path#toUri}, the file system's {@code toString}) prints the presented
+ * path, as the game's would; {@code provider}, {@code close} and the file stores stay counted by
+ * the sandbox policy.
  *
  * <p>The bridge reaches {@link #answer} for a {@code FabricExactRoot} handle (horizon-native-java's
  * {@code fabric_exact.rs}), which the host answers only for an exact mod whose jar it holds and a
@@ -60,9 +59,12 @@ public final class JarRoots {
     /** {@code jdk.nio.zipfs.ZipPath}, once a file system is open. */
     private static volatile Class<?> zipPath;
 
-    /** The answer to {@code member} of mod {@code id} over {@code jar}. */
-    public static Object answer(String member, String id, String jar, String name) {
-        List<Path> roots = roots(id, jar);
+    /**
+     * The answer to {@code member} of mod {@code id} over the host file {@code jar}, which the
+     * presented install keeps at {@code shown} ({@link JarFiles}).
+     */
+    public static Object answer(String member, String id, String jar, String shown, String name) {
+        List<Path> roots = roots(id, jar, shown);
         return switch (member) {
             case "getRootPaths" -> roots;
             case "getRootPath" -> roots.get(0);
@@ -92,13 +94,13 @@ public final class JarRoots {
         return root.resolve(file.replace("/", root.getFileSystem().getSeparator()));
     }
 
-    private static synchronized List<Path> roots(String id, String jar) {
-        String key = id + '\n' + jar;
+    private static synchronized List<Path> roots(String id, String jar, String shown) {
+        String key = id + '\n' + jar + '\n' + shown;
         List<Path> roots = ROOTS.get(key);
         // `ModContainerImpl.getRootPaths` opens the roots again once a file system was closed
         // (`checkFsOpen`); the sandbox counts `close`, so this only keeps the same rule.
         if (roots != null && roots.get(0).getFileSystem().isOpen()) return roots;
-        FileSystem fs = open(Path.of(jar));
+        FileSystem fs = open(JarFiles.path(shown, Path.of(jar)));
         FILE_SYSTEMS.add(fs);
         Path root = fs.getRootDirectories().iterator().next();
         zipPath = root.getClass();
@@ -107,22 +109,24 @@ public final class JarRoots {
         return roots;
     }
 
-    /** {@code FileSystemUtil.getJarFileSystem(path, READ_ONLY)}, 0.20.1. */
+    /**
+     * {@code FileSystemUtil.getJarFileSystem(path, READ_ONLY)}, 0.20.1: a zip file system with
+     * env {@code accessMode=readOnly} over the jar's path. Fabric goes through the {@code jar:}
+     * URI of a default-file-system path, which registers the file system with the zip provider;
+     * here the path is a {@link JarFiles} one, so the provider opens it directly
+     * ({@code ZipFileSystemProvider.newFileSystem(Path, Map)}) and nothing registers it. A mod
+     * cannot see the difference: {@code FileSystems.getFileSystem(URI)} and {@code
+     * newFileSystem} are refused or counted by the sandbox.
+     */
     private static FileSystem open(Path path) {
         try {
-            URI uri = path.toUri();
-            URI jar = new URI("jar:" + uri.getScheme(), uri.getHost(), uri.getPath(), uri.getFragment());
             Map<String, String> env = new HashMap<>(2);
             env.put("accessMode", "readOnly");
-            try {
-                return FileSystems.newFileSystem(jar, env);
-            } catch (FileSystemAlreadyExistsException e) {
-                return FileSystems.getFileSystem(jar);
-            }
-        } catch (IOException | URISyntaxException | RuntimeException e) {
+            return FileSystems.newFileSystem(path, env);
+        } catch (IOException | RuntimeException e) {
             // Fabric throws `RuntimeException("Failed to obtain root directory for mod '<id>'")`
             // here; the launcher only names a jar it read, so this is Decaf's own failure.
-            throw Bridge.refuse("JarRoots: cannot open " + path.getFileName() + " as a zip file system: " + e);
+            throw Bridge.refuse("JarRoots: cannot open " + path + " as a zip file system: " + e);
         }
     }
 

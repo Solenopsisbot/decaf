@@ -1,8 +1,9 @@
 //! Assemble one shared Fabric class path from Decaf's checked resolver. A selected JiJ
 //! archive is both a class path entry and an entrypoint provider.
 use horizon_native_java::{
-    BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactMod, FabricExactOrigin, Host, MethodRef,
-    MixinSide, MixinSkipReason, NativeJar, StdHost, dependencies, run_selected_bootstrap_injectors,
+    BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactJar, FabricExactMod, FabricExactOrigin,
+    Host, MethodRef, MixinSide, MixinSkipReason, NativeJar, StdHost, dependencies,
+    run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
 use jni::objects::{JObject, JObjectArray, JValue};
@@ -536,13 +537,47 @@ fn fabric_semantic_friendly(text: &str) -> Option<String> {
 /// claiming one of these ids is never answered exactly.
 const LOADER_BUILTIN_IDS: &[&str] = &["java", "minecraft", "fabricloader", "mixinextras"];
 
+/// realpack-r8: the install Decaf presents to mods. `FabricLoader.getGameDir()` answers
+/// `/horizon/game` and `getModsDir()` `/horizon/mods` (horizon-native-java), which is a real
+/// 0.20.1 install launched with `-Dfabric.modsFolder=/horizon/mods`
+/// (`FabricLoaderImpl.getModsDirectory0`). Every path a mod sees for a mod jar is that install's.
+const HORIZON_MODS: &str = "/horizon/mods";
+/// `FabricLoaderImpl.setup`: `gameDir.resolve(".fabric").resolve("processedMods")`, where
+/// `ModCandidateImpl.copyToDir` puts every nested jar under its `getDefaultFileName()`.
+const HORIZON_PROCESSED_MODS: &str = "/horizon/game/.fabric/processedMods";
+
+/// realpack-r8: each root jar as Decaf holds it (its real path) and as the presented install
+/// shows it. `ModDiscoverer` takes a mods-folder jar at `LoaderUtil.normalizeExistingPath(path)`
+/// (`Path.toRealPath()`), which in that install is `/horizon/mods/<file name>`: the jar is a
+/// plain file there. A path that is not UTF-8 or does not resolve, and a file name two root jars
+/// share (one folder cannot hold both), has none: its origin and roots are counted.
+fn presented_root_jars(root_paths: &[&str]) -> Vec<Option<FabricExactJar>> {
+    let names: Vec<Option<&str>> = root_paths
+        .iter()
+        .map(|path| Path::new(path).file_name()?.to_str())
+        .collect();
+    root_paths
+        .iter()
+        .zip(&names)
+        .map(|(path, name)| {
+            let name = (*name)?;
+            if names.iter().filter(|other| **other == Some(name)).count() != 1 {
+                return None;
+            }
+            let file = fs::canonicalize(path).ok()?.to_str()?.to_owned();
+            Some(FabricExactJar {
+                file,
+                shown: format!("{HORIZON_MODS}/{name}"),
+            })
+        })
+        .collect()
+}
+
 /// A root jar's origin: what Fabric's `ModDiscoverer` makes of a jar in its mods folder, a
-/// `PATH` origin over `LoaderUtil.normalizeExistingPath(path)`, which is `Path.toRealPath()`.
-/// `fs::canonicalize` is `realpath(3)`, the call `UnixPath.toRealPath` makes. A path that is not
-/// UTF-8 or cannot be resolved has no exact origin (counted).
-fn root_origin(path: &str) -> Option<FabricExactOrigin> {
-    let real = fs::canonicalize(path).ok()?;
-    Some(FabricExactOrigin::Path(real.to_str()?.to_owned()))
+/// `PATH` origin over its real path, which in the presented install is the path
+/// [`presented_root_jars`] shows (realpack-r8; it was the host's real path before).
+fn root_origin(jar: &Option<FabricExactJar>) -> Option<FabricExactOrigin> {
+    Some(FabricExactOrigin::Path(jar.as_ref()?.shown.clone()))
 }
 
 /// A selected nested jar's origin, from the real loader's own answer (`loader::real::Nested`).
@@ -581,7 +616,7 @@ fn nested_origin(nested: &super::real::Nested) -> Option<FabricExactOrigin> {
 fn exact_fabric_mods(
     providers: &[Cow<'_, NativeJar>],
     origins: &[Option<FabricExactOrigin>],
-    jars: &[Option<String>],
+    jars: &[Option<FabricExactJar>],
 ) -> BTreeMap<String, FabricExactMod> {
     let ids: BTreeSet<&str> = providers
         .iter()
@@ -669,16 +704,12 @@ fn resolve(
     let mut providers: Vec<_> = root_jars.iter().map(Cow::Borrowed).collect();
     // hotspot-modmeta: where Fabric Loader 0.20.1 says each container came from, for the ones
     // Decaf can place exactly (`exact_fabric_mods`). Indexed like `providers`.
+    // realpack-r7/r8: the jar Fabric opens as each one's root (`ModContainerImpl.obtainRootPath`
+    // over the code source path), and where the presented install shows it. Indexed like
+    // `providers`.
+    let mut exact_jars: Vec<Option<FabricExactJar>> = presented_root_jars(&root_paths);
     let mut exact_origins: Vec<Option<FabricExactOrigin>> =
-        root_paths.iter().map(|path| root_origin(path)).collect();
-    // realpack-r7: the file Fabric opens as each one's root (`ModContainerImpl.obtainRootPath`
-    // over the code source path): a root jar's real path, as `ModDiscoverer` takes it
-    // (`LoaderUtil.normalizeExistingPath`), so the zip file system's `toString()` is the
-    // game's own. Indexed like `providers`; `None` for a nested jar (below).
-    let mut exact_jars: Vec<Option<String>> = root_paths
-        .iter()
-        .map(|path| Some(fs::canonicalize(path).ok()?.to_str()?.to_owned()))
-        .collect();
+        exact_jars.iter().map(root_origin).collect();
     // The nested jars it selected, from Fabric's own extracted copies. The loader's own
     // MixinExtras is a builtin and not here; any other MixinExtras provider refuses below.
     for nested in &selection.nested {
@@ -702,14 +733,21 @@ fn resolve(
         origins.push(nested.origin.clone());
         providers.push(Cow::Owned(jar));
         exact_origins.push(nested_origin(nested));
-        // A nested jar's root is a zip file system over Fabric's extracted copy,
-        // `<gameDir>/.fabric/processedMods/<id>-<version>-<hash>.jar`, and that path is what
-        // the file system's `toString()` shows. A mod reaches `toString()` through
-        // `Object#toString` (javac's owner for it: `FileSystem` declares none), string
-        // concatenation or a logger, none of which the sandbox can count, and Decaf's copy is
-        // in a temporary folder of its own, not the game's. So a nested jar has no exact root:
-        // its root members stay counted (docs/hotspot/fabric.md, "Mod roots").
-        exact_jars.push(None);
+        // realpack-r8: a nested jar's root is a zip file system over Fabric's extracted copy,
+        // `<gameDir>/.fabric/processedMods/<getDefaultFileName()>`. `RealResolver` extracted
+        // with Fabric's own `copyToDir`, so `nested.file`'s name is that name; the presented
+        // install shows it under `/horizon/game`, and Decaf reads its private copy.
+        exact_jars.push(
+            nested
+                .file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .zip(file.to_str())
+                .map(|(name, copy)| FabricExactJar {
+                    file: copy.to_owned(),
+                    shown: format!("{HORIZON_PROCESSED_MODS}/{name}"),
+                }),
+        );
     }
     drop(selection);
     steps.mark("nested");
@@ -1224,7 +1262,11 @@ mod tests {
             None,
             None,
         ];
-        let jars = [Some("/pa.jar".to_owned()), None, None, None, None];
+        let pa = FabricExactJar {
+            file: "/srv/pa.jar".to_owned(),
+            shown: "/horizon/mods/pa.jar".to_owned(),
+        };
+        let jars = [Some(pa.clone()), None, None, None, None];
         let exact = exact_fabric_mods(&providers, &origins, &jars);
         assert_eq!(
             exact.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -1236,10 +1278,65 @@ mod tests {
         assert_eq!(exact["leaf"].document["custom"], json!({"k":1}));
         assert_eq!(exact["mixinextras"].document["version"], "0.5.5");
         // realpack-r7: a provider's jar is kept; the loader's own mods have none.
-        assert_eq!(exact["pa"].jar.as_deref(), Some("/pa.jar"));
+        assert_eq!(exact["pa"].jar, Some(pa));
         assert_eq!(exact["leaf"].jar, None);
         assert_eq!(exact["fabricloader"].jar, None);
         assert_eq!(exact["mixinextras"].jar, None);
+    }
+
+    /// realpack-r8: a root jar is shown at `/horizon/mods/<its file name>`, read from its real
+    /// path, and that is its origin too. A file name two roots share, or a path that does not
+    /// resolve, has no jar and no origin.
+    #[test]
+    fn root_jars_are_shown_in_the_presented_mods_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods = dir.path().join("mods");
+        let other = dir.path().join("other");
+        fs::create_dir_all(&mods).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        for path in [mods.join("a.jar"), mods.join("b.jar"), other.join("b.jar")] {
+            fs::write(path, b"").unwrap();
+        }
+        let link = mods.join("link.jar");
+        std::os::unix::fs::symlink(mods.join("a.jar"), &link).unwrap();
+        let paths = [
+            mods.join("a.jar"),
+            mods.join("b.jar"),
+            other.join("b.jar"),
+            link,
+            mods.join("absent.jar"),
+        ];
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_str().unwrap().to_owned())
+            .collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let jars = presented_root_jars(&paths);
+        let real_a = fs::canonicalize(mods.join("a.jar")).unwrap();
+        assert_eq!(
+            jars[0],
+            Some(FabricExactJar {
+                file: real_a.to_str().unwrap().to_owned(),
+                shown: "/horizon/mods/a.jar".to_owned(),
+            })
+        );
+        assert_eq!(jars[1], None);
+        assert_eq!(jars[2], None);
+        // A link in the mods folder is the file it names on the host, and a plain file of
+        // its own name in the presented install.
+        assert_eq!(
+            jars[3],
+            Some(FabricExactJar {
+                file: real_a.to_str().unwrap().to_owned(),
+                shown: "/horizon/mods/link.jar".to_owned(),
+            })
+        );
+        assert_eq!(jars[4], None);
+        assert_eq!(
+            root_origin(&jars[0]),
+            Some(FabricExactOrigin::Path("/horizon/mods/a.jar".to_owned()))
+        );
+        assert_eq!(root_origin(&jars[1]), None);
     }
 
     /// A class file with no members, padded by one large pool string so its jar entry is

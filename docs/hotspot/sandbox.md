@@ -168,9 +168,12 @@ interpreter (`Runtime::io_unknown_file_gate`, `io_epoch.rs`) and HotSpot
 (`HostContext::stream_verdict`, `Boundary.operandTier`, the `count`, `model` and `io` natives)
 apply the same rules, and anything they do not answer under them is counted.
 
-These rules cover the modelled (default) file system. Since realpack-r7, HotSpot also answers one other kind of path: a root-jar
-mod's root and the paths under it, which are a read-only JDK zip file system over the mod's own jar. A `Files` or `Path` call
-whose path operands are all such paths is the JDK's own call. It never reaches the model or its epoch. See
+These rules cover the modelled (default) file system. Since realpack-r7, HotSpot also answers one other kind of path: a jar
+mod's root and the paths under it, which are a read-only JDK zip file system over the mod's own jar (since realpack-r8 a
+Jar-in-Jar mod's too, and the archive is a one-file read-only `JarFiles` path that prints the jar's place in the presented
+`/horizon` install, never a host path). A `Files` or `Path` call whose path operands are all such paths is the JDK's own
+call. It never reaches the model or its epoch. `Files.getFileStore`, the file system's `provider` and
+`Class#getProtectionDomain` stay counted: each would reach a host path. See
 [fabric.md](fabric.md), "Mod roots".
 
 1. **The epoch.** **Every counted call** makes the whole modelled file system unknown (one
