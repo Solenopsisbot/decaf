@@ -1824,7 +1824,18 @@ None of the three is Mixin's API, so no Mixin allow-list entry is needed. With a
   tries it with only the 42 mods kept so far. In that launch the first setter is ferritecore's
   `Files.write(path, lines)`: inside the model's own `VfsCalls.writeLines` run the interpreter counts `new ArrayList<>()`
   and `List.add`, so the write is counted and sets the epoch. The `r11bWriteLines` sandbox probe, the same call in a fresh
-  session, is answered, so this depends on session state not yet found. Stopped here.
+  session, is answered, so this depends on session state. Stopped here.
+  - *Found in the review round, not fixed:* this is not the session-wide saturation flag (`ALL_UNCERTAIN` was unset at
+    every one of these calls). It is a reused object marker. The helper's run numbers its `new ArrayList<>()`
+    `java/util/ArrayList#0`, so its object numbers start again at 0. Why the resident heap's counter does not carry
+    over into that run is not yet traced. The session's StdHost already held a
+    row and an uncertain mark under that exact name, left by an earlier run, so the host's uncertain-collection check
+    (`StdHost::invoke_instance`) counted the constructor, and every `add` on the list after it. A traced launch of the
+    42-mod prefix plus packet-fixer showed `marker=java/util/ArrayList#0`, `holds_row=true` and 22 uncertain markers,
+    with no saturation.
+  - Fixing it means numbering a fresh run's objects past every marker the host holds; until that is argued sound, it
+    stays as it is. A probe written to check for a wrong answer from the reused row (a `readAllLines` list, then
+    `Files.write(lines)`) gave the JDK's answer.
 - **distanthorizons** stops on a link that cannot be justified. Its `FabricMixinPlugin` builds a `DhLogger`, whose
   `<clinit>` hands a Runnable to a fresh single-thread `ThreadPoolExecutor` (`TICKER_THREAD.execute`). By the bytecode,
   that Runnable loops forever, sleeping a second at a time and resetting each logger's per-second counter.
