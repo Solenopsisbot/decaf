@@ -1436,6 +1436,58 @@ above. Decaf still never instantiates `languageAdapters` classes, so an adapter 
 setup. The lifecycle (`Entrypoints.run`) still builds non-public entrypoint classes that Fabric's
 `DefaultLanguageAdapter` would refuse. That ran-clean divergence predates this round.
 
+#### On `8eadc9750` (realpack-r7)
+
+*Branch `hotspot-realpack-r7` off `hotspot` at `8eadc9750`, code commit `9738be4bd`. Same agentbox host class, same pinned
+jars and shims, 2026-12-10, untimed. The "before" is `8eadc9750` measured in the same session (`git archive`, run next to
+the head), and it reproduces realpack-r6's committed results field for field (verdict, entrypoints, failed, counted, first
+stop), so the r6 files stand for it. Raw results: `verdicts-r7.json`, `greedy-r7.json`, `vanilla/verdicts-settled-r7.json`,
+`vanilla/greedy-settled-r7.json`, `vanilla/report-settled-r7.json`.*
+
+**What changed** ([fabric.md](fabric.md), "Mod roots"): `getRootPaths`, `getRootPath`, `findPath` and `getPath` of an
+exact root-jar mod are the real loader's objects, a read-only JDK zip file system over the jar's real path opened inside
+the sandbox JVM, and the JDK's own `Files` code runs over its paths. A Jar-in-Jar mod's roots stay counted: its file
+system's `toString()` would name Decaf's temporary copy, where 0.20.1 names `<gameDir>/.fabric/processedMods/...`, and
+no mod-side call site exists to count it at.
+
+| | `8eadc9750` | realpack-r7 |
+|---|---:|---:|
+| settled 198: clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 99 / 28 / 22 | 24 / 25 / 99 / 28 / 22 |
+| settled 198: entrypoints / failed / counted (sum over per-mod runs) | 225 / 114 / 821 | 225 / 114 / 821 |
+| settled 198: largest greedy-bootable subset | 183 | 183 (same set) |
+| 200-pack: verdicts clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 101 / 28 / 22 | 24 / 25 / 101 / 28 / 22 |
+| 200-pack: entrypoints / failed / counted (sum over per-mod runs) | 228 / 116 / 824 | 228 / 116 / 824 |
+| 200-pack: greedy subset | 185 | 185 (same set) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 114 / 791 / 41 | 194 / 114 / 791 / 41 |
+| one launch of the settled 198 | refused at selection, 229 declared, 56 counted | the same |
+
+**Nothing moved, in either pack.** The only `findPath` stop in either pack is libjf's
+(`dev.jfronny.libjf.coprocess.CoProcessManager`, and `JfWeb` behind it), and that class lives in `libjf-base`, a
+Jar-in-Jar module of the libjf jar. Its roots are the ones this round leaves counted. No root-jar mod in either pack
+reaches a root member before its first stop.
+
+**The parity board** on `9738be4bd` is identical to realpack-r6's in every class and every stop (only wall time and peak
+RSS differ): MATCH 11, HOTSPOT_UNVERIFIED 8, HOTSPOT_WORSE 5, NOT_REACHED 8, DIVERGENT 37, INTERPRETER_CENSUS_BUG 1,
+UNSTABLE 0. On this board, Fabric API's `ModProtocolInit` stops before `findPath`, at the counted
+`Identifier#CODEC` (with `BiomeModifiersImpl` at `ExtraCodecs#idResolverCodec`), in every jar that bundles Fabric API.
+No board jar's report mentions `findPath`.
+
+**Not done.**
+- Nested roots, which is where the stops are. An exact answer needs the file system to print 0.20.1's path,
+  `<gameDir>/.fabric/processedMods/<id>-<version>-<hash>.jar` (Decaf's extraction already uses Fabric's own
+  `copyToDir`, so the file name is right). The JDK's zip file system can sit on any `FileSystemProvider`, so a small
+  read-only provider whose path prints that name and reads Decaf's private copy would do it. That needs a decision first:
+  `getGameDir` answers the modelled `/horizon/game` and `getModsDir` `/horizon/mods`, while a root jar's origin and root
+  print its real host path (the hotspot-modmeta judgement call).
+- `Path#toUri` on a root jar's path is the game's own URI but stays counted.
+- The `Boundary` ownership checks for `FileSystem` and `DirectoryStream` are backstops with no test that fails on revert:
+  every file system or stream a mod can hold is either one a jar root opened or a counted call's placeholder, which is
+  refused before the check.
+- distanthorizons' stop (its config plugin's counted `ThreadPoolExecutor#execute`) is left as it is. The call is
+  class-typed (`invokevirtual ThreadPoolExecutor.execute`). The inline-executor rule
+  answers only interface-typed calls on modelled pools, and running the task inline on a real `ThreadPoolExecutor` is an
+  approximation of its threads, not 0.20.1's behaviour.
+
 ### Reproduce
 
 ```
