@@ -16,7 +16,7 @@ import net.fabricmc.loader.api.ModContainer;
  * roots"). The oracle (`RootsOracle.java`, real Fabric Loader 0.20.1) and the probe mod
  * (`tests/fabric_roots.rs`) share this file verbatim. realpack-r8: the lines include the text
  * that names the jar (the file system's `toString`, `Path#toUri`), which must be the path the
- * real loader shows in the install Decaf presents (`/horizon/mods/...`, or
+ * real loader shows in the install Decaf presents (`/horizon/game/mods/...`, or
  * `/horizon/game/.fabric/processedMods/...` for a Jar-in-Jar mod). The oracle runs in a copy of
  * that install under a host directory and sets {@link #STRIP} to it; HotSpot leaves it empty.
  * Only the jar's `fabric.mod.json` and `assets/` are read, so the oracle may run over a jar that
@@ -146,11 +146,16 @@ public final class RootLines {
      * realpack-r10: the loader's own folders, as {@code FabricLoader} answers them, with the game
      * at {@code /horizon/game}. 0.20.1's {@code setGameDir} makes the config folder
      * {@code gameDir.resolve("config")}, so it is always {@code <gameDir>/config}.
+     *
+     * <p>realpack-r12: {@code modsDir} is the folder a root jar mod sits in: the real loader's
+     * {@code getModsDirectory0()} (no {@code fabric.modsFolder} property) in the oracle, and the
+     * parent of the probe's own origin path on HotSpot, so the two must name the same folder.
      */
-    static String folders(java.nio.file.Path gameDir, java.nio.file.Path configDir) {
+    static String folders(java.nio.file.Path gameDir, java.nio.file.Path configDir, java.nio.file.Path modsDir) {
         StringBuilder out = new StringBuilder();
         line(out, "loader", "gameDir", String.valueOf(gameDir));
         line(out, "loader", "configDir", String.valueOf(configDir));
+        line(out, "loader", "modsDir", String.valueOf(modsDir));
         return out.toString();
     }
 

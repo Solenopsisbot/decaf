@@ -37,7 +37,7 @@ import java.util.Set;
  * game's install, and that path shows through: the file system's {@code toString()} is the jar
  * path's, and every {@code ZipPath#toUri()} is {@code jar:} + the jar path's {@code toUri()} +
  * {@code !} + the entry. Decaf presents an install at {@code /horizon} ({@code getGameDir()} is
- * {@code /horizon/game}, {@code getModsDir()} {@code /horizon/mods}), but holds the jar
+ * {@code /horizon/game}, its mods folder {@code /horizon/game/mods}), but holds the jar
  * somewhere else on the host. A {@link #path} here is the jar at its presented path: it prints
  * and converts to a URI as a default-file-system path of that name does on Linux, and the only
  * thing it can do is let the zip file system read the bytes of the host file Decaf holds.

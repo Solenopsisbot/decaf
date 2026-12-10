@@ -1707,7 +1707,68 @@ from it only in wall time, RSS and memory fields.*
   unless the run makes it, as before this round. No oracle covers it.
 - In `fabric_runes` most Fabric API entrypoints stop on `NoSuchMethodError` for rewritten getters (`$g$...`), which the
   board's launches of the same jar do not show. The test's harness (`facts/fabric.txt` and `DECAF_FABRIC_CP`) is not the
-  board's; not chased.
+  board's; not chased (realpack-r12 below).
+
+#### On `d1c50d7d4` (realpack-r12)
+
+*Branch `hotspot-realpack-r12`, cut from `d1c50d7d4`. Same agentbox host class, same pinned jars and shims, 2026-12-10,
+untimed. The "before" is a fresh same-day run on `d1c50d7d4`. Raw results: `verdicts-r12.json`, `greedy-r12.json`,
+`vanilla/verdicts-settled-r12.json`, `vanilla/greedy-settled-r12.json`, `vanilla/report-settled-r12.json`. The first four
+are byte-identical to the `d1c50d7d4` run's (and to r11's). The settled report differs from it only in wall time, RSS,
+memory and phase-timing fields.*
+
+**What changed** ([fabric.md](fabric.md), "The presented install"):
+- One mods folder, `/horizon/game/mods`, for both loaders. Fabric Loader 0.20.1's `getModsDirectory0()` is
+  `gameDir.resolve("mods")` unless `fabric.modsFolder` is set, and FML's `MODSDIR` is `<gameDir>/mods` (both read from the
+  bytecode). The presented root-jar paths, `ModOrigin#toString`, the interpreter's `getModsDir` and `getRootPaths`, FML's
+  `MODSDIR` and the unknown-path marks all moved together. `/horizon/mods` is no longer a modelled folder.
+- The roots oracle now asks the real 0.20.1 loader with `fabric.modsFolder` cleared and pins `loader modsDir`. A mod
+  resolving `mods/<its jar>` against the game folder used to get a silent wrong answer; it now names the presented jar.
+- `fabric_runes` runs on the board's shim release (below).
+
+| | `d1c50d7d4` | realpack-r12 |
+|---|---:|---:|
+| settled 198: clean / hollow / partial / refused / no-entrypoint | 24 / 26 / 98 / 28 / 22 | the same |
+| settled 198: entrypoints / failed / counted | 225 / 111 / 1025 | 225 / 111 / 1025 |
+| settled 198: greedy subset | 183 | 183 (same set) |
+| 200-pack: clean / hollow / partial / refused / no-entrypoint | 24 / 26 / 100 / 28 / 22 | the same |
+| 200-pack: entrypoints / failed / counted | 228 / 113 / 1028 | 228 / 113 / 1028 |
+| 200-pack: greedy subset | 185 | 185 (same set) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 111 / 978 / 40 | the same (live lambdas 471 → 470) |
+| parity board classes (3 runs) | MATCH 11, UNVERIFIED 9, WORSE 5, NOT_REACHED 7, DIVERGENT 37, CENSUS_BUG 1 | the same, every stop |
+
+**Nothing moves.** No pack mod asks for its mods folder on a path the move changes. The one-lambda difference in the
+kept launch is the only non-timing field that differs; every verdict, stop and count is equal.
+
+**`fabric_runes`'s `NoSuchMethodError`s were the test's shims.** The test used the in-repo spike facts
+(`facts/fabric.txt`, 2026-12-03). With a facts file that lacks the `# decaf-shims 1` header, `ModClassLoader` runs in
+spike mode and rewrites every static field of a shim class to a `$g$` getter, listed or not; the spike `shims-fabric.jar`
+has no getter for the unlisted ones (`ServerLifecycleEvents#SERVER_STARTED`, ...). The board, the pack bench and the mod
+engine use the pinned release (`decaf-hotspot-shims/70d9b323f`, full surface), where only listed fields are rewritten. So
+it was setup, not launch composition. The test now takes `shims.jar` and `facts.txt` from that release
+(`DECAF_MODMETA_SHIMS`, required with `RUNES_JAR`), asserts no `NoSuchMethodError`, and pins the four entrypoints that
+still fail. Runes now stops on the counted `Recipe$CommonInfo#MAP_CODEC`; the `BuiltInRegistries#SOUND_EVENT` stop r11
+recorded was a spike artifact.
+
+**The next stop by greedy cost, traced.** The largest group of greedy drops on `d1c50d7d4` with one cause is three mods
+whose Mixin plugins read their own files during selection: distanthorizons, packet-fixer and zfastnoise (each passes
+selection alone). In the kept launch an earlier counted call sets the file epoch, so their reads are refused.
+`DECAF_EPOCH_TRACE` names the first setter:
+1. `MixinService#getService()` (no operands). Returns the bootstrapped singleton; file-inert by its bytecode.
+2. With that allowed: `Mixins#registerErrorHandlerClass(String)`. A `Set.add`; also file-inert.
+3. With both allowed: `MixinEnvironment#getActiveTransformer()` on a receiver of tier Other. It hands out Mixin's live
+   transformer, which no allow-list argument covers.
+
+So two allow-list entries do not recover the three mods, and none was committed. The chain is Mixin's own API used from
+mod plugins in the kept set; recovering the trio needs either a model of that API or epoch tracking finer than "a counted
+call happened".
+
+**Not done.**
+- The interpreter answers `FabricLoader#getModsDir`, which 0.20.1's public API does not have. HotSpot's shim facts do not
+  list it, so a HotSpot mod calling it gets `NoSuchMethodError` as on real Fabric.
+- Spike mode's rewrite of unlisted fields is test-only, but any test still on `facts/fabric.txt` can see the same
+  `NoSuchMethodError`s.
+- `/horizon/game/defaultconfigs` is still answered as missing unless the run makes it; no oracle.
 
 ### Reproduce
 

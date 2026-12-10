@@ -11,8 +11,8 @@
 //! valueOf=[PATH=true, NESTED=true, UNKNOWN=true]
 //! valueOf-bad=[java.lang.IllegalArgumentException|No enum constant net.fabricmc.loader.api.metadata.ModOrigin.Kind.NOPE]
 //! valueOf-null=[java.lang.NullPointerException|Name is null]
-//! path=[PATH|/horizon/mods/origin-fixture|0]
-//! paths=[1|/horizon/mods/origin-fixture]
+//! path=[PATH|/horizon/game/mods/origin-fixture|0]
+//! paths=[1|/horizon/game/mods/origin-fixture]
 //! path-parent=[uoe:kind PATH doesn't have a parent mod]
 //! path-sub=[uoe:kind PATH doesn't have a parent sub-location]
 //! nested=[NESTED|parent-mod:sub.jar|parent-mod|sub.jar]
@@ -309,10 +309,13 @@ impl Fixture {
 #[test]
 fn a_jar_container_origin_is_a_path_origin_over_its_root() {
     let fixture = Fixture::build("path");
-    // java: PATH|/horizon/mods/origin-fixture|0
-    assert_eq!(fixture.text("path"), "PATH|/horizon/mods/origin-fixture|0");
-    // java: 1|/horizon/mods/origin-fixture
-    assert_eq!(fixture.text("paths"), "1|/horizon/mods/origin-fixture");
+    // java: PATH|/horizon/game/mods/origin-fixture|0
+    assert_eq!(
+        fixture.text("path"),
+        "PATH|/horizon/game/mods/origin-fixture|0"
+    );
+    // java: 1|/horizon/game/mods/origin-fixture
+    assert_eq!(fixture.text("paths"), "1|/horizon/game/mods/origin-fixture");
 }
 
 #[test]
@@ -364,9 +367,9 @@ fn nested_container_origin_is_a_nested_origin_over_its_entry() {
 #[test]
 fn each_container_has_its_own_origin() {
     let fixture = Fixture::build("identity");
-    // java: true|false|/horizon/mods/minecraft
+    // java: true|false|/horizon/game/mods/minecraft
     assert_eq!(
         fixture.text("identity"),
-        "true|false|/horizon/mods/minecraft"
+        "true|false|/horizon/game/mods/minecraft"
     );
 }

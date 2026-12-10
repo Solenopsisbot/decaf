@@ -207,10 +207,10 @@ fn builtin_containers_answer_only_what_is_known() {
 /// `Identity.facts`/`Identity.spelled` (`fixtures/fabric_mods/demo/Identity.java`)
 /// over Fabric Loader 0.19.5's own objects: `alpha.json` and `beta.json` parsed
 /// by its `ModMetadataParser`, each built into a `ModContainerImpl` through
-/// `ModCandidateImpl.createPlain` over `/horizon/mods/<id>`, and the same
+/// `ModCandidateImpl.createPlain` over `/horizon/game/mods/<id>`, and the same
 /// container passed twice for two `getModContainer("alpha")` calls (the
 /// loader's `getModContainer` is `modMap.get(id)`). Two runs printed the same.
-const IDENTITY_ORACLE: &str = "alpha 1.2.0+mc26.3|truetruefalsetrue|truetruefalsetrue|truetruetruetruetruetrue|truetruetruetrue|/horizon/mods/alphatruetruefalsePATHtrue|truetrue1truetrue";
+const IDENTITY_ORACLE: &str = "alpha 1.2.0+mc26.3|truetruefalsetrue|truetruefalsetrue|truetruetruetruetruetrue|truetruetruetrue|/horizon/game/mods/alphatruetruefalsePATHtrue|truetrue1truetrue";
 const SPELLED_ORACLE: &str = "falsefalsefalsefalsefalsefalsefalsefalsefalsemod-container/alpha/1.2.0+mc26.3,falsefalsefalsefalsefalsefalsefalsefalsefalsemetadata/alpha/1.2.0+mc26.3,falsefalsefalsefalsefalsefalsefalsefalsefalsemod-origin/path/alpha,falsefalsefalsefalsefalsefalsefalsefalsefalsefabric-person/alpha/authors/0,falsefalsefalsefalsefalsefalsefalsefalsefalsefabric-contact/alpha/contact,falsefalsefalsefalsefalsefalsefalsefalsefalsefabric-cv/alpha/custom/note,falsefalsefalsefalsefalsefalsefalsefalsefalsehfmc:ralpha,r1.2.0+mc26.3,falsefalsefalsefalsefalsefalsefalsefalsefalsehfmm:ralpha,Stringtrue1212236811,Stringtrue-227892216,2s";
 
 /// Fabric Loader's objects are one object per container (`host_fabric_loader.rs`):

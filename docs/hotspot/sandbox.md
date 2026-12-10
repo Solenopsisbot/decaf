@@ -176,7 +176,7 @@ call. It never reaches the model or its epoch. Since realpack-r9 that is an allo
 answers depend on no host clock, time zone or locale (content reads, existence and type tests, `size`, name listings, and
 the changes, which throw); every other `Files` member naming a jar path is counted, times and attributes included.
 `Files.getFileStore`, the file system's `provider`, `getFileStores`, `close` and `Class#getProtectionDomain` stay counted:
-each would reach a host path. The presented install's own files (`/horizon/mods/<file>.jar`, `/horizon/game/.fabric/**`) are
+each would reach a host path. The presented install's own files (`/horizon/game/mods/<file>.jar`, `/horizon/game/.fabric/**`) are
 marked unknown in the default model, so calls on them are counted. See
 [fabric.md](fabric.md), "Mod roots".
 
@@ -221,8 +221,8 @@ marked unknown in the default model, so calls on them are counted. See
 2. **The strict path rule** (`Runtime::io_path_answerable`, before any model and before any
    Java-side `Path.of`). A path is answered only when it is relative to the game folder or
    absolute below a modelled root (`/horizon/game`, `/horizon/game/config`,
-   `/horizon/game/mods`, `/horizon/mods`; realpack-r11 retired `/horizon/config` and
-   `/horizon/defaultconfigs`, which no loader hands out); has no `.` or `..` segment (a leading `./` included) and no
+   `/horizon/game/mods`; realpack-r11 retired `/horizon/config` and
+   `/horizon/defaultconfigs`, and realpack-r12 `/horizon/mods`, which no loader hands out); has no `.` or `..` segment (a leading `./` included) and no
    empty one; holds no NUL and no lone surrogate (counted in `Models` before the text leaves
    Java); has no segment over 255 UTF-8 bytes and is at most 4095 bytes; and every directory
    above it is an existing directory the model knows (the loader folders and the game folder's

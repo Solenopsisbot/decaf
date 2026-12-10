@@ -127,7 +127,7 @@ const ORIGIN_OWNERS: &[&str] = &[
 /// Container members that hand out a path. Fabric's answer is the jar's own file system (or the
 /// extracted copy of a nested jar). Since realpack-r7, HotSpot answers the first four for an
 /// exact mod whose jar it holds ([`FabricExactMod::jar`], [`FabricExactRoot`]); every other case
-/// is counted in exact mode, where the interpreter answers its virtual `/horizon/mods/<id>` root.
+/// is counted in exact mode, where the interpreter answers its virtual `/horizon/game/mods/<id>` root.
 /// `getCodeSourcePaths` is always counted: it is the jar's host path.
 const CONTAINER_PATH_MEMBERS: &[&str] = &[
     "getRootPaths",
@@ -173,7 +173,7 @@ pub struct FabricExactJar {
     /// Fabric's own extracted copy of a nested jar. Only Decaf's sandbox reads it; no mod sees it.
     pub file: String,
     /// The path 0.20.1 would open in the install Decaf presents (`getGameDir()` is
-    /// `/horizon/game`, `getModsDir()` `/horizon/mods`): `/horizon/mods/<file name>` for a root
+    /// `/horizon/game`, `getModsDir()` `/horizon/game/mods`): `/horizon/game/mods/<file name>` for a root
     /// jar, `/horizon/game/.fabric/processedMods/<Fabric's file name>` for a nested one. The zip
     /// file system's `toString()`, every `toUri()` under it and a root's origin print this.
     pub shown: String,
@@ -676,7 +676,7 @@ impl StdHost {
     }
 
     /// realpack-r9: paths of the presented install that hold files the file model does not
-    /// (`docs/hotspot/fabric.md`, "The presented install"): the mod jars in `/horizon/mods` and
+    /// (`docs/hotspot/fabric.md`, "The presented install"): the mod jars in `/horizon/game/mods` and
     /// Fabric's `/horizon/game/.fabric` tree, where the real loader keeps its extracted
     /// Jar-in-Jar copies. Each is marked unknown (`?unknown-path:`, as a counted call that may
     /// have created it marks a path), so a default-file-system call naming it, or anything
@@ -1829,7 +1829,7 @@ mod tests {
     fn full_jar() -> FabricExactJar {
         FabricExactJar {
             file: "/srv/decaf/full.jar".into(),
-            shown: "/horizon/mods/full.jar".into(),
+            shown: "/horizon/game/mods/full.jar".into(),
         }
     }
 

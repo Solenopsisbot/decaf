@@ -336,7 +336,7 @@ fn a_jar_origin_paths_are_the_cached_singleton_list() {
         &mut host,
     );
     assert!(
-        matches!(&result, Ok(horizon_native_java::Value::Ref(Some(text))) if text == "java.util.Collections$SingletonList:true:true:[/horizon/mods/probe-fixture]"),
+        matches!(&result, Ok(horizon_native_java::Value::Ref(Some(text))) if text == "java.util.Collections$SingletonList:true:true:[/horizon/game/mods/probe-fixture]"),
         "{result:?}"
     );
     assert!(

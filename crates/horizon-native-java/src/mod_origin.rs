@@ -17,8 +17,9 @@
 //! * kind `UNKNOWN`: `toString()` is `"unknown"`; every accessor throws.
 //!
 //! Named departure: the path is the runtime's virtual mod root
-//! (`/horizon/mods/<id>`, the same value `ModContainer.getRootPaths()` answers),
-//! not the jar's real filesystem path — the runtime never exposes host paths.
+//! (`/horizon/game/mods/<id>`, the same value `ModContainer.getRootPaths()` answers),
+//! not the jar's real filesystem path — the runtime never exposes host paths. It sits in the
+//! mods folder both loaders hand out (`<gameDir>/mods`; `/horizon/mods` before realpack-r12).
 //! Direct containers are PATH origins; jars discovered under
 //! META-INF/jars/ are NESTED origins with their parent and entry path.
 //! UNKNOWN is only reachable if a jar fabricates one.
@@ -31,7 +32,7 @@ pub(crate) const ORIGIN_KIND: &str = "net/fabricmc/loader/api/metadata/ModOrigin
 
 /// The root path text the virtual mod directory gives a mod id.
 pub(crate) fn root_path(id: &str) -> String {
-    format!("/horizon/mods/{id}")
+    format!("{}{id}", crate::library_dispatch::MOD_ROOT_PREFIX)
 }
 
 pub(crate) fn kind_value(name: &str) -> Option<Value> {
