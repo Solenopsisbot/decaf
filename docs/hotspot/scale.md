@@ -1953,6 +1953,62 @@ accumulates per call.
 - distanthorizons (parked, the r13 `ThreadPoolExecutor#execute` stop).
 - `AsynchronousFileChannel` on HotSpot. zfastnoise needs it modelled against the virtual filesystem.
 
+#### On `4c13d9074` (realpack-r15)
+
+*Branch `hotspot-realpack-r15`, cut from `4c13d9074`. Same agentbox host class, pinned jars and shims, 2026-12-11.
+Behaviour is unchanged: on both packs the verdicts and greedy files equal r14's raw results byte for byte, the one
+launch of the greedy set (197 / 112 / 987 / 41) and the settled report's counts are the same, and the parity board (3
+runs) has the same classes. r14's raw results stand.*
+
+**`with_host_io`'s cost, fixed.** Each `Path#toFile` (any `File` a mod makes through the sandbox) leaves a `File`
+row in the session's `io_paths` until a collection point, which a Fabric launch never reaches. `with_host_io` cloned and
+re-partitioned all of `io_paths`, then published, re-cloned and took back `io_files`, `io_file_bytes` and `io_dirs`,
+on every call. Per-call cost grew with the calls already made and with the files held, so a launch paid quadratically.
+- The runs are lent only the open, non-`File` `io_paths` rows (the `java/io/File#` key range is skipped whole) and
+  their changes are merged back. They cannot name a session `File` (sandbox.md), and every scan of `io_paths` already
+  skips `File` rows.
+- `io_files`, `io_file_bytes` and `io_dirs` are copy-on-write tables (`cow_io.rs`). A clone shares the table, and a
+  write copies it only while it is shared. `StdHost` skips its capacity scan when handed back the very tables it holds.
+
+Release build, the L2 harness (2,000 `Path#toFile` calls through one open session, distinct paths, per call by chunk of
+500), 3 reps each:
+
+| session files / open path rows | `4c13d9074`, chunk 1 → 4 | realpack-r15, chunk 1 → 4 |
+|---|---|---|
+| 0 / 0 | 77–80 µs → 582–597 µs | 7.7–10.4 µs → 6.8–8.2 µs |
+| 1,000 / 250 | 684–748 µs → 1.30–1.38 ms | 114–131 µs → 123–127 µs |
+| 4,000 / 1,000 | 3.05–3.19 ms → 4.44–4.57 ms | 455–503 µs → 498–520 µs |
+
+The cost no longer grows with the calls made. It still scales with the session's size, about 0.12 ms per 1,000 files
+plus 250 open rows. The bench's open rows are synthetic open `FileOutputStream` rows, which are lent on every call; a
+real launch holds a handful. Which of the two dominates was not split out.
+
+**Nested writes to session objects.** `adopt_nested_deposits` drops rows of objects the session numbered. No nested
+path can write one (sandbox.md gives the argument). If one ever does, it is still not taken in, but it is never silent
+either: what it names turns uncertain where uncertainty applies, and the launch counts one call. Since every round
+compares verdicts and greedy results byte for byte, such a count would show. Test:
+`a_nested_write_to_a_session_object_is_counted_not_lost`.
+
+**Not done: `AsynchronousFileChannel` (zfastnoise), scoped only.** nightconfig 3.6's `WriteAsyncFileConfig.save(boolean)`
+uses exactly four members:
+1. `open(Path, OpenOption[])`;
+2. `size()`;
+3. `write(ByteBuffer, long position = size(), null, handler)`;
+4. `close()`, from its `WriteCompletedHandler.completed`, under `synchronized (channelGuard)`.
+
+Its `close()` waits on `channelGuard` while a write is in flight.
+
+A narrow model over the virtual file system is possible:
+- `open` with the given options;
+- `size` of the virtual file;
+- `write` at the position;
+- the handler run before `write` returns, on the calling thread.
+
+That is one legal schedule of the JDK's. The real JDK runs the handler on its default pool thread, so a read between
+`write` and completion can see the truncated file. Running it inline re-enters `save(false)` and `channelGuard`
+(reentrant) on the same thread; nightconfig reads no thread identity. Whether "the handler runs inline" is acceptable
+is a policy call, the same one any modelled concurrency makes, and it is not taken here.
+
 ### Reproduce
 
 ```
