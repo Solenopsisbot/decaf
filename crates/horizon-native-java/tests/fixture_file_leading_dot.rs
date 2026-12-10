@@ -69,8 +69,60 @@ public final class Probe {
         return "" + new File("config/./x.properties").exists();
     }
 
-    public static void main(String[] args) {
-        System.out.print(blind() + "#" + writeRead());
+    // Realpack-r13 review (B1): a `./` run that takes the text past PATH_MAX. Linux refuses a
+    // path string of 4096 bytes or more (`ENAMETOOLONG`) before it resolves anything, so the
+    // `./` cannot be read away: every call below must be counted. `rest` is 4044 bytes (16
+    // directories of 251 bytes under `config/`), the dotted text 4104.
+    static String rest() {
+        String d = "d".repeat(250);
+        StringBuilder dir = new StringBuilder("config");
+        for (int i = 1; i <= 16; i++) dir.append('/').append(d).append(i % 10);
+        return dir + "/f.txt";
+    }
+
+    static String dotted(String file) {
+        return "./".repeat(30) + rest().replace("f.txt", file);
+    }
+
+    /** The folders and `f.txt` the long cases name, made through the plain spelling (answered). */
+    public static String longSetup() throws IOException {
+        String rest = rest();
+        boolean made = new File(rest.substring(0, rest.length() - "/f.txt".length())).mkdirs();
+        Files.writeString(Path.of(rest), "x");
+        return rest.length() + "|" + dotted("f.txt").length() + "|" + made;
+    }
+
+    public static void longFileExists() { new File(dotted("f.txt")).exists(); }
+
+    public static void longFilesExists() { Files.exists(Path.of(dotted("f.txt"))); }
+
+    public static void longMkdirs() { new File(dotted("g")).mkdirs(); }
+
+    public static void longReader() throws IOException { new FileReader(dotted("f.txt")); }
+
+    public static void longWriter() throws IOException { new FileWriter(dotted("h.txt")); }
+
+    /** The JDK's answers for the long cases, in one line. */
+    public static String longJdk() throws IOException {
+        StringBuilder out = new StringBuilder(longSetup());
+        out.append('|').append(new File(dotted("f.txt")).exists());
+        out.append('|').append(Files.exists(Path.of(dotted("f.txt"))));
+        out.append('|').append(new File(dotted("g")).mkdirs());
+        try (FileReader r = new FileReader(dotted("f.txt"))) {
+            out.append("|read:").append((char) r.read());
+        } catch (IOException e) {
+            out.append("|").append(e.getMessage().endsWith("(File name too long)") ? "ENAMETOOLONG" : e.getMessage());
+        }
+        try (FileWriter w = new FileWriter(dotted("h.txt"))) {
+            out.append("|wrote");
+        } catch (IOException e) {
+            out.append("|").append(e.getMessage().endsWith("(File name too long)") ? "ENAMETOOLONG" : e.getMessage());
+        }
+        return out.toString();
+    }
+
+    public static void main(String[] args) throws IOException {
+        System.out.print(args.length > 0 ? longJdk() : blind() + "#" + writeRead());
     }
 }
 "##;
@@ -114,6 +166,56 @@ fn a_leading_dot_is_the_working_directory_for_spelling_blind_members() {
     );
 }
 
+/// The JDK's answer for the long cases: every dotted call fails with "File name too long".
+/// `File.mkdirs` canonicalises against the absolute path, so `longSetup` needs a short working
+/// directory (`std::env::temp_dir()`, `/tmp` in the gate boxes): about 50 bytes at most.
+const JDK_LONG_ANSWER: &str = "4044|4104|true|false|false|false|ENAMETOOLONG|ENAMETOOLONG";
+
+/// Realpack-r13 review (B1): the `./` is read away only while the text Java hands the kernel
+/// fits PATH_MAX. Each spelling-blind member over a 4104-byte dotted text is counted, never
+/// answered from the 4044-byte rest (revert: the model answered true/true/true and opened the
+/// reader and the writer, counting nothing).
+#[test]
+fn a_leading_dot_past_path_max_is_counted() {
+    let fixture = Fixture::build("file-leading-dot-long", &[("demo/Probe.java", PROBE)]);
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    assert_eq!(fixture.text_on(&mut host, "longSetup"), "4044|4104|true");
+    assert_eq!(
+        host.unknown_host_call_count(),
+        0,
+        "{:?}",
+        host.unknown_host_calls()
+    );
+    for (method, counted) in [
+        ("longFileExists", "java/io/File#exists()Z"),
+        (
+            "longFilesExists",
+            "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
+        ("longMkdirs", "java/io/File#mkdirs()Z"),
+        (
+            "longReader",
+            "java/io/FileReader#<init>(Ljava/lang/String;)V",
+        ),
+        (
+            "longWriter",
+            "java/io/FileWriter#<init>(Ljava/lang/String;)V",
+        ),
+    ] {
+        let before = host.unknown_host_calls();
+        let _ =
+            fixture
+                .jar
+                .invoke_method_with_args("demo/Probe", method, "()V", None, &[], &mut host);
+        let after = host.unknown_host_calls();
+        let added: Vec<_> = after.iter().filter(|call| !before.contains(call)).collect();
+        assert!(
+            added.iter().any(|(call, _)| call == counted),
+            "{method}: {counted} not counted (new counts {added:?})"
+        );
+    }
+}
+
 /// The pinned answer is the JDK's: run the probe on a real JVM in a folder holding `config/`.
 #[test]
 fn the_pinned_answer_is_the_jdks() {
@@ -143,11 +245,24 @@ fn the_pinned_answer_is_the_jdks() {
         .arg("demo.Probe")
         .output()
         .expect("java");
-    let _ = std::fs::remove_dir_all(Path::new(&work));
     assert!(
         java.status.success(),
         "{}",
         String::from_utf8_lossy(&java.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&java.stdout), JDK_ANSWER);
+    let long = Command::new("java")
+        .current_dir(&game)
+        .arg("-cp")
+        .arg(&classes)
+        .args(["demo.Probe", "long"])
+        .output()
+        .expect("java");
+    assert!(
+        long.status.success(),
+        "{}",
+        String::from_utf8_lossy(&long.stderr)
+    );
+    let _ = std::fs::remove_dir_all(Path::new(&work));
+    assert_eq!(String::from_utf8_lossy(&long.stdout), JDK_LONG_ANSWER);
 }

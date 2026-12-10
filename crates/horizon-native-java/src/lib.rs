@@ -38003,7 +38003,10 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// Whether `value` is an array with no elements: one this invocation owns, or a shared
-    /// empty array (`<class>#empty`, javac's `new OpenOption[0]` for an empty varargs call).
+    /// empty array (`<class>#empty`). That key is never a mod's own allocation (javac's
+    /// `new OpenOption[0]` for an empty varargs call is an owned `<class>#N`). It is the
+    /// stand-in for an unmodelled or counted call's array result, or decaf-hotspot's file
+    /// model's option array (see `io_operand_tier` for why that is safe).
     pub(crate) fn io_empty_array(&self, value: &Value) -> bool {
         host_array::array_key(value).is_some_and(host_array::is_shared_empty)
             || self
@@ -51583,9 +51586,10 @@ pub fn dispatch_payload_frame_with(
 /// `./` spelling, which the model does not.
 fn file_spelling_blind_member(owner: &str, name: &str) -> bool {
     // The stream constructors that open the file they name (a `String` or `File`): the model
-    // keys every stream by the canonical path, a failed write open is counted, never thrown,
-    // and a failed read open's `FileNotFoundException` text is built from the path as Java
-    // holds it (`io_path_raw`), `./` and all, as `File.getPath()` keeps it in the JDK.
+    // keys every stream by the canonical path, and a failed open, read
+    // (`io_open_for_read_checks`) or write, is counted, never thrown, so no answer carries
+    // the path's text. (`Scanner(File)`, whose model builds the message from it, is not
+    // listed.)
     if name == "<init>"
         && matches!(
             owner,
@@ -51618,7 +51622,22 @@ fn file_spelling_blind_member(owner: &str, name: &str) -> bool {
 /// kernel resolves the rest exactly as without it. An inner or trailing `.` is not dropped
 /// (`file/.` fails with `ENOTDIR` where `file` exists), nor is a `./` followed by another
 /// `/` (`.//config`, whose empty segment rule 2 counts), nor `..`.
+///
+/// Realpack-r13 review (B1): the kernel checks the string Java hands it, as written, before it
+/// resolves anything, so nothing may be read away from a text it would refuse on its own. Of
+/// those checks, stripping can hide only the length one: Linux fails a path string of 4096
+/// bytes or more with `ENAMETOOLONG` (`File name too long`), however many `./` it holds. A
+/// text over PATH_MAX is returned whole, so rule 2 sees its `.` segments and counts the call.
+/// The other checks on the raw string survive the strip: a NUL byte (or the `U+FFFD` the model
+/// refuses with it) is still in the rest, and each removed segment is `.`, one byte, so no
+/// component longer than NAME_MAX (255) can be among them.
 pub(crate) fn strip_leading_dot_segments(raw: &str) -> &str {
+    // `Runtime::io_path_rule`'s PATH_MAX: the longest path string Linux accepts, in bytes
+    // (Java encodes the text as UTF-8; `str::len` is that byte count).
+    const PATH_MAX: usize = 4095;
+    if raw.len() > PATH_MAX {
+        return raw;
+    }
     let mut rest = raw;
     while let Some(after) = rest.strip_prefix("./") {
         if after.is_empty() || after.starts_with('/') {

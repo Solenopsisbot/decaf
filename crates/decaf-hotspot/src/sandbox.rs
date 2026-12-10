@@ -1931,6 +1931,19 @@ mod tests {
             ("writerAndReader", "héllobcd!", &[], Some(&[])),
             // Realpack-r13: a leading `./` on the file a stream constructor opens.
             ("leadingDot", "false|true|false|a=b", &[], Some(&[])),
+            // Realpack-r13 review (B1): past PATH_MAX the `./` is not read away: counted.
+            (
+                "longDot",
+                "4039|4099|opened|opened",
+                &[
+                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
+                ],
+                Some(&[
+                    ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
+                    ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),
+                ]),
+            ),
             // Realpack-r13: a counted `Files.exists` outside the roots (the shared empty
             // `LinkOption[]` the model passes is JDK data) sets no epoch.
             (

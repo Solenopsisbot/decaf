@@ -756,6 +756,7 @@ impl HostContext<'_, '_> {
     /// `constructor`: a stream constructor that names its file. Its leading `./` is read
     /// away (realpack-r13, `file_spelling_blind_member`): the stream is keyed by the
     /// canonical path, and a failed open is counted here, never thrown with the path's text.
+    /// A text over PATH_MAX keeps its `./` and is counted (`strip_leading_dot_segments`).
     fn stream_path(&mut self, value: Option<&Value>, constructor: bool) -> Option<String> {
         let value = match value? {
             Value::Ref(None) => return None,

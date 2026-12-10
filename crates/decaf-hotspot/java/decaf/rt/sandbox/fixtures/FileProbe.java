@@ -145,6 +145,24 @@ public final class FileProbe {
         }
     }
 
+    /**
+     * Realpack-r13 review (B1): a leading {@code ./} run that takes the text past PATH_MAX. Linux
+     * refuses a path string of 4096 bytes or more ("File name too long") whatever it holds, so
+     * the stream constructors must count these opens, not read the {@code ./} away and open the
+     * 4039-byte rest (made here through the plain spelling, answered).
+     */
+    public static String longDot() throws Exception {
+        String d = "d".repeat(250);
+        StringBuilder dir = new StringBuilder("config/h6-fs-long");
+        for (int i = 1; i <= 16; i++) dir.append('/').append(d).append(i % 10);
+        String rest = dir + "/f.txt";
+        new File(dir.toString()).mkdirs();
+        Files.writeString(Path.of(rest), "x");
+        String dotted = "./".repeat(30) + rest;
+        return rest.length() + "|" + dotted.length() + "|" + opened(() -> new FileReader(dotted)) + "|"
+                + opened(() -> new FileWriter(dotted.replace("f.txt", "w.txt")));
+    }
+
     public static String readerChars() throws Exception {
         Files.writeString(Path.of("config/h6-fs-chars.txt"), "xyz");
         try (var reader = new FileReader("config/h6-fs-chars.txt")) {
