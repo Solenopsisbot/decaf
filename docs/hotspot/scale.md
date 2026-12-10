@@ -1554,6 +1554,66 @@ in them changes. Their class stays DIVERGENT, because the other stops remain: Fa
 - `getResource` URLs are the sandbox's `decaf-resource:` markers, not the game's `jar:file:` URLs. They name no host path,
   so they are out of this round's scope.
 
+#### On `8eadc9750` (realpack-r9)
+
+*Branch `hotspot-realpack-r7`, code commit `9a3570e7c` (r9 on top of r8). The commits after it change only tests, remove
+a `Models` clause shown to have no effect (below), and reformat one line. Same agentbox host class, same pinned jars and
+shims, 2026-12-10, untimed. The "before" is r8's same-day results on `8eadc9750` and on `9d698b3ae`. The base did not
+move. The raw results are not committed again: apart from `Entrypoints.java` line numbers in two stack traces, they are
+field for field r8's files above.*
+
+**What changed** ([fabric.md](fabric.md), "Those files on the default file system", and the jar allow-list in "Mod
+roots"):
+- The presented install's own files (`/horizon/mods/<file>` for every launch jar, and all of `/horizon/game/.fabric`)
+  are unknown to the file model, so calls on them are counted.
+- `Files` and `Path` calls on jar paths run only from an exact allow-list. Times, attributes, `walkFileTree` and `find`
+  over a jar path are counted.
+- Jar file systems are closed at each launch's start.
+- The archive URI is built without a host lookup.
+- Colliding nested copies are counted.
+
+| | `8eadc9750` | realpack-r8 | realpack-r9 |
+|---|---:|---:|---:|
+| settled 198: clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 99 / 28 / 22 | the same | the same |
+| settled 198: entrypoints / failed / counted | 225 / 114 / 821 | 225 / 114 / 821 | 225 / 114 / 821 |
+| settled 198: greedy subset | 183 | 183 (same set) | 183 (same set) |
+| 200-pack: clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 101 / 28 / 22 | the same | the same |
+| 200-pack: entrypoints / failed / counted | 228 / 116 / 824 | 228 / 116 / 824 | 228 / 116 / 824 |
+| 200-pack: greedy subset | 185 | 185 (same set) | 185 (same set) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 114 / 791 / 41 | 194 / 114 / 791 / 42 | 194 / 114 / 791 / 42 |
+| parity board classes (3 runs) | MATCH 11, UNVERIFIED 8, WORSE 5, NOT_REACHED 8, DIVERGENT 37, CENSUS_BUG 1 | the same | the same, every stop |
+
+**Nothing in either pack moves.** In the one launch of the kept 185, the counted calls are the same key for key, and
+so are the refusals and the failures. No mod in either pack reaches the presented install's files on the default file
+system, and none asks a jar path for its times or attributes.
+
+**Throwaway: on `hotspot-gamemodels-r3`** (nothing of it is committed). `e1e82177d` with r8 merged (`3aa877da6`, r8's
+results) against the same with r9 merged on top (`50f04882f`, merged cleanly).
+
+| on `e1e82177d` | + r8 | + r9 |
+|---|---:|---:|
+| 200-pack: entrypoints / failed / counted | 228 / 113 / 965 | 228 / 113 / 965 |
+| settled 198: entrypoints / failed / counted | 225 / 111 / 962 | 225 / 111 / 962 |
+| greedy subsets (200-pack / settled) | 185 / 183 | 185 / 183 (same sets) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 111 / 930 / 40 | the same, key for key |
+| parity board classes | MATCH 11, UNVERIFIED 9, WORSE 5, NOT_REACHED 7, DIVERGENT 37, CENSUS_BUG 1 | the same, every stop |
+
+Counting `/horizon/game/.fabric` costs Fabric API nothing there. `ModProtocolInit` reads its nested module through
+`findPath`, a jar path, so it still runs to completion in all 23 board jars that bundle Fabric API.
+
+**Not done.**
+- The presented files are counted, not exact. Answering `exists`/`size`/bytes from Decaf's copies would need an oracle
+  check of each answer against the real install, which this round does not have.
+- `JarFiles.fileUri` and the stream-class guard have no test that fails when they are reverted. The JDK's own
+  `toUri` adds a trailing slash only when a host directory sits at `/horizon/mods/<file>`, and no test host has one.
+  The guard only matters if a mod's own `DirectoryStream` is a JDK zipfs stream class. The URI builder was checked by
+  hand against the JDK over ASCII and non-ASCII names, and the oracle pins its output for a name with a space, `é` and
+  `%`.
+- `JarFiles`' host-exception mapping (`presented`) has no failing revert either: the counted `provider` keeps mod code
+  away from the archive's own I/O errors.
+- The two-launch test drives `Entrypoints.resetLaunchState` from a plain JVM. A real second launch in one JVM happens
+  only on the embed path, whose tests are `#[ignore]`d.
+
 ### Reproduce
 
 ```
