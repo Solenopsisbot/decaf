@@ -1934,7 +1934,7 @@ mod tests {
             // Realpack-r13 review (B1): past PATH_MAX the `./` is not read away: counted.
             (
                 "longDot",
-                "4039|4099|opened|opened",
+                "4055|4115|opened|opened",
                 &[
                     ("java/io/FileReader#<init>(Ljava/lang/String;)V", 1),
                     ("java/io/FileWriter#<init>(Ljava/lang/String;)V", 1),

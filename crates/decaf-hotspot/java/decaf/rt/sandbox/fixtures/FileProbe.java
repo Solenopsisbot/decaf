@@ -149,7 +149,7 @@ public final class FileProbe {
      * Realpack-r13 review (B1): a leading {@code ./} run that takes the text past PATH_MAX. Linux
      * refuses a path string of 4096 bytes or more ("File name too long") whatever it holds, so
      * the stream constructors must count these opens, not read the {@code ./} away and open the
-     * 4039-byte rest (made here through the plain spelling, answered).
+     * 4055-byte rest (made here through the plain spelling, answered).
      */
     public static String longDot() throws Exception {
         String d = "d".repeat(250);
