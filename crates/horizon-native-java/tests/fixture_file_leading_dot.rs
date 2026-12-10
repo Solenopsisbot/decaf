@@ -15,7 +15,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::{Host, StdHost};
+use horizon_native_java::StdHost;
 use javac_fixture::Fixture;
 use std::path::Path;
 use std::process::Command;
