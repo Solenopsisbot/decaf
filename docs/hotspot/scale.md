@@ -1436,6 +1436,184 @@ above. Decaf still never instantiates `languageAdapters` classes, so an adapter 
 setup. The lifecycle (`Entrypoints.run`) still builds non-public entrypoint classes that Fabric's
 `DefaultLanguageAdapter` would refuse. That ran-clean divergence predates this round.
 
+#### On `8eadc9750` (realpack-r7)
+
+*Branch `hotspot-realpack-r7` off `hotspot` at `8eadc9750`, code commit `9738be4bd`. Same agentbox host class, same pinned
+jars and shims, 2026-12-10, untimed. The "before" is `8eadc9750` measured in the same session (`git archive`, run next to
+the head), and it reproduces realpack-r6's committed results field for field (verdict, entrypoints, failed, counted, first
+stop), so the r6 files stand for it. Raw results: `verdicts-r7.json`, `greedy-r7.json`, `vanilla/verdicts-settled-r7.json`,
+`vanilla/greedy-settled-r7.json`, `vanilla/report-settled-r7.json`.*
+
+**What changed** ([fabric.md](fabric.md), "Mod roots"): `getRootPaths`, `getRootPath`, `findPath` and `getPath` of an
+exact root-jar mod are the real loader's objects, a read-only JDK zip file system over the jar's real path opened inside
+the sandbox JVM, and the JDK's own `Files` code runs over its paths. A Jar-in-Jar mod's roots stay counted: its file
+system's `toString()` would name Decaf's temporary copy, where 0.20.1 names `<gameDir>/.fabric/processedMods/...`, and
+no mod-side call site exists to count it at.
+
+| | `8eadc9750` | realpack-r7 |
+|---|---:|---:|
+| settled 198: clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 99 / 28 / 22 | 24 / 25 / 99 / 28 / 22 |
+| settled 198: entrypoints / failed / counted (sum over per-mod runs) | 225 / 114 / 821 | 225 / 114 / 821 |
+| settled 198: largest greedy-bootable subset | 183 | 183 (same set) |
+| 200-pack: verdicts clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 101 / 28 / 22 | 24 / 25 / 101 / 28 / 22 |
+| 200-pack: entrypoints / failed / counted (sum over per-mod runs) | 228 / 116 / 824 | 228 / 116 / 824 |
+| 200-pack: greedy subset | 185 | 185 (same set) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 114 / 791 / 41 | 194 / 114 / 791 / 41 |
+| one launch of the settled 198 | refused at selection, 229 declared, 56 counted | the same |
+
+**Nothing moved, in either pack.** The only `findPath` stop in either pack is libjf's
+(`dev.jfronny.libjf.coprocess.CoProcessManager`, and `JfWeb` behind it), and that class lives in `libjf-base`, a
+Jar-in-Jar module of the libjf jar. Its roots are the ones this round leaves counted. No root-jar mod in either pack
+reaches a root member before its first stop.
+
+**The parity board** on `9738be4bd` is identical to realpack-r6's in every class and every stop (only wall time and peak
+RSS differ): MATCH 11, HOTSPOT_UNVERIFIED 8, HOTSPOT_WORSE 5, NOT_REACHED 8, DIVERGENT 37, INTERPRETER_CENSUS_BUG 1,
+UNSTABLE 0. On this board, Fabric API's `ModProtocolInit` stops before `findPath`, at the counted
+`Identifier#CODEC` (with `BiomeModifiersImpl` at `ExtraCodecs#idResolverCodec`), in every jar that bundles Fabric API.
+No board jar's report mentions `findPath`.
+
+**Not done.**
+- Nested roots, which is where the stops are. An exact answer needs the file system to print 0.20.1's path,
+  `<gameDir>/.fabric/processedMods/<id>-<version>-<hash>.jar` (Decaf's extraction already uses Fabric's own
+  `copyToDir`, so the file name is right). The JDK's zip file system can sit on any `FileSystemProvider`, so a small
+  read-only provider whose path prints that name and reads Decaf's private copy would do it. That needs a decision first:
+  `getGameDir` answers the modelled `/horizon/game` and `getModsDir` `/horizon/mods`, while a root jar's origin and root
+  print its real host path (the hotspot-modmeta judgement call).
+- `Path#toUri` on a root jar's path is the game's own URI but stays counted.
+- The `Boundary` ownership checks for `FileSystem` and `DirectoryStream` are backstops with no test that fails on revert:
+  every file system or stream a mod can hold is either one a jar root opened or a counted call's placeholder, which is
+  refused before the check.
+- distanthorizons' stop (its config plugin's counted `ThreadPoolExecutor#execute`) is left as it is. The call is
+  class-typed (`invokevirtual ThreadPoolExecutor.execute`). The inline-executor rule
+  answers only interface-typed calls on modelled pools, and running the task inline on a real `ThreadPoolExecutor` is an
+  approximation of its threads, not 0.20.1's behaviour.
+
+#### On `8eadc9750` (realpack-r8)
+
+*Branch `hotspot-realpack-r7` (realpack-r8 folded into it), code commit `9d698b3ae`, which includes r7.
+Same agentbox host class, same pinned jars and shims, 2026-12-10, untimed. The "before" is `8eadc9750` measured in the
+same session, which again reproduces realpack-r6's results field for field. Raw results: `verdicts-r8.json`,
+`greedy-r8.json`, `vanilla/verdicts-settled-r8.json`, `vanilla/greedy-settled-r8.json`, `vanilla/report-settled-r8.json`.*
+
+**What changed** ([fabric.md](fabric.md), "Mod roots", "The presented install"): every exact jar mod, Jar-in-Jar modules
+included, has its roots answered. Its zip file system sits on a one-file read-only `JarFiles` path that prints the jar's
+place in the `/horizon` install Decaf presents (`/horizon/mods/<file>`, or
+`/horizon/game/.fabric/processedMods/<Fabric's name>`), so its `toString` and `toUri` are what 0.20.1 prints there. A
+root jar's origin prints the same path. `Path#toUri` on those paths is answered, while `Files.getFileStore` over them and
+`Class#getProtectionDomain` are counted.
+
+| | `8eadc9750` | realpack-r8 |
+|---|---:|---:|
+| settled 198: clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 99 / 28 / 22 | 24 / 25 / 99 / 28 / 22 |
+| settled 198: entrypoints / failed / counted (sum over per-mod runs) | 225 / 114 / 821 | 225 / 114 / 821 |
+| settled 198: largest greedy-bootable subset | 183 | 183 (same set) |
+| 200-pack: verdicts clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 101 / 28 / 22 | 24 / 25 / 101 / 28 / 22 |
+| 200-pack: entrypoints / failed / counted (sum over per-mod runs) | 228 / 116 / 824 | 228 / 116 / 824 |
+| 200-pack: greedy subset | 185 | 185 (same set) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 114 / 791 / 41 | 194 / 114 / 791 / 42 |
+| one launch of the settled 198 | refused at selection, 229 declared, 56 counted | the same |
+
+**One stop moved, in both packs: libjf.** `dev.jfronny.libjf.coprocess.CoProcessManager` (and `JfWeb` behind it) lives in
+`libjf-base`, a Jar-in-Jar module, and stopped at its `findPath`. It now reads its resource and stops later, at
+`new ServerSocket(int)`, which Decaf counts. Its verdict and counts are unchanged, since one stop replaces another. In the
+one launch of the 185 kept mods, JfWeb's `findPath` refusal becomes the `ServerSocket` one, and the counted
+`ServerSocket#<init>` adds its own line, so the bridge refusals go from 41 to 42.
+
+**The parity board** on `9d698b3ae` is identical to the same-session board on `8eadc9750` in every class and every stop:
+MATCH 11, HOTSPOT_UNVERIFIED 8, HOTSPOT_WORSE 5, NOT_REACHED 8, DIVERGENT 37, INTERPRETER_CENSUS_BUG 1, UNSTABLE 0. On
+`hotspot`, Fabric API's `ModProtocolInit` still stops before its `findPath`, at the counted `Identifier#CODEC`, which only
+`hotspot-gamemodels-r3` clears.
+
+**Throwaway: on `hotspot-gamemodels-r3`** (not part of this branch; nothing of it is committed). `hotspot-gamemodels-r3`'s
+head `e1e82177d` branches at realpack-r5b, so merging r8 into it also brings r6 and r7. To isolate r8, the control is
+that head with r7 merged (`524e642a6`), and the measurement is that head with r8 merged (`9d698b3ae`). The two trees
+differ in exactly r8's files. Same session, same inputs.
+
+| on `e1e82177d` | + r7 | + r8 |
+|---|---:|---:|
+| 200-pack: entrypoints / failed / counted (sum over per-mod runs) | 228 / 114 / 966 | 228 / 113 / 965 |
+| settled 198: entrypoints / failed / counted | 225 / 112 / 963 | 225 / 111 / 962 |
+| greedy subsets (200-pack / settled) | 185 / 183 | 185 / 183 (same sets) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 112 / 931 / 39 | 194 / 111 / 930 / 40 |
+| parity board classes | MATCH 11, UNVERIFIED 9, WORSE 5, NOT_REACHED 7, DIVERGENT 37, CENSUS_BUG 1 | the same |
+
+With `Identifier#CODEC` cleared there, Fabric API's `ModProtocolInit` reaches `findPath` on its own nested module jar.
+With r8 it reads its resource and runs to completion, in the fabric-api verdict row and in every one of the 23 board
+jars that bundle Fabric API. Each of those jars loses that one stop and its one counted `findPath`, and nothing else
+in them changes. Their class stays DIVERGENT, because the other stops remain: Fabric API's `BiomeModifiersImpl` at
+`Codec#dispatch`, and each mod's own. libjf moves exactly as on `hotspot`, and so does its extra bridge refusal in the kept launch.
+
+**Not done.**
+- `getConfigDir` answers `/horizon/config`, which 0.20.1 cannot print with the game at `/horizon/game` (it is always
+  `<gameDir>/config`). Root jars follow `getModsDir` (`/horizon/mods`, which 0.20.1 prints with `fabric.modsFolder` set),
+  not `<gameDir>/mods`. Unifying the three folders is a separate change across the host model and NeoForge's paths.
+- The built-ins' roots (`java`, `minecraft`, `fabricloader`) stay counted: no exact answer exists without presenting a
+  JVM and launcher layout.
+- `JarFiles`' write refusals sit behind the counted `provider`, so no mod code can reach them, and no test fails if they
+  are removed. They are a backstop.
+- `getResource` URLs are the sandbox's `decaf-resource:` markers, not the game's `jar:file:` URLs. They name no host path,
+  so they are out of this round's scope.
+
+#### On `8eadc9750` (realpack-r9)
+
+*Branch `hotspot-realpack-r7`, code commit `9a3570e7c` (r9 on top of r8). The commits after it change only tests, remove
+a `Models` clause shown to have no effect (below), and reformat one line. Same agentbox host class, same pinned jars and
+shims, 2026-12-10, untimed. The "before" is r8's same-day results on `8eadc9750` and on `9d698b3ae`. The base did not
+move. The raw results are not committed again: apart from `Entrypoints.java` line numbers in two stack traces, they are
+field for field r8's files above.*
+
+**What changed** ([fabric.md](fabric.md), "Those files on the default file system", and the jar allow-list in "Mod
+roots"):
+- The presented install's own files (`/horizon/mods/<file>` for every launch jar, and all of `/horizon/game/.fabric`)
+  are unknown to the file model, so calls on them are counted.
+- `Files` and `Path` calls on jar paths run only from an exact allow-list. Times, attributes, `walkFileTree` and `find`
+  over a jar path are counted.
+- Jar file systems are closed at each launch's start.
+- The archive URI is built without a host lookup.
+- Colliding nested copies are counted.
+
+| | `8eadc9750` | realpack-r8 | realpack-r9 |
+|---|---:|---:|---:|
+| settled 198: clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 99 / 28 / 22 | the same | the same |
+| settled 198: entrypoints / failed / counted | 225 / 114 / 821 | 225 / 114 / 821 | 225 / 114 / 821 |
+| settled 198: greedy subset | 183 | 183 (same set) | 183 (same set) |
+| 200-pack: clean / hollow / partial / refused / no-entrypoint | 24 / 25 / 101 / 28 / 22 | the same | the same |
+| 200-pack: entrypoints / failed / counted | 228 / 116 / 824 | 228 / 116 / 824 | 228 / 116 / 824 |
+| 200-pack: greedy subset | 185 | 185 (same set) | 185 (same set) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 114 / 791 / 41 | 194 / 114 / 791 / 42 | 194 / 114 / 791 / 42 |
+| parity board classes (3 runs) | MATCH 11, UNVERIFIED 8, WORSE 5, NOT_REACHED 8, DIVERGENT 37, CENSUS_BUG 1 | the same | the same, every stop |
+
+**Nothing in either pack moves.** In the one launch of the kept 185, the counted calls are the same key for key, and
+so are the refusals and the failures. No mod in either pack reaches the presented install's files on the default file
+system, and none asks a jar path for its times or attributes.
+
+**Throwaway: on `hotspot-gamemodels-r3`** (nothing of it is committed). `e1e82177d` with r8 merged (`3aa877da6`, r8's
+results) against the same with r9 merged on top (`50f04882f`, merged cleanly).
+
+| on `e1e82177d` | + r8 | + r9 |
+|---|---:|---:|
+| 200-pack: entrypoints / failed / counted | 228 / 113 / 965 | 228 / 113 / 965 |
+| settled 198: entrypoints / failed / counted | 225 / 111 / 962 | 225 / 111 / 962 |
+| greedy subsets (200-pack / settled) | 185 / 183 | 185 / 183 (same sets) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 111 / 930 / 40 | the same, key for key |
+| parity board classes | MATCH 11, UNVERIFIED 9, WORSE 5, NOT_REACHED 7, DIVERGENT 37, CENSUS_BUG 1 | the same, every stop |
+
+Counting `/horizon/game/.fabric` costs Fabric API nothing there. `ModProtocolInit` reads its nested module through
+`findPath`, a jar path, so it still runs to completion in all 23 board jars that bundle Fabric API.
+
+**Not done.**
+- The presented files are counted, not exact. Answering `exists`/`size`/bytes from Decaf's copies would need an oracle
+  check of each answer against the real install, which this round does not have.
+- `JarFiles.fileUri` and the stream-class guard have no test that fails when they are reverted. The JDK's own
+  `toUri` adds a trailing slash only when a host directory sits at `/horizon/mods/<file>`, and no test host has one.
+  The guard only matters if a mod's own `DirectoryStream` is a JDK zipfs stream class. The URI builder was checked by
+  hand against the JDK over ASCII and non-ASCII names, and the oracle pins its output for a name with a space, `é` and
+  `%`.
+- `JarFiles`' host-exception mapping (`presented`) has no failing revert either: the counted `provider` keeps mod code
+  away from the archive's own I/O errors.
+- The two-launch test drives `Entrypoints.resetLaunchState` from a plain JVM. A real second launch in one JVM happens
+  only on the embed path, whose tests are `#[ignore]`d.
+
 ### Reproduce
 
 ```

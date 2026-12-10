@@ -22,7 +22,8 @@ final class Policy {
         };
     }
 
-    private static boolean nioModel(String name) {
+    /** The {@code Files} members the file model answers (any other is counted, but over a jar root). */
+    static boolean nioModel(String name) {
         return switch (name) {
             case "exists", "notExists", "isReadable", "isDirectory", "isRegularFile", "isSymbolicLink",
                     "isExecutable", "readString", "readAllBytes", "readAllLines", "newBufferedReader",
@@ -181,12 +182,39 @@ final class Policy {
                         "equals", "hashCode", "compareTo", "toPath" -> Action.PASS;
                 default -> Action.COUNT;
             };
-            case "java/nio/file/Files" -> nioModel(name) ? Action.MODEL : Action.COUNT;
+            // realpack-r7 (docs/hotspot/fabric.md, "Mod roots"): every `Files` member is
+            // modelled, so that one whose paths are all a jar mod's root (`JarRoots.onlyOurs`)
+            // runs as the JDK's own over the jar; `Models` counts one outside `nioModel` over
+            // any other path, as before.
+            case "java/nio/file/Files" -> Action.MODEL;
             case "java/nio/file/Path", "sun/nio/fs/UnixPath" -> {
                 if (name.equals("of") && type.startsWith("(Ljava/net/URI;")) yield Action.REFUSE;
                 if (name.equals("toAbsolutePath") || name.equals("toRealPath")) yield Action.MODEL;
+                // realpack-r7: a jar root's file system is answered (`Models`); any other counted.
+                if (name.equals("getFileSystem") && owner.equals("java/nio/file/Path")) yield Action.MODEL;
+                // realpack-r8: a jar root's path answers with the presented install's URI
+                // (`Models`, `JarFiles`); any other path's is counted, as before.
+                if (name.equals("toUri") && owner.equals("java/nio/file/Path")) yield Action.MODEL;
                 yield pathLexical(name) ? Action.PASS : Action.COUNT;
             }
+            // realpack-r7: on a jar root's file system (`JarRoots.ownsFileSystem`) its lexical
+            // members run (Boundary's GUARD); on any other, and every other member (`provider`
+            // opens archives and keys them by host paths, `close`, `getFileStores` the host's
+            // volumes, `newWatchService`), counted as before. Its `toString` prints the presented
+            // install's path (realpack-r8, `JarFiles`) and is reached through `Object#toString`,
+            // which javac names for `fs.toString()`; an explicit `FileSystem#toString` owner, which
+            // javac never emits, stays counted.
+            case "java/nio/file/FileSystem" -> switch (name) {
+                case "getSeparator", "getRootDirectories", "getPath", "isOpen", "isReadOnly" -> Action.GUARD;
+                case "<init>" -> Action.REFUSE;
+                default -> Action.COUNT;
+            };
+            // realpack-r7: a directory stream `Files.newDirectoryStream` opened over a jar root
+            // (`JarRoots.ownsStream`) is the JDK's own; any other's members are counted.
+            case "java/nio/file/DirectoryStream" -> switch (name) {
+                case "iterator", "close", "forEach", "spliterator" -> Action.GUARD;
+                default -> Action.COUNT;
+            };
             case "java/nio/file/Paths" -> type.startsWith("(Ljava/net/URI;") ? Action.REFUSE : Action.PASS;
             case "java/util/Scanner" -> name.equals("<init>") &&
                     (type.startsWith("(Ljava/io/File;") || type.startsWith("(Ljava/nio/file/Path;"))
@@ -225,6 +253,10 @@ final class Policy {
             };
             case "java/lang/Class" -> switch (name) {
                 case "getResource", "getResourceAsStream" -> Action.MODEL;
+                // realpack-r8: the domain's code source is the jar Decaf's class loader read
+                // (a host URL), and its `toString` prints it with no call of the mod's to count
+                // (concatenation, a logger). Fabric's would name the presented install's jar.
+                case "getProtectionDomain" -> Action.COUNT;
                 case "newInstance" -> Action.GUARD;
                 case "forName" -> Action.MODEL;
                 case "getName", "getSimpleName", "getCanonicalName", "getPackageName", "getClassLoader",

@@ -16,6 +16,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -26,6 +27,27 @@ final class Models {
     private static final Map<ClassLoader, SystemValues> SYSTEM = new java.util.WeakHashMap<>();
     private static final java.lang.ref.ReferenceQueue<java.util.Random> DEAD_RANDOMS = new java.lang.ref.ReferenceQueue<>();
     private static final java.util.Set<RandomIdentity> UNSEEDED = new java.util.HashSet<>();
+
+    /**
+     * realpack-r9: the {@code java.nio.file.Files} members that run as the JDK's own over jar-root
+     * paths ({@code JarRoots}): each answers from the archive's entries and bytes alone, never
+     * from a time, an attribute view or the host. Content reads, existence and kind, size, the
+     * names a listing or walk gives (a walk's attributes stay inside the JDK), and the changes a
+     * read-only zip file system refuses ({@code ReadOnlyFileSystemException}). Anything else
+     * over such a path is counted.
+     */
+    static final Set<String> JAR_FILES = Set.of(
+            "readAllBytes", "readString", "readAllLines", "lines", "newInputStream", "newBufferedReader",
+            "exists", "notExists", "isDirectory", "isRegularFile", "isSymbolicLink", "isReadable", "size",
+            "list", "walk", "newDirectoryStream",
+            "write", "writeString", "newOutputStream", "newBufferedWriter", "createFile", "createDirectory",
+            "createDirectories", "delete", "deleteIfExists", "copy", "move");
+    /**
+     * realpack-r9: the {@code java.nio.file.Path} members the policy sends here that run as the
+     * JDK's own on such a path: paths inside the archive, its file system, and its URI (the
+     * presented install's, {@code JarFiles}).
+     */
+    static final Set<String> JAR_PATH = Set.of("toAbsolutePath", "toRealPath", "toUri", "getFileSystem");
 
     private static final class RandomIdentity extends java.lang.ref.WeakReference<java.util.Random> {
         private final int hash;
@@ -59,7 +81,7 @@ final class Models {
 
     private Models() {}
 
-    static Object invoke(ClassLoader loader, String owner, String name, String desc, Object[] args) throws ClassNotFoundException {
+    static Object invoke(ClassLoader loader, String owner, String name, String desc, Object[] args) throws Throwable {
         if (name.equals("printStackTrace")) {
             ((Throwable) args[0]).printStackTrace(Boundary.console(true));
             return null;
@@ -145,6 +167,37 @@ final class Models {
             if (!plainText(path)) return counted("java/io/File", name, desc, Boundary.operandTier("java/io/File", name, desc, args));
             if (name.equals("list") || name.equals("listFiles")) return listing(file, path, name, desc, args);
             return Boundary.model("java/io/File", name, desc, new String[] { path });
+        }
+        // realpack-r7 (docs/hotspot/fabric.md, "Mod roots"): a call whose every path is a jar
+        // mod's root or a path under it (a read-only JDK zip file system over the mod's jar,
+        // `JarRoots`) is the JDK's own when its answer depends on the archive's bytes alone
+        // (realpack-r9: `JAR_FILES`, `JAR_PATH`, by exact owner and name). It reads the jar's
+        // bytes and reaches nothing else, changes throw `ReadOnlyFileSystemException`, and the
+        // file model and its epoch never see it. Any other call naming such a path is counted
+        // here, whatever its other operands: its times and attributes are this host's clock and
+        // time zone (the zip file system stamps `/` and every directory without an entry with
+        // its opening time, and converts DOS times in the host's zone), a walk or `find` hands
+        // the mod those attributes, `probeContentType` asks the host's type detectors and
+        // `getFileStore` the host's volume. Nor may the file model see one: a zip path's text
+        // (`/assets/x`) is no path of the presented install.
+        if (owner.equals("java/nio/file/Files") || owner.equals("java/nio/file/Path")) {
+            Set<String> allowed = owner.equals("java/nio/file/Files") ? JAR_FILES : JAR_PATH;
+            if (allowed.contains(name) && JarRoots.onlyOurs(args)) {
+                return JarRoots.call(owner, name, desc, args);
+            }
+            if (JarRoots.anyOurs(args)) {
+                return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
+            }
+        }
+        // A default path's `toUri` needs no clause here: the model counts it itself (file-inert,
+        // `io_epoch.rs`) and answers the same counted placeholder; `fabric_roots` pins both
+        // (realpack-r9 measured the clause it replaced as having no effect).
+        if (owner.equals("java/nio/file/Path") && name.equals("getFileSystem")) {
+            return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
+        }
+        if (owner.equals("java/nio/file/Files") && !Policy.nioModel(name)) {
+            // Counted, exactly as the COUNT plan this member had before realpack-r7.
+            return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
         }
         if (owner.equals("java/nio/file/Files")) {
             // H6 ("File streams" in docs/hotspot/sandbox.md): the stream factories answer from

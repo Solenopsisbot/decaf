@@ -125,8 +125,10 @@ const ORIGIN_OWNERS: &[&str] = &[
     MOD_ORIGIN_IMPL,
 ];
 /// Container members that hand out a path. Fabric's answer is the jar's own file system (or the
-/// extracted copy of a nested jar), which Decaf does not give a mod: counted in exact mode,
-/// where the interpreter answers its virtual `/horizon/mods/<id>` root.
+/// extracted copy of a nested jar). Since realpack-r7, HotSpot answers the first four for an
+/// exact mod whose jar it holds ([`FabricExactMod::jar`], [`FabricExactRoot`]); every other case
+/// is counted in exact mode, where the interpreter answers its virtual `/horizon/mods/<id>` root.
+/// `getCodeSourcePaths` is always counted: it is the jar's host path.
 const CONTAINER_PATH_MEMBERS: &[&str] = &[
     "getRootPaths",
     "getRootPath",
@@ -156,6 +158,25 @@ pub enum FabricExactOrigin {
 pub struct FabricExactMod {
     pub document: serde_json::Value,
     pub origin: Option<FabricExactOrigin>,
+    /// realpack-r7/r8: the jar Fabric Loader 0.20.1 opens as this mod's root
+    /// (`ModContainerImpl.obtainRootPath`: a read-only zip file system over its one code source
+    /// path), or `None` where Decaf has no such file (the loader's own mods, the built-ins).
+    /// HotSpot's bridge opens a JDK zip file system over it for `getRootPaths` and the lookups
+    /// built on it ([`FabricExactRoot`]).
+    pub jar: Option<FabricExactJar>,
+}
+
+/// realpack-r8: a mod jar as Decaf holds it and as the game would show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FabricExactJar {
+    /// The host file with the jar's bytes: a root jar's real path, or Decaf's private copy of
+    /// Fabric's own extracted copy of a nested jar. Only Decaf's sandbox reads it; no mod sees it.
+    pub file: String,
+    /// The path 0.20.1 would open in the install Decaf presents (`getGameDir()` is
+    /// `/horizon/game`, `getModsDir()` `/horizon/mods`): `/horizon/mods/<file name>` for a root
+    /// jar, `/horizon/game/.fabric/processedMods/<Fabric's file name>` for a nested one. The zip
+    /// file system's `toString()`, every `toUri()` under it and a root's origin print this.
+    pub shown: String,
 }
 
 /// Fabric Loader 0.20.1's own `fabric.mod.json` (Apache-2.0), verbatim from
@@ -253,7 +274,16 @@ impl FabricExactMod {
         .then(|| Self {
             document,
             origin: origin.into(),
+            jar: None,
         })
+    }
+
+    /// This mod with `jar` as the jar its root is opened over ([`Self::jar`]).
+    pub fn with_jar(self, jar: impl Into<Option<FabricExactJar>>) -> Self {
+        Self {
+            jar: jar.into(),
+            ..self
+        }
     }
 
     /// The loader's own `fabricloader` mod: its metadata is exact, from the 0.20.1 jar's own
@@ -264,6 +294,7 @@ impl FabricExactMod {
             document: crate::fabric_json::fabric_mod_json_text(FABRIC_LOADER_0_20_1)
                 .expect("Fabric Loader 0.20.1's fabric.mod.json parses"),
             origin: None,
+            jar: None,
         }
     }
 
@@ -278,6 +309,7 @@ impl FabricExactMod {
             document: crate::fabric_json::fabric_mod_json_text(MIXINEXTRAS_0_5_5)
                 .expect("MixinExtras 0.5.5's fabric.mod.json parses"),
             origin: None,
+            jar: None,
         }
     }
 }
@@ -448,6 +480,88 @@ pub(crate) const PROVIDES_METHODS: Methods = Methods {
     ..loader::OBJECT_METHODS
 };
 
+/// realpack-r7: one exact answer of a jar mod's container about its root
+/// ([`CONTAINER_PATH_MEMBERS`]). Fabric Loader 0.20.1 opens a jar mod's one code source path as a
+/// read-only JDK zip file system (`FileSystemUtil.getJarFileSystem(path, READ_ONLY)`, env
+/// `accessMode=readOnly`) and keeps `Collections.singletonList(fs.getRootDirectories().iterator()
+/// .next())` in the container's `roots` field. HotSpot's bridge does exactly that, inside the
+/// sandbox JVM, over the same bytes (`decaf/rt/sandbox/JarRoots.java`), so the paths a mod gets are
+/// `jdk.nio.zipfs.ZipPath`s and every later `Files` call on them is the JDK's own over the jar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FabricExactRoot {
+    /// `getRootPaths`, `getRootPath`, `findPath` or `getPath`.
+    pub member: String,
+    pub id: String,
+    /// [`FabricExactMod::jar`].
+    pub jar: FabricExactJar,
+    /// The name a `findPath` or `getPath` asks for (never `null`: that call is counted).
+    pub name: Option<String>,
+}
+
+/// What a root handle is declared as, by its member.
+pub(crate) fn root_types(key: &str) -> &'static [&'static str] {
+    // The key's first marker is the member: `getRootPaths`, `getRootPath`, `findPath`, `getPath`.
+    let first = |member: &str| key.starts_with(&format!("{},", crate::value_marker(&text(member))));
+    if first("findPath") {
+        &["java/util/Optional"]
+    } else if first("getRootPaths") {
+        &["java/util/List"]
+    } else {
+        &["java/nio/file/Path"]
+    }
+}
+
+/// realpack-r7: whether `value` is an exact `findPath` answer, a handle that already stands for
+/// the `Optional` Fabric returns (the interpreter's dispatch wraps any other answer to an
+/// `Optional`-declared call in `Optional.of`).
+pub(crate) fn is_root_optional(value: &Value) -> bool {
+    matches!(value, Value::Host(handle) if handle.kind() == HostKind::FabricExactRoot
+        && root_types(handle.key()) == ["java/util/Optional"])
+}
+
+/// The handle for `member` of mod `id` over `jar`. A lookup carries its name and `serial`, a
+/// number no other answer of the run shares: each call is its own object, as each of Fabric's is
+/// (`Optional.of(path)` of a new `root.resolve(..)`). `getRootPaths` and `getRootPath` are the
+/// container's one list and its one element, which the bridge keeps per mod.
+fn root(member: &str, id: &str, jar: &FabricExactJar, lookup: Option<(&str, u64)>) -> Value {
+    let mut values = vec![text(member), text(id), text(&jar.file), text(&jar.shown)];
+    if let Some((name, serial)) = lookup {
+        values.push(text(name));
+        values.push(text(&serial.to_string()));
+    }
+    Value::Host(HostRef::of_values(HostKind::FabricExactRoot, &values))
+}
+
+/// realpack-r7: what a root handle stands for, or `None` for any other handle.
+pub fn fabric_exact_root(handle: &HostRef) -> Option<FabricExactRoot> {
+    let values = strings(&Value::Host(handle.clone()), HostKind::FabricExactRoot)?;
+    match values.as_slice() {
+        [member, id, file, shown] if member == "getRootPaths" || member == "getRootPath" => {
+            Some(FabricExactRoot {
+                member: member.clone(),
+                id: id.clone(),
+                jar: FabricExactJar {
+                    file: file.clone(),
+                    shown: shown.clone(),
+                },
+                name: None,
+            })
+        }
+        [member, id, file, shown, name, _serial] if member == "findPath" || member == "getPath" => {
+            Some(FabricExactRoot {
+                member: member.clone(),
+                id: id.clone(),
+                jar: FabricExactJar {
+                    file: file.clone(),
+                    shown: shown.clone(),
+                },
+                name: Some(name.clone()),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The map's `toString` and `hashCode` read its contents (present values, in `HashMap` order):
 /// counted.
 pub(crate) const CUSTOM_VALUES_METHODS: Methods = Methods {
@@ -561,6 +675,20 @@ impl StdHost {
         self.fabric_exact = Some(mods);
     }
 
+    /// realpack-r9: paths of the presented install that hold files the file model does not
+    /// (`docs/hotspot/fabric.md`, "The presented install"): the mod jars in `/horizon/mods` and
+    /// Fabric's `/horizon/game/.fabric` tree, where the real loader keeps its extracted
+    /// Jar-in-Jar copies. Each is marked unknown (`?unknown-path:`, as a counted call that may
+    /// have created it marks a path), so a default-file-system call naming it, or anything
+    /// below it, or listing a directory above it, is counted: never answered "absent" and never
+    /// written as if it were. `path` is canonical and absolute.
+    pub fn mark_presented_paths_unknown<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) {
+        for path in paths {
+            self.io_paths
+                .insert(format!("?unknown-path:{path}"), path.to_owned());
+        }
+    }
+
     pub(crate) fn fabric_exact_mode(&self) -> bool {
         self.fabric_exact.is_some()
     }
@@ -627,9 +755,43 @@ impl StdHost {
                     None => self.unknown_host_call(r),
                 }
             }
-            (name, _) if CONTAINER_PATH_MEMBERS.contains(&name) => self.unknown_host_call(r),
+            (name, _) if CONTAINER_PATH_MEMBERS.contains(&name) => {
+                match self.exact_root(&id, r, args) {
+                    Some(answer) => Ok(answer),
+                    None => self.unknown_host_call(r),
+                }
+            }
             _ => return None,
         })
+    }
+
+    /// realpack-r7: an exact mod's root answer ([`FabricExactRoot`]), or `None` (counted): a mod
+    /// whose jar Decaf does not hold (the loader's own, a built-in, a container that is not
+    /// exact), `getCodeSourcePaths` (the jar's host path), another descriptor, or a `null` name
+    /// (Fabric's `findPath` throws its own `NullPointerException`, whose helpful message names a
+    /// local variable of the loader's).
+    fn exact_root(&mut self, id: &str, r: &MethodRef, args: &[Value]) -> Option<Value> {
+        let jar = self.exact_mod(id)?.jar.clone()?;
+        let member = r.name.as_str();
+        match (member, r.descriptor.as_str(), args) {
+            ("getRootPaths", "()Ljava/util/List;", [])
+            | ("getRootPath", "()Ljava/nio/file/Path;", []) => Some(root(member, id, &jar, None)),
+            // A NUL is `ZipPath`'s `InvalidPathException`, and a U+FFFD may stand for a lone
+            // surrogate the JDK cannot encode: Fabric throws, so both are counted.
+            ("findPath", "(Ljava/lang/String;)Ljava/util/Optional;", [Value::Ref(Some(name))])
+            | ("getPath", "(Ljava/lang/String;)Ljava/nio/file/Path;", [Value::Ref(Some(name))])
+                if !name.contains(['\0', '\u{FFFD}']) =>
+            {
+                self.fabric_exact_paths += 1;
+                Some(root(
+                    member,
+                    id,
+                    &jar,
+                    Some((name.as_str(), self.fabric_exact_paths)),
+                ))
+            }
+            _ => None,
+        }
     }
 
     /// For a container that is not exact: whether real Fabric's metadata object for it is a
@@ -1660,6 +1822,217 @@ mod tests {
     /// realpack-r6: `getProvides()` is the document's `provides` strings in order, one handle per
     /// metadata (a mod without the key has an empty one of its own); the built-ins share
     /// `Collections.emptyList()`; a non-string entry (which 0.20.1's parser rejects) is counted.
+    /// realpack-r7: a jar mod's container answers its root members with a root handle the
+    /// bridge opens over the jar Fabric opens; a mod without a jar, a built-in, a container that
+    /// is not exact, `getCodeSourcePaths` and a `null` name stay counted.
+    /// `modmeta_full`'s jar: the host file Decaf reads, and where the game shows it.
+    fn full_jar() -> FabricExactJar {
+        FabricExactJar {
+            file: "/srv/decaf/full.jar".into(),
+            shown: "/horizon/mods/full.jar".into(),
+        }
+    }
+
+    #[test]
+    fn root_members_of_a_jar_mod_are_root_handles() {
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::from([
+            (
+                "modmeta_full".to_owned(),
+                exact(FULL, FabricExactOrigin::Path("/srv/mods/full.jar".into()))
+                    .with_jar(full_jar()),
+            ),
+            (
+                "modmeta_min".to_owned(),
+                exact(MINIMAL, FabricExactOrigin::Path("/srv/mods/min.jar".into())),
+            ),
+            ("fabricloader".to_owned(), FabricExactMod::fabric_loader()),
+        ]));
+        let answer = |host: &mut StdHost,
+                      id: &str,
+                      owner: &str,
+                      name: &str,
+                      desc: &str,
+                      args: &[Value]| {
+            let before = host.unknown_host_call_count();
+            let value = host
+                .fabric_exact_instance(&call(owner, name, desc), &loader::container(id, None), args)
+                .unwrap()
+                .unwrap();
+            let counted = host.unknown_host_call_count() - before;
+            match value {
+                Value::Host(handle) if counted == 0 => Some(fabric_exact_root(&handle).unwrap()),
+                _ => {
+                    assert_eq!(counted, 1, "{id} {name}");
+                    None
+                }
+            }
+        };
+        let full = |member: &str, name: Option<&str>| FabricExactRoot {
+            member: member.into(),
+            id: "modmeta_full".into(),
+            jar: full_jar(),
+            name: name.map(str::to_owned),
+        };
+        let name = [Value::Ref(Some("assets/x.json".into()))];
+        for owner in CONTAINER_OWNERS {
+            assert_eq!(
+                answer(
+                    &mut host,
+                    "modmeta_full",
+                    owner,
+                    "getRootPaths",
+                    "()Ljava/util/List;",
+                    &[]
+                ),
+                Some(full("getRootPaths", None))
+            );
+            assert_eq!(
+                answer(
+                    &mut host,
+                    "modmeta_full",
+                    owner,
+                    "getRootPath",
+                    "()Ljava/nio/file/Path;",
+                    &[]
+                ),
+                Some(full("getRootPath", None))
+            );
+            assert_eq!(
+                answer(
+                    &mut host,
+                    "modmeta_full",
+                    owner,
+                    "findPath",
+                    "(Ljava/lang/String;)Ljava/util/Optional;",
+                    &name
+                ),
+                Some(full("findPath", Some("assets/x.json")))
+            );
+            assert_eq!(
+                answer(
+                    &mut host,
+                    "modmeta_full",
+                    owner,
+                    "getPath",
+                    "(Ljava/lang/String;)Ljava/nio/file/Path;",
+                    &name
+                ),
+                Some(full("getPath", Some("assets/x.json")))
+            );
+        }
+        // Each lookup is its own handle; the list is one per container.
+        let handle = |host: &mut StdHost, name: &str, desc: &str, args: &[Value]| {
+            host.fabric_exact_instance(
+                &call(CONTAINER_IMPL, name, desc),
+                &loader::container("modmeta_full", None),
+                args,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let a = handle(
+            &mut host,
+            "findPath",
+            "(Ljava/lang/String;)Ljava/util/Optional;",
+            &name,
+        );
+        let b = handle(
+            &mut host,
+            "findPath",
+            "(Ljava/lang/String;)Ljava/util/Optional;",
+            &name,
+        );
+        assert_ne!(a, b);
+        assert_eq!(
+            handle(&mut host, "getRootPaths", "()Ljava/util/List;", &[]),
+            handle(&mut host, "getRootPaths", "()Ljava/util/List;", &[])
+        );
+        // Counted: a null name, a name the zip file system rejects, the code source paths, a
+        // mod without a jar, the loader's own.
+        for bad in [None, Some("a\0b"), Some("a\u{FFFD}b")] {
+            let bad = [Value::Ref(bad.map(str::to_owned))];
+            assert_eq!(
+                answer(
+                    &mut host,
+                    "modmeta_full",
+                    CONTAINER_IMPL,
+                    "findPath",
+                    "(Ljava/lang/String;)Ljava/util/Optional;",
+                    &bad
+                ),
+                None
+            );
+            assert_eq!(
+                answer(
+                    &mut host,
+                    "modmeta_full",
+                    CONTAINER_IMPL,
+                    "getPath",
+                    "(Ljava/lang/String;)Ljava/nio/file/Path;",
+                    &bad
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            answer(
+                &mut host,
+                "modmeta_full",
+                CONTAINER_IMPL,
+                "getCodeSourcePaths",
+                "()Ljava/util/List;",
+                &[]
+            ),
+            None
+        );
+        for id in ["modmeta_min", "fabricloader", "minecraft", "java"] {
+            assert_eq!(
+                answer(
+                    &mut host,
+                    id,
+                    CONTAINER_IMPL,
+                    "getRootPaths",
+                    "()Ljava/util/List;",
+                    &[]
+                ),
+                None,
+                "{id}"
+            );
+            assert_eq!(
+                answer(
+                    &mut host,
+                    id,
+                    CONTAINER_IMPL,
+                    "findPath",
+                    "(Ljava/lang/String;)Ljava/util/Optional;",
+                    &name
+                ),
+                None,
+                "{id}"
+            );
+        }
+        // The declared types the bridge checks the JDK objects against.
+        for (member, declared) in [
+            ("getRootPaths", "java/util/List"),
+            ("getRootPath", "java/nio/file/Path"),
+            ("findPath", "java/util/Optional"),
+            ("getPath", "java/nio/file/Path"),
+        ] {
+            let value = root(member, "findPath", &full_jar(), Some(("findPath", 1)));
+            let Value::Host(handle) = value else {
+                unreachable!()
+            };
+            assert_eq!(root_types(handle.key()), &[declared], "{member}");
+            // Only `findPath`'s handle is already the `Optional` (the dispatch must not wrap it).
+            assert_eq!(
+                is_root_optional(&Value::Host(handle)),
+                member == "findPath",
+                "{member}"
+            );
+        }
+    }
+
     #[test]
     fn get_provides_is_the_documents_strings() {
         const PROVIDES: &str = "()Ljava/util/Collection;";

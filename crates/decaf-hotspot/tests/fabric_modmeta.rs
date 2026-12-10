@@ -387,14 +387,16 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
 
     // 2. The probe: what HotSpot answers must be the oracle's lines for the cases the launch
     // holds (`client` is skipped on a dedicated server), less `getVersion`'s (counted until the
-    // version crosses as `SemanticVersionImpl`), with the real paths back in.
+    // version crosses as `SemanticVersionImpl`). realpack-r8: a root jar's origin prints the
+    // path the game shows, `/horizon/mods/<file>` (Decaf's `getModsDir`), never the host's.
     let expected: String = oracle
         .lines()
         .chain(loader_lines.lines())
         .chain(mixinextras_lines.lines())
         .filter(|line| !line.starts_with("client ") && !line.contains(" version."))
-        .map(|line| format!("{}\n", line.replace("MODS", mods.to_str().unwrap())))
+        .map(|line| format!("{}\n", line.replace("MODS", "/horizon/mods")))
         .collect();
+    assert!(expected.contains("origin.toString = /horizon/mods/full.jar\n"));
     let src = work.0.join("src/probe");
     fs::create_dir_all(&src).unwrap();
     let lines = format!(
@@ -623,7 +625,9 @@ public class Counted implements DedicatedServerModInitializer {
         var loader = FabricLoader.getInstance();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getVersion();
         kept = loader.getModContainer("minecraft").get().getMetadata().getContact();
-        kept = loader.getModContainer("modmeta_full").get().getRootPaths();
+        // realpack-r7: a jar mod's roots are answered (`tests/fabric_roots.rs`); a built-in's
+        // are counted.
+        kept = loader.getModContainer("minecraft").get().getRootPaths();
         kept = loader.getModContainer("fabricloader").get().getOrigin();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
         // realpack-r5: a value the document has is a `CustomValueImpl` HotSpot does not build.

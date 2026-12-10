@@ -32,6 +32,25 @@ public final class Entrypoints {
      */
     private static Map<Class<?>, Object>[] typed;
 
+    /**
+     * A new launch in this JVM starts: what the last one left behind goes. realpack-r5b: a
+     * launch's containers and the host lists they pair with belong to that launch; a second
+     * launch would otherwise reuse the first one's host carriers (refused as stale) or pair a
+     * container with the old declarations. realpack-r9: so do its mods' roots (their zip file
+     * systems, {@code JarRoots}), which would otherwise serve the last launch's jar bytes for a
+     * jar at the same path. Calls no native, so a test can drive it in a plain JVM.
+     */
+    public static void resetLaunchState() {
+        synchronized (hostContainers) {
+            hostContainers.clear();
+        }
+        containers.clear();
+        containerFactory = null;
+        containerClass = null;
+        realLoader = null;
+        decaf.rt.sandbox.JarRoots.reset();
+    }
+
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
             String[] rows) throws Exception {
@@ -44,16 +63,7 @@ public final class Entrypoints {
             int n = 5 * i;
             declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3], rows[n + 4]);
         }
-        // realpack-r5b: a launch's containers and the host lists they pair with belong to that
-        // launch. A second launch in this JVM would otherwise reuse the first one's host
-        // carriers (refused as stale) or pair a container with the old declarations.
-        synchronized (hostContainers) {
-            hostContainers.clear();
-        }
-        containers.clear();
-        containerFactory = null;
-        containerClass = null;
-        realLoader = null;
+        resetLaunchState();
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);
         Driver.loader = loader;
