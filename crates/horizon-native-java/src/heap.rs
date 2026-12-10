@@ -2409,6 +2409,9 @@ impl<H: Host> Runtime<'_, H> {
         // Under a saturated nested walk: every value the deposit holds or is, checked once
         // the deposit is in (an array's element may be an array deposited after it).
         let mut covered: Vec<Value> = Vec::new();
+        // Realpack-r15: what the nested runs changed of this runtime's own objects (numbered
+        // below the floor). See "A nested write to a session object" below.
+        let mut session_writes: BTreeMap<String, Value> = BTreeMap::new();
         for (key, value) in heap.fields {
             // A sentinel names no numbered marker, so the floor rule below drops it too; this
             // states it, and keeps one out of the uncertain-mark branch whatever it is named.
@@ -2420,8 +2423,16 @@ impl<H: Host> Runtime<'_, H> {
                 continue;
             }
             let owner = nested_row_owner(&key);
-            if !nested_owned(owner, floor) {
-                continue;
+            match nested_owner(owner, floor) {
+                NestedOwner::Nested => {}
+                NestedOwner::Session => {
+                    if self.fields.get(&key) != Some(&value) {
+                        session_writes
+                            .insert(owner.to_owned(), crate::jar_object::stored_value(owner));
+                    }
+                    continue;
+                }
+                NestedOwner::Unnumbered => continue,
             }
             if saturated {
                 covered.push(crate::jar_object::stored_value(owner));
@@ -2430,8 +2441,15 @@ impl<H: Host> Runtime<'_, H> {
             self.fields.entry(key).or_insert(value);
         }
         for (key, value) in heap.arrays {
-            if !nested_owned(&key, floor) {
-                continue;
+            match nested_owner(&key, floor) {
+                NestedOwner::Nested => {}
+                NestedOwner::Session => {
+                    if self.arrays.get(&key) != Some(&value) {
+                        session_writes.insert(key.clone(), crate::host_array::handle(key));
+                    }
+                    continue;
+                }
+                NestedOwner::Unnumbered => continue,
             }
             if saturated {
                 covered.extend(value.values().iter().cloned());
@@ -2440,14 +2458,52 @@ impl<H: Host> Runtime<'_, H> {
             self.arrays.entry(key).or_insert(value);
         }
         for (key, value) in heap.string_builders {
-            if nested_owned(&key, floor) {
-                self.string_builders.entry(key).or_insert(value);
+            match nested_owner(&key, floor) {
+                NestedOwner::Nested => {
+                    self.string_builders.entry(key).or_insert(value);
+                }
+                NestedOwner::Session if self.string_builders.get(&key) != Some(&value) => {
+                    session_writes.insert(key.clone(), crate::jar_object::stored_value(&key));
+                }
+                NestedOwner::Session | NestedOwner::Unnumbered => {}
             }
         }
         for (key, value) in heap.enum_constants {
-            if nested_owned(&key, floor) {
-                self.enum_constants.entry(key).or_insert(value);
+            match nested_owner(&key, floor) {
+                NestedOwner::Nested => {
+                    self.enum_constants.entry(key).or_insert(value);
+                }
+                NestedOwner::Session if self.enum_constants.get(&key) != Some(&value) => {
+                    session_writes.insert(key.clone(), crate::jar_object::stored_value(&key));
+                }
+                NestedOwner::Session | NestedOwner::Unnumbered => {}
             }
+        }
+        // A nested write to a session object (realpack-r15). No nested run can make one today
+        // (docs/hotspot/sandbox.md, "Their objects join the session"): its operands are text
+        // made into fresh handles, and it starts from an empty heap. Should one appear, its
+        // row is not taken in (the nested run saw none of the object's other rows, so its
+        // row is no newer copy of the object) and the session's copy is stale: a collection,
+        // array, entry or multimap becomes uncertain, so its later reads count, and the
+        // launch counts the write itself, since a scalar field has no uncertain state.
+        //
+        // Not a complete tripwire (r15 review L1, L2; sandbox.md, "The fallback is not a
+        // complete tripwire"):
+        // - It sees only these four heap tables. A nested write to class statics, unnumbered
+        //   rows (`#entry<n>`, `kotlin-lazy|…`), the session's `File` path rows or runtime-side
+        //   tables outside `JavaHeap` (`hash_tables`, `red_black_trees`, views) is still lost
+        //   silently; only the no-path argument covers those.
+        // - The one count lands on the file call in flight, not on a later read of a stale
+        //   scalar, which is answered uncounted, so per-mod verdicts credit it to the mod whose
+        //   call was running. Should the no-path argument weaken, refuse or poison the session
+        //   object instead.
+        if !session_writes.is_empty() {
+            for value in session_writes.values() {
+                if self.saturation_covers(value) {
+                    self.mark_collection_uncertain(value);
+                }
+            }
+            let _ = self.host.unknown_operand_call(&NESTED_SESSION_WRITE);
         }
         for value in covered {
             if self.saturation_covers(&value) {
@@ -2519,22 +2575,44 @@ fn nested_row_owner(key: &str) -> &str {
     key.split_once('|').map_or(key, |(owner, _)| owner)
 }
 
-/// Whether `marker` (`class#n`, an array's `[I#n`, a colour collection's
-/// `color-collection#n`) was numbered at or past `floor`, `(objects, arrays)`: made by the
-/// nested runs, not this runtime. Anything not numbered so is not theirs.
-fn nested_owned(marker: &str, floor: (usize, usize)) -> bool {
+/// Who numbered a nested deposit's `marker` (`class#n`, an array's `[I#n`, a colour
+/// collection's `color-collection#n`), against `floor`, `(objects, arrays)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NestedOwner {
+    /// The nested runs: numbered at or past the floor.
+    Nested,
+    /// This runtime: numbered below the floor.
+    Session,
+    /// No floor-numbered marker (`kotlin-lazy|…`, `#entry<n>`, `#immutable<n>`, a sentinel):
+    /// a family with its own counter, which the floor cannot place.
+    Unnumbered,
+}
+
+fn nested_owner(marker: &str, floor: (usize, usize)) -> NestedOwner {
     let Some((class, number)) = marker.rsplit_once('#') else {
-        return false;
+        return NestedOwner::Unnumbered;
     };
     if class.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return NestedOwner::Unnumbered;
     }
     let Ok(number) = number.parse::<usize>() else {
-        return false;
+        return NestedOwner::Unnumbered;
     };
     let arrays = class.starts_with('[') || class == "color-collection";
-    number >= if arrays { floor.1 } else { floor.0 }
+    if number >= if arrays { floor.1 } else { floor.0 } {
+        NestedOwner::Nested
+    } else {
+        NestedOwner::Session
+    }
 }
+
+/// What the launch counts when a nested run wrote to a session object (realpack-r15).
+static NESTED_SESSION_WRITE: std::sync::LazyLock<crate::MethodRef> =
+    std::sync::LazyLock::new(|| crate::MethodRef {
+        owner: "decaf/HostSession".into(),
+        name: "withHostIo".into(),
+        descriptor: "(nested write to a session object)V".into(),
+    });
 
 #[cfg(test)]
 mod tests {

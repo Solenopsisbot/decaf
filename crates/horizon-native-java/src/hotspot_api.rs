@@ -1382,17 +1382,20 @@ impl HostSession {
     /// session's next store would put its stale copy back over what they wrote.
     pub fn with_host_io<R>(&mut self, f: impl FnOnce(&mut StdHost) -> R) -> Result<R, NativeError> {
         let runtime = self.runtime.as_deref_mut().expect("open model session");
-        // A closed stream's row stays in `io_paths` until Java collects the stream; the other
-        // runtime has no `io_closed` to tell it apart from an open one (review round 2: a
-        // whole-file write under an open writer is counted there). It sees only the open ones,
-        // and the closed rows come back after.
-        let (closed, open): (BTreeMap<_, _>, BTreeMap<_, _>) = runtime
-            .io_paths
-            .clone()
-            .into_iter()
-            .partition(|(marker, _)| runtime.io_closed.contains(marker));
+        // The runs `f` makes see the session's files (shared, `cow_io`: no copy) and only the
+        // `io_paths` rows they can use, which they may change; those come back after.
+        // - A closed stream's row stays in `io_paths` until Java collects the stream; the other
+        //   runtime has no `io_closed` to tell it apart from an open one (review round 2: a
+        //   whole-file write under an open writer is counted there). It does not see them.
+        // - Realpack-r15: nor the path rows of the session's `File` objects. Every one a mod
+        //   made stays until a collection point, which a Fabric launch never reaches, and
+        //   lending them made each call cost the whole launch's `File`s so far (scale.md,
+        //   "with_host_io's cost"). The runs cannot name one (sandbox.md, "No nested run
+        //   writes a session object"), and every scan of `io_paths` skips `File` rows.
+        let lent = lendable_io_paths(&runtime.io_paths, &runtime.io_closed);
+        let lent_keys: Vec<String> = lent.keys().cloned().collect();
         runtime.host.store_persistent_io_state(
-            open,
+            lent,
             runtime.io_files.clone(),
             runtime.io_file_bytes.clone(),
             runtime.io_dirs.clone(),
@@ -1416,9 +1419,11 @@ impl HostSession {
         // What those runs stored and own (an object a `File` call made and answered) joins
         // this session's heap, never their sentinels ([`Runtime::adopt_nested_deposits`]).
         runtime.adopt_nested_deposits(floor);
-        let (mut paths, files, file_bytes, dirs) = runtime.host.persistent_io_state();
-        paths.extend(closed);
-        runtime.io_paths = paths;
+        let (paths, files, file_bytes, dirs) = runtime.host.persistent_io_state();
+        for key in lent_keys {
+            runtime.io_paths.remove(&key);
+        }
+        runtime.io_paths.extend(paths);
         runtime.io_files = files;
         runtime.io_file_bytes = file_bytes;
         runtime.io_dirs = dirs;
@@ -2043,6 +2048,27 @@ impl HostContext<'_, '_> {
     }
 }
 
+/// The prefix of every session `File` object's `io_paths` row (`java/io/File#<n>`).
+const FILE_ROW_PREFIX: &str = "java/io/File#";
+
+/// The `io_paths` rows [`HostSession::with_host_io`] lends the runs it makes: every row but a
+/// closed stream's and a `File` object's. Costs the lent rows (open streams and marks, a
+/// handful), not the session's `File`s: their rows are one key range, skipped whole.
+fn lendable_io_paths(
+    paths: &BTreeMap<String, String>,
+    closed: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    use std::ops::Bound;
+    // `$` follows `#`: the range holds exactly the keys that start with the prefix.
+    let end = "java/io/File$";
+    paths
+        .range::<str, _>((Bound::Unbounded, Bound::Excluded(FILE_ROW_PREFIX)))
+        .chain(paths.range::<str, _>((Bound::Included(end), Bound::Unbounded)))
+        .filter(|(marker, _)| !closed.contains(marker.as_str()))
+        .map(|(marker, path)| (marker.clone(), path.clone()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2309,6 +2335,194 @@ mod tests {
         assert!(
             !runtime.collection_uncertain(&later),
             "a list the session builds afterwards stays certain"
+        );
+    }
+
+    /// Realpack-r15: a nested run that writes to a session object (an array's elements, a
+    /// field) does not reach the session's copy. The write is dropped, never silently: the
+    /// array turns uncertain, so the session's later read of it counts, and the launch counts
+    /// the write. A nested write of what the session already holds changes nothing.
+    #[test]
+    fn a_nested_write_to_a_session_object_is_counted_not_lost() {
+        let mut session = empty_session();
+        let (array, object) = {
+            let runtime = session.runtime.as_deref_mut().unwrap();
+            let array = runtime.new_array_value("[I", vec![Value::Int(9)]);
+            (array, runtime.new_object("demo/Box"))
+        };
+        let (Value::Host(array_handle), Value::Host(object_handle)) = (&array, &object) else {
+            panic!("handles: {array:?} {object:?}");
+        };
+        let array_key = array_handle.key().to_owned();
+        let field = format!("{}|demo/Box.value:I", object_handle.key());
+        session
+            .runtime
+            .as_deref_mut()
+            .unwrap()
+            .fields
+            .insert(field.clone(), Value::Int(1));
+        let nested = |session: &mut HostSession, element: i32, value: i32| {
+            let (array_key, field) = (array_key.clone(), field.clone());
+            session
+                .with_host_io(move |host| {
+                    NativeJar::default()
+                        .with_persistent_runtime(host, &[], |rt| {
+                            rt.arrays.insert(
+                                array_key,
+                                crate::array_data::ArrayData::from(vec![Value::Int(element)]),
+                            );
+                            rt.fields.insert(field, Value::Int(value));
+                            Ok(Value::Void)
+                        })
+                        .unwrap();
+                })
+                .unwrap();
+        };
+        // The same values the session holds: nothing to count.
+        nested(&mut session, 9, 1);
+        let runtime = session.runtime.as_deref_mut().unwrap();
+        assert_eq!(runtime.host.unknown_host_call_count(), 0);
+        assert!(!runtime.collection_uncertain(&array));
+        // New values: the session keeps its copy, and nothing about it is exact any more.
+        nested(&mut session, 10, 2);
+        let runtime = session.runtime.as_deref_mut().unwrap();
+        assert_eq!(
+            runtime.host.unknown_host_call_count(),
+            1,
+            "the nested write is counted"
+        );
+        assert_eq!(runtime.fields.get(&field), Some(&Value::Int(1)));
+        let read = runtime.uncertain_array_load(&array, Ok(Value::Int(9)));
+        assert!(
+            !matches!(read, Ok(Value::Int(9))),
+            "the session's later read of the array is counted, not answered 9: {read:?}"
+        );
+        assert_eq!(runtime.host.unknown_host_call_count(), 2);
+    }
+
+    /// One `Path#toFile` through the session's `with_host_io`, as the sandbox's file branch
+    /// makes it.
+    fn to_file(session: &mut HostSession, path: &str) {
+        session
+            .with_host_io(|host| {
+                NativeJar::default()
+                    .invoke_virtual_with_args(
+                        "java/nio/file/Path",
+                        "toFile",
+                        "()Ljava/io/File;",
+                        Value::Host(HostRef::new(HostKind::Path, path)),
+                        &[],
+                        host,
+                    )
+                    .unwrap()
+            })
+            .unwrap();
+    }
+
+    /// Realpack-r15 (`with_host_io`'s cost): each `File` a nested run makes keeps a path row
+    /// in the session for the whole launch. The runs `with_host_io` makes later are lent none
+    /// of those rows, so a call does not cost every `File` made so far.
+    #[test]
+    fn nested_runs_are_lent_no_session_file_rows() {
+        let mut session = empty_session();
+        for i in 0..20 {
+            to_file(&mut session, &format!("config/f{i}.txt"));
+        }
+        let files = session
+            .runtime
+            .as_deref()
+            .unwrap()
+            .io_paths
+            .keys()
+            .filter(|key| key.starts_with(FILE_ROW_PREFIX))
+            .count();
+        assert_eq!(files, 20, "every File's row joined the session");
+        let lent = session
+            .with_host_io(|host| host.persistent_io_state().0)
+            .unwrap();
+        assert!(
+            !lent.keys().any(|key| key.starts_with(FILE_ROW_PREFIX)),
+            "{lent:?}"
+        );
+        let runtime = session.runtime.as_deref().unwrap();
+        assert_eq!(
+            runtime
+                .io_paths
+                .keys()
+                .filter(|key| key.starts_with(FILE_ROW_PREFIX))
+                .count(),
+            20,
+            "and stayed after a call that was not lent them"
+        );
+    }
+
+    /// Realpack-r15: the session's files reach the runs `with_host_io` makes, and come back,
+    /// without a copy when those runs write none (`cow_io`).
+    #[test]
+    fn with_host_io_shares_the_sessions_files() {
+        let mut session = empty_session();
+        {
+            let runtime = session.runtime.as_deref_mut().unwrap();
+            runtime
+                .io_files
+                .insert("/horizon/game/config/a.toml".into(), "a = 1\n".into());
+        }
+        let before = session.runtime.as_deref().unwrap().io_files.clone();
+        let seen = session
+            .with_host_io(|host| host.persistent_io_state().1)
+            .unwrap();
+        to_file(&mut session, "config/a.toml");
+        let after = &session.runtime.as_deref().unwrap().io_files;
+        assert!(seen.same_table(&before), "the host was handed the table");
+        assert!(after.same_table(&before), "and handed it back");
+    }
+
+    /// Realpack-r15 review N1: `StdHost::store_persistent_io_state` skips its capacity scan
+    /// only for the very tables it already holds. A table the session shares with the host
+    /// (after a `with_host_io`) and then writes past the cap is copied by that write, so it is
+    /// no longer the host's: the cap must fire on the next hand-over, and on a host clone
+    /// written past it and handed back. `fixture_file_model_persistent` checks the cap only on
+    /// tables that were never shared.
+    #[test]
+    fn the_io_cap_fires_on_a_table_written_after_it_was_shared() {
+        let over_cap = crate::MAX_PERSISTENT_IO_ENTRIES + 1;
+        let mut session = empty_session();
+        // One hand-over, so the session's tables are the host's.
+        session.with_host_io(|_| ()).unwrap();
+        {
+            let runtime = session.runtime.as_deref_mut().unwrap();
+            assert!(
+                runtime
+                    .io_files
+                    .same_table(&runtime.host.persistent_io_state().1),
+                "the session shares the host's table before writing"
+            );
+            for i in 0..over_cap {
+                runtime
+                    .io_files
+                    .insert(format!("/horizon/game/f{i}"), String::new());
+            }
+        }
+        let err = session
+            .with_host_io(|_| ())
+            .expect_err("the cap fires on the session's written table");
+        assert!(
+            err.to_string().contains(&format!("entries={over_cap} ")),
+            "refused for its size: {err}"
+        );
+        // A clone of the host's table, written past the cap and handed back.
+        let runtime = session.runtime.as_deref_mut().unwrap();
+        let (paths, mut files, file_bytes, dirs) = runtime.host.persistent_io_state();
+        for i in 0..over_cap {
+            files.insert(format!("/horizon/game/g{i}"), String::new());
+        }
+        let err = runtime
+            .host
+            .store_persistent_io_state(paths, files, file_bytes, dirs)
+            .expect_err("the cap fires on a host clone written past it");
+        assert!(
+            err.to_string().contains(&format!("entries={over_cap} ")),
+            "refused for its size: {err}"
         );
     }
 

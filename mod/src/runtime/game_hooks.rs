@@ -2096,9 +2096,9 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         &self,
     ) -> (
         BTreeMap<String, String>,
-        BTreeMap<String, String>,
-        BTreeMap<String, Vec<u8>>,
-        BTreeSet<String>,
+        crate::runtime::cow_io::IoFiles,
+        crate::runtime::cow_io::IoFileBytes,
+        crate::runtime::cow_io::IoDirs,
     ) {
         self.inner.persistent_io_state()
     }
@@ -2106,9 +2106,9 @@ impl<H: Host> Host for GameHookHost<'_, H> {
     fn store_persistent_io_state(
         &mut self,
         paths: BTreeMap<String, String>,
-        files: BTreeMap<String, String>,
-        file_bytes: BTreeMap<String, Vec<u8>>,
-        dirs: BTreeSet<String>,
+        files: crate::runtime::cow_io::IoFiles,
+        file_bytes: crate::runtime::cow_io::IoFileBytes,
+        dirs: crate::runtime::cow_io::IoDirs,
     ) -> Result<(), NativeError> {
         self.inner
             .store_persistent_io_state(paths, files, file_bytes, dirs)
