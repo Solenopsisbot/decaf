@@ -2404,8 +2404,7 @@ mod tests {
         assert!(!host_ids::named_keys_differ(&named_stone, &unnamed_stone));
         assert!(!host_ids::named_keys_differ(&unnamed_stone, &named_dirt));
 
-        let mut host =
-            StdHost::new().with_run_loader(crate::class_precedence::RunLoader::NeoForge);
+        let mut host = StdHost::new().with_run_loader(crate::class_precedence::RunLoader::NeoForge);
         let item_registry = host_ids::registry_key_of("minecraft:item");
         let (dh_named_dirt, _) = host.new_holder(
             "demo:items",
@@ -2446,10 +2445,26 @@ mod tests {
         );
         assert_eq!(host.unknown_host_call_count(), 0);
         for (label, lhs, rhs) in [
-            ("unnamed dh.equals(named hRef)", &dh_unnamed_stone, &ref_stone),
-            ("named hRef.equals(unnamed dh)", &ref_stone, &dh_unnamed_stone),
-            ("unnamed dh.equals(named dh)", &dh_unnamed_stone, &dh_named_dirt),
-            ("named dh.equals(unnamed dh)", &dh_named_dirt, &dh_unnamed_stone),
+            (
+                "unnamed dh.equals(named hRef)",
+                &dh_unnamed_stone,
+                &ref_stone,
+            ),
+            (
+                "named hRef.equals(unnamed dh)",
+                &ref_stone,
+                &dh_unnamed_stone,
+            ),
+            (
+                "unnamed dh.equals(named dh)",
+                &dh_unnamed_stone,
+                &dh_named_dirt,
+            ),
+            (
+                "named dh.equals(unnamed dh)",
+                &dh_named_dirt,
+                &dh_unnamed_stone,
+            ),
         ] {
             let before = host.unknown_host_call_count();
             let _ = host.invoke_instance(&eq, lhs, std::slice::from_ref(rhs));
